@@ -395,6 +395,8 @@ rules:
     runner/Dockerfile: [released-upgrade]
     tools/factory-e2e/factory_e2e.py: [released-upgrade]
     tools/factory-e2e/scripted_kind.py: [released-upgrade]
+    # A failed install loads this module to redact the digest.
+    packages/telemetry/src/curie_telemetry/redact.py: [released-upgrade]
     tools/factory-e2e/scripted_scenario.py: [released-upgrade]
     tools/factory-e2e/fixtures/unitconv-issue.md: [released-upgrade]
     tools/factory-e2e/fixtures/unitconv/.curie/verification.json: [released-upgrade]
