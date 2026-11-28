@@ -311,6 +311,17 @@ BREAKER_BACKENDS = (
     "SELECT count(*) FROM pg_stat_activity "
     "WHERE datname = current_database() AND query LIKE 'DO $c4_breaker$%'"
 )
+# The application_name the breaker reports once it has seen the reset's lock.
+BREAKER_ARMED = (
+    "SELECT count(*) FROM pg_stat_activity "
+    "WHERE datname = current_database() AND application_name = 'c4-reset-breaker-armed'"
+)
+# The reset is waiting on work_items.
+RESET_HELD = (
+    "SELECT count(*) FROM pg_locks l JOIN pg_stat_activity a ON a.pid = l.pid "
+    "WHERE NOT l.granted AND l.relation = 'curie.work_items'::regclass "
+    "AND a.datname = current_database()"
+)
 # The breaker stops within a few of its polls once the reset has ended.
 BREAKER_EXIT_DEADLINE_SECONDS = 5
 
@@ -318,11 +329,18 @@ BREAKER_EXIT_DEADLINE_SECONDS = 5
 async def breaker_outlives_killed_shell(url: str) -> None:
     """SIGKILL the reset wrapper's shell; its breaker must still end with the reset."""
 
+    engine = create_async_engine(url)
+    sessions = async_sessionmaker(engine, expire_on_commit=False)
     observer = await asyncpg.connect(**connect_args(url))
     holder = await asyncpg.connect(**connect_args(url))
     shell: subprocess.Popen[bytes] | None = None
     try:
         table_rows, tenants = await install_state(observer)
+        # A case's tenant: only a committed reset removes it.
+        async with sessions() as session:
+            session.add(Tenant(deployment_id="acme-case"))
+            await session.commit()
+        assert await install_state(observer) != (table_rows, tenants)
         holding = holder.transaction()
         await holding.start()
         await holder.fetchval("SELECT count(*) FROM curie.work_items")
@@ -338,25 +356,22 @@ async def breaker_outlives_killed_shell(url: str) -> None:
             stderr=subprocess.DEVNULL,
         )  # fmt: skip
         deadline = time.monotonic() + BLOCK_DEADLINE_SECONDS
-        # The reset is held on work_items and the breaker is running.
-        while not (
-            await observer.fetchval(
-                "SELECT count(*) FROM pg_locks l JOIN pg_stat_activity a ON a.pid = l.pid "
-                "WHERE NOT l.granted AND l.relation = 'curie.work_items'::regclass "
-                "AND a.datname = current_database()"
-            )
-            and await observer.fetchval(BREAKER_BACKENDS)
-        ):
+        # The reset is held on work_items and the breaker has seen its lock.
+        while not (await observer.fetchval(RESET_HELD) and await observer.fetchval(BREAKER_ARMED)):
             assert shell.poll() is None, "the reset wrapper exited before the reset blocked"
-            assert time.monotonic() < deadline, "the reset never blocked beside its breaker"
+            assert time.monotonic() < deadline, "the breaker never saw the held reset"
         shell.kill()
         shell.wait()
+        # The killed shell takes neither its reset nor its breaker with it.
+        assert await observer.fetchval(RESET_HELD), "the reset ended with its shell"
+        assert await observer.fetchval(BREAKER_ARMED), "the breaker ended with its shell"
         await holding.commit()
         deadline = time.monotonic() + BREAKER_EXIT_DEADLINE_SECONDS
         while await observer.fetchval(BREAKER_BACKENDS):
             assert time.monotonic() < deadline, (
                 "the breaker outlived the reset after its shell was killed"
             )
+        # The reset committed: the case's tenant is gone.
         assert await install_state(observer) == (table_rows, tenants)
     finally:
         if shell is not None and shell.poll() is None:
@@ -370,6 +385,7 @@ async def breaker_outlives_killed_shell(url: str) -> None:
         finally:
             await holder.close()
             await observer.close()
+            await engine.dispose()
 
 
 def test_breaker_ends_with_the_reset_when_its_shell_is_killed(reset_database: str) -> None:
