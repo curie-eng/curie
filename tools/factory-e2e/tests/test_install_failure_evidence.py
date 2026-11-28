@@ -258,10 +258,17 @@ def _evidence(tmp_path: Path) -> dict[str, Any]:
     return document
 
 
+def _private(path: Path) -> dict[str, Any]:
+    with sqlite3.connect(path) as database:
+        (row,) = database.execute("SELECT evidence FROM install_failures").fetchall()
+    return json.loads(row[0])
+
+
 def test_scripted_install_failure_writes_redacted_evidence(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     run = _prepare(tmp_path, monkeypatch, diagnostics_fail=False)
+    run.diagnostic_path = tmp_path / "diagnostics.sqlite3"
     with pytest.raises(sk.ScriptedScenarioError, match="helm"):
         _install(run)
     document = _evidence(tmp_path)
@@ -270,16 +277,13 @@ def test_scripted_install_failure_writes_redacted_evidence(
     assert document["namespace"] == run.namespace
     assert document["context"] == run.context
     assert document["install_exit"] == 1
-    assert TIMEOUT in document["install_output"]
     assert document["helm_status"]["status"] == "pending-install"
-    assert document["helm_status"]["description"] == STATUS_WAIT
     assert "config" not in document["helm_status"]
     assert "manifest" not in document["helm_status"]
     assert document["helm_history"] == [
         {
             "revision": 1,
             "status": "pending-install",
-            "description": HISTORY_WAIT,
             "chart": "curie-0.0.0",
         }
     ]
@@ -291,12 +295,8 @@ def test_scripted_install_failure_writes_redacted_evidence(
     (pod,) = hook["pods"]
     assert pod["name"] == HOOK_POD
     assert pod["phase"] == "Pending"
-    assert pod["waiting"] == [
-        {"container": "migrate", "reason": WAITING_REASON, "message": "pull failed [REDACTED]"}
-    ]
-    assert LOG_MARKER in pod["logs"]
-    assert "[REDACTED:jwt]" in pod["logs"]
-    assert "[REDACTED:pem_private_key]" in pod["logs"]
+    assert pod["waiting"] == [{"container": "migrate", "reason": WAITING_REASON}]
+    assert "logs" not in pod
     assert pod["events"][0]["reason"] == EVENT_REASON
     phases = {item["name"]: item["phase"] for item in document["pods"]}
     assert phases[HOOK_POD] == "Pending"
@@ -309,11 +309,21 @@ def test_scripted_install_failure_writes_redacted_evidence(
             "type": "Ready",
             "status": "False",
             "reason": NODE_REASON,
-            "message": "node not ready [REDACTED]",
         }
     ]
     assert "addresses" not in node
     assert run.evidence["install_failure"] == document
+    # The free text stays, redacted, in the private diagnostics database only.
+    private = _private(run.diagnostic_path)
+    assert TIMEOUT in private["install_output"]
+    assert private["helm_status"]["description"] == STATUS_WAIT
+    assert private["helm_history"][0]["description"] == HISTORY_WAIT
+    private_pod = private["hook_jobs"][0]["pods"][0]
+    assert private_pod["waiting"][0]["message"] == "pull failed [REDACTED]"
+    assert LOG_MARKER in private_pod["logs"]
+    assert "[REDACTED:jwt]" in private_pod["logs"]
+    assert "[REDACTED:pem_private_key]" in private_pod["logs"]
+    assert private["nodes"][0]["conditions"][0]["message"] == "node not ready [REDACTED]"
 
 
 def test_admitted_install_failure_keeps_the_same_evidence_privately(
@@ -333,7 +343,7 @@ def test_admitted_install_failure_keeps_the_same_evidence_privately(
     with pytest.raises(RuntimeError, match="candidate infrastructure command helm"):
         _install(admitted)
     document = _evidence(tmp_path)
-    assert document["helm_status"]["description"] == STATUS_WAIT
+    assert document["helm_status"]["status"] == "pending-install"
     assert document["hook_jobs"][0]["pods"][0]["waiting"][0]["reason"] == WAITING_REASON
     with sqlite3.connect(admitted.diagnostic_path) as database:
         stored = database.execute("SELECT evidence FROM install_failures").fetchall()
@@ -354,12 +364,14 @@ def test_diagnostic_collection_failure_still_records_the_install(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     run = _prepare(tmp_path, monkeypatch, diagnostics_fail=True)
+    run.diagnostic_path = tmp_path / "diagnostics.sqlite3"
     with pytest.raises(sk.ScriptedScenarioError, match="timed out waiting for the condition"):
         _install(run)
     document = _evidence(tmp_path)
     assert document["install_exit"] == 1
-    assert TIMEOUT in document["install_output"]
-    assert SECRET not in document["install_output"]
+    private = _private(run.diagnostic_path)
+    assert TIMEOUT in private["install_output"]
+    assert SECRET not in private["install_output"]
     assert document["helm_status"]["unavailable"].startswith("exit ")
     assert document["hook_jobs"] == []
     assert document["pods"] == []
@@ -402,11 +414,13 @@ def test_a_hook_log_cut_inside_a_private_key_keeps_the_key_out(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     run = _prepare(tmp_path, monkeypatch, diagnostics_fail=False, logs_extra=TRUNCATED_PEM)
+    run.diagnostic_path = tmp_path / "diagnostics.sqlite3"
     with pytest.raises(sk.ScriptedScenarioError):
         _install(run)
-    document = _evidence(tmp_path)
-    assert LOG_MARKER in document["hook_jobs"][0]["pods"][0]["logs"]
-    assert TRUNCATED_KEY_BODY not in json.dumps(document)
+    assert TRUNCATED_KEY_BODY not in json.dumps(_evidence(tmp_path))
+    private = _private(run.diagnostic_path)
+    assert LOG_MARKER in private["hook_jobs"][0]["pods"][0]["logs"]
+    assert TRUNCATED_KEY_BODY not in json.dumps(private)
 
 
 def test_no_digest_is_written_when_redaction_is_unavailable(
@@ -423,3 +437,83 @@ def test_no_digest_is_written_when_redaction_is_unavailable(
     assert SECRET not in str(failure.value)
     assert not list((tmp_path / "target/factory-e2e").glob("admitted-install-failure-*.json"))
     assert "install_failure" not in run.evidence
+
+
+# A hook log whose kept tail starts inside a private key: the BEGIN line is gone.
+HEADLESS_KEY_BODY = "fake-key-body-whose-begin-line-was-dropped"
+HEADLESS_PEM = "\n" + HEADLESS_KEY_BODY + "\n-----END PRIVATE KEY-----"
+FREE_TEXT_KEYS = {"install_output", "description", "logs", "message"}
+
+
+def _free_text_keys(value: Any) -> set[str]:
+    if isinstance(value, dict):
+        found = {key for key in value if key in FREE_TEXT_KEYS}
+        for item in value.values():
+            found |= _free_text_keys(item)
+        return found
+    if isinstance(value, list):
+        found = set()
+        for item in value:
+            found |= _free_text_keys(item)
+        return found
+    return set()
+
+
+def test_the_public_digest_carries_no_free_text(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    run = _prepare(
+        tmp_path,
+        monkeypatch,
+        diagnostics_fail=False,
+        install_extra=STRADDLING_DSN,
+        logs_extra=HEADLESS_PEM,
+    )
+    run.diagnostic_path = tmp_path / "diagnostics.sqlite3"
+    with pytest.raises(sk.ScriptedScenarioError):
+        _install(run)
+    assert HEADLESS_KEY_BODY not in json.dumps(_private(run.diagnostic_path))
+    document = _evidence(tmp_path)
+    public = json.dumps(document) + json.dumps(run.evidence)
+    assert _free_text_keys(document) == set()
+    assert _free_text_keys(run.evidence) == set()
+    assert HEADLESS_KEY_BODY not in public
+    assert "db.internal" not in public
+    # The structured fields that name what the install waited on stay.
+    (hook,) = document["hook_jobs"]
+    assert hook["pods"][0]["waiting"] == [{"container": "migrate", "reason": WAITING_REASON}]
+    assert hook["pods"][0]["events"][0]["reason"] == EVENT_REASON
+    assert document["helm_status"]["status"] == "pending-install"
+
+
+def test_without_the_redactor_the_install_error_withholds_helm_output(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    run = _prepare(tmp_path, monkeypatch, diagnostics_fail=False, install_extra=STRADDLING_DSN)
+
+    def broken(value: str) -> str:
+        raise SyntaxError("redact.py")
+
+    monkeypatch.setattr(sk, "_redact_text", broken)
+    with pytest.raises(sk.ScriptedScenarioError, match="helm") as failure:
+        _install(run)
+    message = str(failure.value)
+    for leaked in (TIMEOUT, JWT, "MIIBogIBAAJB", DSN_PASSWORD, "db.internal"):
+        assert leaked not in message
+
+
+def test_the_redactor_loads_from_source_without_the_installed_package(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import builtins
+
+    real_import = builtins.__import__
+
+    def without_telemetry(name: str, *args: Any, **kwargs: Any) -> Any:
+        if name.startswith("curie_telemetry"):
+            raise ImportError(name)
+        return real_import(name, *args, **kwargs)
+
+    monkeypatch.setattr(sk, "_REDACT_TEXT", None)
+    monkeypatch.setattr(builtins, "__import__", without_telemetry)
+    assert JWT not in sk._redact_text("token " + JWT)
