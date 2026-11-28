@@ -425,6 +425,26 @@ def _object_list(document: Any) -> list[dict[str, Any]]:
     return [item for item in items if isinstance(item, dict)]
 
 
+def _event_rows(events: list[dict[str, Any]], kind: str, name: str) -> list[dict[str, Any]]:
+    rows = []
+    for event in events:
+        involved = event.get("involvedObject")
+        involved = involved if isinstance(involved, dict) else {}
+        if involved.get("kind") != kind or involved.get("name") != name:
+            continue
+        rows.append(
+            {
+                "type": event.get("type"),
+                "reason": event.get("reason"),
+                "message": event.get("message"),
+                "count": event.get("count"),
+                "kind": kind,
+                "name": name,
+            }
+        )
+    return rows
+
+
 def _condition_rows(conditions: Any) -> list[dict[str, Any]]:
     rows = []
     for condition in conditions or []:
@@ -826,6 +846,9 @@ class ScriptedRun:
                 env=self.env,
                 capture_output=True,
                 text=True,
+                # A bounded read (kubectl logs --limit-bytes) can stop inside a
+                # multi-byte character; one bad byte must not drop the digest.
+                errors="replace",
                 check=False,
                 timeout=min(10, remaining),
             )
@@ -921,22 +944,7 @@ class ScriptedRun:
                         deadline,
                     )
                     logs = log_raw if log_code == 0 else ""
-                pod_events = []
-                for event in events:
-                    involved = event.get("involvedObject")
-                    involved = involved if isinstance(involved, dict) else {}
-                    if involved.get("name") not in {pod_name, name}:
-                        continue
-                    pod_events.append(
-                        {
-                            "type": event.get("type"),
-                            "reason": event.get("reason"),
-                            "message": event.get("message"),
-                            "count": event.get("count"),
-                            "kind": involved.get("kind"),
-                            "name": involved.get("name"),
-                        }
-                    )
+                pod_events = _event_rows(events, "Pod", pod_name) if pod_name else []
                 hook_pods.append(
                     {
                         "name": pod_name,
@@ -955,6 +963,9 @@ class ScriptedRun:
                     "failed": status.get("failed"),
                     "active": status.get("active"),
                     "conditions": _condition_rows(status.get("conditions")),
+                    # A Job that cannot create its pod (FailedCreate) reports
+                    # that only on events about the Job itself.
+                    "events": _event_rows(events, "Job", name)[:20] if name else [],
                     "pods": hook_pods,
                 }
             )
