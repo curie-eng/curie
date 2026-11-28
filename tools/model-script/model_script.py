@@ -41,6 +41,18 @@ _VOLATILE = re.compile(
     r"|\b\d{4}-\d{2}-\d{2}(?:T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})?)?"
     r"|\b\d+\.\d+\s*(?:seconds?|s)\b"
 )
+# The Claude Code CLI prepends this block to the first user message. The
+# branch, status and recent commits are a workspace snapshot, and the block
+# says it is not part of the user's message. The CLI bundled with
+# claude-agent-sdk 0.2.188 reports Status: (unavailable) where 0.2.177
+# recorded (clean). A lane key must not depend on that snapshot.
+_GIT_STATUS_CONTEXT = re.compile(
+    r"<system-reminder>\s*"
+    r"As you answer the user's questions, you can use the following context:\s*"
+    r"# gitStatus\b.*?"
+    r"</system-reminder>\s*",
+    re.DOTALL,
+)
 
 
 class UnexpectedRequest(RuntimeError):
@@ -50,7 +62,7 @@ class UnexpectedRequest(RuntimeError):
 def scrub(text: str) -> str:
     """Replace volatile tokens so two runs of the same turn still match."""
 
-    return _VOLATILE.sub("<v>", text)
+    return _VOLATILE.sub("<v>", _GIT_STATUS_CONTEXT.sub("", text))
 
 
 def request_key(request: dict[str, Any]) -> tuple[str, int] | None:
@@ -259,6 +271,10 @@ def load_transcript(path: Path) -> list[dict[str, Any]]:
             or not isinstance(exchange["message"], dict)
         ):
             raise ValueError("transcript exchange requires lane_key, ordinal, and message")
+        # A transcript stores the key the scrubber produced when the exchange was
+        # recorded. Derive it again so a gitStatus snapshot from an older CLI
+        # is not part of the key.
+        exchange["lane_key"] = scrub(exchange["lane_key"])
     return exchanges
 
 
