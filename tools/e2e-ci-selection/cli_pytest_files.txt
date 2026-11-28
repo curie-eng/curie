@@ -159,6 +159,7 @@ tools/factory-e2e/tests/test_forge_fault_proxy.py
 tools/factory-e2e/tests/test_forge_instance_harness.py
 tools/factory-e2e/tests/test_gitlab_acceptance.py
 tools/factory-e2e/tests/test_gitlab_driver.py
+tools/factory-e2e/tests/test_install_failure_evidence.py
 tools/factory-e2e/tests/test_jira_driver.py
 tools/factory-e2e/tests/test_kind_images.py
 tools/factory-e2e/tests/test_learned_rules_lanes.py
