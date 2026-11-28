@@ -368,6 +368,17 @@ def _redact_text(value: str) -> str:
     return _REDACT_TEXT(value)
 
 
+class _RedactionUnavailable(RuntimeError):
+    """The telemetry redactor could not be loaded, so evidence is not written."""
+
+
+# A private key whose END line never arrives because the text was cut short.
+# A complete key is left for the telemetry redactor's own pem_private_key rule.
+_TRUNCATED_PRIVATE_KEY = re.compile(
+    r"-----BEGIN ([A-Z0-9 ]*PRIVATE KEY)-----(?:(?!-----END \1-----).)*\Z", re.DOTALL
+)
+
+
 def _bounded_text(value: str) -> str:
     if len(value) <= _INSTALL_EVIDENCE_TEXT_LIMIT:
         return value
@@ -689,7 +700,7 @@ class ScriptedRun:
                 raw = exc.stderr or exc.stdout or ""
                 if isinstance(raw, bytes):
                     raw = raw.decode("utf-8", errors="replace")
-                self.capture_install_failure_evidence(argv, raw[-2000:], "timeout")
+                self.capture_install_failure_evidence(argv, raw, "timeout")
             raise
         print(
             f"factory-e2e [{self.run_id}]: finished {operation} "
@@ -698,12 +709,17 @@ class ScriptedRun:
             flush=True,
         )
         if result.returncode:
-            raw_tail = (result.stderr or result.stdout or "")[-2000:]
+            raw = result.stderr or result.stdout or ""
             if self._is_helm_install(argv):
-                self.capture_install_failure_evidence(argv, raw_tail, result.returncode)
-                tail: str | None = self._scrub_evidence_text(raw_tail)
+                self.capture_install_failure_evidence(argv, raw, result.returncode)
+                # Redact the whole output before bounding it, so a secret whose
+                # prefix falls just outside the kept tail is still recognised.
+                try:
+                    tail: str | None = self._scrub_evidence_text(raw)[-2000:]
+                except _RedactionUnavailable:
+                    tail, _ = fe.redact_agent_text(raw[-2000:], self.secrets)
             else:
-                tail, _ = fe.redact_agent_text(raw_tail, self.secrets)
+                tail, _ = fe.redact_agent_text(raw[-2000:], self.secrets)
             raise ScriptedScenarioError(f"{argv[0]} {argv[1]} failed: {tail}")
         return result.stdout
 
@@ -741,10 +757,20 @@ class ScriptedRun:
         return context, namespace, release
 
     def _scrub_evidence_text(self, value: str) -> str:
+        """Redact one evidence string in full, then bound it.
+
+        A private key cut off by a bounded read (kubectl logs --limit-bytes)
+        has no END line, so it is removed to the end of the text first.
+        Without the telemetry redactor no evidence is written at all: the
+        digest is a public artifact, and the agent-text rules alone do not
+        cover tokens, URLs with credentials or key bodies.
+        """
+
+        value = _TRUNCATED_PRIVATE_KEY.sub("[REDACTED:pem_private_key]", value)
         try:
             redacted = _redact_text(value)
-        except (ImportError, OSError, AttributeError):
-            redacted = value
+        except (ImportError, OSError, AttributeError) as exc:
+            raise _RedactionUnavailable from exc
         return _bounded_text(fe.redact_agent_text(redacted, self.secrets)[0] or "")
 
     def _scrub_evidence(self, value: Any) -> Any:
