@@ -33,6 +33,7 @@ WAITING_REASON = "ImagePullBackOff"
 EVENT_REASON = "FailedScheduling"
 NODE_REASON = "KubeletNotReady"
 SUCCEEDED_HOOK = "curie-preflight-avx"
+JOB_EVENT_REASON = "FailedCreate"
 
 
 def _write_executable(path: Path, source: str) -> None:
@@ -41,7 +42,12 @@ def _write_executable(path: Path, source: str) -> None:
 
 
 def _fake_tools(
-    directory: Path, *, diagnostics_fail: bool, install_extra: str = "", logs_extra: str = ""
+    directory: Path,
+    *,
+    diagnostics_fail: bool,
+    install_extra: str = "",
+    logs_extra: str = "",
+    log_cut_mid_character: bool = False,
 ) -> None:
     directory.mkdir()
     payload = {
@@ -61,6 +67,8 @@ def _fake_tools(
         "diagnostics_fail": diagnostics_fail,
         "install_extra": install_extra,
         "logs_extra": logs_extra,
+        "log_cut_mid_character": log_cut_mid_character,
+        "job_event_reason": JOB_EVENT_REASON,
     }
     script = textwrap.dedent(
         """\
@@ -104,6 +112,10 @@ def _fake_tools(
             }])
         if tool == "kubectl" and "logs" in argv:
             sys.stdout.write(payload["log_marker"] + "\\n" + leak + payload["logs_extra"])
+            if payload["log_cut_mid_character"]:
+                # --limit-bytes can stop inside a multi-byte UTF-8 character.
+                sys.stdout.flush()
+                sys.stdout.buffer.write("\\u00e9".encode()[:1])
             sys.exit(0)
         if tool == "kubectl" and "events" in argv:
             emit({"items": [{
@@ -112,6 +124,12 @@ def _fake_tools(
                 "message": "pod stayed pending " + leak,
                 "count": 4,
                 "involvedObject": {"kind": "Pod", "name": payload["hook_pod"]},
+            }, {
+                "type": "Warning",
+                "reason": payload["job_event_reason"],
+                "message": "pods could not be created " + leak,
+                "count": 2,
+                "involvedObject": {"kind": "Job", "name": payload["hook_job"]},
             }]})
         if tool == "kubectl" and "nodes" in argv:
             emit({"items": [{
@@ -212,6 +230,7 @@ def _prepare(
     diagnostics_fail: bool,
     install_extra: str = "",
     logs_extra: str = "",
+    log_cut_mid_character: bool = False,
 ) -> sk.ScriptedRun:
     tools = tmp_path / "fakes"
     _fake_tools(
@@ -219,6 +238,7 @@ def _prepare(
         diagnostics_fail=diagnostics_fail,
         install_extra=install_extra,
         logs_extra=logs_extra,
+        log_cut_mid_character=log_cut_mid_character,
     )
     monkeypatch.setenv("INSTALL_EVIDENCE_FAKE", str(tools / "install-evidence-fake.py"))
     monkeypatch.setattr(sk, "REPO_ROOT", tmp_path)
@@ -517,3 +537,26 @@ def test_the_redactor_loads_from_source_without_the_installed_package(
     monkeypatch.setattr(sk, "_REDACT_TEXT", None)
     monkeypatch.setattr(builtins, "__import__", without_telemetry)
     assert JWT not in sk._redact_text("token " + JWT)
+
+
+def test_a_hook_job_event_is_kept_when_no_pod_carries_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    run = _prepare(tmp_path, monkeypatch, diagnostics_fail=False)
+    with pytest.raises(sk.ScriptedScenarioError):
+        _install(run)
+    (hook,) = _evidence(tmp_path)["hook_jobs"]
+    assert [event["reason"] for event in hook["events"]] == [JOB_EVENT_REASON]
+    assert hook["events"][0]["kind"] == "Job"
+    assert [event["reason"] for event in hook["pods"][0]["events"]] == [EVENT_REASON]
+
+
+def test_a_hook_log_cut_inside_a_character_still_writes_the_digest(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    run = _prepare(tmp_path, monkeypatch, diagnostics_fail=False, log_cut_mid_character=True)
+    run.diagnostic_path = tmp_path / "diagnostics.sqlite3"
+    with pytest.raises(sk.ScriptedScenarioError):
+        _install(run)
+    assert _evidence(tmp_path)["hook_jobs"][0]["name"] == HOOK_JOB
+    assert LOG_MARKER in _private(run.diagnostic_path)["hook_jobs"][0]["pods"][0]["logs"]
