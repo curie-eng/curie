@@ -175,6 +175,65 @@ def test_replay_selects_interleaved_lanes_and_assistant_ordinals(tmp_path: Path)
         script.close()
 
 
+def _unavailable_git_status(recorded_key: str) -> str:
+    """The same user text with the gitStatus snapshot claude-agent-sdk 0.2.188 sends.
+
+    The bundled CLI still prepends the automatic context reminder, but the
+    snapshot is no longer the ``(clean)`` status recorded under 0.2.177.
+    """
+
+    text = recorded_key.replace("Status:\n(clean)", "Status:\n(unavailable)", 1)
+    text = text.replace(
+        "Current branch: HEAD",
+        "Current branch: curie/publication-" + "ab" * 16,
+        1,
+    )
+    text = text.replace(
+        "Recent commits:\n\n\n",
+        "Recent commits:\n" + "c" * 40 + " init\n\n",
+        1,
+    )
+    assert text != recorded_key
+    return text
+
+
+def test_replay_matches_a_recorded_lane_when_only_the_git_status_snapshot_changes() -> None:
+    """A request matches when its first user text differs only by CLI git status.
+
+    The committed transcripts store the reminder with ``Status: (clean)``.
+    A current CLI request carries ``Status: (unavailable)``, another branch,
+    and a recent commit. That snapshot is not the user's message. A different
+    sentence in the user text is still unexpected.
+    """
+
+    exchanges = json.loads((ROOT / "transcripts" / "unitconv-issue.json").read_text())["exchanges"]
+    exchange = next(
+        item
+        for item in exchanges
+        if "# gitStatus" in item["lane_key"] and "You are the plan reviewer" in item["lane_key"]
+    )
+    live = _unavailable_git_status(exchange["lane_key"])
+    script = ms.ModelScript(ROOT / "transcripts" / "unitconv-issue.json")
+    script.start()
+    try:
+        status, body, _ = _post(script.base_url, _request("A different system prompt.", live))
+        assert status == 200, body[:500]
+        assert json.loads(body) == exchange["message"]
+        changed = live.replace("You are the plan reviewer", "You are the plan spectator", 1)
+        assert changed != live
+        status, rejected, _ = _post(
+            script.base_url, _request("A different system prompt.", changed)
+        )
+        assert status == 422
+        assert json.loads(rejected)["error"]["type"] == "unexpected_request"
+    finally:
+        if script._thread.is_alive():
+            script._server.shutdown()
+            script._thread.join(timeout=5)
+        script._server.server_close()
+        script._closed = True
+
+
 @pytest.mark.parametrize(
     ("user", "ordinal"), [("a different first user message", 0), ("plan the change", 1)]
 )
