@@ -3863,6 +3863,7 @@ jobs:
           path: |
             target/factory-e2e/admitted-publication-failure-*.json
             target/factory-e2e/admitted-isolation-failure-*.json
+            target/factory-e2e/admitted-install-failure-*.json
           if-no-files-found: ignore
 
   forge-instance-regression:
