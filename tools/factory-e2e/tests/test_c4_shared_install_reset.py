@@ -29,6 +29,7 @@ import json
 import os
 import secrets
 import sqlite3
+import subprocess
 import sys
 import time
 from collections.abc import Iterator
@@ -48,7 +49,7 @@ sys.path.insert(0, str(HERE))
 
 from _migration_support import admin_execute, alembic_config, render_url  # noqa: E402
 from alembic import command  # noqa: E402
-from c4_admitted_kind import AdmittedKind  # noqa: E402
+from c4_admitted_kind import RESET_WITH_BREAKER, AdmittedKind  # noqa: E402
 from c4_shared_install import (  # noqa: E402
     TABLE_ROWS_QUERY,
     inventoried_table_rows,
@@ -300,6 +301,77 @@ def test_reset_completes_when_it_is_the_last_to_wait_in_a_lock_cycle(
     reset_database: str,
 ) -> None:
     asyncio.run(reset_closing_a_checked_cycle(reset_database))
+
+
+PSQL_STAND_IN = HERE / "psql_stand_in.py"
+# Looks for the breaker's own backend; each autocommit query sees fresh activity.
+BREAKER_BACKENDS = (
+    "SELECT count(*) FROM pg_stat_activity "
+    "WHERE datname = current_database() AND query LIKE 'DO $c4_breaker$%'"
+)
+# The breaker stops within a few of its polls once the reset has ended.
+BREAKER_EXIT_DEADLINE_SECONDS = 5
+
+
+async def breaker_outlives_killed_shell(url: str) -> None:
+    """SIGKILL the reset wrapper's shell; its breaker must still end with the reset."""
+
+    observer = await asyncpg.connect(**connect_args(url))
+    holder = await asyncpg.connect(**connect_args(url))
+    shell: subprocess.Popen[bytes] | None = None
+    try:
+        table_rows, tenants = await install_state(observer)
+        holding = holder.transaction()
+        await holding.start()
+        await holder.fetchval("SELECT count(*) FROM curie.work_items")
+        shell = subprocess.Popen(
+            [
+                "sh", "-c", RESET_WITH_BREAKER, "c4-reset",
+                reset_cycle_breaker_sql(), transaction_sql(reset_sql(table_rows, tenants)),
+                sys.executable, str(PSQL_STAND_IN), "-U", "postgres", "-d", "postgres",
+                "-At", "-v", "ON_ERROR_STOP=1", "-v", "VERBOSITY=verbose",
+            ],
+            env={**os.environ, "DATABASE_URL": url},
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )  # fmt: skip
+        deadline = time.monotonic() + BLOCK_DEADLINE_SECONDS
+        # The reset is held on work_items and the breaker is running.
+        while not (
+            await observer.fetchval(
+                "SELECT count(*) FROM pg_locks l JOIN pg_stat_activity a ON a.pid = l.pid "
+                "WHERE NOT l.granted AND l.relation = 'curie.work_items'::regclass "
+                "AND a.datname = current_database()"
+            )
+            and await observer.fetchval(BREAKER_BACKENDS)
+        ):
+            assert shell.poll() is None, "the reset wrapper exited before the reset blocked"
+            assert time.monotonic() < deadline, "the reset never blocked beside its breaker"
+        shell.kill()
+        shell.wait()
+        await holding.commit()
+        deadline = time.monotonic() + BREAKER_EXIT_DEADLINE_SECONDS
+        while await observer.fetchval(BREAKER_BACKENDS):
+            assert time.monotonic() < deadline, (
+                "the breaker outlived the reset after its shell was killed"
+            )
+        assert await install_state(observer) == (table_rows, tenants)
+    finally:
+        if shell is not None and shell.poll() is None:
+            shell.kill()
+            shell.wait()
+        try:
+            await observer.execute(
+                "SELECT pg_terminate_backend(pid) FROM pg_stat_activity "
+                "WHERE datname = current_database() AND query LIKE 'DO $c4_breaker$%'"
+            )
+        finally:
+            await holder.close()
+            await observer.close()
+
+
+def test_breaker_ends_with_the_reset_when_its_shell_is_killed(reset_database: str) -> None:
+    asyncio.run(breaker_outlives_killed_shell(reset_database))
 
 
 PSQL_EXEC = ("exec", "statefulset/curie-postgres", "--", "psql", "-c", "SELECT 1")
