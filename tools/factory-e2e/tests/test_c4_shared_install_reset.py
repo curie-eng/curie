@@ -51,6 +51,7 @@ from _migration_support import admin_execute, alembic_config, render_url  # noqa
 from alembic import command  # noqa: E402
 from c4_admitted_kind import RESET_WITH_BREAKER, AdmittedKind  # noqa: E402
 from c4_shared_install import (  # noqa: E402
+    RESET_BREAKER_ARMED_NAME,
     TABLE_ROWS_QUERY,
     inventoried_table_rows,
     reset_cycle_breaker_sql,
@@ -314,7 +315,8 @@ BREAKER_BACKENDS = (
 # The application_name the breaker reports once it has seen the reset's lock.
 BREAKER_ARMED = (
     "SELECT count(*) FROM pg_stat_activity "
-    "WHERE datname = current_database() AND application_name = 'c4-reset-breaker-armed'"
+    "WHERE datname = current_database() "
+    f"AND application_name = '{RESET_BREAKER_ARMED_NAME}'"
 )
 # The reset is waiting on work_items.
 RESET_HELD = (

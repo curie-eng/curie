@@ -52,12 +52,19 @@ RESET_DEADLOCK_TIMEOUT = "1min"
 RESET_LOCK_KEYS = (0x6334, 0x7273)
 # How often the breaker looks for a cycle through the reset.
 RESET_BREAKER_INTERVAL_SECONDS = 0.05
-# The breaker's own bound, past the reset's 300 s psql command budget.
-RESET_BREAKER_LIFETIME = "330 seconds"
+# The reset command's whole budget: write_reset's kubectl exec timeout.
+RESET_COMMAND_SECONDS = 300
 # How long the breaker waits to first see the reset's advisory lock before it
 # ends on its own: a reset that never started, or one that ended before the
-# breaker's first look.
-RESET_BREAKER_START_GRACE = "30 seconds"
+# breaker's first look. It covers the reset's whole budget, so a reset that
+# connects late still runs beside its breaker.
+RESET_BREAKER_START_GRACE = f"{RESET_COMMAND_SECONDS} seconds"
+# The breaker's hard bound, past the reset's budget.
+RESET_BREAKER_LIFETIME = f"{RESET_COMMAND_SECONDS + 30} seconds"
+# The application_name the breaker reports, before and after it first sees the
+# reset's lock; the second is how an observer knows the breaker is armed.
+RESET_BREAKER_NAME = "c4-reset-breaker"
+RESET_BREAKER_ARMED_NAME = "c4-reset-breaker-armed"
 
 
 class CaseIsolationError(RuntimeError):
@@ -185,6 +192,8 @@ def reset_cycle_breaker_sql() -> str:
     behind, and an orphaned reset that is still running keeps its breaker.
     It also ends when the reset never shows up within
     RESET_BREAKER_START_GRACE, when its client is gone, or at its lifetime.
+    It reports RESET_BREAKER_ARMED_NAME as its application_name once it has
+    seen the reset's lock.
     """
 
     classid, objid = RESET_LOCK_KEYS
@@ -196,8 +205,11 @@ def reset_cycle_breaker_sql() -> str:
     return (
         "DO $c4_breaker$ DECLARE started timestamptz := clock_timestamp(); "
         "seen boolean := false; BEGIN "
+        f"PERFORM set_config('application_name', '{RESET_BREAKER_NAME}', false); "
         f"WHILE clock_timestamp() < started + interval '{RESET_BREAKER_LIFETIME}' LOOP "
-        f"IF EXISTS ({reset_backend}) THEN seen := true; "
+        f"IF EXISTS ({reset_backend}) THEN IF NOT seen THEN seen := true; "
+        f"PERFORM set_config('application_name', '{RESET_BREAKER_ARMED_NAME}', false); "
+        "END IF; "
         "ELSIF seen OR clock_timestamp() > started + "
         f"interval '{RESET_BREAKER_START_GRACE}' THEN EXIT; END IF; "
         "PERFORM pg_cancel_backend(cycle.root) FROM ("

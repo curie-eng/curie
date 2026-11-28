@@ -30,6 +30,7 @@ import scripted_kind as sk
 from aci_protocol import RUNS_STREAM_DEFAULT, STREAM_PAYLOAD_FIELD, QueuedTurn
 from c4_admitted_http import gitlab, jira, marker_model_type, tracker_stub_type
 from c4_shared_install import (
+    RESET_COMMAND_SECONDS,
     TABLE_ROWS_QUERY,
     TRACE_BACKEND_KEY_PREFIX,
     CaseIsolationError,
@@ -1598,6 +1599,7 @@ except (httpx.HTTPError, OSError, ValueError, TypeError, KeyError) as exc:
             reset_cycle_breaker_sql(), transaction_sql(query),
             "psql", "-U", "postgres", "-d", "postgres", "-At",
             "-v", "ON_ERROR_STOP=1", "-v", "VERBOSITY=verbose",
+            timeout=RESET_COMMAND_SECONDS,
         )
 
     def check_violation(self, query: str) -> Any:
