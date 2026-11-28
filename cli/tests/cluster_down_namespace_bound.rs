@@ -840,7 +840,8 @@ fn stop_leaked_sleep(parent_path: &Path, child_path: &Path) {
     if parent <= 1 || child <= 1 || parent == child {
         return;
     }
-    if proc_fields(child).is_some_and(|fields| fields.state != 'Z' && fields.pgrp == parent)
+    if proc_fields(child)
+        .is_some_and(|fields| !matches!(fields.state, 'Z' | 'X') && fields.pgrp == parent)
         && holds_stdout_pipe(child)
     {
         let comm = fs::read_to_string(format!("/proc/{child}/comm")).unwrap_or_default();
@@ -848,6 +849,55 @@ fn stop_leaked_sleep(parent_path: &Path, child_path: &Path) {
             unsafe { libc::kill(child as i32, libc::SIGKILL) };
         }
     }
+}
+
+#[cfg(target_os = "linux")]
+fn proc_is_stopped_in_group(fields: Option<&ProcFields>, expected_pgrp: u32) -> bool {
+    fields.is_none_or(|fields| matches!(fields.state, 'Z' | 'X') || fields.pgrp != expected_pgrp)
+}
+
+/// Waits for a reparented member of `expected_pgrp` to reach a terminal kernel
+/// state (`Z`, `X`, or gone from `expected_pgrp`).
+///
+/// On Linux, `do_exit()` closes open file descriptors (`exit_files()`) before
+/// `exit_notify()` sets `EXIT_ZOMBIE` or `EXIT_DEAD`. Pipe EOF therefore wakes
+/// `run_post_timeout_read` while the `SIGKILL`ed descendant can still read as
+/// `R` or `D` in `/proc/<pid>/stat` until it finishes exiting.
+#[cfg(target_os = "linux")]
+fn wait_for_process_stopped_in_group_with<F>(
+    pid: u32,
+    expected_pgrp: u32,
+    timeout: std::time::Duration,
+    poll_interval: std::time::Duration,
+    mut read_fields: F,
+) -> Result<(), String>
+where
+    F: FnMut(u32) -> Option<ProcFields>,
+{
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        let fields = read_fields(pid);
+        if proc_is_stopped_in_group(fields.as_ref(), expected_pgrp) {
+            return Ok(());
+        }
+        if std::time::Instant::now() >= deadline {
+            return Err(format!(
+                "pipe holder {pid} is still running in group {expected_pgrp}: {fields:?}"
+            ));
+        }
+        std::thread::sleep(poll_interval);
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn wait_for_process_stopped_in_group(pid: u32, expected_pgrp: u32) -> Result<(), String> {
+    wait_for_process_stopped_in_group_with(
+        pid,
+        expected_pgrp,
+        std::time::Duration::from_secs(2),
+        std::time::Duration::from_millis(20),
+        proc_fields,
+    )
 }
 
 #[tokio::test]
@@ -1642,11 +1692,10 @@ exit 1
     );
     held.expect("the exited leader must stay unreaped while the descendant holds the pipe");
     // The descendant was reparented when the leader exited. Reaping the
-    // descendant belongs to its new parent, so verify that it stopped.
-    assert!(
-        proc_fields(child).is_none_or(|fields| fields.state == 'Z'),
-        "pipe holder {child} is still running after the leader exited"
-    );
+    // descendant belongs to its new parent, so wait until it finishes exiting
+    // (past `exit_files()` into `Z`, `X`, or disappearance from the group).
+    wait_for_process_stopped_in_group(child, parent)
+        .expect("pipe holder must stop after the leader exited");
     assert!(
         process_gone(parent),
         "leader {parent} was not reaped after the group was stopped"
@@ -1655,6 +1704,80 @@ exit 1
     assert_eq!(labeled_namespace_lists(&logged), 1, "{logged}");
     assert!(!logged.contains("finalize"), "{logged}");
     assert!(!logged.contains("--force"), "{logged}");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn pipe_holder_stop_wait_handles_do_exit_transition_and_rejects_live_holder() {
+    let mut samples = [
+        Some(ProcFields {
+            state: 'R',
+            pgrp: 4200,
+        }),
+        Some(ProcFields {
+            state: 'Z',
+            pgrp: 4200,
+        }),
+    ]
+    .into_iter();
+    let res = wait_for_process_stopped_in_group_with(
+        4201,
+        4200,
+        std::time::Duration::from_millis(200),
+        std::time::Duration::from_millis(1),
+        |_| samples.next().unwrap_or(None),
+    );
+    assert!(
+        res.is_ok(),
+        "a process finishing do_exit() from R to Z must be accepted: {res:?}"
+    );
+
+    let dead = wait_for_process_stopped_in_group_with(
+        4201,
+        4200,
+        std::time::Duration::ZERO,
+        std::time::Duration::from_millis(1),
+        |_| {
+            Some(ProcFields {
+                state: 'X',
+                pgrp: 4200,
+            })
+        },
+    );
+    assert!(dead.is_ok(), "EXIT_DEAD (X) must be accepted: {dead:?}");
+
+    let recycled = wait_for_process_stopped_in_group_with(
+        4201,
+        4200,
+        std::time::Duration::ZERO,
+        std::time::Duration::from_millis(1),
+        |_| {
+            Some(ProcFields {
+                state: 'S',
+                pgrp: 9999,
+            })
+        },
+    );
+    assert!(
+        recycled.is_ok(),
+        "a pid recycled into a different process group must be accepted: {recycled:?}"
+    );
+
+    let still_live = wait_for_process_stopped_in_group_with(
+        4201,
+        4200,
+        std::time::Duration::from_millis(25),
+        std::time::Duration::from_millis(5),
+        |_| {
+            Some(ProcFields {
+                state: 'S',
+                pgrp: 4200,
+            })
+        },
+    );
+    let err = still_live.expect_err("a live holder in the leader's group must fail");
+    assert!(err.contains("4201"), "{err}");
+    assert!(err.contains("4200"), "{err}");
 }
 
 #[tokio::test]
