@@ -362,7 +362,13 @@ def _redact_text(value: str) -> str:
             if spec is None or spec.loader is None:
                 raise ImportError(str(path)) from None
             module = importlib.util.module_from_spec(spec)
-            spec.loader.exec_module(module)
+            # dataclasses resolves a class's module through sys.modules.
+            sys.modules[spec.name] = module
+            try:
+                spec.loader.exec_module(module)
+            except BaseException:
+                sys.modules.pop(spec.name, None)
+                raise
             redact_text = module.redact_text
         _REDACT_TEXT = redact_text
     return _REDACT_TEXT(value)
@@ -377,6 +383,26 @@ class _RedactionUnavailable(RuntimeError):
 _TRUNCATED_PRIVATE_KEY = re.compile(
     r"-----BEGIN ([A-Z0-9 ]*PRIVATE KEY)-----(?:(?!-----END \1-----).)*\Z", re.DOTALL
 )
+# A private key whose BEGIN line was dropped because a bounded read kept only
+# the tail (kubectl logs --tail). Applied after the redactor has removed every
+# complete key, so any END line left has no BEGIN: all text before it goes.
+_HEADLESS_PRIVATE_KEY = re.compile(r"\A.*-----END [A-Z0-9 ]*PRIVATE KEY-----", re.DOTALL)
+# Free-text fields can name hosts, registries and paths that no redaction rule
+# recognises. They stay in the private diagnostics database; the published
+# digest carries only statuses, reasons, counts and the release's own names.
+_PRIVATE_ONLY_EVIDENCE_KEYS = frozenset({"install_output", "description", "logs", "message"})
+
+
+def _public_install_digest(value: Any) -> Any:
+    if isinstance(value, dict):
+        return {
+            key: _public_install_digest(item)
+            for key, item in value.items()
+            if key not in _PRIVATE_ONLY_EVIDENCE_KEYS
+        }
+    if isinstance(value, list):
+        return [_public_install_digest(item) for item in value]
+    return value
 
 
 def _bounded_text(value: str) -> str:
@@ -714,10 +740,12 @@ class ScriptedRun:
                 self.capture_install_failure_evidence(argv, raw, result.returncode)
                 # Redact the whole output before bounding it, so a secret whose
                 # prefix falls just outside the kept tail is still recognised.
+                # Without the redactor the output is withheld: the agent-text
+                # rules alone miss credentials in URLs and key bodies.
                 try:
                     tail: str | None = self._scrub_evidence_text(raw)[-2000:]
                 except _RedactionUnavailable:
-                    tail, _ = fe.redact_agent_text(raw[-2000:], self.secrets)
+                    tail = f"exit {result.returncode} (output withheld: redactor unavailable)"
             else:
                 tail, _ = fe.redact_agent_text(raw[-2000:], self.secrets)
             raise ScriptedScenarioError(f"{argv[0]} {argv[1]} failed: {tail}")
@@ -760,7 +788,9 @@ class ScriptedRun:
         """Redact one evidence string in full, then bound it.
 
         A private key cut off by a bounded read (kubectl logs --limit-bytes)
-        has no END line, so it is removed to the end of the text first.
+        has no END line, so it is removed to the end of the text first. One
+        whose start was dropped (kubectl logs --tail) has no BEGIN line, so the
+        text before its END line is removed after the redactor runs.
         Without the telemetry redactor no evidence is written at all: the
         digest is a public artifact, and the agent-text rules alone do not
         cover tokens, URLs with credentials or key bodies.
@@ -769,8 +799,9 @@ class ScriptedRun:
         value = _TRUNCATED_PRIVATE_KEY.sub("[REDACTED:pem_private_key]", value)
         try:
             redacted = _redact_text(value)
-        except (ImportError, OSError, AttributeError) as exc:
+        except (ImportError, OSError, AttributeError, SyntaxError) as exc:
             raise _RedactionUnavailable from exc
+        redacted = _HEADLESS_PRIVATE_KEY.sub("[REDACTED:pem_private_key]", redacted)
         return _bounded_text(fe.redact_agent_text(redacted, self.secrets)[0] or "")
 
     def _scrub_evidence(self, value: Any) -> Any:
@@ -977,8 +1008,9 @@ class ScriptedRun:
         if events_code != 0:
             document["events_unavailable"] = self._unavailable(events_code)["unavailable"]
         document = self._scrub_evidence(document)
-        self.evidence["install_failure"] = document
         self._store_install_failure(document)
+        document = _public_install_digest(document)
+        self.evidence["install_failure"] = document
         relative = f"target/factory-e2e/admitted-install-failure-{self.run_id}.json"
         path = REPO_ROOT / relative
         path.parent.mkdir(parents=True, exist_ok=True)
