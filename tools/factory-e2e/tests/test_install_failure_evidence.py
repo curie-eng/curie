@@ -40,7 +40,9 @@ def _write_executable(path: Path, source: str) -> None:
     path.chmod(path.stat().st_mode | stat.S_IEXEC)
 
 
-def _fake_tools(directory: Path, *, diagnostics_fail: bool) -> None:
+def _fake_tools(
+    directory: Path, *, diagnostics_fail: bool, install_extra: str = "", logs_extra: str = ""
+) -> None:
     directory.mkdir()
     payload = {
         "secret": SECRET,
@@ -57,6 +59,8 @@ def _fake_tools(directory: Path, *, diagnostics_fail: bool) -> None:
         "node_reason": NODE_REASON,
         "succeeded_hook": SUCCEEDED_HOOK,
         "diagnostics_fail": diagnostics_fail,
+        "install_extra": install_extra,
+        "logs_extra": logs_extra,
     }
     script = textwrap.dedent(
         """\
@@ -74,7 +78,7 @@ def _fake_tools(directory: Path, *, diagnostics_fail: bool) -> None:
             sys.exit(0)
 
         if tool == "helm" and "install" in argv:
-            sys.stderr.write(payload["timeout"] + "\\n" + leak)
+            sys.stderr.write(payload["timeout"] + "\\n" + leak + payload["install_extra"])
             sys.exit(1)
         if payload["diagnostics_fail"]:
             sys.stderr.write("diagnostic failed\\n" + leak)
@@ -99,7 +103,7 @@ def _fake_tools(directory: Path, *, diagnostics_fail: bool) -> None:
                 "chart": "curie-0.0.0",
             }])
         if tool == "kubectl" and "logs" in argv:
-            sys.stdout.write(payload["log_marker"] + "\\n" + leak)
+            sys.stdout.write(payload["log_marker"] + "\\n" + leak + payload["logs_extra"])
             sys.exit(0)
         if tool == "kubectl" and "events" in argv:
             emit({"items": [{
@@ -202,10 +206,20 @@ def _fake_tools(directory: Path, *, diagnostics_fail: bool) -> None:
 
 
 def _prepare(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, diagnostics_fail: bool
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    diagnostics_fail: bool,
+    install_extra: str = "",
+    logs_extra: str = "",
 ) -> sk.ScriptedRun:
     tools = tmp_path / "fakes"
-    _fake_tools(tools, diagnostics_fail=diagnostics_fail)
+    _fake_tools(
+        tools,
+        diagnostics_fail=diagnostics_fail,
+        install_extra=install_extra,
+        logs_extra=logs_extra,
+    )
     monkeypatch.setenv("INSTALL_EVIDENCE_FAKE", str(tools / "install-evidence-fake.py"))
     monkeypatch.setattr(sk, "REPO_ROOT", tmp_path)
     run = sk.ScriptedRun(sk.fe.parse_args(["scripted", "--scenario", "publication"]))
@@ -359,3 +373,53 @@ def test_admitted_job_uploads_the_install_failure_digest() -> None:
     job = text[start:end]
     assert "name: Upload the admitted agent failure digests" in job
     assert "target/factory-e2e/admitted-install-failure-*.json" in job
+
+
+# A database URL whose userinfo prefix sits just before the last 2000
+# characters of the install output: truncating before redaction would cut the
+# "postgresql://admin:" prefix off and leave the password behind.
+DSN_PASSWORD = "dsnpassword7d1e"
+DSN_TAIL = DSN_PASSWORD + "@db.internal:5432/curie\n"
+STRADDLING_DSN = "\npostgresql://admin:" + DSN_TAIL + "x" * (2000 - len(DSN_TAIL))
+# A hook log cut off inside a private key, so the key's END line never arrives.
+TRUNCATED_KEY_BODY = "fake-key-body-cut-before-its-end-line"
+TRUNCATED_PEM = "\n-----BEGIN PRIVATE KEY-----\n" + TRUNCATED_KEY_BODY
+
+
+def test_install_output_is_redacted_before_it_is_bounded(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    run = _prepare(tmp_path, monkeypatch, diagnostics_fail=False, install_extra=STRADDLING_DSN)
+    with pytest.raises(sk.ScriptedScenarioError) as failure:
+        _install(run)
+    assert DSN_PASSWORD not in str(failure.value)
+    files = sorted((tmp_path / "target/factory-e2e").glob("admitted-install-failure-*.json"))
+    assert len(files) == 1
+    assert DSN_PASSWORD not in files[0].read_text()
+
+
+def test_a_hook_log_cut_inside_a_private_key_keeps_the_key_out(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    run = _prepare(tmp_path, monkeypatch, diagnostics_fail=False, logs_extra=TRUNCATED_PEM)
+    with pytest.raises(sk.ScriptedScenarioError):
+        _install(run)
+    document = _evidence(tmp_path)
+    assert LOG_MARKER in document["hook_jobs"][0]["pods"][0]["logs"]
+    assert TRUNCATED_KEY_BODY not in json.dumps(document)
+
+
+def test_no_digest_is_written_when_redaction_is_unavailable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    run = _prepare(tmp_path, monkeypatch, diagnostics_fail=False)
+
+    def unavailable(value: str) -> str:
+        raise ImportError("curie_telemetry.redact")
+
+    monkeypatch.setattr(sk, "_redact_text", unavailable)
+    with pytest.raises(sk.ScriptedScenarioError, match="helm") as failure:
+        _install(run)
+    assert SECRET not in str(failure.value)
+    assert not list((tmp_path / "target/factory-e2e").glob("admitted-install-failure-*.json"))
+    assert "install_failure" not in run.evidence
