@@ -278,14 +278,16 @@ async def reset_closing_a_checked_cycle(url: str) -> None:
         assert getattr(read.orig, "sqlstate", None) == "57014", read
         assert await install_state(observer) == (baseline_rows, baseline_tenants)
     finally:
-        await observer.execute("SELECT pg_cancel_backend($1)", breaker_pid)
-        with contextlib.suppress(asyncpg.QueryCanceledError):
-            await breaking
-        await breaker.close()
-        await holder.close()
-        await psql.close()
-        await observer.close()
-        await engine.dispose()
+        try:
+            await observer.execute("SELECT pg_cancel_backend($1)", breaker_pid)
+            with contextlib.suppress(asyncpg.QueryCanceledError):
+                await breaking
+        finally:
+            await breaker.close()
+            await holder.close()
+            await psql.close()
+            await observer.close()
+            await engine.dispose()
 
 
 async def start_reset(

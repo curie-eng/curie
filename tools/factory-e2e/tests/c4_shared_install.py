@@ -52,9 +52,12 @@ RESET_DEADLOCK_TIMEOUT = "1min"
 RESET_LOCK_KEYS = (0x6334, 0x7273)
 # How often the breaker looks for a cycle through the reset.
 RESET_BREAKER_INTERVAL_SECONDS = 0.05
-# The breaker's own bound, past the reset's 300 s psql command budget, for a
-# breaker whose psql client was killed without the server noticing.
+# The breaker's own bound, past the reset's 300 s psql command budget.
 RESET_BREAKER_LIFETIME = "330 seconds"
+# How long the breaker waits to first see the reset's advisory lock before it
+# ends on its own: a reset that never started, or one that ended before the
+# breaker's first look.
+RESET_BREAKER_START_GRACE = "30 seconds"
 
 
 class CaseIsolationError(RuntimeError):
@@ -174,20 +177,31 @@ def reset_cycle_breaker_sql() -> str:
     the victim Postgres picks when the live side's check runs first, and the
     API's loops repeat a cancelled pass the same way. A backend that only
     holds a lock the reset waits for, without waiting on the reset, is left
-    alone, and so is a reset in any other database on the server. The
-    statement loops until its client is gone or its lifetime ends.
+    alone, and so is a reset in any other database on the server.
+
+    The breaker's life is tied to the reset's, not to the process that
+    started it: it ends as soon as the reset's advisory lock, once seen, is
+    released, so a wrapper shell that is killed outright cannot leave it
+    behind, and an orphaned reset that is still running keeps its breaker.
+    It also ends when the reset never shows up within
+    RESET_BREAKER_START_GRACE, when its client is gone, or at its lifetime.
     """
 
     classid, objid = RESET_LOCK_KEYS
-    return (
-        "DO $c4_breaker$ DECLARE until timestamptz := clock_timestamp() + "
-        f"interval '{RESET_BREAKER_LIFETIME}'; BEGIN "
-        "WHILE clock_timestamp() < until LOOP "
-        "PERFORM pg_cancel_backend(cycle.root) FROM ("
-        "WITH RECURSIVE reset AS ("
+    reset_backend = (
         "SELECT pid FROM pg_locks WHERE locktype = 'advisory' AND granted "
         "AND database = (SELECT oid FROM pg_database WHERE datname = current_database()) "
-        f"AND classid = {classid} AND objid = {objid} AND objsubid = 2), "
+        f"AND classid = {classid} AND objid = {objid} AND objsubid = 2"
+    )
+    return (
+        "DO $c4_breaker$ DECLARE started timestamptz := clock_timestamp(); "
+        "seen boolean := false; BEGIN "
+        f"WHILE clock_timestamp() < started + interval '{RESET_BREAKER_LIFETIME}' LOOP "
+        f"IF EXISTS ({reset_backend}) THEN seen := true; "
+        "ELSIF seen OR clock_timestamp() > started + "
+        f"interval '{RESET_BREAKER_START_GRACE}' THEN EXIT; END IF; "
+        "PERFORM pg_cancel_backend(cycle.root) FROM ("
+        f"WITH RECURSIVE reset AS ({reset_backend}), "
         "waits(root, pid) AS ("
         "SELECT blocker, blocker FROM reset, unnest(pg_blocking_pids(reset.pid)) AS blocker "
         "UNION SELECT waits.root, blocker FROM waits, "
