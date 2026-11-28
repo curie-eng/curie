@@ -18,6 +18,7 @@ from typing import Any
 
 import pytest
 import scripted_kind as sk
+import yaml
 from c4_admitted_kind import AdmittedKind
 
 SECRET = "install-evidence-secret-9f3c2a"
@@ -48,6 +49,8 @@ def _fake_tools(
     install_extra: str = "",
     logs_extra: str = "",
     log_cut_mid_character: bool = False,
+    nodes_fail: bool = False,
+    hook_pod_missing: bool = False,
 ) -> None:
     directory.mkdir()
     payload = {
@@ -69,6 +72,8 @@ def _fake_tools(
         "logs_extra": logs_extra,
         "log_cut_mid_character": log_cut_mid_character,
         "job_event_reason": JOB_EVENT_REASON,
+        "nodes_fail": nodes_fail,
+        "hook_pod_missing": hook_pod_missing,
     }
     script = textwrap.dedent(
         """\
@@ -131,6 +136,8 @@ def _fake_tools(
                 "count": 2,
                 "involvedObject": {"kind": "Job", "name": payload["hook_job"]},
             }]})
+        if tool == "kubectl" and "nodes" in argv and payload["nodes_fail"]:
+            sys.exit(3)
         if tool == "kubectl" and "nodes" in argv:
             emit({"items": [{
                 "metadata": {"name": "kind-worker"},
@@ -176,6 +183,8 @@ def _fake_tools(
                     "status": {"succeeded": 1},
                 },
             ]})
+        if tool == "kubectl" and "pods" in argv and payload["hook_pod_missing"]:
+            emit({"items": [{"metadata": {"name": "curie-api"}, "status": {"phase": "Running"}}]})
         if tool == "kubectl" and "pods" in argv:
             emit({"items": [
                 {
@@ -231,6 +240,8 @@ def _prepare(
     install_extra: str = "",
     logs_extra: str = "",
     log_cut_mid_character: bool = False,
+    nodes_fail: bool = False,
+    hook_pod_missing: bool = False,
 ) -> sk.ScriptedRun:
     tools = tmp_path / "fakes"
     _fake_tools(
@@ -239,6 +250,8 @@ def _prepare(
         install_extra=install_extra,
         logs_extra=logs_extra,
         log_cut_mid_character=log_cut_mid_character,
+        nodes_fail=nodes_fail,
+        hook_pod_missing=hook_pod_missing,
     )
     monkeypatch.setenv("INSTALL_EVIDENCE_FAKE", str(tools / "install-evidence-fake.py"))
     monkeypatch.setattr(sk, "REPO_ROOT", tmp_path)
@@ -402,9 +415,14 @@ def test_admitted_job_uploads_the_install_failure_digest() -> None:
     text = Path(".github/workflows/ci.yaml").read_text()
     start = text.index("  factory-admitted-agent:\n")
     end = text.index("\n  forge-instance-regression:\n", start)
-    job = text[start:end]
-    assert "name: Upload the admitted agent failure digests" in job
-    assert "target/factory-e2e/admitted-install-failure-*.json" in job
+    job = yaml.safe_load(text[start:end])["factory-admitted-agent"]
+    (upload,) = [
+        step
+        for step in job["steps"]
+        if step.get("name") == "Upload the admitted agent failure digests"
+    ]
+    paths = upload["with"]["path"].split()
+    assert "target/factory-e2e/admitted-install-failure-*.json" in paths
 
 
 # A database URL whose userinfo prefix sits just before the last 2000
@@ -560,3 +578,26 @@ def test_a_hook_log_cut_inside_a_character_still_writes_the_digest(
         _install(run)
     assert _evidence(tmp_path)["hook_jobs"][0]["name"] == HOOK_JOB
     assert LOG_MARKER in _private(run.diagnostic_path)["hook_jobs"][0]["pods"][0]["logs"]
+
+
+def test_a_hook_job_with_no_pod_keeps_its_failure_reason(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    run = _prepare(tmp_path, monkeypatch, diagnostics_fail=False, hook_pod_missing=True)
+    with pytest.raises(sk.ScriptedScenarioError):
+        _install(run)
+    (hook,) = _evidence(tmp_path)["hook_jobs"]
+    assert hook["name"] == HOOK_JOB
+    assert hook["pods"] == []
+    assert [event["reason"] for event in hook["events"]] == [JOB_EVENT_REASON]
+
+
+def test_a_failed_node_query_is_marked_unavailable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    run = _prepare(tmp_path, monkeypatch, diagnostics_fail=False, nodes_fail=True)
+    with pytest.raises(sk.ScriptedScenarioError):
+        _install(run)
+    document = _evidence(tmp_path)
+    assert document["nodes"] == []
+    assert document["nodes_unavailable"] == "exit 3"
