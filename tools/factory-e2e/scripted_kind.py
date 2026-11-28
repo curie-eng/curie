@@ -1018,6 +1018,8 @@ class ScriptedRun:
             document["pods_unavailable"] = self._unavailable(pods_code)["unavailable"]
         if events_code != 0:
             document["events_unavailable"] = self._unavailable(events_code)["unavailable"]
+        if nodes_code != 0:
+            document["nodes_unavailable"] = self._unavailable(nodes_code)["unavailable"]
         document = self._scrub_evidence(document)
         self._store_install_failure(document)
         document = _public_install_digest(document)
