@@ -421,7 +421,7 @@ def test_admitted_job_uploads_the_install_failure_digest() -> None:
         for step in job["steps"]
         if step.get("name") == "Upload the admitted agent failure digests"
     ]
-    paths = upload["with"]["path"].split()
+    paths = [line.strip() for line in upload["with"]["path"].splitlines()]
     assert "target/factory-e2e/admitted-install-failure-*.json" in paths
 
 
