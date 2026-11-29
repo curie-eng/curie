@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import re
 import subprocess
 from collections.abc import Callable, Iterator
@@ -12,6 +13,19 @@ DOCKER_HUB_MIRROR_PATCH = (
     '[plugins."io.containerd.grpc.v1.cri".registry.mirrors."docker.io"]\n'
     '  endpoint = ["https://mirror.gcr.io", "https://registry-1.docker.io"]\n'
 )
+# A caller that already built the API image from this exact tree, such as the
+# CI job that loads the ci-images candidate, names it here. A source-built
+# fixture then installs that image instead of rebuilding apps/api/Dockerfile,
+# whose unmirrored PyPI fetch is network the caller already paid for. The
+# image belongs to the caller, so the fixture never removes it.
+SUPPLIED_API_IMAGE_ENV = "CURIE_E2E_CANDIDATE_API_IMAGE"
+
+
+def supplied_api_image() -> str | None:
+    """The caller's prebuilt candidate API image, or None to build from source."""
+    return os.environ.get(SUPPLIED_API_IMAGE_ENV, "").strip() or None
+
+
 _DIAGNOSTIC_URL = re.compile(
     r"""[A-Za-z][A-Za-z0-9+.-]*://"""
     r"""(?:(mirror\.gcr\.io|registry-1\.docker\.io)(?=[/?#\s"'<>]|$))?[^\s"'<>]*"""
