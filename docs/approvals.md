@@ -745,16 +745,19 @@ Where the reply lands depends on where the card went
 When the card was posted into the requester's own thread, the message above it reads
 only "Approval requested. See the card below.", and the resumed answer is posted as a
 new message below the card, so the thread reads request, card, answer. When a Slack
-requester's card goes to one approver's direct message, that thread gets two plain
-sentences naming the approver by Slack mention, with no approval id. The mention is
-display only. Who may decide stays the verified recipient on the approval record
+requester's card goes to one approver's direct message, and that turn is workspace
+Slack (its adapter is not `curie-cluster-message`, and it names no per-turn reply
+endpoint), that thread gets two plain sentences naming the approver by Slack mention,
+with no approval id. The mention is display only. Who may decide stays the verified
+recipient on the approval record
 ([ADR 0271](adr/0271-per-request-approver-sets-and-separation-of-duties.md) decision 8,
 [ADR 0272](adr/0272-approver-dm-delivery-uses-one-selected-recipient.md)). When the card
-went somewhere else (a route bound to another channel, email, or the `cluster message`
-relay), the requester's thread gets the full `Awaiting approval (<id>): ...` notice,
-and the reply streams back into that same message, because the resume turn replays the
-original turn's reply handle. The CLI reads the id from the card when its stub
-receives one and from that full notice otherwise.
+went somewhere else (a route bound to another channel, email, the `cluster message`
+relay, or a CLI stub that names its own reply endpoint), the requester's thread gets
+the full `Awaiting approval (<id>): ...` notice, and the reply streams back into that
+same message, because the resume turn replays the original turn's reply handle. The
+CLI reads the id from the card when its stub receives one and from that full notice
+otherwise.
 
 **A rejection is final until a person asks again.** If the resumed turn requests the same
 approval again (same agent, thread, route and gated tool, however the summary is worded),
