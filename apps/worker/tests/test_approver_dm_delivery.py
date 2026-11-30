@@ -381,9 +381,15 @@ def test_selected_dm_pause_posts_one_card_to_the_recipient_and_registers_the_ack
                 None,
             )
 
-            # The requesting thread gets the plain pending notice and no card.
+            # The requesting Slack thread gets a fixed plain notice, not the
+            # marker the CLI parses, and no card.
             thread_texts = [text for address, _ref, text in sink.updates if address == "C1"]
-            assert any(f"Awaiting approval ({APPROVAL_ID})" in text for text in thread_texts)
+            plain = (
+                "Approval requested. <@U0EXAMPLE2> has the card in a direct "
+                "message and will decide it; this thread resumes when they do."
+            )
+            assert any(plain in text for text in thread_texts)
+            assert not any("Awaiting approval (" in text for text in thread_texts)
             assert not [
                 event
                 for event, _route, _ in sink.events
