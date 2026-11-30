@@ -7775,7 +7775,8 @@ def test_pause_notice_keeps_resource_when_other_values_are_long() -> None:
     assert "Level: write" in what
     assert "Duration hours: 48" in what
     assert what.count("(") == what.count(")") == 1
-    assert "...." not in what and "\u2026)." not in what.replace("\u2026).", "")
+    assert what.endswith(")")
+    assert "...." not in what and "\u2026)." not in what
     assert len(_notice_sentences(what)) <= 2
 
 
