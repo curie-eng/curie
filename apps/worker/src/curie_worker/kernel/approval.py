@@ -1252,6 +1252,22 @@ async def _pause_for_approval(
     notice_summary = " ".join(display_summary.split())
     if card_in_thread:
         notice = constants._IN_THREAD_APPROVAL_NOTICE
+    elif slack_dm_pause_is_plain(
+        dm_target_set=dm_target is not None,
+        kind=handle.kind,
+        adapter=handle.adapter,
+        endpoint=handle.endpoint,
+        is_publication=is_publication,
+    ):
+        # Workspace Slack only. slack_dm_pause_is_plain reads the handle,
+        # because the card flag is false once a direct-message target is set
+        # and cannot see a relay or a CLI stub. The mention is the verified
+        # recipient on the creation receipt
+        # (CreatedApproval.delivery.recipient). It is display, not authority
+        # (ADR 0271 decision 8). Chosen here, before the card is posted.
+        notice = constants._SLACK_DM_APPROVAL_NOTICE.replace(
+            "{who}", _slack_dm_approver_words(created)
+        )
     elif is_publication:
         notice = (
             f"Awaiting approval ({created.id}): {notice_summary}\n"
@@ -1441,6 +1457,48 @@ async def _pause_for_approval(
             logger.warning("approval notification post failed for %s: %s", created.id, exc)
     logger.info("thread %s suspended awaiting approval %s", thread_key, created.id)
     return _ApprovalPause(created=True)
+
+
+def slack_dm_pause_is_plain(
+    *,
+    dm_target_set: bool,
+    kind: str,
+    adapter: str | None,
+    endpoint: str | None,
+    is_publication: bool,
+) -> bool:
+    """Whether this requester's pause notice is the two plain sentences.
+
+    The card flag is false once a direct-message target is set, because the
+    card adapter replaces curie-cluster-message. It cannot tell a relay or a
+    CLI stub from workspace Slack. The handle can. A relay adapter or a
+    per-turn reply endpoint keeps the marker. Email is not Slack, so it
+    keeps the marker too.
+    """
+
+    return (
+        dm_target_set
+        and kind == SLACK_KIND
+        and adapter != CLUSTER_MESSAGE_ADAPTER
+        and endpoint is None
+        and not is_publication
+    )
+
+
+def _slack_dm_approver_words(created: CreatedApproval) -> str:
+    """Who the Slack DM pause notice names. Display only, never authority.
+
+    The verified recipient is ``CreatedApproval.delivery.recipient``
+    (``ApprovalDmDeliveryV1``, ADR 0272). A missing delivery or an id that is
+    not a Slack user id stays the words "an approver" so the notice does not
+    invent a person or interpolate an untrusted string into a mention.
+    """
+
+    delivery = created.delivery
+    recipient = delivery.recipient if delivery is not None else ""
+    if constants._SLACK_USER_MENTION.fullmatch(recipient):
+        return f"<@{recipient}>"
+    return "an approver"
 
 
 def _approver_dm_failed(approval_id: str, step: str, reason: str) -> None:
