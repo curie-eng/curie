@@ -21,6 +21,7 @@ import ssl
 import subprocess
 import sys
 import tempfile
+import textwrap
 import threading
 import time
 import uuid
@@ -37,6 +38,7 @@ import one_ticket_run
 import one_ticket_scenario
 import scripted_lanes
 import scripted_scenario as scenario
+from kind_install import DOCKER_HUB_MIRROR_PATCH
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 FIXTURE = REPO_ROOT / "tools/factory-e2e/fixtures/unitconv"
@@ -1310,11 +1312,16 @@ class ScriptedRun:
         # can open localhost:<port> when the engine is another machine.
         registry_port, registry_ref = self.start_registry()
         config = self.workdir / "kind.yaml"
+        # The node's containerd does not read the host daemon's mirrors, so the
+        # chart's Docker Hub images (busybox for the AVX preflight hook, among
+        # others) need the same pull-through cache every CI kind cluster uses,
+        # or they hit Docker Hub's shared-IP rate limit.
         config.write_text(
             "kind: Cluster\napiVersion: kind.x-k8s.io/v1alpha4\n"
             "containerdConfigPatches:\n  - |\n"
             f'    [plugins."io.containerd.grpc.v1.cri".registry.mirrors."{registry_ref}"]\n'
             f'      endpoint = ["http://{self.registry}:5000"]\n'
+            + textwrap.indent(DOCKER_HUB_MIRROR_PATCH, "    ")
         )
         self.cluster_attempted = True
         self.command(
