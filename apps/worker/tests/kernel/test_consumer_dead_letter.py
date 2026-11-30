@@ -1923,6 +1923,47 @@ def test_turn_dead_lettered_after_its_owners_died_tells_the_person(make_harness)
     asyncio.run(go())
 
 
+def test_dead_lettered_turn_whose_owner_set_the_fence_may_have_acted(make_harness) -> None:
+    """#5989: a dropped turn whose last owner filed work is not told to resend.
+
+    The side-effect marker is the retry fence. An owner that flagged a side
+    effect before it died means the resend could repeat that work, so the
+    person gets the may-have-acted notice rather than "send it again".
+    """
+
+    async def go() -> None:
+        async with make_harness(max_delivery=3, reclaim_min_idle_ms=0) as h:
+            consumer = Consumer(
+                redis=h.async_redis,
+                kernel=h.kernel,
+                config=h.config,
+                leases=DeliveryLeaseStore(h.async_redis, h.config),
+                reminders=refuse_unconfigured_reminder,
+            )
+            await consumer.ensure_group()
+            filed = qevent("filed ticket", thread="tdl-fenced", event_id="fenced-turn")
+            entry_id = await h.async_redis.xadd(h.config.stream, to_stream_fields(filed))
+            fence = h.config.side_effect_key("fenced-turn")
+            await h.async_redis.set(fence, "1")
+            try:
+                await _deliver_to_owners_that_die(h, entry_id, owners=3)
+
+                await _reclaim_and_settle(consumer)
+
+                assert entry_id not in await _pending_ids(h)
+                updates = _updates_for(h, "tdl-fenced")
+                assert len(updates) == 1, updates
+                assert updates[0].splitlines()[0] == "curie-turn-failure: prior-side-effect"
+                assert failure_notice.plain_failure_text("prior-side-effect") == (
+                    failure_notice.MAY_HAVE_ACTED
+                )
+            finally:
+                await h.async_redis.delete(fence)
+                await h.async_redis.delete(_dead_stream(h.config))
+
+    asyncio.run(go())
+
+
 def test_dead_lettered_turn_with_a_delivered_answer_keeps_it(make_harness) -> None:
     """#5985: a turn that already settled terminally is never overwritten."""
 
