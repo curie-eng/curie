@@ -3684,15 +3684,17 @@ def test_slack_dm_pause_notice_follows_the_handle() -> None:
     publication, and a turn with no direct-message target do not.
     """
 
+    import inspect
+
     from curie_worker.kernel.approval import slack_dm_pause_is_plain
 
+    assert "card_rides_the_turn" not in inspect.signature(slack_dm_pause_is_plain).parameters
     assert (
         slack_dm_pause_is_plain(
             dm_target_set=True,
             kind="slack",
             adapter="curie-cluster-message",
             endpoint=None,
-            card_rides_the_turn=False,
             is_publication=False,
         )
         is False
@@ -3703,7 +3705,6 @@ def test_slack_dm_pause_notice_follows_the_handle() -> None:
             kind="slack",
             adapter=None,
             endpoint="http://cli.example.test:9",
-            card_rides_the_turn=False,
             is_publication=False,
         )
         is False
@@ -3714,7 +3715,6 @@ def test_slack_dm_pause_notice_follows_the_handle() -> None:
             kind="slack",
             adapter=None,
             endpoint=None,
-            card_rides_the_turn=False,
             is_publication=False,
         )
         is True
@@ -3725,7 +3725,6 @@ def test_slack_dm_pause_notice_follows_the_handle() -> None:
             kind="email",
             adapter="agentmail-sandbox",
             endpoint=None,
-            card_rides_the_turn=False,
             is_publication=False,
         )
         is False
@@ -3736,7 +3735,6 @@ def test_slack_dm_pause_notice_follows_the_handle() -> None:
             kind="slack",
             adapter=None,
             endpoint=None,
-            card_rides_the_turn=False,
             is_publication=False,
         )
         is False
@@ -3747,7 +3745,6 @@ def test_slack_dm_pause_notice_follows_the_handle() -> None:
             kind="slack",
             adapter=None,
             endpoint=None,
-            card_rides_the_turn=False,
             is_publication=True,
         )
         is False
@@ -3787,7 +3784,7 @@ def test_relay_and_cli_stub_on_approver_dm_keep_the_marker(
                 placeholder="123e4567-e89b-42d3-a456-426614174884",
                 adapter=adapter,
                 endpoint=endpoint,
-                event_id=f"ev-dm-marker-{adapter or 'cli'}",
+                event_id=f"ev-dm-marker-{adapter or 'stub'}",
             )
             notice = await _dm_notice(h, event, address="C1")
             assert creator.calls == 1
