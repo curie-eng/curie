@@ -96,9 +96,11 @@ in code now:
   additive (ACI patch 0.4.5). The worker uses `approval_display or approval_summary` for the
   Slack card, the awaiting-approval notice (`Awaiting approval (<id>): ...`, which is
   the full notice only where the card is not posted into the requester's own thread
-  and the requester is not a Slack conversation whose card went to an approver
-  direct message; the in-thread line points at the card, ADR-0179, and the Slack
-  DM line is two plain sentences naming the verified recipient), and the resolved card; `Approval.summary` stays the machine `summarize_tool_call` string so the
+  and the requester is not a workspace Slack conversation whose card went to an
+  approver direct message; a `curie-cluster-message` requester or one that names
+  a per-turn reply endpoint keeps the marker, as does email; the in-thread line
+  points at the card, ADR-0179, and the workspace Slack DM line is two plain
+  sentences naming the verified recipient), and the resolved card; `Approval.summary` stays the machine `summarize_tool_call` string so the
   `gate_kind IS NULL` prefix fallback and the audit record are unchanged. A gate without a
   template leaves `approval_display` unset, which is today's bytes.
 - **The lifecycle (landed, #244; pager advertisement narrowed, #1444).** A skill raises a

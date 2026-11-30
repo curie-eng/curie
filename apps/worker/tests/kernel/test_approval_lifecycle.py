@@ -2393,7 +2393,10 @@ class _FactoryBinding:
         return "acme-bot"
 
     async def identity_binding(
-        self, kind: str, adapter: str | None, address: str,
+        self,
+        kind: str,
+        adapter: str | None,
+        address: str,
     ) -> HttpIdentityBinding | None:
         """@spec HTTP-INVOCATION-EXECUTION-18: explicit local fixture classification."""
         agent_id = uuid.UUID("11111111-1111-4111-8111-111111114180")
@@ -2401,9 +2404,9 @@ class _FactoryBinding:
             tenant_id=uuid.UUID("00000000-0000-4000-8000-000000000001"),
             agent_id=agent_id,
             binding_id=uuid.uuid5(uuid.NAMESPACE_URL, repr((kind, adapter, address))),
-            binding_generation=1, http_identity_required=False,
+            binding_generation=1,
+            http_identity_required=False,
         )
-
 
     def _deployment(self) -> object:
         return SimpleNamespace(
@@ -2494,9 +2497,7 @@ class _FactoryWorkItems(AbsentRequesterContext):
             predecessor_claim_name=None,
         )
 
-    async def start(
-        self, request_id: uuid.UUID, *, context: FactoryContext, **_: object
-    ) -> object:
+    async def start(self, request_id: uuid.UUID, *, context: FactoryContext, **_: object) -> object:
         from datetime import timedelta
 
         from curie_worker.workitem_dispatch import WorkItemStartGrant
@@ -3646,6 +3647,180 @@ def test_slack_dm_requester_gets_a_plain_pause_notice(
     asyncio.run(go())
 
 
+_DM_DESCRIBED = (
+    "Approve apply grant. Duration hours: 48; Grantee: acme; Level: write; Resource: example"
+)
+
+
+def _dm_pause_script() -> list:
+    return [
+        Final(
+            text="Requesting sign-off",
+            status=AWAITING,
+            approval_summary=_DM_DESCRIBED,
+            approval_gate_kind="permission",
+            approval_granted_tool="apply_grant",
+            approval_granted_arguments=dict(_DM_GRANT_ARGUMENTS),
+            approval_route="managers",
+        )
+    ]
+
+
+async def _dm_notice(h: Any, event: QueuedTurn, *, address: str) -> str:
+    from .test_http_approval_pause import process, raw_payload
+
+    await process(h, event, raw=raw_payload(event))
+    thread = [text for posted, _ref, text in h.sink.updates if posted == address]
+    assert thread, h.sink.updates
+    return _notice_block(thread[-1])
+
+
+def test_slack_dm_pause_notice_follows_the_handle() -> None:
+    """The plain notice follows the reply handle, not the card flag.
+
+    The card flag is false in every case below, which is what a direct
+    message target produces. A relay adapter or a per-turn endpoint still
+    keeps the marker. Workspace Slack gets the plain notice. Email, a
+    publication, and a turn with no direct-message target do not.
+    """
+
+    from curie_worker.kernel.approval import slack_dm_pause_is_plain
+
+    assert (
+        slack_dm_pause_is_plain(
+            dm_target_set=True,
+            kind="slack",
+            adapter="curie-cluster-message",
+            endpoint=None,
+            card_rides_the_turn=False,
+            is_publication=False,
+        )
+        is False
+    )
+    assert (
+        slack_dm_pause_is_plain(
+            dm_target_set=True,
+            kind="slack",
+            adapter=None,
+            endpoint="http://cli.example.test:9",
+            card_rides_the_turn=False,
+            is_publication=False,
+        )
+        is False
+    )
+    assert (
+        slack_dm_pause_is_plain(
+            dm_target_set=True,
+            kind="slack",
+            adapter=None,
+            endpoint=None,
+            card_rides_the_turn=False,
+            is_publication=False,
+        )
+        is True
+    )
+    assert (
+        slack_dm_pause_is_plain(
+            dm_target_set=True,
+            kind="email",
+            adapter="agentmail-sandbox",
+            endpoint=None,
+            card_rides_the_turn=False,
+            is_publication=False,
+        )
+        is False
+    )
+    assert (
+        slack_dm_pause_is_plain(
+            dm_target_set=False,
+            kind="slack",
+            adapter=None,
+            endpoint=None,
+            card_rides_the_turn=False,
+            is_publication=False,
+        )
+        is False
+    )
+    assert (
+        slack_dm_pause_is_plain(
+            dm_target_set=True,
+            kind="slack",
+            adapter=None,
+            endpoint=None,
+            card_rides_the_turn=False,
+            is_publication=True,
+        )
+        is False
+    )
+
+
+@pytest.mark.parametrize(
+    ("adapter", "endpoint"),
+    [
+        ("curie-cluster-message", None),
+        (None, "http://cli.example.test:9"),
+    ],
+)
+def test_relay_and_cli_stub_on_approver_dm_keep_the_marker(
+    make_harness, adapter: str | None, endpoint: str | None
+) -> None:
+    """A relay or CLI stub whose card goes to an approver DM keeps the marker.
+
+    The card adapter strips curie-cluster-message, so card_rides_the_turn cannot
+    see this turn. The handle's adapter and its per-turn endpoint are the
+    readers that parse the approval id.
+    """
+
+    async def go() -> None:
+        from .test_http_identity_authority import Core
+
+        creator = _DmReceipt("U0EXAMPLE2")
+        async with make_harness(
+            binding=_dm_binding(),
+            identity_authority=Core(),
+            approvals=creator,
+            approval_pending_retention_enabled=True,
+        ) as h:
+            h.runner.default_script = _dm_pause_script()
+            event = _qevent(
+                "please approve",
+                placeholder="123e4567-e89b-42d3-a456-426614174884",
+                adapter=adapter,
+                endpoint=endpoint,
+                event_id=f"ev-dm-marker-{adapter or 'cli'}",
+            )
+            notice = await _dm_notice(h, event, address="C1")
+            assert creator.calls == 1
+            assert notice == _marker_notice(creator.created.id, _DM_DESCRIBED)
+
+    asyncio.run(go())
+
+
+def test_email_requester_on_approver_dm_keeps_the_marker(make_harness) -> None:
+    """An email requester whose card goes to an approver DM keeps the marker."""
+
+    async def go() -> None:
+        from .test_http_identity_authority import Core
+
+        binding = _dm_binding()
+        binding._by_route[("email", _MAIL_INBOX)] = binding.resolved
+        creator = _DmReceipt("U0EXAMPLE2")
+        async with make_harness(
+            binding=binding,
+            identity_authority=Core(),
+            approvals=creator,
+            approval_pending_retention_enabled=True,
+        ) as h:
+            h.runner.default_script = _dm_pause_script()
+            event = _email_qevent("please approve", thread="th-mail-dm")
+            notice = await _dm_notice(h, event, address=_MAIL_INBOX)
+            assert creator.calls == 1
+            assert notice == _marker_notice(creator.created.id, _DM_DESCRIBED)
+            assert notice.startswith("Awaiting approval (")
+
+    asyncio.run(go())
+
+
 def test_routed_channel_pause_notice_stays_the_marker(make_harness) -> None:
     """A card routed to another channel keeps the marker notice the CLI parses."""
 
@@ -3777,7 +3952,10 @@ class GrantBinding:
         return "test-agent" if event_id == self.grant_event_id else None
 
     async def identity_binding(
-        self, kind: str, adapter: str | None, address: str,
+        self,
+        kind: str,
+        adapter: str | None,
+        address: str,
     ) -> HttpIdentityBinding | None:
         """@spec HTTP-INVOCATION-EXECUTION-18: explicit local fixture classification."""
         agent_id = self.agent_id
@@ -3785,9 +3963,9 @@ class GrantBinding:
             tenant_id=uuid.UUID("00000000-0000-4000-8000-000000000001"),
             agent_id=agent_id,
             binding_id=uuid.uuid5(uuid.NAMESPACE_URL, repr((kind, adapter, address))),
-            binding_generation=1, http_identity_required=False,
+            binding_generation=1,
+            http_identity_required=False,
         )
-
 
     def __init__(self, *, grant_event_id: str, grant_tool: str, decision: str = "approved") -> None:
         self.grant_event_id = grant_event_id
@@ -4209,7 +4387,10 @@ class RoutedBinding:
         return "test-agent"
 
     async def identity_binding(
-        self, kind: str, adapter: str | None, address: str,
+        self,
+        kind: str,
+        adapter: str | None,
+        address: str,
     ) -> HttpIdentityBinding | None:
         """@spec HTTP-INVOCATION-EXECUTION-18: explicit local fixture classification."""
         agent_id = self.agent_id
@@ -4217,9 +4398,9 @@ class RoutedBinding:
             tenant_id=uuid.UUID("00000000-0000-4000-8000-000000000001"),
             agent_id=agent_id,
             binding_id=uuid.uuid5(uuid.NAMESPACE_URL, repr((kind, adapter, address))),
-            binding_generation=1, http_identity_required=False,
+            binding_generation=1,
+            http_identity_required=False,
         )
-
 
     def __init__(self, routes: dict | None) -> None:
         self.routes = routes
@@ -6345,7 +6526,10 @@ class _WorkspacelessBinding:
         return None
 
     async def identity_binding(
-        self, kind: str, adapter: str | None, address: str,
+        self,
+        kind: str,
+        adapter: str | None,
+        address: str,
     ) -> HttpIdentityBinding | None:
         """@spec HTTP-INVOCATION-EXECUTION-18: explicit local fixture classification."""
         agent_id = uuid.UUID("22222222-2222-4222-8222-222222222828")
@@ -6353,9 +6537,9 @@ class _WorkspacelessBinding:
             tenant_id=uuid.UUID("00000000-0000-4000-8000-000000000001"),
             agent_id=agent_id,
             binding_id=uuid.uuid5(uuid.NAMESPACE_URL, repr((kind, adapter, address))),
-            binding_generation=1, http_identity_required=False,
+            binding_generation=1,
+            http_identity_required=False,
         )
-
 
     def __init__(self, deployment_id: uuid.UUID) -> None:
         self.deployment_id = deployment_id
@@ -7422,8 +7606,9 @@ def test_approval_api_outage_retries_before_pausing_and_422_escalates(
 
 
 _DEADLINE_VECTORS = json.loads(
-    (Path(__file__).resolve().parents[4] / "tests/vectors/approval-route-deadlines.json")
-    .read_text()
+    (
+        Path(__file__).resolve().parents[4] / "tests/vectors/approval-route-deadlines.json"
+    ).read_text()
 )
 
 
