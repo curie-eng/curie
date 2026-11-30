@@ -177,7 +177,13 @@ def test_kind_setup_has_one_owned_recreate_and_preserves_foreign_clusters(
 @pytest.mark.parametrize(
     ("failures", "error", "status", "pulls"),
     [(0, "", 0, 1), (2, "502 Bad Gateway", 0, 3),
-     (3, "502 Bad Gateway", 1, 3), (3, "401 Unauthorized", 1, 1)],
+     (3, "502 Bad Gateway", 1, 3), (3, "401 Unauthorized", 1, 1),
+     # GHCR answered an old release image pull this way on upgrade shard s21.
+     (1, "received unexpected HTTP status: 500 Internal Server Error", 0, 2),
+     (2, "received unexpected HTTP status: 503 Service Unavailable", 0, 3),
+     (1, "received unexpected HTTP status: 504 Gateway Timeout", 0, 2),
+     (3, "manifest unknown", 1, 1),
+     (3, "toomanyrequests: 429 Too Many Requests", 1, 1)],
 )
 def test_image_pull_retries_only_bounded_gateway_failures(
     tmp_path: Path, failures: int, error: str, status: int, pulls: int
