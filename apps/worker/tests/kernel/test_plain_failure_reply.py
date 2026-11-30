@@ -15,7 +15,7 @@ from pathlib import Path
 
 import pytest
 from aci_protocol import ErrorEvent, Final, SessionStatus
-from channel_protocol.reply import ReplyAck, ReplyEvent, ReplyUpdate
+from channel_protocol.reply import ReplyAck, ReplyEvent, ReplyTarget, ReplyUpdate
 from curie_worker import failure_notice
 from curie_worker.reply_sink import CLUSTER_MESSAGE_ADAPTER, ReplySinkRouter, TargetRoute
 
@@ -61,6 +61,11 @@ def _router() -> tuple[ReplySinkRouter, _Recorder, _Recorder]:
     [
         pytest.param("budget-exceeded", failure_notice.TOO_LARGE, id="output-budget"),
         pytest.param("server-error", failure_notice.GENERIC, id="other-class"),
+        pytest.param(
+            "history-persistence-error",
+            failure_notice.MAY_HAVE_ACTED,
+            id="history-capacity-may-have-acted",
+        ),
     ],
 )
 def test_channel_person_gets_a_plain_sentence(
@@ -108,3 +113,33 @@ def test_cluster_message_relay_keeps_the_marked_record(make_harness) -> None:
         assert channel.last_text() is None
 
     asyncio.run(go())
+
+
+@pytest.mark.parametrize(
+    "failure_class",
+    [
+        pytest.param("runner-timeout-unconfirmed", id="unconfirmed-stop"),
+        pytest.param("requester-window", id="requester-window"),
+    ],
+)
+def test_worker_local_stop_that_may_have_acted_says_so(failure_class: str) -> None:
+    """#5988: a stop the worker classifies after the runner started must not say retry.
+
+    The runner cannot emit these classes itself, so the sink's rewrite is tested
+    directly on a marked record as the worker builds it.
+    """
+
+    record = ReplyUpdate(
+        version="1.0",
+        event="reply.update",
+        text=f"curie-turn-failure: {failure_class}\n\nevent_id=evt-stop. Flagging for a human.",
+        target=ReplyTarget(
+            kind="slack", address="C0EXAMPLE1", conversation_id="t-1", reply_ref=None
+        ),
+    )
+
+    shown = failure_notice.for_person(record)
+
+    assert shown.text == failure_notice.MAY_HAVE_ACTED
+    assert "evt-stop" not in shown.text
+    assert "curie-turn-failure" not in shown.text
