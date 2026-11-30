@@ -587,13 +587,17 @@ _IN_THREAD_APPROVAL_NOTICE = "Approval requested. See the card below."
 
 # Slack requester notice when the card goes to one approver's direct message.
 # Same rule as the in-thread line: chosen before the card is posted, never
-# rewritten, and worded so it stays true after the decision. ``{who}`` is a
-# Slack mention of the verified recipient, or the words "an approver".
-# ADR 0271 decision 8: this sentence supplies information, never authority.
+# rewritten, and worded so it stays true after the decision. ``{what}`` is the
+# request in the card's own words (``approval_wording``), shortened and with no
+# ids. ``{who}`` is a Slack mention of the verified recipient, or the words
+# "an approver". ADR 0271 decision 8: this supplies information, never authority.
 _SLACK_DM_APPROVAL_NOTICE = (
-    "Approval requested. {who} has the card in a direct message and will "
+    "Approval requested{what}. {who} has the card in a direct message and will "
     "decide it; this thread resumes when they do."
 )
+
+# The most characters of request details the pause notice carries.
+_PAUSE_NOTICE_DETAIL_LIMIT = 240
 
 # A Slack user id safe to wrap as ``<@...>``. Anything else is not a mention.
 _SLACK_USER_MENTION = re.compile(r"^[UW][A-Z0-9]{2,}$")

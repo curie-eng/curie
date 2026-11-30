@@ -1266,8 +1266,8 @@ async def _pause_for_approval(
         # (CreatedApproval.delivery.recipient). It is display, not authority
         # (ADR 0271 decision 8). Chosen here, before the card is posted.
         notice = constants._SLACK_DM_APPROVAL_NOTICE.replace(
-            "{who}", _slack_dm_approver_words(created)
-        )
+            "{what}", _pause_notice_what(display_summary)
+        ).replace("{who}", _slack_dm_approver_words(created))
     elif is_publication:
         notice = (
             f"Awaiting approval ({created.id}): {notice_summary}\n"
@@ -1483,6 +1483,32 @@ def slack_dm_pause_is_plain(
         and endpoint is None
         and not is_publication
     )
+
+
+def _pause_notice_what(display_summary: str) -> str:
+    """The request, in the card's own words, as a clause for the pause notice.
+
+    ``display_summary`` is what the approver's card shows, so the notice adds no
+    new interface. ``Approve <action>. Key: value; ...`` becomes
+    `` to <action> (Key: value; ...)``. Any other summary is bundle-authored
+    prose and follows a colon. Values that are nested JSON are dropped, and long
+    text is cut at a word boundary. Returns "" when nothing readable is left.
+    """
+
+    text = " ".join(display_summary.split())
+    head, _, details = text.partition(". ")
+    if head.startswith("Approve "):
+        action = head[len("Approve ") :].rstrip(".")
+        parts = [p for p in details.rstrip(".").split("; ") if not re.search(r"[{}\[\]]", p)]
+        body = "; ".join(parts)
+        text = f" to {action}" + (f" ({body})" if body else "")
+    elif text:
+        text = ": " + text.rstrip(".")
+    limit = constants._PAUSE_NOTICE_DETAIL_LIMIT
+    if len(text) > limit:
+        cut = text[:limit].rsplit(" ", 1)[0].rstrip(" ;,:(")
+        text = cut + ("..." if not text.startswith(" to ") or "(" not in cut else "...)")
+    return text
 
 
 def _slack_dm_approver_words(created: CreatedApproval) -> str:
