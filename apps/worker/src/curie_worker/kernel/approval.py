@@ -1259,20 +1259,17 @@ async def _pause_for_approval(
     notice_summary = " ".join(display_summary.split())
     if card_in_thread:
         notice = constants._IN_THREAD_APPROVAL_NOTICE
-    elif (
-        dm_target is not None
-        and handle.kind == SLACK_KIND
-        and handle.adapter != CLUSTER_MESSAGE_ADAPTER
-        and handle.endpoint is None
-        and not is_publication
+    elif slack_dm_pause_is_plain(
+        dm_target_set=dm_target is not None,
+        kind=handle.kind,
+        adapter=handle.adapter,
+        endpoint=handle.endpoint,
+        card_rides_the_turn=card_rides_the_turn,
+        is_publication=is_publication,
     ):
-        # ADR 0179 decision 2's precedent, for a workspace Slack requester
-        # only. binding_adapter_for_handle replaces the relay name, so
-        # card_rides_the_turn is false once a DM target is set and cannot
-        # see this turn. The handle itself is what the CLI and the relay
-        # parse: curie-cluster-message, or a per-turn endpoint (the CLI
-        # stub), keeps the marker below. The mention is the verified
-        # recipient on the creation receipt
+        # ADR 0179 decision 2's precedent, for the DM route only: a Slack
+        # requester does not get the marker the CLI and the relay parse.
+        # The mention is the verified recipient on the creation receipt
         # (CreatedApproval.delivery.recipient). It is display, not authority
         # (ADR 0271 decision 8). Chosen here, before the card is posted.
         notice = constants._SLACK_DM_APPROVAL_NOTICE.replace(
@@ -1467,6 +1464,25 @@ async def _pause_for_approval(
             logger.warning("approval notification post failed for %s: %s", created.id, exc)
     logger.info("thread %s suspended awaiting approval %s", thread_key, created.id)
     return _ApprovalPause(created=True)
+
+
+def slack_dm_pause_is_plain(
+    *,
+    dm_target_set: bool,
+    kind: str,
+    adapter: str | None,
+    endpoint: str | None,
+    card_rides_the_turn: bool,
+    is_publication: bool,
+) -> bool:
+    """Whether this requester's pause notice is the two plain sentences.
+
+    The card flag is the gate in this revision. The handle's adapter and
+    endpoint are arguments so the choice can change without a new signature.
+    """
+
+    del adapter, endpoint
+    return dm_target_set and kind == SLACK_KIND and not card_rides_the_turn and not is_publication
 
 
 def _slack_dm_approver_words(created: CreatedApproval) -> str:
