@@ -57,6 +57,17 @@ def presentation_text(text: str, tool: object) -> str:
 
 _MACHINE_PREFIX = "Tool call awaiting approval: "
 _DISPLAY_LIMIT = 2400
+# Top-level opaque metadata stays in stored, grant-bound arguments and out of
+# rendered approval details (ADR 0271 decision 8 for approval_ticket, plus
+# opaque tool request ids).
+_OPAQUE_ARGUMENT_KEYS = frozenset(
+    {
+        "approval_ticket",
+        "request_id",
+        "requestId",
+        "request-id",
+    }
+)
 
 
 def _value(value: Any) -> str:
@@ -73,9 +84,7 @@ def _value(value: Any) -> str:
 def describe_approval(tool: object, arguments: dict[str, Any] | None) -> str:
     """Render values without deriving approval authority from display wording."""
     text = f"Approve {action_label(tool)}."
-    # ADR 0271 decision 8: the top-level approval_ticket is opaque metadata. It
-    # stays in the stored, grant-bound arguments and out of the rendered details.
-    shown = {k: v for k, v in (arguments or {}).items() if k != "approval_ticket"}
+    shown = {k: v for k, v in (arguments or {}).items() if k not in _OPAQUE_ARGUMENT_KEYS}
     if shown:
         details = "; ".join(
             f"{action_label(key).capitalize()}: {_value(value)}"
