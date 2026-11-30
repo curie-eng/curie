@@ -1264,7 +1264,6 @@ async def _pause_for_approval(
         kind=handle.kind,
         adapter=handle.adapter,
         endpoint=handle.endpoint,
-        card_rides_the_turn=card_rides_the_turn,
         is_publication=is_publication,
     ):
         # Workspace Slack only. slack_dm_pause_is_plain reads the handle,
@@ -1473,7 +1472,6 @@ def slack_dm_pause_is_plain(
     kind: str,
     adapter: str | None,
     endpoint: str | None,
-    card_rides_the_turn: bool,
     is_publication: bool,
 ) -> bool:
     """Whether this requester's pause notice is the two plain sentences.
@@ -1482,11 +1480,9 @@ def slack_dm_pause_is_plain(
     card adapter replaces curie-cluster-message. It cannot tell a relay or a
     CLI stub from workspace Slack. The handle can. A relay adapter or a
     per-turn reply endpoint keeps the marker. Email is not Slack, so it
-    keeps the marker too. The card flag stays an argument and is not
-    consulted.
+    keeps the marker too.
     """
 
-    del card_rides_the_turn
     return (
         dm_target_set
         and kind == SLACK_KIND
