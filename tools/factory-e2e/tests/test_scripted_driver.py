@@ -16,6 +16,7 @@ import sqlite3
 import subprocess
 import threading
 import time
+import tomllib
 from pathlib import Path
 from subprocess import run as subprocess_run
 from typing import Any
@@ -26,6 +27,7 @@ import factory_e2e as fe
 import kind_images
 import pytest
 import scripted_kind as sk
+import yaml
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 
@@ -781,6 +783,38 @@ def test_registry_publishes_the_explicit_port_its_mirror_names(
     assert (host, container) == ("127.0.0.1", "5000")
     assert 0 < int(port) < 32768
     assert f'registry.mirrors."localhost:{port}"' in mirrors[0]
+
+
+def test_kind_node_pulls_docker_hub_through_the_mirror(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The chart's busybox AVX preflight hit Docker Hub's shared-IP limit."""
+
+    monkeypatch.setattr(sk, "REPO_ROOT", tmp_path)
+    monkeypatch.setattr(sk.ScriptedRun, "prerequisites", lambda _self: None)
+    configs: list[str] = []
+
+    def command(argv: tuple[str, ...], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+        if len(argv) == 2 and argv[1] == "--version":
+            return subprocess_run(argv, capture_output=True, text=True, check=False)
+        if argv[:3] == ("kind", "create", "cluster"):
+            configs.append(Path(argv[argv.index("--config") + 1]).read_text())
+            return subprocess.CompletedProcess(argv, 1, "", "stop after create")
+        return subprocess.CompletedProcess(argv, 0, "", "")
+
+    monkeypatch.setattr(sk.subprocess, "run", command)
+
+    assert sk.main(_replay_args(tmp_path)) == fe.EXIT_FAILED
+    (config,) = configs
+    document = yaml.safe_load(config)
+    patch = tomllib.loads("\n".join(document["containerdConfigPatches"]))
+    mirrors = patch["plugins"]["io.containerd.grpc.v1.cri"]["registry"]["mirrors"]
+    assert mirrors["docker.io"]["endpoint"] == [
+        "https://mirror.gcr.io",
+        "https://registry-1.docker.io",
+    ]
+    assert any(name.startswith("localhost:") for name in mirrors)
 
 
 def _recording_run(
