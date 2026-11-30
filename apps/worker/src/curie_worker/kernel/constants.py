@@ -579,6 +579,19 @@ _EXPIRY_RESUME_MARKER = "[approval expired]"
 # settles and nothing edits it again.
 _IN_THREAD_APPROVAL_NOTICE = "Approval requested. See the card below."
 
+# Slack requester notice when the card goes to one approver's direct message.
+# Same rule as the in-thread line: chosen before the card is posted, never
+# rewritten, and worded so it stays true after the decision. ``{who}`` is a
+# Slack mention of the verified recipient, or the words "an approver".
+# ADR 0271 decision 8: this sentence supplies information, never authority.
+_SLACK_DM_APPROVAL_NOTICE = (
+    "Approval requested. {who} has the card in a direct message and will "
+    "decide it; this thread resumes when they do."
+)
+
+# A Slack user id safe to wrap as ``<@...>``. Anything else is not a mention.
+_SLACK_USER_MENTION = re.compile(r"^[UW][A-Z0-9]{2,}$")
+
 # The only channel kind a POLICY-ROUTED approval RESOLUTION target may name
 # (#1460). The explicit kind is the future extension point, but accepting another
 # resolver now would bypass the verified Slack identity on which the API's
