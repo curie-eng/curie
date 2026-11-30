@@ -747,8 +747,10 @@ only "Approval requested. See the card below.", and the resumed answer is posted
 new message below the card, so the thread reads request, card, answer. When a Slack
 requester's card goes to one approver's direct message, and that turn is workspace
 Slack (its adapter is not `curie-cluster-message`, and it names no per-turn reply
-endpoint), that thread gets two plain sentences naming the approver by Slack mention,
-with no approval id. The mention is display only. Who may decide stays the verified
+endpoint), that thread gets two plain sentences. The first says what was requested in the
+card's own wording, for example "Approval requested to apply grant (Duration hours:
+48; Level: write)", shortened per value within about 240 characters, without nested JSON, UUIDs or id fields; the
+second names the approver by Slack mention. It carries no approval id. The mention is display only. Who may decide stays the verified
 recipient on the approval record
 ([ADR 0271](adr/0271-per-request-approver-sets-and-separation-of-duties.md) decision 8,
 [ADR 0272](adr/0272-approver-dm-delivery-uses-one-selected-recipient.md)). When the card

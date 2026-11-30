@@ -3558,6 +3558,15 @@ def _dm_binding() -> Any:
     return binding
 
 
+def _notice_sentences(notice: str) -> list[str]:
+    """Sentences as a reader counts them: a stop followed by space or the end."""
+
+    return [x for x in re.split(r"(?<=[.!?])(?:\s+|$)", notice) if x.strip()]
+
+
+_UUID_RE = r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}"
+
+
 @pytest.mark.parametrize(
     ("recipient", "who"),
     [
@@ -3626,14 +3635,14 @@ def test_slack_dm_requester_gets_a_plain_pause_notice(
             assert thread, h.sink.updates
             notice = _notice_block(thread[-1])
             expected = (
-                f"Approval requested. {who} has the card in a direct message and "
-                "will decide it; this thread resumes when they do."
+                "Approval requested to apply grant (Duration hours: 48; Grantee: acme; "
+                f"Level: write; Resource: example). {who} has the card in a direct "
+                "message and will decide it; this thread resumes when they do."
             )
             assert notice == expected
-            assert len(re.findall(r"[^.!?]+[.!?]", notice)) <= 2
+            assert len(_notice_sentences(notice)) <= 2
             assert re.search(r"[0-9a-f]{8}-", notice) is None
-            assert "Duration hours:" not in notice
-            assert not re.search(r"[A-Za-z ]+: [^;]+;", notice)
+            assert "{" not in notice and "approval_ticket" not in notice
             if who.startswith("<@"):
                 assert who in notice
             else:
@@ -7643,3 +7652,138 @@ def test_malformed_route_deadline_never_creates_approval(make_harness, value):
             assert h.sink.posts == []
 
     asyncio.run(go())
+
+
+@pytest.mark.parametrize(
+    ("display", "expected"),
+    [
+        (
+            "Approve apply grant. Duration hours: 48; Grantee: acme; Level: write",
+            " to apply grant (Duration hours: 48; Grantee: acme; Level: write)",
+        ),
+        ("Approve apply grant.", " to apply grant"),
+        (
+            'Approve apply grant. Level: write; Scope: {"repos": ["a", "b"]}',
+            " to apply grant (Level: write)",
+        ),
+        (
+            "Give write access to the acme repo for 48 hours.",
+            ": Give write access to the acme repo for 48 hours",
+        ),
+        ("", ""),
+    ],
+)
+def test_pause_notice_what_uses_the_card_wording(display: str, expected: str) -> None:
+    from curie_worker.kernel.approval import _pause_notice_what
+
+    assert _pause_notice_what(display) == expected
+
+
+def test_pause_notice_what_truncates_long_details() -> None:
+    from curie_worker.kernel import constants
+    from curie_worker.kernel.approval import _pause_notice_what
+
+    display = "Approve apply grant. " + "; ".join(f"Repo {i}: example-{i}" for i in range(80))
+    what = _pause_notice_what(display)
+    assert what.startswith(" to apply grant (")
+    assert what.endswith("\u2026)")
+    assert "...." not in what
+    assert len(what) <= constants._PAUSE_NOTICE_DETAIL_LIMIT + 20
+    assert "{" not in what
+
+
+def test_pause_notice_sentence_reads_in_two_sentences() -> None:
+    from curie_worker.kernel import constants
+    from curie_worker.kernel.approval import _pause_notice_what
+
+    notice = constants._SLACK_DM_APPROVAL_NOTICE.replace(
+        "{what}", _pause_notice_what("Approve apply grant. Level: write; Duration hours: 48")
+    ).replace("{who}", "<@U0EXAMPLE2>")
+    assert notice == (
+        "Approval requested to apply grant (Level: write; Duration hours: 48). "
+        "<@U0EXAMPLE2> has the card in a direct message and will decide it; "
+        "this thread resumes when they do."
+    )
+
+
+@pytest.mark.parametrize(
+    "display",
+    [
+        "Approve apply grant. Level: write; Duration hours: 48; Resource: example.com. Ask later!",
+        "Give write access to the acme repo for 48 hours. It ends on Friday. Ask before then?",
+        'Approve apply grant. Note: first. second? third; Scope: {"a": 1}',
+        "Approve apply grant. " + "; ".join(f"Repo {i}: example-{i}." for i in range(80)),
+    ],
+)
+def test_pause_notice_is_at_most_two_sentences(display: str) -> None:
+    from curie_worker.kernel import constants
+    from curie_worker.kernel.approval import _pause_notice_what
+
+    notice = constants._SLACK_DM_APPROVAL_NOTICE.replace(
+        "{what}", _pause_notice_what(display)
+    ).replace("{who}", "<@U0EXAMPLE2>")
+    assert len(_notice_sentences(notice)) <= 2, notice
+    assert "{" not in notice
+
+
+_A_UUID = "123e4567-e89b-42d3-a456-426614174884"
+
+
+def _full_notice(display: str) -> str:
+    from curie_worker.kernel import constants
+    from curie_worker.kernel.approval import _pause_notice_what
+
+    return constants._SLACK_DM_APPROVAL_NOTICE.replace(
+        "{what}", _pause_notice_what(display)
+    ).replace("{who}", "<@U0EXAMPLE2>")
+
+
+def test_pause_notice_counts_sentences_like_a_reader() -> None:
+    assert len(_notice_sentences("See example.com or v3.5 now. Then stop.")) == 2
+    assert len(_notice_sentences("One. Two. Three.")) == 3
+
+
+@pytest.mark.parametrize(
+    "display",
+    [
+        f"Approve apply grant. Grantee: acme; Reference: {_A_UUID}; Level: write",
+        "Approve apply grant. Level: write; Ticket id: acme-1; Account ID: 42; Resource: repo-a",
+        f"Give write access to repo-a for 48 hours under {_A_UUID}. It ends Friday.",
+    ],
+)
+def test_pause_notice_carries_no_id(display: str) -> None:
+    notice = _full_notice(display)
+    assert re.search(_UUID_RE, notice) is None, notice
+    assert "id:" not in notice.lower() and "Account" not in notice.replace("Account ID", "X")
+    assert len(_notice_sentences(notice)) <= 2
+
+
+def test_pause_notice_prose_truncates_cleanly() -> None:
+    notice = _full_notice("Give write access to " + "repo-name " * 60 + "now.")
+    assert "...." not in notice and "..)" not in notice
+    assert notice.count("\u2026") == 1
+    assert len(_notice_sentences(notice)) <= 2
+
+
+def test_pause_notice_keeps_resource_when_other_values_are_long() -> None:
+    display = (
+        "Approve apply grant. Duration hours: 48; Grantee: " + "g" * 400 + "; "
+        "Level: write; Reason: " + "because " * 80 + "; Resource: curie-eng/curie"
+    )
+    what = _full_notice(display)
+    assert "Resource: curie-eng/curie" in what
+    assert "Level: write" in what
+    assert "Duration hours: 48" in what
+    assert what.count("(") == what.count(")") == 1
+    assert "Resource: curie-eng/curie). <@U0EXAMPLE2> has the card" in what
+    assert "...." not in what and "\u2026)." not in what
+    assert len(_notice_sentences(what)) <= 2
+
+
+def test_pause_notice_unbalanced_action_name_and_long_token() -> None:
+    from curie_worker.kernel.approval import _pause_notice_what
+
+    what = _pause_notice_what("Approve apply (grant. Resource: " + "x" * 500)
+    assert what.count("(") == what.count(")") == 1
+    assert "Resource: x" in what
+    assert what.endswith("\u2026)")
