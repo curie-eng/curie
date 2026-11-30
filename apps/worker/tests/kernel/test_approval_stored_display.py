@@ -311,3 +311,69 @@ def test_selected_identity_creation_renders_the_receipts_stored_values(make_harn
             assert_stored_only(message.text, message.interaction.prompt, summary)
 
     asyncio.run(go())
+
+
+def test_v2_stored_values_hide_request_id_while_keeping_grant_arguments(make_harness: Any) -> None:
+    """Opaque top-level request_id stays out of card, notice, notification and settlement."""
+    require_stored_fields()
+    request_id = "11111111-1111-4111-8111-111111111111"
+    stored_with_id = {
+        "account_id": "acct-example-1",
+        "approval_ticket": TICKET,
+        "duration": "24 hours",
+        "grantee": "alice@example.com",
+        "level": "read",
+        "request_id": request_id,
+    }
+    expected = (
+        "Approve execute approved. Account id: acct-example-1; Duration: 24 hours; "
+        "Grantee: alice@example.com; Level: read"
+    )
+    assert describe_approval(TOOL, stored_with_id) == expected
+
+    async def go() -> None:
+        approvals = StoredApprovals(stored_with_id)
+        binding = RoutedBinding(_split_approval_routes())
+        model_args = {**MODEL_ARGUMENTS, "request_id": request_id}
+        async with make_harness(approvals=approvals, binding=binding) as h:
+            script = awaiting(BUNDLE_DISPLAY)
+            script[-1] = script[-1].model_copy(
+                update={
+                    "approval_summary": "Tool call awaiting approval: "
+                    + TOOL
+                    + " "
+                    + json.dumps(model_args),
+                    "approval_granted_arguments": dict(model_args),
+                }
+            )
+            h.runner.default_script = script
+            await h.kernel.process_event(turn("please execute", "th-stored-request-id"))
+
+            assert approvals.requests[0].granted_arguments == model_args
+            _, message = card(h)
+            assert message.text == expected
+            assert message.interaction.prompt == expected
+            notice = pending_notice(h, "appr-1")
+            assert f"Awaiting approval (appr-1): {expected}\n" in notice
+            notifications = [
+                msg.text for _, msg, *_ in h.sink.posts if msg.interaction is None
+            ]
+            assert len(notifications) == 1
+            assert f"Approval appr-1 requires review: {expected}." in notifications[0]
+            summary = await remembered(h, "appr-1")
+            assert summary == expected
+            rendered = (
+                message.text,
+                message.interaction.prompt,
+                notice,
+                notifications[0],
+                summary,
+            )
+            for text in rendered:
+                assert request_id not in text
+                assert "Request id" not in text and "request_id" not in text
+                assert TICKET not in text and "approval_ticket" not in text
+            assert stored_with_id["request_id"] == request_id
+            assert stored_with_id["approval_ticket"] == TICKET
+
+    asyncio.run(go())

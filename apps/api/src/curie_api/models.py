@@ -697,7 +697,7 @@ class Approval(Base):
         """Computed presentation; grants still bind to the stored exact fields.
 
         A dynamic row describes its stored grant, never its summary text
-        (ADR 0271 decision 8); the describer leaves out the opaque ticket.
+        (ADR 0271 decision 8); the describer leaves out opaque metadata.
         """
         if self.selection_mode == "dynamic":
             return describe_approval(self.granted_tool, self.granted_arguments)
