@@ -385,8 +385,8 @@ def test_selected_dm_pause_posts_one_card_to_the_recipient_and_registers_the_ack
             # not the marker the CLI parses, and no card.
             thread_texts = [text for address, _ref, text in sink.updates if address == "C1"]
             plain = (
-                "Approval requested to the synthetic operation. <@U0EXAMPLE2> has the card in a direct "
-                "message and will decide it; this thread resumes when they do."
+                "Approval requested to the synthetic operation. <@U0EXAMPLE2> has the card "
+                "in a direct message and will decide it; this thread resumes when they do."
             )
             assert any(plain in text for text in thread_texts)
             assert not any("Awaiting approval (" in text for text in thread_texts)
