@@ -749,7 +749,7 @@ requester's card goes to one approver's direct message, and that turn is workspa
 Slack (its adapter is not `curie-cluster-message`, and it names no per-turn reply
 endpoint), that thread gets two plain sentences. The first says what was requested in the
 card's own wording, for example "Approval requested to apply grant (Duration hours:
-48; Level: write)", shortened at about 240 characters and without nested JSON; the
+48; Level: write)", shortened per value within about 240 characters, without nested JSON, UUIDs or id fields; the
 second names the approver by Slack mention. It carries no approval id. The mention is display only. Who may decide stays the verified
 recipient on the approval record
 ([ADR 0271](adr/0271-per-request-approver-sets-and-separation-of-duties.md) decision 8,

@@ -1485,33 +1485,69 @@ def slack_dm_pause_is_plain(
     )
 
 
+_UUID_TOKEN = re.compile(
+    r"\b[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\b"
+)
+_ID_KEY_WORDS = frozenset({"id", "ids", "uuid", "uuids"})
+
+
+def _clip(text: str, limit: int) -> str:
+    """Cut at a word boundary, or inside one long token, ending in one ellipsis."""
+
+    if len(text) <= limit:
+        return text
+    room = max(limit - 1, 1)
+    cut = text[:room].rsplit(" ", 1)[0] if " " in text[:room] else text[:room]
+    return cut.rstrip(" ;,:(.!?") + "\u2026"
+
+
 def _pause_notice_what(display_summary: str) -> str:
     """The request, in the card's own words, as a clause for the pause notice.
 
     ``display_summary`` is what the approver's card shows, so the notice adds no
     new interface. ``Approve <action>. Key: value; ...`` becomes
     `` to <action> (Key: value; ...)``. Any other summary is bundle-authored
-    prose and follows a colon. Values that are nested JSON are dropped, and long
-    text is cut at a word boundary. Returns "" when nothing readable is left.
+    prose and follows a colon. The clause never carries a UUID, a field whose
+    name ends in "id", or nested JSON; each value is shortened on its own so
+    every field that fits survives, and the clause adds no sentence of its own.
+    Returns "" when nothing readable is left.
     """
 
-    text = " ".join(display_summary.split())
+    limit = constants._PAUSE_NOTICE_DETAIL_LIMIT
+    text = " ".join(_UUID_TOKEN.sub("", display_summary).split())
     head, _, details = text.partition(". ")
     if head.startswith("Approve "):
-        action = head[len("Approve ") :].rstrip(".")
-        parts = [p for p in details.rstrip(".").split("; ") if not re.search(r"[{}\[\]]", p)]
-        body = "; ".join(parts)
-        text = f" to {action}" + (f" ({body})" if body else "")
+        action = _clip(re.sub(r"[()]", "", head[len("Approve ") :]).rstrip("."), 60)
+        fields: list[tuple[str, str]] = []
+        for part in details.rstrip(".").split("; "):
+            key, sep, value = part.partition(": ")
+            if not sep or re.search(r"[{}\[\]]", part):
+                continue
+            if key.split()[-1:] and key.split()[-1].lower() in _ID_KEY_WORDS:
+                continue
+            value = value.strip()
+            if value:
+                fields.append((key.strip(), value))
+        if not fields:
+            return f" to {action}"
+        # Shorten each value to its share of the room so no field is lost.
+        share = max((limit - len(action)) // len(fields) - 12, 12)
+        kept: list[str] = []
+        used = len(action)
+        for key, value in fields:
+            piece = f"{key}: {_clip(value, max(share - len(key), 8))}"
+            if used + len(piece) + 2 > limit:
+                kept.append("\u2026")
+                break
+            kept.append(piece)
+            used += len(piece) + 2
+        text = f" to {action} ({'; '.join(kept)})"
     elif text:
         # Bundle-authored prose: keep its first sentence only.
-        text = ": " + re.split(r"(?<=[.!?])\s", text, maxsplit=1)[0].rstrip(".!?")
+        first = re.split(r"(?<=[.!?])\s", text, maxsplit=1)[0].rstrip(".!?")
+        text = ": " + _clip(first, limit)
     # The notice is two sentences in all, so the request adds none of its own.
-    text = re.sub(r"[.!?]+(?=\s|$)", "", text)
-    limit = constants._PAUSE_NOTICE_DETAIL_LIMIT
-    if len(text) > limit:
-        cut = text[:limit].rsplit(" ", 1)[0].rstrip(" ;,:(")
-        text = cut + ("..." if not text.startswith(" to ") or "(" not in cut else "...)")
-    return text
+    return re.sub(r"[.!?]+(?=[\s)]|$)", "", text)
 
 
 def _slack_dm_approver_words(created: CreatedApproval) -> str:
