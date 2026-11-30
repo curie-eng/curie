@@ -3646,6 +3646,101 @@ def test_slack_dm_requester_gets_a_plain_pause_notice(
     asyncio.run(go())
 
 
+_DM_DESCRIBED = (
+    "Approve apply grant. Duration hours: 48; Grantee: acme; Level: write; Resource: example"
+)
+
+
+def _dm_pause_script() -> list:
+    return [
+        Final(
+            text="Requesting sign-off",
+            status=AWAITING,
+            approval_summary=_DM_DESCRIBED,
+            approval_gate_kind="permission",
+            approval_granted_tool="apply_grant",
+            approval_granted_arguments=dict(_DM_GRANT_ARGUMENTS),
+            approval_route="managers",
+        )
+    ]
+
+
+async def _dm_notice(h: Any, event: QueuedTurn, *, address: str) -> str:
+    from .test_http_approval_pause import process, raw_payload
+
+    await process(h, event, raw=raw_payload(event))
+    thread = [text for posted, _ref, text in h.sink.updates if posted == address]
+    assert thread, h.sink.updates
+    return _notice_block(thread[-1])
+
+
+@pytest.mark.parametrize(
+    ("adapter", "endpoint"),
+    [
+        ("curie-cluster-message", None),
+        (None, "http://cli.example.test:9"),
+    ],
+)
+def test_relay_and_cli_stub_on_approver_dm_keep_the_marker(
+    make_harness, adapter: str | None, endpoint: str | None
+) -> None:
+    """A relay or CLI stub whose card goes to an approver DM keeps the marker.
+
+    The card adapter strips curie-cluster-message, so card_rides_the_turn cannot
+    see this turn. The handle's adapter and its per-turn endpoint are the
+    readers that parse the approval id.
+    """
+
+    async def go() -> None:
+        from .test_http_identity_authority import Core
+
+        creator = _DmReceipt("U0EXAMPLE2")
+        async with make_harness(
+            binding=_dm_binding(),
+            identity_authority=Core(),
+            approvals=creator,
+            approval_pending_retention_enabled=True,
+        ) as h:
+            h.runner.default_script = _dm_pause_script()
+            event = _qevent(
+                "please approve",
+                placeholder="123e4567-e89b-42d3-a456-426614174884",
+                adapter=adapter,
+                endpoint=endpoint,
+                event_id="ev-dm-marker-handle",
+            )
+            notice = await _dm_notice(h, event, address="C1")
+            assert creator.calls == 1
+            assert notice == _marker_notice(creator.created.id, _DM_DESCRIBED)
+
+    asyncio.run(go())
+
+
+def test_email_requester_on_approver_dm_keeps_the_marker(make_harness) -> None:
+    """An email requester whose card goes to an approver DM keeps the marker."""
+
+    async def go() -> None:
+        from .test_http_identity_authority import Core
+
+        binding = _dm_binding()
+        binding._by_route[("email", _MAIL_INBOX)] = binding.resolved
+        creator = _DmReceipt("U0EXAMPLE2")
+        async with make_harness(
+            binding=binding,
+            identity_authority=Core(),
+            approvals=creator,
+            approval_pending_retention_enabled=True,
+        ) as h:
+            h.runner.default_script = _dm_pause_script()
+            event = _email_qevent("please approve", thread="th-mail-dm")
+            notice = await _dm_notice(h, event, address=_MAIL_INBOX)
+            assert creator.calls == 1
+            assert notice == _marker_notice(creator.created.id, _DM_DESCRIBED)
+            assert notice.startswith("Awaiting approval (")
+
+    asyncio.run(go())
+
+
 def test_routed_channel_pause_notice_stays_the_marker(make_harness) -> None:
     """A card routed to another channel keeps the marker notice the CLI parses."""
 

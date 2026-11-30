@@ -1255,12 +1255,17 @@ async def _pause_for_approval(
     elif (
         dm_target is not None
         and handle.kind == SLACK_KIND
-        and not card_rides_the_turn
+        and handle.adapter != CLUSTER_MESSAGE_ADAPTER
+        and handle.endpoint is None
         and not is_publication
     ):
-        # ADR 0179 decision 2's precedent, for the DM route only: a Slack
-        # requester does not get the marker the CLI and the relay parse.
-        # The mention is the verified recipient on the creation receipt
+        # ADR 0179 decision 2's precedent, for a workspace Slack requester
+        # only. binding_adapter_for_handle replaces the relay name, so
+        # card_rides_the_turn is false once a DM target is set and cannot
+        # see this turn. The handle itself is what the CLI and the relay
+        # parse: curie-cluster-message, or a per-turn endpoint (the CLI
+        # stub), keeps the marker below. The mention is the verified
+        # recipient on the creation receipt
         # (CreatedApproval.delivery.recipient). It is display, not authority
         # (ADR 0271 decision 8). Chosen here, before the card is posted.
         notice = constants._SLACK_DM_APPROVAL_NOTICE.replace(
