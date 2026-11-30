@@ -370,8 +370,8 @@ from `apps/api/src/curie_api/approval_selection.py`:
    `separation_requester_excluded`, `separation_exemption_unavailable` (the 503 case).
 
 A dynamic approval's card, the pending notice and the API's `display_summary` describe the
-tool and arguments the platform stored at creation, with the `approval_ticket` left out of
-the preview. A bundle's gate summary or the model's wording never replaces them. When an
+tool and arguments the platform stored at creation, with opaque metadata (`approval_ticket`
+and top-level request ids) left out of the preview. A bundle's gate summary or the model's wording never replaces them. When an
 approved call runs, the connector proxy spends its grant once and passes the grant id to
 the connector as `X-Curie-Grant-Verified`, so a connector can refuse an execution call that
 was not approved.
