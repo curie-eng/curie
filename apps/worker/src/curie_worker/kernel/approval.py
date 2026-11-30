@@ -1267,9 +1267,10 @@ async def _pause_for_approval(
         card_rides_the_turn=card_rides_the_turn,
         is_publication=is_publication,
     ):
-        # ADR 0179 decision 2's precedent, for the DM route only: a Slack
-        # requester does not get the marker the CLI and the relay parse.
-        # The mention is the verified recipient on the creation receipt
+        # Workspace Slack only. slack_dm_pause_is_plain reads the handle,
+        # because the card flag is false once a direct-message target is set
+        # and cannot see a relay or a CLI stub. The mention is the verified
+        # recipient on the creation receipt
         # (CreatedApproval.delivery.recipient). It is display, not authority
         # (ADR 0271 decision 8). Chosen here, before the card is posted.
         notice = constants._SLACK_DM_APPROVAL_NOTICE.replace(
@@ -1477,12 +1478,22 @@ def slack_dm_pause_is_plain(
 ) -> bool:
     """Whether this requester's pause notice is the two plain sentences.
 
-    The card flag is the gate in this revision. The handle's adapter and
-    endpoint are arguments so the choice can change without a new signature.
+    The card flag is false once a direct-message target is set, because the
+    card adapter replaces curie-cluster-message. It cannot tell a relay or a
+    CLI stub from workspace Slack. The handle can. A relay adapter or a
+    per-turn reply endpoint keeps the marker. Email is not Slack, so it
+    keeps the marker too. The card flag stays an argument and is not
+    consulted.
     """
 
-    del adapter, endpoint
-    return dm_target_set and kind == SLACK_KIND and not card_rides_the_turn and not is_publication
+    del card_rides_the_turn
+    return (
+        dm_target_set
+        and kind == SLACK_KIND
+        and adapter != CLUSTER_MESSAGE_ADAPTER
+        and endpoint is None
+        and not is_publication
+    )
 
 
 def _slack_dm_approver_words(created: CreatedApproval) -> str:
