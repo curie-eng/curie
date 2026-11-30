@@ -1503,7 +1503,10 @@ def _pause_notice_what(display_summary: str) -> str:
         body = "; ".join(parts)
         text = f" to {action}" + (f" ({body})" if body else "")
     elif text:
-        text = ": " + text.rstrip(".")
+        # Bundle-authored prose: keep its first sentence only.
+        text = ": " + re.split(r"(?<=[.!?])\s", text, maxsplit=1)[0].rstrip(".!?")
+    # The notice is two sentences in all, so the request adds none of its own.
+    text = re.sub(r"[.!?]+(?=\s|$)", "", text)
     limit = constants._PAUSE_NOTICE_DETAIL_LIMIT
     if len(text) > limit:
         cut = text[:limit].rsplit(" ", 1)[0].rstrip(" ;,:(")

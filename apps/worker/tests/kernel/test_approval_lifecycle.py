@@ -7694,3 +7694,24 @@ def test_pause_notice_sentence_reads_in_two_sentences() -> None:
         "<@U0EXAMPLE2> has the card in a direct message and will decide it; "
         "this thread resumes when they do."
     )
+
+
+@pytest.mark.parametrize(
+    "display",
+    [
+        "Approve apply grant. Level: write; Duration hours: 48; Resource: example.com. Ask later!",
+        "Give write access to the acme repo for 48 hours. It ends on Friday. Ask before then?",
+        'Approve apply grant. Note: first. second? third; Scope: {"a": 1}',
+        "Approve apply grant. " + "; ".join(f"Repo {i}: example-{i}." for i in range(80)),
+    ],
+)
+def test_pause_notice_is_at_most_two_sentences(display: str) -> None:
+    from curie_worker.kernel import constants
+    from curie_worker.kernel.approval import _pause_notice_what
+
+    notice = constants._SLACK_DM_APPROVAL_NOTICE.replace(
+        "{what}", _pause_notice_what(display)
+    ).replace("{who}", "<@U0EXAMPLE2>")
+    sentences = [x for x in re.split(r"(?<=[.!?])(?:\s+|$)", notice) if x.strip()]
+    assert len(sentences) <= 2, sentences
+    assert "{" not in notice
