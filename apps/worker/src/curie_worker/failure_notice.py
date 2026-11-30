@@ -63,14 +63,19 @@ PLAIN_FAILURE_REPLIES = (
     LOST,
 )
 
+# Classes whose turn may already have acted. The runner ran, and a stop was
+# either unconfirmed or ended by a window or a persistence cap, so a plain
+# "Please try again" would invite a second run of work that may have finished
+# (#5988 dropped this for three of them). A turn the kernel proved had no side
+# effects keeps the plain retry sentence.
 _BY_CLASS = {
     "budget-exceeded": TOO_LARGE,
     "max-turns": TOO_LARGE,
-    "history-persistence-error": TOO_LARGE,
+    "history-persistence-error": MAY_HAVE_ACTED,
     "delivery-deadline": TOO_LONG,
     "runner-timeout": TOO_LONG,
-    "runner-timeout-unconfirmed": TOO_LONG,
-    "requester-window": TOO_LONG,
+    "runner-timeout-unconfirmed": MAY_HAVE_ACTED,
+    "requester-window": MAY_HAVE_ACTED,
     "prior-side-effect": MAY_HAVE_ACTED,
     "tool-access-violation": NOT_ALLOWED,
     "delivery-exhausted": LOST,

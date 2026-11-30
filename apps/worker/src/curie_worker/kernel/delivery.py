@@ -609,8 +609,25 @@ async def notify_delivery_exhausted(self: Kernel, qevent: QueuedTurn) -> None:
         return
     if already_terminal or await self._steering_may_have_admitted(event_id):
         return
+    # The retry fence decides what the person is told (#5989). A dead owner that
+    # set the side-effect marker may have filed work before it died, so a resend
+    # could repeat it: that is the may-have-acted notice. An unreadable marker
+    # fails closed to the same notice.
+    try:
+        fenced = await self._markers.saw_side_effect(event_id)
+    except asyncio.CancelledError:
+        raise
+    except Exception:  # noqa: BLE001 - broad catch kept at a failure boundary
+        logger.warning(
+            "side-effect fence unreadable for event %s; telling the person the "
+            "earlier attempt may have acted",
+            event_id,
+            exc_info=True,
+        )
+        fenced = True
+    failure_class = "prior-side-effect" if fenced else constants.DELIVERY_EXHAUSTED_FAILURE_CLASS
     text = failures.turn_failure_reply(
-        constants.DELIVERY_EXHAUSTED_FAILURE_CLASS,
+        failure_class,
         f"The turn was dropped after {self._config.max_delivery} deliveries "
         f"without a result. event_id={event_id}.",
     )
