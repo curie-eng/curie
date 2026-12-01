@@ -7758,6 +7758,18 @@ def test_pause_notice_carries_no_id(display: str) -> None:
     assert len(_notice_sentences(notice)) <= 2
 
 
+@pytest.mark.parametrize("reference", [_A_UUID, f" {_A_UUID} ", ""])
+def test_pause_notice_omits_empty_or_elided_reference(reference: str) -> None:
+    from curie_worker.approval_wording import describe_approval
+
+    display = describe_approval("apply_grant", {"level": "write", "reference": reference})
+    assert _full_notice(display) == (
+        'Approval requested to apply grant (Level: "write"). '
+        "<@U0EXAMPLE2> has the card in a direct message and will decide it; "
+        "this thread resumes when they do."
+    )
+
+
 def test_pause_notice_prose_truncates_cleanly() -> None:
     notice = _full_notice("Give write access to " + "repo-name " * 60 + "now.")
     assert "...." not in notice and "..)" not in notice
