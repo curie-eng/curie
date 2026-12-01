@@ -9,13 +9,15 @@ from curie_api import approval_principal
 from curie_api.approval_auth import CONSOLE_SESSION_COOKIE
 from curie_api.config import get_settings
 from curie_api.crud import approvals, console
+from curie_api.identity.http_approval_answer import approved_resume_authority
 from curie_api.models import Agent, Principal
+from fastapi import HTTPException
 from role_policy_support import run
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from apps.api.tests.test_http_approval_answers import answer, resolve
 from apps.api.tests.test_http_approval_creation import creation_case as creation_case
-from apps.api.tests.test_http_approval_creation import post, rows
+from apps.api.tests.test_http_approval_creation import opened, post, rows
 from apps.api.tests.test_http_approval_legacy_writers import operator_headers
 from apps.api.tests.test_http_invocation_membership import synthetic_provider as synthetic_provider
 
@@ -195,3 +197,57 @@ def test_listed_requester_does_not_bypass_separation(creation_case: SimpleNamesp
     assert refusals[0]["principal_kind"] == "operator"
     assert refusals[0]["actor"] == requester
     assert refusals[0]["reason"] == denied.json()["detail"]
+
+
+
+def test_listed_resume_publication_preserves_disabled_requester(
+    creation_case: SimpleNamespace, valkey: redis.Redis, runs_stream: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    case = creation_case
+    monkeypatch.setenv("CURIE_CONNECTOR_PROOF_ISSUER", INSTALLATION_ISSUER)
+    get_settings.cache_clear()
+    before = {entry_id for entry_id, _ in valkey.xrange(runs_stream)}
+    try:
+        configure(case, {"users": [OPERATOR]})
+        created = post(case)
+        assert created.status_code == 201, created.text
+        approval_id = created.json()["id"]
+        resolved = case.client.post(
+            f"/approvals/{approval_id}/resolve", json={"decision": "approved"},
+            headers=operator_headers(),
+        )
+        assert resolved.status_code == 200, resolved.text
+        _, _, saved = opened(case, rows(case.request["approval"]["dedupe_key"])[0])
+        principal_id = UUID(saved.principal.principal_id)
+
+        async def disable(factory: async_sessionmaker[AsyncSession]) -> None:
+            async with factory() as session, session.begin():
+                person = await session.get(Principal, principal_id)
+                assert person is not None
+                person.status = "disabled"
+
+        run(disable)
+
+        async def publish() -> tuple[int, str] | None:
+            state = case.client.app.state
+            try:
+                async with approved_resume_authority(state)(saved):
+                    return None
+            except HTTPException as error:
+                return error.status_code, str(error.detail)
+
+        assert case.client.portal is not None
+        assert case.client.portal.call(publish) == (503, "authority_unavailable")
+
+        async def check(factory: async_sessionmaker[AsyncSession]) -> None:
+            async with factory() as session:
+                person = await session.get(Principal, principal_id)
+                assert person is not None and person.status == "disabled"
+
+        run(check)
+    finally:
+        for entry_id, _ in valkey.xrange(runs_stream):
+            if entry_id not in before:
+                valkey.xdel(runs_stream, entry_id)
+        get_settings.cache_clear()

@@ -815,7 +815,7 @@ class _Composition:
             )
             current_facts[subject.role] = observed
         await self._judge_selection(session, current_facts)
-        if self.row.proof_request is not None:
+        if self.row.proof_request is not None and "invocation" in current_facts:
             actor = connector_requester(
                 self.saved, resolved_identity(current_facts["invocation"]),
                 human=self.applications["invocation"].principal_id is not None,
@@ -1113,11 +1113,14 @@ async def answer_listed_http_approval(
 
 @asynccontextmanager
 async def _listed_resume(
-    request: Request, runtime: HttpInvocationRuntime, saved: wire.ApprovalContextV1,
+    request: Request, runtime: HttpInvocationRuntime, saved: wire.ApprovalContextV1, *,
+    preserve_inactive: bool,
 ) -> AsyncIterator[ApprovedResumeCurrent]:
     original = original_approval_invocation(saved)
     require_linked = original.canonical is not None
-    async with current_http_approval_caller(request, original) as caller:
+    async with current_http_approval_caller(
+        request, original, preserve_inactive=preserve_inactive,
+    ) as caller:
         if require_linked:
             caller.require_original_requester()
         session = caller.session
@@ -1551,7 +1554,9 @@ def approved_resume_current(
             _unavailable()
         request = cast(Request, SimpleNamespace(app=SimpleNamespace(state=state)))
         if saved.decision_actor is not None:
-            async with _listed_resume(request, runtime, saved) as current:
+            async with _listed_resume(
+                request, runtime, saved, preserve_inactive=preserve_inactive,
+            ) as current:
                 yield current
             return
         factory, valkey = state.sessionmaker, state.valkey

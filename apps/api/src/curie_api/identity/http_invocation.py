@@ -1119,6 +1119,7 @@ async def current_source_authority(
     request: Request, *, runtime: HttpInvocationRuntime, client: HttpIdentityClient,
     registration: AnyReceiverRegistration, source: AuthenticatedSource,
     intent_digest: str = "", original: codec.InvocationContextV1 | None = None,
+    preserve_inactive: bool = False,
 ) -> AsyncIterator[CurrentHttpInvocation]:
     """One caller's lookup/application/reader owner, purpose and role invocation.
 
@@ -1162,6 +1163,11 @@ async def current_source_authority(
                         if current != captured:
                             raise _StaleCapture
                         source_facts(observation.response_bytes, lookup, credential)
+                        if preserve_inactive and original is not None and original.principal:
+                            await principal_authority.guarded_principal(
+                                writer, tenant_id=uuid.UUID(registration.tenant_id),
+                                principal_id=uuid.UUID(original.principal.principal_id),
+                            )
                         application = await principal_authority.apply_http_principal(
                             writer, capture=captured.authority, request=lookup,
                             response_bytes=observation.response_bytes,
@@ -1518,7 +1524,7 @@ async def current_turn_answer(
 
 @asynccontextmanager
 async def current_http_approval_caller(
-    request: Request, context: codec.InvocationContextV1,
+    request: Request, context: codec.InvocationContextV1, *, preserve_inactive: bool = False,
 ) -> AsyncIterator[CurrentHttpInvocation]:
     """Read-only preparation for the separate insert owner.
 
@@ -1531,7 +1537,7 @@ async def current_http_approval_caller(
     registration, source = turn_invocation_source(runtime, context)
     async with current_source_authority(
         request, runtime=runtime, client=client, registration=registration,
-        source=source, original=context,
+        source=source, original=context, preserve_inactive=preserve_inactive,
     ) as caller:
         yield caller
 
