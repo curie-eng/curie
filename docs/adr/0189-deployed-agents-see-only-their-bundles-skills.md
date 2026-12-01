@@ -7,6 +7,12 @@ Status: Accepted
 Accepted by Brian on 2026-10-02 for v0.12.0. The implementation was
 already present in `runner/src/curie_runner/adapter.py`.
 
+**Amended by [ADR 0298](0298-the-runner-loads-no-claude-settings-source.md)**
+(back link added under [ADR-0045](0045-the-status-line-is-the-mutable-part-of-an-immutable-adr.md)):
+Decision clause 2 and the "`local` settings keep loading" consequence are
+overtaken. The runner passes an empty setting sources list and reads the
+workspace instruction files itself. The skill listing decision stands.
+
 Tracked in [#3766](https://github.com/curie-eng/curie/issues/3766), split out
 of [#3625](https://github.com/curie-eng/curie/issues/3625).
 

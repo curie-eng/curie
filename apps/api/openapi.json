@@ -21837,6 +21837,68 @@
   },
   "openapi": "3.1.0",
   "paths": {
+    "/.well-known/curie/approval/jwks.json": {
+      "get": {
+        "operationId": "get_approval_jwks__well_known_curie_approval_jwks_json_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": {
+                    "items": {
+                      "additionalProperties": {
+                        "type": "string"
+                      },
+                      "type": "object"
+                    },
+                    "type": "array"
+                  },
+                  "title": "Response Get Approval Jwks  Well Known Curie Approval Jwks Json Get",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "Get Approval Jwks",
+        "tags": [
+          "connector proof keys"
+        ]
+      }
+    },
+    "/.well-known/curie/workload/jwks.json": {
+      "get": {
+        "operationId": "get_workload_jwks__well_known_curie_workload_jwks_json_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": {
+                    "items": {
+                      "additionalProperties": {
+                        "type": "string"
+                      },
+                      "type": "object"
+                    },
+                    "type": "array"
+                  },
+                  "title": "Response Get Workload Jwks  Well Known Curie Workload Jwks Json Get",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "Get Workload Jwks",
+        "tags": [
+          "connector proof keys"
+        ]
+      }
+    },
     "/action-executions/claim": {
       "post": {
         "description": "Claim the oldest due execution under a lease, or ``204``.\n\n@spec ACTION-EXECUTOR-17 and the ACTION-EXECUTOR-20 amendment: a\n``requested`` row is claimable, and so is a ``claimed`` row whose lease\nexpired, which is reclaimed with the next attempt so the earlier holder's\nfence is stale. A reclaim forgets the earlier attempt's observation, so the\nnew holder must observe again. After ``MAX_ATTEMPTS`` the row is refused.\n@spec ACTION-EXECUTOR-1: with the executor off, nothing is handed out.\n\n@spec AUTOMATED-REMEDIATION-12 (executor amendments E5 and E9): only due\nexecutions (``not_before`` NULL or past) are handed out, oldest\n``not_before`` first (an unscheduled row by its creation time); never more\nthan ``action_executor_max_concurrent_sandboxes`` are live (claimed or\ndispatched) across the installation, and while two or more slots exist at\nmost all but one are reads. An expired read is refused ``runner_unavailable``\nand never reclaimed; a due read whose series successor is due is skipped.\n\n@spec AUTOMATED-REMEDIATION-11 (executor amendment E8): a ``policy`` forward\nexecution is handed out only while its remediation authority holds\n(``remediation_admission.authority_refusal``); otherwise it ends ``refused``\n``policy_changed`` before any sandbox claim, its nomination goes back to\napproval, and the next due execution is considered. An expired precondition\nread decides its nomination's check 12 (AUTOMATED-REMEDIATION-9).",

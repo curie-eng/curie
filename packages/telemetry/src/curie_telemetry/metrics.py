@@ -336,6 +336,8 @@ _REPLY_RETRY_ATTRIBUTES = {
     "retry_class": ["block-fallback", "rate-limit", "transport-fallback"],
 }
 _HTTP_OPERATIONS = [
+    "/.well-known/curie/approval/jwks.json",
+    "/.well-known/curie/workload/jwks.json",
     "/action-executions/claim",
     "/action-executions/{execution_id}",
     "/action-executions/{execution_id}/arguments",

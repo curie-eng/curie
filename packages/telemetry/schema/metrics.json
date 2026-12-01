@@ -1336,6 +1336,8 @@
           "curie-api"
         ],
         "operation": [
+          "/.well-known/curie/approval/jwks.json",
+          "/.well-known/curie/workload/jwks.json",
           "/action-executions/claim",
           "/action-executions/{execution_id}",
           "/action-executions/{execution_id}/arguments",
@@ -1615,7 +1617,7 @@
           "5xx"
         ]
       },
-      "cardinality_bound": 10280
+      "cardinality_bound": 10360
     },
     "curie.http.server.request.duration": {
       "type": "histogram",
@@ -1627,6 +1629,8 @@
           "curie-api"
         ],
         "operation": [
+          "/.well-known/curie/approval/jwks.json",
+          "/.well-known/curie/workload/jwks.json",
           "/action-executions/claim",
           "/action-executions/{execution_id}",
           "/action-executions/{execution_id}/arguments",
@@ -1906,7 +1910,7 @@
           "5xx"
         ]
       },
-      "cardinality_bound": 10280
+      "cardinality_bound": 10360
     },
     "curie.http.server.active": {
       "type": "up_down_counter",
@@ -1918,6 +1922,8 @@
           "curie-api"
         ],
         "operation": [
+          "/.well-known/curie/approval/jwks.json",
+          "/.well-known/curie/workload/jwks.json",
           "/action-executions/claim",
           "/action-executions/{execution_id}",
           "/action-executions/{execution_id}/arguments",
@@ -2190,7 +2196,7 @@
           "OTHER"
         ]
       },
-      "cardinality_bound": 2056
+      "cardinality_bound": 2072
     },
     "curie.background.loop": {
       "type": "counter",
