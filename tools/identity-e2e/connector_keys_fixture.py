@@ -75,7 +75,9 @@ def verify():
         workload = verifier.verify_workload([("X-Curie-Workload", data["workload"])], "mcp")
         assert workload.sub == data["subject"]
         replay = (
-            RedisReplayStore(Redis.from_url(data["redis_dsn"]))
+            RedisReplayStore(
+                Redis.from_url(data["redis_dsn"], socket_timeout=3, socket_connect_timeout=2)
+            )
             if "redis_dsn" in data
             else InMemoryReplayStore()
         )

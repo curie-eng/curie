@@ -14,6 +14,7 @@ import subprocess
 import time
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from uuid import uuid4
 
 ROOT = Path(__file__).resolve().parents[2]
 CHART = ROOT / "charts" / "curie"
@@ -133,7 +134,13 @@ def _pod():
     return {
         "apiVersion": "v1",
         "kind": "Pod",
-        "metadata": {"name": NAME},
+        "metadata": {
+            "name": NAME,
+            "labels": {
+                "app.kubernetes.io/part-of": NAME,
+                "app.kubernetes.io/component": "mcp-connector",
+            },
+        },
         "spec": {
             "automountServiceAccountToken": False,
             "restartPolicy": "Never",
@@ -343,11 +350,8 @@ class Scenario:
         new_proof = self.sign()
         assert _key_id(new_proof["approval"]) == staged_keys[new_public]
         self.check(old_proof)
-        self.check(new_proof, redis_dsn=new_proof["redis_dsn"])
-        self.check(new_proof, "replay", redis_dsn=new_proof["redis_dsn"])
-        print(
-            "Verified both approval keys in overlap and refused replay across processes", flush=True
-        )
+        self.check(new_proof)
+        print("Verified both approval keys in overlap", flush=True)
         time.sleep(65)
 
         update(new_pem, [])
@@ -398,15 +402,23 @@ class Scenario:
             assert not self.cluster(
                 "get", "priorityclass", name, "--ignore-not-found", "-o", "name"
             )
-        self.cluster("create", "namespace", NAMESPACE)
+        owner = uuid4().hex
+        namespace = {
+            "apiVersion": "v1",
+            "kind": "Namespace",
+            "metadata": {"name": NAMESPACE, "annotations": {"curietech.ai/test-run": owner}},
+        }
         try:
+            self.cluster("create", "-f", "-", data=json.dumps(namespace).encode())
             self.helm("install", NAME, str(CHART), "--skip-crds", "-f", str(values), timeout=720)
             self.wait_api()
             self.install_fixture(directory, wheel)
             before = self.jwks()
             assert all(len(before[profile]["keys"]) == 1 for profile in PROFILES)
             original = self.sign()
-            self.check(original)
+            self.check(original, redis_dsn=original["redis_dsn"])
+            self.check(original, "replay", redis_dsn=original["redis_dsn"])
+            print("Verified Valkey replay protection across receiver processes", flush=True)
             self.check(original, "authority_unavailable", wrong_ca=True)
             self.check(original, "authority_unavailable", wrong_host=True)
             print(
@@ -421,7 +433,13 @@ class Scenario:
             self.rotate(before)
             self.use_existing_secrets(values)
         finally:
-            self.cleanup()
+            namespace = self.cluster(
+                "get", "namespace", NAMESPACE, "--ignore-not-found", "-o", "json"
+            )
+            if namespace:
+                annotations = json.loads(namespace)["metadata"].get("annotations", {})
+                if annotations.get("curietech.ai/test-run") == owner:
+                    self.cleanup()
 
     def cleanup(self):
         try:
@@ -456,8 +474,6 @@ def main():
     parser.add_argument("--context", required=True, help="Explicit disposable Kubernetes context")
     parser.add_argument("--api-image", default="curie-api:connector-proof-keys")
     args = parser.parse_args()
-    if args.context in {"k8", "production", "prod"}:
-        parser.error("an isolated test context is required")
     signal.signal(signal.SIGTERM, _stop)
     scenario = Scenario(args.context)
     with TemporaryDirectory(prefix="connector-keys-") as tmp:
