@@ -4565,9 +4565,9 @@ def test_approval_card_escapes_tool_argument_in_slack(make_harness) -> None:
             assert len(approvals.requests) == 1
             assert len(posts) == 1
             assert posts[0]["blocks"][1]["text"]["text"] == (
-                "Approve shell request. Command: &lt;!channel&gt; &lt;@U0EXAMPLE1&gt; "
+                'Approve shell request. Command: "&lt;!channel&gt; &lt;@U0EXAMPLE1&gt; '
                 "&lt;https://x|y&gt; "
-                "[y](https://x) &amp;"
+                '[y](https://x) &amp;"'
             )
 
     asyncio.run(go())
