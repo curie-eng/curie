@@ -4095,7 +4095,11 @@ during a turn.
 
 Move what a repository relied on into Curie before you upgrade:
 
-1. Hooks go in the bundle (the manifest `hooks` field).
+1. A `PreToolUse` command hook goes in the bundle (the manifest `hooks`
+   field), where exit code 2 denies the tool call. No other hook event has an
+   equivalent: the manifest accepts `PostToolUse`, `Stop`, `UserPromptSubmit`
+   and the rest, but the runner does not run them. A repository that relied on
+   one of those loses that behavior.
 2. Tool rules go in the bundle's `toolPolicy` and approval policy, or in the
    operator's `CURIE_DISALLOWED_TOOLS`.
 3. Environment variables go in the runner environment the installation

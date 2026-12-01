@@ -92,10 +92,12 @@ environment of the process that holds the credential.
 1. Claude settings committed to a repository, or written by the agent, are not
    applied in a runner session. That covers hooks, permission rules, `env`,
    model keys and every other settings key. A repository gets the equivalent
-   through Curie: hooks in the bundle (the manifest `hooks` field), tool rules
-   in the bundle's `toolPolicy` and approval policy or the operator's
-   `CURIE_DISALLOWED_TOOLS`, and environment variables in the runner
-   environment the installation declares.
+   through Curie for part of that: a `PreToolUse` command hook in the bundle
+   (the manifest `hooks` field), tool rules in the bundle's `toolPolicy` and
+   approval policy or the operator's `CURIE_DISALLOWED_TOOLS`, and environment
+   variables in the runner environment the installation declares. The runner
+   runs no other hook event from a bundle, so a repository that relied on a
+   `PostToolUse`, `Stop` or `UserPromptSubmit` hook loses it.
 2. Subagents defined in the workspace (`.claude/agents`) are no longer offered.
    A bundle's own agents are.
 3. Instruction loading differs from the CLI's in these ways. A session with

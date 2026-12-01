@@ -72,9 +72,14 @@ MAX_FILE_BYTES = 32 * 1024
 MAX_TOTAL_BYTES = 64 * 1024
 MAX_FILES = 64
 MAX_IMPORT_HOPS = 5
-# Opens one collection may attempt, so repeated or dangling references cost a
-# bounded amount of work at session start and inside the read hook.
-MAX_READ_ATTEMPTS = 256
+# Opens one collection may spend on ``@path`` imports, so repeated or dangling
+# references cost a bounded amount of work at session start and inside the read
+# hook. The files the platform names itself are not charged to it: an import
+# list can never crowd out ``.claude/CLAUDE.md``.
+MAX_IMPORT_ATTEMPTS = 256
+# Rule files tried at session start. More than ``MAX_FILES`` because a name may
+# turn out to be unreadable.
+MAX_RULE_FILES = 2 * MAX_FILES
 MAX_SYMLINKS = 16
 MAX_RULE_DIRECTORIES = 64
 MAX_DIRECTORY_ENTRIES = 1024
@@ -84,13 +89,15 @@ _START_FILES = ("CLAUDE.md", ".claude/CLAUDE.md")
 _RULES_DIR = ".claude/rules"
 _LOCAL_FILE = "CLAUDE.local.md"
 _NESTED_FILES = ("CLAUDE.md", ".claude/CLAUDE.md", "CLAUDE.local.md")
-_FENCE = re.compile(r"^\s*(```|~~~)")
-_CODE_SPAN = re.compile(r"`[^`\n]*`")
+# A fence line: its run of backticks or tildes, then whatever follows it.
+_FENCE = re.compile(r"^\s*(`{3,}|~{3,})(.*)$")
+# A code span opens and closes with backtick runs of the same length.
+_CODE_SPAN = re.compile(r"(?<!`)(`+)(?!`).+?(?<!`)\1(?!`)")
 _IMPORT = re.compile(r"(?:^|\s)@((?:[^\s\\]|\\ )+)")
 _OPEN_FLAGS = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_NOCTTY | os.O_CLOEXEC
 _CLIPPED = "\n[cut short by the platform size limit; read the file from the workspace]"
-# Room kept for the left-out notice, and the least worth showing of one file.
-_NOTICE_BYTES = 160
+# Room kept for the two notices, and the least worth showing of one file.
+_NOTICE_BYTES = 320
 _MIN_ENTRY_BYTES = 64
 
 
@@ -213,16 +220,30 @@ def _read_text(descriptor: int) -> str | None:
 
 
 def _import_targets(text: str) -> Iterator[str]:
-    """The ``@path`` references in ``text`` outside code spans and fenced blocks."""
+    """The ``@path`` references in ``text`` outside code spans and fenced blocks.
 
-    fenced = False
+    A fenced block closes only on a fence of the same character, at least as
+    long as the one that opened it, with nothing after it. A shorter fence
+    inside a longer one is content.
+    """
+
+    fence: tuple[str, int] | None = None
     for line in text.splitlines():
-        if _FENCE.match(line):
-            fenced = not fenced
+        found = _FENCE.match(line)
+        if fence is not None:
+            if (
+                found is not None
+                and found.group(1)[0] == fence[0]
+                and len(found.group(1)) >= fence[1]
+                and not found.group(2).strip()
+            ):
+                fence = None
             continue
-        if fenced:
+        # The text after an opening backtick fence cannot hold a backtick.
+        if found is not None and not (found.group(1)[0] == "`" and "`" in found.group(2)):
+            fence = (found.group(1)[0], len(found.group(1)))
             continue
-        for match in _IMPORT.finditer(_CODE_SPAN.sub("", line)):
+        for match in _IMPORT.finditer(_CODE_SPAN.sub(" ", line)):
             target = match.group(1).replace("\\ ", " ").partition("#")[0]
             if target:
                 yield target
@@ -288,17 +309,21 @@ class _Collected:
         self._root_fd = root_fd
         self._root = root
         self._room = room
-        self._attempts = 0
+        self._import_attempts = 0
         # Device and inode of every file already taken, so one file reached by
         # two names, or named many times, is read once.
         self.seen: set[tuple[int, int]] = set() if seen is None else seen
         self.entries: list[tuple[str, str]] = []
         self.dropped = 0
+        # Set when an import was not tried because the attempts ran out.
+        self.imports_capped = False
 
     def add(self, parts: Sequence[str], *, imported_by: str | None = None, hops: int = 0) -> None:
-        if self._attempts >= MAX_READ_ATTEMPTS:
-            return
-        self._attempts += 1
+        if imported_by is not None:
+            if self._import_attempts >= MAX_IMPORT_ATTEMPTS:
+                self.imports_capped = True
+                return
+            self._import_attempts += 1
         opened = _open_beneath(self._root_fd, self._root, parts)
         if opened is None:
             return
@@ -344,6 +369,12 @@ class _Collected:
             parts.append(
                 f"[{self.dropped} more instruction file(s) were left out by the platform "
                 f"size limit; read them from the workspace.]"
+            )
+        if self.imports_capped:
+            parts.append(
+                f"[The platform stopped following `@path` imports after "
+                f"{MAX_IMPORT_ATTEMPTS} attempts; read any other imported file from the "
+                f"workspace.]"
             )
         return "\n\n".join(parts)
 
@@ -393,8 +424,10 @@ class WorkspaceInstructions:
             collected = _Collected(root_fd, self._root, body_room)
             for name in _START_FILES:
                 collected.add(_parts(name))
-            for names in _rule_files(root_fd, self._root):
+            rules = _rule_files(root_fd, self._root)
+            for names in rules[:MAX_RULE_FILES]:
                 collected.add(names)
+            collected.dropped += len(rules[MAX_RULE_FILES:])
             collected.add(_parts(_LOCAL_FILE))
         finally:
             os.close(root_fd)

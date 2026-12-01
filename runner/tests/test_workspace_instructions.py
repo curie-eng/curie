@@ -142,6 +142,55 @@ def test_imports_are_followed_outside_code_and_listed_after_their_importer(
     assert "SPAN-RULE" not in section and "FENCED-RULE" not in section
 
 
+def test_a_fence_closes_only_on_a_matching_fence_and_spans_may_use_longer_runs(
+    workspace: Path,
+) -> None:
+    write(
+        workspace / "CLAUDE.md",
+        "\n".join(
+            (
+                "````markdown",
+                "```",
+                "@docs/in-long-fence.md",
+                "```",
+                "````",
+                "~~~",
+                "```",
+                "@docs/in-tilde-fence.md",
+                "~~~ not a close",
+                "@docs/still-fenced.md",
+                "~~~~",
+                "``@docs/in-double-span.md`` and ``` `@docs/in-triple-span.md` ```",
+                "A span `open` then @docs/after-span.md and `@docs/in-span.md`.",
+                "```python title=`x`",
+                "@docs/after-not-a-fence.md",
+                "",
+            )
+        ),
+    )
+    for name in (
+        "in-long-fence",
+        "in-tilde-fence",
+        "still-fenced",
+        "in-double-span",
+        "in-triple-span",
+        "after-span",
+        "in-span",
+        "after-not-a-fence",
+    ):
+        write(workspace / "docs" / f"{name}.md", f"{name.upper()}-RULE\n")
+
+    section = WorkspaceInstructions(workspace).load()
+
+    assert section is not None
+    names = [line for line in section.splitlines() if line.startswith("Contents of ")]
+    assert names == [
+        "Contents of CLAUDE.md:",
+        "Contents of docs/after-span.md (imported by CLAUDE.md):",
+        "Contents of docs/after-not-a-fence.md (imported by CLAUDE.md):",
+    ]
+
+
 def test_an_import_chain_stops_after_five_hops(workspace: Path) -> None:
     write(workspace / "CLAUDE.md", "HOP-0\n@hop1.md\n")
     for hop in range(1, 8):
@@ -346,7 +395,47 @@ def test_repeated_and_dangling_imports_cost_a_bounded_number_of_opens(
     assert section.count("BIG-RULE") == 1 and "LOCAL-RULE" in section
     # The root file, the imported file and the local file: one read each.
     assert len(reads) == 3
-    assert len(opens) <= workspace_instructions.MAX_READ_ATTEMPTS + 1
+    # The named files and the rules directory, then the capped import attempts.
+    assert len(opens) <= workspace_instructions.MAX_IMPORT_ATTEMPTS + 4
+    assert "stopped following `@path` imports after 256 attempts" in section
+
+
+def test_an_import_list_cannot_crowd_out_the_files_the_platform_names(workspace: Path) -> None:
+    missing = "".join(f"@missing-{index}.md\n" for index in range(300))
+    write(workspace / "CLAUDE.md", "ROOT-RULE\n" + missing)
+    write(workspace / ".claude" / "CLAUDE.md", "DOT-CLAUDE-RULE\n")
+    write(workspace / ".claude" / "rules" / "style.md", "STYLE-RULE\n@late.md\n")
+    write(workspace / ".claude" / "rules" / "late.md", "LATE-RULE\n")
+    write(workspace / "CLAUDE.local.md", "LOCAL-RULE\n")
+
+    section = WorkspaceInstructions(workspace).load()
+
+    assert section is not None
+    names = [line for line in section.splitlines() if line.startswith("Contents of ")]
+    assert names == [
+        "Contents of CLAUDE.md:",
+        "Contents of .claude/CLAUDE.md:",
+        "Contents of .claude/rules/late.md:",
+        "Contents of .claude/rules/style.md:",
+        "Contents of CLAUDE.local.md:",
+    ]
+    assert "stopped following `@path` imports after 256 attempts" in section
+
+
+def test_many_rule_files_are_tried_up_to_a_bound_and_the_rest_are_counted(
+    workspace: Path,
+) -> None:
+    for index in range(200):
+        write(workspace / ".claude" / "rules" / f"{index:03}.md", f"RULE-{index:03}\n")
+    write(workspace / "CLAUDE.local.md", "LOCAL-RULE\n")
+
+    section = WorkspaceInstructions(workspace).load()
+
+    assert section is not None
+    assert "RULE-000\n" in section and "RULE-063\n" in section and "RULE-064" not in section
+    assert "LOCAL-RULE" not in section
+    # 64 are shown; 64 more were tried, 72 were not, and the local file had no slot.
+    assert "[137 more instruction file(s) were left out" in section
 
 
 def hook(instructions: WorkspaceInstructions, event: str, hook_input: dict[str, Any]) -> Any:

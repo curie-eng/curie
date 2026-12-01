@@ -569,7 +569,9 @@ or after the agent writes one during a turn:
 Hooks, permission rules, `env`, model keys and every other key in those files
 are not applied. A repository gets the equivalent through Curie:
 
-1. Hooks: the bundle's own hooks (the manifest `hooks` field).
+1. Hooks: a `PreToolUse` command hook in the bundle (the manifest `hooks`
+   field). The runner runs no other hook event from a bundle, so `PostToolUse`,
+   `Stop`, `UserPromptSubmit` and the rest have no equivalent.
 2. Tool rules: the bundle's `toolPolicy` and approval policy, and the
    operator's `CURIE_DISALLOWED_TOOLS`.
 3. Environment variables: the runner environment the installation declares
@@ -587,7 +589,8 @@ them itself (`workspace_instructions.py`):
 1. At session start, from the mounted workspace (the session's working
    directory): `CLAUDE.md`, `.claude/CLAUDE.md`, every `.claude/rules/**/*.md` and `CLAUDE.local.md`,
    plus the files they name with `@path` imports (five hops at most, never
-   from a code span or a fenced block). They form one delimited section of the
+   from a code span or a fenced block, and at most 256 import attempts for
+   one section). They form one delimited section of the
    system prompt after the bundle prompt and the model identity.
 2. Every subagent starts with the same section.
 3. A `CLAUDE.md` in a directory below the working directory is delivered the
