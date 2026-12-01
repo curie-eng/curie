@@ -82,8 +82,8 @@ def test_candidate_does_not_rewrite_released_windows() -> None:
     # Factory question rounds require 0184.
     # Learned memory rules require 0185.
     # The plain feedback cap requires 0186.
-    # The triage schema removal, a contract revision, requires 0188, the floor.
-    candidate = {"schema_min": "0188", "schema_head": "0188"}
+    # Connector decision facts require the 0189 schema.
+    candidate = {"schema_min": "0189", "schema_head": "0189"}
     assert catalog["windows"]["0.12.0"] == released
     assert catalog["windows"]["0.12.0-rc.1"] == released
     assert catalog["windows"]["0.12.1"] == stable
@@ -159,6 +159,7 @@ def test_candidate_does_not_rewrite_released_windows() -> None:
         "0185",
         "0186",
         "0188",
+        "0189",
     ]
     assert "0074" not in catalog["revisions"]
     prior_windows = json.loads(

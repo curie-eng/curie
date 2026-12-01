@@ -664,6 +664,10 @@ class Approval(Base):
         CheckConstraint(
             APPROVAL_SELECTION_SNAPSHOT_CHECK, name="approvals_selection_snapshot_ck",
         ),
+        CheckConstraint(
+            "proof_request IS NULL OR status <> 'approved' OR proof_approver IS NOT NULL",
+            name="approvals_connector_decision_required_ck",
+        ),
         # A ticket nonce is single use per agent, only among rows that carry one.
         Index(
             "approvals_selection_nonce_key",
@@ -795,6 +799,12 @@ class Approval(Base):
     selected_approvers: Mapped[list[dict[str, Any]] | None] = mapped_column(
         JSONB(none_as_null=True), default=None
     )
+
+    # Private connector proof facts. Unsealed historical and non-proof rows keep SQL NULL.
+    proof_request: Mapped[dict[str, Any] | None] = mapped_column(JSONB(none_as_null=True))
+    proof_approver: Mapped[dict[str, Any] | None] = mapped_column(JSONB(none_as_null=True))
+    proof_source_ack: Mapped[dict[str, Any] | None] = mapped_column(JSONB(none_as_null=True))
+    proof_destination_audience: Mapped[str | None] = mapped_column(Text)
 
     publication: Mapped[Publication | None] = relationship(back_populates="approval", uselist=False)
 

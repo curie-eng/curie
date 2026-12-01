@@ -1,0 +1,163 @@
+from types import SimpleNamespace
+from typing import Any
+from uuid import UUID
+
+import pytest
+import redis
+from curie_api.approval_auth import CONSOLE_SESSION_COOKIE
+from curie_api.config import get_settings
+from curie_api.crud import approvals, console
+from curie_api.models import Agent, Principal
+from role_policy_support import run
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+
+from apps.api.tests.test_http_approval_answers import answer, resolve
+from apps.api.tests.test_http_approval_creation import creation_case as creation_case
+from apps.api.tests.test_http_approval_creation import post, rows
+from apps.api.tests.test_http_approval_legacy_writers import operator_headers
+from apps.api.tests.test_http_invocation_membership import synthetic_provider as synthetic_provider
+
+ROUTE = "connector-decision"
+TOOL = "mcp__acme__write"
+OPERATOR = "U0OPERATOR1"
+INSTALLATION_ISSUER = "urn:curie:installation:77e53a16-9c60-4abe-8e71-55d0aff41a57"
+OIDC_SUBJECT = "example-console-subject"
+
+
+def configure(case: SimpleNamespace, approvers: dict[str, Any] | None) -> None:
+    channel = case.request["approval"]["card_channel"]
+
+    async def write(factory: async_sessionmaker[AsyncSession]) -> None:
+        async with factory() as session, session.begin():
+            agent = await session.get(Agent, UUID(case.scope["agent"]))
+            assert agent is not None
+            binding = {
+                "resolution": {"kind": "slack", "address": channel},
+                "proof_required_tools": [TOOL],
+            }
+            if approvers is not None:
+                binding["approvers"] = approvers
+            agent.approval_routes = {ROUTE: binding}
+
+    run(write)
+    case.request["approval"].update(route=ROUTE, granted_tool=TOOL, granted_arguments={"n": 1})
+
+
+def console_session(case: SimpleNamespace) -> dict[str, str]:
+    issuer = case.context.canonical.issuer
+    tokens: list[str] = []
+
+    async def mint(factory: async_sessionmaker[AsyncSession]) -> None:
+        async with factory() as session:
+            user = Principal(
+                tenant_id=UUID(case.scope["tenant"]), idp_issuer=issuer,
+                idp_subject=OIDC_SUBJECT, type="human", status="active",
+            )
+            session.add(user)
+            await session.commit()
+            token, _ = await console.create_principal_console_session(session, user)
+            tokens.append(token)
+
+    run(mint)
+    return {"Cookie": f"{CONSOLE_SESSION_COOKIE}={tokens[0]}", "Origin": "http://testserver"}
+
+
+@pytest.mark.parametrize("path", ["operator", "oidc", "slack"])
+def test_protected_connector_approval_records_the_winning_actor(
+    creation_case: SimpleNamespace, valkey: redis.Redis, runs_stream: str,
+    monkeypatch: pytest.MonkeyPatch, path: str,
+) -> None:
+    case = creation_case
+    issuer = case.context.canonical.issuer
+    requester = case.context.canonical.subject
+    monkeypatch.setenv("CURIE_CONNECTOR_PROOF_ISSUER", INSTALLATION_ISSUER)
+    get_settings.cache_clear()
+    if path == "operator":
+        allowlist = [OPERATOR]
+        expected_issuer, expected_subject = f"{INSTALLATION_ISSUER}:operator", OPERATOR
+    elif path == "oidc":
+        allowlist = [f"oidc:{issuer} {OIDC_SUBJECT}"]
+        expected_issuer, expected_subject = issuer, OIDC_SUBJECT
+    else:
+        allowlist = [case.request["approval"]["author"]]
+        expected_issuer, expected_subject = issuer, requester
+    configure(case, {"users": allowlist})
+    before = {entry_id for entry_id, _ in valkey.xrange(runs_stream)}
+    created = post(case)
+    assert created.status_code == 201, created.text
+    approval_id = created.json()["id"]
+    case.row = {**case.request["approval"], "id": approval_id}
+    if path == "slack":
+        body, headers = answer(case)
+        response = resolve(case, body, headers)
+    else:
+        headers = operator_headers() if path == "operator" else console_session(case)
+        response = case.client.post(
+            f"/approvals/{approval_id}/resolve", json={"decision": "approved"}, headers=headers,
+        )
+    try:
+        assert response.status_code == 200, response.text
+        row = rows(case.request["approval"]["dedupe_key"])[0]
+        assert row["status"] == "approved"
+        assert row["resumed_at"] is not None
+        actor = {"kind": path, "issuer": expected_issuer, "subject": expected_subject}
+        assert row["proof_approver"] == actor
+        assert row["proof_request"]["requester"] == {
+            "kind": "slack", "issuer": issuer, "subject": requester,
+        }
+        assert row["proof_request"]["connector"] == "acme"
+        assert row["proof_request"]["tool"] == "write"
+        assert row["proof_destination_audience"] is None and row["proof_source_ack"] is None
+        audit = case.client.get(f"/approvals/{approval_id}/audit", headers={
+            "X-API-Key": get_settings().api_key,
+        })
+        assert audit.status_code == 200, audit.text
+        committed = next(entry["evidence"]["connector_decision"] for entry in audit.json()
+                         if entry["action"] == "resolved")
+        assert committed["requester"] == row["proof_request"]["requester"]
+        assert committed["approver"] == actor
+
+        async def read(factory: async_sessionmaker[AsyncSession]) -> None:
+            async with factory() as session:
+                decision = await approvals.get_connector_decision(session, UUID(approval_id))
+                assert decision is not None
+                assert decision.approver.model_dump() == actor
+                assert decision.approved_at == committed["approved_at"]
+
+        run(read)
+    finally:
+        for entry_id, _ in valkey.xrange(runs_stream):
+            if entry_id not in before:
+                valkey.xdel(runs_stream, entry_id)
+        get_settings.cache_clear()
+
+
+@pytest.mark.parametrize("case_name", ["unlisted-operator", "unlisted-oidc", "channel", "group"])
+def test_protected_connector_refuses_unlisted_and_non_explicit_resolvers(
+    creation_case: SimpleNamespace, case_name: str,
+) -> None:
+    case = creation_case
+    approvers = None if case_name == "channel" else (
+        {"group": "S0EXAMPLE1"} if case_name == "group" else {"users": ["U0OTHER123"]}
+    )
+    configure(case, approvers)
+    created = post(case)
+    assert created.status_code == 201, created.text
+    headers = console_session(case) if case_name == "unlisted-oidc" else operator_headers()
+    denied = case.client.post(
+        f"/approvals/{created.json()['id']}/resolve",
+        json={"decision": "approved"}, headers=headers,
+    )
+    assert (denied.status_code, denied.json()) == (403, {"detail": "identity_policy"})
+    row = rows(case.request["approval"]["dedupe_key"])[0]
+    assert row["status"] == "pending" and row["proof_approver"] is None
+
+
+def test_proof_target_refuses_legacy_creation(creation_case: SimpleNamespace) -> None:
+    case = creation_case
+    configure(case, {"users": [OPERATOR]})
+    denied = case.client.post(
+        "/approvals", json=case.request["approval"], headers={"X-API-Key": get_settings().api_key},
+    )
+    assert (denied.status_code, denied.json()) == (403, {"detail": "identity_policy"})
+    assert not rows(case.request["approval"]["dedupe_key"])

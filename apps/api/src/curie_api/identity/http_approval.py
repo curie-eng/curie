@@ -22,6 +22,14 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from curie_api import approver_dm, approver_tickets, deploy, identity_fence, principal_authority
+from curie_api.config import get_settings
+from curie_api.connector_decisions import (
+    DecisionIdentity,
+    DecisionRequest,
+    creation_arguments_digest,
+    installation_issuer,
+    requested_proof,
+)
 from curie_api.crud import approvals as approvals_crud
 from curie_api.crud import channels as channels_crud
 from curie_api.models import (
@@ -164,7 +172,11 @@ def approval_record_digest(approval: Approval) -> str:
     """@spec HTTP-APPROVAL-CONTINUITY-5 REQUEST-APPROVAL-4."""
     fields: tuple[str, ...] = _RECORD_FIELDS
     if approval.selection_mode == "dynamic":
-        fields = _RECORD_FIELDS + _SELECTION_FIELDS
+        fields += _SELECTION_FIELDS
+    if approval.proof_request is not None:
+        fields += (
+            "proof_request", "proof_approver", "proof_source_ack", "proof_destination_audience",
+        )
     return _digest(canonical_json({name: getattr(approval, name) for name in fields}))
 
 
@@ -1108,6 +1120,30 @@ def _seal(
     )
 
 
+def connector_requester(
+    original: codec.InvocationContextV1 | wire.ApprovalContextV1,
+    verified: codec.ContextCanonicalV1 | None,
+    *,
+    human: bool,
+) -> DecisionIdentity:
+    scope = original.scope
+    if scope.provider != "slack":
+        _refuse(403, "identity_policy")
+    if human and original.outcome == "resolved" and verified is not None:
+        if verified != original.canonical:
+            _refuse(403, "identity_policy")
+        return DecisionIdentity(kind="slack", issuer=verified.issuer, subject=verified.subject)
+    if (
+        original.outcome == "unresolved" and original.independent_human and verified is None
+        and scope.namespace.kind == "slack_workspace"
+    ):
+        issuer = installation_issuer(get_settings().connector_proof_issuer)
+        return DecisionIdentity(
+            kind="slack", issuer=f"{issuer}:slack:{scope.namespace.key}", subject=scope.native_id,
+        )
+    _refuse(403, "identity_policy")
+
+
 async def create_http_approval(
     request: Request,
     body: wire.ApprovalCreationRequestV1,
@@ -1152,6 +1188,7 @@ async def create_http_approval(
             if agent is None:
                 _refuse(422, "invalid_approval_context")
             agent_id = agent.id
+            proof_pair = requested_proof(agent, data)
             try:
                 registration = approver_tickets.check_tool_route(agent, data)
             except approver_tickets.ApproverTicketRefusal as error:
@@ -1192,16 +1229,34 @@ async def create_http_approval(
             )[0] != selection_snapshot:
                 _refuse(503, "authority_unavailable")
 
+        proof_request = None
+        require_linked = registration is not None or (
+            proof_pair is not None and original.canonical is not None
+        )
         async with current_http_approval_caller(request, original) as caller:
-            if registration is not None:
+            if require_linked:
                 # Ordinary admission's raw-account exception is not enough here.
                 caller.require_original_requester()
+            if proof_pair is not None:
+                requester = connector_requester(
+                    original, caller.verified_identity(), human=require_linked,
+                )
+                try:
+                    args_sha256 = creation_arguments_digest(await request.body())
+                except (ValueError, TypeError, RecursionError, ArithmeticError):
+                    _refuse(403, "malformed")
+                proof_request = DecisionRequest(
+                    tenant_id=uuid.UUID(original.scope.tenant_id), agent_id=agent_id,
+                    connector=proof_pair[0], tool=proof_pair[1], args_sha256=args_sha256,
+                    requester=requester,
+                )
             await unchanged(caller.session)
         # The read-only caller boundary is closed before acquiring the explicit write owner.
         async with identity_fence.mutation(factory, valkey) as writer:
             async with writer.begin():
                 await revalidate_http_approval_caller(
-                    request, writer, caller, original_requester=registration is not None,
+                    request, writer, caller,
+                    original_requester=require_linked,
                 )
                 # Held to the commit: a registration cannot land between this
                 # judgement and the insert (@spec REQUEST-APPROVAL-2).
@@ -1209,7 +1264,9 @@ async def create_http_approval(
                     locked = await approver_tickets.locked_tool_route(writer, data)
                 except approver_tickets.ApproverTicketRefusal as error:
                     _ticket_refusal(error)
-                if locked != registration:
+                if locked != registration or requested_proof(
+                    await writer.get(Agent, agent_id), data,
+                ) != proof_pair:
                     _refuse(503, "authority_unavailable")
                 await unchanged(writer)
                 existing = await approvals_crud.get_approval_by_dedupe_key(
@@ -1236,6 +1293,7 @@ async def create_http_approval(
                             request.headers.get(TRACEPARENT_STREAM_FIELD),
                         ),
                         selection=selection,
+                        proof_request=proof_request,
                     )
                     # Seal the row as stored: JSONB normalizes some numbers.
                     await writer.flush()
@@ -1248,7 +1306,19 @@ async def create_http_approval(
                         _refuse(422, approver_tickets.ARGUMENTS_UNSTABLE)
                     row.identity_context = _seal(runtime, body, original, row)
                     if registration is not None and ticket is not None:
-                        writer.add(_created_audit(row, registration, ticket))
+                        created_audit = _created_audit(row, registration, ticket)
+                        created_audit.evidence = {
+                            **(created_audit.evidence or {}),
+                            **approvals_crud.connector_decision_evidence(row),
+                        }
+                        writer.add(created_audit)
+                    elif proof_request is not None:
+                        writer.add(ApprovalAuditEntry(
+                            approval_id=row.id, action="created", actor=data.author,
+                            principal_kind="chat", authenticated=True, decision="", authorized=True,
+                            authorizer="ConnectorDecisionCreation",
+                            evidence=approvals_crud.connector_decision_evidence(row),
+                        ))
                     await writer.flush()
                     result = _response(
                         body, row, duplicate=False,

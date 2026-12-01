@@ -125,7 +125,7 @@ def _window(validity: DeliveryValidityWindow) -> ResumeWindow:
     )
 
 
-def _original(saved: wire.ApprovalContextV1) -> codec.InvocationContextV1:
+def original_approval_invocation(saved: wire.ApprovalContextV1) -> codec.InvocationContextV1:
     """The preserved original-invoker association, as the caller phases read it.
 
     @spec HTTP-APPROVAL-CONTINUITY-8/11.
@@ -202,7 +202,8 @@ class HttpResumeOwner:
         @spec HTTP-APPROVAL-CONTINUITY-8/11.
         """
         request = cast(Request, _StateRequest(_StateApp(self._state)))
-        async with current_http_approval_caller(request, _original(saved)) as live:
+        original = original_approval_invocation(saved)
+        async with current_http_approval_caller(request, original) as live:
             # The live reader's own stable fence and T1 window.
             stable, validity = live.publication_window()
             yield CurrentResumeAuthority(
@@ -235,7 +236,8 @@ class HttpResumeOwner:
                 if self._approved is None:
                     raise ApprovalResumeRefused("authority_unavailable")
                 authority = self._approved
-                required = frozenset({"invocation", "approver"})
+                required = (frozenset({"invocation", "approver"})
+                            if saved.decision_actor is None else frozenset({"invocation"}))
             else:
                 authority = self._caller
                 required = frozenset({"invocation"})

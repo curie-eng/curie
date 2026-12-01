@@ -68,6 +68,7 @@ from ..approvers import ApproverSetSelector, IdpTeamApprovers, card_on_requestin
 from ..auth import require_api_key, require_platform_key
 from ..authorizer import AuthzDecision, authorize_approval
 from ..config import get_settings
+from ..connector_decisions import requested_proof
 from ..deps import ApproverSetSelectorDep, ResumeQueueDep, SessionDep, get_store
 from ..identity.http_approval import (
     approval_is_selected,
@@ -79,6 +80,7 @@ from ..identity.http_approval_answer import (
     ApprovalAnswer,
     ApprovalSettled,
     answer_http_approval,
+    answer_listed_http_approval,
     publish_answered_resume,
 )
 from ..identity_fence import lock_identity_reader
@@ -311,6 +313,8 @@ async def create_approval(
         agent = None if data.agent_id is None else await crud_agents.get_agent(
             session, data.agent_id
         )
+        if requested_proof(agent, data) is not None:
+            raise HTTPException(status.HTTP_403_FORBIDDEN, "identity_policy")
         if approver_tickets.check_tool_route(agent, data) is not None:
             raise approver_tickets.ApproverTicketRefusal(
                 status.HTTP_409_CONFLICT, approver_tickets.REQUIRES_HTTP_CREATION,
@@ -339,7 +343,13 @@ async def create_approval(
     try:
         # The route lock again, on the agent row locked until create_approval
         # commits, so a registration landing since the first check is judged.
-        if await approver_tickets.locked_tool_route(session, data) is not None:
+        locked_route = await approver_tickets.locked_tool_route(session, data)
+        locked_agent = None if data.agent_id is None else await crud_agents.get_agent(
+            session, data.agent_id,
+        )
+        if requested_proof(locked_agent, data) is not None:
+            raise HTTPException(status.HTTP_403_FORBIDDEN, "identity_policy")
+        if locked_route is not None:
             raise approver_tickets.ApproverTicketRefusal(
                 status.HTTP_409_CONFLICT, approver_tickets.REQUIRES_HTTP_CREATION,
             )
@@ -671,20 +681,29 @@ async def resolve_approval(
         # A mail adapter's email reply carries its signed email answer proof and
         # no chat attestation. @spec HTTP-APPROVAL-CONTINUITY-15.
         emailed = principal.kind == "adapter" and proof is not None
-        if proof is None or (not emailed and (attestation is None or principal.kind != "chat")):
+        listed = approval.proof_request is not None and principal.kind in ("operator", "console")
+        if not listed and (proof is None or (not emailed and (
+            attestation is None or principal.kind != "chat"
+        ))):
             if principal.kind not in ("chat", "adapter"):
                 await _refuse_off_composition(session, approval, principal, approver_sets, data)
             # 403, not 409: a 409 reads as settled and would retire a card whose
             # row is still pending. Only a receiver-proved answer qualifies.
             raise HTTPException(status.HTTP_403_FORBIDDEN, "unsupported_approval")
         try:
-            resolved = await answer_http_approval(
-                request, approval_id, principal=principal, approver_sets=approver_sets,
-                answer=ApprovalAnswer(
-                    operation="resolve", decision=data.decision, note=data.note,
-                    body=await request.body(), attestation=attestation or "", proof=proof,
-                ),
-            )
+            if listed:
+                resolved = await answer_listed_http_approval(
+                    request, approval_id, principal=principal,
+                    decision=data.decision, note=data.note,
+                )
+            else:
+                resolved = await answer_http_approval(
+                    request, approval_id, principal=principal, approver_sets=approver_sets,
+                    answer=ApprovalAnswer(
+                        operation="resolve", decision=data.decision, note=data.note,
+                        body=await request.body(), attestation=attestation or "", proof=proof or "",
+                    ),
+                )
         except ApprovalSettled as settled:
             if settled.status in (ApprovalStatus.expired, "expired"):
                 raise HTTPException(
