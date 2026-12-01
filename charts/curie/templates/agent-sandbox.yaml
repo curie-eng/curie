@@ -95,12 +95,11 @@ roleRef:
   name: agent-sandbox-controller-networkpolicies
   apiGroup: rbac.authorization.k8s.io
 {{- end }}
-{{- define "curie.sandboxTemplate" -}}
+{{- define "curie.sandboxTemplateObject" -}}
 {{- $agent := .agent -}}
 {{- $secrets := .secrets -}}
 {{- $runnerImageRef := .image -}}
 {{- $templateName := .templateName -}}
-{{- $poolName := .poolName -}}
 {{- $connectorReservedEnv := dict -}}
 {{- if $agent -}}
 {{- range $name := keys $secrets -}}
@@ -935,6 +934,13 @@ spec:
             {{- end }}
             {{- end }}
           {{- end }}
+{{- end }}
+{{- end }}
+{{- define "curie.sandboxTemplate" -}}
+{{- include "curie.sandboxTemplateObject" . }}
+{{- $templateName := .templateName }}
+{{- $poolName := .poolName }}
+{{- with .root }}
 {{/* The SandboxWarmPool always renders when the substrate is deployed, including at replicas 0: claims reference it by name (spec.warmPoolRef.name) and a missing pool fails every claim with WarmPoolNotFound. replicas 0 means cold-create, not no pool. Raise replicas only for a fake-model/dev pool. */}}
 ---
 apiVersion: extensions.agents.x-k8s.io/v1beta1
@@ -952,7 +958,26 @@ spec:
     name: {{ $templateName }}
 {{- end }}
 {{- end }}
-{{- $repoRunners := include "curie.factory.repoRunnerDescriptors" . | fromJsonArray }}
+{{- define "curie.chartSandboxTemplates" -}}
+{{- $root := . -}}
+{{- $runner := .Values.agentSandbox.runner -}}
+{{- $fullname := include "curie.fullname" . -}}
+{{- $platformImage := include "curie.image" (dict "repository" $runner.image "tag" $runner.tag "digest" $runner.digest "defaultTag" .Chart.AppVersion) -}}
+{{- $templates := list (dict "agent" "" "image" $platformImage "templateName" (printf "%s-runner" $fullname) "poolName" (printf "%s-runner-pool" $fullname)) -}}
+{{- range $agent := include "curie.agentSandboxPoolAgents" . | fromJsonArray -}}
+  {{- $template := printf "%s-agent-%s-runner" $fullname $agent -}}
+  {{- $image := index ($root.Values.agentSandbox.runnerImages | default dict) $agent | default $platformImage -}}
+  {{- $templates = append $templates (dict "agent" $agent "image" $image "templateName" $template "poolName" (printf "%s-pool" $template)) -}}
+{{- end -}}
+{{- $seen := dict -}}
+{{- range include "curie.factory.repoRunnerDescriptors" . | fromJsonArray -}}
+  {{- if not (hasKey $seen .pool) -}}
+    {{- $_ := set $seen .pool true -}}
+    {{- $templates = append $templates (dict "agent" .agent "image" .image "templateName" .template "poolName" .pool) -}}
+  {{- end -}}
+{{- end -}}
+{{- toJson $templates -}}
+{{- end }}
 {{- if .Values.agentSandbox.deploy }}
 {{- $root := . }}
 {{- $connectorSecrets := .Values.agentSandbox.connectorSecrets | default dict }}
@@ -981,23 +1006,11 @@ spec:
 {{- fail (printf "agentSandbox.workspaceSizeLimits.%s is set but agentSandbox.runner.workspace.enabled is false, so no workspace volume renders" $agent) }}
 {{- end }}
 {{- end }}
-{{- $runner := .Values.agentSandbox.runner }}
-{{- $platformImage := include "curie.image" (dict "repository" $runner.image "tag" $runner.tag "digest" $runner.digest "defaultTag" .Chart.AppVersion) }}
-{{- $fullname := include "curie.fullname" . }}
-{{ include "curie.sandboxTemplate" (dict "root" $root "agent" "" "secrets" dict "image" $platformImage "templateName" (printf "%s-runner" $fullname) "poolName" (printf "%s-runner-pool" $fullname)) | nindent 0 }}
 {{- /* A registryEgress agent needs pods labeled curietech.ai/agent=<agent> for its
        registry NetworkPolicy to select, so it gets a per-agent template even
        with no connector secrets (#3083). */}}
-{{- range $agent := include "curie.agentSandboxPoolAgents" $root | fromJsonArray }}
-{{- $template := printf "%s-agent-%s-runner" $fullname $agent }}
-{{- $image := index ($root.Values.agentSandbox.runnerImages | default dict) $agent | default $platformImage }}
-{{ include "curie.sandboxTemplate" (dict "root" $root "agent" $agent "secrets" (index $connectorSecrets $agent | default dict) "image" $image "templateName" $template "poolName" (printf "%s-pool" $template)) | nindent 0 }}
-{{- end }}
-{{- $seen := dict }}
-{{- range $repoRunners }}
-{{- if not (hasKey $seen .pool) }}
-{{- $_ := set $seen .pool true }}
-{{ include "curie.sandboxTemplate" (dict "root" $root "agent" .agent "secrets" (index $connectorSecrets .agent | default dict) "image" .image "templateName" .template "poolName" .pool) | nindent 0 }}
-{{- end }}
+{{- range include "curie.chartSandboxTemplates" . | fromJsonArray }}
+{{- $context := merge . (dict "root" $root "secrets" (index $connectorSecrets .agent | default dict)) }}
+{{ include "curie.sandboxTemplate" $context | nindent 0 }}
 {{- end }}
 {{- end }}

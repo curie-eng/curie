@@ -92,6 +92,7 @@ CONTRACT = "0041"
 # Learned memory rules require 0185.
 # The plain feedback cap requires 0186.
 # The triage schema removal, a contract revision, requires 0188, the floor.
+# Connector decision facts require the 0198 schema.
 # Hosted connector registrations (ADR 0297 Run 2a) require the 0199 schema.
 APP_SCHEMA_MIN = "0199"
 REVIEW_SCHEMA_MIN = "0063"
@@ -259,6 +260,7 @@ def test_upgrade_from_either_train_applies_the_missing_sibling_and_preserves_row
             "0185",
             "0186",
             "0188",
+            "0198",
             "0199",
         } <= pending
         assert not pending & {"0091", "0092", "0093"}
@@ -331,6 +333,7 @@ def test_upgrade_from_either_train_applies_the_missing_sibling_and_preserves_row
             "0185",
             "0186",
             "0188",
+            "0198",
             "0199",
         }
     assert current_revision() == "0199"
@@ -459,6 +462,7 @@ def test_agent_reads_refuse_the_schema_before_deploy_notification_expand() -> No
     # Learned memory rules require 0185.
     # The plain feedback cap requires 0186.
     # The triage schema removal, a contract revision, requires 0188, the floor.
+    # Connector decision facts require the 0198 schema.
     # Hosted connector registrations (ADR 0297 Run 2a) require the 0199 schema.
     for revision in sorted(known - {"0199"}):
         assert can_serve(revision, window, known) is False
@@ -505,6 +509,7 @@ def test_agent_reads_refuse_the_schema_before_deploy_notification_expand() -> No
     assert can_serve("0185", window, known) is False
     assert can_serve("0186", window, known) is False
     assert can_serve("0188", window, known) is False
+    assert can_serve("0198", window, known) is False
     assert can_serve("0199", window, known) is True
 
 

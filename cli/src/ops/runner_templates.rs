@@ -1,11 +1,16 @@
+use std::collections::{BTreeMap, BTreeSet};
+
 use anyhow::{bail, Context, Result};
 use serde_json::{json, Value};
 
 use super::{plain, run_capture, CommonOpts, OpsCommand};
 
+const AGENT_LABEL: &str = "curietech.ai/agent";
+
 struct AgentTemplate<'a> {
     object: &'a Value,
     name: &'a str,
+    agent: &'a str,
     images: Vec<ImageField<'a>>,
 }
 
@@ -76,7 +81,7 @@ fn platform_templates<'a>(
     list: &'a Value,
     values: &Value,
     release: &str,
-) -> Result<(&'a str, Vec<AgentTemplate<'a>>)> {
+) -> Result<(&'a str, &'a Value, Vec<AgentTemplate<'a>>)> {
     let fullname = super::release_fullname_from_values(release, values);
     let items = list
         .get("items")
@@ -164,10 +169,174 @@ fn platform_templates<'a>(
         agents.push(AgentTemplate {
             object,
             name,
+            agent,
             images,
         });
     }
-    Ok((target, agents))
+    Ok((target, generic, agents))
+}
+
+/// `kubectl` argv that records a deployed agent's Secret references where
+/// runner admission reads them: an annotation on the release Namespace.
+///
+/// The worker cannot write Namespaces, so only the operator's identity can
+/// approve an agent label or a Secret key for a CLI-created template. A merge
+/// patch sets this agent's key and leaves every other annotation alone.
+pub(crate) fn admission_registration_args(
+    namespace: &str,
+    fullname: &str,
+    agent: &str,
+    refs: &BTreeSet<String>,
+) -> Vec<String> {
+    let key = format!("{fullname}.runner-admission.curietech.ai/{agent}");
+    let value = refs
+        .iter()
+        .map(String::as_str)
+        .collect::<Vec<_>>()
+        .join("\n");
+    let patch = json!({"metadata": {"annotations": {key: value}}});
+    [
+        "kubectl",
+        "patch",
+        "namespace",
+        namespace,
+        "--type=merge",
+        "-p",
+        &patch.to_string(),
+    ]
+    .into_iter()
+    .map(str::to_string)
+    .collect()
+}
+
+/// What to tell an operator whose identity cannot record the registration.
+pub(crate) fn admission_registration_hint(namespace: &str) -> String {
+    format!(
+        "runner admission reads deployed agents from annotations on namespace {namespace}, \
+         so this identity needs patch on that Namespace"
+    )
+}
+
+async fn read_env_source(
+    common: &CommonOpts,
+    kind: &str,
+    name: &str,
+    optional: bool,
+) -> Result<Vec<String>> {
+    let command = OpsCommand::new(
+        "kubectl",
+        vec![
+            plain("-n"),
+            plain(&common.namespace),
+            plain("get"),
+            plain(kind),
+            plain(name),
+            plain(if optional {
+                "--ignore-not-found"
+            } else {
+                "--ignore-not-found=false"
+            }),
+            plain("-o"),
+            plain("go-template={{range $key, $value := .data}}{{printf \"%s\\n\" $key}}{{end}}"),
+        ],
+    );
+    let (ok, stdout, _) = run_capture(&command).await?;
+    if !ok {
+        bail!("could not read keys from {kind} {name} for the runner template");
+    }
+    Ok(stdout.lines().map(str::to_string).collect())
+}
+
+fn valid_env_name(name: &str) -> bool {
+    let mut bytes = name.bytes();
+    bytes
+        .next()
+        .is_some_and(|first| first.is_ascii_alphabetic() || b"_.-".contains(&first))
+        && bytes.all(|byte| byte.is_ascii_alphanumeric() || b"_.-".contains(&byte))
+}
+
+async fn explicit_env(common: &CommonOpts, container: &Value) -> Result<Option<Vec<Value>>> {
+    let Some(sources) = container.get("envFrom").and_then(Value::as_array) else {
+        return Ok(None);
+    };
+    if !sources
+        .iter()
+        .any(|source| source.get("secretRef").is_some())
+    {
+        return Ok(None);
+    }
+    let mut imports = BTreeMap::new();
+    for source in sources {
+        let (kind, field, reference) = if let Some(reference) = source.get("secretRef") {
+            ("secret", "secretKeyRef", reference)
+        } else {
+            (
+                "configmap",
+                "configMapKeyRef",
+                source
+                    .get("configMapRef")
+                    .context("invalid runner envFrom source")?,
+            )
+        };
+        let name = reference
+            .get("name")
+            .and_then(Value::as_str)
+            .filter(|name| !name.is_empty())
+            .context("runner envFrom source has no name")?;
+        let optional = reference
+            .get("optional")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let prefix = source
+            .get("prefix")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        for key in read_env_source(common, kind, name, optional).await? {
+            let env_name = format!("{prefix}{key}");
+            if valid_env_name(&env_name) {
+                imports.insert(
+                    env_name.clone(),
+                    json!({
+                        "name": env_name,
+                        "valueFrom": {(field): {"name": name, "key": key, "optional": optional}}
+                    }),
+                );
+            }
+        }
+    }
+    let existing = container.get("env").and_then(Value::as_array);
+    for entry in existing.into_iter().flatten() {
+        if let Some(name) = entry.get("name").and_then(Value::as_str) {
+            imports.remove(name);
+        }
+    }
+    Ok(Some(
+        imports
+            .into_values()
+            .chain(existing.into_iter().flatten().cloned())
+            .collect(),
+    ))
+}
+
+/// Every Secret key the containers of `template` read by explicit reference.
+pub(crate) fn template_secret_references(template: &Value) -> BTreeSet<String> {
+    ["containers", "initContainers"]
+        .into_iter()
+        .filter_map(|kind| template.pointer(&format!("/spec/podTemplate/spec/{kind}")))
+        .filter_map(Value::as_array)
+        .flatten()
+        .filter_map(|container| container.get("env").and_then(Value::as_array))
+        .flat_map(|env| secret_references(env))
+        .collect()
+}
+
+fn secret_references(env: &[Value]) -> impl Iterator<Item = String> + '_ {
+    env.iter().filter_map(|entry| {
+        let reference = entry.pointer("/valueFrom/secretKeyRef")?;
+        let name = reference.get("name")?.as_str()?;
+        let key = reference.get("key")?.as_str()?;
+        Some(format!("{name}/{key}"))
+    })
 }
 
 async fn read_json(command: &OpsCommand) -> Result<Value> {
@@ -182,14 +351,61 @@ async fn read_json(command: &OpsCommand) -> Result<Value> {
         .context("SandboxTemplate reconciliation read returned malformed JSON")
 }
 
-async fn observe(common: &CommonOpts) -> Result<Option<(Value, Value)>> {
-    let history = read_json(&super::helm_history_cmd(common)).await?;
+/// When a pass over the deployed templates runs relative to `helm upgrade`.
+#[derive(Clone, Copy, PartialEq)]
+enum Pass {
+    /// Before Helm installs the target policy. Only what no chart decides:
+    /// explicit Secret references and the agent's registration.
+    BeforeHelm,
+    /// After Helm. Also what the target chart decides: the runner pod labels
+    /// and the platform runner image.
+    AfterHelm,
+}
+
+/// Read one Helm document about the release. Ahead of Helm, `None` is Helm
+/// positively reporting that the release does not exist: it serves no worker
+/// and owns no template yet, so there is nothing to prepare.
+async fn read_release(command: &OpsCommand, pass: Pass) -> Result<Option<Value>> {
+    let (ok, stdout, stderr) = run_capture(command).await?;
+    if !ok {
+        if pass == Pass::BeforeHelm && super::failure_reason(&stderr) == "Error: release: not found"
+        {
+            return Ok(None);
+        }
+        bail!(
+            "SandboxTemplate reconciliation read failed: {}",
+            crate::schema_window::redact_probe_text(stderr.trim())
+        );
+    }
+    serde_json::from_str(&stdout)
+        .map(Some)
+        .context("SandboxTemplate reconciliation read returned malformed JSON")
+}
+
+async fn observe(common: &CommonOpts, pass: Pass) -> Result<Option<(Value, Value)>> {
+    let Some(history) = read_release(&super::helm_history_cmd(common), pass).await? else {
+        return Ok(None);
+    };
+    // Nor does a release whose every revision failed before it deployed.
+    if pass == Pass::BeforeHelm
+        && history.as_array().is_some_and(|rows| {
+            !rows
+                .iter()
+                .any(|row| row.get("status").and_then(Value::as_str) == Some("deployed"))
+        })
+    {
+        return Ok(None);
+    }
     let revision = crate::cluster_secrets::serving_revision(&history, &common.release)
         .map_err(anyhow::Error::msg)?;
-    let values = read_json(&crate::cluster_secrets::helm_get_json(
-        common, "values", true, revision,
-    ))
-    .await?;
+    let Some(values) = read_release(
+        &crate::cluster_secrets::helm_get_json(common, "values", true, revision),
+        pass,
+    )
+    .await?
+    else {
+        return Ok(None);
+    };
     if values
         .pointer("/agentSandbox/deploy")
         .and_then(Value::as_bool)
@@ -215,10 +431,10 @@ async fn observe(common: &CommonOpts) -> Result<Option<(Value, Value)>> {
 }
 
 pub(super) async fn verify(common: &CommonOpts) -> Result<()> {
-    let Some((values, list)) = observe(common).await? else {
+    let Some((values, list)) = observe(common, Pass::AfterHelm).await? else {
         return Ok(());
     };
-    let (target, templates) = platform_templates(&list, &values, &common.release)?;
+    let (target, _, templates) = platform_templates(&list, &values, &common.release)?;
     for template in templates {
         for field in template.images {
             if field.image != target {
@@ -236,20 +452,34 @@ pub(super) async fn verify(common: &CommonOpts) -> Result<()> {
     Ok(())
 }
 
+/// Make every deployed template admissible under the target policy before
+/// Helm installs it: replace whole-Secret imports with explicit references
+/// and register each agent. Helm resumes the worker as its last step, so a
+/// template left for [`reconcile`] could have a claim refused in between.
+/// Every released policy admits the result, so this is safe ahead of Helm.
+pub(super) async fn prepare(common: &CommonOpts) -> Result<()> {
+    migrate(common, Pass::BeforeHelm).await
+}
+
+/// Align every deployed template with the chart Helm just applied: its
+/// runner pod labels and platform runner image, plus anything [`prepare`]
+/// covers, for a caller that had no chance to run it.
 pub(super) async fn reconcile(common: &CommonOpts) -> Result<()> {
-    let Some((values, list)) = observe(common).await? else {
+    migrate(common, Pass::AfterHelm).await
+}
+
+async fn migrate(common: &CommonOpts, pass: Pass) -> Result<()> {
+    let Some((values, list)) = observe(common, pass).await? else {
         return Ok(());
     };
-    let (target, templates) = platform_templates(&list, &values, &common.release)?;
+    let (target, generic, templates) = platform_templates(&list, &values, &common.release)?;
+    let fullname = super::release_fullname_from_values(&common.release, &values);
     for template in templates {
         let replacements: Vec<_> = template
             .images
             .iter()
-            .filter(|field| field.image != target)
+            .filter(|field| pass == Pass::AfterHelm && field.image != target)
             .collect();
-        if replacements.is_empty() {
-            continue;
-        }
         let version = template
             .object
             .pointer("/metadata/resourceVersion")
@@ -257,11 +487,60 @@ pub(super) async fn reconcile(common: &CommonOpts) -> Result<()> {
             .context("deployment-created SandboxTemplate has no resourceVersion")?;
         let mut patch =
             vec![json!({"op": "test", "path": "/metadata/resourceVersion", "value": version})];
+        if pass == Pass::AfterHelm {
+            let label_path = "/spec/podTemplate/metadata/labels";
+            let mut expected = generic
+                .pointer(label_path)
+                .and_then(Value::as_object)
+                .context("the chart runner SandboxTemplate has no pod labels")?
+                .clone();
+            expected.insert(AGENT_LABEL.into(), json!(template.agent));
+            if template
+                .object
+                .pointer(label_path)
+                .and_then(Value::as_object)
+                != Some(&expected)
+            {
+                patch.push(json!({"op": "add", "path": label_path, "value": expected}));
+            }
+        }
         patch.extend(replacements.into_iter().map(|field| {
             json!({
                 "op": "replace", "path": field.path, "value": target
             })
         }));
+        let mut refs = BTreeSet::new();
+        for kind in ["containers", "initContainers"] {
+            let path = format!("/spec/podTemplate/spec/{kind}");
+            let Some(containers) = template.object.pointer(&path).and_then(Value::as_array) else {
+                continue;
+            };
+            for (index, container) in containers.iter().enumerate() {
+                if let Some(env) = explicit_env(common, container).await? {
+                    refs.extend(secret_references(&env));
+                    patch.push(
+                        json!({"op": "add", "path": format!("{path}/{index}/env"), "value": env}),
+                    );
+                    patch.push(json!({"op": "remove", "path": format!("{path}/{index}/envFrom")}));
+                } else if let Some(env) = container.get("env").and_then(Value::as_array) {
+                    refs.extend(secret_references(env));
+                }
+            }
+        }
+        let args = admission_registration_args(&common.namespace, &fullname, template.agent, &refs);
+        let command = OpsCommand::new("kubectl", args.iter().skip(1).map(plain).collect());
+        let (ok, _, stderr) = run_capture(&command).await?;
+        if !ok {
+            bail!(
+                "could not register deployed runner {} for admission ({}): {}",
+                template.name,
+                admission_registration_hint(&common.namespace),
+                crate::schema_window::redact_probe_text(stderr.trim())
+            );
+        }
+        if patch.len() == 1 {
+            continue;
+        }
         let patch = Value::Array(patch);
         let command = OpsCommand::new(
             "kubectl",
@@ -328,7 +607,7 @@ mod tests {
             object("acme-curie-agent-acme-foreign-runner", Some("acme-foreign"), "Helm", Some("other"), "acme-runner:old"),
             object("acme-curie-agent-acme-layer-runner", Some("acme-layer"), "curie-cli", None, "acme-layer:old")
         ]});
-        let (target, selected) = platform_templates(
+        let (target, _, selected) = platform_templates(
             &items,
             &json!({"agentSandbox": {"runnerImages": {
             "acme-layer": "acme-layer:old"}}}),
@@ -348,6 +627,40 @@ mod tests {
         );
         assert!(selected.iter().all(|template| template.images.len() == 1
             && template.images[0].path == "/spec/podTemplate/spec/containers/1/image"));
+    }
+
+    #[test]
+    fn registration_annotates_only_the_agent_key_on_the_release_namespace() {
+        let refs = BTreeSet::from([
+            "acme-runner-env/ACME_TOKEN".to_string(),
+            "acme-init-env/ACME_INIT".to_string(),
+        ]);
+        let args = admission_registration_args("acme-ns", "acme-curie", "acme-bot", &refs);
+        assert_eq!(
+            args[..6],
+            [
+                "kubectl",
+                "patch",
+                "namespace",
+                "acme-ns",
+                "--type=merge",
+                "-p"
+            ]
+        );
+        assert_eq!(
+            serde_json::from_str::<Value>(&args[6]).unwrap(),
+            json!({"metadata": {"annotations": {
+                "acme-curie.runner-admission.curietech.ai/acme-bot":
+                    "acme-init-env/ACME_INIT\nacme-runner-env/ACME_TOKEN"
+            }}})
+        );
+        let empty =
+            admission_registration_args("acme-ns", "acme-curie", "acme-bot", &BTreeSet::new());
+        assert_eq!(
+            serde_json::from_str::<Value>(&empty[6]).unwrap()["metadata"]["annotations"]
+                ["acme-curie.runner-admission.curietech.ai/acme-bot"],
+            ""
+        );
     }
 
     #[test]

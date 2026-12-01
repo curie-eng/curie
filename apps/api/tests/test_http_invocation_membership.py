@@ -316,7 +316,7 @@ def _runtime(module: ModuleType, scope: dict[str, Any]) -> Any:
         installation_account=scope["account"],
         bot_user_id="U0EXAMPLEBOT",
         binding_ids=(scope["binding"],),
-        human_native_ids=(SENDER,),
+        human_native_ids=scope.get("human_native_ids", (SENDER,)),
         # @spec HTTP-INVOCATION-EXECUTION-24: only a scope that declares trust passes it.
         **({"trusted_namespaces": scope["trusted"]} if scope.get("trusted") else {}),
     )

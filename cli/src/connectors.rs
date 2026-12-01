@@ -2709,6 +2709,42 @@ fn mark_cli_managed(object: &mut Value) {
     }
 }
 
+/// The deployed agent could not be recorded for runner admission. [`sync`]
+/// fails on this where it only warns about a pool it could not clone:
+/// admission refuses every sandbox of an agent it has no record of.
+#[derive(Debug)]
+struct AdmissionRegistrationError(String);
+
+impl std::fmt::Display for AdmissionRegistrationError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for AdmissionRegistrationError {}
+
+/// Record `agent`, and the Secret keys in `refs`, for runner admission.
+async fn register_owning_agent(
+    target: &ClusterTarget,
+    namespace: &str,
+    prefix: &str,
+    agent: &str,
+    refs: &BTreeSet<String>,
+) -> Result<()> {
+    let args =
+        crate::ops::runner_templates::admission_registration_args(namespace, prefix, agent, refs);
+    let failure = match run(&target.args(&args), None).await {
+        Ok((true, ..)) => return Ok(()),
+        Ok((false, _, err)) => err.trim().to_string(),
+        Err(error) => format!("{error:#}"),
+    };
+    Err(AdmissionRegistrationError(format!(
+        "registering the owning-agent sandbox pool for admission failed ({}): {failure}",
+        crate::ops::runner_templates::admission_registration_hint(namespace),
+    ))
+    .into())
+}
+
 /// Clone the generic SandboxTemplate and SandboxWarmPool for one agent.
 ///
 /// Names follow `agent_warm_pool_name`: `{prefix}-agent-{agent}-runner` and
@@ -2716,7 +2752,9 @@ fn mark_cli_managed(object: &mut Value) {
 /// `curietech.ai/agent` is what connector ingress selects. A per-agent
 /// template the Helm release already renders is left alone, along with its
 /// pool. A missing generic template is an error the caller logs; connector
-/// objects already applied stay applied.
+/// objects already applied stay applied. The agent is registered for runner
+/// admission before the clone is applied, and a registration that fails is an
+/// [`AdmissionRegistrationError`] the caller must not log and continue past.
 async fn ensure_owning_agent_pool(
     target: &ClusterTarget,
     namespace: &str,
@@ -2798,12 +2836,29 @@ async fn ensure_owning_agent_pool(
         }
     };
     let document = as_list_document(&[template, pool])?;
+    // Registered before the apply, so admission never meets a pool whose
+    // agent it has no record of. A template this agent already runs keeps the
+    // keys it reads approved until the clone has replaced it.
+    let live = listed
+        .get("items")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .find(|item| object_name_of(item) == Some(template_name.as_str()))
+        .map(crate::ops::runner_templates::template_secret_references)
+        .unwrap_or_default();
+    register_owning_agent(target, namespace, &prefix, agent, &live).await?;
     let (ok, _out, err) = run(&target.args(&apply_args(namespace)), Some(&document)).await?;
     if !ok {
         anyhow::bail!(
             "applying the owning-agent sandbox pool failed: {}",
             err.trim()
         );
+    }
+    // The clone reads only the Secret keys the chart template reads, so once
+    // it is live the registration approves the agent label and no further key.
+    if !live.is_empty() {
+        register_owning_agent(target, namespace, &prefix, agent, &BTreeSet::new()).await?;
     }
     crate::ui::ui().note(&format!(
         "connectors: cloned sandbox pool {pool_name} for {agent}"
@@ -2976,11 +3031,16 @@ pub async fn sync(prepared: PreparedConnectorSync) -> Result<ConnectorSync> {
     // Hosted connectors are only reachable from pods labeled for this agent.
     // Clone the chart's generic sandbox onto that label unless the Helm release
     // already renders this agent's template; `ensure_owning_agent_pool` checks.
-    // A failure here is logged: the connector objects above are already applied.
+    // A pool that cannot be cloned is logged: the connector objects above are
+    // already applied. An agent that cannot be registered for runner admission
+    // fails the deploy, since every sandbox it asks for would be refused.
     if !workloads.is_empty() {
         if let Err(error) =
             ensure_owning_agent_pool(&bound_target, &namespace, &target.release, &agent_name).await
         {
+            if error.is::<AdmissionRegistrationError>() {
+                return Err(error);
+            }
             ui.warn(&format!(
                 "connectors: skipped the owning-agent sandbox pool for {agent_name}: {error:#}"
             ));

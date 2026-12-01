@@ -23,6 +23,7 @@ dependencies = [
     # because this package imports it directly.
     "pyjwt[crypto]>=2.10",
     "redis>=5.0",
+    "rfc8785>=0.1.4",
     "plugin-format",
     "aci-protocol",
     # @spec PROTECTED-HOOK-LANE-1: shared internal source/transport authority.

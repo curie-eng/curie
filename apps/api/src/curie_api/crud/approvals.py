@@ -1,9 +1,10 @@
 """Database access for approvals."""
 
+import json
 import uuid
 from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime, timedelta
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, NamedTuple
 
 from aci_protocol import ApprovalRequest
 from aci_protocol.turn import route_identity
@@ -24,6 +25,7 @@ from sqlalchemy.sql.elements import ColumnElement
 from ..approval_schedule import resolve_route_schedule
 from ..approver_dm import dm_route
 from ..approvers import card_on_requesting_surface
+from ..connector_decisions import DecisionIdentity, DecisionRequest, SourceAcknowledgement
 from ..models import (
     Agent,
     AgentChannel,
@@ -64,6 +66,7 @@ async def insert_approval(
     traceparent: str | None = None,
     approval_id: uuid.UUID | None = None,
     selection: "ApprovalSelection | None" = None,
+    proof_request: DecisionRequest | None = None,
 ) -> Approval:
     """Borrowed insert/flush only. @spec HTTP-APPROVAL-CONTINUITY-5/9.
 
@@ -110,6 +113,8 @@ async def insert_approval(
         approval.selection_nonce = selection.nonce
         approval.selection_arguments_sha256 = selection.arguments_sha256
         approval.selected_approvers = selection.approvers
+    if proof_request is not None:
+        approval.proof_request = proof_request.model_dump(mode="json")
     if approval_id is not None:
         approval.id = approval_id
     session.add(approval)
@@ -132,6 +137,53 @@ async def create_approval(
 
 async def get_approval(session: AsyncSession, approval_id: uuid.UUID) -> Approval | None:
     return await session.get(Approval, approval_id)
+
+
+class ConnectorDecision(NamedTuple):
+    approval_id: uuid.UUID
+    request: DecisionRequest
+    approver: DecisionIdentity
+    approved_at: int
+    source_ack: SourceAcknowledgement | None
+    destination_audience: str | None
+
+
+async def get_connector_decision(
+    session: AsyncSession, approval_id: uuid.UUID,
+) -> ConnectorDecision | None:
+    """Read committed decision facts inside the caller's redemption transaction."""
+    row = await session.get(Approval, approval_id, populate_existing=True)
+    if (
+        row is None or row.status != ApprovalStatus.approved or row.resolved_at is None
+        or row.proof_request is None or row.proof_approver is None
+    ):
+        return None
+    request = DecisionRequest.model_validate_json(json.dumps(row.proof_request))
+    if request.agent_id != row.agent_id:
+        raise ValueError("stored approval caller mismatch")
+    return ConnectorDecision(
+        approval_id=row.id,
+        request=request,
+        approver=DecisionIdentity.model_validate(row.proof_approver),
+        approved_at=int(row.resolved_at.replace(tzinfo=UTC).timestamp()),
+        source_ack=(None if row.proof_source_ack is None else
+                    SourceAcknowledgement.model_validate(row.proof_source_ack)),
+        destination_audience=row.proof_destination_audience,
+    )
+
+
+def connector_decision_evidence(row: Approval) -> dict[str, Any]:
+    if row.proof_request is None:
+        return {}
+    return {"connector_decision": {
+        **row.proof_request,
+        "destination_audience": row.proof_destination_audience,
+        "approver": row.proof_approver,
+        "approved_at": (int(row.resolved_at.replace(tzinfo=UTC).timestamp())
+                        if row.resolved_at is not None and row.status == ApprovalStatus.approved
+                        else None),
+        "source_ack": row.proof_source_ack,
+    }}
 
 
 async def claim_due_reminders(

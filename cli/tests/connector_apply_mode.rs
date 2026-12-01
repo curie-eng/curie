@@ -1,7 +1,9 @@
 //! Fix pin for #5131: the connector List is written with one server-side apply
 //! under the CLI's own field manager, so a concurrent create by the in-cluster
 //! connector reconciler becomes an update instead of an `AlreadyExists` error.
-//! The owning-agent sandbox pool clone stays a client-side apply.
+//! The owning-agent sandbox pool clone stays a client-side apply, and the
+//! agent is registered for runner admission before that apply: a registration
+//! the cluster refuses fails the deploy with no pool applied.
 //!
 //! Uses only `prepare`/`sync`/`bind_current_cluster` (already on main) plus a
 //! fake kubectl that records every invocation, so reversing the fix in
@@ -45,6 +47,7 @@ fn restore_path(previous: Option<OsString>) {
 
 /// A fake kubectl that logs each argv to `argv.log` and, for every apply,
 /// writes the argv and the stdin body to `apply-<n>.argv` / `apply-<n>.body`.
+/// It refuses the Namespace patch while `refuse-registration` exists.
 fn fake_kubectl(log: &Path) -> String {
     let log = log.display();
     format!(
@@ -64,6 +67,13 @@ case " $* " in
     exit 0
     ;;
   *" delete "*)
+    exit 0
+    ;;
+  *" patch namespace "*)
+    if [ -e "$LOG/refuse-registration" ]; then
+      printf '%s\n' 'Error from server (Forbidden): namespaces "acme-ns" is forbidden' >&2
+      exit 1
+    fi
     exit 0
     ;;
   *" get secret "*)
@@ -217,9 +227,23 @@ fn connector_manifests(with_secret: bool) -> Vec<Value> {
 
 /// Drive `prepare` + `sync` for one hosted connector against the fake kubectl.
 async fn record_sync(with_secret: bool) -> Recorded {
+    let (result, recorded) = drive_sync(with_secret, false).await;
+    result.expect("sync against a Ready fake cluster succeeds");
+    recorded
+}
+
+/// As [`record_sync`], returning what `sync` returned. `refuse_registration`
+/// makes the fake cluster refuse the runner admission registration.
+async fn drive_sync(
+    with_secret: bool,
+    refuse_registration: bool,
+) -> (Result<(), String>, Recorded) {
     let _lock = crate::support::ENV_LOCK.lock().await;
     let bin = tempfile::tempdir().expect("bin");
     let log = tempfile::tempdir().expect("log");
+    if refuse_registration {
+        std::fs::write(log.path().join("refuse-registration"), "").expect("refusal marker");
+    }
     test_executable::install_in(bin.path(), "kubectl", &fake_kubectl(log.path()));
     let previous = prepend_path(bin.path());
     let result = async {
@@ -256,8 +280,10 @@ async fn record_sync(with_secret: bool) -> Recorded {
     }
     .await;
     restore_path(previous);
-    result.expect("sync against a Ready fake cluster succeeds");
-    read_recorded(log.path())
+    (
+        result.map(|_| ()).map_err(|error| format!("{error:#}")),
+        read_recorded(log.path()),
+    )
 }
 
 fn assert_server_side(call: &ApplyCall) {
@@ -355,4 +381,51 @@ async fn connector_without_owned_secret_applies_server_side() {
     assert!(!kinds.iter().any(|k| k == "Secret"), "{kinds:?}");
     assert!(kinds.iter().any(|k| k == "Deployment"), "{kinds:?}");
     assert_server_side(call);
+}
+
+/// Admission refuses every sandbox of an agent it has no record of, so the
+/// agent is registered on the release Namespace before its pool exists.
+#[tokio::test]
+async fn owning_agent_is_registered_before_its_pool_is_applied() {
+    let recorded = record_sync(true).await;
+    let position = |wanted: &dyn Fn(&str) -> bool| {
+        recorded
+            .argv_lines
+            .iter()
+            .position(|line| wanted(line))
+            .unwrap_or_else(|| panic!("call missing from: {:#?}", recorded.argv_lines))
+    };
+    let registration = position(&|line| {
+        line.contains(&format!("patch namespace {NAMESPACE} --type=merge"))
+            && line.contains(&format!(".runner-admission.curietech.ai/{AGENT}"))
+    });
+    let pool_apply =
+        position(&|line| line.contains("apply -f -") && !line.contains("--server-side"));
+    assert!(
+        registration < pool_apply,
+        "the registration must precede the pool apply: {:#?}",
+        recorded.argv_lines
+    );
+    assert_eq!(recorded.pool_applies().len(), 1);
+}
+
+/// A registration the cluster refuses is not a warning: the deploy fails, and
+/// no pool that admission would deny is left behind.
+#[tokio::test]
+async fn refused_registration_fails_the_deploy_and_applies_no_pool() {
+    let (result, recorded) = drive_sync(true, true).await;
+    let error = result.expect_err("a refused registration must fail the deploy");
+    assert!(
+        error.contains("admission") && error.contains("Forbidden"),
+        "{error}"
+    );
+    assert!(
+        recorded.pool_applies().is_empty(),
+        "no sandbox pool may be applied for an unregistered agent"
+    );
+    assert_eq!(
+        recorded.connector_applies().len(),
+        1,
+        "the connector objects are applied before the pool is considered"
+    );
 }

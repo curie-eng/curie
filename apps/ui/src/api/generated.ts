@@ -6908,6 +6908,8 @@ export interface components {
             /** Expires In Seconds */
             expires_in_seconds?: number | null;
             notification?: components["schemas"]["ApprovalNotificationTarget"] | null;
+            /** Proof Required Tools */
+            proof_required_tools?: string[] | null;
             /** Remind Every S */
             remind_every_s?: number | null;
             /** Resolution */
@@ -6927,6 +6929,8 @@ export interface components {
             /** Expires In Seconds */
             expires_in_seconds?: number | null;
             notification?: components["schemas"]["ApprovalTargetOut"] | null;
+            /** Proof Required Tools */
+            proof_required_tools?: string[] | null;
             /** Remind Every S */
             remind_every_s?: number | null;
             /** Resolution */

@@ -5,7 +5,7 @@ registration allocates one immutable UUID whose audience URN is
 ``urn:curie:connector:<tenant_id>:<id>``.
 
 Revision ID: 0199
-Revises: 0188
+Revises: 0198
 """
 
 from collections.abc import Sequence
@@ -15,7 +15,7 @@ from alembic import op
 from sqlalchemy.dialects import postgresql
 
 revision: str = "0199"
-down_revision: str = "0188"
+down_revision: str = "0198"
 branch_labels: str | Sequence[str] | None = None
 depends_on: str | Sequence[str] | None = None
 

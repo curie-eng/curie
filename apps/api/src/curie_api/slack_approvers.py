@@ -346,7 +346,7 @@ class SlackApproverSetSelector:
             # approvers, exactly as before #420 (AC4).
             return SlackChannelMembers(approval.card_channel or approval.reply_channel)
         if approvers.users:
-            return ExplicitUsers(approvers.users)
+            return ExplicitUsers([user for user in approvers.users if not user.startswith("oidc:")])
         group = approvers.group
         if group is None:
             # A Slack card whose route lists only approver ``emails`` (ADR-0177 amendment

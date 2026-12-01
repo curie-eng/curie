@@ -174,10 +174,9 @@ def _parse_approval_targets(
     because JSONB may be written out of band: the retired ``channel`` key, a
     non-Slack resolver, an unknown target field, a half-configured transport,
     or duplicate targets must not produce a durable approval with ambiguous
-    authority. The operator-owned route keys ``approvers``,
-    ``approver_ticket`` and ``separation`` (ADR-0271 decision 1) are accepted
-    but never interpreted here: card targets come only from ``resolution`` and
-    ``notification``, and every other unknown route key is refused.
+    authority. The API evaluates ``approvers``, ``approver_ticket``,
+    ``separation``, and ``proof_required_tools``. The worker derives card targets
+    from ``resolution`` and ``notification`` and refuses unknown route keys.
 
     ADR-0168 decision 3: a Slack notification names its identity in
     ``adapter``, or none for the default, and has no endpoint; any other kind
@@ -194,6 +193,7 @@ def _parse_approval_targets(
         "approver_ticket",
         "separation",
         "remind_every_s",
+        "proof_required_tools",
     }:
         return None
 

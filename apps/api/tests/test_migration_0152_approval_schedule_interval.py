@@ -13,10 +13,9 @@ from sqlalchemy.exc import IntegrityError
 def _record(row: dict[str, object]) -> SimpleNamespace:
     """The row as the current API reads it.
 
-    Below 0153 the row has no selection columns; 0153 reads every existing
-    approval as ``ordinary``, whose digest covers only the record fields.
+    Revisions 0153 and 0198 keep existing approvals ordinary and without proof.
     """
-    return SimpleNamespace(**{"selection_mode": "ordinary", **row})
+    return SimpleNamespace(selection_mode="ordinary", proof_request=None, **row)
 
 
 def test_schedule_expansion_preserves_existing_approval_authority(
