@@ -110,6 +110,7 @@ from .personal_auth import (
     AuthMode,
     InvalidAuthModeError,
     PersonalAuthError,
+    WorkspaceSettingsRefusedError,
     effective_auth_mode,
 )
 from .platform_slack.capability import ChannelReadTurn
@@ -1186,6 +1187,8 @@ class SessionRunner:
                 "session start failed error_class=%s: personal model authentication refused",
                 type(exc).__name__,
             )
+        elif isinstance(exc, WorkspaceSettingsRefusedError):
+            logger.error("session start failed error_class=%s", type(exc).__name__)
         elif exc is not None:
             logger.error("session start failed error_class=%s: %s", type(exc).__name__, exc)
 
@@ -1873,11 +1876,14 @@ class SessionRunner:
                             # refused, invalid mode) keep the runner-error class
                             # but never log or copy their text: the class only.
                             refusal = isinstance(exc, PersonalAuthError)
+                            log_reason = "personal model authentication refused" if refusal else exc
+                            if isinstance(exc, WorkspaceSettingsRefusedError):
+                                log_reason = "workspace settings refused"
                             logger.error(
                                 "turn failed session=%s error_class=%s: %s duration_ms=%d",
                                 self._session_id,
                                 type(exc).__name__,
-                                "personal model authentication refused" if refusal else exc,
+                                log_reason,
                                 int((time.monotonic() - start) * 1000),
                             )
                             self._status = SessionStatus.CLASSIFIED_FAILURE

@@ -799,6 +799,10 @@ class ClaudeAgentSession:
         from .mcp_stdio import sanitize_mcp_servers
 
         combined_env = {**snapshot, **self._options.env}
+        personal = effective_auth_mode(snapshot, self._options.env) is AuthMode.PERSONAL
+        # An explicit value, including an empty one, fences the inherited grant.
+        grant = require_owner_grant(combined_env) if personal else None
+        inspect_workspace_settings(self._options.cwd or os.getcwd())
         denied = platform_credential_names(snapshot) | platform_credential_names(combined_env)
         register_held_secrets(
             [value for name, value in combined_env.items() if name in denied]
@@ -806,8 +810,8 @@ class ClaudeAgentSession:
         self._options.mcp_servers = sanitize_mcp_servers(
             self._options.mcp_servers, combined_env, denied_names=denied, inherited_env=snapshot,
         )
-        if effective_auth_mode(snapshot, self._options.env) is AuthMode.PERSONAL:
-            await self._connect_personal(snapshot)
+        if grant is not None:
+            await self._connect_personal(snapshot, grant)
             return
         for key in list(self._options.env):
             if key in denied and key not in CLI_PARENT_MODEL_KEYS:
@@ -828,20 +832,17 @@ class ClaudeAgentSession:
                 os.environ.clear()
                 os.environ.update(snapshot)
 
-    async def _connect_personal(self, snapshot: dict[str, str]) -> None:
+    async def _connect_personal(self, snapshot: dict[str, str], grant: str) -> None:
         """Launch with the owner grant as the only model credential (#5373, ADR 0268).
 
-        Every refusal raises here, before ``ClaudeSDKClient.connect`` starts any
-        subprocess. The CLI then gets fresh config dirs and an env with every
+        Managed policy is checked before ``ClaudeSDKClient.connect`` starts any
+        subprocess. The CLI gets fresh config dirs and an env with every
         competing source removed; the shell pin and credential scrubbing stay.
         """
 
         from .subprocess_env import cli_parent_env, platform_credential_names, sdk_shell_env
 
         options_env = self._options.env
-        # An explicit value, including an empty one, fences the inherited grant.
-        grant = require_owner_grant({**snapshot, **options_env})
-        inspect_workspace_settings(self._options.cwd or os.getcwd())
         inspect_managed_policy(
             implementer_model=self._options.model,
             reviewer_model=options_env.get(_SDK_REVIEWER_MODEL_ENV),

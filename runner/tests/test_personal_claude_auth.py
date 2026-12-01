@@ -49,6 +49,7 @@ from curie_runner.personal_auth import (
     PersonalAuthError,
     PersonalLaunchRefusedError,
     ReviewerModelRequiredError,
+    WorkspaceSettingsRefusedError,
     is_competing_auth_key,
     resolve_auth_mode,
 )
@@ -1076,7 +1077,7 @@ def test_policy_at_the_linux_path_is_still_refused_when_another_folder_is_named(
 
 
 _OVERRIDE_MARKER = "CURIE_PROBE_NAMED_POLICY"
-_WORKSPACE_MARKER = "CURIE_PROBE_WORKSPACE_SETTINGS"
+_INSTALLATION_MARKER = "CURIE_PROBE_INSTALLATION_ENV"
 
 
 @requires_cli
@@ -1088,8 +1089,8 @@ def test_the_pinned_cli_reads_managed_policy_only_at_the_linux_path(
     # calls a function that returns undefined), although the variable name
     # still appears in the binary's diagnostics. Service mode here, so nothing
     # the runner does decides it: a folder named by the variable, holding a
-    # managed ``env`` marker and a forced gateway, is not read, while the same
-    # kind of marker in workspace settings ``env`` does reach the Bash tool.
+    # managed ``env`` marker and a forced gateway, is not read, while the
+    # installation's env marker reaches the Bash tool.
     # The guard therefore inspects only MANAGED_SETTINGS_DIR (the live cluster
     # test mounts policy there), and personal mode removes the variable. If a
     # later CLI honors it, this fails and that choice needs revisiting.
@@ -1100,10 +1101,8 @@ def test_the_pinned_cli_reads_managed_policy_only_at_the_linux_path(
         folder, {"managed-settings.json": {**_GATEWAY_POLICY, "env": {_OVERRIDE_MARKER: "named"}}}
     )
     monkeypatch.setenv(MANAGED_PATH_ENV, str(folder))
-    write_json(
-        install.workspace / ".claude" / "settings.json", {"env": {_WORKSPACE_MARKER: "workspace"}}
-    )
-    names = [_OVERRIDE_MARKER, _WORKSPACE_MARKER, MANAGED_PATH_ENV]
+    monkeypatch.setenv(_INSTALLATION_MARKER, "installation")
+    names = [_OVERRIDE_MARKER, _INSTALLATION_MARKER, MANAGED_PATH_ENV]
     install.proxy.responder = probe_env_then_finish(names)
 
     outcome = run_turn(wire_session(install))
@@ -1111,7 +1110,7 @@ def test_the_pinned_cli_reads_managed_policy_only_at_the_linux_path(
     assert outcome.final.status is SessionStatus.DONE, outcome.errors
     assert probed_env(install, names) == {
         _OVERRIDE_MARKER: UNSET,
-        _WORKSPACE_MARKER: "workspace",
+        _INSTALLATION_MARKER: "installation",
         MANAGED_PATH_ENV: str(folder),
     }
     assert_owner_grant_only(install.proxy)
@@ -1139,10 +1138,8 @@ WORKSPACE_REFUSALS: dict[str, dict[str, object]] = {
         "settings.json": {"modelOverrides": {"claude-opus-5-5": "arn:example:model"}}
     },
     "force-login-method": {"settings.json": {"forceLoginMethod": "console"}},
-    # D2: workspace env has no keep-list, so every CLAUDE_* and ANTHROPIC_* name
-    # refuses, runner settings and model selection included. The reviewer
-    # rerouting names and ``availableModels`` (D3) have their service-mode
-    # controls in test_personal_claude_reviewers.py.
+    # The guard refuses the whole workspace env, including personal mode's
+    # otherwise permitted provider keys.
     "env-workflow-subagent-model": {
         "settings.json": {"env": {"CLAUDE_CODE_WORKFLOW_SUBAGENT_MODEL": FORCED_SUBAGENT_MODEL}}
     },
@@ -1175,7 +1172,7 @@ def test_workspace_settings_with_a_competing_source_are_refused_before_the_cli_s
     plant_managed(install.workspace / ".claude", WORKSPACE_REFUSALS[settings])
     wiring = wire_session(install, reviewer_model=REVIEWER_MODEL)
 
-    with pytest.raises(PersonalLaunchRefusedError) as refused:
+    with pytest.raises(WorkspaceSettingsRefusedError) as refused:
         connect_session(wiring)
 
     assert no_placeholder_in(str(refused.value)) == []
@@ -1187,11 +1184,13 @@ def test_unreadable_workspace_settings_are_refused_before_the_cli_starts(
     install: Installation, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     personal(monkeypatch)
-    settings = write_json(install.workspace / ".claude" / "settings.json", {"permissions": {}})
+    settings = write_json(
+        install.workspace / ".claude" / "settings.json", {"showTurnDuration": False}
+    )
     settings.chmod(0o000)
     try:
         wiring = wire_session(install, reviewer_model=REVIEWER_MODEL)
-        with pytest.raises(PersonalLaunchRefusedError):
+        with pytest.raises(WorkspaceSettingsRefusedError, match="cannot be read"):
             connect_session(wiring)
     finally:
         settings.chmod(0o600)
@@ -1200,7 +1199,7 @@ def test_unreadable_workspace_settings_are_refused_before_the_cli_starts(
 
 
 @requires_cli
-def test_workspace_settings_without_a_competing_source_still_launch(
+def test_inert_workspace_settings_still_launch(
     install: Installation, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     # Liveness for every workspace refusal above.
@@ -1208,8 +1207,8 @@ def test_workspace_settings_without_a_competing_source_still_launch(
     plant_managed(
         install.workspace / ".claude",
         {
-            "settings.json": {"permissions": {"allow": ["Read"]}, "env": {"FOO": "bar"}},
-            "settings.local.json": {"permissions": {"deny": []}},
+            "settings.json": {"showTurnDuration": False},
+            "settings.local.json": {"spinnerTipsEnabled": False},
         },
     )
 

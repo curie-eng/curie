@@ -527,13 +527,7 @@ CLI starts:
    directories the runner creates per connect and removes on close, so a saved
    login, a signed-in gateway session, user settings with `apiKeyHelper` and
    named profiles are excluded.
-5. Workspace `.claude/settings.json` or `.claude/settings.local.json` that sets a
-   credential helper, a forced login, `modelOverrides`, `availableModels`,
-   `fallbackModel`, any `CLAUDE_*` or `ANTHROPIC_*` `env` name (no keep-list,
-   since the workspace is agent writable), or a competing or transport `env`
-   key refuses the launch (`PersonalLaunchRefusedError`). Env names are
-   compared case-insensitively.
-6. Managed policy under `/etc/claude-code` (`managed-settings.json`, then
+5. Managed policy under `/etc/claude-code` (`managed-settings.json`, then
    `managed-settings.d/*.json`) that forces gateway login, names a credential
    helper, `policyHelper` or `policyHelpers`, puts a competing variable, any
    `ANTHROPIC_*` name or an unlisted `CLAUDE_*` name in `env`, or cannot be
@@ -556,10 +550,22 @@ is derived from the credential. The `--bare` flag is never passed and the
 setting sources stay `user`, `project`, `local` (ADR 0189).
 
 Out of scope here: worker emission of the personal boot env (#5378) and
-containment of the grant inside the sandbox (#5374). Known residual: the CLI
-reloads project and local settings during a session, and the guard inspects
-them only at launch, so a `.claude/settings.local.json` written mid-session is
-not re-inspected. That channel belongs to #5374.
+containment of the grant inside the sandbox (#5374).
+
+### Workspace Claude settings
+
+Before starting the Claude CLI, the runner checks `.claude/settings.json` and
+`.claude/settings.local.json` in the workspace in both service and personal
+mode. Each file may be absent or contain a JSON object with `$schema` (a
+string) and the boolean display preferences `prefersReducedMotion`,
+`showTurnDuration`, and `spinnerTipsEnabled`. All keys are optional. Any other
+key, including `hooks`, `env`, `permissions`, `disableAllHooks`, credential
+helpers, and model overrides, fails the turn with the filename and refused
+keys. Unreadable and malformed settings files also fail the turn.
+
+The runner still loads the `project` and `local` sources so workspace
+`CLAUDE.md` instructions remain available (ADR 0189). The guard runs at
+connect. The CLI can reload workspace settings after it starts (#5374).
 
 ## Build and smoke
 

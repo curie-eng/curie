@@ -25,10 +25,11 @@ alias. Observed on CLI 2.1.301 with these role files:
 ``CLAUDE_CODE_SUBAGENT_MODEL_FORCE=1`` with ``CLAUDE_CODE_SUBAGENT_MODEL=<id>``
 runs every role on ``<id>``; ``CLAUDE_CODE_SUBAGENT_MODEL_FORCE=1`` alone makes
 each role inherit the implementer's model; ``CLAUDE_CODE_SUBAGENT_MODEL`` alone
-changes nothing; and a workspace ``availableModels`` that leaves the role's
-model out makes it inherit the implementer's model. Each route has a service
-mode control here, then the personal exclusion: env routes are removed (D5),
-settings routes refuse before the CLI starts (D2, D3). The workflow sibling
+changes nothing; and an ``availableModels`` that leaves the role's model out
+makes it inherit the implementer's model. The service controls exercise these
+routes through the installation env and user settings. Personal mode removes
+the env routes (D5), and both modes refuse workspace settings that reroute a
+role (D2, D3). The workflow sibling
 ``CLAUDE_CODE_WORKFLOW_SUBAGENT_MODEL`` did not change an ``Agent`` role's model
 on CLI 2.1.301, so it is pinned by the classifier, the env readback and the
 settings refusals in ``test_personal_claude_auth.py`` instead.
@@ -54,7 +55,7 @@ from curie_runner.adapter import (
     model_message_to_conversation,
 )
 from curie_runner.history import ConversationMessage, HarnessReplayState
-from curie_runner.personal_auth import AUTH_MODE_ENV, PersonalLaunchRefusedError
+from curie_runner.personal_auth import AUTH_MODE_ENV, AuthMode, WorkspaceSettingsRefusedError
 from personal_auth_support import (
     FORCED_SUBAGENT_MODEL,
     IMPLEMENTER_MARKER,
@@ -368,13 +369,13 @@ def _plant_workspace(install: Installation, files: Mapping[str, object]) -> None
 
 @requires_cli
 @pytest.mark.parametrize("case", list(REROUTING_SETTINGS))
-def test_rerouting_workspace_settings_are_live_in_service_mode(
+def test_rerouting_user_settings_are_live_in_service_mode(
     install: Installation, monkeypatch: pytest.MonkeyPatch, case: str
 ) -> None:
-    # The positive control for the refusal below.
     files, implementer, roles = REROUTING_SETTINGS[case]
     monkeypatch.setenv("CLAUDE_CODE_OAUTH_TOKEN", OWNER_GRANT)
-    _plant_workspace(install, files)
+    content, = files.values()
+    write_json(install.home / ".claude" / "settings.json", content)
 
     _, by_role = _review_turn(install, reviewer_model=REVIEWER_MODEL)
 
@@ -385,16 +386,18 @@ def test_rerouting_workspace_settings_are_live_in_service_mode(
 
 
 @pytest.mark.parametrize("case", list(REROUTING_SETTINGS))
+@pytest.mark.parametrize("mode", list(AuthMode))
 def test_rerouting_workspace_settings_are_refused_before_the_cli_starts(
-    install: Installation, monkeypatch: pytest.MonkeyPatch, case: str
+    install: Installation, monkeypatch: pytest.MonkeyPatch, case: str, mode: AuthMode
 ) -> None:
     files, _, _ = REROUTING_SETTINGS[case]
-    _personal(monkeypatch)
+    monkeypatch.setenv(AUTH_MODE_ENV, mode.value)
+    monkeypatch.setenv("CLAUDE_CODE_OAUTH_TOKEN", OWNER_GRANT)
     _plant_workspace(install, files)
     bundle, _ = _review_bundle(install)
     wiring = wire_session(install, reviewer_model=REVIEWER_MODEL, plugin_dir=bundle, max_turns=8)
 
-    with pytest.raises(PersonalLaunchRefusedError):
+    with pytest.raises(WorkspaceSettingsRefusedError):
         connect_session(wiring)
 
     assert_cli_never_started(install.proxy)
@@ -404,14 +407,13 @@ def test_rerouting_workspace_settings_are_refused_before_the_cli_starts(
 def test_workspace_settings_without_a_rerouting_key_still_run_both_reviewers(
     install: Installation, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    # Liveness for the refusals above: ordinary project and local settings,
-    # including a non-provider env name, keep both roles on the reviewer.
+    # Inert settings keep both roles on the configured reviewer model.
     _personal(monkeypatch)
     _plant_workspace(
         install,
         {
-            "settings.json": {"permissions": {"allow": ["Read"]}, "env": {"FOO": "bar"}},
-            "settings.local.json": {"permissions": {"deny": []}},
+            "settings.json": {"showTurnDuration": False},
+            "settings.local.json": {"spinnerTipsEnabled": False},
         },
     )
 
@@ -433,7 +435,7 @@ def test_a_managed_allowlist_naming_both_models_keeps_both_roles_on_the_reviewer
     # mapping and an empty deny list are allowed).
     # The pinned CLI reads managed policy only at /etc/claude-code, so this
     # proves the guard's decision offline; the CLI-side effect of an allowlist
-    # or a mapping is the workspace control above.
+    # or a mapping is the user settings control above.
     _personal(monkeypatch)
     write_json(
         managed_dir / "managed-settings.json",
@@ -453,7 +455,7 @@ def test_a_managed_allowlist_naming_both_models_keeps_both_roles_on_the_reviewer
     assert_owner_grant_only(install.proxy)
 
 
-# --- workspace fallbackModel ------------------------------------------------------------
+# --- fallbackModel ------------------------------------------------------------
 #
 # The CLI's settings schema (CLI 2.1.301 binary): ``fallbackModel`` is "Fallback
 # model(s) tried in order when the primary model is overloaded or unavailable",
@@ -488,12 +490,13 @@ def _fail_reviewer_model(error: ErrorReply) -> Callable[[_ReviewScript], Respond
 
 @requires_cli
 @pytest.mark.parametrize("error", list(_FALLBACK_ERRORS))
-def test_a_workspace_fallback_model_takes_over_a_failed_reviewer_request_in_service_mode(
+def test_a_user_fallback_model_takes_over_a_failed_reviewer_request_in_service_mode(
     install: Installation, monkeypatch: pytest.MonkeyPatch, error: str
 ) -> None:
-    # The positive control for the refusal below.
     monkeypatch.setenv("CLAUDE_CODE_OAUTH_TOKEN", OWNER_GRANT)
-    _plant_workspace(install, _FALLBACK_SETTINGS["project"])
+    write_json(
+        install.home / ".claude" / "settings.json", _FALLBACK_SETTINGS["project"]["settings.json"]
+    )
 
     _, by_role = _review_turn(
         install,
@@ -509,15 +512,17 @@ def test_a_workspace_fallback_model_takes_over_a_failed_reviewer_request_in_serv
 
 
 @pytest.mark.parametrize("settings", list(_FALLBACK_SETTINGS))
+@pytest.mark.parametrize("mode", list(AuthMode))
 def test_a_workspace_fallback_model_is_refused_before_the_cli_starts(
-    install: Installation, monkeypatch: pytest.MonkeyPatch, settings: str
+    install: Installation, monkeypatch: pytest.MonkeyPatch, settings: str, mode: AuthMode
 ) -> None:
-    _personal(monkeypatch)
+    monkeypatch.setenv(AUTH_MODE_ENV, mode.value)
+    monkeypatch.setenv("CLAUDE_CODE_OAUTH_TOKEN", OWNER_GRANT)
     _plant_workspace(install, _FALLBACK_SETTINGS[settings])
     bundle, _ = _review_bundle(install)
     wiring = wire_session(install, reviewer_model=REVIEWER_MODEL, plugin_dir=bundle, max_turns=8)
 
-    with pytest.raises(PersonalLaunchRefusedError):
+    with pytest.raises(WorkspaceSettingsRefusedError):
         connect_session(wiring)
 
     assert_cli_never_started(install.proxy)
