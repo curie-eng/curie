@@ -7,10 +7,10 @@ request is refused in the shape ``tests/vectors/connector-caller-refusal.json``
 freezes, without contacting the server.
 
 The bundled Claude CLI sends the caller header on OAuth discovery and
-registration requests as well as on ``/mcp``. A connector with gated tools
-requires inspectable JSON-RPC on POST and accepts bodyless GET and DELETE
-on every path. Declared routes admit connector-scoped ``ccr`` tokens under
-their own body limits (ADR 0240).
+registration requests as well as on ``/mcp``. On a connector with gated
+tools, caller-token traffic requires inspectable JSON-RPC on POST and
+accepts bodyless GET and DELETE. Declared routes admit connector-scoped
+``ccr`` tokens and stream under their own body limits (ADR 0240).
 
 ADR 0271 decision 7: when an admitted ``tools/call`` spends a grant, the proxy
 tells the connector so with one ``X-Curie-Grant-Verified`` header carrying the
@@ -661,9 +661,7 @@ def _matching_grant(
     return None
 
 
-def _grant_refused(
-    request: web.Request, agent: str, body: bytes, now: int, *, route: RouteConfig | None
-) -> _GrantCheck:
+def _grant_refused(request: web.Request, agent: str, body: bytes, now: int) -> _GrantCheck:
     """Refuse, attest or forward the tools/call in this admitted POST (ADR 0271 decision 7).
 
     A gated call needs exactly one live grant for it, spent here. Two gated
@@ -691,8 +689,6 @@ def _grant_refused(
     except (ValueError, RecursionError):
         return _GrantCheck(refusal="invalid_json" if inspect_mcp else None)
     gated = [call for call in found.calls if _is_gated(config, call.name)]
-    if route is not None:
-        return _GrantCheck(refusal="gated_call_on_declared_route" if gated else None)
     presented = request.headers.getall(GRANT_HEADER, [])
     if gated:
         if len(gated) > 1:
@@ -917,33 +913,31 @@ async def _handle(request: web.Request, handler: Handler) -> web.StreamResponse:
         decision = _decide_route(request) if route is not None else _decide(request)
     refusal = decision.refusal
     forwarded = _forwardable(request.headers)
-    inspect_mcp = bool(config.gated_tools)
     grant_reason: str | None = None
     attested: str | None = None
     body: bytes | None = None
     counted: _CountedBody | None = None
-    if refusal is None and route is not None and not inspect_mcp:
+    if refusal is None and route is not None:
+        # Never buffered: a declared route takes files, and the limit is its own.
         if _declared_too_large(request, route.max_body_bytes):
             return _too_large(request, decision.agent, route)
         if request.body_exists:
             counted = _CountedBody(request, route.max_body_bytes)
     elif refusal is None:
+        inspect_mcp = bool(config.gated_tools)
         if inspect_mcp:
             grant_reason = _mcp_transport_refusal(request, forwarded)
         read_post = request.method == "POST" and (inspect_mcp or request.body_exists)
         if grant_reason is None and read_post:
-            limit = _MAX_BODY_BYTES if route is None else min(_MAX_BODY_BYTES, route.max_body_bytes)
-            if _declared_too_large(request, limit):
-                return _too_large(request, decision.agent, route)
+            if _declared_too_large(request, _MAX_BODY_BYTES):
+                return _too_large(request, decision.agent, None)
             try:
                 body = await request.read()
             except web.HTTPRequestEntityTooLarge:
-                return _too_large(request, decision.agent, route)
-            if len(body) > limit:
-                return _too_large(request, decision.agent, route)
-            check = _grant_refused(
-                request, decision.agent or "", body, int(request.app[_CLOCK]()), route=route
-            )
+                return _too_large(request, decision.agent, None)
+            if len(body) > _MAX_BODY_BYTES:
+                return _too_large(request, decision.agent, None)
+            check = _grant_refused(request, decision.agent or "", body, int(request.app[_CLOCK]()))
             grant_reason, attested = check.refusal, check.attested
         elif grant_reason is None and request.body_exists:
             # ADR 0240 decision 3: other methods stream under the same 1 MiB limit.

@@ -56,6 +56,7 @@ class _Upstream:
 
     def __init__(self) -> None:
         self.seen: list[dict[str, Any]] = []
+        self.receiving = asyncio.Event()
         # Bytes each request delivered before it ended, recorded even when the
         # body was cut off, so a refused upload's reach is observed.
         self.received: list[int] = []
@@ -75,6 +76,7 @@ class _Upstream:
             async for chunk in request.content.iter_any():
                 count += len(chunk)
                 chunks.append(chunk)
+                self.receiving.set()
         finally:
             self.received.append(count)
         body = b"".join(chunks)
@@ -94,6 +96,7 @@ async def _serving(
     *,
     routes: tuple[server.RouteConfig, ...] = (_REVIEW,),
     admits: frozenset[str] = frozenset({"acme-dev"}),
+    gated_tools: tuple[str, ...] = (),
 ) -> AsyncIterator[tuple[_Upstream, TestServer]]:
     upstream = _Upstream()
     upstream_server = TestServer(upstream.app, handler_cancellation=True)
@@ -104,6 +107,7 @@ async def _serving(
         public_keys=(caller.public_key(str(_VECTOR["public"])),),
         admits=admits,
         connector=_CONNECTOR,
+        gated_tools=gated_tools,
         routes=routes,
     )
     proxy = TestServer(server.make_app(config, clock=lambda: _NOW), handler_cancellation=True)
@@ -180,6 +184,49 @@ def test_a_chunked_body_within_the_route_limit_is_relayed() -> None:
             assert status == 201
             [seen] = upstream.seen
             assert seen["body"] == chunk * 32
+
+    _run(go)
+
+
+@pytest.mark.parametrize(
+    ("method", "content_type", "prefix", "suffix"),
+    [
+        pytest.param("POST", "application/octet-stream", b"", b"", id="raw-post"),
+        pytest.param(
+            "POST",
+            "multipart/form-data; boundary=fixture",
+            b'--fixture\r\nContent-Disposition: form-data; name="attachment"\r\n\r\n',
+            b"\r\n--fixture--\r\n",
+            id="multipart-post",
+        ),
+        pytest.param("PUT", "application/octet-stream", b"", b"", id="raw-put"),
+    ],
+)
+def test_a_gated_connector_streams_declared_route_uploads(
+    method: str, content_type: str, prefix: bytes, suffix: bytes
+) -> None:
+    first_payload_bytes = b"\x00\xff"
+    remaining_payload = b"x" * (2 * 1024 * 1024)
+    route = server.RouteConfig(
+        path=_REVIEW.path, methods=frozenset({"POST", "PUT"}), max_body_bytes=_ROUTE_LIMIT
+    )
+
+    async def go() -> None:
+        async with _serving(routes=(route,), gated_tools=("reviewer/write*",)) as (upstream, proxy):
+
+            async def chunks() -> AsyncIterator[bytes]:
+                yield prefix + first_payload_bytes
+                await upstream.receiving.wait()
+                yield remaining_payload + suffix
+
+            headers = {caller.HEADER: _route_token(), "Content-Type": content_type}
+            async with asyncio.timeout(10):
+                status, _, _ = await _post(proxy, route.path, chunks(), headers, method=method)
+            assert status == 201
+            [seen] = upstream.seen
+            assert seen["method"] == method
+            assert seen["headers"]["Content-Type"] == content_type
+            assert seen["body"] == prefix + first_payload_bytes + remaining_payload + suffix
 
     _run(go)
 
