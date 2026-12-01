@@ -1064,14 +1064,177 @@ def test_mcp_inspection_refuses_unclassifiable_requests(
     assert f"grant={reason}" in caplog.text
 
 
+_MCP_LIST_REQUEST = b'{"jsonrpc":"2.0","id":1,"method":"tools/list"}'
+_MCP_CASE_COLLISION = b'{"jsonrpc":"2.0","id":1,"ID":1,"method":"tools/list"}'
+
+
+@pytest.mark.parametrize(
+    ("method", "path", "body", "content_type", "reason"),
+    [
+        pytest.param("POST", "/", b"{", "application/json", "invalid_json", id="root"),
+        pytest.param("POST", "/mcp/sub", b"{", "application/json", "invalid_json", id="subpath"),
+        pytest.param("POST", "/messages", b"{", "application/json", "invalid_json", id="messages"),
+        pytest.param("POST", "/sse", b"{", "application/json", "invalid_json", id="sse"),
+        pytest.param("POST", "/mcp;x=1", b"{", "application/json", "invalid_json", id="path-param"),
+        pytest.param("PUT", "/messages", b"", None, "unsupported_method", id="put-legacy-path"),
+        pytest.param("PATCH", "/", b"", None, "unsupported_method", id="patch-root"),
+        pytest.param("GET", "/sse", b"{}", None, "session_body", id="get-with-body"),
+        pytest.param(
+            "POST",
+            "/mcp",
+            b"\xef\xbb\xbf" + _MCP_LIST_REQUEST,
+            "application/json",
+            "invalid_json",
+            id="utf8-bom",
+        ),
+        pytest.param(
+            "POST",
+            "/mcp",
+            _MCP_LIST_REQUEST,
+            "text/plain",
+            "content_type",
+            id="text",
+        ),
+        pytest.param(
+            "POST",
+            "/mcp",
+            _MCP_LIST_REQUEST,
+            "application/octet-stream",
+            "content_type",
+            id="octet-stream",
+        ),
+        pytest.param(
+            "POST",
+            "/mcp",
+            _MCP_LIST_REQUEST,
+            None,
+            "content_type",
+            id="missing-content-type",
+        ),
+        pytest.param(
+            "POST",
+            "/mcp",
+            _MCP_LIST_REQUEST,
+            "application/json; charset=utf-7",
+            "charset",
+            id="utf7",
+        ),
+        pytest.param(
+            "POST",
+            "/mcp",
+            _MCP_LIST_REQUEST,
+            'Application/JSON; Charset="UTF-16"',
+            "charset",
+            id="quoted-utf16",
+        ),
+        pytest.param(
+            "POST",
+            "/mcp",
+            _MCP_LIST_REQUEST,
+            "application/json; charset=utf-8; charset=utf-16",
+            "content_type",
+            id="repeated-charset",
+        ),
+        pytest.param(
+            "GET",
+            "/sse",
+            b"",
+            "application/json; charset=latin-1",
+            "charset",
+            id="session-charset",
+        ),
+        pytest.param(
+            "POST",
+            "/mcp",
+            rb'{"jsonrpc":"2.0","id":1,"\u0069d":1,"method":"tools/list"}',
+            "application/json",
+            "duplicate_json_key",
+            id="escaped-key",
+        ),
+        pytest.param(
+            "POST",
+            "/mcp",
+            _MCP_CASE_COLLISION,
+            "application/json",
+            "duplicate_json_key",
+            id="envelope-case-collision",
+        ),
+        pytest.param(
+            "POST",
+            "/mcp",
+            b'{"jsonrpc":"2.0","method":"tools/list","Id":1}',
+            "application/json",
+            "protocol_key_spelling",
+            id="envelope-key-case",
+        ),
+        pytest.param(
+            "POST",
+            "/mcp",
+            b'{"jsonrpc":"2.0","method":"tools/call",'
+            b'"params":{"name":"list_things","Name":"list_things"}}',
+            "application/json",
+            "duplicate_json_key",
+            id="params-case-collision",
+        ),
+        pytest.param(
+            "POST",
+            "/mcp",
+            b'{"jsonrpc":"2.0","method":"tools/call",'
+            b'"params":{"name":"list_things","Arguments":{}}}',
+            "application/json",
+            "protocol_key_spelling",
+            id="params-key-case",
+        ),
+        pytest.param(
+            "POST",
+            "/mcp",
+            b'{"jsonrpc":"2.0","method":"tools/call","params":{"name":"list_things",'
+            rb'"arguments":{"nested":[{"key":1,"\u212Aey":1}]}}}',
+            "application/json",
+            "duplicate_json_key",
+            id="nested-unicode-case-collision",
+        ),
+    ],
+)
+def test_mcp_inspection_refuses_ambiguous_transport_and_keys(
+    method: str,
+    path: str,
+    body: bytes,
+    content_type: str | None,
+    reason: str,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    async def go() -> None:
+        headers = _caller_headers()
+        if content_type is not None:
+            headers["Content-Type"] = content_type
+        async with (
+            _gated() as (upstream, proxy),
+            aiohttp.ClientSession(headers=headers, skip_auto_headers={"Content-Type"}) as client,
+            client.request(method, proxy.make_url(path), data=body) as answer,
+        ):
+            assert answer.status == _REFUSAL["status"]
+            assert await answer.json() == _grant_required_body()
+            assert upstream.seen == []
+
+    with caplog.at_level(logging.INFO, logger="curie_connector_proxy"):
+        _run(go)
+    assert f"grant={reason}" in caplog.text
+
+
 @pytest.mark.parametrize(
     ("method", "path", "body"),
     [
-        ("GET", "/mcp", None),
-        ("DELETE", "/mcp", None),
+        ("GET", "/.well-known/oauth-protected-resource", None),
+        ("DELETE", "/mcp;x=1", None),
         ("POST", "/mcp", b'{ "jsonrpc": "2.0", "id": "request-1", "result": {} }'),
-        ("POST", "/mcp", b'[ { "jsonrpc": "2.0", "id": 1, "method": "tools/list" } ]'),
-        ("POST", "/register", b'{ "client_name": "acme-client" }'),
+        ("POST", "/messages", b'[ { "jsonrpc": "2.0", "id": 1, "method": "tools/list" } ]'),
+        (
+            "POST",
+            "/mcp/sub",
+            b'{"jsonrpc":"2.0","method":"tools/call",'
+            b'"params":{"name":"list_things","arguments":{"nested":{"Name":"acme"}}}}',
+        ),
     ],
 )
 def test_mcp_inspection_preserves_protocol_and_discovery_requests(
@@ -1080,7 +1243,7 @@ def test_mcp_inspection_preserves_protocol_and_discovery_requests(
     async def go() -> None:
         async with _gated() as (upstream, proxy), aiohttp.ClientSession() as client:
             headers = {
-                "Content-Type": "application/json",
+                "Content-Type": 'Application/JSON; ChArSeT="UTF-8"',
                 "Mcp-Session-Id": "session-1",
                 **_caller_headers(),
             }
@@ -1128,18 +1291,22 @@ def test_mcp_inspection_refuses_encoded_requests_in_the_proxy_process(
                         caller.HEADER: _mint_caller(None, exp=int(time.time()) + 60),
                         "Content-Type": "application/json",
                     }
-                    body = b'{"jsonrpc":"2.0","id":1,"method":"tools/list"}'
-                    url = f"http://127.0.0.1:{free_tcp_port}/mcp/"
+                    body = _MCP_LIST_REQUEST
+                    url = f"http://127.0.0.1:{free_tcp_port}/mcp;x=1"
                     async with aiohttp.ClientSession(
                         timeout=aiohttp.ClientTimeout(total=5)
                     ) as client:
-                        async with client.post(
-                            url,
-                            data=gzip.compress(body),
-                            headers={**headers, "Content-Encoding": "gzip"},
-                        ) as answer:
-                            assert answer.status == _REFUSAL["status"]
-                            assert await answer.json() == _grant_required_body()
+                        refused = [
+                            (gzip.compress(body), {"Content-Encoding": "gzip"}),
+                            (body, {"Content-Type": "application/json; charset=utf-7"}),
+                            (_MCP_CASE_COLLISION, {}),
+                        ]
+                        for payload, extra_headers in refused:
+                            async with client.post(
+                                url, data=payload, headers={**headers, **extra_headers}
+                            ) as answer:
+                                assert answer.status == _REFUSAL["status"]
+                                assert await answer.json() == _grant_required_body()
                         assert upstream.seen == []
                         async with client.post(url, data=body, headers=headers) as answer:
                             assert answer.status == 201
@@ -1154,7 +1321,9 @@ def test_mcp_inspection_refuses_encoded_requests_in_the_proxy_process(
                         proxy.wait()
 
     _run(go)
-    assert "grant=content_encoding" in capfd.readouterr().err
+    logged = capfd.readouterr().err
+    for reason in ("content_encoding", "charset", "duplicate_json_key"):
+        assert f"grant={reason}" in logged
 
 
 def test_a_batched_gated_tools_call_without_a_grant_never_reaches_the_server() -> None:

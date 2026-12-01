@@ -329,7 +329,16 @@ def test_a_route_token_reaches_no_other_path(path: str) -> None:
 
 @pytest.mark.parametrize(
     "path",
-    ["/v1/review", "/v1//review", "/v1/review/", "/v1/./review", "/V1/Review", "/v1/%72eview"],
+    [
+        "/v1/review",
+        "/v1//review",
+        "/v1/review/",
+        "/v1/./review",
+        "/V1/Review",
+        "/v1/%72eview",
+        "/v1;v=1/review;v=1",
+        "/v1/review%3bv=1",
+    ],
 )
 @pytest.mark.parametrize("method", ["POST", "PUT"])
 def test_no_token_reaches_another_spelling_or_method_of_a_route(path: str, method: str) -> None:

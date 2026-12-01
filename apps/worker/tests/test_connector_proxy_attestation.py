@@ -250,7 +250,7 @@ def test_every_inbound_verified_header_is_dropped_on_an_admitted_path(path: str)
                 status, _ = await _send(
                     proxy,
                     [*_admitted(token=_route_token()), *forged],
-                    b"{}",
+                    _TOOLS_LIST,
                     path=_REVIEW_ROUTE.path,
                 )
             else:
@@ -697,6 +697,42 @@ def test_a_route_or_a_get_beside_a_matching_grant_is_neither_attested_nor_spent(
             assert ledger.asked == []
             # Liveness: the same grant on /mcp, as a cct tools/call, attests.
             await _attests_once(proxy, upstream, static, _PROTECTED_CALL, jti)
+
+    _run(go)
+
+
+def test_mcp_inspection_refuses_opaque_json_on_a_declared_route() -> None:
+    ledger = _Ledger()
+
+    async def go() -> None:
+        async with _gated(grant_store=ledger, routes=(_REVIEW_ROUTE,)) as (upstream, proxy):
+            route_headers = _admitted(token=_route_token())
+            _assert_grant_required(
+                *(await _send(proxy, route_headers, b"{}", path=_REVIEW_ROUTE.path))
+            )
+            assert upstream.seen == []
+            assert ledger.asked == []
+            status, _ = await _send(proxy, route_headers, _TOOLS_LIST, path=_REVIEW_ROUTE.path)
+            assert status == 201
+            assert [seen["body"] for seen in upstream.seen] == [_TOOLS_LIST]
+
+    _run(go)
+
+
+def test_mcp_inspection_keeps_a_gated_call_off_a_declared_route() -> None:
+    jti = _jti()
+    grant = _mint_grant("merge_pull_request", {"n": 1}, jti=jti)
+    ledger = _Ledger()
+
+    async def go() -> None:
+        async with _gated(grant_store=ledger, routes=(_REVIEW_ROUTE,)) as (upstream, proxy):
+            route_headers = _admitted(grant, token=_route_token())
+            _assert_grant_required(
+                *(await _send(proxy, route_headers, _MERGE_CALL, path=_REVIEW_ROUTE.path))
+            )
+            assert upstream.seen == []
+            assert ledger.asked == []
+            await _attests_once(proxy, upstream, grant, _MERGE_CALL, jti)
 
     _run(go)
 
