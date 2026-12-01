@@ -166,7 +166,7 @@ def test_block_uses_plain_fallback_when_the_template_cannot_render() -> None:
     )
     tool_input = {"command": "ls"}
     gate.block("Bash", tool_input)
-    assert gate.pending_display == "Approve shell request. Command: ls"
+    assert gate.pending_display == 'Approve shell request. Command: "ls"'
     assert gate.pending_summary == summarize_tool_call("Bash", tool_input)
 
 
@@ -177,7 +177,7 @@ def test_block_without_a_template_describes_the_pending_action() -> None:
     )
     tool_input = {"command": "ls"}
     gate.block("Bash", tool_input)
-    assert gate.pending_display == "Approve shell request. Command: ls"
+    assert gate.pending_display == 'Approve shell request. Command: "ls"'
     assert gate.pending_summary == summarize_tool_call("Bash", tool_input)
 
 
@@ -3482,7 +3482,7 @@ def test_permission_display_keeps_values_without_showing_internal_identifiers() 
     gate = ApprovalGate(required=frozenset({tool}))
     gate.block(tool, arguments)
     assert gate.pending_display == (
-        "Approve file attachment. Destination: Approved; File name: example.pdf"
+        'Approve file attachment. Destination: "Approved"; File name: "example.pdf"'
     )
     assert gate.pending_summary == summarize_tool_call(tool, arguments)
     assert gate.pending_granted_tool == tool
@@ -3544,7 +3544,7 @@ def test_declared_gate_summary_sentence_boundaries_preserve_exact_request() -> N
         assert gate.pending_granted_arguments == arguments
 
 
-def test_permission_gate_pending_display_hides_request_id_and_keeps_stored_arguments() -> None:
+def test_permission_gate_pending_display_shows_request_id_and_keeps_stored_arguments() -> None:
     tool = "mcp__acme__apply_grant"
     request_id = "11111111-1111-4111-8111-111111111111"
     ticket = "cat1.payload.sig"
@@ -3552,17 +3552,16 @@ def test_permission_gate_pending_display_hides_request_id_and_keeps_stored_argum
         "account_id": "acct-example-1",
         "approval_ticket": ticket,
         "duration": "24 hours",
-        "grantee": "alice@example.com",
+        "grantee": "grantee@example.com",
         "level": "read",
         "request_id": request_id,
     }
     gate = ApprovalGate(required=frozenset({tool}))
     gate.block(tool, arguments)
     assert gate.pending_display == (
-        "Approve apply grant. Account id: acct-example-1; Duration: 24 hours; "
-        "Grantee: alice@example.com; Level: read"
+        'Approve apply grant. Account id: "acct-example-1"; Duration: "24 hours"; '
+        f'Grantee: "grantee@example.com"; Level: "read"; Request id: "{request_id}"'
     )
-    assert request_id not in gate.pending_display
     assert ticket not in gate.pending_display
     assert gate.pending_granted_tool == tool
     assert gate.pending_granted_arguments == arguments

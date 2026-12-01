@@ -1,0 +1,98 @@
+{
+  "mcp": [
+    {
+      "name": "empty_object",
+      "raw": "{ }",
+      "canonical": "{}",
+      "sha256": "44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a"
+    },
+    {
+      "name": "reordered_and_nested",
+      "raw": "{\"z\":[true,null,{\"b\":2,\"a\":1}],\"a\":\"x\"}",
+      "canonical": "{\"a\":\"x\",\"z\":[true,null,{\"a\":1,\"b\":2}]}",
+      "sha256": "07b466793d72df60b545834a842cbf35d485df9460d7390f8da0fe16a02d1397"
+    },
+    {
+      "name": "decimal_exponent_zero",
+      "raw": "{\"z\":-0.0,\"d\":1.2500,\"s\":1E-7,\"m\":0.000001}",
+      "canonical": "{\"d\":1.25,\"m\":0.000001,\"s\":1e-7,\"z\":0}",
+      "sha256": "16ab6590446fabb7a5cb0bd19e06cf12a614d61de424818ea75a85f194fe5a6a"
+    },
+    {
+      "name": "integer_boundary",
+      "raw": "{\"v\":9007199254740991}",
+      "canonical": "{\"v\":9007199254740991}",
+      "sha256": "210e9afd5b97d46616c53c7bc51eb7349d44183691bb0866ae2ef6a2b798823f"
+    },
+    {
+      "name": "utf16_key_order_and_no_normalization",
+      "raw": "{\"\ue000\":0,\"\ud800\udc00\":1,\"\u00e9\":\"\u00e9\",\"e\u0301\":\"e\u0301\"}",
+      "canonical": "{\"e\u0301\":\"e\u0301\",\"\u00e9\":\"\u00e9\",\"\ud800\udc00\":1,\"\ue000\":0}",
+      "sha256": "3316fe60790e0f6416d5351a0f425b1b6958313d5497f64fbe5e60c70e35c95e"
+    },
+    {
+      "name": "control_escapes",
+      "raw": "{\"v\":\"\\/\\u000A\\u0001\"}",
+      "canonical": "{\"v\":\"/\\n\\u0001\"}",
+      "sha256": "9370ab083eec16ca0404493f7a0ce88de24938cd13481db1e40b16381f8a7205"
+    },
+    {
+      "name": "whole_execution_object",
+      "raw": "{\"n\":1,\"approval_ticket\":\"example\"}",
+      "canonical": "{\"approval_ticket\":\"example\",\"n\":1}",
+      "sha256": "a4155da99fdbbade94135cd3f1db5ed089c9b5f0d384faab19836b1a4160a2f8"
+    }
+  ],
+  "reject_mcp": [
+    {
+      "name": "duplicate",
+      "raw": "{\"a\":0,\"\\u0061\":1}"
+    },
+    {
+      "name": "large_integer",
+      "raw": "{\"v\":9007199254740992}"
+    },
+    {
+      "name": "integral_exponent",
+      "raw": "{\"v\":1e20}"
+    },
+    {
+      "name": "rounded_decimal",
+      "raw": "{\"v\":0.10000000000000000001}"
+    },
+    {
+      "name": "underflow",
+      "raw": "{\"v\":1e-500}"
+    },
+    {
+      "name": "overflow",
+      "raw": "{\"v\":1e500}"
+    },
+    {
+      "name": "nonfinite",
+      "raw": "{\"v\":NaN}"
+    },
+    {
+      "name": "lone_surrogate",
+      "raw": "{\"v\":\"\\uD800\"}"
+    },
+    {
+      "name": "leading_zero",
+      "raw": "{\"v\":01}"
+    },
+    {
+      "name": "array_root",
+      "raw": "[]"
+    }
+  ],
+  "upload": [
+    {
+      "body_hex": "",
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "body_hex": "00ff0d0a",
+      "sha256": "e9489f37fb3051e9efa1dc916004d7274e7b63975e3209708947267f2393a9be"
+    }
+  ]
+}

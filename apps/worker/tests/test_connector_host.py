@@ -166,6 +166,18 @@ def test_mounted_config_and_secret_env_build_both_listeners(tmp_path: Path) -> N
         config.proxy_configs({})
 
 
+def test_implementation_environment_omits_proxy_passwords() -> None:
+    supplied = {
+        hosting.PASSWORD_ENV: "host-example-password",
+        server.GRANT_STORE_PASSWORD_ENV: "proxy-example-password",
+        "ACME_CONNECTOR_SETTING": "example-setting",
+    }
+
+    assert hosting._implementation_env(supplied) == {"ACME_CONNECTOR_SETTING": "example-setting"}
+    assert supplied[hosting.PASSWORD_ENV] == "host-example-password"
+    assert supplied[server.GRANT_STORE_PASSWORD_ENV] == "proxy-example-password"
+
+
 @pytest.mark.parametrize(
     ("path", "value"),
     [

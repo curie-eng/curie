@@ -3635,8 +3635,8 @@ def test_slack_dm_requester_gets_a_plain_pause_notice(
             assert thread, h.sink.updates
             notice = _notice_block(thread[-1])
             expected = (
-                "Approval requested to apply grant (Duration hours: 48; Grantee: acme; "
-                f"Level: write; Resource: example). {who} has the card in a direct "
+                'Approval requested to apply grant (Duration hours: 48; Grantee: "acme"; '
+                f'Level: "write"; Resource: "example"). {who} has the card in a direct '
                 "message and will decide it; this thread resumes when they do."
             )
             assert notice == expected
@@ -3657,7 +3657,7 @@ def test_slack_dm_requester_gets_a_plain_pause_notice(
 
 
 _DM_DESCRIBED = (
-    "Approve apply grant. Duration hours: 48; Grantee: acme; Level: write; Resource: example"
+    'Approve apply grant. Duration hours: 48; Grantee: "acme"; Level: "write"; Resource: "example"'
 )
 
 
@@ -3666,7 +3666,7 @@ def _dm_pause_script() -> list:
         Final(
             text="Requesting sign-off",
             status=AWAITING,
-            approval_summary=_DM_DESCRIBED,
+            approval_summary="Requesting sign-off for the action",
             approval_gate_kind="permission",
             approval_granted_tool="apply_grant",
             approval_granted_arguments=dict(_DM_GRANT_ARGUMENTS),
@@ -7273,7 +7273,7 @@ def test_routed_requester_is_used_in_card_memory_and_notification_metadata(make_
 def test_missing_display_uses_plain_notice_and_card_without_rewriting_record(make_harness) -> None:
     tool = "mcp__plugin_acme_files__file_attachment"
     machine = "Tool call awaiting approval: " + tool + ' {"file_name": "example.pdf"}'
-    sentence = "Approve file attachment. File name: example.pdf"
+    sentence = 'Approve file attachment. File name: "example.pdf"'
 
     async def go() -> None:
         approvals = RecordingApprovals()
@@ -7756,6 +7756,18 @@ def test_pause_notice_carries_no_id(display: str) -> None:
     assert re.search(_UUID_RE, notice) is None, notice
     assert "id:" not in notice.lower() and "Account" not in notice.replace("Account ID", "X")
     assert len(_notice_sentences(notice)) <= 2
+
+
+@pytest.mark.parametrize("reference", [_A_UUID, f" {_A_UUID} ", ""])
+def test_pause_notice_omits_empty_or_elided_reference(reference: str) -> None:
+    from curie_worker.approval_wording import describe_approval
+
+    display = describe_approval("apply_grant", {"level": "write", "reference": reference})
+    assert _full_notice(display) == (
+        'Approval requested to apply grant (Level: "write"). '
+        "<@U0EXAMPLE2> has the card in a direct message and will decide it; "
+        "this thread resumes when they do."
+    )
 
 
 def test_pause_notice_prose_truncates_cleanly() -> None:

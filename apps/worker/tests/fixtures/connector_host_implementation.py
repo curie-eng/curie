@@ -1,6 +1,8 @@
 """A connector process for the container acceptance test."""
 
 import asyncio
+import json
+import os
 import signal
 import sys
 from pathlib import Path
@@ -10,6 +12,12 @@ from aiohttp import web
 
 async def main() -> None:
     mode = sys.argv[1] if len(sys.argv) > 1 else "loopback"
+    env_names = (
+        "ACME_CONNECTOR_SETTING",
+        "CURIE_CONNECTOR_GRANT_STORE_PASSWORD",
+        "CURIE_CALLER_PROXY_GRANT_STORE_PASSWORD",
+    )
+    print("implementation environment " + json.dumps([n for n in env_names if n in os.environ]))
     stopped = asyncio.Event()
     asyncio.get_running_loop().add_signal_handler(signal.SIGTERM, stopped.set)
     executions = 0
