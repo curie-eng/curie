@@ -43,6 +43,30 @@
 {{- $allowedImages = append $allowedImages (printf "'%s'" $source.ref) }}
 {{- end }}
 {{- $imageList := printf "[%s]" (join ", " ($allowedImages | uniq)) }}
+{{- /* Derive the pairs from the same runner templates Helm installs, including
+       operator-provided env entries and each per-agent connector Secret. */}}
+{{- $secretKeys := dict }}
+{{- $connectorSecrets := .Values.agentSandbox.connectorSecrets | default dict }}
+{{- range include "curie.chartSandboxTemplates" . | fromJsonArray }}
+  {{- $context := merge . (dict "root" $ "secrets" (index $connectorSecrets .agent | default dict)) }}
+  {{- $template := include "curie.sandboxTemplateObject" $context | fromYaml }}
+  {{- $podSpec := $template.spec.podTemplate.spec }}
+  {{- range concat $podSpec.containers ($podSpec.initContainers | default list) }}
+    {{- range .env }}
+      {{- with get (.valueFrom | default dict) "secretKeyRef" }}
+        {{- $_ := set $secretKeys .name (append (get $secretKeys .name | default list) .key | uniq) }}
+      {{- end }}
+    {{- end }}
+  {{- end }}
+{{- end }}
+{{- /* Match the keys written by claim_tokens.py and the TLS files supplied
+       by tool_daemon.py. Whole-Secret reads cannot enforce key custody. */}}
+{{- $claimEnvKeys := list "CURIE_RUNNER_TOKEN" "CURIE_HISTORY_TOKEN" "CURIE_MEMORY_TOKEN" "CURIE_STATE_TOKEN" "CURIE_PROGRESS_TOKEN" "CURIE_ISSUE_READ_TOKEN" "CURIE_CONNECTOR_CALLER_TOKEN" "CURIE_CONNECTOR_ROUTE_TOKENS" "CLAUDE_CODE_OAUTH_TOKEN" | toJson }}
+{{- $claimFileKeys := list "ca.pem" "cert.pem" "key.pem" | toJson }}
+{{- $pairAllowed := "((%[1]s in variables.chartRunnerSecretKeys && %[2]s in variables.chartRunnerSecretKeys[%[1]s]) || (variables.claimTokenSecret != '' && %[1]s == variables.claimTokenSecret && %[2]s in %[3]s))" }}
+{{- $envKeyAllowed := printf $pairAllowed "r.name" "r.key" $claimEnvKeys }}
+{{- $volumeKeyAllowed := printf $pairAllowed "v.secret.secretName" "i.key" $claimFileKeys }}
+{{- $projectedKeyAllowed := printf $pairAllowed "s.secret.name" "i.key" $claimFileKeys }}
 {{- $pod := "object.spec.podTemplate.spec" }}
 apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingAdmissionPolicy
@@ -62,6 +86,17 @@ spec:
   matchConditions:
     - name: worker-service-account
       expression: {{ printf "request.userInfo.username == 'system:serviceaccount:%s:%s'" .Release.Namespace $workerSA | quote }}
+  variables:
+    - name: chartRunnerSecretKeys
+      expression: {{ $secretKeys | toJson | quote }}
+    - name: claimTokenSecret
+      expression: >-
+        has(object.metadata.labels) &&
+        'curietech.ai/sandbox-claim' in object.metadata.labels &&
+        object.metadata.name == object.metadata.labels['curietech.ai/sandbox-claim'] + '-resources'
+        ? object.metadata.labels['curietech.ai/sandbox-claim'] + '-tokens' : ''
+    - name: runnerSelectorLabels
+      expression: {{ include "curie.selectorLabels" (dict "root" . "component" "runner-sandbox") | fromYaml | toJson | quote }}
   validations:
     - expression: >-
         (request.resource.resource != 'sandboxtemplates' ||
@@ -138,6 +173,40 @@ spec:
     {{- $hostSafe := "(!has(c.securityContext) || ((!has(c.securityContext.privileged) || !c.securityContext.privileged) && (!has(c.securityContext.capabilities) || !has(c.securityContext.capabilities.add) || size(c.securityContext.capabilities.add) == 0))) && (!has(c.ports) || c.ports.all(p, !has(p.hostPort) || p.hostPort == 0))" }}
     - expression: {{ printf "request.resource.resource != 'sandboxtemplates' || (%[1]s.containers.all(c, %[2]s) && (!has(%[1]s.initContainers) || %[1]s.initContainers.all(c, %[2]s)))" $pod $hostSafe | quote }}
       message: runner templates must not run privileged, add capabilities, or bind a host port
+    {{- $envSafe := printf "!has(c.env) || c.env.all(e, !has(e.valueFrom) || !has(e.valueFrom.secretKeyRef) || [e.valueFrom.secretKeyRef].all(r, has(r.name) && has(r.key) && %s))" $envKeyAllowed }}
+    - expression: {{ printf "request.resource.resource != 'sandboxtemplates' || (%[1]s.containers.all(c, %[2]s) && (!has(%[1]s.initContainers) || %[1]s.initContainers.all(c, %[2]s)))" $pod $envSafe | quote }}
+      message: runner templates must use approved Secret names and keys in env
+    {{- $envFromSafe := "!has(c.envFrom) || c.envFrom.all(e, !has(e.secretRef))" }}
+    - expression: {{ printf "request.resource.resource != 'sandboxtemplates' || (%[1]s.containers.all(c, %[2]s) && (!has(%[1]s.initContainers) || %[1]s.initContainers.all(c, %[2]s)))" $pod $envFromSafe | quote }}
+      message: runner templates must not import whole Secrets with envFrom
+    - expression: >-
+        request.resource.resource != 'sandboxtemplates' ||
+        !has({{ $pod }}.volumes) ||
+        {{ $pod }}.volumes.all(v, !has(v.secret) ||
+        (has(v.secret.secretName) && has(v.secret.items) && size(v.secret.items) > 0 &&
+        v.secret.items.all(i, {{ $volumeKeyAllowed }})))
+      message: runner templates must select approved Secret keys in Secret volumes
+    - expression: >-
+        request.resource.resource != 'sandboxtemplates' ||
+        !has({{ $pod }}.volumes) ||
+        {{ $pod }}.volumes.all(v, !has(v.projected) || !has(v.projected.sources) ||
+        v.projected.sources.all(s, !has(s.secret) ||
+        (has(s.secret.name) && has(s.secret.items) && size(s.secret.items) > 0 &&
+        s.secret.items.all(i, {{ $projectedKeyAllowed }}))))
+      message: runner templates must select approved Secret keys in projected volumes
+    {{- $meta := "object.spec.podTemplate.metadata" }}
+    - expression: >-
+        request.resource.resource != 'sandboxtemplates' ||
+        (has({{ $meta }}) && has({{ $meta }}.labels) &&
+        variables.runnerSelectorLabels.all(k,
+        k in {{ $meta }}.labels && {{ $meta }}.labels[k] == variables.runnerSelectorLabels[k]))
+      message: runner templates must keep the chart runner sandbox selector labels
+    {{- if .Values.security.networkPolicy.enabled }}
+    - expression: >-
+        request.resource.resource != 'sandboxtemplates' ||
+        (has(object.spec.networkPolicyManagement) && object.spec.networkPolicyManagement == 'Unmanaged')
+      message: runner templates must use Unmanaged network policy management when Rail 1 is enabled
+    {{- end }}
 ---
 apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingAdmissionPolicyBinding

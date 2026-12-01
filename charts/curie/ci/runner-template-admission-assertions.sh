@@ -98,6 +98,7 @@ values_file() {
 
 CHECKER="$TMP/check.py"
 cat >"$CHECKER" <<'PY'
+import json
 import pathlib
 import re
 import sys
@@ -117,6 +118,12 @@ IMAGES_MSG = (
     "agentSandbox.runner.admission.extraImages lists"
 )
 HOSTFIELDS_MSG = "runner templates must not run privileged, add capabilities, or bind a host port"
+SECRET_ENV_MSG = "runner templates must use approved Secret names and keys in env"
+ENV_FROM_MSG = "runner templates must not import whole Secrets with envFrom"
+SECRET_VOLUME_MSG = "runner templates must select approved Secret keys in Secret volumes"
+PROJECTED_SECRET_MSG = "runner templates must select approved Secret keys in projected volumes"
+SELECTOR_LABELS_MSG = "runner templates must keep the chart runner sandbox selector labels"
+NETWORK_POLICY_MSG = "runner templates must use Unmanaged network policy management when Rail 1 is enabled"
 
 # message -> substrings its expression must contain
 RULES = {
@@ -267,6 +274,45 @@ def assert_images(root, extras):
     print(f"  ok: allowlist equals the {len(rendered)} rendered template image(s) plus {len(extras)} extra(s)")
 
 
+def assert_secret_and_network_rules(root, rail_on):
+    docs = load(root)
+    policy = named(docs, "ValidatingAdmissionPolicy", f"{FULLNAME}-runner-resources")
+    for message, fields in (
+        (SECRET_ENV_MSG, ("containers", "initContainers", "secretKeyRef")),
+        (ENV_FROM_MSG, ("containers", "initContainers", "envFrom", "secretRef")),
+        (SECRET_VOLUME_MSG, ("volumes", "secretName", "items")),
+        (PROJECTED_SECRET_MSG, ("volumes", "projected", "sources", "secret", "items")),
+        (SELECTOR_LABELS_MSG, ("object.spec.podTemplate.metadata", "labels")),
+    ):
+        expr = rule(policy, message)
+        if GUARD not in expr or any(field not in expr for field in fields):
+            die(f"validation {message!r} must guard SandboxTemplates and check {fields}: {expr!r}")
+
+    variables = {v["name"]: v["expression"] for v in policy["spec"]["variables"]}
+    allowed = json.loads(variables["chartRunnerSecretKeys"])
+    expected = {}
+    for template in runner_templates(docs):
+        pod = pod_spec(template)
+        for container in pod.get("containers", []) + pod.get("initContainers", []):
+            for entry in container.get("env", []):
+                ref = (entry.get("valueFrom") or {}).get("secretKeyRef")
+                if ref:
+                    expected.setdefault(ref["name"], set()).add(ref["key"])
+    if {name: set(keys) for name, keys in allowed.items()} != expected:
+        die("runner Secret allowlist must equal the rendered templates' explicit Secret name/key pairs")
+
+    if rail_on:
+        expr = rule(policy, NETWORK_POLICY_MSG)
+        if GUARD not in expr or "object.spec.networkPolicyManagement == 'Unmanaged'" not in expr:
+            die(f"Rail 1 validation must require Unmanaged on SandboxTemplates: {expr!r}")
+        selector = named(docs, "NetworkPolicy", f"{FULLNAME}-runner-default-deny-egress")
+        if json.loads(variables["runnerSelectorLabels"]) != selector["spec"]["podSelector"]["matchLabels"]:
+            die("admission's runner selector labels must equal the Rail 1 NetworkPolicy selector")
+    elif any(v.get("message") == NETWORK_POLICY_MSG for v in validations(policy)):
+        die("admission must leave network policy management to the controller when Rail 1 is disabled")
+    print(f"  ok: explicit Secret references and runner selector are constrained (Rail 1 enabled: {rail_on})")
+
+
 def assert_no_automount(root, expect_sa):
     docs = load(root)
     for template in runner_templates(docs):
@@ -363,6 +409,8 @@ def main():
         assert_rules(root, args[0] if args else "")
     elif mode == "images":
         assert_images(root, args)
+    elif mode == "secret-and-network-rules":
+        assert_secret_and_network_rules(root, args == ["rail-on"])
     elif mode == "automount":
         assert_no_automount(root, args[0] == "sa")
     elif mode == "side-policies":
@@ -384,6 +432,10 @@ check() {
 
 ACME_VALUES="$(values_file acme <<EOF
 agentSandbox:
+  connectorSecrets:
+    acme:
+      EXAMPLE_CONNECTOR_KEY: placeholder
+      E2E_CLUSTER_KUBECONFIG: placeholder
   runnerImages:
     acme: "${ACME_DIGEST}"
   runner:
@@ -400,6 +452,16 @@ NOSA_OUT="$(render_dir nosa --set agentSandbox.runner.serviceAccount.create=fals
   || fail "agentSandbox.runner.serviceAccount.create=false must render"
 NOBF_OUT="$(render_dir nobf --set agentSandbox.runner.bundleFetch.enabled=false)" \
   || fail "agentSandbox.runner.bundleFetch.enabled=false must render"
+NO_RAIL_OUT="$(render_dir no-rail --set security.networkPolicy.enabled=false)" \
+  || fail "security.networkPolicy.enabled=false must render"
+CUSTOM_SECRET_OUT="$(render_dir custom-secret \
+  --set agentSandbox.runner.fakeModel=false \
+  --set security.gvisor.mode=off \
+  --set-string agentSandbox.runner.credentialsExistingSecret=example-credentials \
+  --set-string agentSandbox.runner.credentialsExistingSecretKey=example-key \
+  --set-string 'agentSandbox.runner.extraEnv[0].name=EXAMPLE_SECRET' \
+  --set-string 'agentSandbox.runner.extraEnv[0].valueFrom.secretKeyRef.name=example-extra' \
+  --set-string 'agentSandbox.runner.extraEnv[0].valueFrom.secretKeyRef.key=example.extra')"
 
 echo "=== Assertion 1: one validation per rule on the runner-resources policy ==="
 check "$DEFAULT_OUT" rules "${FULLNAME}-runner" || fail "assertion 1 (default render)"
@@ -463,6 +525,12 @@ grep -rqF -- "role/curie-runner" "$DISTINCT_OUT" \
   || fail "assertion 7: the distinct-ARN render does not carry the runner role annotation"
 echo "  ok: distinct role ARNs render"
 echo "  ok: no annotation renders (default render above)"
+
+echo "=== Assertion 8: Secret references, selector labels and Rail 1 management ==="
+for out in "$DEFAULT_OUT" "$ACME_OUT" "$NOBF_OUT" "$CUSTOM_SECRET_OUT"; do
+  check "$out" secret-and-network-rules rail-on || fail "assertion 8 (Rail 1 enabled)"
+done
+check "$NO_RAIL_OUT" secret-and-network-rules || fail "assertion 8 (Rail 1 disabled)"
 
 echo
 echo "PASS: runner template admission renders one rule per host escape, token mount, SA swap and image swap; the allowlist is exactly the chart's own images plus extraImages; automount stays off; cleanup and Secret writes are label-scoped; the runner role cannot reuse a read/write identity"

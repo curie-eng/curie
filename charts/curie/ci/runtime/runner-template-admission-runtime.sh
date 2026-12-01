@@ -21,7 +21,7 @@
 # Must admit, as the worker:
 #   - a copy of the chart's runner template named *-resources (liveness: the
 #     chart's own images, ServiceAccount and token setting pass every rule);
-#   - a per-claim-shaped copy carrying the claim label and a token secretKeyRef;
+#   - a per-claim copy carrying a token secretKeyRef and selected TLS files;
 #   - an Opaque *-tokens Secret carrying the claim label;
 #   - DELETE of a per-claim template (created by the admin first).
 # Must deny, as the worker, each with the policy's own message (so a schema
@@ -29,8 +29,9 @@
 #   hostPath; hostNetwork; hostPID; hostIPC; automount true; automount absent;
 #   projected ServiceAccount token; serviceAccountName default; runner image
 #   unlisted; init container image unlisted; privileged; capabilities.add;
-#   hostPort; an unlabelled Secret; a kubernetes.io/service-account-token
-#   Secret; DELETE of the chart's own template.
+#   hostPort; unapproved Secret references and whole-Secret imports; changed
+#   selector labels; Managed network policy; an unlabelled Secret; a
+#   kubernetes.io/service-account-token Secret; DELETE of the chart's template.
 # Negative control: the same hostPath template created by the cluster admin is
 # admitted and keeps its hostPath, so the denial is the worker-scoped policy,
 # not the CRD schema or the API server.
@@ -61,6 +62,12 @@ TOKEN_MSG="runner templates must not mount a ServiceAccount token"
 SA_MSG="runner templates must run as the chart runner ServiceAccount"
 IMAGES_MSG="runner templates may run only the images the chart renders or agentSandbox.runner.admission.extraImages lists"
 HOSTFIELDS_MSG="runner templates must not run privileged, add capabilities, or bind a host port"
+SECRET_ENV_MSG="runner templates must use approved Secret names and keys in env"
+ENV_FROM_MSG="runner templates must not import whole Secrets with envFrom"
+SECRET_VOLUME_MSG="runner templates must select approved Secret keys in Secret volumes"
+PROJECTED_SECRET_MSG="runner templates must select approved Secret keys in projected volumes"
+SELECTOR_LABELS_MSG="runner templates must keep the chart runner sandbox selector labels"
+NETWORK_POLICY_MSG="runner templates must use Unmanaged network policy management when Rail 1 is enabled"
 
 k() { kubectl --context "$CTX" "$@"; }
 as_worker() {
@@ -213,6 +220,9 @@ fi
 mkdir -p "$OUT/render" "$OUT/fixtures" "$OUT/messages"
 helm template "$REL" "$CHART" -n "$NS" \
   --kube-version "$KUBE_VERSION" \
+  --set agentSandbox.runner.fakeModel=false \
+  --set security.gvisor.mode=off \
+  --set-string agentSandbox.runner.credentials=placeholder \
   --api-versions admissionregistration.k8s.io/v1/ValidatingAdmissionPolicy \
   --api-versions admissionregistration.k8s.io/v1/ValidatingAdmissionPolicyBinding \
   --output-dir "$OUT/render" >/dev/null \
@@ -297,21 +307,58 @@ def runner(doc):
     return found[0]
 
 
+def secret_env(container, name, key):
+    container.setdefault("env", []).append({
+        "name": key if key.isupper() else "RTA_SECRET",
+        "valueFrom": {"secretKeyRef": {"name": name, "key": key, "optional": False}},
+    })
+
+
+def add_volume(volume):
+    return lambda d: pod(d).setdefault("volumes", []).append(volume)
+
+
 def write(case, doc):
     (out / "fixtures" / f"{case}.json").write_text(json.dumps(doc))
 
 
-claim_label = {"curietech.ai/sandbox-claim": "rta-claim"}
+claim = "rta-claim"
+claim_label = {"curietech.ai/sandbox-claim": claim}
+claim_secret = f"{claim}-tokens"
 write("chart-copy", base("rta-copy-resources"))
 
-doc = base("rta-claim-resources", claim_label)
-runner(doc).setdefault("env", []).append({
-    "name": "CURIE_HISTORY_TOKEN",
-    "valueFrom": {"secretKeyRef": {"name": "rta-claim-tokens", "key": "CURIE_HISTORY_TOKEN"}},
+doc = base(f"{claim}-resources", claim_label)
+doc["spec"]["podTemplate"]["metadata"]["labels"].update(claim_label)
+secret_env(runner(doc), claim_secret, "CURIE_HISTORY_TOKEN")
+add_volume({"name": "curie-docker-tls", "secret": {
+    "secretName": claim_secret,
+    "items": [{"key": key, "path": key} for key in ("ca.pem", "cert.pem", "key.pem")],
+}})(doc)
+runner(doc).setdefault("volumeMounts", []).append({
+    "name": "curie-docker-tls", "mountPath": "/var/run/curie/docker", "readOnly": True,
 })
 write("claim-copy", doc)
 write("owned-template", base(owned_template, {"curietech.ai/sandbox-claim": "rta-owned"}))
 write("chart-template", base(chart_template))
+
+credentials = next(
+    entry["valueFrom"]["secretKeyRef"] for entry in runner(source)["env"]
+    if entry["name"] == "CURIE_CREDENTIALS"
+)
+attester = next(
+    entry["valueFrom"]["secretKeyRef"]
+    for deployment in docs("api.yaml") if deployment.get("kind") == "Deployment"
+    for container in deployment["spec"]["template"]["spec"]["containers"]
+    for entry in container.get("env", []) if entry["name"] == "CURIE_APPROVAL_CHAT_ATTESTER_SECRET"
+)
+if credentials["name"] != attester["name"]:
+    sys.exit("the attester denial fixture must target a Secret whose credentials key the runner may read")
+doc = base("rta-projected-resources")
+add_volume({"name": "rta-projected", "projected": {"sources": [{
+    "secret": {"name": credentials["name"], "items": [{"key": credentials["key"], "path": "key"}]},
+}]}})(doc)
+runner(doc)["envFrom"] = [{"configMapRef": {"name": "example-runner-config"}}]
+write("projected-copy", doc)
 
 if not pod(source).get("initContainers"):
     sys.exit(f"{chart_template} renders no init container; the init image case cannot run")
@@ -319,14 +366,12 @@ if pod(source).get("automountServiceAccountToken") is not False:
     sys.exit(f"{chart_template} does not render automountServiceAccountToken: false")
 
 
-def mutate(case, fn):
-    doc = base(f"rta-deny-{case}-resources")
+def mutate(case, fn, *, per_claim=False):
+    name = f"rta-deny-{case}"
+    labels = {"curietech.ai/sandbox-claim": name} if per_claim else None
+    doc = base(f"{name}-resources", labels)
     fn(doc)
     write(f"deny-{case}", doc)
-
-
-def add_volume(volume):
-    return lambda d: pod(d).setdefault("volumes", []).append(volume)
 
 
 mutate("hostpath", add_volume({"name": "rta-host", "hostPath": {"path": "/", "type": "Directory"}}))
@@ -346,6 +391,36 @@ mutate("privileged", lambda d: runner(d).setdefault("securityContext", {}).updat
 mutate("cap-add", lambda d: runner(d).setdefault("securityContext", {}).setdefault("capabilities", {}).update(add=["NET_ADMIN"]))
 mutate("hostport", lambda d: runner(d).setdefault("ports", []).append(
     {"name": "rta-host", "containerPort": 9999, "hostPort": 9999, "protocol": "TCP"}))
+mutate("attester-env", lambda d: secret_env(runner(d), attester["name"], attester["key"]))
+mutate("init-secret-env", lambda d: secret_env(
+    pod(d)["initContainers"][0], "example-unlisted-secret", credentials["key"],
+))
+mutate("other-claim", lambda d: secret_env(
+    runner(d), claim_secret, "CURIE_HISTORY_TOKEN",
+), per_claim=True)
+mutate("unknown-claim-key", lambda d: secret_env(
+    runner(d), "rta-deny-unknown-claim-key-tokens", "EXAMPLE_UNKNOWN_KEY",
+), per_claim=True)
+mutate("secret-envfrom", lambda d: runner(d).update(envFrom=[{"secretRef": {"name": credentials["name"]}}]))
+mutate("init-secret-envfrom", lambda d: pod(d)["initContainers"][0].update(
+    envFrom=[{"secretRef": {"name": credentials["name"]}}],
+))
+mutate("secret-volume", add_volume({"name": "rta-secret", "secret": {
+    "secretName": attester["name"], "items": [{"key": attester["key"], "path": "key"}],
+}}))
+mutate("whole-secret-volume", add_volume({"name": "rta-secret", "secret": {"secretName": credentials["name"]}}))
+mutate("projected-secret", add_volume({"name": "rta-projected", "projected": {"sources": [{
+    "secret": {"name": attester["name"], "items": [{"key": attester["key"], "path": "key"}]},
+}]}}))
+mutate("whole-projected-secret", add_volume({"name": "rta-projected", "projected": {"sources": [{
+    "secret": {"name": credentials["name"]},
+}]}}))
+mutate("changed-label", lambda d: d["spec"]["podTemplate"]["metadata"]["labels"].update(
+    {"app.kubernetes.io/instance": "example-other-release"},
+))
+mutate("missing-label", lambda d: d["spec"]["podTemplate"]["metadata"]["labels"].pop("app.kubernetes.io/component"))
+mutate("managed", lambda d: d["spec"].update(networkPolicyManagement="Managed"))
+mutate("default-managed", lambda d: d["spec"].pop("networkPolicyManagement"))
 
 
 def secret(name, labels, kind=None, annotations=None):
@@ -399,7 +474,8 @@ done
 
 # --- must admit -----------------------------------------------------------
 expect_admitted "chart runner template copy (chart images, SA, automount off)" worker_create "$(fixture chart-copy)"
-expect_admitted "per-claim template copy with a token secretKeyRef" worker_create "$(fixture claim-copy)"
+expect_admitted "per-claim template copy with a token secretKeyRef and selected TLS files" worker_create "$(fixture claim-copy)"
+expect_admitted "explicit chart Secret projection and ConfigMap envFrom" worker_create "$(fixture projected-copy)"
 expect_admitted "labelled Opaque -tokens Secret" worker_create "$(fixture secret-claim)"
 admin_create "$(fixture owned-template)" >/dev/null || fail "admin create of $OWNED_TEMPLATE"
 expect_admitted "delete of a per-claim template" \
@@ -420,6 +496,32 @@ deny_template "init container image unlisted" "$IMAGES_MSG" init-image
 deny_template "privileged container" "$HOSTFIELDS_MSG" privileged
 deny_template "capabilities.add" "$HOSTFIELDS_MSG" cap-add
 deny_template "hostPort" "$HOSTFIELDS_MSG" hostport
+
+# Exercise every new check even when verifying that an older policy lets these
+# requests through. Each command is a dry-run and reports its own verdict.
+new_check_failures=0
+check_template_denied() {
+  if (deny_template "$@"); then
+    pass=$((pass + 1))
+  else
+    new_check_failures=$((new_check_failures + 1))
+  fi
+}
+check_template_denied "attester key on a Secret the runner can otherwise read" "$SECRET_ENV_MSG" attester-env
+check_template_denied "allowed key on an unlisted Secret in init env" "$SECRET_ENV_MSG" init-secret-env
+check_template_denied "token from another claim" "$SECRET_ENV_MSG" other-claim
+check_template_denied "unlisted key on the claim token Secret" "$SECRET_ENV_MSG" unknown-claim-key
+check_template_denied "Secret envFrom" "$ENV_FROM_MSG" secret-envfrom
+check_template_denied "init Secret envFrom" "$ENV_FROM_MSG" init-secret-envfrom
+check_template_denied "attester Secret volume key" "$SECRET_VOLUME_MSG" secret-volume
+check_template_denied "whole Secret volume" "$SECRET_VOLUME_MSG" whole-secret-volume
+check_template_denied "attester projected Secret key" "$PROJECTED_SECRET_MSG" projected-secret
+check_template_denied "whole projected Secret" "$PROJECTED_SECRET_MSG" whole-projected-secret
+check_template_denied "changed runner selector label" "$SELECTOR_LABELS_MSG" changed-label
+check_template_denied "missing runner selector label" "$SELECTOR_LABELS_MSG" missing-label
+check_template_denied "Managed network policy" "$NETWORK_POLICY_MSG" managed
+check_template_denied "omitted network policy management defaults to Managed" "$NETWORK_POLICY_MSG" default-managed
+(( new_check_failures == 0 )) || fail "$new_check_failures runner Secret or network checks failed"
 
 # --- must deny: Secrets and deletes ----------------------------------------
 SECRET_MESSAGES="$(policy_messages "$SECRETS_POLICY")"

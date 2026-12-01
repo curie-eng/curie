@@ -1490,7 +1490,13 @@ ServiceAccount enforce the shape (Kubernetes 1.30 or newer, rendered with
   only images the chart renders (the runner image, each
   `agentSandbox.runnerImages` entry, repository runner images from
   `factory.bindings[].repos[].runner.image`, the bundle-fetch images when enabled) plus
-  `agentSandbox.runner.admission.extraImages`.
+  `agentSandbox.runner.admission.extraImages`. It checks the explicit Secret name and key
+  in each container and init container environment reference and in each Secret
+  or projected volume item. The allowed pairs come from the rendered runner
+  templates, plus the matching claim's token keys and Docker TLS file keys.
+  Whole-Secret imports through `envFrom` and volumes are refused. The policy
+  also requires the chart's runner sandbox selector labels on the pod template
+  and requires `Unmanaged` network policy management while Rail 1 is enabled.
 - `<fullname>-runner-claim-cleanup` lets the worker delete only SandboxTemplates
   labelled `curietech.ai/sandbox-claim`, never the chart's.
 - `<fullname>-worker-secrets` lets the worker create only Opaque `*-tokens`
@@ -1644,8 +1650,9 @@ its own shared NetworkPolicy per SandboxTemplate with a built-in "allow public
 internet minus RFC1918" rule, which would silently re-open exactly what Rail 1
 was configured to close. Whenever `security.networkPolicy.enabled` is `true`
 (the default), the runner SandboxTemplate sets
-`spec.networkPolicyManagement: Unmanaged`, so the controller never creates that
-policy for this template and Rail 1 is the only NetworkPolicy in effect. With
+`spec.networkPolicyManagement: Unmanaged`, so the controller skips its policy
+for this template. Admission requires worker-written templates to keep
+`Unmanaged` and the labels that select the runner pods for Rail 1. With
 `security.networkPolicy.enabled: false` the field is left unset, so the
 controller's own baseline policy still applies rather than nothing.
 
