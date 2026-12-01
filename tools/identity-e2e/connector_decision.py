@@ -35,6 +35,7 @@ from identity_assets import (
     ISSUER,
     SLACK_APPROVER,
     SLACK_OTHER,
+    secret_manifest,
 )
 from identity_e2e import Harness, HarnessError, State
 from identity_target import POD_PRELUDE, REPO, Api, Target, b64url_decode, http, run
@@ -273,16 +274,6 @@ def scenario(harness: DecisionHarness) -> None:
     roster = copy.deepcopy(DEFAULT_ROSTER)
     roster["senders"][SLACK_APPROVER.lower()] = roster["senders"]["alice@example.test"]
     roster["senders"][SLACK_OTHER.lower()] = roster["senders"]["bob@example.test"]
-    declaration = json.dumps([
-        {"name": "default", "app_token_env": "SLACK_APP_TOKEN", "bot_token_env": "SLACK_BOT_TOKEN"},
-        {"name": DM_IDENTITY, "app_token_env": "CURIE_SLACK_APP_TOKEN__0",
-         "bot_token_env": "CURIE_SLACK_BOT_TOKEN__0"},
-    ], separators=(",", ":"))
-    target.kubectl(
-        "set", "env", "deployment/" + target.component("api"),
-        f"CURIE_SLACK_IDENTITIES={declaration}", f"CURIE_CONNECTOR_PROOF_ISSUER={INSTALLATION}",
-    )
-    target.rollout(target.component("api"))
     harness.up([NAME], BUNDLE, roster)
     verifier = SignatureVerifier(secrets.token_hex(32))
     with harness.api() as api:
@@ -364,10 +355,20 @@ def main() -> None:
             harness = DecisionHarness(target, State(Path(directory)))
             registry = args.registry.rstrip("/") + "/" if args.registry else ""
             pull = "IfNotPresent" if registry else "Never"
+            slack_credentials = f"{NAME}-slack"
+            target.kubectl("apply", "-f", "-", input_text=json.dumps(secret_manifest(
+                slack_credentials, NAME, {
+                    "slackAppToken": secrets.token_urlsafe(32).encode(),
+                    "slackBotToken": secrets.token_urlsafe(32).encode(),
+                },
+            )))
             values = {
                 "fullnameOverride": NAME, "worker.publication.enabled": "false",
                 "api.image.repository": registry + "curie-api", "api.image.tag": args.image_tag,
-                "api.image.pullPolicy": pull, "worker.image.repository": registry + "curie-worker",
+                "api.image.pullPolicy": pull,
+                "api.extraEnv[0].name": "CURIE_CONNECTOR_PROOF_ISSUER",
+                "api.extraEnv[0].value": INSTALLATION,
+                "worker.image.repository": registry + "curie-worker",
                 "worker.image.tag": args.image_tag, "worker.image.pullPolicy": pull,
                 "agentSandbox.controller.deploy": "false", "security.gvisor.mode": "off",
                 "priorityClasses.platform.name": f"{NAMESPACE}-platform",
@@ -375,6 +376,14 @@ def main() -> None:
                 "langfuse.deploy": "false", "langfuse.host": "langfuse.example.com",
                 "clickhouse.deploy": "false", "ui.deploy": "false",
                 "dispatcher.deploy": "false", "otelCollector.deploy": "false",
+                "channelGateway.deploy": "true",
+                "dispatcher.slack.appTokenExistingSecret": slack_credentials,
+                "dispatcher.slack.botTokenExistingSecret": slack_credentials,
+                "dispatcher.slack.identities[0].name": DM_IDENTITY,
+                "dispatcher.slack.identities[0].appTokenExistingSecret": slack_credentials,
+                "dispatcher.slack.identities[0].botTokenExistingSecret": slack_credentials,
+                "worker.slackApiBaseUrl": harness.authority_url + "/api/",
+                "worker.slackTrustedOrigins": harness.authority_url,
             }
             run([
                 target.curie_bin, "cluster", "up", "--context", args.context,
