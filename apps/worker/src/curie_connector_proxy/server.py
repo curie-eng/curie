@@ -6,13 +6,11 @@ public key, unexpired, and names an agent on the connector's rendered
 request is refused in the shape ``tests/vectors/connector-caller-refusal.json``
 freezes, without contacting the server.
 
-Paths are not special-cased, except a route the connector declares (ADR
-0240). The bundled Claude CLI sends the header on its OAuth discovery and
-registration requests as well as on ``/mcp``, so those are checked and
-forwarded like any other; an admitted caller reaches whatever the server
-serves, and a refused one reaches nothing. A declared route admits only a
-``ccr`` route token for this connector, streams its body under the route's own
-limit, and is the only place such a token is admitted.
+The bundled Claude CLI sends the caller header on OAuth discovery and
+registration requests as well as on ``/mcp``. On a connector with gated
+tools, caller-token traffic requires inspectable JSON-RPC on POST and
+accepts bodyless GET and DELETE. Declared routes admit connector-scoped
+``ccr`` tokens and stream under their own body limits (ADR 0240).
 
 ADR 0271 decision 7: when an admitted ``tools/call`` spends a grant, the proxy
 tells the connector so with one ``X-Curie-Grant-Verified`` header carrying the
@@ -30,6 +28,7 @@ import time
 import uuid
 from collections.abc import AsyncIterator, Callable, Mapping
 from dataclasses import dataclass
+from email.headerregistry import ContentTypeHeader, HeaderRegistry
 from fnmatch import fnmatchcase
 from typing import Protocol
 from urllib.parse import quote, unquote, urlsplit
@@ -482,25 +481,76 @@ class _ToolCalls:
     batch: bool
 
 
-def _tool_calls(body: bytes) -> _ToolCalls:
-    """Tool calls in one JSON object or a top-level JSON array (a batch).
+class _McpInspectionError(ValueError):
+    """A fixed refusal reason safe to log."""
 
-    Invalid JSON, and a value that is neither an object nor an array, yields
-    no calls, so the body stays on the forward path. Each array element uses
-    the same per-object rules as a single request.
-    """
 
-    try:
+_MCP_PROTOCOL_KEYS = frozenset({"jsonrpc", "id", "method", "params", "name", "arguments", "_meta"})
+
+
+def _unique_object(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    result: dict[str, object] = {}
+    folded_keys: set[str] = set()
+    for key, value in pairs:
+        folded = key.casefold()
+        if folded in folded_keys:
+            raise _McpInspectionError("duplicate_json_key")
+        folded_keys.add(folded)
+        result[key] = value
+    return result
+
+
+def _require_protocol_key_spelling(fields: Mapping[str, object]) -> None:
+    if any(
+        key.casefold() in _MCP_PROTOCOL_KEYS and key not in _MCP_PROTOCOL_KEYS for key in fields
+    ):
+        raise _McpInspectionError("protocol_key_spelling")
+
+
+def _reject_json_constant(_: str) -> None:
+    raise _McpInspectionError("invalid_json")
+
+
+def _mcp_tool_call(message: object) -> _ToolCall | None:
+    if not isinstance(message, dict) or message.get("jsonrpc") != "2.0":
+        raise _McpInspectionError("unclassifiable_message")
+    _require_protocol_key_spelling(message)
+
+    method = message.get("method")
+    if isinstance(method, str) and method and "result" not in message and "error" not in message:
+        params = message.get("params")
+        if method == "tools/call" and isinstance(params, dict):
+            _require_protocol_key_spelling(params)
+        call = _tool_call(message)
+        if method != "tools/call" or call is not None:
+            return call
+    if (
+        "method" not in message
+        and "id" in message
+        and ("result" in message) != ("error" in message)
+    ):
+        return None
+    raise _McpInspectionError("unclassifiable_message")
+
+
+def _tool_calls(body: bytes, *, inspect_mcp: bool) -> _ToolCalls:
+    """Classify every message before applying grants on a gated connector."""
+
+    if inspect_mcp:
+        parsed = json.loads(
+            body.decode("utf-8"),
+            object_pairs_hook=_unique_object,
+            parse_constant=_reject_json_constant,
+        )
+    else:
         parsed = json.loads(body)
-    except ValueError:
-        return _ToolCalls(calls=(), batch=False)
-    if isinstance(parsed, dict):
-        call = _tool_call(parsed)
-        return _ToolCalls(calls=(call,) if call is not None else (), batch=False)
-    if not isinstance(parsed, list):
-        return _ToolCalls(calls=(), batch=False)
-    found = (_tool_call(item) for item in parsed)
-    return _ToolCalls(calls=tuple(call for call in found if call is not None), batch=True)
+    batch = isinstance(parsed, list)
+    messages = parsed if batch else [parsed]
+    if inspect_mcp and not messages:
+        raise _McpInspectionError("unclassifiable_message")
+    classify = _mcp_tool_call if inspect_mcp else _tool_call
+    found = (classify(message) for message in messages)
+    return _ToolCalls(calls=tuple(call for call in found if call is not None), batch=batch)
 
 
 def _is_gated(config: ProxyConfig, name: str) -> bool:
@@ -536,7 +586,6 @@ GRANT_TOOL_MISMATCH = "tool_mismatch"
 GRANT_ARGUMENTS_MISMATCH = "arguments_mismatch"
 GRANT_NO_STORE = "no_grant_store"
 GRANT_NOT_SPENT = "not_spent"
-GRANT_BODY_TOO_LARGE = "body_too_large"
 
 
 def _grant_spent(config: ProxyConfig, grant: caller.Grant, now: int) -> str | None:
@@ -632,9 +681,15 @@ def _grant_refused(request: web.Request, agent: str, body: bytes, now: int) -> _
     """
 
     config = request.app[_CONFIG]
-    found = _tool_calls(body)
-    presented = request.headers.getall(GRANT_HEADER, [])
+    inspect_mcp = bool(config.gated_tools)
+    try:
+        found = _tool_calls(body, inspect_mcp=inspect_mcp)
+    except _McpInspectionError as exc:
+        return _GrantCheck(refusal=str(exc))
+    except (ValueError, RecursionError):
+        return _GrantCheck(refusal="invalid_json" if inspect_mcp else None)
     gated = [call for call in found.calls if _is_gated(config, call.name)]
+    presented = request.headers.getall(GRANT_HEADER, [])
     if gated:
         if len(gated) > 1:
             return _GrantCheck(refusal=GRANT_MULTIPLE_CALLS)
@@ -699,10 +754,9 @@ def _route(request: web.Request) -> RouteConfig | None:
 
 
 def _spelling(path: str) -> str:
-    """A path as a lenient server might route it: decoded, slashes merged, dot
-    segments resolved, no trailing slash, case folded."""
+    """A path decoded, stripped of path parameters, normalized and case folded."""
 
-    decoded = unquote(path)
+    decoded = re.sub(r";[^/]*", "", unquote(path))
     merged = re.sub(r"/+", "/", decoded)
     resolved = posixpath.normpath(merged) if merged else "/"
     return resolved.rstrip("/").casefold() or "/"
@@ -717,6 +771,39 @@ def _shadows_route(request: web.Request) -> bool:
 
     spelled = _spelling(request.rel_url.raw_path)
     return any(spelled == _spelling(route.path) for route in request.app[_CONFIG].routes)
+
+
+_HEADER_REGISTRY = HeaderRegistry()
+
+
+def _mcp_transport_refusal(request: web.Request, forwarded: CIMultiDict[str]) -> str | None:
+    if request.method not in {"POST", "GET", "DELETE"}:
+        return "unsupported_method"
+    if "Content-Encoding" in request.headers:
+        return "content_encoding"
+    if request.method != "POST" and request.body_exists:
+        return "session_body"
+
+    json_post = request.method == "POST" and request.body_exists
+    content_types = request.headers.getall("Content-Type", [])
+    if not content_types:
+        return "content_type" if json_post else None
+    if len(content_types) > 1:
+        return "content_type"
+    try:
+        content_type = _HEADER_REGISTRY("Content-Type", content_types[0])
+    except RecursionError:
+        return "content_type"
+    if not isinstance(content_type, ContentTypeHeader) or content_type.defects:
+        return "content_type"
+    charset = content_type.params.get("charset")
+    if charset is not None and charset.lower() != "utf-8":
+        return "charset"
+    if json_post and (
+        content_type.content_type != "application/json" or "Content-Type" not in forwarded
+    ):
+        return "content_type"
+    return None
 
 
 class _BodyTooLarge(Exception):
@@ -825,10 +912,10 @@ async def _handle(request: web.Request, handler: Handler) -> web.StreamResponse:
     else:
         decision = _decide_route(request) if route is not None else _decide(request)
     refusal = decision.refusal
+    forwarded = _forwardable(request.headers)
     grant_reason: str | None = None
     attested: str | None = None
     body: bytes | None = None
-    buffered = False
     counted: _CountedBody | None = None
     if refusal is None and route is not None:
         # Never buffered: a declared route takes files, and the limit is its own.
@@ -836,27 +923,29 @@ async def _handle(request: web.Request, handler: Handler) -> web.StreamResponse:
             return _too_large(request, decision.agent, route)
         if request.body_exists:
             counted = _CountedBody(request, route.max_body_bytes)
-    elif refusal is None and request.method == "POST" and request.body_exists:
-        try:
-            body = await request.read()
-        except web.HTTPRequestEntityTooLarge:
-            # A body over 1 MiB is refused rather than forwarded unread.
-            return _too_large(request, decision.agent, None)
-        buffered = True
-        check = (
-            _GrantCheck(refusal=GRANT_BODY_TOO_LARGE)
-            if len(body) > _MAX_BODY_BYTES
-            else _grant_refused(request, decision.agent or "", body, int(request.app[_CLOCK]()))
-        )
-        grant_reason, attested = check.refusal, check.attested
+    elif refusal is None:
+        inspect_mcp = bool(config.gated_tools)
+        if inspect_mcp:
+            grant_reason = _mcp_transport_refusal(request, forwarded)
+        read_post = request.method == "POST" and (inspect_mcp or request.body_exists)
+        if grant_reason is None and read_post:
+            if _declared_too_large(request, _MAX_BODY_BYTES):
+                return _too_large(request, decision.agent, None)
+            try:
+                body = await request.read()
+            except web.HTTPRequestEntityTooLarge:
+                return _too_large(request, decision.agent, None)
+            if len(body) > _MAX_BODY_BYTES:
+                return _too_large(request, decision.agent, None)
+            check = _grant_refused(request, decision.agent or "", body, int(request.app[_CLOCK]()))
+            grant_reason, attested = check.refusal, check.attested
+        elif grant_reason is None and request.body_exists:
+            # ADR 0240 decision 3: other methods stream under the same 1 MiB limit.
+            if _declared_too_large(request, _MAX_BODY_BYTES):
+                return _too_large(request, decision.agent, None)
+            counted = _CountedBody(request, _MAX_BODY_BYTES)
         if grant_reason is not None:
             refusal = caller.GRANT_REQUIRED
-    elif refusal is None and request.body_exists:
-        # ADR 0240 decision 3: an undeclared path keeps the 1 MiB limit for
-        # every method. Other methods stay streamed, but they are counted.
-        if _declared_too_large(request, _MAX_BODY_BYTES):
-            return _too_large(request, decision.agent, None)
-        counted = _CountedBody(request, _MAX_BODY_BYTES)
     # The path is decoded, so it is quoted: an encoded newline in it stays
     # `\n` inside this line rather than starting a line of its own.
     # ``grant=`` names which grant check refused, from a fixed set, and is
@@ -890,7 +979,6 @@ async def _handle(request: web.Request, handler: Handler) -> web.StreamResponse:
         query_string=request.rel_url.raw_query_string,
         encoded=True,
     )
-    forwarded = _forwardable(request.headers)
     # ADR 0229. Only here, after every admission check: a refused request
     # has already been answered, so the declared Host vouches only for callers
     # the proxy verified.
@@ -904,7 +992,7 @@ async def _handle(request: web.Request, handler: Handler) -> web.StreamResponse:
     for name, value in _identity_headers(decision, route=route is not None, attested=attested):
         forwarded.add(name, value)
     data: object
-    if buffered:
+    if body is not None:
         data = body
     elif counted is not None:
         data = counted.chunks()
