@@ -4277,6 +4277,50 @@ def test_publication_snapshot_inherits_the_attempts_remaining_delivery_budget(
     asyncio.run(go())
 
 
+def test_approval_card_escapes_tool_argument_in_slack(make_harness) -> None:
+    from curie_channel_gateway.slack.slack_sink import SlackReplyAdapter
+    from curie_worker.reply_sink import ReplySinkRouter
+
+    async def go() -> None:
+        posts: list[dict[str, Any]] = []
+        slack = SlackReplyAdapter("xoxb-test")
+        client = slack._client_for(None)
+
+        async def post(**kwargs: Any) -> dict[str, Any]:
+            posts.append(kwargs)
+            return {"ok": True, "ts": "1720000000.999999"}
+
+        async def update(**kwargs: Any) -> dict[str, Any]:
+            return {"ok": True, "ts": kwargs.get("ts", "1720000000.999999")}
+
+        client.chat_postMessage = post  # type: ignore[method-assign]
+        client.chat_update = update  # type: ignore[method-assign]
+        sink = ReplySinkRouter(adapters={"slack": slack}, default=slack)
+        payload = "<!channel> <@U0EXAMPLE1> <https://x|y> [y](https://x) &"
+        summary = f'Tool call awaiting approval: Bash {{"command": "{payload}"}}'
+        approvals = RecordingApprovals()
+        async with make_harness(approvals=approvals, sink=sink) as h:
+            h.runner.default_script = [
+                Final(
+                    text="Requesting sign-off",
+                    status=AWAITING,
+                    approval_summary=summary,
+                    approval_gate_kind="permission",
+                    approval_granted_tool="Bash",
+                )
+            ]
+            await h.kernel.process_event(_qevent("run it", thread="1720000000.000001"))
+            assert len(approvals.requests) == 1
+            assert len(posts) == 1
+            assert posts[0]["blocks"][1]["text"]["text"] == (
+                "Approve shell request. Command: &lt;!channel&gt; &lt;@U0EXAMPLE1&gt; "
+                "&lt;https://x|y&gt; "
+                "[y](https://x) &amp;"
+            )
+
+    asyncio.run(go())
+
+
 def test_pause_emits_a_confirm_intent_for_the_approval_card(make_harness) -> None:
     """#246, ADR-0020: pausing emits a channel-neutral Confirm intent into the
     approval's thread whose confirm/cancel actions carry the record id (the Slack

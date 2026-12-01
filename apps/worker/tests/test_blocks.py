@@ -613,6 +613,35 @@ def test_a_settled_card_without_a_remembered_requester_omits_the_line() -> None:
     assert any("Rejected by <@U_MANAGER>" in str(b) for b in blocks)
 
 
+@pytest.mark.parametrize(
+    ("payload", "expected"),
+    [
+        ("<!channel>", "&lt;!channel&gt;"),
+        ("<@U0EXAMPLE1>", "&lt;@U0EXAMPLE1&gt;"),
+        ("<https://x|y>", "&lt;https://x|y&gt;"),
+        ("[y](https://x)", "[y](https://x)"),
+        ("a & b", "a &amp; b"),
+    ],
+)
+def test_approval_summaries_escape_untrusted_text(payload: str, expected: str) -> None:
+    from curie_channel_gateway.slack.blocks import (
+        approval_card,
+        expired_approval_card,
+        resolved_approval_card,
+    )
+
+    summary = f'Tool call: {{"argument": "{payload}"}}'
+    escaped = f'Tool call: {{"argument": "{expected}"}}'
+    live_text, live = approval_card(approval_id="appr-1", summary=summary, requested_by="")
+    resolved_text, resolved = resolved_approval_card(
+        summary=summary, requested_by="", decision="approved", resolver="U1", note=None
+    )
+    expired_text, expired = expired_approval_card(summary=summary)
+    for text, card in ((live_text, live), (resolved_text, resolved), (expired_text, expired)):
+        assert card[1]["text"]["text"] == escaped
+        assert escaped in text
+
+
 def test_approval_card_keeps_interpolated_markdown_literal() -> None:
     """Consumer-path pin for #2565: to_mrkdwn must not revive a model-supplied link.
 
