@@ -243,7 +243,8 @@ emit(asyncio.run(_with_session(mint)))
 def verify_decision(harness: DecisionHarness, approval_id: str, actor: dict[str, str]) -> None:
     params = {"a": approval_id}
     rows, audits = harness.target.sql(
-        ("SELECT status, proof_request, proof_approver, proof_destination_audience, "
+        ("SELECT status, resumed_at IS NOT NULL AS resumed, proof_request, proof_approver, "
+         "proof_destination_audience, "
          "proof_source_ack, floor(extract(epoch from resolved_at))::bigint AS decision_time "
          "FROM curie.approvals WHERE id::text = :a", params),
         ("SELECT evidence->'connector_decision' AS decision FROM curie.approval_audit_entries "
@@ -255,6 +256,7 @@ def verify_decision(harness: DecisionHarness, approval_id: str, actor: dict[str,
     requester = {"kind": "slack", "issuer": ISSUER,
                  "subject": DEFAULT_ROSTER["senders"]["alice@example.test"]["subject"]}
     verify(row["status"] == "approved" and row["proof_approver"] == actor, "wrong winning actor")
+    verify(row["resumed"], "approval did not publish its resume")
     verify(request["requester"] == requester, "wrong original requester")
     verify(request["agent_id"] == harness.agent_entry(NAME)["agent_id"]
            and request["connector"] == tickets.CONNECTOR and request["tool"] == tickets.TOOL,

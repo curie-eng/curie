@@ -1163,11 +1163,16 @@ async def current_source_authority(
                         if current != captured:
                             raise _StaleCapture
                         source_facts(observation.response_bytes, lookup, credential)
-                        if preserve_inactive and original is not None and original.principal:
-                            await principal_authority.guarded_principal(
-                                writer, tenant_id=uuid.UUID(registration.tenant_id),
-                                principal_id=uuid.UUID(original.principal.principal_id),
+                        if (
+                            preserve_inactive and original is not None
+                            and original.principal is not None
+                        ):
+                            principal = await writer.get(
+                                Principal, uuid.UUID(original.principal.principal_id),
+                                populate_existing=True,
                             )
+                            if principal is None or principal.status != "active":
+                                _unavailable()
                         application = await principal_authority.apply_http_principal(
                             writer, capture=captured.authority, request=lookup,
                             response_bytes=observation.response_bytes,

@@ -238,7 +238,7 @@ def test_listed_resume_publication_preserves_disabled_requester(
                 return error.status_code, str(error.detail)
 
         assert case.client.portal is not None
-        assert case.client.portal.call(publish) == (503, "authority_unavailable")
+        assert case.client.portal.call(publish) == (503, "identity_authority_unavailable")
 
         async def check(factory: async_sessionmaker[AsyncSession]) -> None:
             async with factory() as session:
