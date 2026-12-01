@@ -286,6 +286,17 @@ def assert_images(root, extras):
 def assert_secret_and_network_rules(root, rail_on):
     docs = load(root)
     policy = named(docs, "ValidatingAdmissionPolicy", f"{FULLNAME}-runner-resources")
+    parameter = f"{FULLNAME}-runner-admission"
+    named(docs, "ConfigMap", parameter)
+    binding = named(docs, "ValidatingAdmissionPolicyBinding", f"{FULLNAME}-runner-resources")
+    if policy["spec"]["paramKind"] != {"apiVersion": "v1", "kind": "ConfigMap"} or binding["spec"]["paramRef"] != {
+        "name": parameter, "namespace": NAMESPACE, "parameterNotFoundAction": "Deny",
+    }:
+        die("runner admission must read the release ConfigMap in its own namespace")
+    worker_role = named(docs, "Role", f"{FULLNAME}-worker")
+    configmap_rules = [r for r in worker_role["rules"] if "configmaps" in r["resources"]]
+    if configmap_rules != [{"apiGroups": [""], "resources": ["configmaps"], "resourceNames": [parameter], "verbs": ["get"]}]:
+        die("worker must have read-only access to the release runner admission ConfigMap")
     for message, fields in (
         (SECRET_ENV_MSG, ("containers", "initContainers", "secretKeyRef")),
         (ENV_FROM_MSG, ("containers", "initContainers", "envFrom", "secretRef")),

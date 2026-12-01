@@ -51,6 +51,8 @@
 {{- $projectionSources := list }}
 {{- $ephemeralVolumes := list }}
 {{- $claimLabel := "curietech.ai/sandbox-claim" }}
+{{- $agentLabel := "curietech.ai/agent" }}
+{{- $admissionConfig := printf "%s-runner-admission" $fullname }}
 {{- $connectorSecrets := .Values.agentSandbox.connectorSecrets | default dict }}
 {{- range include "curie.chartSandboxTemplates" . | fromJsonArray }}
   {{- $context := merge . (dict "root" $ "secrets" (index $connectorSecrets .agent | default dict)) }}
@@ -86,6 +88,13 @@
 {{- $volumeKeyAllowed := printf $pairAllowed "v.secret.secretName" "i.key" $claimFileKeys }}
 {{- $projectedKeyAllowed := printf $pairAllowed "s.secret.name" "i.key" $claimFileKeys }}
 {{- $pod := "object.spec.podTemplate.spec" }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ $admissionConfig }}
+  labels:
+    {{- include "curie.labels" . | nindent 4 }}
+---
 apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingAdmissionPolicy
 metadata:
@@ -95,6 +104,9 @@ metadata:
     app.kubernetes.io/component: worker
 spec:
   failurePolicy: Fail
+  paramKind:
+    apiVersion: v1
+    kind: ConfigMap
   matchConstraints:
     resourceRules:
       - apiGroups: ["extensions.agents.x-k8s.io"]
@@ -121,6 +133,14 @@ spec:
       expression: "variables.templateClaim == '' ? '' : variables.templateClaim + '-tokens'"
     - name: chartRunnerLabelSets
       expression: {{ $runnerLabelSets | uniq | toJson | quote }}
+    - name: deployedAgentKey
+      expression: >-
+        has(object.spec.podTemplate.metadata) &&
+        has(object.spec.podTemplate.metadata.labels) &&
+        '{{ $agentLabel }}' in object.spec.podTemplate.metadata.labels
+        ? 'agent.' + object.spec.podTemplate.metadata.labels['{{ $agentLabel }}'] : ''
+    - name: registeredAgent
+      expression: "has(params.data) && variables.deployedAgentKey != '' && variables.deployedAgentKey in params.data"
     - name: chartRunnerVolumeSources
       expression: {{ $volumeSources | uniq | sortAlpha | toJson | quote }}
     - name: chartRunnerProjectionSources
@@ -228,7 +248,8 @@ spec:
     {{- $hostSafe := "(!has(c.securityContext) || ((!has(c.securityContext.privileged) || !c.securityContext.privileged) && (!has(c.securityContext.capabilities) || !has(c.securityContext.capabilities.add) || size(c.securityContext.capabilities.add) == 0))) && (!has(c.ports) || c.ports.all(p, !has(p.hostPort) || p.hostPort == 0))" }}
     - expression: {{ printf "request.resource.resource != 'sandboxtemplates' || (%[1]s.containers.all(c, %[2]s) && (!has(%[1]s.initContainers) || %[1]s.initContainers.all(c, %[2]s)))" $pod $hostSafe | quote }}
       message: runner templates must not run privileged, add capabilities, or bind a host port
-    {{- $envSafe := printf "!has(c.env) || c.env.all(e, !has(e.valueFrom) || !has(e.valueFrom.secretKeyRef) || [e.valueFrom.secretKeyRef].all(r, has(r.name) && has(r.key) && %s))" $envKeyAllowed }}
+    {{- $registeredKeyAllowed := printf "(variables.registeredAgent && r.name != %s && !r.name.endsWith('-tokens') && r.name + '/' + r.key in params.data[variables.deployedAgentKey].split('\\n'))" (include "curie.secretName" . | toJson) }}
+    {{- $envSafe := printf "!has(c.env) || c.env.all(e, !has(e.valueFrom) || !has(e.valueFrom.secretKeyRef) || [e.valueFrom.secretKeyRef].all(r, has(r.name) && has(r.key) && (%s || %s)))" $envKeyAllowed $registeredKeyAllowed }}
     - expression: {{ printf "request.resource.resource != 'sandboxtemplates' || (%[1]s.containers.all(c, %[2]s) && (!has(%[1]s.initContainers) || %[1]s.initContainers.all(c, %[2]s)))" $pod $envSafe | quote }}
       message: runner templates must use approved Secret names and keys in env
     {{- $envFromSafe := "!has(c.envFrom) || c.envFrom.all(e, !has(e.secretRef))" }}
@@ -280,8 +301,10 @@ spec:
         ? !('{{ $claimLabel }}' in {{ $labels }})
         : '{{ $claimLabel }}' in {{ $labels }} && {{ $labels }}['{{ $claimLabel }}'] == variables.templateClaim) &&
         variables.chartRunnerLabelSets.exists(labels,
-        size({{ $labels }}) == size(labels) + (variables.templateClaim == '' ? 0 : 1) &&
-        labels.all(k, k in {{ $labels }} && {{ $labels }}[k] == labels[k])))
+        labels.all(k, k in {{ $labels }} && {{ $labels }}[k] == labels[k]) &&
+        (size({{ $labels }}) == size(labels) + (variables.templateClaim == '' ? 0 : 1) ||
+        (variables.registeredAgent && !('{{ $agentLabel }}' in labels) &&
+        size({{ $labels }}) == size(labels) + (variables.templateClaim == '' ? 1 : 2)))))
       message: runner templates must keep the chart runner sandbox selector labels
     {{- if .Values.security.networkPolicy.enabled }}
     - expression: >-
@@ -299,6 +322,10 @@ metadata:
     app.kubernetes.io/component: worker
 spec:
   policyName: {{ $fullname }}-runner-resources
+  paramRef:
+    name: {{ $admissionConfig }}
+    namespace: {{ .Release.Namespace }}
+    parameterNotFoundAction: Deny
   validationActions: ["Deny"]
 ---
 {{- /* #3842: the worker may delete a SandboxTemplate (per-claim rollback and

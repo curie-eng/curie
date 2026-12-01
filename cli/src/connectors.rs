@@ -2709,6 +2709,21 @@ async fn ensure_owning_agent_pool(
             err.trim()
         );
     }
+    let (manager, registration) = crate::ops::runner_templates::admission_registration(
+        namespace,
+        release,
+        &prefix,
+        agent,
+        BTreeSet::new(),
+    );
+    let args = crate::ops::runner_templates::admission_apply_args(namespace, &manager);
+    let (ok, _, err) = run(&target.args(&args), Some(&registration.to_string())).await?;
+    if !ok {
+        anyhow::bail!(
+            "registering admission for the owning-agent sandbox pool failed: {}",
+            err.trim()
+        );
+    }
     crate::ui::ui().note(&format!(
         "connectors: cloned sandbox pool {pool_name} for {agent}"
     ));

@@ -297,12 +297,26 @@ with urllib.request.urlopen(request,timeout=30) as response:
         for kind, name in runner_slots:
             container = next(c for c in expected_spec["podTemplate"]["spec"][kind] if c["name"] == name)
             container["image"] = images["runner"]
+        expected_runner = next(c for c in expected_spec["podTemplate"]["spec"]["containers"] if c["name"] == "runner")
+        expected_runner.pop("envFrom")
+        expected_runner["env"].insert(0, {
+            "name": "ACME_UPGRADE_SENTINEL",
+            "valueFrom": {"secretKeyRef": {"name": "acme-runner-env", "key": "ACME_UPGRADE_SENTINEL", "optional": False}},
+        })
         require(after["spec"] == expected_spec and after["metadata"]["labels"] == source["metadata"]["labels"],
                 "deployment-created template retained a stale runner app/init image or lost agent settings")
         require(read(namespace, "sandboxwarmpool/" + source_name + "-pool")["spec"] == pool_before, "pool selection changed")
         require(read(namespace, "sandboxtemplate/" + foreign_name) == foreign_before, "unrelated template changed")
+        patch(namespace, "secret", "acme-runner-env", {"stringData": {"ACME_UPGRADE_NEW_KEY": "outside-import"}})
         kc(namespace, "delete", "sandboxclaims", "-l", "curietech.ai/agent=acme-bot", "--wait=true", "--timeout=90s")
         turn(binary, namespace, release, chart, images["runner"], since, runner_slots)
+        fresh = [p for p in read(namespace, "pods")["items"]
+                 if p["metadata"]["creationTimestamp"] >= since
+                 and p["metadata"]["labels"].get("curietech.ai/agent") == "acme-bot"]
+        require(bool(fresh), "upgraded runner lost its deployed agent label")
+        for pod in fresh:
+            kc(namespace, "exec", pod["metadata"]["name"], "-c", "runner", "--", "sh", "-ec",
+               'test "$ACME_UPGRADE_SENTINEL" = preserved && test -z "${ACME_UPGRADE_NEW_KEY+x}"')
         print(f"PASS: {entry} reconciled the deployed platform runner and preserved release and agent state", flush=True)
         if entry == "up":
             history = json.loads(run(["helm", "--kube-context", context, "-n", namespace, "history", release, "-o", "json"], "read rollback target history").stdout)

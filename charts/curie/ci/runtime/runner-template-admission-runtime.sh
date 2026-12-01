@@ -263,6 +263,9 @@ for doc in docs("runner-resources-admission.yaml"):
     elif kind == "ValidatingAdmissionPolicyBinding":
         vapb.append(doc["metadata"]["name"])
         apply.append(doc)
+    elif kind == "ConfigMap":
+        doc["metadata"]["namespace"] = ns
+        apply.append(doc)
 if not vap:
     sys.exit("templates/runner-resources-admission.yaml rendered no ValidatingAdmissionPolicy")
 
@@ -402,6 +405,33 @@ def mutate(case, fn, *, per_claim=False):
         doc["spec"]["podTemplate"]["metadata"]["labels"].update(labels)
     fn(doc)
     write(f"deny-{case}", doc)
+
+
+def deployed_template(name):
+    doc = base(name)
+    doc["spec"]["podTemplate"]["metadata"]["labels"]["curietech.ai/agent"] = "deployed"
+    return doc
+
+
+write("unregistered-label", deployed_template("rta-unregistered-label-resources"))
+doc = deployed_template("rta-deployed-resources")
+secret_env(runner(doc), "example-runner-env", "EXAMPLE_LEGACY_KEY")
+write("deployed-copy", doc)
+doc = deployed_template("rta-deployed-other-key-resources")
+secret_env(runner(doc), "example-runner-env", "EXAMPLE_OTHER_KEY")
+write("deployed-other-key", doc)
+doc = deployed_template("rta-deployed-protected-resources")
+secret_env(runner(doc), attester["name"], attester["key"])
+write("deployed-protected-key", doc)
+doc = deployed_template("rta-deployed-claim-token-resources")
+secret_env(runner(doc), claim_secret, "CURIE_HISTORY_TOKEN")
+write("deployed-claim-token", doc)
+doc = deployed_template("rta-deployed-envfrom-resources")
+runner(doc)["envFrom"] = [{"secretRef": {"name": "example-runner-env"}}]
+write("deployed-envfrom", doc)
+write("deployed-registration", {"data": {
+    "agent.deployed": f"example-runner-env/EXAMPLE_LEGACY_KEY\n{attester['name']}/{attester['key']}\n{claim_secret}/CURIE_HISTORY_TOKEN",
+}})
 
 
 mutate("hostpath", add_volume({"name": "rta-host", "hostPath": {"path": "/", "type": "Directory"}}))
@@ -619,6 +649,34 @@ check_worker_denied "Sandbox pod template update" "$SANDBOX_UPDATE_MSG" worker_p
 check_worker_denied "Sandbox metadata label update" "$SANDBOX_UPDATE_MSG" worker_patch_sandbox "$(fixture sandbox-label-change)"
 check_worker_denied "Sandbox storage template update" "$SANDBOX_UPDATE_MSG" worker_patch_sandbox "$(fixture sandbox-storage-change)"
 (( new_check_failures == 0 )) || fail "$new_check_failures runner admission checks failed"
+
+expect_denied "unregistered deployed agent label" "$RESOURCES_POLICY" "$SELECTOR_LABELS_MSG" \
+  worker_create "$(fixture unregistered-label)"
+registration="${FULL}-runner-admission"
+if forged="$(as_worker patch configmap "$registration" -n "$NS" --type=merge \
+  --dry-run=server --patch-file "$(fixture deployed-registration)" 2>&1)" || [[ "$forged" != *Forbidden* ]]; then
+  fail "worker must lack permission to change the runner admission ConfigMap"
+fi
+ok "worker cannot change the runner admission ConfigMap"
+k patch configmap "$registration" -n "$NS" --type=merge --patch-file "$(fixture deployed-registration)" >/dev/null
+registered=0
+for _ in $(seq 1 15); do
+  if worker_create "$(fixture deployed-copy)" >/dev/null 2>&1; then
+    registered=1
+    break
+  fi
+  sleep 1
+done
+(( registered )) || fail "registered deployed runner template did not become admissible"
+ok "registered deployed runner copy admitted with migrated explicit Secret key"
+expect_denied "unregistered key from the same Secret" "$RESOURCES_POLICY" "$SECRET_ENV_MSG" \
+  worker_create "$(fixture deployed-other-key)"
+expect_denied "registration cannot authorize a protected chart key" "$RESOURCES_POLICY" "$SECRET_ENV_MSG" \
+  worker_create "$(fixture deployed-protected-key)"
+expect_denied "registration cannot authorize another claim's token" "$RESOURCES_POLICY" "$SECRET_ENV_MSG" \
+  worker_create "$(fixture deployed-claim-token)"
+expect_denied "registration cannot authorize a whole-Secret import" "$RESOURCES_POLICY" "$ENV_FROM_MSG" \
+  worker_create "$(fixture deployed-envfrom)"
 
 # --- must deny: Secrets and deletes ----------------------------------------
 SECRET_MESSAGES="$(policy_messages "$SECRETS_POLICY")"

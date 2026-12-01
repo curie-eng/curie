@@ -1,11 +1,16 @@
+use std::collections::{BTreeMap, BTreeSet};
+
 use anyhow::{bail, Context, Result};
 use serde_json::{json, Value};
 
-use super::{plain, run_capture, CommonOpts, OpsCommand};
+use super::{plain, run_capture, run_capture_with_stdin, CommonOpts, OpsCommand};
+
+const AGENT_LABEL: &str = "curietech.ai/agent";
 
 struct AgentTemplate<'a> {
     object: &'a Value,
     name: &'a str,
+    agent: &'a str,
     images: Vec<ImageField<'a>>,
 }
 
@@ -76,7 +81,7 @@ fn platform_templates<'a>(
     list: &'a Value,
     values: &Value,
     release: &str,
-) -> Result<(&'a str, Vec<AgentTemplate<'a>>)> {
+) -> Result<(&'a str, &'a Value, Vec<AgentTemplate<'a>>)> {
     let fullname = super::release_fullname_from_values(release, values);
     let items = list
         .get("items")
@@ -164,10 +169,160 @@ fn platform_templates<'a>(
         agents.push(AgentTemplate {
             object,
             name,
+            agent,
             images,
         });
     }
-    Ok((target, agents))
+    Ok((target, generic, agents))
+}
+
+pub(crate) fn admission_registration(
+    namespace: &str,
+    release: &str,
+    fullname: &str,
+    agent: &str,
+    refs: BTreeSet<String>,
+) -> (String, Value) {
+    let manager = format!("curie-runner-admission-{agent}");
+    let document = json!({
+        "apiVersion": "v1",
+        "kind": "ConfigMap",
+        "metadata": {
+            "name": format!("{fullname}-runner-admission"),
+            "namespace": namespace,
+            "labels": {"app.kubernetes.io/managed-by": "Helm"},
+            "annotations": {"meta.helm.sh/release-name": release, "meta.helm.sh/release-namespace": namespace}
+        },
+        "data": {format!("agent.{agent}"): refs.into_iter().collect::<Vec<_>>().join("\n")}
+    });
+    (manager, document)
+}
+
+pub(crate) fn admission_apply_args(namespace: &str, manager: &str) -> Vec<String> {
+    [
+        "kubectl",
+        "-n",
+        namespace,
+        "apply",
+        "--server-side",
+        "--field-manager",
+        manager,
+        "-f",
+        "-",
+    ]
+    .into_iter()
+    .map(str::to_string)
+    .collect()
+}
+
+async fn read_env_source(
+    common: &CommonOpts,
+    kind: &str,
+    name: &str,
+    optional: bool,
+) -> Result<Vec<String>> {
+    let command = OpsCommand::new(
+        "kubectl",
+        vec![
+            plain("-n"),
+            plain(&common.namespace),
+            plain("get"),
+            plain(kind),
+            plain(name),
+            plain(if optional {
+                "--ignore-not-found"
+            } else {
+                "--ignore-not-found=false"
+            }),
+            plain("-o"),
+            plain("go-template={{range $key, $value := .data}}{{printf \"%s\\n\" $key}}{{end}}"),
+        ],
+    );
+    let (ok, stdout, _) = run_capture(&command).await?;
+    if !ok {
+        bail!("could not read keys from {kind} {name} for the runner template");
+    }
+    Ok(stdout.lines().map(str::to_string).collect())
+}
+
+fn valid_env_name(name: &str) -> bool {
+    let mut bytes = name.bytes();
+    bytes
+        .next()
+        .is_some_and(|first| first.is_ascii_alphabetic() || b"_.-".contains(&first))
+        && bytes.all(|byte| byte.is_ascii_alphanumeric() || b"_.-".contains(&byte))
+}
+
+async fn explicit_env(common: &CommonOpts, container: &Value) -> Result<Option<Vec<Value>>> {
+    let Some(sources) = container.get("envFrom").and_then(Value::as_array) else {
+        return Ok(None);
+    };
+    if !sources
+        .iter()
+        .any(|source| source.get("secretRef").is_some())
+    {
+        return Ok(None);
+    }
+    let mut imports = BTreeMap::new();
+    for source in sources {
+        let (kind, field, reference) = if let Some(reference) = source.get("secretRef") {
+            ("secret", "secretKeyRef", reference)
+        } else {
+            (
+                "configmap",
+                "configMapKeyRef",
+                source
+                    .get("configMapRef")
+                    .context("invalid runner envFrom source")?,
+            )
+        };
+        let name = reference
+            .get("name")
+            .and_then(Value::as_str)
+            .filter(|name| !name.is_empty())
+            .context("runner envFrom source has no name")?;
+        let optional = reference
+            .get("optional")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let prefix = source
+            .get("prefix")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        for key in read_env_source(common, kind, name, optional).await? {
+            let env_name = format!("{prefix}{key}");
+            if valid_env_name(&env_name) {
+                imports.insert(
+                    env_name.clone(),
+                    json!({
+                        "name": env_name,
+                        "valueFrom": {(field): {"name": name, "key": key, "optional": optional}}
+                    }),
+                );
+            }
+        }
+    }
+    let existing = container.get("env").and_then(Value::as_array);
+    for entry in existing.into_iter().flatten() {
+        if let Some(name) = entry.get("name").and_then(Value::as_str) {
+            imports.remove(name);
+        }
+    }
+    Ok(Some(
+        imports
+            .into_values()
+            .chain(existing.into_iter().flatten().cloned())
+            .collect(),
+    ))
+}
+
+fn secret_references(env: &[Value]) -> impl Iterator<Item = String> + '_ {
+    env.iter().filter_map(|entry| {
+        let reference = entry.pointer("/valueFrom/secretKeyRef")?;
+        let name = reference.get("name")?.as_str()?;
+        let key = reference.get("key")?.as_str()?;
+        Some(format!("{name}/{key}"))
+    })
 }
 
 async fn read_json(command: &OpsCommand) -> Result<Value> {
@@ -218,7 +373,7 @@ pub(super) async fn verify(common: &CommonOpts) -> Result<()> {
     let Some((values, list)) = observe(common).await? else {
         return Ok(());
     };
-    let (target, templates) = platform_templates(&list, &values, &common.release)?;
+    let (target, _, templates) = platform_templates(&list, &values, &common.release)?;
     for template in templates {
         for field in template.images {
             if field.image != target {
@@ -240,16 +395,18 @@ pub(super) async fn reconcile(common: &CommonOpts) -> Result<()> {
     let Some((values, list)) = observe(common).await? else {
         return Ok(());
     };
-    let (target, templates) = platform_templates(&list, &values, &common.release)?;
+    let (target, generic, templates) = platform_templates(&list, &values, &common.release)?;
+    let fullname = super::release_fullname_from_values(&common.release, &values);
+    let labels = generic
+        .pointer("/spec/podTemplate/metadata/labels")
+        .and_then(Value::as_object)
+        .context("the chart runner SandboxTemplate has no pod labels")?;
     for template in templates {
         let replacements: Vec<_> = template
             .images
             .iter()
             .filter(|field| field.image != target)
             .collect();
-        if replacements.is_empty() {
-            continue;
-        }
         let version = template
             .object
             .pointer("/metadata/resourceVersion")
@@ -257,11 +414,59 @@ pub(super) async fn reconcile(common: &CommonOpts) -> Result<()> {
             .context("deployment-created SandboxTemplate has no resourceVersion")?;
         let mut patch =
             vec![json!({"op": "test", "path": "/metadata/resourceVersion", "value": version})];
+        let label_path = "/spec/podTemplate/metadata/labels";
+        let mut expected = labels.clone();
+        expected.insert(AGENT_LABEL.into(), json!(template.agent));
+        if template
+            .object
+            .pointer(label_path)
+            .and_then(Value::as_object)
+            != Some(&expected)
+        {
+            patch.push(json!({"op": "add", "path": label_path, "value": expected}));
+        }
         patch.extend(replacements.into_iter().map(|field| {
             json!({
                 "op": "replace", "path": field.path, "value": target
             })
         }));
+        let mut refs = BTreeSet::new();
+        for kind in ["containers", "initContainers"] {
+            let path = format!("/spec/podTemplate/spec/{kind}");
+            let Some(containers) = template.object.pointer(&path).and_then(Value::as_array) else {
+                continue;
+            };
+            for (index, container) in containers.iter().enumerate() {
+                if let Some(env) = explicit_env(common, container).await? {
+                    refs.extend(secret_references(&env));
+                    patch.push(
+                        json!({"op": "add", "path": format!("{path}/{index}/env"), "value": env}),
+                    );
+                    patch.push(json!({"op": "remove", "path": format!("{path}/{index}/envFrom")}));
+                } else if let Some(env) = container.get("env").and_then(Value::as_array) {
+                    refs.extend(secret_references(env));
+                }
+            }
+        }
+        let (manager, manifest) = admission_registration(
+            &common.namespace,
+            &common.release,
+            &fullname,
+            template.agent,
+            refs,
+        );
+        let args = admission_apply_args(&common.namespace, &manager);
+        let command = OpsCommand::new("kubectl", args.iter().skip(1).map(plain).collect());
+        let (ok, _, _) = run_capture_with_stdin(&command, manifest.to_string().as_bytes()).await?;
+        if !ok {
+            bail!(
+                "could not register admission for deployed runner {}",
+                template.name
+            );
+        }
+        if patch.len() == 1 {
+            continue;
+        }
         let patch = Value::Array(patch);
         let command = OpsCommand::new(
             "kubectl",
@@ -328,7 +533,7 @@ mod tests {
             object("acme-curie-agent-acme-foreign-runner", Some("acme-foreign"), "Helm", Some("other"), "acme-runner:old"),
             object("acme-curie-agent-acme-layer-runner", Some("acme-layer"), "curie-cli", None, "acme-layer:old")
         ]});
-        let (target, selected) = platform_templates(
+        let (target, _, selected) = platform_templates(
             &items,
             &json!({"agentSandbox": {"runnerImages": {
             "acme-layer": "acme-layer:old"}}}),

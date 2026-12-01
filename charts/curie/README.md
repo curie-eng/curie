@@ -1503,6 +1503,13 @@ ServiceAccount enforce the shape (Kubernetes 1.30 or newer, rendered with
   admission claim label. Templates use `Unmanaged` while Rail 1 is enabled.
   The worker can patch a Sandbox's operating mode for suspension and resumption.
   Admission keeps its pod template and other fields fixed during worker updates.
+  For connector deployments that use a CLI-created runner template, the CLI
+  registers the agent with the release's runner admission ConfigMap. During
+  `cluster upgrade` and `cluster up`, it aligns retained CLI templates with
+  the chart's runner labels and replaces old `envFrom` Secret imports with
+  explicit references to the existing keys. The worker can read this
+  registration. Its permissions allow updates only through the operator's CLI
+  identity. The chart's shared Secret uses only the chart-rendered key set.
 - `<fullname>-runner-claim-cleanup` lets the worker delete only SandboxTemplates
   labelled `curietech.ai/sandbox-claim`, never the chart's.
 - `<fullname>-worker-secrets` lets the worker create only Opaque `*-tokens`
