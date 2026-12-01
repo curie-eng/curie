@@ -8,6 +8,7 @@ from uuid import UUID, uuid4
 import pytest
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from cryptography.hazmat.primitives.serialization import Encoding, NoEncryption, PrivateFormat
+from curie_api.channel_token import CHANNEL_ENQUEUE_SCOPE, mint
 from curie_api.config import Settings, get_settings
 from curie_api.connector_proofs import ConnectorProofSigner
 from curie_api.main import create_app
@@ -68,6 +69,24 @@ def receiver(signer, api):
 
 def mint_workload(signer):
     return signer.mint_workload(tenant_id=TENANT, audience=AUDIENCE, subject=SUBJECT, scope="mcp")
+
+
+@pytest.mark.parametrize("profile", ["workload", "approval"])
+def test_public_jwks_ignores_channel_token(install, profile):
+    _, api = install
+    token = mint(
+        get_settings().api_key,
+        channel_id=str(uuid4()),
+        generation=1,
+        scope=CHANNEL_ENQUEUE_SCOPE,
+        exp=int(time.time()) + 60,
+    )
+    path = PATH.format(profile)
+    anonymous = api.get(path)
+    presented = api.get(path, headers={"X-API-Key": token})
+
+    assert anonymous.status_code == presented.status_code == 200
+    assert anonymous.json() == presented.json()
 
 
 def test_signed_workload_and_approval_round_trip(install):
