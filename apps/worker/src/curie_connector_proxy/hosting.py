@@ -20,7 +20,7 @@ from aiohttp import web
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from . import caller, network
-from .server import ProxyConfig, RouteConfig, _ValkeyGrantStore, make_app
+from .server import GRANT_STORE_PASSWORD_ENV, ProxyConfig, RouteConfig, _ValkeyGrantStore, make_app
 
 CONFIG_ENV = "CURIE_CONNECTOR_SERVE_CONFIG"
 PASSWORD_ENV = "CURIE_CONNECTOR_GRANT_STORE_PASSWORD"
@@ -254,6 +254,11 @@ def load_config(env: Mapping[str, str]) -> HostConfig:
         ) from None
 
 
+def _implementation_env(env: Mapping[str, str]) -> dict[str, str]:
+    proxy_passwords = {PASSWORD_ENV, GRANT_STORE_PASSWORD_ENV}
+    return {name: value for name, value in env.items() if name not in proxy_passwords}
+
+
 async def serve(config: HostConfig, env: Mapping[str, str]) -> int:
     main, upload = config.proxy_configs(env)
     listeners = [(config.listener, main)]
@@ -273,7 +278,7 @@ async def serve(config: HostConfig, env: Mapping[str, str]) -> int:
     for sig in (signal.SIGTERM, signal.SIGINT):
         loop.add_signal_handler(sig, stop_requested, sig)
     child = await asyncio.create_subprocess_exec(
-        *config.implementation.command, start_new_session=True
+        *config.implementation.command, env=_implementation_env(env), start_new_session=True
     )
     runners: list[web.AppRunner] = []
     child_exit = asyncio.create_task(child.wait())
