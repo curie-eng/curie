@@ -1,6 +1,6 @@
 """Store the verified request and winning decision for connector approvals.
 
-Revision ID: 0189
+Revision ID: 0198
 Revises: 0188
 """
 
@@ -8,7 +8,7 @@ from collections.abc import Sequence
 
 from alembic import op
 
-revision: str = "0189"
+revision: str = "0198"
 down_revision: str = "0188"
 branch_labels: str | Sequence[str] | None = None
 depends_on: str | Sequence[str] | None = None

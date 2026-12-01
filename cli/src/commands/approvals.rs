@@ -148,7 +148,7 @@ pub(super) fn parse_route_approvers(value: &str) -> Result<crate::api::ApprovalA
             for user in &users {
                 if !valid_explicit_user(user) {
                     return Err(crate::exit::CliError::usage(format!(
-                        "approvers user {user:?} is not a Slack user ID"
+                        "approvers user {user:?} must be a Slack user ID or an OIDC issuer and subject"
                     ))
                     .with_fix(
                         "pass the user ID (e.g. U0123ABCD, or W0123ABCD on enterprise \
@@ -360,8 +360,8 @@ pub(super) fn build_route_bindings(
     Ok(bindings)
 }
 
-/// Carry the routes that hold an approver-ticket selector or a separation
-/// block into a flag-only route edit (ADR 0271). The write replaces the whole
+/// Carry routes with approver tickets, separation, or connector proof into
+/// a flag-only route edit. The write replaces the whole
 /// map and the response is never a writer, so each such route is rebuilt field
 /// by field from the readback, echoing the server-owned pin. An edited route
 /// keeps its own selector, separation and stored deadline; removing one takes
@@ -375,12 +375,15 @@ fn carry_over_selector_routes(
         ExemptGroupWrite,
     };
     for (name, current) in existing.into_iter().flatten() {
-        if current.approver_ticket.is_none() && current.separation.is_none() {
+        if current.approver_ticket.is_none()
+            && current.separation.is_none()
+            && current.proof_required_tools.is_none()
+        {
             continue;
         }
         if current.notification.is_some() {
             return Err(crate::exit::CliError::usage(format!(
-                "route {name:?} carries an approver_ticket or separation and a notification; \
+                "route {name:?} carries protected approval policy and a notification; \
                  the API redacts a notification's transport, so this edit cannot write the \
                  route back faithfully"
             ))
@@ -689,8 +692,8 @@ pub(super) fn validate_parsed_approvers(
         for user in users {
             if !valid_explicit_user(user) {
                 return Err(crate::exit::usage(format!(
-                    "route {route:?}: approvers user {user:?} is not a Slack user ID \
-                     (e.g. U0123ABCD, or W0123ABCD on enterprise grid)"
+                    "route {route:?}: approvers user {user:?} must be a Slack user ID \
+                     or an OIDC issuer and subject"
                 )));
             }
         }

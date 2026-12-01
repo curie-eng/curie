@@ -473,10 +473,10 @@ pub struct ApprovalRouteBindingResponse {
         skip_serializing_if = "Option::is_none"
     )]
     pub remind_every_s: Option<Option<u64>>,
-    /// ADR 0271: the approver-ticket selector registered on this route, with
-    /// the server-owned pinned `ceiling.approver_role`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub proof_required_tools: Option<Vec<String>>,
+    /// ADR 0271: the approver-ticket selector registered on this route, with
+    /// the server-owned pinned `ceiling.approver_role`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub approver_ticket: Option<ApproverTicketResponse>,
     /// ADR 0271: the stored effective separation policy for the selector.

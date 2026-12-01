@@ -1,9 +1,11 @@
+import time
 from types import SimpleNamespace
 from typing import Any
 from uuid import UUID
 
 import pytest
 import redis
+from curie_api import approval_principal
 from curie_api.approval_auth import CONSOLE_SESSION_COOKIE
 from curie_api.config import get_settings
 from curie_api.crud import approvals, console
@@ -24,7 +26,9 @@ INSTALLATION_ISSUER = "urn:curie:installation:77e53a16-9c60-4abe-8e71-55d0aff41a
 OIDC_SUBJECT = "example-console-subject"
 
 
-def configure(case: SimpleNamespace, approvers: dict[str, Any] | None) -> None:
+def configure(
+    case: SimpleNamespace, approvers: dict[str, Any] | None, *, separation: bool = False,
+) -> None:
     channel = case.request["approval"]["card_channel"]
 
     async def write(factory: async_sessionmaker[AsyncSession]) -> None:
@@ -37,6 +41,8 @@ def configure(case: SimpleNamespace, approvers: dict[str, Any] | None) -> None:
             }
             if approvers is not None:
                 binding["approvers"] = approvers
+            if separation:
+                binding["separation"] = {"exclude_requester": True}
             agent.approval_routes = {ROUTE: binding}
 
     run(write)
@@ -161,3 +167,22 @@ def test_proof_target_refuses_legacy_creation(creation_case: SimpleNamespace) ->
     )
     assert (denied.status_code, denied.json()) == (403, {"detail": "identity_policy"})
     assert not rows(case.request["approval"]["dedupe_key"])
+
+
+def test_listed_requester_does_not_bypass_separation(creation_case: SimpleNamespace) -> None:
+    case = creation_case
+    requester = case.request["approval"]["author"]
+    configure(case, {"users": [requester]}, separation=True)
+    created = post(case)
+    assert created.status_code == 201, created.text
+    principal = approval_principal.mint(
+        get_settings().api_key, subject=requester, kind="operator",
+        scope=approval_principal.APPROVE_SCOPE, exp=int(time.time()) + 60,
+    )
+    denied = case.client.post(
+        f"/approvals/{created.json()['id']}/resolve", json={"decision": "approved"},
+        headers={"X-Curie-Approval-Principal": principal},
+    )
+    assert denied.status_code == 403, denied.text
+    row = rows(case.request["approval"]["dedupe_key"])[0]
+    assert row["status"] == "pending" and row["proof_approver"] is None

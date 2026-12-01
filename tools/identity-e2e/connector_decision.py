@@ -14,6 +14,7 @@ import time
 import uuid
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlencode
 
 import approver_ticket_driver as tickets
 from curie_channel_gateway.slack.approval_actions import (
@@ -37,6 +38,9 @@ from identity_assets import (
 )
 from identity_e2e import Harness, HarnessError, State
 from identity_target import POD_PRELUDE, REPO, Api, Target, b64url_decode, http, run
+from slack_bolt.middleware.request_verification import RequestVerification
+from slack_bolt.request import BoltRequest
+from slack_bolt.response import BoltResponse
 from slack_sdk import WebClient
 from slack_sdk.signature import SignatureVerifier
 
@@ -69,6 +73,14 @@ class SlackDirectory(WebClient):
 
 class DecisionHarness(Harness):
     def _dm_receivers(self, api: Api, tenant_id: str) -> list[dict[str, Any]]:
+        installation = api.ok("POST", "/provider-installations", {
+            "provider": "slack", "external_account_id": DM_ACCOUNT, "tenant_id": tenant_id,
+        })
+        declared = api.ok("GET", f"/channel-identities?provider=slack&tenant_id={tenant_id}")
+        identity = next(item for item in declared if item["name"] == DM_IDENTITY)
+        api.ok("PATCH", f"/channel-identities/{identity['id']}", {
+            "provider_installation_id": installation["id"], "status": "active",
+        })
         receivers = super()._dm_receivers(api, tenant_id)
         agent_id = self.agent_entry(NAME)["agent_id"]
         api.ok("POST", f"/agents/{agent_id}/channels", {
@@ -114,7 +126,7 @@ def deploy_gate(harness: DecisionHarness, api: Api) -> None:
     )
     verify(status == 201, f"uploading the gated bundle returned {status}")
     api.ok("POST", "/deployments", {
-        "agent_id": agent_id, "version_id": version["id"], "environment": "production",
+        "agent_id": agent_id, "version_id": version["id"], "environment": "prod",
     })
 
 
@@ -145,13 +157,23 @@ def slack_receiver(harness: DecisionHarness, api: Api) -> Any:
 
 def signed_request(verifier: SignatureVerifier, payload: dict[str, Any]) -> dict[str, Any]:
     body = json.dumps(payload, separators=(",", ":"))
+    encoding = "application/json"
+    if payload["type"] == "block_actions":
+        body = urlencode({"payload": body})
+        encoding = "application/x-www-form-urlencoded"
     timestamp = str(int(time.time()))
-    headers = {
+    signature = verifier.generate_signature(timestamp=timestamp, body=body)
+    assert signature is not None
+    request = BoltRequest(body=body, headers={
+        "content-type": encoding,
         "x-slack-request-timestamp": timestamp,
-        "x-slack-signature": verifier.generate_signature(timestamp, body),
-    }
-    verify(verifier.is_valid_request(body, headers), "Slack signature validation failed")
-    return json.loads(body)
+        "x-slack-signature": signature,
+    })
+    response = RequestVerification(verifier.signing_secret).process(
+        req=request, resp=BoltResponse(status=200), next=lambda: BoltResponse(status=200),
+    )
+    verify(response.status == 200, "Slack signature validation failed")
+    return request.body
 
 
 def pending(harness: DecisionHarness, receiver: Any, verifier: SignatureVerifier) -> str:
@@ -221,7 +243,7 @@ def verify_decision(harness: DecisionHarness, approval_id: str, actor: dict[str,
     params = {"a": approval_id}
     rows, audits = harness.target.sql(
         ("SELECT status, proof_request, proof_approver, proof_destination_audience, "
-         "proof_source_ack, extract(epoch from resolved_at)::bigint AS decision_time "
+         "proof_source_ack, floor(extract(epoch from resolved_at))::bigint AS decision_time "
          "FROM curie.approvals WHERE id::text = :a", params),
         ("SELECT evidence->'connector_decision' AS decision FROM curie.approval_audit_entries "
          "WHERE approval_id::text = :a AND action = 'resolved'", params),
@@ -242,7 +264,7 @@ def verify_decision(harness: DecisionHarness, approval_id: str, actor: dict[str,
            "unexpected destination audience or source acknowledgement")
     audit = audits[0]["decision"]
     verify(audit["requester"] == requester and audit["approver"] == actor
-           and abs(audit["approved_at"] - row["decision_time"]) <= 1,
+           and audit["approved_at"] == row["decision_time"],
            "audit disagrees with the committed decision")
 
 
