@@ -4085,11 +4085,13 @@ environment or edit the schema number alone.
 
 The runner starts the Claude CLI with no setting source
 ([ADR 0298](adr/0298-the-runner-loads-no-claude-settings-source.md)). Claude
-settings committed to a repository (`.claude/settings.json`,
-`.claude/settings.local.json`) and user settings in the runner's home are no
-longer applied: their hooks do not run, their permission rules do not allow or
-deny anything, and their `env` is not set. Earlier releases applied them,
-including a file the agent wrote during a turn.
+settings committed to a repository, which are the workspace files
+`.claude/settings.json` and <!-- doclint:ignore-line -->
+`.claude/settings.local.json`, <!-- doclint:ignore-line -->
+and user settings in the runner's home are no longer applied: their hooks do
+not run, their permission rules do not allow or deny anything, and their `env`
+is not set. Earlier releases applied them, including a file the agent wrote
+during a turn.
 
 Move what a repository relied on into Curie before you upgrade:
 
@@ -4101,8 +4103,9 @@ Move what a repository relied on into Curie before you upgrade:
 4. Subagents go in the bundle's `agents/`. Subagents defined under
    `.claude/agents` in the workspace are no longer offered.
 
-Workspace instruction files (`CLAUDE.md`, `.claude/CLAUDE.md`,
-`.claude/rules`, `CLAUDE.local.md` and their imports) still reach the model.
+Workspace instruction files still reach the model: `CLAUDE.md`,
+`.claude/CLAUDE.md`, the rule files under `.claude/rules`, <!-- doclint:ignore-line -->
+`CLAUDE.local.md` and the files they import.
 The [runner README](../runner/README.md#claude-settings-and-workspace-instructions)
 lists what is read and the differences from the CLI's own loading.
 
