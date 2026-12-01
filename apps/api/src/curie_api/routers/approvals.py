@@ -682,11 +682,11 @@ async def resolve_approval(
         # no chat attestation. @spec HTTP-APPROVAL-CONTINUITY-15.
         emailed = principal.kind == "adapter" and proof is not None
         listed = approval.proof_request is not None and principal.kind in ("operator", "console")
+        if principal.kind not in ("chat", "adapter"):
+            await _refuse_off_composition(session, approval, principal, approver_sets, data)
         if not listed and (proof is None or (not emailed and (
             attestation is None or principal.kind != "chat"
         ))):
-            if principal.kind not in ("chat", "adapter"):
-                await _refuse_off_composition(session, approval, principal, approver_sets, data)
             # 403, not 409: a 409 reads as settled and would retire a card whose
             # row is still pending. Only a receiver-proved answer qualifies.
             raise HTTPException(status.HTTP_403_FORBIDDEN, "unsupported_approval")

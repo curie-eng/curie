@@ -387,7 +387,7 @@ def main() -> None:
             }
             run([
                 target.curie_bin, "cluster", "up", "--context", args.context,
-                "--namespace", NAMESPACE,
+                "--namespace", NAMESPACE, "--adopt",
                 "--release", NAME, "--chart", str(target.chart), "--fake-model", "--no-expose",
                 *(part for key, value in values.items() for part in ("--set", f"{key}={value}")),
             ], timeout=900, cwd=REPO, env={"CURIE_CONFIG_DIR": target.private_config})

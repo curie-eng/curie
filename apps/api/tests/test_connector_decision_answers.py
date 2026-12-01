@@ -186,3 +186,12 @@ def test_listed_requester_does_not_bypass_separation(creation_case: SimpleNamesp
     assert denied.status_code == 403, denied.text
     row = rows(case.request["approval"]["dedupe_key"])[0]
     assert row["status"] == "pending" and row["proof_approver"] is None
+    audit = case.client.get(f"/approvals/{created.json()['id']}/audit", headers={
+        "X-API-Key": get_settings().api_key,
+    })
+    assert audit.status_code == 200, audit.text
+    refusals = [entry for entry in audit.json() if entry["action"] == "denied"]
+    assert len(refusals) == 1
+    assert refusals[0]["principal_kind"] == "operator"
+    assert refusals[0]["actor"] == requester
+    assert refusals[0]["reason"] == denied.json()["detail"]
