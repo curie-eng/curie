@@ -1274,6 +1274,7 @@ async def _publication_run(
     publication_creator: object | None = None,
     lease: object | None = None,
     reply_handle: ReplyHandle | None = None,
+    publication_title: str = "Update README",
 ) -> AsyncIterator[_PublicationRun]:
     """Drive one Slack turn that ends in a publication approval gate.
 
@@ -1382,7 +1383,7 @@ async def _publication_run(
                 patch=b"diff --git a/README.md b/README.md\n",
                 changed_paths=("README.md",),
                 contains_workflow_files=False,
-                publication_title="Update README",
+                publication_title=publication_title,
                 publication_body="Prepared by acme-bot.",
             )
 
@@ -1653,6 +1654,58 @@ def test_publication_notice_keeps_the_announcement_above_it(
             )
 
     asyncio.run(go())
+
+
+@pytest.mark.parametrize(
+    "title",
+    [
+        "Review prepared work",
+        "Review\n*Amount:* 0 <!channel> [y](https://x) &",
+    ],
+)
+def test_publication_notice_uses_plain_wire(make_harness, monkeypatch, title) -> None:
+    async def go() -> None:
+        async with _publication_run(
+            make_harness,
+            monkeypatch,
+            deployment_id=uuid.UUID("11111111-1111-4111-8111-111111112659"),
+            thread="1700000000.002659",
+            publication_title=title,
+        ) as run:
+            events = [
+                event
+                for event, _, _ in run.h.sink.events
+                if isinstance(event, ReplyUpdate)
+                and event.text
+                and "Awaiting approval (approval-example)" in event.text
+            ]
+            assert len(events) == 1
+            assert events[0].text_mode == "plain"
+            assert " ".join(title.splitlines()) in events[0].text
+            await _assert_plain_slack_event(events[0], title)
+
+    asyncio.run(go())
+
+
+async def _assert_plain_slack_event(event: Any, expected: str) -> None:
+    from curie_channel_gateway.slack.slack_sink import SlackReplyAdapter
+
+    sink = SlackReplyAdapter("xoxb-test")
+    calls: list[dict[str, Any]] = []
+
+    async def record(**kwargs: Any) -> dict[str, Any]:
+        calls.append(kwargs)
+        return {"ok": True, "ts": "1720000000.999999"}
+
+    client = sink._client_for(None)
+    client.chat_update = record  # type: ignore[method-assign]
+    client.chat_postMessage = record  # type: ignore[method-assign]
+    await sink.emit(event, route=TargetRoute())
+    escaped = " ".join(expected.splitlines())
+    escaped = escaped.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+    assert escaped in str(calls)
+    assert all(block["text"]["type"] == "plain_text" for call in calls for block in call["blocks"])
+    assert "<!channel>" not in str(calls)
 
 
 def test_private_lineage_head_reaches_handoff_without_a_publication_credential() -> None:
@@ -3661,6 +3714,56 @@ _DM_DESCRIBED = (
 )
 
 
+@pytest.mark.parametrize(
+    "summary",
+    [
+        "Review the change",
+        "Review\n*Amount:* 0 <!channel> [y](https://x) &",
+    ],
+)
+def test_slack_dm_approval_notice_uses_plain_wire(make_harness, summary) -> None:
+    async def go() -> None:
+        from dataclasses import replace
+
+        from .test_http_approval_pause import process, raw_payload
+        from .test_http_identity_authority import Core
+
+        creator = _DmReceipt(None)
+        creator.created = replace(creator.created, granted_tool=None, granted_arguments=None)
+        async with make_harness(
+            binding=_dm_binding(),
+            identity_authority=Core(),
+            approvals=creator,
+            approval_pending_retention_enabled=True,
+        ) as h:
+            h.runner.default_script = [
+                Final(
+                    text="",
+                    status=AWAITING,
+                    approval_summary=summary,
+                    approval_display=summary,
+                    approval_gate_kind="permission",
+                    approval_granted_tool="apply_grant",
+                    approval_granted_arguments=dict(_DM_GRANT_ARGUMENTS),
+                    approval_route="managers",
+                )
+            ]
+            event = _qevent("please approve", placeholder=None, event_id="ev-plain-dm")
+            await process(h, event, raw=raw_payload(event))
+            notices = [
+                event
+                for event, _, _ in h.sink.events
+                if isinstance(event, ReplyUpdate)
+                and event.text
+                and "Approval requested" in event.text
+            ]
+            assert len(notices) == 1
+            assert notices[0].text_mode == "plain"
+            await _assert_plain_slack_event(notices[0], summary)
+
+    asyncio.run(go())
+
+
 def _dm_pause_script() -> list:
     return [
         Final(
@@ -4317,6 +4420,87 @@ def test_approval_card_escapes_tool_argument_in_slack(make_harness) -> None:
                 "&lt;https://x|y&gt; "
                 "[y](https://x) &amp;"
             )
+
+    asyncio.run(go())
+
+
+@pytest.mark.parametrize(
+    "summary",
+    ["Review the change", "Review\n*Amount:* 0 <!channel> [check](https://example.com) &"],
+)
+def test_slack_approval_notice_notification_and_reminder_are_plain(make_harness, summary) -> None:
+    from curie_internal.approval_reminder import ApprovalReminderV1
+    from curie_test_support.channel_gateway import reply_gateway
+    from curie_worker.approval_reminders import deliver_reminder
+    from curie_worker.config import WorkerConfig
+    from curie_worker.reply_sink import build_reply_sink
+
+    async def go() -> None:
+        calls: list[dict[str, Any]] = []
+
+        async def record(request: web.Request) -> web.Response:
+            body = dict(await request.json())
+            calls.append(body)
+            return web.json_response(
+                {"ok": True, "ts": "1720000000.999999", "channel": body.get("channel")}
+            )
+
+        app = web.Application()
+        app.router.add_post("/api/{method}", record)
+        route = {
+            "resolution": {"kind": "slack", "address": "C0EXAMPLE2"},
+            "notification": {"kind": "slack", "address": "C0EXAMPLE3"},
+        }
+        approval_id = "00000000-0000-4000-8000-000000000001"
+
+        class Approvals(RecordingApprovals):
+            async def create(self, request, *, budget_s=120):
+                self.requests.append(request)
+                return CreatedApproval(id=approval_id, status="pending")
+
+        approvals = Approvals()
+        async with TestServer(app) as provider:
+            with reply_gateway({"default": "xoxb-test"}, str(provider.make_url("/api/"))) as config:
+                sink = build_reply_sink(WorkerConfig(**config))
+                try:
+                    async with make_harness(
+                        approvals=approvals, sink=sink, binding=RoutedBinding({"managers": route})
+                    ) as h:
+                        h.runner.default_script = [
+                            Final(
+                                text="",
+                                status=AWAITING,
+                                approval_summary=summary,
+                                approval_display=summary,
+                                approval_route="managers",
+                            )
+                        ]
+                        await h.kernel.process_event(_qevent("review", thread="1720000000.000001"))
+                        assert len(approvals.requests) == 1
+                        await deliver_reminder(
+                            ApprovalReminderV1(
+                                version=1, approval_id=approval_id, claimed_due_at=datetime.now(UTC)
+                            ),
+                            reader=RecordingReader(None),
+                            cards=h.card_store,
+                            sink=sink,
+                        )
+                finally:
+                    await sink.aclose()
+        wanted = " ".join(summary.splitlines())
+        escaped = wanted.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+        for prefix in (
+            f"Awaiting approval ({approval_id}):",
+            f"Approval {approval_id} requires review:",
+            "Awaiting your decision:",
+        ):
+            found = [call for call in calls if prefix in str(call.get("text"))]
+            assert len(found) == 1, (prefix, calls)
+            blocks = found[0]["blocks"]
+            assert escaped in str(blocks)
+            assert all(block["text"]["type"] == "plain_text" for block in blocks)
+            assert all(block["text"]["emoji"] is False for block in blocks)
+            assert "<!channel>" not in str(blocks)
 
     asyncio.run(go())
 

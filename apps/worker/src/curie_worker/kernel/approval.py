@@ -21,6 +21,7 @@ from channel_protocol import (
     OutboundMessage,
 )
 from channel_protocol.reply import (
+    PLAIN_REPLY_WIRE_VERSION,
     REPLY_WIRE_VERSION,
     ReplyAck,
     ReplyPost,
@@ -1293,7 +1294,12 @@ async def _pause_for_approval(
     # run. Cancellation still propagates.
     persisted_ref = self._target_for(qevent).reply_ref
     try:
-        await self._reply_for(qevent, route, delivery._join_reply_blocks(base, inference, notice))
+        await self._reply_for(
+            qevent,
+            route,
+            delivery._join_reply_blocks(base, inference, notice),
+            plain_text=handle.kind == "slack" and route.adapter != CLUSTER_MESSAGE_ADAPTER,
+        )
     except Exception as exc:  # noqa: BLE001 - the approval is already durable
         logger.warning("pending notice delivery failed for approval %s: %s", created.id, exc)
     else:
@@ -1440,7 +1446,12 @@ async def _pause_for_approval(
         try:
             await self._sink.emit(
                 ReplyPost(
-                    version=REPLY_WIRE_VERSION,
+                    version=(
+                        PLAIN_REPLY_WIRE_VERSION
+                        if notification_kind == "slack"
+                        else REPLY_WIRE_VERSION
+                    ),
+                    text_mode="plain" if notification_kind == "slack" else None,
                     event="reply.post",
                     target=ReplyTarget(
                         kind=notification_kind,

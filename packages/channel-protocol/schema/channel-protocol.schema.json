@@ -563,11 +563,25 @@
         "target": {
           "$ref": "#/$defs/ReplyTarget"
         },
+        "text_mode": {
+          "anyOf": [
+            {
+              "const": "plain",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Text Mode"
+        },
         "version": {
           "enum": [
             "1.0",
             "1.1",
-            "1.3"
+            "1.3",
+            "1.4"
           ],
           "title": "Version",
           "type": "string"
@@ -727,7 +741,10 @@
         "text_mode": {
           "anyOf": [
             {
-              "const": "verbatim",
+              "enum": [
+                "verbatim",
+                "plain"
+              ],
               "type": "string"
             },
             {
@@ -735,7 +752,7 @@
             }
           ],
           "default": null,
-          "description": "Reply wire 1.2. Preserve this text-only answer literally.",
+          "description": "Reply wire 1.2 verbatim or 1.4 plain-text rendering.",
           "title": "Text Mode"
         },
         "version": {
@@ -743,7 +760,8 @@
             "1.0",
             "1.1",
             "1.2",
-            "1.3"
+            "1.3",
+            "1.4"
           ],
           "title": "Version",
           "type": "string"
