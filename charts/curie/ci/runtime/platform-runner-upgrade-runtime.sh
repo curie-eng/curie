@@ -312,6 +312,15 @@ with urllib.request.urlopen(request,timeout=30) as response:
         require("acme-runner-env/ACME_UPGRADE_SENTINEL" in registered.get(registration, "").split("\n"),
                 "upgrade did not register the migrated Secret key for the deployed agent")
         require(not any(key.endswith("/acme-unrelated") for key in registered), "unrelated template was registered")
+        # Helm installs the target policy and resumes the worker in one step, so the
+        # registration has to be on the Namespace before Helm records the new revision.
+        managed = json.loads(kc(namespace, "get", "namespace/" + namespace, "--show-managed-fields", "-o", "json").stdout)
+        registered_at = [entry["time"] for entry in managed["metadata"]["managedFields"]
+                         if "f:" + registration in entry.get("fieldsV1", {}).get("f:metadata", {}).get("f:annotations", {})]
+        revisions = json.loads(kc(namespace, "get", "secrets", "-l", "owner=helm,name=" + release, "-o", "json").stdout)["items"]
+        applied_at = max(revisions, key=lambda item: int(item["metadata"]["labels"]["version"]))["metadata"]["creationTimestamp"]
+        require(len(registered_at) == 1 and registered_at[0] <= applied_at,
+                "the deployed agent was registered only after Helm applied the target admission policy")
         patch(namespace, "secret", "acme-runner-env", {"stringData": {"ACME_UPGRADE_NEW_KEY": "outside-import"}})
         kc(namespace, "delete", "sandboxclaims", "-l", "curietech.ai/agent=acme-bot", "--wait=true", "--timeout=90s")
         turn(binary, namespace, release, chart, images["runner"], since, runner_slots)

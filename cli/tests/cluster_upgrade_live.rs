@@ -5397,9 +5397,10 @@ fn upgrade_rebinds_a_stock_layer_to_the_published_target_layer_and_retires_its_c
         .iter()
         .position(|call| argv_starts(call, &["helm", "upgrade"]))
         .unwrap();
+    // Template preparation reads them ahead of Helm too; the canary's read is the last.
     let read_at = argv
         .iter()
-        .position(|call| argv_starts(call, &["kubectl", "-n", "ns", "get", SANDBOX_TEMPLATES]))
+        .rposition(|call| argv_starts(call, &["kubectl", "-n", "ns", "get", SANDBOX_TEMPLATES]))
         .unwrap_or_else(|| panic!("the canary must read the SandboxTemplates: {argv:?}"));
     assert!(read_at > apply_at, "{argv:?}");
 
@@ -8625,14 +8626,16 @@ fn platform_canary_fixture(image: &str) -> Fixture {
         {"metadata": {"name": "rel-curie-runner", "annotations": {
             "meta.helm.sh/release-name": "rel"}, "labels": {
             "app.kubernetes.io/instance": "rel"}},
-         "spec": {"podTemplate": {"spec": {"containers": [
+         "spec": {"podTemplate": {"metadata": {"labels": {
+            "app.kubernetes.io/component": "runner-sandbox"}}, "spec": {"containers": [
             {"name": "runner", "image": "acme-runner:candidate"}],
             "initContainers": [{"name": "workspace-init", "image": "acme-runner:candidate"},
                                {"name": "attachments-init", "image": "acme-runner:candidate"},
                                {"name": "bundle-fetch", "image": "acme-fetch:stable"}]}}}},
         {"metadata": {"name": "rel-curie-agent-acme-bot-runner", "labels": {
             "app.kubernetes.io/instance": "rel", "app.kubernetes.io/managed-by": "curie-cli"}},
-         "spec": {"podTemplate": {"metadata": {"labels": {"curietech.ai/agent": "acme-bot"}},
+         "spec": {"podTemplate": {"metadata": {"labels": {
+            "app.kubernetes.io/component": "runner-sandbox", "curietech.ai/agent": "acme-bot"}},
             "spec": {"containers": [{"name": "runner", "image": image}],
                      "initContainers": [{"name": "bundle-fetch", "image": "acme-fetch:stable"},
                                         {"name": "attachments-init", "image": image},

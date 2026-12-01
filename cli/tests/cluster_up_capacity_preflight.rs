@@ -317,6 +317,12 @@ if [ "$1" = get ] && [ "$2" = statefulset ]; then
     printf '%s\n' '{{"apiVersion":"v1","kind":"List","items":[]}}'
     exit 0
 fi
+# An existing release serves the chart's runner template and no deployed agent,
+# which is what `up` reads before Helm to prepare deployed runner templates.
+if [ "$3" = get ] && [ "$4" = sandboxtemplates.extensions.agents.x-k8s.io ]; then
+    printf '%s\n' '{{"apiVersion":"v1","kind":"List","items":[{{"metadata":{{"name":"acme-capacity-curie-runner","labels":{{"app.kubernetes.io/instance":"acme-capacity"}},"annotations":{{"meta.helm.sh/release-name":"acme-capacity"}}}},"spec":{{"podTemplate":{{"spec":{{"containers":[{{"name":"runner","image":"runner.example.com/runner:dev"}}]}}}}}}}}]}}'
+    exit 0
+fi
 if [ "$1" = get ] && {{ [ "$2" = events ] || [ "$2" = event ]; }}; then
     printf '%s\n' '{{"apiVersion":"v1","kind":"EventList","items":[]}}'
     exit 0

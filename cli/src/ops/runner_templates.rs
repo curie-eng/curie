@@ -318,6 +318,18 @@ async fn explicit_env(common: &CommonOpts, container: &Value) -> Result<Option<V
     ))
 }
 
+/// Every Secret key the containers of `template` read by explicit reference.
+pub(crate) fn template_secret_references(template: &Value) -> BTreeSet<String> {
+    ["containers", "initContainers"]
+        .into_iter()
+        .filter_map(|kind| template.pointer(&format!("/spec/podTemplate/spec/{kind}")))
+        .filter_map(Value::as_array)
+        .flatten()
+        .filter_map(|container| container.get("env").and_then(Value::as_array))
+        .flat_map(|env| secret_references(env))
+        .collect()
+}
+
 fn secret_references(env: &[Value]) -> impl Iterator<Item = String> + '_ {
     env.iter().filter_map(|entry| {
         let reference = entry.pointer("/valueFrom/secretKeyRef")?;
@@ -339,14 +351,61 @@ async fn read_json(command: &OpsCommand) -> Result<Value> {
         .context("SandboxTemplate reconciliation read returned malformed JSON")
 }
 
-async fn observe(common: &CommonOpts) -> Result<Option<(Value, Value)>> {
-    let history = read_json(&super::helm_history_cmd(common)).await?;
+/// When a pass over the deployed templates runs relative to `helm upgrade`.
+#[derive(Clone, Copy, PartialEq)]
+enum Pass {
+    /// Before Helm installs the target policy. Only what no chart decides:
+    /// explicit Secret references and the agent's registration.
+    BeforeHelm,
+    /// After Helm. Also what the target chart decides: the runner pod labels
+    /// and the platform runner image.
+    AfterHelm,
+}
+
+/// Read one Helm document about the release. Ahead of Helm, `None` is Helm
+/// positively reporting that the release does not exist: it serves no worker
+/// and owns no template yet, so there is nothing to prepare.
+async fn read_release(command: &OpsCommand, pass: Pass) -> Result<Option<Value>> {
+    let (ok, stdout, stderr) = run_capture(command).await?;
+    if !ok {
+        if pass == Pass::BeforeHelm && super::failure_reason(&stderr) == "Error: release: not found"
+        {
+            return Ok(None);
+        }
+        bail!(
+            "SandboxTemplate reconciliation read failed: {}",
+            crate::schema_window::redact_probe_text(stderr.trim())
+        );
+    }
+    serde_json::from_str(&stdout)
+        .map(Some)
+        .context("SandboxTemplate reconciliation read returned malformed JSON")
+}
+
+async fn observe(common: &CommonOpts, pass: Pass) -> Result<Option<(Value, Value)>> {
+    let Some(history) = read_release(&super::helm_history_cmd(common), pass).await? else {
+        return Ok(None);
+    };
+    // Nor does a release whose every revision failed before it deployed.
+    if pass == Pass::BeforeHelm
+        && history.as_array().is_some_and(|rows| {
+            !rows
+                .iter()
+                .any(|row| row.get("status").and_then(Value::as_str) == Some("deployed"))
+        })
+    {
+        return Ok(None);
+    }
     let revision = crate::cluster_secrets::serving_revision(&history, &common.release)
         .map_err(anyhow::Error::msg)?;
-    let values = read_json(&crate::cluster_secrets::helm_get_json(
-        common, "values", true, revision,
-    ))
-    .await?;
+    let Some(values) = read_release(
+        &crate::cluster_secrets::helm_get_json(common, "values", true, revision),
+        pass,
+    )
+    .await?
+    else {
+        return Ok(None);
+    };
     if values
         .pointer("/agentSandbox/deploy")
         .and_then(Value::as_bool)
@@ -372,7 +431,7 @@ async fn observe(common: &CommonOpts) -> Result<Option<(Value, Value)>> {
 }
 
 pub(super) async fn verify(common: &CommonOpts) -> Result<()> {
-    let Some((values, list)) = observe(common).await? else {
+    let Some((values, list)) = observe(common, Pass::AfterHelm).await? else {
         return Ok(());
     };
     let (target, _, templates) = platform_templates(&list, &values, &common.release)?;
@@ -393,21 +452,33 @@ pub(super) async fn verify(common: &CommonOpts) -> Result<()> {
     Ok(())
 }
 
+/// Make every deployed template admissible under the target policy before
+/// Helm installs it: replace whole-Secret imports with explicit references
+/// and register each agent. Helm resumes the worker as its last step, so a
+/// template left for [`reconcile`] could have a claim refused in between.
+/// Every released policy admits the result, so this is safe ahead of Helm.
+pub(super) async fn prepare(common: &CommonOpts) -> Result<()> {
+    migrate(common, Pass::BeforeHelm).await
+}
+
+/// Align every deployed template with the chart Helm just applied: its
+/// runner pod labels and platform runner image, plus anything [`prepare`]
+/// covers, for a caller that had no chance to run it.
 pub(super) async fn reconcile(common: &CommonOpts) -> Result<()> {
-    let Some((values, list)) = observe(common).await? else {
+    migrate(common, Pass::AfterHelm).await
+}
+
+async fn migrate(common: &CommonOpts, pass: Pass) -> Result<()> {
+    let Some((values, list)) = observe(common, pass).await? else {
         return Ok(());
     };
     let (target, generic, templates) = platform_templates(&list, &values, &common.release)?;
     let fullname = super::release_fullname_from_values(&common.release, &values);
-    let labels = generic
-        .pointer("/spec/podTemplate/metadata/labels")
-        .and_then(Value::as_object)
-        .context("the chart runner SandboxTemplate has no pod labels")?;
     for template in templates {
         let replacements: Vec<_> = template
             .images
             .iter()
-            .filter(|field| field.image != target)
+            .filter(|field| pass == Pass::AfterHelm && field.image != target)
             .collect();
         let version = template
             .object
@@ -416,16 +487,22 @@ pub(super) async fn reconcile(common: &CommonOpts) -> Result<()> {
             .context("deployment-created SandboxTemplate has no resourceVersion")?;
         let mut patch =
             vec![json!({"op": "test", "path": "/metadata/resourceVersion", "value": version})];
-        let label_path = "/spec/podTemplate/metadata/labels";
-        let mut expected = labels.clone();
-        expected.insert(AGENT_LABEL.into(), json!(template.agent));
-        if template
-            .object
-            .pointer(label_path)
-            .and_then(Value::as_object)
-            != Some(&expected)
-        {
-            patch.push(json!({"op": "add", "path": label_path, "value": expected}));
+        if pass == Pass::AfterHelm {
+            let label_path = "/spec/podTemplate/metadata/labels";
+            let mut expected = generic
+                .pointer(label_path)
+                .and_then(Value::as_object)
+                .context("the chart runner SandboxTemplate has no pod labels")?
+                .clone();
+            expected.insert(AGENT_LABEL.into(), json!(template.agent));
+            if template
+                .object
+                .pointer(label_path)
+                .and_then(Value::as_object)
+                != Some(&expected)
+            {
+                patch.push(json!({"op": "add", "path": label_path, "value": expected}));
+            }
         }
         patch.extend(replacements.into_iter().map(|field| {
             json!({
