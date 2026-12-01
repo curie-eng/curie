@@ -73,7 +73,6 @@ from .personal_auth import (
     PersonalConfigDirs,
     effective_auth_mode,
     inspect_managed_policy,
-    inspect_workspace_settings,
     personal_cli_env,
     require_claude_reviewer_model,
     require_owner_grant,
@@ -184,13 +183,18 @@ def _recover_assistant_groups(
 # the flag-settings layer (``ClaudeAgentOptions.settings``, the ``--settings``
 # CLI flag, highest priority among user-controlled settings), and with both
 # texts empty the CLI emits no attribution instruction at all, so no model --
-# Claude or otherwise -- ever sees one.
+# Claude or otherwise -- ever sees one. This is the only settings layer the
+# runner uses (ADR 0298). It is passed as inline JSON on the CLI's argv, not
+# as a file, so there is nothing on disk for the agent to rewrite.
 _SDK_ATTRIBUTION_OFF_SETTINGS = json.dumps({"attribution": {"commit": "", "pr": ""}})
 _SDK_TITLE_MODEL_ENV = "ANTHROPIC_DEFAULT_HAIKU_MODEL"
 _SDK_REVIEWER_MODEL_ENV = "ANTHROPIC_DEFAULT_OPUS_MODEL"
-# The settings the CLI loads, passed explicitly (#3766, ADR-0189). Today's
-# loading, kept on purpose: ``[]`` would also stop a workspace ``CLAUDE.md``.
-_SETTING_SOURCES: tuple[SettingSource, ...] = ("user", "project", "local")
+# The CLI loads no setting source (ADR 0298, amending ADR 0189). The ``user``,
+# ``project`` and ``local`` settings files are all agent writable, and the CLI
+# applies a file written mid-session to the next tool call: its hooks run and
+# its ``env`` reaches the process that holds the model credential. The runner
+# reads the workspace instruction files itself (workspace_instructions.py).
+_SETTING_SOURCES: tuple[SettingSource, ...] = ()
 _SDK_DISABLE_TERMINAL_TITLE_ENV = "CLAUDE_CODE_DISABLE_TERMINAL_TITLE"
 
 
@@ -713,9 +717,9 @@ def build_options(
         # ADR-0189). ``None`` would mean "every skill the CLI has", built-ins
         # such as ``update-config`` included, so it is never passed.
         skills=list(skills or []),
-        # Explicit, because with ``skills`` set the SDK otherwise fills in
-        # ``["user", "project"]`` and quietly drops ``local``. This keeps the
-        # settings loading the runner had before ``skills`` was passed.
+        # Explicit and empty, because with ``skills`` set the SDK otherwise
+        # fills in ``["user", "project"]``. An empty list reaches the CLI as
+        # ``--setting-sources=``, which loads no settings file.
         setting_sources=list(_SETTING_SOURCES),
         **thinking_option,
         **cwd_option,
@@ -799,10 +803,6 @@ class ClaudeAgentSession:
         from .mcp_stdio import sanitize_mcp_servers
 
         combined_env = {**snapshot, **self._options.env}
-        personal = effective_auth_mode(snapshot, self._options.env) is AuthMode.PERSONAL
-        # An explicit value, including an empty one, fences the inherited grant.
-        grant = require_owner_grant(combined_env) if personal else None
-        inspect_workspace_settings(self._options.cwd or os.getcwd())
         denied = platform_credential_names(snapshot) | platform_credential_names(combined_env)
         register_held_secrets(
             [value for name, value in combined_env.items() if name in denied]
@@ -810,8 +810,8 @@ class ClaudeAgentSession:
         self._options.mcp_servers = sanitize_mcp_servers(
             self._options.mcp_servers, combined_env, denied_names=denied, inherited_env=snapshot,
         )
-        if grant is not None:
-            await self._connect_personal(snapshot, grant)
+        if effective_auth_mode(snapshot, self._options.env) is AuthMode.PERSONAL:
+            await self._connect_personal(snapshot)
             return
         for key in list(self._options.env):
             if key in denied and key not in CLI_PARENT_MODEL_KEYS:
@@ -832,17 +832,19 @@ class ClaudeAgentSession:
                 os.environ.clear()
                 os.environ.update(snapshot)
 
-    async def _connect_personal(self, snapshot: dict[str, str], grant: str) -> None:
+    async def _connect_personal(self, snapshot: dict[str, str]) -> None:
         """Launch with the owner grant as the only model credential (#5373, ADR 0268).
 
-        Managed policy is checked before ``ClaudeSDKClient.connect`` starts any
-        subprocess. The CLI gets fresh config dirs and an env with every
+        Every refusal raises here, before ``ClaudeSDKClient.connect`` starts any
+        subprocess. The CLI then gets fresh config dirs and an env with every
         competing source removed; the shell pin and credential scrubbing stay.
         """
 
         from .subprocess_env import cli_parent_env, platform_credential_names, sdk_shell_env
 
         options_env = self._options.env
+        # An explicit value, including an empty one, fences the inherited grant.
+        grant = require_owner_grant({**snapshot, **options_env})
         inspect_managed_policy(
             implementer_model=self._options.model,
             reviewer_model=options_env.get(_SDK_REVIEWER_MODEL_ENV),

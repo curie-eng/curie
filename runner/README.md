@@ -527,7 +527,10 @@ CLI starts:
    directories the runner creates per connect and removes on close, so a saved
    login, a signed-in gateway session, user settings with `apiKeyHelper` and
    named profiles are excluded.
-5. Managed policy under `/etc/claude-code` (`managed-settings.json`, then
+5. Workspace and user Claude settings are never loaded, in this mode or in
+   service mode (see "Claude settings and workspace instructions" below), so
+   nothing in them can add a competing source.
+6. Managed policy under `/etc/claude-code` (`managed-settings.json`, then
    `managed-settings.d/*.json`) that forces gateway login, names a credential
    helper, `policyHelper` or `policyHelpers`, puts a competing variable, any
    `ANTHROPIC_*` name or an unlisted `CLAUDE_*` name in `env`, or cannot be
@@ -547,25 +550,59 @@ Personal mode also needs an explicit Claude reviewer model in
 `CURIE_REVIEWER_MODEL` (a `claude-*` ID). It is required, sets
 `ANTHROPIC_DEFAULT_OPUS_MODEL` for the factory reviewer roles, and no default
 is derived from the credential. The `--bare` flag is never passed and the
-setting sources stay `user`, `project`, `local` (ADR 0189).
+setting sources list is empty, as in service mode (ADR 0298).
 
 Out of scope here: worker emission of the personal boot env (#5378) and
 containment of the grant inside the sandbox (#5374).
 
-### Workspace Claude settings
+### Claude settings and workspace instructions
 
-Before starting the Claude CLI, the runner checks `.claude/settings.json` and
-`.claude/settings.local.json` in the workspace in both service and personal
-mode. Each file may be absent or contain a JSON object with `$schema` (a
-string) and the boolean display preferences `prefersReducedMotion`,
-`showTurnDuration`, and `spinnerTipsEnabled`. All keys are optional. Any other
-key, including `hooks`, `env`, `permissions`, `disableAllHooks`, credential
-helpers, and model overrides, fails the turn with the filename and refused
-keys. Unreadable and malformed settings files also fail the turn.
+The runner starts the Claude CLI with no setting source, in service and in
+personal mode (ADR 0298). The CLI therefore loads none of these files, at start
+or after the agent writes one during a turn:
 
-The runner still loads the `project` and `local` sources so workspace
-`CLAUDE.md` instructions remain available (ADR 0189). The guard runs at
-connect. The CLI can reload workspace settings after it starts (#5374).
+1. `.claude/settings.json` and `.claude/settings.local.json` in the workspace,
+   including a `.claude/settings.local.json` at the top of the checkout when
+   the session runs in a subdirectory or a linked worktree.
+2. `settings.json` in the CLI's user config folder.
+
+Hooks, permission rules, `env`, model keys and every other key in those files
+are not applied. A repository gets the equivalent through Curie:
+
+1. Hooks: the bundle's own hooks (the manifest `hooks` field).
+2. Tool rules: the bundle's `toolPolicy` and approval policy, and the
+   operator's `CURIE_DISALLOWED_TOOLS`.
+3. Environment variables: the runner environment the installation declares
+   (`agentSandbox.runner.extraEnv` in the chart).
+4. Subagents: the bundle's `agents/`. Subagents defined in the workspace under
+   `.claude/agents` are not offered.
+
+The only settings the runner passes are its own, as inline JSON on the CLI's
+`--settings` flag, so no settings file exists for the agent to rewrite. Managed
+policy under `/etc/claude-code` still loads.
+
+Workspace instruction files still reach the model, because the runner reads
+them itself (`workspace_instructions.py`):
+
+1. At session start, from the mounted workspace (the session's working
+   directory): `CLAUDE.md`, `.claude/CLAUDE.md`, every `.claude/rules/**/*.md` and `CLAUDE.local.md`,
+   plus the files they name with `@path` imports (five hops at most, never
+   from a code span or a fenced block). They form one delimited section of the
+   system prompt after the bundle prompt and the model identity.
+2. Every subagent starts with the same section.
+3. A `CLAUDE.md` in a directory below the working directory is delivered the
+   first time an agent reads a file at or below that directory.
+
+A path is read only when it is a regular file that resolves inside the working
+directory. Each file is cut at 128 KiB and the section holds at most 64 files
+and 256 KiB; what is left out is named in the section.
+
+Not reproduced from the CLI's own loading: any file when no workspace is
+mounted, files in directories above the working directory, the user's
+`CLAUDE.md`, imports that leave the working
+directory (including `~`), and loading a rule file with a `paths` list only
+when a matching file is read (it is shown at session start with its list). A
+file edited after the session started is not shown again.
 
 ## Build and smoke
 

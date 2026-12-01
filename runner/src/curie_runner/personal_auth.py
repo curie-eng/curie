@@ -14,7 +14,7 @@ Cloud selectors, ``ANTHROPIC_AUTH_TOKEN``, ``ANTHROPIC_API_KEY`` and
 gateway session or managed policy that forces gateway login outranks the whole
 list. This module therefore removes every removable source from the CLI parent
 env, points the CLI at fresh config directories, and refuses to launch when a
-workspace or managed settings file would reintroduce a competing source.
+managed settings file would reintroduce a competing source.
 
 The CLI parent env keeps a fixed list from the provider namespaces (``CLAUDE_*``
 and ``ANTHROPIC_*``, leading underscores ignored): model selection, the
@@ -30,12 +30,13 @@ reviewer model. Outside the namespaces the cloud, Google credential discovery
 and CLI OAuth switches are removed and everything else, transport included, is
 kept.
 
-Workspace settings are agent writable, so both authentication modes allow
-only schema metadata and a few display preferences. Managed policy ``env``
-may set the kept ``CLAUDE_*`` names and names outside the namespaces that do
-not compete. A managed ``availableModels`` must list both the implementer and
-the reviewer model, managed ``modelOverrides`` and ``deniedModels`` must be
-absent or empty, and managed ``fallbackModel`` and ``policyHelpers`` must be absent.
+Workspace and user settings are agent writable. The CLI starts with no setting
+source in either mode (ADR 0298), so it never loads them and nothing here
+inspects them. Managed policy ``env`` may set the kept ``CLAUDE_*`` names
+and names outside the namespaces that do not compete, a managed
+``availableModels`` must list both the implementer and the reviewer model,
+managed ``modelOverrides`` and ``deniedModels`` must be absent or empty, and
+managed ``fallbackModel`` and ``policyHelpers`` must be absent.
 
 Error messages name variables, settings keys and files. They never carry a
 credential value.
@@ -95,11 +96,7 @@ class ReviewerModelRequiredError(PersonalAuthError):
 
 
 class PersonalLaunchRefusedError(PersonalAuthError):
-    """Managed settings conflict with personal authentication or model routing."""
-
-
-class WorkspaceSettingsRefusedError(RuntimeError):
-    """Project or local settings cannot be safely loaded."""
+    """Workspace or managed settings would add a competing credential source."""
 
 
 def resolve_auth_mode(env: Mapping[str, str]) -> AuthMode:
@@ -231,14 +228,6 @@ def require_owner_grant(env: Mapping[str, str]) -> str:
 _CREDENTIAL_HELPER_KEYS = frozenset(
     {"apiKeyHelper", "awsAuthRefresh", "awsCredentialExport", "gcpAuthRefresh"}
 )
-# Schema metadata and display preferences from the Claude Code settings schema.
-# https://json.schemastore.org/claude-code-settings.json
-_WORKSPACE_SETTING_TYPES = {
-    "$schema": str,
-    "prefersReducedMotion": bool,
-    "showTurnDuration": bool,
-    "spinnerTipsEnabled": bool,
-}
 # policyHelper computes policy at launch and policyHelpers installs a helper's
 # payload as managed settings after this guard, so neither can be classified.
 _MANAGED_REFUSED_KEYS = _CREDENTIAL_HELPER_KEYS | {
@@ -254,13 +243,7 @@ def _refused(source: str, path: Path, reason: str) -> PersonalLaunchRefusedError
     return PersonalLaunchRefusedError(f"personal launch refused: {source} {path} {reason}.")
 
 
-def _workspace_refused(path: Path, reason: str) -> WorkspaceSettingsRefusedError:
-    return WorkspaceSettingsRefusedError(f"workspace settings refused: {path} {reason}.")
-
-
-def _read_settings(
-    path: Path, refused: Callable[[Path, str], RuntimeError]
-) -> dict[str, object] | None:
+def _read_settings(source: str, path: Path) -> dict[str, object] | None:
     """A settings file as a JSON object, or None when it does not exist.
 
     Any other read failure, invalid JSON or a non-object is a refusal: a file
@@ -272,13 +255,13 @@ def _read_settings(
     except FileNotFoundError:
         return None
     except OSError as exc:
-        raise refused(path, f"cannot be read ({type(exc).__name__})") from None
+        raise _refused(source, path, f"cannot be read ({type(exc).__name__})") from None
     try:
         parsed: object = json.loads(raw.decode("utf-8-sig"))
     except ValueError:  # UnicodeDecodeError and JSONDecodeError
-        raise refused(path, "is not valid JSON") from None
+        raise _refused(source, path, "is not valid JSON") from None
     if not isinstance(parsed, dict):
-        raise refused(path, "is not a JSON object")
+        raise _refused(source, path, "is not a JSON object")
     return parsed
 
 
@@ -310,27 +293,6 @@ def _settings_refusals(
         else:
             found.extend(f"env.{name}" for name in sorted(env) if refused_env(name))
     return found
-
-
-def inspect_workspace_settings(cwd: str | os.PathLike[str]) -> None:
-    """Permit only inert settings at the project and local workspace sources.
-
-    These are the ``project`` and ``local`` setting sources ADR 0189 keeps
-    loading: ``<cwd>/.claude/settings.json`` and ``settings.local.json``.
-    """
-
-    for name in ("settings.json", "settings.local.json"):
-        path = Path(cwd) / ".claude" / name
-        settings = _read_settings(path, _workspace_refused)
-        if settings is None:
-            continue
-        found = sorted(
-            key for key, value in settings.items()
-            if type(value) is not _WORKSPACE_SETTING_TYPES.get(key)
-        )
-        if found:
-            keys = ", ".join(json.dumps(key) for key in found)
-            raise _workspace_refused(path, f"contains unsupported settings or value types: {keys}")
 
 
 def _managed_files(root: Path) -> list[Path]:
@@ -392,9 +354,7 @@ def inspect_managed_policy(*, implementer_model: str | None, reviewer_model: str
     """
 
     for path in _managed_files(MANAGED_SETTINGS_DIR):
-        settings = _read_settings(
-            path, lambda file, reason: _refused("managed settings", file, reason)
-        )
+        settings = _read_settings("managed settings", path)
         if settings is None:
             continue
         found = _settings_refusals(settings, _MANAGED_REFUSED_KEYS, _refused_policy_env)
