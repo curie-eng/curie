@@ -432,6 +432,36 @@
             "approval": {"$ref": "#/definitions/connectorProofKeyRef"}
           }
         },
+        "connectorProofTls": {
+          "type": ["object", "null"],
+          "additionalProperties": false,
+          "properties": {
+            "port": {"type": "integer", "minimum": 1, "maximum": 65535},
+            "existingSecret": {
+              "type": "string",
+              "pattern": "^([a-z0-9]([a-z0-9.-]*[a-z0-9])?)?$",
+              "maxLength": 253
+            },
+            "caConfigMapName": {
+              "type": "string",
+              "pattern": "^([a-z0-9]([a-z0-9.-]*[a-z0-9])?)?$",
+              "maxLength": 253
+            },
+            "caConfigMapKey": {"type": "string", "minLength": 1, "pattern": "^[^/\\\\]+$"}
+          }
+        },
+        "connectorProxyIdentity": {
+          "type": ["object", "null"],
+          "additionalProperties": false,
+          "properties": {
+            "existingSecret": {
+              "type": "string",
+              "pattern": "^([a-z0-9]([a-z0-9.-]*[a-z0-9])?)?$",
+              "maxLength": 253
+            },
+            "existingSecretKey": {"type": "string", "minLength": 1, "pattern": "^[^/\\\\]+$"}
+          }
+        },
         "approvalChatAttesterSecret": {
           "type": "string",
           "minLength": 1,
@@ -812,6 +842,10 @@
           }
         }
       }
+    },
+    "connectorProofRequired": {
+      "type": ["boolean", "null"],
+      "description": "Require ADR 0297 workload proof on all hosted connectors in this installation."
     },
     "connectorServiceAccounts": {
       "type": "array",

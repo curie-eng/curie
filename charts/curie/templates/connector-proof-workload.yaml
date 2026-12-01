@@ -1,0 +1,128 @@
+{{- define "curie.connectorProofTlsRef" -}}
+{{- $raw := dig "api" "connectorProofTls" (dict) .Values.AsMap -}}
+{{- $tls := ternary $raw (dict) (kindIs "map" $raw) -}}
+{{- $port := default 8443 $tls.port | int -}}
+{{- $existingSecret := default "" $tls.existingSecret -}}
+{{- $caConfigMapName := default "" $tls.caConfigMapName -}}
+{{- $caConfigMapKey := default "ca.crt" $tls.caConfigMapKey -}}
+{{- if and $existingSecret (not $caConfigMapName) -}}
+{{- fail "api.connectorProofTls.existingSecret requires api.connectorProofTls.caConfigMapName so connector pods mount only the public CA certificate" -}}
+{{- end -}}
+{{- if and (not $existingSecret) $caConfigMapName -}}
+{{- fail "api.connectorProofTls.caConfigMapName requires api.connectorProofTls.existingSecret" -}}
+{{- end -}}
+{{- if and (not $existingSecret) (ne $caConfigMapKey "ca.crt") -}}
+{{- fail "api.connectorProofTls.caConfigMapKey requires api.connectorProofTls.existingSecret" -}}
+{{- end -}}
+{{- $managed := not $existingSecret -}}
+{{- $secretName := default (printf "%s-api-connector-proof-tls" (include "curie.fullname" .)) $existingSecret -}}
+{{- $cmName := default (printf "%s-connector-proof-ca" (include "curie.fullname" .)) $caConfigMapName -}}
+{{- toJson (dict "secretName" $secretName "caConfigMapName" $cmName "caConfigMapKey" $caConfigMapKey "port" $port "managed" $managed) -}}
+{{- end -}}
+
+{{- define "curie.connectorProofJwksOrigin" -}}
+{{- $tls := include "curie.connectorProofTlsRef" . | fromJson -}}
+{{- printf "https://%s-api.%s.svc.cluster.local:%v" (include "curie.fullname" .) .Release.Namespace $tls.port -}}
+{{- end -}}
+
+{{- define "curie.connectorProofRequired" -}}
+{{- $raw := dig "connectorProofRequired" false .Values.AsMap -}}
+{{- if kindIs "bool" $raw -}}
+{{- $raw -}}
+{{- else if kindIs "invalid" $raw -}}
+false
+{{- else -}}
+{{- fail "connectorProofRequired must be a boolean" -}}
+{{- end -}}
+{{- end -}}
+
+{{- define "curie.connectorProxyIdentityRef" -}}
+{{- $raw := dig "api" "connectorProxyIdentity" (dict) .Values.AsMap -}}
+{{- $cfg := ternary $raw (dict) (kindIs "map" $raw) -}}
+{{- $existingSecret := default "" $cfg.existingSecret -}}
+{{- $key := default "seed" $cfg.existingSecretKey -}}
+{{- $managed := not $existingSecret -}}
+{{- if and $managed (ne $key "seed") -}}
+{{- fail "api.connectorProxyIdentity.existingSecretKey requires api.connectorProxyIdentity.existingSecret" -}}
+{{- end -}}
+{{- $name := default (printf "%s-connector-proxy-identity" (include "curie.fullname" .)) $existingSecret -}}
+{{- toJson (dict "name" $name "key" $key "managed" $managed) -}}
+{{- end -}}
+
+{{- define "curie.connectorProofTlsData" -}}
+{{- if not (hasKey . "_curieConnectorProofTLSData") -}}
+{{- $tls := include "curie.connectorProofTlsRef" . | fromJson -}}
+{{- $data := dict -}}
+{{- if $tls.managed -}}
+{{- $existing := lookup "v1" "Secret" .Release.Namespace $tls.secretName | default dict -}}
+{{- $data = $existing.data | default dict -}}
+{{- if not $data -}}
+{{- $host := printf "%s-api" (include "curie.fullname" .) -}}
+{{- $ca := genCA (printf "%s-connector-proof-ca" $host) 3650 -}}
+{{- $cert := genSignedCert $host nil (list $host (printf "%s.%s" $host .Release.Namespace) (printf "%s.%s.svc" $host .Release.Namespace) (printf "%s.%s.svc.cluster.local" $host .Release.Namespace)) 3650 $ca -}}
+{{- $data = dict "ca.crt" ($ca.Cert | b64enc) "tls.crt" ($cert.Cert | b64enc) "tls.key" ($cert.Key | b64enc) -}}
+{{- else -}}
+{{- range $k := list "ca.crt" "tls.crt" "tls.key" -}}
+{{- if not (index $data $k) -}}
+{{- fail (printf "Secret %s is missing %s; restore ca.crt, tls.crt and tls.key" $tls.secretName $k) -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+{{- $_ := set . "_curieConnectorProofTLSData" $data -}}
+{{- end -}}
+{{- index . "_curieConnectorProofTLSData" | toYaml -}}
+{{- end -}}
+
+{{- if .Values.api.deploy }}
+{{- $tls := include "curie.connectorProofTlsRef" . | fromJson }}
+{{- if $tls.managed }}
+{{- $tlsData := include "curie.connectorProofTlsData" . | fromYaml }}
+---
+apiVersion: v1
+kind: Secret
+metadata:
+  name: {{ $tls.secretName }}
+  labels:
+    {{- include "curie.labels" . | nindent 4 }}
+    app.kubernetes.io/component: api
+type: kubernetes.io/tls
+data:
+  ca.crt: {{ index $tlsData "ca.crt" | quote }}
+  tls.crt: {{ index $tlsData "tls.crt" | quote }}
+  tls.key: {{ index $tlsData "tls.key" | quote }}
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ $tls.caConfigMapName }}
+  labels:
+    {{- include "curie.labels" . | nindent 4 }}
+    app.kubernetes.io/component: api
+data:
+  ca.crt: |
+{{ index $tlsData "ca.crt" | b64dec | indent 4 }}
+{{- end }}
+{{- $proxyId := include "curie.connectorProxyIdentityRef" . | fromJson }}
+{{- if $proxyId.managed }}
+{{- $live := lookup "v1" "Secret" .Release.Namespace $proxyId.name }}
+{{- $data := get ($live | default dict) "data" | default dict }}
+{{- $seed := get $data "seed" }}
+{{- if $live }}
+  {{- $seed = required (printf "Secret %s is missing seed" $proxyId.name) $seed }}
+{{- else }}
+  {{- $seed = randBytes 32 | b64enc }}
+{{- end }}
+---
+apiVersion: v1
+kind: Secret
+metadata:
+  name: {{ $proxyId.name }}
+  labels:
+    {{- include "curie.labels" . | nindent 4 }}
+    app.kubernetes.io/component: api
+type: Opaque
+data:
+  seed: {{ $seed | quote }}
+{{- end }}
+{{- end }}

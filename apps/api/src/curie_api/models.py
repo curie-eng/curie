@@ -6030,3 +6030,57 @@ class FactoryFactsRequest(Base):
     state: Mapped[str] = mapped_column(Text, default="owed")
     answer_comment_id: Mapped[str | None] = mapped_column(Text, default=None)
     answered_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), default=None)
+
+
+class HostedConnectorRegistration(Base):
+    """Immutable UUID identity and operator proof configuration for one hosted connector.
+
+    ADR 0297: every hosted connector registration allocates one persistent UUID
+    whose audience URN is ``urn:curie:connector:<tenant_id>:<id>``. The proxy
+    private key is never stored here; only the derived or externally registered
+    Ed25519 public key (unpadded base64url raw 32 bytes) is persisted.
+    """
+
+    __tablename__ = "hosted_connector_registrations"
+    __table_args__ = (
+        ForeignKeyConstraint(
+            ["tenant_id", "agent_id"],
+            [f"{SCHEMA}.agents.tenant_id", f"{SCHEMA}.agents.id"],
+            name="hosted_connector_registrations_tenant_agent_fkey",
+            ondelete="CASCADE",
+        ),
+        UniqueConstraint(
+            "agent_id",
+            "connector",
+            name="hosted_connector_registrations_agent_connector_key",
+        ),
+        CheckConstraint(
+            "char_length(connector) BETWEEN 1 AND 63",
+            name="hosted_connector_registrations_connector_ck",
+        ),
+        CheckConstraint(
+            "proxy_key_generation >= 1",
+            name="hosted_connector_registrations_proxy_key_generation_ck",
+        ),
+        CheckConstraint(
+            "admitted_agents IS NULL OR jsonb_typeof(admitted_agents) = 'array'",
+            name="hosted_connector_registrations_admitted_agents_ck",
+        ),
+        Index("ix_hosted_connector_registrations_tenant_id", "tenant_id"),
+        {"schema": SCHEMA},
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    tenant_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True))
+    agent_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True))
+    connector: Mapped[str] = mapped_column(Text)
+    proof_required: Mapped[bool] = mapped_column(default=False, server_default="false")
+    proxy_key_generation: Mapped[int] = mapped_column(Integer, default=1, server_default="1")
+    proxy_public_key: Mapped[str | None] = mapped_column(Text, default=None)
+    admitted_agents: Mapped[list[str] | None] = mapped_column(JSONB, default=None)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now()
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), onupdate=func.now()
+    )

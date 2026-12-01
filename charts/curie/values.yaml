@@ -808,6 +808,12 @@ connectorCaller:
 #     serviceAccountName: acme-bot-storage
 connectorServiceAccounts: []
 
+# Cluster-wide workload proof requirement for hosted connectors (ADR 0297 Run 2a).
+# When true, the API renders proof_required to both the caller proxy and the
+# connector server for every hosted connector, and requires workload proofs on
+# exchange. Individual connectors may also opt in via PUT /agents/{id}/connectors/{name}.
+connectorProofRequired: false
+
 # The connector action executor (ACTION-EXECUTOR-1). One switch, rendered as
 # CURIE_ACTION_EXECUTOR_ENABLED into both the API and the worker so the two can
 # never disagree. Off: the worker claims no execution and the API refuses an undo
@@ -1455,6 +1461,23 @@ api:
     approval:
       existingSecret: ""
       existingSecretKey: keyset.json
+  # Internal HTTPS listener serving the connector proof JWKS and exchange
+  # endpoints (ADR 0297 Run 2a). By default the chart generates a self-signed
+  # CA + API server cert in `<fullname>-api-connector-proof-tls` (mounted ONLY
+  # in the API) and publishes only `ca.crt` in `<fullname>-connector-proof-ca`
+  # (mounted in hosted connector pods). Supplying `existingSecret` requires
+  # `caConfigMapName` so connector pods never mount the private TLS key.
+  connectorProofTls:
+    port: 8443
+    existingSecret: ""
+    caConfigMapName: ""
+    caConfigMapKey: ca.crt
+  # Dedicated installation-provisioned seed used to derive per-connector
+  # Ed25519 proxy identities via HKDF-SHA256. Must stay distinct from
+  # `api.connectorProofKeys`.
+  connectorProxyIdentity:
+    existingSecret: ""
+    existingSecretKey: seed
   # Runner sandbox egress to an external API endpoint (#2317, #2367). Rail 1
   # is fail-closed. The in-chart runner-allow-api policy selects this
   # release's api pod, so it does not cover a host the runner actually dials.

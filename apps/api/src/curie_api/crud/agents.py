@@ -28,6 +28,7 @@ from ..models import (
     AgentVersion,
     ChannelIdentity,
     Deployment,
+    HostedConnectorRegistration,
     PublicationCandidateGroup,
     WorkItem,
     WorkspaceRecoveryGroup,
@@ -155,6 +156,9 @@ async def delete_agent(session: AsyncSession, agent_id: uuid.UUID) -> None:
     # relationship cascade (which would emit an async lazy-load during flush) and
     # match the FK ondelete=CASCADE already declared on every child table. Bundle
     # objects in RustFS are intentionally left in place (out of scope).
+    await session.execute(
+        delete(HostedConnectorRegistration).where(HostedConnectorRegistration.agent_id == agent_id)
+    )
     await session.execute(delete(AgentChannel).where(AgentChannel.agent_id == agent_id))
     await session.execute(delete(WorkItem).where(WorkItem.agent_id == agent_id))
     await session.execute(delete(Deployment).where(Deployment.agent_id == agent_id))

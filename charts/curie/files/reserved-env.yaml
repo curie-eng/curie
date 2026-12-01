@@ -138,6 +138,9 @@ api:
   COMMIT_POLL_INTERVAL_S: api.commitPollIntervalSeconds
   CURIE_ACTION_EXECUTOR_ENABLED: actionExecutor.enabled
   CURIE_ACTION_EXECUTOR_MAX_CONCURRENT_SANDBOXES: actionExecutor.maxConcurrentSandboxes
+  CURIE_API_TLS_CERT_FILE: api.connectorProofTls
+  CURIE_API_TLS_KEY_FILE: api.connectorProofTls
+  CURIE_API_TLS_PORT: api.connectorProofTls.port
   CURIE_APPROVAL_CHAT_ATTESTER_SECRET: api.approvalChatAttesterSecret
   CURIE_APPROVAL_RECOVERY_ENABLED: api.approvalRecovery.enabled
   CURIE_CODE_HOST_CA_BUNDLE: codeHostTrust.caBundle.configMapRef.name
@@ -145,6 +148,11 @@ api:
   CURIE_CONNECTOR_CALLER_PUBLIC_KEY: connectorCaller.verifyKey
   CURIE_CONNECTOR_GRANT_STORE_SECRET_NAME: valkey.existingSecret
   CURIE_CONNECTOR_PRIORITY_CLASS: priorityClasses.platform.name
+  CURIE_CONNECTOR_PROOF_CA_CONFIGMAP_KEY: api.connectorProofTls.caConfigMapKey
+  CURIE_CONNECTOR_PROOF_CA_CONFIGMAP_NAME: api.connectorProofTls.caConfigMapName
+  CURIE_CONNECTOR_PROOF_JWKS_ORIGIN: api.connectorProofTls.port
+  CURIE_CONNECTOR_PROOF_REQUIRED: connectorProofRequired
+  CURIE_CONNECTOR_PROXY_IDENTITY_SEED_FILE: api.connectorProxyIdentity
   CURIE_CONNECTOR_PROXY_IMAGE: worker.image
   CURIE_CONNECTOR_PROXY_IMAGE_PULL_POLICY: worker.image.pullPolicy
   CURIE_CONNECTOR_PROXY_IMAGE_PULL_SECRETS: worker.imagePullSecrets

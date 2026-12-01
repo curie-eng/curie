@@ -566,6 +566,51 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/agents/{agent_id}/connectors": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * List Agent Connectors
+         * @description List this agent's persistent hosted connector registrations and proof status.
+         */
+        get: operations["list_agent_connectors_agents__agent_id__connectors_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/agents/{agent_id}/connectors/{connector}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        /**
+         * Configure Agent Connector
+         * @description Operator-owned connector proof configuration (ADR 0297 Run 2a).
+         *
+         *     Allocates the connector's immutable UUID on first reference and preserves it
+         *     across updates and upgrades. When no external ``proxy_public_key`` is
+         *     supplied and the installation proxy identity seed is configured, derives and
+         *     persists the registration's unique Ed25519 public key.
+         */
+        put: operations["configure_agent_connector_agents__agent_id__connectors__connector__put"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/agents/{agent_id}/cost": {
         parameters: {
             query?: never;
@@ -1509,15 +1554,10 @@ export interface paths {
          * Read Version Connectors
          * @description Render this version's declared connectors into Kubernetes objects.
          *
-         *     Read-only and side-effect free: the API computes the manifests and returns
-         *     them; the CALLER applies them with its own cluster credentials. That split
-         *     is deliberate -- rendering is a pure function, so the API needs no cluster
-         *     access for it, and this service (which receives internet webhooks) keeps the
-         *     read-only `pods: list` + `pods/log: get` RBAC it has today (ADR-0086).
-         *
-         *     `release`, `namespace`, and `app_name` are supplied by the caller because
-         *     they are install-time facts the API does not know: the Helm release name and
-         *     nameOverride live with whoever ran `cluster up`, not in the bundle.
+         *     Read-only with respect to Kubernetes: the API computes the manifests and
+         *     returns them; the CALLER applies them with its own cluster credentials.
+         *     Each hosted connector allocates one immutable UUID in Postgres so workload
+         *     proof audiences stay stable across upgrades (ADR 0297).
          */
         get: operations["read_version_connectors_agents__agent_id__versions__version_id__connectors_get"];
         put?: never;
@@ -3569,6 +3609,26 @@ export interface paths {
         get: operations["directory_metrics_teams_metrics_get"];
         put?: never;
         post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/connector-proofs/exchange": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Exchange Workload Proof
+         * @description Exchange a verified caller ``cct`` for a short-lived ``curie-workload+jwt``.
+         */
+        post: operations["exchange_workload_proof_v1_connector_proofs_exchange_post"];
         delete?: never;
         options?: never;
         head?: never;
@@ -10147,6 +10207,62 @@ export interface components {
             /** Secret */
             secret: string;
         };
+        /** HostedConnectorProofUpdate */
+        HostedConnectorProofUpdate: {
+            /** Admitted Agents */
+            admitted_agents?: string[] | null;
+            /** Proof Required */
+            proof_required: boolean;
+            /** Proxy Public Key */
+            proxy_public_key?: string | null;
+            /**
+             * Rotate Proxy Key
+             * @default false
+             */
+            rotate_proxy_key?: boolean;
+        };
+        /** HostedConnectorRegistrationOut */
+        HostedConnectorRegistrationOut: {
+            /** Admitted Agents */
+            admitted_agents?: string[] | null;
+            /**
+             * Agent Id
+             * Format: uuid
+             */
+            agent_id: string;
+            /** Audience */
+            audience: string;
+            /** Connector */
+            connector: string;
+            /**
+             * Created At
+             * Format: date-time
+             */
+            created_at: string;
+            /** Effective Proof Required */
+            effective_proof_required: boolean;
+            /** Has Proxy Public Key */
+            has_proxy_public_key: boolean;
+            /**
+             * Id
+             * Format: uuid
+             */
+            id: string;
+            /** Proof Required */
+            proof_required: boolean;
+            /** Proxy Key Generation */
+            proxy_key_generation: number;
+            /**
+             * Tenant Id
+             * Format: uuid
+             */
+            tenant_id: string;
+            /**
+             * Updated At
+             * Format: date-time
+             */
+            updated_at: string;
+        };
         /**
          * HttpSelectionV1
          * @description @spec HTTP-AUTHORITY-CONFIG-V1-1.
@@ -14468,6 +14584,20 @@ export interface components {
              */
             tokens?: number;
         };
+        /** WorkloadExchangeRequest */
+        WorkloadExchangeRequest: {
+            /** Aud */
+            aud: string;
+            /** Caller Token */
+            caller_token: string;
+            /** Scope */
+            scope: string;
+        };
+        /** WorkloadExchangeResponse */
+        WorkloadExchangeResponse: {
+            /** Workload Token */
+            workload_token: string;
+        };
         /**
          * WorkspaceCredentialOut
          * @description The workspace clone credential, plus the base a factory WorkItem froze.
@@ -15574,6 +15704,77 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["AgentOut"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    list_agent_connectors_agents__agent_id__connectors_get: {
+        parameters: {
+            query?: never;
+            header?: {
+                "x-api-key"?: string | null;
+            };
+            path: {
+                agent_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HostedConnectorRegistrationOut"][];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    configure_agent_connector_agents__agent_id__connectors__connector__put: {
+        parameters: {
+            query?: never;
+            header?: {
+                "x-api-key"?: string | null;
+            };
+            path: {
+                agent_id: string;
+                connector: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["HostedConnectorProofUpdate"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HostedConnectorRegistrationOut"];
                 };
             };
             /** @description Validation Error */
@@ -22523,6 +22724,39 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content?: never;
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    exchange_workload_proof_v1_connector_proofs_exchange_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["WorkloadExchangeRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["WorkloadExchangeResponse"];
+                };
             };
             /** @description Validation Error */
             422: {

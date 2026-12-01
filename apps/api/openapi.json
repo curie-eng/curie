@@ -11623,6 +11623,132 @@
         "title": "HookWakeSecretOut",
         "type": "object"
       },
+      "HostedConnectorProofUpdate": {
+        "additionalProperties": false,
+        "properties": {
+          "admitted_agents": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Admitted Agents"
+          },
+          "proof_required": {
+            "title": "Proof Required",
+            "type": "boolean"
+          },
+          "proxy_public_key": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Proxy Public Key"
+          },
+          "rotate_proxy_key": {
+            "default": false,
+            "title": "Rotate Proxy Key",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "proof_required"
+        ],
+        "title": "HostedConnectorProofUpdate",
+        "type": "object"
+      },
+      "HostedConnectorRegistrationOut": {
+        "properties": {
+          "admitted_agents": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Admitted Agents"
+          },
+          "agent_id": {
+            "format": "uuid",
+            "title": "Agent Id",
+            "type": "string"
+          },
+          "audience": {
+            "title": "Audience",
+            "type": "string"
+          },
+          "connector": {
+            "title": "Connector",
+            "type": "string"
+          },
+          "created_at": {
+            "format": "date-time",
+            "title": "Created At",
+            "type": "string"
+          },
+          "effective_proof_required": {
+            "title": "Effective Proof Required",
+            "type": "boolean"
+          },
+          "has_proxy_public_key": {
+            "title": "Has Proxy Public Key",
+            "type": "boolean"
+          },
+          "id": {
+            "format": "uuid",
+            "title": "Id",
+            "type": "string"
+          },
+          "proof_required": {
+            "title": "Proof Required",
+            "type": "boolean"
+          },
+          "proxy_key_generation": {
+            "title": "Proxy Key Generation",
+            "type": "integer"
+          },
+          "tenant_id": {
+            "format": "uuid",
+            "title": "Tenant Id",
+            "type": "string"
+          },
+          "updated_at": {
+            "format": "date-time",
+            "title": "Updated At",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "tenant_id",
+          "agent_id",
+          "connector",
+          "audience",
+          "proof_required",
+          "effective_proof_required",
+          "proxy_key_generation",
+          "has_proxy_public_key",
+          "created_at",
+          "updated_at"
+        ],
+        "title": "HostedConnectorRegistrationOut",
+        "type": "object"
+      },
       "HttpSelectionV1": {
         "additionalProperties": false,
         "description": "@spec HTTP-AUTHORITY-CONFIG-V1-1.\n\n@spec HTTP-AUTHORITY-CONFIG-V1-3 to HTTP-AUTHORITY-CONFIG-V1-5.",
@@ -21675,6 +21801,49 @@
         "title": "WorkItemUsageRole",
         "type": "object"
       },
+      "WorkloadExchangeRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "aud": {
+            "maxLength": 256,
+            "minLength": 1,
+            "title": "Aud",
+            "type": "string"
+          },
+          "caller_token": {
+            "maxLength": 4096,
+            "minLength": 1,
+            "title": "Caller Token",
+            "type": "string"
+          },
+          "scope": {
+            "maxLength": 32,
+            "minLength": 1,
+            "title": "Scope",
+            "type": "string"
+          }
+        },
+        "required": [
+          "caller_token",
+          "scope",
+          "aud"
+        ],
+        "title": "WorkloadExchangeRequest",
+        "type": "object"
+      },
+      "WorkloadExchangeResponse": {
+        "properties": {
+          "workload_token": {
+            "title": "Workload Token",
+            "type": "string"
+          }
+        },
+        "required": [
+          "workload_token"
+        ],
+        "title": "WorkloadExchangeResponse",
+        "type": "object"
+      },
       "WorkspaceCredentialOut": {
         "description": "The workspace clone credential, plus the base a factory WorkItem froze.\n\nThe worker clones ``base_branch`` and pins ``base_commit`` (ADR 0186). Both\nare None outside the factory and on legacy WorkItems.",
         "properties": {
@@ -23898,6 +24067,149 @@
           }
         },
         "summary": "Set Agent Channel Callers",
+        "tags": [
+          "agents"
+        ]
+      }
+    },
+    "/agents/{agent_id}/connectors": {
+      "get": {
+        "description": "List this agent's persistent hosted connector registrations and proof status.",
+        "operationId": "list_agent_connectors_agents__agent_id__connectors_get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "agent_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "title": "Agent Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "x-api-key",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "X-Api-Key"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "items": {
+                    "$ref": "#/components/schemas/HostedConnectorRegistrationOut"
+                  },
+                  "title": "Response List Agent Connectors Agents  Agent Id  Connectors Get",
+                  "type": "array"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "List Agent Connectors",
+        "tags": [
+          "agents"
+        ]
+      }
+    },
+    "/agents/{agent_id}/connectors/{connector}": {
+      "put": {
+        "description": "Operator-owned connector proof configuration (ADR 0297 Run 2a).\n\nAllocates the connector's immutable UUID on first reference and preserves it\nacross updates and upgrades. When no external ``proxy_public_key`` is\nsupplied and the installation proxy identity seed is configured, derives and\npersists the registration's unique Ed25519 public key.",
+        "operationId": "configure_agent_connector_agents__agent_id__connectors__connector__put",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "agent_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "title": "Agent Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "connector",
+            "required": true,
+            "schema": {
+              "title": "Connector",
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "x-api-key",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "X-Api-Key"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/HostedConnectorProofUpdate"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HostedConnectorRegistrationOut"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Configure Agent Connector",
         "tags": [
           "agents"
         ]
@@ -29139,7 +29451,7 @@
     },
     "/agents/{agent_id}/versions/{version_id}/connectors": {
       "get": {
-        "description": "Render this version's declared connectors into Kubernetes objects.\n\nRead-only and side-effect free: the API computes the manifests and returns\nthem; the CALLER applies them with its own cluster credentials. That split\nis deliberate -- rendering is a pure function, so the API needs no cluster\naccess for it, and this service (which receives internet webhooks) keeps the\nread-only `pods: list` + `pods/log: get` RBAC it has today (ADR-0086).\n\n`release`, `namespace`, and `app_name` are supplied by the caller because\nthey are install-time facts the API does not know: the Helm release name and\nnameOverride live with whoever ran `cluster up`, not in the bundle.",
+        "description": "Render this version's declared connectors into Kubernetes objects.\n\nRead-only with respect to Kubernetes: the API computes the manifests and\nreturns them; the CALLER applies them with its own cluster credentials.\nEach hosted connector allocates one immutable UUID in Postgres so workload\nproof audiences stay stable across upgrades (ADR 0297).",
         "operationId": "read_version_connectors_agents__agent_id__versions__version_id__connectors_get",
         "parameters": [
           {
@@ -37204,6 +37516,48 @@
         "summary": "Directory Metrics",
         "tags": [
           "teams"
+        ]
+      }
+    },
+    "/v1/connector-proofs/exchange": {
+      "post": {
+        "description": "Exchange a verified caller ``cct`` for a short-lived ``curie-workload+jwt``.",
+        "operationId": "exchange_workload_proof_v1_connector_proofs_exchange_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/WorkloadExchangeRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/WorkloadExchangeResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Exchange Workload Proof",
+        "tags": [
+          "connector proofs"
         ]
       }
     },
