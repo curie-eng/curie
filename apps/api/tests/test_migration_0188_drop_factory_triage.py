@@ -499,12 +499,6 @@ def _check_values(name: str) -> set[str]:
     return set(re.findall(r"'((?:[^']|'')*)'::text", row[0]))
 
 
-def _head() -> str:
-    head = ScriptDirectory.from_config(alembic_config()).get_current_head()
-    assert head is not None
-    return head
-
-
 # --- AC3 -----------------------------------------------------------------------------
 
 
@@ -574,9 +568,14 @@ def test_upgrade_with_triage_rows_drops_the_triage_schema_and_keeps_kept_rows(
     for table in TRIAGE_TABLES:
         assert sql_rows(f"SELECT count(*) FROM curie.{table}") == [(1,)], table
 
-    command.upgrade(alembic_config(), _head())
+    config = alembic_config()
+    script = ScriptDirectory.from_config(config)
+    head = script.get_current_head()
+    assert head is not None
+    assert REVISION in {item.revision for item in script.iterate_revisions(head, BELOW)}
+    command.upgrade(config, head)
 
-    assert stamped_revision() == _head() == REVISION
+    assert stamped_revision() == head
     assert not set(TRIAGE_TABLES) & _tables()
     for table, columns in DROPPED_COLUMNS.items():
         assert not columns & column_names(table), table

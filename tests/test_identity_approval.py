@@ -235,8 +235,8 @@ def model_bodies() -> dict[str, dict[str, Any]]:
             "requested_by": None,
         },
         "ApprovalActorScopeV1": scope(actor=True),
-        "ApprovalContextV1": context_body("approval"),
-        "ResumeContextV1": context_body("resume", "approved"),
+        "ApprovalContextV1": {**context_body("approval"), "decision_actor": None},
+        "ResumeContextV1": {**context_body("resume", "approved"), "decision_actor": None},
         "ApprovalAnswerProofV1": context_body("answer"),
         "ApprovalGrantExpectationV1": grant_body(),
         "ApprovalGrantAuthorityRequestV1": {
@@ -322,15 +322,21 @@ def refused(result: Any, code: str) -> None:
 
 
 @pytest.mark.parametrize("name", MODELS)
-def test_models_require_every_declared_field_and_forbid_unknowns(name: str) -> None:
+def test_models_require_nonoptional_fields_and_forbid_unknowns(name: str) -> None:
     """@spec HTTP-APPROVAL-CONTINUITY-2 HTTP-APPROVAL-CONTINUITY-3 HTTP-APPROVAL-CONTINUITY-12."""
     model = getattr(api(), name)
     body = model_bodies()[name]
     assert set(model.model_fields) == set(body)
     value = model.model_validate(body)
     for field in body:
-        with pytest.raises(ValueError):
-            model.model_validate({k: v for k, v in body.items() if k != field})
+        incomplete = {k: v for k, v in body.items() if k != field}
+        if field == "decision_actor":
+            implicit = model.model_validate(incomplete)
+            assert implicit.decision_actor is None
+            assert implicit.model_dump(mode="json") == incomplete
+        else:
+            with pytest.raises(ValueError):
+                model.model_validate(incomplete)
     with pytest.raises(ValueError):
         model.model_validate({**body, "unknown": MARKER})
     with pytest.raises(ValueError):
