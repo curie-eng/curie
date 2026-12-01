@@ -358,6 +358,7 @@ _HTTP_OPERATIONS = [
     "/agents/{agent_id}/channels/callers",
     "/agents/{agent_id}/connectors",
     "/agents/{agent_id}/connectors/{connector}",
+    "/agents/{agent_id}/connectors/{connector}/proxy-key",
     "/agents/{agent_id}/cost",
     "/agents/{agent_id}/hook-secret",
     "/agents/{agent_id}/kill",

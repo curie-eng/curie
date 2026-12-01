@@ -585,12 +585,6 @@ class Settings(BaseSettings):
     connector_proof_ca_configmap_key: str = Field(
         default="ca.crt", validation_alias="CURIE_CONNECTOR_PROOF_CA_CONFIGMAP_KEY"
     )
-    # Installation-provisioned seed file used to derive unique per-connector
-    # Ed25519 proxy identities via HKDF-SHA256; never shared with workload or
-    # approval signing keysets.
-    connector_proxy_identity_seed_file: str = Field(
-        default="", validation_alias="CURIE_CONNECTOR_PROXY_IDENTITY_SEED_FILE"
-    )
     # Cluster-wide operator toggle enforcing workload proof on hosted connectors.
     connector_proof_required: bool = Field(
         default=False, validation_alias="CURIE_CONNECTOR_PROOF_REQUIRED"

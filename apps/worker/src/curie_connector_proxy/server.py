@@ -472,6 +472,19 @@ def refusal_body(refusal: str) -> dict[str, object]:
     }
 
 
+_PROOF_HEADER_CANONICAL = frozenset(
+    {proof.WORKLOAD_HEADER.lower(), proof.APPROVAL_HEADER.lower()}
+)
+
+
+def _canonical_header_name(name: str) -> str:
+    return name.lower().replace("_", "-")
+
+
+def _is_proof_header(name: str) -> bool:
+    return _canonical_header_name(name) in _PROOF_HEADER_CANONICAL
+
+
 def _forwardable(headers: CIMultiDictProxy[str]) -> CIMultiDict[str]:
     # RFC 9110 7.6.1 lets a `Connection` header name additional hop-by-hop
     # headers, but `Host` is never one of them: a caller naming it there must
@@ -484,7 +497,9 @@ def _forwardable(headers: CIMultiDictProxy[str]) -> CIMultiDict[str]:
     return CIMultiDict(
         (key, value)
         for key, value in headers.items()
-        if key.lower() not in _NOT_FORWARDED and key.lower() not in named
+        if key.lower() not in _NOT_FORWARDED
+        and key.lower() not in named
+        and not _is_proof_header(key)
     )
 
 
@@ -501,11 +516,22 @@ def proof_refusal_body(code: str) -> dict[str, object]:
 
 
 def _has_ambiguous_proof_headers(headers: CIMultiDictProxy[str]) -> bool:
-    """True when an inbound proof header is repeated or comma-joined (ADR 0297)."""
+    """True when an inbound proof header is repeated or comma-joined (ADR 0297).
 
-    for name in (proof.WORKLOAD_HEADER, proof.APPROVAL_HEADER):
-        values = headers.getall(name, [])
-        if len(values) > 1 or any("," in value for value in values):
+    Matches both hyphenated and underscore spellings (e.g. ``X-Curie-Workload``
+    and ``X_Curie_Workload``) so CGI/WSGI-normalized variants cannot bypass
+    ambiguity checks or smuggle a second value.
+    """
+
+    counts: dict[str, int] = {}
+    for key, value in headers.items():
+        if not _is_proof_header(key):
+            continue
+        if "," in value:
+            return True
+        canonical = _canonical_header_name(key)
+        counts[canonical] = counts.get(canonical, 0) + 1
+        if counts[canonical] > 1:
             return True
     return False
 

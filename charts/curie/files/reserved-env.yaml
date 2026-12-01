@@ -152,7 +152,6 @@ api:
   CURIE_CONNECTOR_PROOF_CA_CONFIGMAP_NAME: api.connectorProofTls.caConfigMapName
   CURIE_CONNECTOR_PROOF_JWKS_ORIGIN: api.connectorProofTls.port
   CURIE_CONNECTOR_PROOF_REQUIRED: connectorProofRequired
-  CURIE_CONNECTOR_PROXY_IDENTITY_SEED_FILE: api.connectorProxyIdentity
   CURIE_CONNECTOR_PROXY_IMAGE: worker.image
   CURIE_CONNECTOR_PROXY_IMAGE_PULL_POLICY: worker.image.pullPolicy
   CURIE_CONNECTOR_PROXY_IMAGE_PULL_SECRETS: worker.imagePullSecrets

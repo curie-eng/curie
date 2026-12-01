@@ -10,10 +10,6 @@
 {{- fail "api.connectorProofKeys requires separate Secrets for workload and approval" }}
 {{- end }}
 {{- $connectorProofTls := include "curie.connectorProofTlsRef" . | fromJson }}
-{{- $connectorProxyIdentity := include "curie.connectorProxyIdentityRef" . | fromJson }}
-{{- if or (eq $connectorProxyIdentity.name $workloadProofRef.name) (eq $connectorProxyIdentity.name $approvalProofRef.name) }}
-{{- fail "api.connectorProxyIdentity must use a distinct Secret from api.connectorProofKeys" }}
-{{- end }}
 {{- $connectorProofRefs := dict "workload" $workloadProofRef "approval" $approvalProofRef }}
 {{- $checksumExtraEnv := include "curie.extraEnv" (dict "root" . "workload" "api" "env" .Values.api.extraEnv "additionalReserved" (merge (dict "FORWARDED_ALLOW_IPS" "socket peer identity" "S3_REGION" "rustfs.region") (include "curie.slack.reservedEnv" (dict "root" . "workload" "api") | fromJson))) -}}
 {{- $checksumRefs := list
@@ -363,8 +359,6 @@ spec:
               value: {{ $connectorProofTls.caConfigMapName | quote }}
             - name: CURIE_CONNECTOR_PROOF_CA_CONFIGMAP_KEY
               value: {{ $connectorProofTls.caConfigMapKey | quote }}
-            - name: CURIE_CONNECTOR_PROXY_IDENTITY_SEED_FILE
-              value: "/var/run/curie/connector-proxy-identity/seed"
             - name: CURIE_CONNECTOR_PROOF_REQUIRED
               value: {{ include "curie.connectorProofRequired" . | quote }}
             {{- $e2e := .Values.e2eConnector }}
@@ -623,9 +617,6 @@ spec:
             - name: api-connector-proof-tls
               mountPath: /var/run/curie/api-tls
               readOnly: true
-            - name: connector-proxy-identity
-              mountPath: /var/run/curie/connector-proxy-identity
-              readOnly: true
             {{- include "curie.channelGateway.clientMount" . | nindent 12 }}
             {{- include "curie.codeHostTrust.volumeMount" . | nindent 12 }}
             {{- include "curie.factory.credentialMount" . | nindent 12 }}
@@ -653,13 +644,6 @@ spec:
                 path: tls.crt
               - key: tls.key
                 path: tls.key
-        - name: connector-proxy-identity
-          secret:
-            secretName: {{ $connectorProxyIdentity.name | quote }}
-            defaultMode: 0440
-            items:
-              - key: {{ $connectorProxyIdentity.key | quote }}
-                path: seed
         {{- include "curie.channelGateway.clientVolume" . | nindent 8 }}
         {{- include "curie.codeHostTrust.volume" . | nindent 8 }}
         {{- include "curie.factory.credentialVolume" . | nindent 8 }}

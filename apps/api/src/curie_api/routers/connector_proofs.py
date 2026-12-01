@@ -10,6 +10,7 @@ from typing import Annotated
 from curie_connector_auth import ProofRefused
 from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
 
+from ..__main__ import TLS_LISTENER_SCOPE_KEY
 from ..config import Settings, get_settings
 from ..connector_proofs import (
     PROXY_AUTH_HEADER,
@@ -43,11 +44,21 @@ class _AuthenticatedProxy:
 async def _authenticate_connector_proxy(
     request: Request, session: SessionDep
 ) -> _AuthenticatedProxy:
-    """Authenticate ``X-Curie-Connector-Proxy-Auth`` before body parsing.
+    """Authenticate ``X-Curie-Connector-Proxy-Auth`` over HTTPS before body parsing.
 
-    Returns 401 on missing, repeated, comma-joined, expired, wrong-audience,
-    wrong-role or unverified proxy assertions, never accepting ``X-API-Key``.
+    Refuses cleartext HTTP requests with 403 ``https_required``, and returns 401
+    on missing, repeated, comma-joined, expired, wrong-audience, wrong-role or
+    unverified proxy assertions, never accepting ``X-API-Key``.
     """
+    tls_listener = request.scope.get(TLS_LISTENER_SCOPE_KEY)
+    if tls_listener is False or (
+        tls_listener is None and request.scope.get("scheme") != "https"
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="https_required",
+            headers={"Cache-Control": "no-store"},
+        )
     headers = request.headers.getlist(PROXY_AUTH_HEADER)
     if len(headers) != 1 or not headers[0] or "," in headers[0]:
         raise HTTPException(

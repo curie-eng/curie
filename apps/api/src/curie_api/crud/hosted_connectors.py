@@ -112,6 +112,52 @@ async def set_connector_proof_config(
     return row
 
 
+class ProxyKeyConflictError(ValueError):
+    """Raised when registering a proxy public key conflicts with the row's generation or key."""
+
+
+async def register_proxy_public_key(
+    session: AsyncSession,
+    *,
+    agent_id: uuid.UUID,
+    connector: str,
+    key_generation: int,
+    proxy_public_key: str,
+) -> HostedConnectorRegistration | None:
+    """Persist ONLY the public half of a connector proxy keypair for its current generation.
+
+    Idempotent when the same ``(key_generation, proxy_public_key)`` is registered
+    again; fails closed on stale generation or conflicting key for the same
+    generation so rotation is always explicit via ``rotate_proxy_key``.
+    """
+    row: HostedConnectorRegistration | None = await session.scalar(
+        select(HostedConnectorRegistration)
+        .where(
+            HostedConnectorRegistration.agent_id == agent_id,
+            HostedConnectorRegistration.connector == connector,
+        )
+        .with_for_update()
+    )
+    if row is None:
+        return None
+    if row.proxy_key_generation != key_generation:
+        raise ProxyKeyConflictError(
+            f"proxy key generation mismatch: expected {row.proxy_key_generation}, "
+            f"got {key_generation}"
+        )
+    if row.proxy_public_key is not None:
+        if row.proxy_public_key == proxy_public_key:
+            return row
+        raise ProxyKeyConflictError(
+            "a different proxy_public_key is already registered for this generation; "
+            "call rotate_proxy_key before registering a replacement key"
+        )
+    row.proxy_public_key = proxy_public_key
+    await session.commit()
+    await session.refresh(row)
+    return row
+
+
 async def sync_registration_render_state(
     session: AsyncSession,
     row: HostedConnectorRegistration,

@@ -1485,6 +1485,13 @@ def test_a_channel_token_is_refused_on_every_other_router(
         # sweep and requires its independently scoped browser proof.
         assert resp.status_code == 400, resp.text
         assert resp.json()["detail"] == "invalid or expired account connection"
+    elif (method, path) == ("POST", "/v1/connector-proofs/exchange"):
+        # Served on the internal HTTPS listener only; plain HTTP refuses before
+        # auth, and HTTPS still refuses a channel token with 401.
+        assert resp.status_code == 403, resp.text
+        assert resp.json()["detail"] == "https_required"
+        https_resp = channels_client.request(method, f"https://testserver{concrete}", **kwargs)
+        assert https_resp.status_code == 401, https_resp.text
     else:
         assert resp.status_code == 401, resp.text
 

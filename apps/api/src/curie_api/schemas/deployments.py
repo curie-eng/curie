@@ -6,6 +6,7 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from ..models import Environment
 from .common import validate_optional_commit_sha
+from .connectors import ConnectorProxyIdentitySpec
 
 
 class ResolveTargetRequest(BaseModel):
@@ -124,6 +125,10 @@ class ConnectorManifests(BaseModel):
     # plugin.json triggers as stored. Missing, null, and non-list values are
     # an empty list. Entries are not validated or rewritten.
     triggers: list[dict[str, Any]] = Field(default_factory=list)
+    # Public metadata for hosted connectors requiring ADR 0297 workload proof.
+    # Appliers generate each connector's Ed25519 keypair locally where its
+    # Secret is created and register only the public key back to the API.
+    proxy_identities: list[ConnectorProxyIdentitySpec] = Field(default_factory=list)
 
 
 class DeploymentCreate(BaseModel):

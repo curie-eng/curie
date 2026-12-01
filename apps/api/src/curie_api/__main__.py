@@ -8,11 +8,52 @@ import contextlib
 import signal
 import ssl
 from collections.abc import Iterator
+from typing import Any
 
 import uvicorn
 from fastapi import FastAPI
+from starlette.types import ASGIApp, Receive, Scope, Send
 
 from .config import get_settings
+
+TLS_LISTENER_SCOPE_KEY = "curie.connector_proof_tls_listener"
+_EXCHANGE_PATH = "/v1/connector-proofs/exchange"
+_HTTPS_REQUIRED_BODY = b'{"detail":"https_required"}'
+
+
+class _ListenerApp:
+    """Tag each HTTP request with whether it arrived on the internal TLS listener.
+
+    The plain HTTP listener refuses ``/v1/connector-proofs/exchange`` at the
+    ASGI boundary before routing or header inspection so spoofed forwarding
+    headers can never reach the workload proof exchange over cleartext HTTP.
+    """
+
+    def __init__(self, app: ASGIApp, *, is_tls: bool) -> None:
+        self._app = app
+        self._is_tls = is_tls
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http":
+            await self._app(scope, receive, send)
+            return
+        if not self._is_tls and str(scope.get("path", "")).rstrip("/") == _EXCHANGE_PATH:
+            await send(
+                {
+                    "type": "http.response.start",
+                    "status": 403,
+                    "headers": [
+                        (b"content-type", b"application/json"),
+                        (b"cache-control", b"no-store"),
+                        (b"content-length", str(len(_HTTPS_REQUIRED_BODY)).encode("ascii")),
+                    ],
+                }
+            )
+            await send({"type": "http.response.body", "body": _HTTPS_REQUIRED_BODY})
+            return
+        tagged: dict[str, Any] = dict(scope)
+        tagged[TLS_LISTENER_SCOPE_KEY] = self._is_tls
+        await self._app(tagged, receive, send)
 
 
 class _NoSignalServer(uvicorn.Server):
@@ -24,7 +65,7 @@ class _NoSignalServer(uvicorn.Server):
 
 
 def _tls_server_config(
-    app: FastAPI,
+    app: ASGIApp,
     *,
     host: str,
     tls_port: int,
@@ -32,7 +73,7 @@ def _tls_server_config(
     tls_keyfile: str,
 ) -> uvicorn.Config:
     return uvicorn.Config(
-        app,
+        _ListenerApp(app, is_tls=True),
         host=host,
         port=tls_port,
         ssl_certfile=tls_certfile,
@@ -57,7 +98,13 @@ async def serve_dual(
     """Serve HTTP (owning FastAPI lifespan) and internal HTTPS on one event loop."""
 
     http_server = _NoSignalServer(
-        uvicorn.Config(app, host=host, port=port, log_config=None, lifespan="on")
+        uvicorn.Config(
+            _ListenerApp(app, is_tls=False),
+            host=host,
+            port=port,
+            log_config=None,
+            lifespan="on",
+        )
     )
     https_server = _NoSignalServer(
         _tls_server_config(
@@ -155,8 +202,15 @@ def main() -> None:
         )
         return
     # Preserve the shared service logging handlers instead of Uvicorn's defaults.
+    from .main import app
+
     server = uvicorn.Server(
-        uvicorn.Config("curie_api.main:app", host=args.host, port=args.port, log_config=None)
+        uvicorn.Config(
+            _ListenerApp(app, is_tls=False),
+            host=args.host,
+            port=args.port,
+            log_config=None,
+        )
     )
     server.run()
 

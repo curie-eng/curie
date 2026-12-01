@@ -1472,12 +1472,6 @@ api:
     existingSecret: ""
     caConfigMapName: ""
     caConfigMapKey: ca.crt
-  # Dedicated installation-provisioned seed used to derive per-connector
-  # Ed25519 proxy identities via HKDF-SHA256. Must stay distinct from
-  # `api.connectorProofKeys`.
-  connectorProxyIdentity:
-    existingSecret: ""
-    existingSecretKey: seed
   # Runner sandbox egress to an external API endpoint (#2317, #2367). Rail 1
   # is fail-closed. The in-chart runner-allow-api policy selects this
   # release's api pod, so it does not cover a host the runner actually dials.

@@ -64,7 +64,6 @@ CONNECTOR_PROOF_SECRETS = {
 CONNECTOR_PROOF_TLS_DOCS = {
     ("Secret", "acme-curie-api-connector-proof-tls"): {"ca.crt", "tls.crt", "tls.key"},
     ("ConfigMap", "acme-curie-connector-proof-ca"): {"ca.crt"},
-    ("Secret", "acme-curie-connector-proxy-identity"): {"seed"},
 }
 PLAIN = {"dispatcher": {"slack": {"appToken": "xapp-example", "botToken": "xoxb-example"}}}
 

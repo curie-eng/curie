@@ -3,12 +3,11 @@
 from __future__ import annotations
 
 import base64
-import json
 from typing import Any
 
 import pytest
 from plugin_format import connector_render as r
-from plugin_format.connectors import ConnectorScratch, ConnectorSpec
+from plugin_format.connectors import ConnectorScratch, ConnectorSpec, validate_connectors
 
 _CALLER_PUBLIC = base64.b64encode(bytes(range(32))).decode("ascii")
 _PROXY_IMAGE = "ghcr.io/curie-eng/curie-worker:0.1.0"
@@ -17,9 +16,11 @@ _TENANT = "22222222-2222-4222-8222-222222222222"
 _CONNECTOR_ID = "33333333-3333-4333-8333-333333333333"
 _AUDIENCE = f"urn:curie:connector:{_TENANT}:{_CONNECTOR_ID}"
 _JWKS_ORIGIN = "https://curie-api.curie.svc.cluster.local:8443"
-_PROXY_IDENTITY_JSON = json.dumps({"version": 1, "audience": _AUDIENCE})
 
-_HOSTED = ConnectorSpec(image="ghcr.io/example/connector:1.0.0", port=8000)
+_HOSTED = ConnectorSpec(
+    image="ghcr.io/example/connector:1.0.0", port=8000, workload_proof_verification=True
+)
+_HOSTED_NO_CAPABILITY = ConnectorSpec(image="ghcr.io/example/connector:1.0.0", port=8000)
 
 
 def _proxy() -> r.ConnectorProxy:
@@ -34,7 +35,7 @@ def _proof(**overrides: Any) -> Any:
         "ca_configmap_name": "curie-connector-proof-ca",
         "ca_configmap_key": "ca.crt",
         "proxy_identity_secret_name": "curie-acme-mcp-billing-proxy-identity",
-        "proxy_identity_json": _PROXY_IDENTITY_JSON,
+        "proxy_key_generation": 1,
     }
     fields.update(overrides)
     return r.ConnectorProof(**fields)
@@ -71,7 +72,7 @@ def test_render_without_proof_is_unchanged() -> None:
 
 
 def test_render_with_proof_configures_both_receiver_and_proxy_with_isolated_identity() -> None:
-    proof = _proof()
+    proof = _proof(proxy_key_generation=2)
     objects = r.render(
         release="curie",
         agent="acme",
@@ -84,20 +85,18 @@ def test_render_with_proof_configures_both_receiver_and_proxy_with_isolated_iden
         proof=proof,
     )
     kinds = [obj["kind"] for obj in objects]
+    # No Secret carrying private key material is rendered by the platform renderer.
     assert kinds == [
         "Service",
         "Service",
         "Deployment",
         "NetworkPolicy",
         "NetworkPolicy",
-        "Secret",
     ]
     deployment = next(obj for obj in objects if obj["kind"] == "Deployment")
-    secret = next(obj for obj in objects if obj["kind"] == "Secret")
-    assert secret["metadata"]["name"] == proof.proxy_identity_secret_name
-    assert secret["type"] == "Opaque"
-    assert secret["stringData"] == {"identity.json": _PROXY_IDENTITY_JSON}
-    assert secret["metadata"]["labels"]["app.kubernetes.io/component"] == "mcp-connector"
+    assert deployment["spec"]["template"]["metadata"]["annotations"] == {
+        r.PROXY_KEY_GENERATION_ANNOTATION: "2"
+    }
 
     pod = deployment["spec"]["template"]["spec"]
     assert pod["securityContext"]["fsGroup"] == 65532
@@ -180,10 +179,12 @@ def test_render_with_proof_configures_both_receiver_and_proxy_with_isolated_iden
         ("ca_configmap_name", "INVALID_NAME"),
         ("ca_configmap_key", "sub/ca.crt"),
         ("proxy_identity_secret_name", "INVALID_SECRET"),
-        ("proxy_identity_json", ""),
+        ("proxy_key_generation", 0),
+        ("proxy_key_generation", -1),
+        ("proxy_key_generation", True),
     ],
 )
-def test_connector_proof_rejects_malformed_config(field: str, value: str) -> None:
+def test_connector_proof_rejects_malformed_config(field: str, value: Any) -> None:
     with pytest.raises(ValueError):
         _proof(**{field: value})
 
@@ -203,6 +204,32 @@ def test_render_fails_closed_when_proof_cannot_be_enforced() -> None:
             proof=proof,
         )
 
+    # Receiver that does not declare workload_proof_verification: true is refused in both
+    # render() and direct render_deployment() calls.
+    with pytest.raises(ValueError, match="connector_proof_receiver_unsupported"):
+        r.render(
+            release="curie",
+            agent="acme",
+            namespace="curie",
+            app_name="curie",
+            connector="billing",
+            spec=_HOSTED_NO_CAPABILITY,
+            secret_name="curie-acme-connector-secrets",
+            proxy=_proxy(),
+            proof=proof,
+        )
+    with pytest.raises(ValueError, match="connector_proof_receiver_unsupported"):
+        r.render_deployment(
+            release="curie",
+            agent="acme",
+            namespace="curie",
+            connector="billing",
+            spec=_HOSTED_NO_CAPABILITY,
+            secret_name="curie-acme-connector-secrets",
+            proxy=_proxy(),
+            proof=proof,
+        )
+
     remote = ConnectorSpec(url="https://remote.example.com/mcp")
     with pytest.raises(ValueError, match="proof_required_requires_hosted_connector"):
         r.render(
@@ -218,27 +245,81 @@ def test_render_fails_closed_when_proof_cannot_be_enforced() -> None:
         )
 
 
+def test_validate_connectors_checks_workload_proof_verification_capability() -> None:
+    parsed, errors = validate_connectors(
+        {
+            "connectors": {
+                "billing": {
+                    "image": "ghcr.io/example/connector:1.0.0",
+                    "workload_proof_verification": True,
+                }
+            }
+        }
+    )
+    assert errors == []
+    assert parsed is not None
+    assert parsed.connectors["billing"].workload_proof_verification is True
+
+    parsed_default, errors_default = validate_connectors(
+        {"connectors": {"billing": {"image": "ghcr.io/example/connector:1.0.0"}}}
+    )
+    assert errors_default == []
+    assert parsed_default is not None
+    assert parsed_default.connectors["billing"].workload_proof_verification is False
+
+    _, remote_errors = validate_connectors(
+        {
+            "connectors": {
+                "ext": {
+                    "url": "https://remote.example.com/mcp",
+                    "workload_proof_verification": True,
+                }
+            }
+        }
+    )
+    assert any(
+        code == "connectors.remote_has_workload_proof_verification" for code, _ in remote_errors
+    )
+
+    _, non_bool_errors = validate_connectors(
+        {
+            "connectors": {
+                "billing": {
+                    "image": "ghcr.io/example/connector:1.0.0",
+                    "workload_proof_verification": "true",
+                }
+            }
+        }
+    )
+    assert any(code == "connectors.invalid" for code, _ in non_bool_errors)
+
+
 @pytest.mark.parametrize(
     "spec",
     [
         ConnectorSpec(
             image="ghcr.io/example/connector:1.0.0",
+            workload_proof_verification=True,
             env={"CURIE_CONNECTOR_PROOF_REQUIRED": "false"},
         ),
         ConnectorSpec(
             image="ghcr.io/example/connector:1.0.0",
+            workload_proof_verification=True,
             secrets=["CURIE_CONNECTOR_PROOF_AUDIENCE"],
         ),
         ConnectorSpec(
             image="ghcr.io/example/connector:1.0.0",
+            workload_proof_verification=True,
             config=["CURIE_CONNECTOR_PROOF_ISSUER"],
         ),
         ConnectorSpec(
             image="ghcr.io/example/connector:1.0.0",
+            workload_proof_verification=True,
             secret_files={"CA": "/var/run/curie/connector-proof-ca/ca.crt"},
         ),
         ConnectorSpec(
             image="ghcr.io/example/connector:1.0.0",
+            workload_proof_verification=True,
             scratch=ConnectorScratch(path="/var/run/curie/connector-proof-ca", size_limit="10Mi"),
         ),
     ],

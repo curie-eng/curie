@@ -241,6 +241,7 @@ CONNECTOR_PROXY_IDENTITY_MOUNT_DIR = "/var/run/curie/connector-proxy-identity"
 CONNECTOR_PROXY_IDENTITY_MOUNT_PATH = f"{CONNECTOR_PROXY_IDENTITY_MOUNT_DIR}/identity.json"
 CONNECTOR_PROOF_EXCHANGE_PATH = "/v1/connector-proofs/exchange"
 CONNECTOR_PROOF_ENV_PREFIX = "CURIE_CONNECTOR_PROOF_"
+PROXY_KEY_GENERATION_ANNOTATION = "curie.dev/proxy-key-generation"
 _PROXY_IDENTITY_SUFFIX = "-proxy-identity"
 _CONFIGMAP_KEY = re.compile(r"^[A-Za-z0-9._-]+$")
 
@@ -292,7 +293,12 @@ def proxy_identity_secret_name(release: str, agent: str, connector: str) -> str:
 
 @dataclass(frozen=True)
 class ConnectorProof:
-    """Operator workload proof settings rendered to proxy and receiver (ADR 0297)."""
+    """Operator workload proof settings rendered to proxy and receiver (ADR 0297).
+
+    Carries only public routing and Secret-reference metadata; the per-connector
+    proxy private key is generated where its Secret is created and never passes
+    through this renderer or any API response.
+    """
 
     issuer: str
     audience: str
@@ -300,7 +306,7 @@ class ConnectorProof:
     ca_configmap_name: str
     ca_configmap_key: str
     proxy_identity_secret_name: str
-    proxy_identity_json: str
+    proxy_key_generation: int = 1
 
     def __post_init__(self) -> None:
         if not _is_valid_issuer_urn(self.issuer):
@@ -315,8 +321,8 @@ class ConnectorProof:
             raise ValueError("connector proof CA ConfigMap key is invalid")
         if not is_secret_name(self.proxy_identity_secret_name):
             raise ValueError("connector proxy identity Secret name is invalid")
-        if not self.proxy_identity_json.strip():
-            raise ValueError("connector proxy identity document is empty")
+        if type(self.proxy_key_generation) is not int or self.proxy_key_generation < 1:
+            raise ValueError("connector proxy key generation must be a positive integer")
 
     @property
     def normalized_origin(self) -> str:
@@ -325,26 +331,6 @@ class ConnectorProof:
     @property
     def exchange_url(self) -> str:
         return f"{self.normalized_origin}{CONNECTOR_PROOF_EXCHANGE_PATH}"
-
-
-def render_proxy_identity_secret(
-    release: str,
-    agent: str,
-    connector: str,
-    proof: ConnectorProof,
-) -> dict[str, Any]:
-    """Per-connector Secret mounted only into the caller-proxy container."""
-
-    return {
-        "apiVersion": "v1",
-        "kind": "Secret",
-        "type": "Opaque",
-        "metadata": {
-            "name": proof.proxy_identity_secret_name,
-            "labels": _labels(release, agent, connector),
-        },
-        "stringData": {"identity.json": proof.proxy_identity_json},
-    }
 
 
 def caller_proxy_port(spec: ConnectorSpec) -> int:
@@ -712,6 +698,12 @@ def render_deployment(
                 "hosted_connector_requires_caller_key: proof-required hosted connector "
                 "requires a caller proxy"
             )
+        if not spec.workload_proof_verification:
+            raise ValueError(
+                f"connector_proof_receiver_unsupported: connector {connector!r} must declare "
+                "workload_proof_verification: true in connectors.yaml before proof_required "
+                "can be enabled"
+            )
         _check_proof_bundle_conflicts(connector, spec)
     name = object_name(release, agent, connector)
     subs = substitutions(release, agent, connector, namespace, spec.port)
@@ -867,7 +859,18 @@ def render_deployment(
             "replicas": 1,
             "selector": {"matchLabels": _labels(release, agent, connector)},
             "template": {
-                "metadata": {"labels": _labels(release, agent, connector)},
+                "metadata": {
+                    "labels": _labels(release, agent, connector),
+                    **(
+                        {
+                            "annotations": {
+                                PROXY_KEY_GENERATION_ANNOTATION: str(proof.proxy_key_generation)
+                            }
+                        }
+                        if proof is not None
+                        else {}
+                    ),
+                },
                 "spec": {
                     # Hardened by construction. The author never writes this, so
                     # the author cannot omit it.
@@ -1290,6 +1293,12 @@ def render(
         raise ValueError(
             "hosted_connector_requires_caller_key: a hosted connector needs a caller public key"
         )
+    if proof is not None and not spec.workload_proof_verification:
+        raise ValueError(
+            f"connector_proof_receiver_unsupported: connector {connector!r} must declare "
+            "workload_proof_verification: true in connectors.yaml before proof_required "
+            "can be enabled"
+        )
     return [
         render_service(release, agent, connector, spec, proxy),
         *([render_direct_service(release, agent, connector, spec)] if proxy is not None else []),
@@ -1308,11 +1317,6 @@ def render(
         ),
         render_networkpolicy(release, agent, app_name, connector, spec, proxy),
         render_ingress_networkpolicy(release, agent, app_name, connector, spec, proxy),
-        *(
-            [render_proxy_identity_secret(release, agent, connector, proof)]
-            if proof is not None
-            else []
-        ),
     ]
 
 

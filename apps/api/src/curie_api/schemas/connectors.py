@@ -52,6 +52,41 @@ class HostedConnectorProofUpdate(BaseModel):
         return value
 
 
+class ConnectorProxyKeyRegister(BaseModel):
+    """Register ONLY the public half of a connector proxy's Ed25519 identity."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    key_generation: int = Field(ge=1)
+    proxy_public_key: str
+
+    @field_validator("proxy_public_key")
+    @classmethod
+    def _check_proxy_public_key(cls, value: str) -> str:
+        validate_proxy_public_key(value)
+        return value
+
+
+class ConnectorProxyIdentitySpec(BaseModel):
+    """Public metadata an applier uses to generate a per-connector proxy keypair.
+
+    Carries zero private key material. The applier generates an Ed25519 keypair
+    locally, writes the Secret directly to Kubernetes, and registers only the
+    public key via ``PUT /agents/{agent_id}/connectors/{connector}/proxy-key``.
+    """
+
+    connector: str
+    registration_id: uuid.UUID
+    tenant_id: uuid.UUID
+    audience: str
+    issuer: str
+    exchange_audience: str
+    secret_name: str
+    labels: dict[str, str] = Field(default_factory=dict)
+    key_generation: int = Field(ge=1)
+    registered_public_key: str | None = None
+
+
 class WorkloadExchangeRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 

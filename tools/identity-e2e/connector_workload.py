@@ -156,6 +156,7 @@ def _build_bundle_tar_gz(fixture_image: str) -> bytes:
         f"  {CONNECTOR_NAME}:\n"
         f"    image: {json.dumps(fixture_image)}\n"
         "    port: 8000\n"
+        "    workload_proof_verification: true\n"
         '    args: ["python3", "/app/connector_workload_fixture.py"]\n'
     ).encode()
     buf = io.BytesIO()

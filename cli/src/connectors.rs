@@ -2830,7 +2830,7 @@ pub async fn sync_deployed_version(
             &app_name,
         )
         .await?;
-    let prepared = prepare(
+    let mut prepared = prepare(
         &rendered.manifests,
         &rendered.mcp_entries,
         &rendered.owned_secret_name,
@@ -2840,6 +2840,13 @@ pub async fn sync_deployed_version(
         secret_overrides,
     )?
     .bind_target(target)?;
+    // Preserve per-connector proxy identity Secrets created by the in-cluster
+    // reconciler so CLI pruning never removes an active connector's local key.
+    for proxy_id in &rendered.proxy_identities {
+        if !prepared.keep.contains(&proxy_id.secret_name) {
+            prepared.keep.push(proxy_id.secret_name.clone());
+        }
+    }
     let synced = sync(prepared).await?;
     report_connector_sync(&synced);
     Ok(())

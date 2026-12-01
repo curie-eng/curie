@@ -15,18 +15,11 @@ from typing import Any
 from uuid import NAMESPACE_URL, UUID, uuid4, uuid5
 
 from cryptography.exceptions import InvalidSignature, UnsupportedAlgorithm
-from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.asymmetric.ed25519 import (
     Ed25519PrivateKey,
     Ed25519PublicKey,
 )
-from cryptography.hazmat.primitives.kdf.hkdf import HKDF
-from cryptography.hazmat.primitives.serialization import (
-    Encoding,
-    NoEncryption,
-    PrivateFormat,
-    load_pem_private_key,
-)
+from cryptography.hazmat.primitives.serialization import load_pem_private_key
 from curie_connector_auth import ProofRefused
 from curie_connector_auth._json import decode_object
 from curie_connector_auth._wire import (
@@ -51,7 +44,6 @@ PROXY_AUTH_HEADER = "X-Curie-Connector-Proxy-Auth"
 PROXY_AUTH_TYP = "curie-connector-proxy-auth+jwt"
 PROXY_AUTH_MAX_LIFETIME_S = 60
 PROXY_AUTH_CLOCK_SKEW_S = 30
-_PROXY_IDENTITY_HKDF_SALT = b"curie-connector-proxy-identity-v1"
 _MAX_CALLER_TOKEN_CHARS = 4096
 _UUID_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
 _CALLER_CLAIMS = frozenset({"agent", "exp"})
@@ -121,42 +113,6 @@ def exchange_audience(issuer: str) -> str:
     return f"{issuer}:connector-proof-exchange"
 
 
-def load_proxy_identity_seed(path_str: str) -> bytes:
-    """Read the installation-provisioned base64 seed file (>= 32 bytes)."""
-    cleaned = path_str.strip()
-    if not cleaned:
-        raise ValueError("CURIE_CONNECTOR_PROXY_IDENTITY_SEED_FILE is not configured")
-    path = Path(cleaned)
-    if not path.is_absolute():
-        raise ValueError("CURIE_CONNECTOR_PROXY_IDENTITY_SEED_FILE must be an absolute path")
-    try:
-        raw_text = path.read_text(encoding="ascii").strip()
-        decoded = base64.b64decode(raw_text, validate=True)
-    except (OSError, UnicodeDecodeError, binascii.Error, ValueError):
-        raise ValueError("connector proxy identity seed file is unreadable or invalid") from None
-    if len(decoded) < 32:
-        raise ValueError("connector proxy identity seed must decode to at least 32 bytes")
-    return decoded
-
-
-def derive_proxy_keypair(
-    seed: bytes, *, tenant_id: UUID, connector_id: UUID, generation: int
-) -> tuple[Ed25519PrivateKey, str]:
-    """Derive a unique per-connector Ed25519 keypair via HKDF-SHA256."""
-    if generation < 1:
-        raise ValueError("proxy key generation must be >= 1")
-    info = f"{tenant_id}:{connector_id}:{generation}".encode("ascii")
-    derived = HKDF(
-        algorithm=hashes.SHA256(),
-        length=32,
-        salt=_PROXY_IDENTITY_HKDF_SALT,
-        info=info,
-    ).derive(seed)
-    signing_key = Ed25519PrivateKey.from_private_bytes(derived)
-    public_b64 = b64encode(signing_key.public_key().public_bytes_raw())
-    return signing_key, public_b64
-
-
 def validate_proxy_public_key(encoded: str) -> Ed25519PublicKey:
     """Decode and validate an unpadded base64url 32-byte raw Ed25519 public key."""
     if not isinstance(encoded, str) or not encoded:
@@ -166,32 +122,6 @@ def validate_proxy_public_key(encoded: str) -> Ed25519PublicKey:
         return Ed25519PublicKey.from_public_bytes(raw)
     except ValueError:
         raise ValueError("invalid Ed25519 proxy public key") from None
-
-
-def proxy_identity_json(
-    *,
-    issuer: str,
-    tenant_id: UUID,
-    connector_id: UUID,
-    signing_key: Ed25519PrivateKey,
-) -> str:
-    """Render the v1 proxy identity Secret JSON consumed by ``curie_connector_proxy.proof``."""
-    aud = connector_audience(tenant_id, connector_id)
-    jwk = public_jwk(signing_key.public_key())
-    pem = signing_key.private_bytes(Encoding.PEM, PrivateFormat.PKCS8, NoEncryption()).decode(
-        "ascii"
-    )
-    document = {
-        "version": 1,
-        "connector_id": str(connector_id),
-        "tenant_id": str(tenant_id),
-        "audience": aud,
-        "issuer": issuer,
-        "exchange_audience": exchange_audience(issuer),
-        "kid": jwk["kid"],
-        "private_key_pem": pem,
-    }
-    return json.dumps(document, separators=(",", ":"), sort_keys=True)
 
 
 def _canonical_uuid(value: object) -> UUID:

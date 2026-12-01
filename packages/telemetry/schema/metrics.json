@@ -1376,6 +1376,7 @@
           "/agents/{agent_id}/channels/callers",
           "/agents/{agent_id}/connectors",
           "/agents/{agent_id}/connectors/{connector}",
+          "/agents/{agent_id}/connectors/{connector}/proxy-key",
           "/agents/{agent_id}/cost",
           "/agents/{agent_id}/hook-secret",
           "/agents/{agent_id}/kill",
@@ -1638,7 +1639,7 @@
           "5xx"
         ]
       },
-      "cardinality_bound": 10480
+      "cardinality_bound": 10520
     },
     "curie.http.server.request.duration": {
       "type": "histogram",
@@ -1672,6 +1673,7 @@
           "/agents/{agent_id}/channels/callers",
           "/agents/{agent_id}/connectors",
           "/agents/{agent_id}/connectors/{connector}",
+          "/agents/{agent_id}/connectors/{connector}/proxy-key",
           "/agents/{agent_id}/cost",
           "/agents/{agent_id}/hook-secret",
           "/agents/{agent_id}/kill",
@@ -1934,7 +1936,7 @@
           "5xx"
         ]
       },
-      "cardinality_bound": 10480
+      "cardinality_bound": 10520
     },
     "curie.http.server.active": {
       "type": "up_down_counter",
@@ -1968,6 +1970,7 @@
           "/agents/{agent_id}/channels/callers",
           "/agents/{agent_id}/connectors",
           "/agents/{agent_id}/connectors/{connector}",
+          "/agents/{agent_id}/connectors/{connector}/proxy-key",
           "/agents/{agent_id}/cost",
           "/agents/{agent_id}/hook-secret",
           "/agents/{agent_id}/kill",
@@ -2223,7 +2226,7 @@
           "OTHER"
         ]
       },
-      "cardinality_bound": 2096
+      "cardinality_bound": 2104
     },
     "curie.background.loop": {
       "type": "counter",

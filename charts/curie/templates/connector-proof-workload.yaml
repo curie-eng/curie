@@ -36,19 +36,6 @@ false
 {{- end -}}
 {{- end -}}
 
-{{- define "curie.connectorProxyIdentityRef" -}}
-{{- $raw := dig "api" "connectorProxyIdentity" (dict) .Values.AsMap -}}
-{{- $cfg := ternary $raw (dict) (kindIs "map" $raw) -}}
-{{- $existingSecret := default "" $cfg.existingSecret -}}
-{{- $key := default "seed" $cfg.existingSecretKey -}}
-{{- $managed := not $existingSecret -}}
-{{- if and $managed (ne $key "seed") -}}
-{{- fail "api.connectorProxyIdentity.existingSecretKey requires api.connectorProxyIdentity.existingSecret" -}}
-{{- end -}}
-{{- $name := default (printf "%s-connector-proxy-identity" (include "curie.fullname" .)) $existingSecret -}}
-{{- toJson (dict "name" $name "key" $key "managed" $managed) -}}
-{{- end -}}
-
 {{- define "curie.connectorProofTlsData" -}}
 {{- if not (hasKey . "_curieConnectorProofTLSData") -}}
 {{- $tls := include "curie.connectorProofTlsRef" . | fromJson -}}
@@ -102,27 +89,5 @@ metadata:
 data:
   ca.crt: |
 {{ index $tlsData "ca.crt" | b64dec | indent 4 }}
-{{- end }}
-{{- $proxyId := include "curie.connectorProxyIdentityRef" . | fromJson }}
-{{- if $proxyId.managed }}
-{{- $live := lookup "v1" "Secret" .Release.Namespace $proxyId.name }}
-{{- $data := get ($live | default dict) "data" | default dict }}
-{{- $seed := get $data "seed" }}
-{{- if $live }}
-  {{- $seed = required (printf "Secret %s is missing seed" $proxyId.name) $seed }}
-{{- else }}
-  {{- $seed = randBytes 32 | b64enc }}
-{{- end }}
----
-apiVersion: v1
-kind: Secret
-metadata:
-  name: {{ $proxyId.name }}
-  labels:
-    {{- include "curie.labels" . | nindent 4 }}
-    app.kubernetes.io/component: api
-type: Opaque
-data:
-  seed: {{ $seed | quote }}
 {{- end }}
 {{- end }}

@@ -34,8 +34,11 @@ from curie_connector_auth._wire import b64encode, public_jwk
 from curie_connector_proxy import caller
 from curie_connector_proxy import server as proxy_server
 from curie_worker import caller_token
+from curie_worker.connector_proxy_identity import ProxyIdentitySpec, generate_proxy_identity
 from fastapi.testclient import TestClient
 from nacl.signing import SigningKey
+from sqlalchemy import text
+from sqlalchemy.ext.asyncio import create_async_engine
 
 _CALLER_SEED = base64.b64encode(bytes(range(32))).decode("ascii")
 _CALLER_PUBLIC = base64.b64encode(bytes(SigningKey(bytes(range(32))).verify_key)).decode("ascii")
@@ -58,12 +61,6 @@ def _write_keyset(
         "overlap_public_keys": [b64encode(k.public_key().public_bytes_raw()) for k in overlap],
     }
     (directory / "keyset.json").write_text(json.dumps(record), encoding="utf-8")
-
-
-def _write_seed(path: Path, raw: bytes | None = None) -> Path:
-    secret = raw if raw is not None else bytes(range(64, 96))
-    path.write_text(base64.b64encode(secret).decode("ascii"), encoding="utf-8")
-    return path
 
 
 def _bundle_tar_gz(connectors_yaml: str) -> bytes:
@@ -220,21 +217,44 @@ def proof_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> dict[str, Path
     key_dir = tmp_path / "proof-keys"
     _write_keyset(key_dir, "workload", Ed25519PrivateKey.generate())
     _write_keyset(key_dir, "approval", Ed25519PrivateKey.generate())
-    seed_file = _write_seed(tmp_path / "proxy-seed")
     monkeypatch.setenv("CURIE_INSTALLATION_ID", "proof-e2e-install")
     monkeypatch.setenv("CURIE_CONNECTOR_PROOF_KEY_DIR", str(key_dir))
     monkeypatch.setenv(
         "CURIE_CONNECTOR_PROOF_JWKS_ORIGIN", "https://curie-api.curie.svc.cluster.local:8443"
     )
     monkeypatch.setenv("CURIE_CONNECTOR_PROOF_CA_CONFIGMAP_NAME", "curie-connector-proof-ca")
-    monkeypatch.setenv("CURIE_CONNECTOR_PROXY_IDENTITY_SEED_FILE", str(seed_file))
     monkeypatch.setenv("CURIE_CONNECTOR_CALLER_PUBLIC_KEY", _CALLER_PUBLIC)
     monkeypatch.setenv("CURIE_CONNECTOR_PROXY_IMAGE", _PROXY_IMAGE)
     monkeypatch.setenv("CURIE_CONNECTOR_GRANT_STORE_SECRET_NAME", "curie-valkey-auth")
     monkeypatch.setenv("CURIE_CONNECTOR_PROOF_REQUIRED", "false")
     get_settings.cache_clear()
-    yield {"key_dir": key_dir, "seed_file": seed_file}
+    yield {"key_dir": key_dir}
     get_settings.cache_clear()
+
+
+def _provision_proxy_key(
+    client: TestClient,
+    auth_headers: dict[str, str],
+    agent_id: str,
+    rendered_body: dict[str, Any],
+    connector: str = "billing",
+) -> tuple[dict[str, Any], Ed25519PrivateKey]:
+    """Simulate reconciler keypair generation and public-key-only registration."""
+    entry = next(p for p in rendered_body["proxy_identities"] if p["connector"] == connector)
+    spec = ProxyIdentitySpec.from_api(entry)
+    secret_obj, pub_b64 = generate_proxy_identity(spec)
+    reg_resp = client.put(
+        f"/agents/{agent_id}/connectors/{connector}/proxy-key",
+        json={"key_generation": spec.key_generation, "proxy_public_key": pub_b64},
+        headers=auth_headers,
+    )
+    assert reg_resp.status_code == 200, reg_resp.text
+    identity_doc = json.loads(secret_obj["stringData"]["identity.json"])
+    proxy_key = serialization.load_pem_private_key(
+        identity_doc["private_key_pem"].encode("ascii"), password=None
+    )
+    assert isinstance(proxy_key, Ed25519PrivateKey)
+    return identity_doc, proxy_key
 
 
 def _create_agent(client: TestClient, auth_headers: dict[str, str], name: str) -> dict[str, Any]:
@@ -349,17 +369,24 @@ def test_registration_uuid_is_immutable_distinct_and_cascades(
     )
 
 
-def test_operator_proof_required_renders_proxy_secret_and_fails_closed_when_incomplete(
+def test_operator_proof_required_renders_proxy_metadata_without_private_keys_and_fails_closed(
     client: TestClient,
     auth_headers: dict[str, str],
     clean_db: None,
     proof_env: dict[str, Path],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    hosted_yaml = "connectors:\n  billing:\n    image: acme/billing:1.0\n"
+    hosted_capable_yaml = (
+        "connectors:\n"
+        "  billing:\n"
+        "    image: acme/billing:1.0\n"
+        "    workload_proof_verification: true\n"
+    )
+    hosted_incapable_yaml = "connectors:\n  billing:\n    image: acme/billing:1.0\n"
     remote_yaml = "connectors:\n  ext:\n    url: https://ext.example.com/mcp\n"
     agent = _create_agent(client, auth_headers, "acme-render")
-    ver_hosted = _upload_bundle(client, auth_headers, agent["id"], hosted_yaml)
+    ver_capable = _upload_bundle(client, auth_headers, agent["id"], hosted_capable_yaml)
+    ver_incapable = _upload_bundle(client, auth_headers, agent["id"], hosted_incapable_yaml)
     ver_remote = _upload_bundle(client, auth_headers, agent["id"], remote_yaml)
 
     # Enable proof_required for billing via operator API.
@@ -372,25 +399,51 @@ def test_operator_proof_required_renders_proxy_secret_and_fails_closed_when_inco
     reg = updated.json()
     assert reg["proof_required"] is True
     assert reg["effective_proof_required"] is True
-    assert reg["has_proxy_public_key"] is True
+    assert reg["proxy_key_generation"] == 1
+    assert reg["has_proxy_public_key"] is False
 
     params = {"release": "acme-rel", "namespace": "acme-ns", "app_name": "curie"}
+
+    # Receiver that does not declare workload_proof_verification: true fails closed with 422.
+    incapable_resp = client.get(
+        f"/agents/{agent['id']}/versions/{ver_incapable}/connectors",
+        params=params,
+        headers=auth_headers,
+    )
+    assert incapable_resp.status_code == 422, incapable_resp.text
+    assert "connector_proof_receiver_unsupported" in incapable_resp.text
+
+    # Receiver declaring workload_proof_verification: true renders green with NO private keys.
     rendered1 = client.get(
-        f"/agents/{agent['id']}/versions/{ver_hosted}/connectors",
+        f"/agents/{agent['id']}/versions/{ver_capable}/connectors",
         params=params,
         headers=auth_headers,
     )
     rendered2 = client.get(
-        f"/agents/{agent['id']}/versions/{ver_hosted}/connectors",
+        f"/agents/{agent['id']}/versions/{ver_capable}/connectors",
         params=params,
         headers=auth_headers,
     )
     assert rendered1.status_code == 200, rendered1.text
+    assert "PRIVATE KEY" not in rendered1.text
+    assert "private_key_pem" not in rendered1.text
     # Deterministic across reconciler renders.
     assert rendered1.json()["manifests"] == rendered2.json()["manifests"]
     manifests = rendered1.json()["manifests"]
-    secret_obj = next(m for m in manifests if m["kind"] == "Secret")
+    assert all(m["kind"] != "Secret" for m in manifests)
+
+    proxy_ids = rendered1.json()["proxy_identities"]
+    assert len(proxy_ids) == 1
+    assert proxy_ids[0]["connector"] == "billing"
+    assert proxy_ids[0]["registration_id"] == reg["id"]
+    assert proxy_ids[0]["audience"] == reg["audience"]
+    assert proxy_ids[0]["key_generation"] == 1
+    assert proxy_ids[0]["registered_public_key"] is None
+
     dep = next(m for m in manifests if m["kind"] == "Deployment")
+    assert dep["spec"]["template"]["metadata"]["annotations"] == {
+        "curie.dev/proxy-key-generation": "1"
+    }
     containers = {c["name"]: c for c in dep["spec"]["template"]["spec"]["containers"]}
     srv_env = {e["name"]: e.get("value") for e in containers["server"]["env"]}
     proxy_env = {e["name"]: e.get("value") for e in containers["caller-proxy"]["env"]}
@@ -413,9 +466,51 @@ def test_operator_proof_required_renders_proxy_secret_and_fails_closed_when_inco
     assert "connector-proxy-identity" in proxy_mounts
     assert "connector-proof-ca" in srv_mounts
     assert "connector-proof-ca" in proxy_mounts
-    identity_doc = json.loads(secret_obj["stringData"]["identity.json"])
-    assert identity_doc["connector_id"] == reg["id"]
-    assert identity_doc["audience"] == reg["audience"]
+
+    # Registering ONLY the public key succeeds idempotently and refuses conflicting/stale writes.
+    _doc1, key1 = _provision_proxy_key(client, auth_headers, agent["id"], rendered1.json())
+    pub1 = b64encode(key1.public_key().public_bytes_raw())
+    dup = client.put(
+        f"/agents/{agent['id']}/connectors/billing/proxy-key",
+        json={"key_generation": 1, "proxy_public_key": pub1},
+        headers=auth_headers,
+    )
+    assert dup.status_code == 200 and dup.json()["has_proxy_public_key"] is True
+    other_pub = b64encode(Ed25519PrivateKey.generate().public_key().public_bytes_raw())
+    conflict = client.put(
+        f"/agents/{agent['id']}/connectors/billing/proxy-key",
+        json={"key_generation": 1, "proxy_public_key": other_pub},
+        headers=auth_headers,
+    )
+    assert conflict.status_code == 409
+
+    # rotate_proxy_key increments generation, clears public key, and bumps Deployment annotation.
+    rotated = client.put(
+        f"/agents/{agent['id']}/connectors/billing",
+        json={"proof_required": True, "rotate_proxy_key": True},
+        headers=auth_headers,
+    )
+    assert rotated.status_code == 200, rotated.text
+    assert rotated.json()["proxy_key_generation"] == 2
+    assert rotated.json()["has_proxy_public_key"] is False
+    stale_gen = client.put(
+        f"/agents/{agent['id']}/connectors/billing/proxy-key",
+        json={"key_generation": 1, "proxy_public_key": other_pub},
+        headers=auth_headers,
+    )
+    assert stale_gen.status_code == 409
+    rendered_rot = client.get(
+        f"/agents/{agent['id']}/versions/{ver_capable}/connectors",
+        params=params,
+        headers=auth_headers,
+    )
+    assert rendered_rot.status_code == 200
+    assert rendered_rot.json()["proxy_identities"][0]["key_generation"] == 2
+    assert rendered_rot.json()["proxy_identities"][0]["registered_public_key"] is None
+    rot_dep = next(m for m in rendered_rot.json()["manifests"] if m["kind"] == "Deployment")
+    assert rot_dep["spec"]["template"]["metadata"]["annotations"] == {
+        "curie.dev/proxy-key-generation": "2"
+    }
 
     # Remote connector marked proof_required fails closed with 422.
     client.put(
@@ -434,7 +529,7 @@ def test_operator_proof_required_renders_proxy_secret_and_fails_closed_when_inco
     monkeypatch.setenv("CURIE_CONNECTOR_PROOF_JWKS_ORIGIN", "")
     get_settings.cache_clear()
     bad_origin = client.get(
-        f"/agents/{agent['id']}/versions/{ver_hosted}/connectors",
+        f"/agents/{agent['id']}/versions/{ver_capable}/connectors",
         params=params,
         headers=auth_headers,
     )
@@ -447,7 +542,7 @@ def test_operator_proof_required_renders_proxy_secret_and_fails_closed_when_inco
     monkeypatch.setenv("CURIE_CONNECTOR_PROOF_CA_CONFIGMAP_NAME", "")
     get_settings.cache_clear()
     bad_ca = client.get(
-        f"/agents/{agent['id']}/versions/{ver_hosted}/connectors",
+        f"/agents/{agent['id']}/versions/{ver_capable}/connectors",
         params=params,
         headers=auth_headers,
     )
@@ -458,7 +553,7 @@ def test_operator_proof_required_renders_proxy_secret_and_fails_closed_when_inco
     get_settings.cache_clear()
     (proof_env["key_dir"] / "workload" / "keyset.json").unlink()
     missing_key = client.get(
-        f"/agents/{agent['id']}/versions/{ver_hosted}/connectors",
+        f"/agents/{agent['id']}/versions/{ver_capable}/connectors",
         params=params,
         headers=auth_headers,
     )
@@ -476,7 +571,11 @@ def test_exchange_endpoint_enforces_proxy_auth_caller_binding_expiry_and_refusal
     peer = _create_agent(client, auth_headers, "acme-peer")
     _create_agent(client, auth_headers, "acme-stranger")
     connectors_yaml = (
-        "connectors:\n  billing:\n    image: acme/billing:1.0\n    admits: [self, acme-peer]\n"
+        "connectors:\n"
+        "  billing:\n"
+        "    image: acme/billing:1.0\n"
+        "    admits: [self, acme-peer]\n"
+        "    workload_proof_verification: true\n"
     )
     ver = _upload_bundle(client, auth_headers, agent["id"], connectors_yaml)
     upd = client.put(
@@ -492,12 +591,10 @@ def test_exchange_endpoint_enforces_proxy_auth_caller_binding_expiry_and_refusal
         f"/agents/{agent['id']}/versions/{ver}/connectors", params=params, headers=auth_headers
     )
     assert rendered.status_code == 200, rendered.text
-    secret_obj = next(m for m in rendered.json()["manifests"] if m["kind"] == "Secret")
-    identity_doc = json.loads(secret_obj["stringData"]["identity.json"])
-    proxy_key = serialization.load_pem_private_key(
-        identity_doc["private_key_pem"].encode("ascii"), password=None
+    assert all(m["kind"] != "Secret" for m in rendered.json()["manifests"])
+    _identity_doc, proxy_key = _provision_proxy_key(
+        client, auth_headers, agent["id"], rendered.json()
     )
-    assert isinstance(proxy_key, Ed25519PrivateKey)
 
     issuer = ConnectorProofSigner(Settings()).issuer
     now = int(time.time())
@@ -515,21 +612,41 @@ def test_exchange_endpoint_enforces_proxy_auth_caller_binding_expiry_and_refusal
     stranger_cct = caller_token.mint(_CALLER_SEED, agent="acme-stranger", exp=now + 120)
 
     good_body = {"caller_token": cct, "scope": "mcp", "aud": reg["audience"]}
-
-    # Missing proxy auth -> 401 (even with valid platform API key!).
-    assert client.post("/v1/connector-proofs/exchange", json=good_body).status_code == 401
-    assert (
-        client.post(
-            "/v1/connector-proofs/exchange", json=good_body, headers=auth_headers
-        ).status_code
-        == 401
-    )
-
-    # Wrong aud, wrong role, wrong typ, expired, overlong lifetime, wrong key, comma-joined -> 401.
-    wrong_key = Ed25519PrivateKey.generate()
+    exchange_url = "https://testserver/v1/connector-proofs/exchange"
     good_auth = _sign_proxy_auth(
         proxy_key, issuer=issuer, tenant_id=reg["tenant_id"], connector_id=reg["id"], now=now
     )
+
+    # Cleartext HTTP is always refused with 403 https_required (even with valid proxy auth
+    # and spoofed X-Forwarded-Proto: https).
+    plain_resp = client.post(
+        "/v1/connector-proofs/exchange",
+        json=good_body,
+        headers={
+            "X-Curie-Connector-Proxy-Auth": good_auth,
+            "X-Forwarded-Proto": "https",
+            "Forwarded": "proto=https",
+        },
+    )
+    assert plain_resp.status_code == 403, plain_resp.text
+    assert plain_resp.json() == {"detail": "https_required"}
+    assert plain_resp.headers["cache-control"] == "no-store"
+
+    # Missing proxy auth -> 401 on HTTPS, and X-API-Key is NEVER accepted (alone or with bad auth).
+    assert client.post(exchange_url, json=good_body).status_code == 401
+    api_key_only = client.post(exchange_url, json=good_body, headers=auth_headers)
+    assert api_key_only.status_code == 401
+    assert api_key_only.json() == {"detail": "invalid_proxy_auth"}
+    api_key_with_bad_auth = client.post(
+        exchange_url,
+        json=good_body,
+        headers={**auth_headers, "X-Curie-Connector-Proxy-Auth": "not-a-jwt"},
+    )
+    assert api_key_with_bad_auth.status_code == 401
+    assert api_key_with_bad_auth.json() == {"detail": "invalid_proxy_auth"}
+
+    # Wrong aud, wrong role, wrong typ, expired, overlong lifetime, wrong key, comma-joined -> 401.
+    wrong_key = Ed25519PrivateKey.generate()
     for bad_auth in (
         _sign_proxy_auth(
             wrong_key, issuer=issuer, tenant_id=reg["tenant_id"], connector_id=reg["id"], now=now
@@ -577,7 +694,7 @@ def test_exchange_endpoint_enforces_proxy_auth_caller_binding_expiry_and_refusal
         f"{good_auth},{good_auth}",
     ):
         resp = client.post(
-            "/v1/connector-proofs/exchange",
+            exchange_url,
             json=good_body,
             headers={"X-Curie-Connector-Proxy-Auth": bad_auth},
         )
@@ -585,7 +702,7 @@ def test_exchange_endpoint_enforces_proxy_auth_caller_binding_expiry_and_refusal
 
     # Valid exchange -> 200, Cache-Control: no-store, verified by Verifier.verify_workload.
     ok = client.post(
-        "/v1/connector-proofs/exchange",
+        exchange_url,
         json=good_body,
         headers={"X-Curie-Connector-Proxy-Auth": good_auth},
     )
@@ -603,7 +720,7 @@ def test_exchange_endpoint_enforces_proxy_auth_caller_binding_expiry_and_refusal
 
     # Parent expiry cap (< 300s).
     capped = client.post(
-        "/v1/connector-proofs/exchange",
+        exchange_url,
         json={"caller_token": short_cct, "scope": "mcp", "aud": reg["audience"]},
         headers={"X-Curie-Connector-Proxy-Auth": good_auth},
     )
@@ -615,7 +732,7 @@ def test_exchange_endpoint_enforces_proxy_auth_caller_binding_expiry_and_refusal
 
     # Admitted peer agent succeeds with its own agent UUID as subject.
     peer_ok = client.post(
-        "/v1/connector-proofs/exchange",
+        exchange_url,
         json={"caller_token": peer_cct, "scope": "mcp", "aud": reg["audience"]},
         headers={"X-Curie-Connector-Proxy-Auth": good_auth},
     )
@@ -647,12 +764,93 @@ def test_exchange_endpoint_enforces_proxy_auth_caller_binding_expiry_and_refusal
         ),
     ):
         refused = client.post(
-            "/v1/connector-proofs/exchange",
+            exchange_url,
             json=body,
             headers={"X-Curie-Connector-Proxy-Auth": good_auth},
         )
         assert refused.status_code == 403, (body, refused.status_code, refused.text)
         assert refused.json()["detail"] == expected_code
+
+    # Rotating the proxy key bumps key_generation, clears the registered public key so the old
+    # proxy key fails immediately, and lets the reconciler register a fresh gen-2 public key.
+    rot = client.put(
+        f"/agents/{agent['id']}/connectors/billing",
+        json={"proof_required": True, "rotate_proxy_key": True},
+        headers=auth_headers,
+    )
+    assert rot.status_code == 200, rot.text
+    assert rot.json()["proxy_key_generation"] == 2
+    assert rot.json()["has_proxy_public_key"] is False
+    assert (
+        client.post(
+            exchange_url,
+            json=good_body,
+            headers={"X-Curie-Connector-Proxy-Auth": good_auth},
+        ).status_code
+        == 401
+    )
+    rendered_v2 = client.get(
+        f"/agents/{agent['id']}/versions/{ver}/connectors", params=params, headers=auth_headers
+    )
+    assert rendered_v2.status_code == 200, rendered_v2.text
+    assert rendered_v2.json()["proxy_identities"][0]["key_generation"] == 2
+    dep_v2 = next(m for m in rendered_v2.json()["manifests"] if m["kind"] == "Deployment")
+    dep_v2_ann = dep_v2["spec"]["template"]["metadata"]["annotations"]
+    assert dep_v2_ann["curie.dev/proxy-key-generation"] == "2"
+
+    # Stale key_generation registration is rejected with 409.
+    stale_pub = b64encode(Ed25519PrivateKey.generate().public_key().public_bytes_raw())
+    assert (
+        client.put(
+            f"/agents/{agent['id']}/connectors/billing/proxy-key",
+            json={"key_generation": 1, "proxy_public_key": stale_pub},
+            headers=auth_headers,
+        ).status_code
+        == 409
+    )
+
+    _id_v2, proxy_key_v2 = _provision_proxy_key(
+        client, auth_headers, agent["id"], rendered_v2.json()
+    )
+    pub_v2 = b64encode(proxy_key_v2.public_key().public_bytes_raw())
+    # Re-registering the same gen-2 key is idempotent; a conflicting key for gen-2 fails with 409.
+    assert (
+        client.put(
+            f"/agents/{agent['id']}/connectors/billing/proxy-key",
+            json={"key_generation": 2, "proxy_public_key": pub_v2},
+            headers=auth_headers,
+        ).status_code
+        == 200
+    )
+    assert (
+        client.put(
+            f"/agents/{agent['id']}/connectors/billing/proxy-key",
+            json={"key_generation": 2, "proxy_public_key": stale_pub},
+            headers=auth_headers,
+        ).status_code
+        == 409
+    )
+
+    # Gen-1 key remains rejected; gen-2 key succeeds.
+    assert (
+        client.post(
+            exchange_url,
+            json=good_body,
+            headers={"X-Curie-Connector-Proxy-Auth": good_auth},
+        ).status_code
+        == 401
+    )
+    good_auth_v2 = _sign_proxy_auth(
+        proxy_key_v2, issuer=issuer, tenant_id=reg["tenant_id"], connector_id=reg["id"], now=now
+    )
+    assert (
+        client.post(
+            exchange_url,
+            json=good_body,
+            headers={"X-Curie-Connector-Proxy-Auth": good_auth_v2},
+        ).status_code
+        == 200
+    )
 
     # Disabling proof_required makes exchange refuse with 403 binding_mismatch.
     off = client.put(
@@ -663,9 +861,9 @@ def test_exchange_endpoint_enforces_proxy_auth_caller_binding_expiry_and_refusal
     assert off.status_code == 200
     assert (
         client.post(
-            "/v1/connector-proofs/exchange",
+            exchange_url,
             json=good_body,
-            headers={"X-Curie-Connector-Proxy-Auth": good_auth},
+            headers={"X-Curie-Connector-Proxy-Auth": good_auth_v2},
         ).status_code
         == 403
     )
@@ -684,7 +882,7 @@ def test_exchange_endpoint_enforces_proxy_auth_caller_binding_expiry_and_refusal
     )
     assert (
         client.post(
-            "/v1/connector-proofs/exchange",
+            exchange_url,
             json=good_body,
             headers={"X-Curie-Connector-Proxy-Auth": ext_auth},
         ).status_code
@@ -694,12 +892,197 @@ def test_exchange_endpoint_enforces_proxy_auth_caller_binding_expiry_and_refusal
     # Missing workload signing keyset -> 503 authority_unavailable.
     (proof_env["key_dir"] / "workload" / "keyset.json").unlink()
     unavail = client.post(
-        "/v1/connector-proofs/exchange",
+        exchange_url,
         json=good_body,
         headers={"X-Curie-Connector-Proxy-Auth": ext_auth},
     )
     assert unavail.status_code == 503
     assert unavail.json() == {"detail": "authority_unavailable"}
+
+
+def test_exchange_refuses_cross_tenant_registration_and_caller(
+    client: TestClient,
+    auth_headers: dict[str, str],
+    clean_db: None,
+    proof_env: dict[str, Path],
+) -> None:
+    """Exchange rejects cross-tenant registration claims, audiences, and callers."""
+    agent_a = _create_agent(client, auth_headers, "acme-tenant-a")
+    connectors_yaml = (
+        "connectors:\n"
+        "  billing:\n"
+        "    image: acme/billing:1.0\n"
+        "    admits: [self, acme-tenant-b]\n"
+        "    workload_proof_verification: true\n"
+    )
+    ver_a = _upload_bundle(client, auth_headers, agent_a["id"], connectors_yaml)
+    upd_a = client.put(
+        f"/agents/{agent_a['id']}/connectors/billing",
+        json={"proof_required": True},
+        headers=auth_headers,
+    )
+    assert upd_a.status_code == 200, upd_a.text
+    reg_a = upd_a.json()
+    params = {"release": "acme-rel", "namespace": "acme-ns", "app_name": "curie"}
+    rendered_a = client.get(
+        f"/agents/{agent_a['id']}/versions/{ver_a}/connectors",
+        params=params,
+        headers=auth_headers,
+    )
+    assert rendered_a.status_code == 200, rendered_a.text
+    _id_a, proxy_key_a = _provision_proxy_key(
+        client, auth_headers, agent_a["id"], rendered_a.json()
+    )
+
+    other_tenant_id = str(uuid4())
+    other_agent_id = str(uuid4())
+    other_reg_id = str(uuid4())
+    proxy_key_b = Ed25519PrivateKey.generate()
+    proxy_pub_b = b64encode(proxy_key_b.public_key().public_bytes_raw())
+
+    async def _seed_other_tenant() -> None:
+        engine = create_async_engine(get_settings().database_url)
+        try:
+            async with engine.begin() as conn:
+                await conn.execute(
+                    text(
+                        "INSERT INTO curie.tenants (id, deployment_id, status) "
+                        "VALUES (:id, :dep, 'active')"
+                    ),
+                    {"id": other_tenant_id, "dep": f"cross-tenant-{other_tenant_id}"},
+                )
+                await conn.execute(
+                    text(
+                        "INSERT INTO curie.agents (id, tenant_id, name) "
+                        "VALUES (:id, :tenant_id, :name)"
+                    ),
+                    {"id": other_agent_id, "tenant_id": other_tenant_id, "name": "acme-tenant-b"},
+                )
+                await conn.execute(
+                    text(
+                        "INSERT INTO curie.hosted_connector_registrations "
+                        "(id, tenant_id, agent_id, connector, proof_required, "
+                        "proxy_public_key, admitted_agents) "
+                        "VALUES (:id, :tenant_id, :agent_id, 'billing', true, "
+                        ":pub, CAST(:admitted AS jsonb))"
+                    ),
+                    {
+                        "id": other_reg_id,
+                        "tenant_id": other_tenant_id,
+                        "agent_id": other_agent_id,
+                        "pub": proxy_pub_b,
+                        "admitted": json.dumps(["acme-tenant-b"]),
+                    },
+                )
+        finally:
+            await engine.dispose()
+
+    async def _cleanup_other_tenant() -> None:
+        engine = create_async_engine(get_settings().database_url)
+        try:
+            async with engine.begin() as conn:
+                await conn.execute(
+                    text("DELETE FROM curie.hosted_connector_registrations WHERE tenant_id = :t"),
+                    {"t": other_tenant_id},
+                )
+                await conn.execute(
+                    text("DELETE FROM curie.agents WHERE tenant_id = :t"),
+                    {"t": other_tenant_id},
+                )
+                await conn.execute(
+                    text("DELETE FROM curie.tenants WHERE id = :t"),
+                    {"t": other_tenant_id},
+                )
+        finally:
+            await engine.dispose()
+
+    asyncio.run(_seed_other_tenant())
+    try:
+        issuer = ConnectorProofSigner(Settings()).issuer
+        now = int(time.time())
+        exchange_url = "https://testserver/v1/connector-proofs/exchange"
+        aud_a = reg_a["audience"]
+        aud_b = f"urn:curie:connector:{other_tenant_id}:{other_reg_id}"
+        cct_a = caller_token.mint(_CALLER_SEED, agent="acme-tenant-a", exp=now + 120)
+        cct_b = caller_token.mint(_CALLER_SEED, agent="acme-tenant-b", exp=now + 120)
+
+        auth_a = _sign_proxy_auth(
+            proxy_key_a,
+            issuer=issuer,
+            tenant_id=reg_a["tenant_id"],
+            connector_id=reg_a["id"],
+            now=now,
+        )
+        auth_b = _sign_proxy_auth(
+            proxy_key_b,
+            issuer=issuer,
+            tenant_id=other_tenant_id,
+            connector_id=other_reg_id,
+            now=now,
+        )
+
+        # Positive control: Tenant B's own proxy + Tenant B's own caller succeeds.
+        ok_b = client.post(
+            exchange_url,
+            json={"caller_token": cct_b, "scope": "mcp", "aud": aud_b},
+            headers={"X-Curie-Connector-Proxy-Auth": auth_b},
+        )
+        assert ok_b.status_code == 200, ok_b.text
+
+        # (1) Proxy A requesting Tenant B's audience -> 403 wrong_audience.
+        cross_aud = client.post(
+            exchange_url,
+            json={"caller_token": cct_a, "scope": "mcp", "aud": aud_b},
+            headers={"X-Curie-Connector-Proxy-Auth": auth_a},
+        )
+        assert cross_aud.status_code == 403, cross_aud.text
+        assert cross_aud.json() == {"detail": "wrong_audience"}
+
+        # (2) Proxy A claiming Tenant A + Tenant B's connector_id -> 401 invalid_proxy_auth.
+        mismatched_a = _sign_proxy_auth(
+            proxy_key_a,
+            issuer=issuer,
+            tenant_id=reg_a["tenant_id"],
+            connector_id=other_reg_id,
+            now=now,
+        )
+        assert (
+            client.post(
+                exchange_url,
+                json={"caller_token": cct_a, "scope": "mcp", "aud": aud_b},
+                headers={"X-Curie-Connector-Proxy-Auth": mismatched_a},
+            ).status_code
+            == 401
+        )
+
+        # (3) Proxy B claiming Tenant A's tenant_id with Tenant B's connector_id -> 401.
+        mismatched_b = _sign_proxy_auth(
+            proxy_key_b,
+            issuer=issuer,
+            tenant_id=reg_a["tenant_id"],
+            connector_id=other_reg_id,
+            now=now,
+        )
+        assert (
+            client.post(
+                exchange_url,
+                json={"caller_token": cct_b, "scope": "mcp", "aud": aud_b},
+                headers={"X-Curie-Connector-Proxy-Auth": mismatched_b},
+            ).status_code
+            == 401
+        )
+
+        # (4) Proxy A presenting a caller token for Tenant B's agent (even though
+        # acme-tenant-b is named in Tenant A's admitted_agents!) -> 403 binding_mismatch.
+        cross_caller = client.post(
+            exchange_url,
+            json={"caller_token": cct_b, "scope": "mcp", "aud": aud_a},
+            headers={"X-Curie-Connector-Proxy-Auth": auth_a},
+        )
+        assert cross_caller.status_code == 403, cross_caller.text
+        assert cross_caller.json() == {"detail": "binding_mismatch"}
+    finally:
+        asyncio.run(_cleanup_other_tenant())
 
 
 def test_dual_https_api_listener_serves_jwks_and_proxy_exchange_end_to_end(
@@ -710,12 +1093,21 @@ def test_dual_https_api_listener_serves_jwks_and_proxy_exchange_end_to_end(
     proof_env: dict[str, Path],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Real proxy + real strict HTTPS API server + OnlineKeys + Verifier.verify_workload."""
+    """Real proxy + real strict HTTPS API server + OnlineKeys + Verifier.verify_workload.
+
+    Also verifies that the plain HTTP listener refuses ``/v1/connector-proofs/exchange``
+    (even with valid proxy auth and spoofed ``X-Forwarded-Proto: https``).
+    """
     from curie_api.__main__ import serve_dual
 
     ca_file, cert_file, key_file = _make_tls_bundle(tmp_path)
     agent = _create_agent(client, auth_headers, "acme-tls")
-    connectors_yaml = "connectors:\n  billing:\n    image: acme/billing:1.0\n"
+    connectors_yaml = (
+        "connectors:\n"
+        "  billing:\n"
+        "    image: acme/billing:1.0\n"
+        "    workload_proof_verification: true\n"
+    )
     ver = _upload_bundle(client, auth_headers, agent["id"], connectors_yaml)
     upd = client.put(
         f"/agents/{agent['id']}/connectors/billing",
@@ -729,9 +1121,11 @@ def test_dual_https_api_listener_serves_jwks_and_proxy_exchange_end_to_end(
         f"/agents/{agent['id']}/versions/{ver}/connectors", params=params, headers=auth_headers
     )
     assert rendered.status_code == 200
-    secret_obj = next(m for m in rendered.json()["manifests"] if m["kind"] == "Secret")
+    identity_doc, proxy_key = _provision_proxy_key(
+        client, auth_headers, agent["id"], rendered.json()
+    )
     identity_file = tmp_path / "identity.json"
-    identity_file.write_text(secret_obj["stringData"]["identity.json"], encoding="utf-8")
+    identity_file.write_text(json.dumps(identity_doc), encoding="utf-8")
     issuer = ConnectorProofSigner(Settings()).issuer
 
     async def run() -> None:
@@ -761,6 +1155,32 @@ def test_dual_https_api_listener_serves_jwks_and_proxy_exchange_end_to_end(
         )
         try:
             await asyncio.wait_for(ready.wait(), timeout=10.0)
+            now = int(time.time())
+            cct = caller_token.mint(_CALLER_SEED, agent="acme-tls", exp=now + 120)
+            valid_proxy_auth = _sign_proxy_auth(
+                proxy_key,
+                issuer=issuer,
+                tenant_id=reg["tenant_id"],
+                connector_id=reg["id"],
+                now=now,
+            )
+
+            # Plain HTTP listener MUST refuse /v1/connector-proofs/exchange even with valid
+            # proxy auth and spoofed X-Forwarded-Proto: https.
+            async with httpx.AsyncClient() as plain_hc:
+                plain_resp = await plain_hc.post(
+                    f"http://127.0.0.1:{http_port}/v1/connector-proofs/exchange",
+                    json={"caller_token": cct, "scope": "mcp", "aud": reg["audience"]},
+                    headers={
+                        "X-Curie-Connector-Proxy-Auth": valid_proxy_auth,
+                        "X-Forwarded-Proto": "https",
+                        "Forwarded": "proto=https",
+                    },
+                )
+                assert plain_resp.status_code == 403, plain_resp.text
+                assert plain_resp.json() == {"detail": "https_required"}
+                assert plain_resp.headers["cache-control"] == "no-store"
+
             # Confirm HTTPS JWKS endpoint responds with strict TLS.
             ssl_ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
             ssl_ctx.minimum_version = ssl.TLSVersion.TLSv1_2
@@ -792,8 +1212,6 @@ def test_dual_https_api_listener_serves_jwks_and_proxy_exchange_end_to_end(
 
             upstream_app = web.Application()
             upstream_app.router.add_route("*", "/{tail:.*}", handle_upstream)
-            now = int(time.time())
-            cct = caller_token.mint(_CALLER_SEED, agent="acme-tls", exp=now + 120)
 
             async with TestServer(upstream_app) as upstream_srv:
                 proxy_cfg = proxy_server.ProxyConfig.from_env(

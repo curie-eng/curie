@@ -599,11 +599,32 @@ export interface paths {
          * @description Operator-owned connector proof configuration (ADR 0297 Run 2a).
          *
          *     Allocates the connector's immutable UUID on first reference and preserves it
-         *     across updates and upgrades. When no external ``proxy_public_key`` is
-         *     supplied and the installation proxy identity seed is configured, derives and
-         *     persists the registration's unique Ed25519 public key.
+         *     across updates and upgrades. Setting ``rotate_proxy_key`` increments
+         *     ``proxy_key_generation`` and clears ``proxy_public_key`` (unless an explicit
+         *     replacement public key is provided in the same request) so the reconciler
+         *     provisions a fresh keypair locally and registers only the new public key.
          */
         put: operations["configure_agent_connector_agents__agent_id__connectors__connector__put"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/agents/{agent_id}/connectors/{connector}/proxy-key": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        /**
+         * Register Agent Connector Proxy Key
+         * @description Register ONLY the public half of a locally generated connector proxy keypair.
+         */
+        put: operations["register_agent_connector_proxy_key_agents__agent_id__connectors__connector__proxy_key_put"];
         post?: never;
         delete?: never;
         options?: never;
@@ -8427,6 +8448,8 @@ export interface components {
              * @default
              */
             owned_secret_name?: string;
+            /** Proxy Identities */
+            proxy_identities?: components["schemas"]["ConnectorProxyIdentitySpec"][];
             /** Triggers */
             triggers?: {
                 [key: string]: unknown;
@@ -8436,6 +8459,54 @@ export interface components {
              * Format: uuid
              */
             version_id: string;
+        };
+        /**
+         * ConnectorProxyIdentitySpec
+         * @description Public metadata an applier uses to generate a per-connector proxy keypair.
+         *
+         *     Carries zero private key material. The applier generates an Ed25519 keypair
+         *     locally, writes the Secret directly to Kubernetes, and registers only the
+         *     public key via ``PUT /agents/{agent_id}/connectors/{connector}/proxy-key``.
+         */
+        ConnectorProxyIdentitySpec: {
+            /** Audience */
+            audience: string;
+            /** Connector */
+            connector: string;
+            /** Exchange Audience */
+            exchange_audience: string;
+            /** Issuer */
+            issuer: string;
+            /** Key Generation */
+            key_generation: number;
+            /** Labels */
+            labels?: {
+                [key: string]: string;
+            };
+            /** Registered Public Key */
+            registered_public_key?: string | null;
+            /**
+             * Registration Id
+             * Format: uuid
+             */
+            registration_id: string;
+            /** Secret Name */
+            secret_name: string;
+            /**
+             * Tenant Id
+             * Format: uuid
+             */
+            tenant_id: string;
+        };
+        /**
+         * ConnectorProxyKeyRegister
+         * @description Register ONLY the public half of a connector proxy's Ed25519 identity.
+         */
+        ConnectorProxyKeyRegister: {
+            /** Key Generation */
+            key_generation: number;
+            /** Proxy Public Key */
+            proxy_public_key: string;
         };
         /**
          * ConsoleLoginCodeMint
@@ -15765,6 +15836,44 @@ export interface operations {
         requestBody: {
             content: {
                 "application/json": components["schemas"]["HostedConnectorProofUpdate"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HostedConnectorRegistrationOut"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    register_agent_connector_proxy_key_agents__agent_id__connectors__connector__proxy_key_put: {
+        parameters: {
+            query?: never;
+            header?: {
+                "x-api-key"?: string | null;
+            };
+            path: {
+                agent_id: string;
+                connector: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ConnectorProxyKeyRegister"];
             };
         };
         responses: {

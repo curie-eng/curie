@@ -41,12 +41,11 @@ def find(documents, kind, name):
     return matches[0]
 
 
-# 1. Default render emits TLS Secret, public-only CA ConfigMap, proxy identity Secret,
-#    API Service https port 8443, and API env/mounts.
+# 1. Default render emits TLS Secret, public-only CA ConfigMap,
+#    API Service https port 8443, and API env/mounts (no shared proxy seed Secret).
 default_docs = docs(render())
 tls_secret = find(default_docs, "Secret", "acme-curie-api-connector-proof-tls")
 ca_cm = find(default_docs, "ConfigMap", "acme-curie-connector-proof-ca")
-proxy_seed = find(default_docs, "Secret", "acme-curie-connector-proxy-identity")
 api_svc = find(default_docs, "Service", "acme-curie-api")
 api_dep = find(default_docs, "Deployment", "acme-curie-api")
 
@@ -57,9 +56,8 @@ assert set(ca_cm["data"]) == {"ca.crt"}
 assert "PRIVATE KEY" not in ca_cm["data"]["ca.crt"]
 assert ca_cm["data"]["ca.crt"].strip() == base64.b64decode(tls_secret["data"]["ca.crt"]).decode().strip()
 
-# Proxy identity seed decodes to ASCII base64 of 32 random bytes.
-seed_text = base64.b64decode(proxy_seed["data"]["seed"]).decode("ascii").strip()
-assert len(base64.b64decode(seed_text, validate=True)) == 32
+# No shared proxy identity seed Secret is rendered or mounted on the API.
+assert all(d["metadata"]["name"] != "acme-curie-connector-proxy-identity" for d in default_docs)
 
 # Single API Service exposes both http (8000) and https (8443).
 api_services = [
@@ -80,19 +78,17 @@ assert env["CURIE_API_TLS_KEY_FILE"] == "/var/run/curie/api-tls/tls.key"
 assert env["CURIE_CONNECTOR_PROOF_JWKS_ORIGIN"] == "https://acme-curie-api.acme-ns.svc.cluster.local:8443"
 assert env["CURIE_CONNECTOR_PROOF_CA_CONFIGMAP_NAME"] == "acme-curie-connector-proof-ca"
 assert env["CURIE_CONNECTOR_PROOF_CA_CONFIGMAP_KEY"] == "ca.crt"
-assert env["CURIE_CONNECTOR_PROXY_IDENTITY_SEED_FILE"] == "/var/run/curie/connector-proxy-identity/seed"
+assert "CURIE_CONNECTOR_PROXY_IDENTITY_SEED_FILE" not in env
 assert env["CURIE_CONNECTOR_PROOF_REQUIRED"] == "false"
 
-# Neither init containers nor worker/dispatcher mount the API TLS key or proxy seed.
+# Neither init containers nor worker/dispatcher mount the API TLS key.
 for init in api_pod.get("initContainers", []):
     mounts = {m["name"] for m in init.get("volumeMounts", [])}
     assert "api-connector-proof-tls" not in mounts
-    assert "connector-proxy-identity" not in mounts
 for d in default_docs:
     if d.get("kind") == "Deployment" and d["metadata"]["name"] != "acme-curie-api":
         text = yaml.safe_dump(d)
         assert "acme-curie-api-connector-proof-tls" not in text
-        assert "acme-curie-connector-proxy-identity" not in text
 
 # 2. Live Python ssl.VERIFY_X509_STRICT handshake against the Helm-generated CA + leaf cert.
 with tempfile.TemporaryDirectory() as tmp:
@@ -148,34 +144,24 @@ req_api = next(
 )
 assert {e["name"]: e.get("value") for e in req_api["env"]}["CURIE_CONNECTOR_PROOF_REQUIRED"] == "true"
 
-# 4. BYO TLS + proxy identity omits managed Secrets/ConfigMaps; misconfigurations fail closed.
+# 4. BYO TLS omits managed Secret/ConfigMap; misconfigurations fail closed.
 byo_docs = docs(render(
     "--set-string", "api.connectorProofTls.existingSecret=byo-api-tls",
     "--set-string", "api.connectorProofTls.caConfigMapName=byo-proof-ca",
-    "--set-string", "api.connectorProxyIdentity.existingSecret=byo-proxy-seed",
 ))
 assert all(d["metadata"]["name"] != "acme-curie-api-connector-proof-tls" for d in byo_docs)
 assert all(d["metadata"]["name"] != "acme-curie-connector-proof-ca" for d in byo_docs)
-assert all(d["metadata"]["name"] != "acme-curie-connector-proxy-identity" for d in byo_docs)
 
 # Fail closed when existingSecret lacks caConfigMapName, or caConfigMapName lacks existingSecret.
 bad1 = render("--set-string", "api.connectorProofTls.existingSecret=byo-api-tls", ok=False)
 assert bad1.returncode != 0 and "caConfigMapName" in bad1.stderr
 bad2 = render("--set-string", "api.connectorProofTls.caConfigMapName=byo-proof-ca", ok=False)
 assert bad2.returncode != 0 and "existingSecret" in bad2.stderr
-# Fail closed when proxy identity Secret collides with workload signing key Secret.
-bad3 = render(
-    "--set-string", "api.connectorProofKeys.workload.existingSecret=shared-secret",
-    "--set-string", "api.connectorProxyIdentity.existingSecret=shared-secret",
-    ok=False,
-)
-assert bad3.returncode != 0 and "distinct Secret" in bad3.stderr
 
 # 5. --reuse-values upgrades from pre-2a releases pass null cleanly.
 reuse = render(
     "--set", "connectorProofRequired=null",
     "--set", "api.connectorProofTls=null",
-    "--set", "api.connectorProxyIdentity=null",
 )
 assert reuse.returncode == 0
 
@@ -187,7 +173,6 @@ for name in (
     "CURIE_CONNECTOR_PROOF_JWKS_ORIGIN",
     "CURIE_CONNECTOR_PROOF_CA_CONFIGMAP_NAME",
     "CURIE_CONNECTOR_PROOF_CA_CONFIGMAP_KEY",
-    "CURIE_CONNECTOR_PROXY_IDENTITY_SEED_FILE",
     "CURIE_CONNECTOR_PROOF_REQUIRED",
 ):
     shadow = render(

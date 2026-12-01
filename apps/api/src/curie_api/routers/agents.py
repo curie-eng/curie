@@ -48,6 +48,8 @@ from curie_api.schemas.channels import (
     validate_allowed_callers,
 )
 from curie_api.schemas.connectors import (
+    ConnectorProxyIdentitySpec,
+    ConnectorProxyKeyRegister,
     HostedConnectorProofUpdate,
     HostedConnectorRegistrationOut,
 )
@@ -62,9 +64,7 @@ from ..config import Settings, get_settings
 from ..connector_proofs import (
     ConnectorProofSigner,
     connector_audience,
-    derive_proxy_keypair,
-    load_proxy_identity_seed,
-    proxy_identity_json,
+    exchange_audience,
 )
 from ..deps import SessionDep, StoreDep
 from ..e2e_connector import prepare_connectors
@@ -1146,9 +1146,10 @@ async def configure_agent_connector(
     """Operator-owned connector proof configuration (ADR 0297 Run 2a).
 
     Allocates the connector's immutable UUID on first reference and preserves it
-    across updates and upgrades. When no external ``proxy_public_key`` is
-    supplied and the installation proxy identity seed is configured, derives and
-    persists the registration's unique Ed25519 public key.
+    across updates and upgrades. Setting ``rotate_proxy_key`` increments
+    ``proxy_key_generation`` and clears ``proxy_public_key`` (unless an explicit
+    replacement public key is provided in the same request) so the reconciler
+    provisions a fresh keypair locally and registers only the new public key.
     """
     if _CONNECTOR_NAME_RE.fullmatch(connector) is None:
         raise HTTPException(
@@ -1170,25 +1171,39 @@ async def configure_agent_connector(
         admitted_agents=data.admitted_agents,
         admitted_agents_provided="admitted_agents" in fields,
     )
-    if (
-        row.proxy_public_key is None
-        and "proxy_public_key" not in fields
-        and settings.connector_proxy_identity_seed_file.strip()
-    ):
-        try:
-            seed = load_proxy_identity_seed(settings.connector_proxy_identity_seed_file)
-            _, derived_pub = derive_proxy_keypair(
-                seed,
-                tenant_id=row.tenant_id,
-                connector_id=row.id,
-                generation=row.proxy_key_generation,
-            )
-        except ValueError as exc:
-            raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, str(exc)) from exc
-        row.proxy_public_key = derived_pub
-        await session.commit()
-        await session.refresh(row)
     return _registration_out(row, settings)
+
+
+@router.put(
+    "/{agent_id}/connectors/{connector}/proxy-key",
+    response_model=HostedConnectorRegistrationOut,
+)
+async def register_agent_connector_proxy_key(
+    agent_id: uuid.UUID,
+    connector: str,
+    data: ConnectorProxyKeyRegister,
+    session: SessionDep,
+) -> HostedConnectorRegistrationOut:
+    """Register ONLY the public half of a locally generated connector proxy keypair."""
+    if _CONNECTOR_NAME_RE.fullmatch(connector) is None:
+        raise HTTPException(
+            status.HTTP_422_UNPROCESSABLE_ENTITY,
+            "connector name must be 1 to 63 lowercase letters, digits or hyphens",
+        )
+    await _agent_or_404(session, agent_id)
+    try:
+        row = await crud_hosted_connectors.register_proxy_public_key(
+            session,
+            agent_id=agent_id,
+            connector=connector,
+            key_generation=data.key_generation,
+            proxy_public_key=data.proxy_public_key,
+        )
+    except crud_hosted_connectors.ProxyKeyConflictError as exc:
+        raise HTTPException(status.HTTP_409_CONFLICT, str(exc)) from exc
+    if row is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "connector registration not found")
+    return _registration_out(row, get_settings())
 
 
 @router.get("/{agent_id}/versions/{version_id}/connectors", response_model=ConnectorManifests)
@@ -1259,7 +1274,8 @@ async def read_version_connectors(
         for row in await crud_hosted_connectors.list_registrations(session, agent.id)
     }
     proofs: dict[str, ConnectorProof] = {}
-    signer_cache: tuple[str, str, str, str, bytes] | None = None
+    proxy_identities: list[ConnectorProxyIdentitySpec] = []
+    signer_cache: tuple[str, str, str, str] | None = None
 
     for name, spec in sorted(declared.connectors.items()):
         if not spec.is_hosted:
@@ -1287,6 +1303,13 @@ async def read_version_connectors(
                 status.HTTP_422_UNPROCESSABLE_ENTITY,
                 "workload proof requires the connector caller proxy to be configured",
             )
+        if not spec.workload_proof_verification:
+            raise HTTPException(
+                status.HTTP_422_UNPROCESSABLE_ENTITY,
+                f"connector_proof_receiver_unsupported: connector {name!r} must declare "
+                "workload_proof_verification: true in connectors.yaml before proof_required "
+                "can be enabled",
+            )
         if signer_cache is None:
             try:
                 signer = ConnectorProofSigner(settings)
@@ -1300,48 +1323,46 @@ async def read_version_connectors(
                         "when workload proof is required"
                     )
                 ca_key = settings.connector_proof_ca_configmap_key.strip() or "ca.crt"
-                seed = load_proxy_identity_seed(settings.connector_proxy_identity_seed_file)
             except (ProofRefused, ValueError) as exc:
                 raise HTTPException(
                     status.HTTP_422_UNPROCESSABLE_ENTITY,
                     f"workload proof authority is not ready to render connector {name!r}: {exc}",
                 ) from exc
-            signer_cache = (issuer, jwks_origin, ca_cm, ca_key, seed)
-        issuer, jwks_origin, ca_cm, ca_key, seed = signer_cache
-        signing_key, derived_pub = derive_proxy_keypair(
-            seed,
-            tenant_id=row.tenant_id,
-            connector_id=row.id,
-            generation=row.proxy_key_generation,
-        )
-        if row.proxy_public_key is not None and row.proxy_public_key != derived_pub:
-            raise HTTPException(
-                status.HTTP_422_UNPROCESSABLE_ENTITY,
-                f"connector {name!r} has an externally managed proxy_public_key that does not "
-                "match this installation's proxy identity seed; clear proxy_public_key or "
-                "rotate_proxy_key before rendering Kubernetes manifests",
-            )
+            signer_cache = (issuer, jwks_origin, ca_cm, ca_key)
+        issuer, jwks_origin, ca_cm, ca_key = signer_cache
         await crud_hosted_connectors.sync_registration_render_state(
-            session,
-            row,
-            admitted_agents=admitted,
-            proxy_public_key=derived_pub,
+            session, row, admitted_agents=admitted
         )
+        aud = connector_audience(row.tenant_id, row.id)
+        secret_name = connector_render.proxy_identity_secret_name(release, agent_name, name)
         proofs[name] = ConnectorProof(
             issuer=issuer,
-            audience=connector_audience(row.tenant_id, row.id),
+            audience=aud,
             jwks_origin=jwks_origin,
             ca_configmap_name=ca_cm,
             ca_configmap_key=ca_key,
-            proxy_identity_secret_name=connector_render.proxy_identity_secret_name(
-                release, agent_name, name
-            ),
-            proxy_identity_json=proxy_identity_json(
-                issuer=issuer,
+            proxy_identity_secret_name=secret_name,
+            proxy_key_generation=row.proxy_key_generation,
+        )
+        proxy_identities.append(
+            ConnectorProxyIdentitySpec(
+                connector=name,
+                registration_id=row.id,
                 tenant_id=row.tenant_id,
-                connector_id=row.id,
-                signing_key=signing_key,
-            ),
+                audience=aud,
+                issuer=issuer,
+                exchange_audience=exchange_audience(issuer),
+                secret_name=secret_name,
+                labels={
+                    "app.kubernetes.io/name": connector_render.object_name(
+                        release, agent_name, name
+                    ),
+                    "app.kubernetes.io/part-of": release,
+                    "app.kubernetes.io/component": "mcp-connector",
+                },
+                key_generation=row.proxy_key_generation,
+                registered_public_key=row.proxy_public_key,
+            )
         )
 
     def _render() -> ConnectorManifests:
@@ -1383,6 +1404,7 @@ async def read_version_connectors(
             owned_secret_keys=bundles.owned_secret_keys(declared),
             version_id=version.id,
             triggers=triggers,
+            proxy_identities=proxy_identities,
         )
 
     try:

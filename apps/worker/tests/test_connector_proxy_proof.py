@@ -376,7 +376,12 @@ def test_proxy_obtains_workload_proof_strips_forged_headers_and_preserves_author
 
                     async with client.get(
                         proxy_srv.make_url("/mcp"),
-                        headers={caller.HEADER: cct, "Authorization": "Bearer provider-get"},
+                        headers={
+                            caller.HEADER: cct,
+                            "Authorization": "Bearer provider-get",
+                            "X_Curie_Workload": "forged.underscore.workload",
+                            "X_Curie_Approval": "forged.underscore.approval",
+                        },
                     ) as resp:
                         assert resp.status == 200
 
@@ -400,6 +405,14 @@ def test_proxy_obtains_workload_proof_strips_forged_headers_and_preserves_author
         assert verified.aud == _AUDIENCE
         assert verified.tenant_id == str(_TENANT)
 
+        # Underscore spellings on the GET request must also be stripped and never reach upstream.
+        get_headers = upstream_seen[1]["headers"]
+        get_header_names = {k.lower() for k, _ in get_headers}
+        assert "x_curie_workload" not in get_header_names
+        assert "x_curie_approval" not in get_header_names
+        assert "x-curie-approval" not in get_header_names
+        assert verifier.verify_workload(get_headers, "mcp").sub == _AGENT_SUB
+
     asyncio.run(run())
 
 
@@ -410,6 +423,11 @@ def test_proxy_obtains_workload_proof_strips_forged_headers_and_preserves_author
         [("X-Curie-Workload", "a.b.c,d.e.f")],
         [("X-Curie-Approval", "a.b.c"), ("X-Curie-Approval", "d.e.f")],
         [("X-Curie-Approval", "a.b.c,d.e.f")],
+        [("X_Curie_Workload", "a.b.c"), ("x_curie_workload", "d.e.f")],
+        [("X-Curie-Workload", "a.b.c"), ("X_Curie_Workload", "d.e.f")],
+        [("X_Curie_Workload", "a.b.c,d.e.f")],
+        [("X_Curie_Approval", "a.b.c"), ("X-Curie-Approval", "d.e.f")],
+        [("X_Curie_Approval", "a.b.c,d.e.f")],
     ],
 )
 def test_proxy_rejects_repeated_or_comma_joined_proof_headers_before_exchange(
@@ -654,6 +672,8 @@ def test_non_proof_proxy_still_strips_inbound_proof_headers() -> None:
                             caller.HEADER: cct,
                             "X-Curie-Workload": "forged.workload.jwt",
                             "X-Curie-Approval": "forged.approval.jwt",
+                            "X_Curie_Workload": "forged.underscore.workload",
+                            "X_Curie_Approval": "forged.underscore.approval",
                             "Content-Type": "application/json",
                         },
                         data=_MCP_CALL,
@@ -662,6 +682,8 @@ def test_non_proof_proxy_still_strips_inbound_proof_headers() -> None:
         assert len(seen_headers) == 1
         assert "x-curie-workload" not in seen_headers[0]
         assert "x-curie-approval" not in seen_headers[0]
+        assert "x_curie_workload" not in seen_headers[0]
+        assert "x_curie_approval" not in seen_headers[0]
 
     asyncio.run(run())
 

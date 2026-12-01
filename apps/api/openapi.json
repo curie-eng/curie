@@ -7485,6 +7485,13 @@
             "title": "Owned Secret Name",
             "type": "string"
           },
+          "proxy_identities": {
+            "items": {
+              "$ref": "#/components/schemas/ConnectorProxyIdentitySpec"
+            },
+            "title": "Proxy Identities",
+            "type": "array"
+          },
           "triggers": {
             "items": {
               "additionalProperties": true,
@@ -7503,6 +7510,97 @@
           "version_id"
         ],
         "title": "ConnectorManifests",
+        "type": "object"
+      },
+      "ConnectorProxyIdentitySpec": {
+        "description": "Public metadata an applier uses to generate a per-connector proxy keypair.\n\nCarries zero private key material. The applier generates an Ed25519 keypair\nlocally, writes the Secret directly to Kubernetes, and registers only the\npublic key via ``PUT /agents/{agent_id}/connectors/{connector}/proxy-key``.",
+        "properties": {
+          "audience": {
+            "title": "Audience",
+            "type": "string"
+          },
+          "connector": {
+            "title": "Connector",
+            "type": "string"
+          },
+          "exchange_audience": {
+            "title": "Exchange Audience",
+            "type": "string"
+          },
+          "issuer": {
+            "title": "Issuer",
+            "type": "string"
+          },
+          "key_generation": {
+            "minimum": 1.0,
+            "title": "Key Generation",
+            "type": "integer"
+          },
+          "labels": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "title": "Labels",
+            "type": "object"
+          },
+          "registered_public_key": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Registered Public Key"
+          },
+          "registration_id": {
+            "format": "uuid",
+            "title": "Registration Id",
+            "type": "string"
+          },
+          "secret_name": {
+            "title": "Secret Name",
+            "type": "string"
+          },
+          "tenant_id": {
+            "format": "uuid",
+            "title": "Tenant Id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "connector",
+          "registration_id",
+          "tenant_id",
+          "audience",
+          "issuer",
+          "exchange_audience",
+          "secret_name",
+          "key_generation"
+        ],
+        "title": "ConnectorProxyIdentitySpec",
+        "type": "object"
+      },
+      "ConnectorProxyKeyRegister": {
+        "additionalProperties": false,
+        "description": "Register ONLY the public half of a connector proxy's Ed25519 identity.",
+        "properties": {
+          "key_generation": {
+            "minimum": 1.0,
+            "title": "Key Generation",
+            "type": "integer"
+          },
+          "proxy_public_key": {
+            "title": "Proxy Public Key",
+            "type": "string"
+          }
+        },
+        "required": [
+          "key_generation",
+          "proxy_public_key"
+        ],
+        "title": "ConnectorProxyKeyRegister",
         "type": "object"
       },
       "ConsoleLoginCodeMint": {
@@ -24138,7 +24236,7 @@
     },
     "/agents/{agent_id}/connectors/{connector}": {
       "put": {
-        "description": "Operator-owned connector proof configuration (ADR 0297 Run 2a).\n\nAllocates the connector's immutable UUID on first reference and preserves it\nacross updates and upgrades. When no external ``proxy_public_key`` is\nsupplied and the installation proxy identity seed is configured, derives and\npersists the registration's unique Ed25519 public key.",
+        "description": "Operator-owned connector proof configuration (ADR 0297 Run 2a).\n\nAllocates the connector's immutable UUID on first reference and preserves it\nacross updates and upgrades. Setting ``rotate_proxy_key`` increments\n``proxy_key_generation`` and clears ``proxy_public_key`` (unless an explicit\nreplacement public key is provided in the same request) so the reconciler\nprovisions a fresh keypair locally and registers only the new public key.",
         "operationId": "configure_agent_connector_agents__agent_id__connectors__connector__put",
         "parameters": [
           {
@@ -24210,6 +24308,85 @@
           }
         },
         "summary": "Configure Agent Connector",
+        "tags": [
+          "agents"
+        ]
+      }
+    },
+    "/agents/{agent_id}/connectors/{connector}/proxy-key": {
+      "put": {
+        "description": "Register ONLY the public half of a locally generated connector proxy keypair.",
+        "operationId": "register_agent_connector_proxy_key_agents__agent_id__connectors__connector__proxy_key_put",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "agent_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "title": "Agent Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "connector",
+            "required": true,
+            "schema": {
+              "title": "Connector",
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "x-api-key",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "X-Api-Key"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ConnectorProxyKeyRegister"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HostedConnectorRegistrationOut"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Register Agent Connector Proxy Key",
         "tags": [
           "agents"
         ]
