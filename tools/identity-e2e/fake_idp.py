@@ -78,10 +78,12 @@ import re
 import ssl
 import sys
 import threading
+import time
 from collections.abc import Callable, Mapping
 from datetime import UTC, datetime, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
+from urllib.parse import parse_qs
 
 MAX_BODY = 65_536
 MAX_RECORDS = 500
@@ -450,6 +452,8 @@ def _handler(provider: Provider, *, lookup: bool) -> type[BaseHTTPRequestHandler
                 self._send(400, {"error": "bad_request"})
             elif lookup and self.path == "/lookup":
                 self._lookup(raw)
+            elif not lookup and self.path in {"/api/chat.postMessage", "/api/chat.update"}:
+                self._slack_reply(raw)
             elif not lookup and self.path.startswith("/reply/"):
                 self._reply(self.path.removeprefix("/reply/"), raw)
             elif not lookup and self.path == "/authority":
@@ -460,6 +464,18 @@ def _handler(provider: Provider, *, lookup: bool) -> type[BaseHTTPRequestHandler
                 self._roster(raw)
             else:
                 self._send(404, {"error": "not_found"})
+
+        def _slack_reply(self, raw: bytes) -> None:
+            if self.headers.get_content_type() == "application/json":
+                fields = json.loads(raw)
+            else:
+                fields = {key: values[0] for key, values in parse_qs(raw.decode()).items()}
+            channel = fields.get("channel")
+            if not channel:
+                self._send(200, {"ok": False, "error": "channel_not_found"})
+                return
+            stamp = fields.get("ts") or f"{time.time():.6f}"
+            self._send(200, {"ok": True, "channel": channel, "ts": stamp})
 
         def _roster(self, raw: bytes) -> None:
             if not provider.adapter_ok(self.headers.get(ADAPTER_SECRET_HEADER)):

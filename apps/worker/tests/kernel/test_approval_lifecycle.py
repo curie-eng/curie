@@ -5225,6 +5225,7 @@ _OPERATOR_OWNED_ROUTE_KEYS = {
         },
     },
     "separation": {"exclude_requester": True},
+    "proof_required_tools": ["mcp__example-ticket__approve"],
 }
 
 
@@ -5251,9 +5252,7 @@ def test_operator_owned_route_keys_do_not_change_card_targets(
     expected_card_channel: str,
     expected_conversation: str | None,
 ) -> None:
-    """ADR 0271 decision 1: ``approver_ticket`` and ``separation`` ride on a
-    route binding but are not card targets. The parser accepts them without
-    interpreting them, so the card lands exactly where it would without them."""
+    """The route delivers its card to the configured target with API policy present."""
 
     async def go() -> None:
         approvals = RecordingApprovals()
@@ -5276,7 +5275,7 @@ def test_operator_owned_route_keys_do_not_change_card_targets(
 def test_an_unrelated_unknown_route_key_is_still_refused_beside_operator_keys(
     make_harness,
 ) -> None:
-    """Liveness of the refusal: only the two operator-owned keys are new."""
+    """An unknown field still refuses creation alongside recognized API policy."""
 
     async def go() -> None:
         approvals = RecordingApprovals()

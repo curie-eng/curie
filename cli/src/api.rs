@@ -473,6 +473,8 @@ pub struct ApprovalRouteBindingResponse {
         skip_serializing_if = "Option::is_none"
     )]
     pub remind_every_s: Option<Option<u64>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proof_required_tools: Option<Vec<String>>,
     /// ADR 0271: the approver-ticket selector registered on this route, with
     /// the server-owned pinned `ceiling.approver_role`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -676,6 +678,8 @@ pub struct ApprovalRouteBindingWrite {
     )]
     pub remind_every_s: Option<Option<u64>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proof_required_tools: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub approver_ticket: Option<ApproverTicketWrite>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub separation: Option<ApprovalSeparationWrite>,
@@ -842,6 +846,8 @@ pub struct RouteBindingInput {
     #[serde(default, deserialize_with = "deserialize_route_deadline")]
     pub expires_in_seconds: Option<Option<u64>>,
     #[serde(default)]
+    pub proof_required_tools: Option<Vec<String>>,
+    #[serde(default)]
     pub approver_ticket: Option<ApproverTicketWrite>,
     #[serde(default)]
     pub separation: Option<ApprovalSeparationWrite>,
@@ -882,6 +888,7 @@ impl From<RouteBindingInput> for ApprovalRouteBindingWrite {
             notification: input.notification,
             approvers: input.approvers.map(Into::into),
             expires_in_seconds: input.expires_in_seconds,
+            proof_required_tools: input.proof_required_tools,
             approver_ticket: input.approver_ticket,
             separation: input.separation,
             remind_every_s: input.remind_every_s,

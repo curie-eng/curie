@@ -565,6 +565,8 @@ class Settings(BaseSettings):
         validation_alias="CURIE_CONNECTOR_PROOF_KEY_DIR",
     )
 
+    connector_proof_issuer: str = Field(default="", validation_alias="CURIE_CONNECTOR_PROOF_ISSUER")
+
     # The runs stream approval resolutions enqueue resume turns onto (#244).
     # Must match the worker's CURIE_STREAM (its consumer side) -- which is why
     # the default is the shared declaration both lanes import (#492) rather than

@@ -64,6 +64,10 @@ class _StoredWithoutNulls(BaseModel):
         }
 
 
+def oidc_approval_user(issuer: str, subject: str) -> str:
+    return f"oidc:{issuer} {subject}"
+
+
 class ApprovalApprovers(_StoredWithoutNulls):
     """WHO may resolve a route's approvals (#420), as opposed to the binding's
     ``resolution``, which is only WHERE the interactive card posts.
@@ -123,7 +127,13 @@ class ApprovalApprovers(_StoredWithoutNulls):
             # ever expire.
             raise ValueError("approvers users, when present, must contain at least one user ID")
         for user in value:
-            if not SLACK_USER_ID.match(user):
+            if user.startswith("oidc:"):
+                issuer, separator, subject = user.removeprefix("oidc:").partition(" ")
+                if not separator or not issuer or not subject:
+                    raise ValueError("OIDC approver entries require an exact issuer and subject")
+                _issuer_text(issuer)
+                _ticket_text(subject)
+            elif not SLACK_USER_ID.match(user):
                 raise ValueError(
                     f"approvers user {user!r} is not a Slack user ID: pass the "
                     "ID (e.g. U0123ABCD, or W0123ABCD on enterprise grid), not "
@@ -444,6 +454,18 @@ class ApprovalRouteBinding(_StoredWithoutNulls):
     approvers: ApprovalApprovers | None = None
     expires_in_seconds: int | None = Field(default=None, strict=True, gt=0, le=315_360_000)
     remind_every_s: int | None = Field(default=None, strict=True, gt=0, le=2**31 - 1)
+    proof_required_tools: list[str] | None = Field(default=None, min_length=1, max_length=256)
+
+    @field_validator("proof_required_tools")
+    @classmethod
+    def _proof_tools_are_connector_tools(cls, value: list[str] | None) -> list[str] | None:
+        if value is not None and (
+            len(value) != len(set(value))
+            or any(re.fullmatch(r"mcp__(?!plugin_)[^_].*?__.+", tool) is None for tool in value)
+        ):
+            raise ValueError("proof_required_tools must list distinct MCP connector tools")
+        return value
+
     approver_ticket: ApproverTicketRegistration | None = None
     separation: ApprovalSeparation | None = None
 
@@ -649,6 +671,9 @@ class ApprovalRouteBindingOut(BaseModel):
             )
         )
 
+    proof_required_tools: list[str] | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
     approver_ticket: ApproverTicketOut | None = Field(
         default=None, exclude_if=lambda value: value is None
     )

@@ -3830,6 +3830,22 @@
               }
             ]
           },
+          "proof_required_tools": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "string"
+                },
+                "maxItems": 256,
+                "minItems": 1,
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Proof Required Tools"
+          },
           "remind_every_s": {
             "anyOf": [
               {
@@ -3917,6 +3933,20 @@
                 "type": "null"
               }
             ]
+          },
+          "proof_required_tools": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Proof Required Tools"
           },
           "remind_every_s": {
             "anyOf": [

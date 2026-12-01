@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import hashlib
 import uuid
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from types import SimpleNamespace
 from typing import Any
@@ -30,10 +30,13 @@ PATH = "/v1/internal/identity/turn-authority/check"
 def queued_invocation(
     provider: SimpleNamespace, valkey: redis.Redis, stream: str, *, grid: bool = False,
     trusted: tuple[Any, ...] = (), slack: Any = None,
+    prepare_scope: Callable[[dict[str, Any]], None] | None = None,
 ) -> Iterator[SimpleNamespace]:
     """@spec HTTP-INVOCATION-EXECUTION-8/16/21/24: use ingress, never a test sealing oracle."""
     scope = membership._scope(provider.url, grid=grid)
     scope["trusted"] = trusted
+    if prepare_scope is not None:
+        prepare_scope(scope)
     module = membership._runtime_api()
     identity_client = HttpIdentityClient(tls_context=provider.tls)
     try:

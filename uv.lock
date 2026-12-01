@@ -819,6 +819,7 @@ dependencies = [
     { name = "pynacl" },
     { name = "python-multipart" },
     { name = "redis" },
+    { name = "rfc8785" },
     { name = "sqlalchemy", extra = ["asyncio"] },
     { name = "uvicorn", extra = ["standard"] },
 ]
@@ -848,6 +849,7 @@ requires-dist = [
     { name = "pynacl", specifier = ">=1.5" },
     { name = "python-multipart", specifier = ">=0.0.18" },
     { name = "redis", specifier = ">=5.0" },
+    { name = "rfc8785", specifier = ">=0.1.4" },
     { name = "sqlalchemy", extras = ["asyncio"], specifier = ">=2.0" },
     { name = "uvicorn", extras = ["standard"], specifier = ">=0.51.0" },
 ]

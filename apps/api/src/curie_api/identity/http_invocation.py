@@ -944,14 +944,17 @@ class CurrentHttpInvocation:
     _sealable: bool = field(default=True, repr=False)
     _open: bool = field(default=True, repr=False)
 
+    def verified_facts(self) -> ValidatedFacts:
+        if not self._open or not self.session.in_transaction():
+            _unavailable()
+        return self._facts
+
     def verified_identity(self) -> codec.ContextCanonicalV1 | None:
         """The freshly verified canonical identity, only for a resolved outcome.
 
         Valid only while the boundary is open. @spec CONNECTOR-REQUESTER-1.
         """
-        if not self._open or not self.session.in_transaction():
-            _unavailable()
-        return resolved_identity(self._facts)
+        return resolved_identity(self.verified_facts())
 
     def require_original_requester(self) -> None:
         """The original requester, freshly resolved, active and unchanged, or a refusal.
@@ -1119,6 +1122,7 @@ async def current_source_authority(
     request: Request, *, runtime: HttpInvocationRuntime, client: HttpIdentityClient,
     registration: AnyReceiverRegistration, source: AuthenticatedSource,
     intent_digest: str = "", original: codec.InvocationContextV1 | None = None,
+    preserve_inactive: bool = False,
 ) -> AsyncIterator[CurrentHttpInvocation]:
     """One caller's lookup/application/reader owner, purpose and role invocation.
 
@@ -1162,6 +1166,16 @@ async def current_source_authority(
                         if current != captured:
                             raise _StaleCapture
                         source_facts(observation.response_bytes, lookup, credential)
+                        if (
+                            preserve_inactive and original is not None
+                            and original.principal is not None
+                        ):
+                            principal = await writer.get(
+                                Principal, uuid.UUID(original.principal.principal_id),
+                                populate_existing=True,
+                            )
+                            if principal is None or principal.status != "active":
+                                _unavailable()
                         application = await principal_authority.apply_http_principal(
                             writer, capture=captured.authority, request=lookup,
                             response_bytes=observation.response_bytes,
@@ -1518,7 +1532,7 @@ async def current_turn_answer(
 
 @asynccontextmanager
 async def current_http_approval_caller(
-    request: Request, context: codec.InvocationContextV1,
+    request: Request, context: codec.InvocationContextV1, *, preserve_inactive: bool = False,
 ) -> AsyncIterator[CurrentHttpInvocation]:
     """Read-only preparation for the separate insert owner.
 
@@ -1531,7 +1545,7 @@ async def current_http_approval_caller(
     registration, source = turn_invocation_source(runtime, context)
     async with current_source_authority(
         request, runtime=runtime, client=client, registration=registration,
-        source=source, original=context,
+        source=source, original=context, preserve_inactive=preserve_inactive,
     ) as caller:
         yield caller
 
