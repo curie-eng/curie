@@ -6,13 +6,12 @@ public key, unexpired, and names an agent on the connector's rendered
 request is refused in the shape ``tests/vectors/connector-caller-refusal.json``
 freezes, without contacting the server.
 
-Paths are not special-cased, except a route the connector declares (ADR
-0240). The bundled Claude CLI sends the header on its OAuth discovery and
-registration requests as well as on ``/mcp``, so those are checked and
-forwarded like any other; an admitted caller reaches whatever the server
-serves, and a refused one reaches nothing. A declared route admits only a
-``ccr`` route token for this connector, streams its body under the route's own
-limit, and is the only place such a token is admitted.
+The bundled Claude CLI sends the caller header on OAuth discovery and
+registration requests as well as on ``/mcp``. On a connector with gated
+tools, ``/mcp`` requires inspectable JSON-RPC on POST and accepts bodyless
+GET and DELETE for sessions. A route the connector declares admits only a
+``ccr`` route token for this connector and streams its body under the route's
+own limit (ADR 0240).
 
 ADR 0271 decision 7: when an admitted ``tools/call`` spends a grant, the proxy
 tells the connector so with one ``X-Curie-Grant-Verified`` header carrying the
@@ -482,25 +481,59 @@ class _ToolCalls:
     batch: bool
 
 
-def _tool_calls(body: bytes) -> _ToolCalls:
-    """Tool calls in one JSON object or a top-level JSON array (a batch).
+class _McpInspectionError(ValueError):
+    """A fixed refusal reason safe to log."""
 
-    Invalid JSON, and a value that is neither an object nor an array, yields
-    no calls, so the body stays on the forward path. Each array element uses
-    the same per-object rules as a single request.
-    """
 
-    try:
+def _unique_object(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    result: dict[str, object] = {}
+    for key, value in pairs:
+        if key in result:
+            raise _McpInspectionError("duplicate_json_key")
+        result[key] = value
+    return result
+
+
+def _reject_json_constant(_: str) -> None:
+    raise _McpInspectionError("invalid_json")
+
+
+def _mcp_tool_call(message: object) -> _ToolCall | None:
+    if not isinstance(message, dict) or message.get("jsonrpc") != "2.0":
+        raise _McpInspectionError("unclassifiable_message")
+
+    method = message.get("method")
+    if isinstance(method, str) and method and "result" not in message and "error" not in message:
+        call = _tool_call(message)
+        if method != "tools/call" or call is not None:
+            return call
+    if (
+        "method" not in message
+        and "id" in message
+        and ("result" in message) != ("error" in message)
+    ):
+        return None
+    raise _McpInspectionError("unclassifiable_message")
+
+
+def _tool_calls(body: bytes, *, inspect_mcp: bool) -> _ToolCalls:
+    """Classify every message before applying grants on a gated MCP endpoint."""
+
+    if inspect_mcp:
+        parsed = json.loads(
+            body.decode("utf-8"),
+            object_pairs_hook=_unique_object,
+            parse_constant=_reject_json_constant,
+        )
+    else:
         parsed = json.loads(body)
-    except ValueError:
-        return _ToolCalls(calls=(), batch=False)
-    if isinstance(parsed, dict):
-        call = _tool_call(parsed)
-        return _ToolCalls(calls=(call,) if call is not None else (), batch=False)
-    if not isinstance(parsed, list):
-        return _ToolCalls(calls=(), batch=False)
-    found = (_tool_call(item) for item in parsed)
-    return _ToolCalls(calls=tuple(call for call in found if call is not None), batch=True)
+    batch = isinstance(parsed, list)
+    messages = parsed if batch else [parsed]
+    if inspect_mcp and not messages:
+        raise _McpInspectionError("unclassifiable_message")
+    classify = _mcp_tool_call if inspect_mcp else _tool_call
+    found = (classify(message) for message in messages)
+    return _ToolCalls(calls=tuple(call for call in found if call is not None), batch=batch)
 
 
 def _is_gated(config: ProxyConfig, name: str) -> bool:
@@ -612,7 +645,9 @@ def _matching_grant(
     return None
 
 
-def _grant_refused(request: web.Request, agent: str, body: bytes, now: int) -> _GrantCheck:
+def _grant_refused(
+    request: web.Request, agent: str, body: bytes, now: int, *, inspect_mcp: bool
+) -> _GrantCheck:
     """Refuse, attest or forward the tools/call in this admitted POST (ADR 0271 decision 7).
 
     A gated call needs exactly one live grant for it, spent here. Two gated
@@ -632,7 +667,12 @@ def _grant_refused(request: web.Request, agent: str, body: bytes, now: int) -> _
     """
 
     config = request.app[_CONFIG]
-    found = _tool_calls(body)
+    try:
+        found = _tool_calls(body, inspect_mcp=inspect_mcp)
+    except _McpInspectionError as exc:
+        return _GrantCheck(refusal=str(exc))
+    except (ValueError, RecursionError):
+        return _GrantCheck(refusal="invalid_json" if inspect_mcp else None)
     presented = request.headers.getall(GRANT_HEADER, [])
     gated = [call for call in found.calls if _is_gated(config, call.name)]
     if gated:
@@ -717,6 +757,16 @@ def _shadows_route(request: web.Request) -> bool:
 
     spelled = _spelling(request.rel_url.raw_path)
     return any(spelled == _spelling(route.path) for route in request.app[_CONFIG].routes)
+
+
+def _mcp_transport_refusal(request: web.Request) -> str | None:
+    if request.method not in {"POST", "GET", "DELETE"}:
+        return "unsupported_method"
+    if "Content-Encoding" in request.headers:
+        return "content_encoding"
+    if request.method != "POST" and request.body_exists:
+        return "session_body"
+    return None
 
 
 class _BodyTooLarge(Exception):
@@ -828,7 +878,6 @@ async def _handle(request: web.Request, handler: Handler) -> web.StreamResponse:
     grant_reason: str | None = None
     attested: str | None = None
     body: bytes | None = None
-    buffered = False
     counted: _CountedBody | None = None
     if refusal is None and route is not None:
         # Never buffered: a declared route takes files, and the limit is its own.
@@ -836,27 +885,35 @@ async def _handle(request: web.Request, handler: Handler) -> web.StreamResponse:
             return _too_large(request, decision.agent, route)
         if request.body_exists:
             counted = _CountedBody(request, route.max_body_bytes)
-    elif refusal is None and request.method == "POST" and request.body_exists:
-        try:
-            body = await request.read()
-        except web.HTTPRequestEntityTooLarge:
-            # A body over 1 MiB is refused rather than forwarded unread.
-            return _too_large(request, decision.agent, None)
-        buffered = True
-        check = (
-            _GrantCheck(refusal=GRANT_BODY_TOO_LARGE)
-            if len(body) > _MAX_BODY_BYTES
-            else _grant_refused(request, decision.agent or "", body, int(request.app[_CLOCK]()))
-        )
-        grant_reason, attested = check.refusal, check.attested
+    elif refusal is None:
+        inspect_mcp = bool(config.gated_tools) and _spelling(request.rel_url.raw_path) == "/mcp"
+        if inspect_mcp:
+            grant_reason = _mcp_transport_refusal(request)
+        read_post = request.method == "POST" and (inspect_mcp or request.body_exists)
+        if grant_reason is None and read_post:
+            try:
+                body = await request.read()
+            except web.HTTPRequestEntityTooLarge:
+                return _too_large(request, decision.agent, None)
+            check = (
+                _GrantCheck(refusal=GRANT_BODY_TOO_LARGE)
+                if len(body) > _MAX_BODY_BYTES
+                else _grant_refused(
+                    request,
+                    decision.agent or "",
+                    body,
+                    int(request.app[_CLOCK]()),
+                    inspect_mcp=inspect_mcp,
+                )
+            )
+            grant_reason, attested = check.refusal, check.attested
+        elif grant_reason is None and request.body_exists:
+            # ADR 0240 decision 3: other methods stream under the same 1 MiB limit.
+            if _declared_too_large(request, _MAX_BODY_BYTES):
+                return _too_large(request, decision.agent, None)
+            counted = _CountedBody(request, _MAX_BODY_BYTES)
         if grant_reason is not None:
             refusal = caller.GRANT_REQUIRED
-    elif refusal is None and request.body_exists:
-        # ADR 0240 decision 3: an undeclared path keeps the 1 MiB limit for
-        # every method. Other methods stay streamed, but they are counted.
-        if _declared_too_large(request, _MAX_BODY_BYTES):
-            return _too_large(request, decision.agent, None)
-        counted = _CountedBody(request, _MAX_BODY_BYTES)
     # The path is decoded, so it is quoted: an encoded newline in it stays
     # `\n` inside this line rather than starting a line of its own.
     # ``grant=`` names which grant check refused, from a fixed set, and is
@@ -904,7 +961,7 @@ async def _handle(request: web.Request, handler: Handler) -> web.StreamResponse:
     for name, value in _identity_headers(decision, route=route is not None, attested=attested):
         forwarded.add(name, value)
     data: object
-    if buffered:
+    if body is not None:
         data = body
     elif counted is not None:
         data = counted.chunks()
