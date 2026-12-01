@@ -103,6 +103,7 @@ def slack_evidence(**changes: Any) -> dict[str, Any]:
 
 def answer(
     case: SimpleNamespace, *, operation: str = "resolve", body: bytes | None = None,
+    actor: str = SENDER,
     signed_body: bytes | None = None, apr_evidence: dict[str, Any] | None = None,
     receiver: tuple[str, bytes] | None = None, **proof_changes: Any,
 ) -> tuple[bytes, dict[str, str]]:
@@ -113,9 +114,9 @@ def answer(
             "disposition": "rejected", "reason": "synthetic stranded approval",
             "recovery_key": f"rk-{uuid.uuid4().hex}",
         }, separators=(",", ":")).encode()
-    evidence = slack_evidence() if apr_evidence is None else apr_evidence
+    evidence = slack_evidence(user_id=actor) if apr_evidence is None else apr_evidence
     apr = approval_principal.mint(
-        get_settings().approval_chat_attester_secret, subject=SENDER, kind="chat",
+        get_settings().approval_chat_attester_secret, subject=actor, kind="chat",
         actor_channel=row["card_channel"], approval_id=str(row["id"]),
         scope=approval_principal.APPROVE_SCOPE, exp=int(time.time()) + 60,
         slack=SlackEvidence.model_validate(evidence),
@@ -130,7 +131,7 @@ def answer(
         "body_sha256": hashlib.sha256(body if signed_body is None else signed_body).hexdigest(),
         "attestation_sha256": hashlib.sha256(apr.encode("ascii")).hexdigest(),
         "native_channel_id": row["card_channel"],
-        "slack": {**slack_evidence(), "enterprise_ids": ()},
+        "slack": {**slack_evidence(user_id=actor), "enterprise_ids": ()},
         **proof_changes,
     }
     ring = codec.build_identity_keyring("receiver", ((receiver_id, 1, key),))

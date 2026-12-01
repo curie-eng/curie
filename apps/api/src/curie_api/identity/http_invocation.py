@@ -944,14 +944,17 @@ class CurrentHttpInvocation:
     _sealable: bool = field(default=True, repr=False)
     _open: bool = field(default=True, repr=False)
 
+    def verified_facts(self) -> ValidatedFacts:
+        if not self._open or not self.session.in_transaction():
+            _unavailable()
+        return self._facts
+
     def verified_identity(self) -> codec.ContextCanonicalV1 | None:
         """The freshly verified canonical identity, only for a resolved outcome.
 
         Valid only while the boundary is open. @spec CONNECTOR-REQUESTER-1.
         """
-        if not self._open or not self.session.in_transaction():
-            _unavailable()
-        return resolved_identity(self._facts)
+        return resolved_identity(self.verified_facts())
 
     def require_original_requester(self) -> None:
         """The original requester, freshly resolved, active and unchanged, or a refusal.

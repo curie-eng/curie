@@ -1,4 +1,5 @@
 import time
+from datetime import UTC, datetime
 from types import SimpleNamespace
 from typing import Any
 from uuid import UUID
@@ -10,16 +11,27 @@ from curie_api.approval_auth import CONSOLE_SESSION_COOKIE
 from curie_api.config import get_settings
 from curie_api.crud import approvals, console
 from curie_api.identity.http_approval_answer import approved_resume_authority
-from curie_api.models import Agent, Principal
+from curie_api.models import (
+    Agent,
+    AgentAccessPolicy,
+    Principal,
+    PrincipalTeam,
+    Team,
+    TenantIdentityProvider,
+)
 from fastapi import HTTPException
 from role_policy_support import run
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from apps.api.tests.test_http_approval_answers import answer, resolve
+from apps.api.tests.test_http_approval_answers import answer, resolve, slack_evidence
 from apps.api.tests.test_http_approval_creation import creation_case as creation_case
-from apps.api.tests.test_http_approval_creation import opened, post, rows
+from apps.api.tests.test_http_approval_creation import opened, post, request_for, rows
 from apps.api.tests.test_http_approval_legacy_writers import operator_headers
-from apps.api.tests.test_http_invocation_membership import synthetic_provider as synthetic_provider
+from apps.api.tests.test_http_invocation_membership import ACCOUNT, GRID_ORG, SENDER
+from apps.api.tests.test_http_requester_projection import admit_raw_sender
+from apps.api.tests.test_http_requester_projection import synthetic_provider as synthetic_provider
+from apps.api.tests.test_http_turn_authority import queued_invocation
 
 ROUTE = "connector-decision"
 TOOL = "mcp__acme__write"
@@ -251,3 +263,138 @@ def test_listed_resume_publication_preserves_disabled_requester(
             if entry_id not in before:
                 valkey.xdel(runs_stream, entry_id)
         get_settings.cache_clear()
+
+
+@pytest.mark.parametrize("outcome", ["inactive", "revoked"])
+def test_unlinked_requester_cannot_seal_after_linking_to_an_inactive_identity(
+    clean_db: None, synthetic_provider: SimpleNamespace, valkey: redis.Redis, runs_stream: str,
+    monkeypatch: pytest.MonkeyPatch, outcome: str,
+) -> None:
+    monkeypatch.setenv("CURIE_CONNECTOR_PROOF_ISSUER", INSTALLATION_ISSUER)
+    get_settings.cache_clear()
+    synthetic_provider.outcomes[SENDER] = "unresolved"
+    try:
+        with queued_invocation(
+            synthetic_provider, valkey, runs_stream, prepare_scope=admit_raw_sender,
+        ) as case:
+            assert case.context.outcome == "unresolved"
+            case.request = request_for(case)
+            configure(case, {"users": [OPERATOR]})
+            synthetic_provider.outcomes[SENDER] = outcome
+            denied = post(case)
+            assert (denied.status_code, denied.json()) == (403, {"detail": "caller_not_allowed"})
+            assert not rows(case.request["approval"]["dedupe_key"])
+            synthetic_provider.outcomes[SENDER] = "unresolved"
+            created = post(case)
+            assert created.status_code == 201, created.text
+            row = rows(case.request["approval"]["dedupe_key"])[0]
+            assert row["proof_request"]["requester"] == {
+                "kind": "slack", "issuer": f"{INSTALLATION_ISSUER}:slack:{ACCOUNT}",
+                "subject": SENDER,
+            }
+    finally:
+        get_settings.cache_clear()
+
+
+@pytest.mark.parametrize(("grid", "outcome", "status"), [
+    (False, "inactive", 403),
+    (False, "revoked", 403),
+    (True, "unresolved", 403),
+    (False, "unresolved", 200),
+])
+def test_connector_approval_requires_an_unresolved_workspace_approver_for_slack_fallback(
+    clean_db: None, synthetic_provider: SimpleNamespace, valkey: redis.Redis, runs_stream: str,
+    monkeypatch: pytest.MonkeyPatch, grid: bool, outcome: str, status: int,
+) -> None:
+    actor = "U0RAWAPPROVER"
+    synthetic_provider.outcomes[actor] = outcome
+    synthetic_provider.subjects[actor] = "synthetic-approver-subject"
+
+    def prepare_scope(scope: dict[str, Any]) -> None:
+        scope["human_native_ids"] = (SENDER, actor)
+        admit_raw_sender(scope, role="approver", native_id=actor)
+
+    monkeypatch.setenv("CURIE_CONNECTOR_PROOF_ISSUER", INSTALLATION_ISSUER)
+    get_settings.cache_clear()
+    before = {entry_id for entry_id, _ in valkey.xrange(runs_stream)}
+    try:
+        with queued_invocation(
+            synthetic_provider, valkey, runs_stream, grid=grid, prepare_scope=prepare_scope,
+        ) as case:
+            case.request = request_for(case)
+            configure(case, {"users": [actor]})
+            created = post(case)
+            assert created.status_code == 201, created.text
+            case.row = {**case.request["approval"], "id": created.json()["id"]}
+            evidence = slack_evidence(
+                user_id=actor, interaction_user_team_id=case.scope["account"],
+                enterprise_ids=[GRID_ORG] if grid else [],
+            )
+            response = resolve(case, *answer(
+                case, actor=actor, apr_evidence=evidence,
+                slack={**evidence, "enterprise_ids": tuple(evidence["enterprise_ids"])},
+            ))
+            assert response.status_code == status, response.text
+            row = rows(case.row["dedupe_key"])[0]
+            if status == 403:
+                assert response.json() == {"detail": "identity_policy"}
+                assert row["status"] == "pending" and row["proof_approver"] is None
+            else:
+                assert row["status"] == "approved"
+                assert row["proof_approver"] == {
+                    "kind": "slack", "issuer": f"{INSTALLATION_ISSUER}:slack:{ACCOUNT}",
+                    "subject": actor,
+                }
+    finally:
+        for entry_id, _ in valkey.xrange(runs_stream):
+            if entry_id not in before:
+                valkey.xdel(runs_stream, entry_id)
+        get_settings.cache_clear()
+
+
+def test_listed_oidc_approver_cannot_use_a_retained_team_snapshot(
+    creation_case: SimpleNamespace, valkey: redis.Redis, runs_stream: str,
+) -> None:
+    case = creation_case
+    configure(case, {"users": [f"oidc:{case.context.canonical.issuer} {OIDC_SUBJECT}"]})
+    created = post(case)
+    assert created.status_code == 201, created.text
+    headers = console_session(case)
+    tenant_id = UUID(case.scope["tenant"])
+
+    async def retain_stale_membership(factory: async_sessionmaker[AsyncSession]) -> None:
+        async with factory() as session, session.begin():
+            idp = await session.get(TenantIdentityProvider, tenant_id)
+            assert idp is not None
+            member = await session.scalar(select(Principal).where(
+                Principal.tenant_id == tenant_id, Principal.idp_subject == OIDC_SUBJECT,
+            ))
+            policy = await session.get(AgentAccessPolicy, UUID(case.scope["agent"]))
+            assert member is not None and policy is not None
+            team = Team(
+                tenant_id=tenant_id, name="Synthetic retained approver team", source="idp_group",
+                external_id="SyntheticRevokedGroup", managed_by=idp.managed_by,
+                epoch=1, member_count=1, digest="synthetic-old-snapshot",
+                last_synced_at=datetime.now(UTC),
+            )
+            session.add(team)
+            await session.flush()
+            session.add(PrincipalTeam(
+                tenant_id=tenant_id, principal_id=member.id, team_id=team.id, source="idp_group",
+            ))
+            policy.approver_team_id = team.id
+
+    run(retain_stale_membership)
+    before = {entry_id for entry_id, _ in valkey.xrange(runs_stream)}
+    try:
+        denied = case.client.post(
+            f"/approvals/{created.json()['id']}/resolve",
+            json={"decision": "approved"}, headers=headers,
+        )
+        assert (denied.status_code, denied.json()) == (403, {"detail": "identity_policy"})
+        row = rows(case.request["approval"]["dedupe_key"])[0]
+        assert row["status"] == "pending" and row["proof_approver"] is None
+    finally:
+        for entry_id, _ in valkey.xrange(runs_stream):
+            if entry_id not in before:
+                valkey.xdel(runs_stream, entry_id)

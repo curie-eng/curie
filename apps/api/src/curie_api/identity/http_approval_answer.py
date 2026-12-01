@@ -43,7 +43,6 @@ from curie_api import (
 from curie_api.approval_auth import AuthenticatedApprovalPrincipal
 from curie_api.approval_selection import SelectionRefused
 from curie_api.approval_teams import (
-    approval_team_decision,
     authenticated_actor_evidence,
     team_restriction,
 )
@@ -817,7 +816,7 @@ class _Composition:
         await self._judge_selection(session, current_facts)
         if self.row.proof_request is not None and "invocation" in current_facts:
             actor = connector_requester(
-                self.saved, resolved_identity(current_facts["invocation"]),
+                self.saved, current_facts["invocation"],
                 human=self.applications["invocation"].principal_id is not None,
             )
             if actor.model_dump(mode="json") != self.row.proof_request["requester"]:
@@ -1011,6 +1010,8 @@ async def _listed_actor(
         AgentAccessPolicy, AgentAccessPolicy.role_configuration.is_(None),
     ).where(AgentAccessPolicy.agent_id == agent.id))).one_or_none()
     if policy is not None:
+        if policy[0].approver_team_id is not None:
+            _refuse(403, "identity_policy")
         roles = agent_role_policy.stored_snapshot(policy[0], policy[1], tenant_id=tenant_id,
                                                   agent_id=agent.id)
         approver_role = None if roles is None else roles.roles.approver
@@ -1040,9 +1041,6 @@ async def _listed_actor(
         _refuse(403, "identity_policy")
     if not explicit_decision_user(approvers.users, actor):
         _refuse(403, "identity_policy")
-    team = await approval_team_decision(session, row, principal)
-    if not team.allowed:
-        _refuse(403, "identity_policy")
     return actor
 
 
@@ -1071,7 +1069,7 @@ async def answer_listed_http_approval(
     async with current_http_approval_caller(request, original) as caller:
         if require_linked:
             caller.require_original_requester()
-        invoker = connector_requester(original, caller.verified_identity(), human=require_linked)
+        invoker = connector_requester(original, caller.verified_facts(), human=require_linked)
         if invoker.model_dump(mode="json") != expected_requester:
             _refuse(403, "identity_policy")
     async with identity_fence.mutation(state.sessionmaker, state.valkey) as writer:
@@ -1130,7 +1128,7 @@ async def _listed_resume(
             or verified_capsule(runtime, row) != saved or saved.status != "approved"
         ):
             _refuse(403, "identity_policy")
-        requester = connector_requester(original, caller.verified_identity(), human=require_linked)
+        requester = connector_requester(original, caller.verified_facts(), human=require_linked)
         actor = DecisionIdentity.model_validate(row.proof_approver)
         if (
             actor.kind != saved.decision_actor
@@ -1327,16 +1325,21 @@ async def _decide(
             locked.resolution_note = answer.note
             locked.resolved_at = datetime.now(UTC).replace(tzinfo=None)
             if locked.proof_request is not None:
-                slack, identity = principal.slack, resolved_identity(current_facts["approver"])
-                if principal.kind != "chat" or slack is None:
+                facts = current_facts["approver"]
+                identity = resolved_identity(facts)
+                if principal.kind != "chat" or principal.slack is None:
                     _refuse(403, "identity_policy")
                 if identity is None:
-                    if not actor.independent_human() or not slack.interaction_user_team_id:
+                    sender = actor.source.sender
+                    if (
+                        facts.outcome != "unresolved" or not actor.independent_human()
+                        or sender.namespace.kind != "slack_workspace"
+                    ):
                         _refuse(403, "identity_policy")
                     issuer = installation_issuer(get_settings().connector_proof_issuer)
                     sealed_actor = DecisionIdentity(
-                        kind="slack", issuer=f"{issuer}:slack:{slack.interaction_user_team_id}",
-                        subject=principal.subject,
+                        kind="slack", issuer=f"{issuer}:slack:{sender.namespace.key}",
+                        subject=sender.native_id,
                     )
                 else:
                     sealed_actor = DecisionIdentity(

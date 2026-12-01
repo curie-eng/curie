@@ -58,6 +58,7 @@ from .http_invocation import (
     binding_requires_http_identity,
     current_http_approval_caller,
     current_slack_scope,
+    resolved_identity,
     revalidate_http_approval_caller,
     source_facts,
 )
@@ -1122,19 +1123,20 @@ def _seal(
 
 def connector_requester(
     original: codec.InvocationContextV1 | wire.ApprovalContextV1,
-    verified: codec.ContextCanonicalV1 | None,
+    current: ValidatedFacts,
     *,
     human: bool,
 ) -> DecisionIdentity:
     scope = original.scope
     if scope.provider != "slack":
         _refuse(403, "identity_policy")
+    verified = resolved_identity(current)
     if human and original.outcome == "resolved" and verified is not None:
         if verified != original.canonical:
             _refuse(403, "identity_policy")
         return DecisionIdentity(kind="slack", issuer=verified.issuer, subject=verified.subject)
     if (
-        original.outcome == "unresolved" and original.independent_human and verified is None
+        original.outcome == current.outcome == "unresolved" and original.independent_human
         and scope.namespace.kind == "slack_workspace"
     ):
         issuer = installation_issuer(get_settings().connector_proof_issuer)
@@ -1239,7 +1241,7 @@ async def create_http_approval(
                 caller.require_original_requester()
             if proof_pair is not None:
                 requester = connector_requester(
-                    original, caller.verified_identity(), human=require_linked,
+                    original, caller.verified_facts(), human=require_linked,
                 )
                 try:
                     args_sha256 = creation_arguments_digest(await request.body())
