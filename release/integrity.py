@@ -31,6 +31,7 @@ unverifiable artifact.
 import argparse
 import hashlib
 import json
+import re
 import sys
 from pathlib import Path
 
@@ -56,9 +57,30 @@ def chart_asset(version: str) -> str:
     return f"curie-{version}.tgz"
 
 
+def connector_wheel_version(version: str) -> str:
+    """Map the release's SemVer to a unique PEP 440 wheel version."""
+    core, _, build = version.partition("+")
+    base, _, prerelease = core.partition("-")
+    local = []
+    standard = re.fullmatch(r"(alpha|beta|rc)\.(0|[1-9][0-9]*)", prerelease)
+    if standard:
+        labels = {"alpha": "a", "beta": "b", "rc": "rc"}
+        base += labels[standard[1]] + standard[2]
+    elif prerelease:
+        base += ".dev0"
+        local.append("pre" + prerelease.encode().hex())
+    if build:
+        local.append("build" + build.encode().hex())
+    return base + ("+" + ".".join(local) if local else "")
+
+
+def connector_wheel_asset(version: str) -> str:
+    return f"curie_connector_auth-{connector_wheel_version(version)}-py3-none-any.whl"
+
+
 def required_assets(version: str) -> list[str]:
     """Every asset the release must publish, in a stable order."""
-    return [*BINARY_ASSETS, chart_asset(version), COMPOSE_ASSET]
+    return [*BINARY_ASSETS, chart_asset(version), COMPOSE_ASSET, connector_wheel_asset(version)]
 
 
 def _is_integrity_artifact(name: str) -> bool:

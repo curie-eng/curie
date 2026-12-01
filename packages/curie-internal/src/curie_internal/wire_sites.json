@@ -250,6 +250,10 @@
       "value": "curie:work-item:ci:",
       "reason": "Shared channel protocol CI round key declaration"
     },
+    "packages/connector-auth/src/curie_connector_auth/replay.py:RedisReplayStore.reserve:1": {
+      "value": "curie:connector-approval:",
+      "reason": "Connector approval replay reservation scoped by issuer, audience and nonce with a token expiry bound"
+    },
     "packages/curie-internal/src/curie_internal/keyspace.py:module:1": {
       "value": "curie:kill:",
       "reason": "Canonical shared internal wire key declaration"

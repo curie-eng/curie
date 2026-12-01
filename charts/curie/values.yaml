@@ -1427,6 +1427,34 @@ factory:
 # ---------------------------------------------------------------------------
 api:
   deploy: true
+  # ADR 0297 connector proof signing keys. Each purpose uses a dedicated
+  # Secret in the release namespace, mounted read-only by the API container.
+  # With no existingSecret, Helm generates a key and preserves it on upgrade.
+  # Helm includes chart-generated private key bytes in its release record.
+  # Supply both existing Secrets from the first install to keep private key
+  # bytes out of that record. Earlier Helm revisions retain generated keys.
+  # Each referenced entry is a JSON object with active_private_key_pem
+  # (an Ed25519 PKCS#8 PEM) and overlap_public_keys (an array of unpadded
+  # base64url Ed25519 public keys, empty at first install).
+  # For rotation, add the next public key to the overlap array first. Update
+  # every pinned receiver and wait a full 60-second cache interval after
+  # every API replica serves both keys. Switch the active PEM and keep the
+  # old public key in the overlap array for 305 seconds (workload) or 65
+  # seconds (approval) after all replicas stop signing with it.
+  # Publish each key once and keep the two purposes disjoint. A duplicate
+  # key ID in either keyset or across purposes disables both JWKS endpoints
+  # and both signers until the duplicate is removed. Requests receive 503.
+  # With worker.connectorReconciler.enabled, a compromised worker can read
+  # these keys via its namespace-wide Secret and Deployment privileges.
+  # Worker isolation is a follow-up. Connector proofs defend against direct
+  # callers and compromised sandboxes or connector implementations.
+  connectorProofKeys:
+    workload:
+      existingSecret: ""
+      existingSecretKey: keyset.json
+    approval:
+      existingSecret: ""
+      existingSecretKey: keyset.json
   # Runner sandbox egress to an external API endpoint (#2317, #2367). Rail 1
   # is fail-closed. The in-chart runner-allow-api policy selects this
   # release's api pod, so it does not cover a host the runner actually dials.

@@ -88,6 +88,7 @@ from .routers import (
     cluster_message_replies,
     coding_instructions,
     config,
+    connector_proof_keys,
     console,
     control,
     deploy_targets,
@@ -777,6 +778,7 @@ def create_app(
         return {"status": "ok"}
 
     app.include_router(config.router)
+    app.include_router(connector_proof_keys.router)
     app.include_router(console.router)
     app.include_router(agents.router)
     app.include_router(hook_source_policy.router)

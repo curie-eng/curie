@@ -1365,7 +1365,7 @@ def test_a_rebind_landing_after_verification_is_still_caught_at_the_enqueue(
 
 
 def _other_routes() -> list[tuple[str, str]]:
-    """Every registered route that is NOT the channel ingress, enumerated from
+    """Protected routes outside the channel ingress, enumerated from
     the app's own route table so a router added tomorrow is covered without
     anyone remembering to extend a list.
 
@@ -1400,6 +1400,9 @@ def _other_routes() -> list[tuple[str, str]]:
         # Logout takes no credential beyond the session cookie it revokes, and
         # always answers 204 so it is not an oracle for which tokens are live.
         "/console/logout",
+        # ADR 0297 publishes these keysets for unauthenticated receivers.
+        "/.well-known/curie/workload/jwks.json",
+        "/.well-known/curie/approval/jwks.json",
     }
     routes: list[tuple[str, str]] = []
     for route in _walk(create_app().routes):

@@ -13,6 +13,12 @@ import yaml
 
 chart = pathlib.Path(sys.argv[1])
 base = {
+    "api": {
+        "connectorProofKeys": {
+            purpose: {"existingSecret": f"acme-proof-{purpose}"}
+            for purpose in ("workload", "approval")
+        },
+    },
     "dispatcher": {"slack": {"appToken": "xapp-example", "botToken": "xoxb-example"}},
     "channelGateway": {"tlsSecret": "acme-gateway-tls"},
 }
@@ -30,7 +36,7 @@ def render(*args, ok=True):
         values = pathlib.Path(tmp) / "values.yaml"
         values.write_text(yaml.safe_dump(base))
         result = subprocess.run(
-            # values-dev keeps published, deterministic secrets so renders compare.
+            # The dev credentials and existing key references keep renders comparable.
             ["helm", "template", "acme", str(chart), "-f", str(chart / "values-dev.yaml"),
              "-f", str(values), *args],
             text=True, capture_output=True,
