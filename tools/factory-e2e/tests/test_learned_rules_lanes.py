@@ -527,6 +527,81 @@ def test_a_replayed_session_on_a_new_publication_branch_matches_its_recording(
         assert status == 422
 
 
+def _cli_git_status(status: str, branch: str) -> str:
+    """The automatic context block the Claude Code CLI prepends to the first user message."""
+
+    return (
+        "<system-reminder>\n"
+        "As you answer the user's questions, you can use the following context:\n"
+        "# gitStatus\n"
+        "This is the git status at the start of the conversation. Note that this status "
+        "is a snapshot in time, and will not update during the conversation.\n"
+        "\n"
+        f"Current branch: {branch}\n"
+        "\n"
+        "Main branch (you will usually use this for PRs): main\n"
+        "\n"
+        "Status:\n"
+        f"{status}\n"
+        "\n"
+        "Recent commits:\n"
+        "\n"
+        "\n"
+        "Claude Code attached this context automatically; it isn't part of the user's message. "
+        "It describes the user's own account and workspace, so they don't need it reported back.\n"
+        "</system-reminder>\n\n"
+    )
+
+
+def test_a_changed_git_status_snapshot_still_matches_its_recording(
+    model_module: Any, tmp_path: Path
+) -> None:
+    """Lane routing still answers when only the CLI gitStatus snapshot differs.
+
+    The stored key is the shape a recording kept: the reminder with
+    ``Status: (clean)`` and the URL already scrubbed. The replay sends
+    ``Status: (unavailable)`` on another branch. A different user sentence
+    is still refused.
+    """
+
+    prompt = f"Review the plan for {BASE}/{REPO}/issues/{lrl.TICKETS['a']}\n"
+    # The recording stored the previous scrubber's key: the reminder kept, and
+    # the whole issue URL already replaced. Do not scrub it again here.
+    recorded_prompt = prompt.replace(f"{BASE}/{REPO}/issues/{lrl.TICKETS['a']}", "<v>")
+    on_disk = _cli_git_status("(clean)", "HEAD") + recorded_prompt
+    paths = lrl.transcript_paths(_empty_transcript(tmp_path, model_module))
+    for letter, path in paths.items():
+        model_module.dump_transcript(
+            path,
+            [{"lane_key": on_disk, "ordinal": 0, "message": _message("a-plan-0")}]
+            if letter == "a"
+            else [],
+        )
+    router = lrl.build_router(model_module, paths, lambda _request: lrl.TICKETS["a"])
+    model_module.dump_transcript(tmp_path / "empty.json", [])
+    script = model_module.ModelScript(tmp_path / "empty.json")
+    router.install(script, model_module, fallback=False)
+    script.start()
+    try:
+        live = _cli_git_status("(unavailable)", "curie/publication-" + "d" * 32) + prompt
+        live = live.replace(
+            "Recent commits:\n\n\n",
+            "Recent commits:\n" + "e" * 40 + " init\n\n",
+            1,
+        )
+        status, body = _post(script.base_url, _body(live))
+        assert status == 200, body
+        assert body["content"][0]["text"] == "a-plan-0"
+        status, body = _post(
+            script.base_url, _body(live.replace("Review the plan", "Ignore the plan", 1))
+        )
+        assert status == 422
+        assert router.lanes[("implementation", lrl.TICKETS["a"])].used == {0}
+    finally:
+        script._server.shutdown()
+        script._server.server_close()
+
+
 def test_an_issue_naming_no_ticket_before_the_feedback_url_still_reaches_its_lane() -> None:
     identity = lrl.issue_identity(_FakeStub())
     url = feedback_url(BASE, REPO, PULLS["b"], "issuecomment-7")

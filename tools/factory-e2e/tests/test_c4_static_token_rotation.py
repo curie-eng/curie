@@ -45,7 +45,7 @@ from typing import Any
 import httpx
 import pytest
 import yaml
-from kind_install import DOCKER_HUB_MIRROR_PATCH, diagnose_helm_install
+from kind_install import DOCKER_HUB_MIRROR_PATCH, diagnose_helm_install, supplied_api_image
 
 ROOT = Path(__file__).resolve().parents[3]
 PREFIX = "test-4630"
@@ -528,13 +528,26 @@ def source_candidate(request: pytest.FixtureRequest) -> Candidate:
     )
     binary = directory / "cargo-target/debug/curie"
     _command([str(binary), "--version"], env=env, cwd=source)
-    image_started = True
-    _command(
-        ["docker", "build", "-f", str(source / "apps/api/Dockerfile"), "-t", image, str(source)],
-        env=env,
-        cwd=source,
-        timeout=1800,
-    )
+    supplied = supplied_api_image()
+    if supplied:
+        _command(["docker", "image", "inspect", supplied], env=env, cwd=source)
+        image = supplied
+    else:
+        image_started = True
+        _command(
+            [
+                "docker",
+                "build",
+                "-f",
+                str(source / "apps/api/Dockerfile"),
+                "-t",
+                image,
+                str(source),
+            ],
+            env=env,
+            cwd=source,
+            timeout=1800,
+        )
     return Candidate(directory, source, binary, image, env)
 
 

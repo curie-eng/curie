@@ -325,6 +325,21 @@ class _PinnedConnection(SSLConnection):
             maint_notifications_config=MaintNotificationsConfig(enabled=False),
         )
 
+    def __repr__(self) -> str:
+        """The broker endpoint stays out of logs, @spec PROTECTED-HOOK-LANE-2/3.
+
+        redis-py 8.2 renders the live connection into its debug failure log.
+        """
+        return "PinnedConnection()"
+
+    def _host_error(self) -> str:
+        """Exception text names no endpoint, @spec PROTECTED-HOOK-LANE-2/3."""
+        return "broker"
+
+    def extract_connection_details(self) -> str:
+        """Debug failure detail names no endpoint, @spec PROTECTED-HOOK-LANE-2/3."""
+        return "broker connection"
+
     def _wrap_socket_with_ssl(self, sock: socket) -> ssl.SSLSocket:
         """@spec PROTECTED-HOOK-LANE-2/3 @spec PROTECTED-HOOK-SOURCE-9."""
         if self._watchdog is not None:

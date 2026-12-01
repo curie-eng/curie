@@ -161,6 +161,7 @@ tools/factory-e2e/tests/test_forge_fault_proxy.py
 tools/factory-e2e/tests/test_forge_instance_harness.py
 tools/factory-e2e/tests/test_gitlab_acceptance.py
 tools/factory-e2e/tests/test_gitlab_driver.py
+tools/factory-e2e/tests/test_install_failure_evidence.py
 tools/factory-e2e/tests/test_jira_driver.py
 tools/factory-e2e/tests/test_kind_images.py
 tools/factory-e2e/tests/test_learned_rules_lanes.py
@@ -185,6 +186,7 @@ tools/factory-e2e/tests/test_requester_instructions.py
 tools/factory-e2e/tests/test_scripted_driver.py
 tools/factory-e2e/tests/test_scripted_scenario.py
 tools/factory-e2e/tests/test_slack_steering_run.py
+tools/factory-e2e/tests/test_supplied_api_image.py
 tools/factory-e2e/tests/test_tls_code_host.py
 tools/factory-e2e/tests/test_tool_facts_scenario.py
 tools/fix-pin-ci/tests/test_fix_pin_ci.py
