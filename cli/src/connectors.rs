@@ -2709,18 +2709,19 @@ async fn ensure_owning_agent_pool(
             err.trim()
         );
     }
-    let (manager, registration) = crate::ops::runner_templates::admission_registration(
+    // The clone reads only the Secret keys the chart template reads, so the
+    // registration approves the agent label and no further key.
+    let args = crate::ops::runner_templates::admission_registration_args(
         namespace,
-        release,
         &prefix,
         agent,
-        BTreeSet::new(),
+        &BTreeSet::new(),
     );
-    let args = crate::ops::runner_templates::admission_apply_args(namespace, &manager);
-    let (ok, _, err) = run(&target.args(&args), Some(&registration.to_string())).await?;
+    let (ok, _, err) = run(&target.args(&args), None).await?;
     if !ok {
         anyhow::bail!(
-            "registering admission for the owning-agent sandbox pool failed: {}",
+            "registering the owning-agent sandbox pool for admission failed ({}): {}",
+            crate::ops::runner_templates::admission_registration_hint(namespace),
             err.trim()
         );
     }

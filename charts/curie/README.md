@@ -1503,13 +1503,24 @@ ServiceAccount enforce the shape (Kubernetes 1.30 or newer, rendered with
   admission claim label. Templates use `Unmanaged` while Rail 1 is enabled.
   The worker can patch a Sandbox's operating mode for suspension and resumption.
   Admission keeps its pod template and other fields fixed during worker updates.
-  For connector deployments that use a CLI-created runner template, the CLI
-  registers the agent with the release's runner admission ConfigMap. During
-  `cluster upgrade` and `cluster up`, it aligns retained CLI templates with
-  the chart's runner labels and replaces old `envFrom` Secret imports with
-  explicit references to the existing keys. The worker can read this
-  registration. Its permissions allow updates only through the operator's CLI
-  identity. The chart's shared Secret uses only the chart-rendered key set.
+  A connector deployment gives its agent a CLI-created runner template: a
+  clone of the chart's template that adds the `curietech.ai/agent` label. The
+  CLI registers that agent as an annotation on the release Namespace,
+  `<fullname>.runner-admission.curietech.ai/<agent>`, whose value lists the
+  Secret `name/key` pairs the template reads beyond the chart's, one per line.
+  Admission then admits that agent's label and those keys and nothing else. A
+  registration never covers the chart's shared Secret, a claim's token Secret,
+  or a whole-Secret import. The worker has no write on Namespaces, so only the
+  operator's identity can register an agent, and that identity needs `patch`
+  on the release Namespace for `cluster deploy`, `cluster up` and
+  `cluster upgrade`. During `cluster upgrade` and `cluster up`, the CLI aligns
+  retained CLI templates with the chart's runner labels, replaces each
+  `envFrom` Secret import with explicit references to the keys the Secret
+  holds at that moment, and registers them. A key added to such a Secret later
+  is not imported; add it to the template as an explicit reference and run
+  `cluster up`. A plain `helm upgrade` installs the policy but runs neither
+  step, so an install with CLI-created runner templates upgrades through
+  `cluster upgrade` or `cluster up`.
 - `<fullname>-runner-claim-cleanup` lets the worker delete only SandboxTemplates
   labelled `curietech.ai/sandbox-claim`, never the chart's.
 - `<fullname>-worker-secrets` lets the worker create only Opaque `*-tokens`

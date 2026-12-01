@@ -1,10 +1,9 @@
 use std::collections::{BTreeMap, BTreeSet};
-use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
 use serde_json::{json, Value};
 
-use super::{plain, run_capture, run_capture_with_stdin, CommonOpts, OpsCommand};
+use super::{plain, run_capture, CommonOpts, OpsCommand};
 
 const AGENT_LABEL: &str = "curietech.ai/agent";
 
@@ -177,43 +176,45 @@ fn platform_templates<'a>(
     Ok((target, generic, agents))
 }
 
-pub(crate) fn admission_registration(
+/// `kubectl` argv that records a deployed agent's Secret references where
+/// runner admission reads them: an annotation on the release Namespace.
+///
+/// The worker cannot write Namespaces, so only the operator's identity can
+/// approve an agent label or a Secret key for a CLI-created template. A merge
+/// patch sets this agent's key and leaves every other annotation alone.
+pub(crate) fn admission_registration_args(
     namespace: &str,
-    release: &str,
     fullname: &str,
     agent: &str,
-    refs: BTreeSet<String>,
-) -> (String, Value) {
-    let manager = format!("curie-runner-admission-{agent}");
-    let document = json!({
-        "apiVersion": "v1",
-        "kind": "ConfigMap",
-        "metadata": {
-            "name": format!("{fullname}-runner-admission"),
-            "namespace": namespace,
-            "labels": {"app.kubernetes.io/managed-by": "Helm"},
-            "annotations": {"meta.helm.sh/release-name": release, "meta.helm.sh/release-namespace": namespace}
-        },
-        "data": {format!("agent.{agent}"): refs.into_iter().collect::<Vec<_>>().join("\n")}
-    });
-    (manager, document)
-}
-
-pub(crate) fn admission_apply_args(namespace: &str, manager: &str) -> Vec<String> {
+    refs: &BTreeSet<String>,
+) -> Vec<String> {
+    let key = format!("{fullname}.runner-admission.curietech.ai/{agent}");
+    let value = refs
+        .iter()
+        .map(String::as_str)
+        .collect::<Vec<_>>()
+        .join("\n");
+    let patch = json!({"metadata": {"annotations": {key: value}}});
     [
         "kubectl",
-        "-n",
+        "patch",
+        "namespace",
         namespace,
-        "apply",
-        "--server-side",
-        "--field-manager",
-        manager,
-        "-f",
-        "-",
+        "--type=merge",
+        "-p",
+        &patch.to_string(),
     ]
     .into_iter()
     .map(str::to_string)
     .collect()
+}
+
+/// What to tell an operator whose identity cannot record the registration.
+pub(crate) fn admission_registration_hint(namespace: &str) -> String {
+    format!(
+        "runner admission reads deployed agents from annotations on namespace {namespace}, \
+         so this identity needs patch on that Namespace"
+    )
 }
 
 async fn read_env_source(
@@ -324,30 +325,6 @@ fn secret_references(env: &[Value]) -> impl Iterator<Item = String> + '_ {
         let key = reference.get("key")?.as_str()?;
         Some(format!("{name}/{key}"))
     })
-}
-
-async fn patch_registered_template(command: &OpsCommand, name: &str, fullname: &str) -> Result<()> {
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
-    let policy = format!("ValidatingAdmissionPolicy '{fullname}-runner-resources'");
-    loop {
-        let (ok, _, stderr) = run_capture(command).await?;
-        if ok {
-            return Ok(());
-        }
-        // Admission resolves parameter objects from a watch cache. A refusal
-        // from this binding precedes the write, so the resourceVersion-tested
-        // patch can be tried again while that cache observes the ConfigMap.
-        if !stderr.contains(&policy)
-            || !stderr.contains("no params found for policy binding")
-            || tokio::time::Instant::now() >= deadline
-        {
-            bail!(
-                "could not update SandboxTemplate {name}: {}",
-                crate::schema_window::redact_probe_text(stderr.trim())
-            );
-        }
-        tokio::time::sleep(Duration::from_millis(250)).await;
-    }
 }
 
 async fn read_json(command: &OpsCommand) -> Result<Value> {
@@ -473,20 +450,15 @@ pub(super) async fn reconcile(common: &CommonOpts) -> Result<()> {
                 }
             }
         }
-        let (manager, manifest) = admission_registration(
-            &common.namespace,
-            &common.release,
-            &fullname,
-            template.agent,
-            refs,
-        );
-        let args = admission_apply_args(&common.namespace, &manager);
+        let args = admission_registration_args(&common.namespace, &fullname, template.agent, &refs);
         let command = OpsCommand::new("kubectl", args.iter().skip(1).map(plain).collect());
-        let (ok, _, _) = run_capture_with_stdin(&command, manifest.to_string().as_bytes()).await?;
+        let (ok, _, stderr) = run_capture(&command).await?;
         if !ok {
             bail!(
-                "could not register admission for deployed runner {}",
-                template.name
+                "could not register deployed runner {} for admission ({}): {}",
+                template.name,
+                admission_registration_hint(&common.namespace),
+                crate::schema_window::redact_probe_text(stderr.trim())
             );
         }
         if patch.len() == 1 {
@@ -506,7 +478,14 @@ pub(super) async fn reconcile(common: &CommonOpts) -> Result<()> {
                 plain(patch.to_string()),
             ],
         );
-        patch_registered_template(&command, template.name, &fullname).await?;
+        let (ok, _, stderr) = run_capture(&command).await?;
+        if !ok {
+            bail!(
+                "could not reconcile SandboxTemplate {}: {}",
+                template.name,
+                crate::schema_window::redact_probe_text(stderr.trim())
+            );
+        }
     }
     Ok(())
 }
@@ -571,6 +550,40 @@ mod tests {
         );
         assert!(selected.iter().all(|template| template.images.len() == 1
             && template.images[0].path == "/spec/podTemplate/spec/containers/1/image"));
+    }
+
+    #[test]
+    fn registration_annotates_only_the_agent_key_on_the_release_namespace() {
+        let refs = BTreeSet::from([
+            "acme-runner-env/ACME_TOKEN".to_string(),
+            "acme-init-env/ACME_INIT".to_string(),
+        ]);
+        let args = admission_registration_args("acme-ns", "acme-curie", "acme-bot", &refs);
+        assert_eq!(
+            args[..6],
+            [
+                "kubectl",
+                "patch",
+                "namespace",
+                "acme-ns",
+                "--type=merge",
+                "-p"
+            ]
+        );
+        assert_eq!(
+            serde_json::from_str::<Value>(&args[6]).unwrap(),
+            json!({"metadata": {"annotations": {
+                "acme-curie.runner-admission.curietech.ai/acme-bot":
+                    "acme-init-env/ACME_INIT\nacme-runner-env/ACME_TOKEN"
+            }}})
+        );
+        let empty =
+            admission_registration_args("acme-ns", "acme-curie", "acme-bot", &BTreeSet::new());
+        assert_eq!(
+            serde_json::from_str::<Value>(&empty[6]).unwrap()["metadata"]["annotations"]
+                ["acme-curie.runner-admission.curietech.ai/acme-bot"],
+            ""
+        );
     }
 
     #[test]

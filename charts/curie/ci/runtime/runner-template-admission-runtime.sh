@@ -263,9 +263,6 @@ for doc in docs("runner-resources-admission.yaml"):
     elif kind == "ValidatingAdmissionPolicyBinding":
         vapb.append(doc["metadata"]["name"])
         apply.append(doc)
-    elif kind in ("ConfigMap", "Role", "RoleBinding"):
-        doc["metadata"]["namespace"] = ns
-        apply.append(doc)
 if not vap:
     sys.exit("templates/runner-resources-admission.yaml rendered no ValidatingAdmissionPolicy")
 
@@ -429,9 +426,9 @@ write("deployed-claim-token", doc)
 doc = deployed_template("rta-deployed-envfrom-resources")
 runner(doc)["envFrom"] = [{"secretRef": {"name": "example-runner-env"}}]
 write("deployed-envfrom", doc)
-write("deployed-registration", {"data": {
-    "agent.deployed": f"example-runner-env/EXAMPLE_LEGACY_KEY\n{attester['name']}/{attester['key']}\n{claim_secret}/CURIE_HISTORY_TOKEN",
-}})
+registered_keys = f"example-runner-env/EXAMPLE_LEGACY_KEY\n{attester['name']}/{attester['key']}\n{claim_secret}/CURIE_HISTORY_TOKEN"
+for case, owner in (("deployed-registration", full), ("foreign-registration", "another-" + full)):
+    write(case, {"metadata": {"annotations": {f"{owner}.runner-admission.curietech.ai/deployed": registered_keys}}})
 
 
 mutate("hostpath", add_volume({"name": "rta-host", "hostPath": {"path": "/", "type": "Directory"}}))
@@ -652,13 +649,18 @@ check_worker_denied "Sandbox storage template update" "$SANDBOX_UPDATE_MSG" work
 
 expect_denied "unregistered deployed agent label" "$RESOURCES_POLICY" "$SELECTOR_LABELS_MSG" \
   worker_create "$(fixture unregistered-label)"
-registration="${FULL}-runner-admission"
-if forged="$(as_worker patch configmap "$registration" -n "$NS" --type=merge \
+# The registration is an annotation on the release Namespace, which the
+# worker cannot write. One recorded for another release approves nothing here.
+if forged="$(as_worker patch namespace "$NS" --type=merge \
   --dry-run=server --patch-file "$(fixture deployed-registration)" 2>&1)" || [[ "$forged" != *Forbidden* ]]; then
-  fail "worker must lack permission to change the runner admission ConfigMap"
+  fail "worker must lack permission to register a deployed agent on the release Namespace"
 fi
-ok "worker cannot change the runner admission ConfigMap"
-k patch configmap "$registration" -n "$NS" --type=merge --patch-file "$(fixture deployed-registration)" >/dev/null
+ok "worker cannot register a deployed agent on the release Namespace"
+k patch namespace "$NS" --type=merge --patch-file "$(fixture foreign-registration)" >/dev/null
+sleep 2
+expect_denied "deployed agent registered for another release" "$RESOURCES_POLICY" "$SELECTOR_LABELS_MSG" \
+  worker_create "$(fixture unregistered-label)"
+k patch namespace "$NS" --type=merge --patch-file "$(fixture deployed-registration)" >/dev/null
 registered=0
 for _ in $(seq 1 15); do
   if worker_create "$(fixture deployed-copy)" >/dev/null 2>&1; then

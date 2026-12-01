@@ -307,6 +307,11 @@ with urllib.request.urlopen(request,timeout=30) as response:
                 "deployment-created template retained a stale runner app/init image or lost agent settings")
         require(read(namespace, "sandboxwarmpool/" + source_name + "-pool")["spec"] == pool_before, "pool selection changed")
         require(read(namespace, "sandboxtemplate/" + foreign_name) == foreign_before, "unrelated template changed")
+        registration = fullname + ".runner-admission.curietech.ai/acme-bot"
+        registered = read(namespace, "namespace/" + namespace)["metadata"].get("annotations", {})
+        require("acme-runner-env/ACME_UPGRADE_SENTINEL" in registered.get(registration, "").split("\n"),
+                "upgrade did not register the migrated Secret key for the deployed agent")
+        require(not any(key.endswith("/acme-unrelated") for key in registered), "unrelated template was registered")
         patch(namespace, "secret", "acme-runner-env", {"stringData": {"ACME_UPGRADE_NEW_KEY": "outside-import"}})
         kc(namespace, "delete", "sandboxclaims", "-l", "curietech.ai/agent=acme-bot", "--wait=true", "--timeout=90s")
         turn(binary, namespace, release, chart, images["runner"], since, runner_slots)
@@ -342,6 +347,15 @@ with urllib.request.urlopen(request,timeout=30) as response:
             kc(namespace, "delete", "sandboxclaims", "-l", "curietech.ai/agent=acme-bot", "--wait=true", "--timeout=90s")
             turn(binary, namespace, release, chart, images["runner"], rollback_since, runner_slots)
             print("PASS: rollback repaired the stale deployed runner template and completed a fresh turn", flush=True)
+        # A deploy from the candidate CLI applies a fresh clone over the migrated template.
+        redeploy_since = datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
+        cli(binary, namespace, release, chart, "deploy", "--plugin-dir", bundle,
+            "--agent", "acme-bot", "--env", "dev", "--slack-channel", "C0EXAMPLE1", timeout=300)
+        require(registration in read(namespace, "namespace/" + namespace)["metadata"].get("annotations", {}),
+                "redeploy did not register the deployed agent")
+        kc(namespace, "delete", "sandboxclaims", "-l", "curietech.ai/agent=acme-bot", "--wait=true", "--timeout=90s")
+        turn(binary, namespace, release, chart, images["runner"], redeploy_since, runner_slots)
+        print("PASS: a redeploy from the candidate CLI kept the deployed agent admissible", flush=True)
     finally:
         env.pop("K8S_KUBECONFIG", None)
         if owned:

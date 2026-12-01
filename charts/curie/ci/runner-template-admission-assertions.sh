@@ -286,23 +286,27 @@ def assert_images(root, extras):
 def assert_secret_and_network_rules(root, rail_on):
     docs = load(root)
     policy = named(docs, "ValidatingAdmissionPolicy", f"{FULLNAME}-runner-resources")
-    parameter = f"{FULLNAME}-runner-admission"
-    named(docs, "ConfigMap", parameter)
     binding = named(docs, "ValidatingAdmissionPolicyBinding", f"{FULLNAME}-runner-resources")
-    if policy["spec"]["paramKind"] != {"apiVersion": "v1", "kind": "ConfigMap"} or binding["spec"]["paramRef"] != {
-        "name": parameter, "namespace": NAMESPACE, "parameterNotFoundAction": "Deny",
-    }:
-        die("runner admission must read the release ConfigMap in its own namespace")
-    if binding["spec"]["matchResources"]["namespaceSelector"]["matchLabels"] != {"kubernetes.io/metadata.name": NAMESPACE}:
-        die("a release's admission parameter must be resolved only for requests in its namespace")
-    reader = named(docs, "Role", parameter)
-    reader_binding = named(docs, "RoleBinding", parameter)
-    if reader["rules"] != [{"apiGroups": [""], "resources": ["configmaps"], "resourceNames": [parameter], "verbs": ["get"]}]:
-        die("worker must have read-only access to the release runner admission ConfigMap")
-    if reader_binding["roleRef"] != {"apiGroup": "rbac.authorization.k8s.io", "kind": "Role", "name": parameter} or reader_binding["subjects"] != [
-        {"kind": "ServiceAccount", "name": f"{FULLNAME}-worker", "namespace": NAMESPACE},
-    ]:
-        die("the runner admission reader must bind only the release worker ServiceAccount")
+    # A deployed agent is registered on the release Namespace, which admission
+    # reads as namespaceObject. A parameter object is not an option: an API
+    # server stops resolving ConfigMap parameters for every later policy once
+    # the first policy that used them is deleted, which refuses a reinstall.
+    if "paramKind" in policy["spec"] or "paramRef" in binding["spec"]:
+        die("runner admission must not depend on a parameter object")
+    prefix = f"'{FULLNAME}.runner-admission.curietech.ai/'"
+    variables = {v["name"]: v["expression"] for v in policy["spec"]["variables"]}
+    if prefix not in variables["deployedAgentKey"] or "namespaceObject.metadata.annotations" not in variables["registeredAgent"]:
+        die("a deployed agent must be registered under this release's prefix on its Namespace")
+    # A worker that could write the Namespace could register its own agent.
+    worker = {"kind": "ServiceAccount", "name": f"{FULLNAME}-worker", "namespace": NAMESPACE}
+    for grant in docs:
+        if grant.get("kind") not in ("RoleBinding", "ClusterRoleBinding") or worker not in (grant.get("subjects") or []):
+            continue
+        role = named(docs, grant["roleRef"]["kind"], grant["roleRef"]["name"])
+        for grant_rule in role.get("rules") or []:
+            if ({"", "*"} & set(grant_rule.get("apiGroups", [])) and {"namespaces", "*"} & set(grant_rule.get("resources", []))
+                    and set(grant_rule.get("verbs", [])) - {"get", "list", "watch"}):
+                die(f"{role['kind']} {role['metadata']['name']} must not let the worker write Namespaces")
     for message, fields in (
         (SECRET_ENV_MSG, ("containers", "initContainers", "secretKeyRef")),
         (ENV_FROM_MSG, ("containers", "initContainers", "envFrom", "secretRef")),
