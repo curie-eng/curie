@@ -3657,7 +3657,7 @@ def test_slack_dm_requester_gets_a_plain_pause_notice(
 
 
 _DM_DESCRIBED = (
-    "Approve apply grant. Duration hours: 48; Grantee: acme; Level: write; Resource: example"
+    'Approve apply grant. Duration hours: 48; Grantee: "acme"; Level: "write"; Resource: "example"'
 )
 
 
@@ -3666,7 +3666,7 @@ def _dm_pause_script() -> list:
         Final(
             text="Requesting sign-off",
             status=AWAITING,
-            approval_summary=_DM_DESCRIBED,
+            approval_summary="Requesting sign-off for the action",
             approval_gate_kind="permission",
             approval_granted_tool="apply_grant",
             approval_granted_arguments=dict(_DM_GRANT_ARGUMENTS),
@@ -7273,7 +7273,7 @@ def test_routed_requester_is_used_in_card_memory_and_notification_metadata(make_
 def test_missing_display_uses_plain_notice_and_card_without_rewriting_record(make_harness) -> None:
     tool = "mcp__plugin_acme_files__file_attachment"
     machine = "Tool call awaiting approval: " + tool + ' {"file_name": "example.pdf"}'
-    sentence = "Approve file attachment. File name: example.pdf"
+    sentence = 'Approve file attachment. File name: "example.pdf"'
 
     async def go() -> None:
         approvals = RecordingApprovals()

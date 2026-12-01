@@ -372,8 +372,10 @@ from `apps/api/src/curie_api/approval_selection.py`:
 A dynamic approval's card, the pending notice and the API's `display_summary` describe the
 tool and arguments the platform stored at creation, including request IDs. The preview omits only
 the top-level opaque `approval_ticket`. It quotes string values and escapes semicolons within
-values to distinguish their content from field separators. When the details exceed the preview
-limit, shorter fields appear first and a notice directs approvers to the original request.
+values to distinguish their content from field separators. It also escapes Unicode control
+characters and line separators that could reorder text or insert a line break.
+When the details exceed the preview limit, shorter fields appear first and a notice directs
+approvers to the original request.
 A bundle's gate summary or the model's wording never replaces the stored arguments. When an
 approved call runs, the connector proxy spends its grant once and passes the grant id to the
 connector as `X-Curie-Grant-Verified`, so a connector can refuse an execution call that was

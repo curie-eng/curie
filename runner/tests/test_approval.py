@@ -3552,7 +3552,7 @@ def test_permission_gate_pending_display_shows_request_id_and_keeps_stored_argum
         "account_id": "acct-example-1",
         "approval_ticket": ticket,
         "duration": "24 hours",
-        "grantee": "alice@example.com",
+        "grantee": "grantee@example.com",
         "level": "read",
         "request_id": request_id,
     }
@@ -3560,7 +3560,7 @@ def test_permission_gate_pending_display_shows_request_id_and_keeps_stored_argum
     gate.block(tool, arguments)
     assert gate.pending_display == (
         'Approve apply grant. Account id: "acct-example-1"; Duration: "24 hours"; '
-        f'Grantee: "alice@example.com"; Level: "read"; Request id: "{request_id}"'
+        f'Grantee: "grantee@example.com"; Level: "read"; Request id: "{request_id}"'
     )
     assert ticket not in gate.pending_display
     assert gate.pending_granted_tool == tool

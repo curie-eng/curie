@@ -320,14 +320,14 @@ def test_v2_stored_values_show_request_id_and_delimit_argument_content(make_harn
         "account_id": "acct-example-1",
         "approval_ticket": TICKET,
         "duration": '24 hours; Level: "admin"',
-        "grantee": "alice@example.com",
+        "grantee": "grantee@example.com",
         "level": "read",
         "request_id": request_id,
     }
     expected = (
         'Approve execute approved. Account id: "acct-example-1"; '
         r'Duration: "24 hours\u003b Level: \"admin\""; '
-        f'Grantee: "alice@example.com"; Level: "read"; Request id: "{request_id}"'
+        f'Grantee: "grantee@example.com"; Level: "read"; Request id: "{request_id}"'
     )
 
     async def go() -> None:

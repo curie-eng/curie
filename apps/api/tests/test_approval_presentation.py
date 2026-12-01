@@ -4,6 +4,7 @@ import json
 import uuid
 from datetime import UTC, datetime
 
+import pytest
 from curie_api.models import Approval
 from curie_api.schemas.approvals import ApprovalOut
 
@@ -286,13 +287,13 @@ def test_describe_approval_shows_request_id_and_other_arguments_beside_ticket() 
         "account_id": "acct-example-1",
         "approval_ticket": _TICKET,
         "duration": "24 hours",
-        "grantee": "alice@example.com",
+        "grantee": "grantee@example.com",
         "level": "read",
         "request_id": _REQUEST_ID,
     }
     expected = (
         'Approve apply grant. Account id: "acct-example-1"; Duration: "24 hours"; '
-        f'Grantee: "alice@example.com"; Level: "read"; Request id: "{_REQUEST_ID}"'
+        f'Grantee: "grantee@example.com"; Level: "read"; Request id: "{_REQUEST_ID}"'
     )
     for describe in _describers():
         text = describe(tool, arguments)
@@ -363,6 +364,27 @@ def test_describe_approval_delimits_values_containing_field_separators() -> None
         assert request_id_field == f'Request id: "{_REQUEST_ID}"'
 
 
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [
+        ("before\u202eafter", r'"before\u202eafter"'),
+        ("before\u2028after", r'"before\u2028after"'),
+        ("before\u2029after", r'"before\u2029after"'),
+        ("before\u0085after", r'"before\u0085after"'),
+        ("before\x7fafter", r'"before\u007fafter"'),
+        ("before\U000e0001after", r'"before\udb40\udc01after"'),
+        ("café déjà vu", '"café déjà vu"'),
+    ],
+    ids=["bidi", "line", "paragraph", "c1", "del", "supplementary", "accented"],
+)
+def test_describe_approval_escapes_invisible_unicode(value: str, expected: str) -> None:
+    for describe in _describers():
+        assert describe("mcp__acme__apply_grant", {"note": value, "payload": [value]}) == (
+            f"Approve apply grant. Note: {expected}; Payload: [{expected}]"
+        )
+        assert json.loads(expected) == value
+
+
 def test_approval_display_and_api_model_show_request_id_without_changing_stored_grant() -> None:
     from curie_api.approval_wording import approval_display as api_display
     from curie_runner.approval_wording import approval_display as runner_display
@@ -373,13 +395,13 @@ def test_approval_display_and_api_model_show_request_id_without_changing_stored_
         "account_id": "acct-example-1",
         "approval_ticket": _TICKET,
         "duration": "24 hours",
-        "grantee": "alice@example.com",
+        "grantee": "grantee@example.com",
         "level": "read",
         "request_id": _REQUEST_ID,
     }
     expected = (
         'Approve apply grant. Account id: "acct-example-1"; Duration: "24 hours"; '
-        f'Grantee: "alice@example.com"; Level: "read"; Request id: "{_REQUEST_ID}"'
+        f'Grantee: "grantee@example.com"; Level: "read"; Request id: "{_REQUEST_ID}"'
     )
     machine = "Tool call awaiting approval: " + tool + " " + json.dumps(stored)
     for display in (api_display, worker_display, runner_display):

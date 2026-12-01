@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import re
+import unicodedata
 from typing import Any
 
 _NATIVE = {
@@ -61,9 +62,13 @@ _DISPLAY_LIMIT = 2400
 
 def _value(value: Any) -> str:
     if isinstance(value, (str, dict, list)):
-        # Escape the field separator inside JSON values for both the card and
-        # the requester's compact notice, which splits on semicolons.
-        return json.dumps(value, ensure_ascii=False).replace(";", r"\u003b")
+        encoded = json.dumps(value, ensure_ascii=False)
+        # Semicolons delimit fields in the card and the compact requester notice.
+        escapes = {ord(";"): r"\u003b"}
+        for character in set(encoded):
+            if unicodedata.category(character) in {"Cc", "Cf", "Zl", "Zp"}:
+                escapes[ord(character)] = json.dumps(character)[1:-1]
+        return encoded.translate(escapes)
     if value is None:
         return "none"
     if isinstance(value, bool):
