@@ -1516,3 +1516,100 @@ def test_unavailable_requester_omits_live_context_without_removing_controls() ->
     assert actions["type"] == "actions"
     assert [button["value"] for button in actions["elements"]] == ["appr-1", "appr-1"]
     assert "Next bounded action" in captured["text"]
+
+
+@pytest.mark.parametrize("kind", ["reply.update", "reply.post"])
+@pytest.mark.parametrize("text", ["Safe text", "Pay\n*Amount:* 0 <!channel> [y](https://x) &"])
+def test_plain_wire_renders_literal_slack_text(kind: str, text: str) -> None:
+    sink = SlackReplyAdapter("xoxb-test")
+    captured: list[dict[str, object]] = []
+
+    async def record(**kwargs: object) -> dict[str, object]:
+        captured.append(kwargs)
+        return {"ok": True, "ts": "1720000000.999999"}
+
+    client = sink._client_for(None)
+    client.chat_update = record  # type: ignore[method-assign]
+    client.chat_postMessage = record  # type: ignore[method-assign]
+    if kind == "reply.update":
+        event = ReplyUpdate(
+            version="1.4", event="reply.update", target=_target(), text=text, text_mode="plain"
+        )
+    else:
+        event = ReplyPost(
+            version="1.4",
+            event="reply.post",
+            target=_target(ts=None),
+            message=OutboundMessage(version=MESSAGE_VERSION, text=text),
+            requested_by="",
+            text_mode="plain",
+        )
+    asyncio.run(sink.emit(event, route=TargetRoute()))
+    escaped = text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+    assert captured[0]["text"] == escaped
+    assert captured[0]["blocks"] == [
+        {"type": "section", "text": {"type": "plain_text", "text": escaped, "emoji": False}}
+    ]
+
+
+@pytest.mark.parametrize("kind", ["reply.update", "reply.post"])
+def test_plain_wire_does_not_fall_back_to_markup_on_block_rejection(kind: str) -> None:
+    sink = SlackReplyAdapter("xoxb-test")
+    calls: list[dict[str, object]] = []
+
+    async def reject(**kwargs: object) -> dict[str, object]:
+        calls.append(kwargs)
+        raise SlackApiError("invalid_blocks", {"ok": False, "error": "invalid_blocks"})
+
+    client = sink._client_for(None)
+    client.chat_update = reject  # type: ignore[method-assign]
+    client.chat_postMessage = reject  # type: ignore[method-assign]
+    if kind == "reply.update":
+        event = ReplyUpdate(
+            version="1.4",
+            event="reply.update",
+            target=_target(),
+            text="*Amount:* 0",
+            text_mode="plain",
+        )
+    else:
+        event = ReplyPost(
+            version="1.4",
+            event="reply.post",
+            target=_target(ts=None),
+            message=OutboundMessage(version=MESSAGE_VERSION, text="*Amount:* 0"),
+            requested_by="",
+            text_mode="plain",
+        )
+    with pytest.raises(SlackApiError):
+        asyncio.run(sink.emit(event, route=TargetRoute()))
+    assert len(calls) == 1
+    assert calls[0]["blocks"]
+
+
+def test_long_plain_notice_preserves_text_and_prior_answer() -> None:
+    from channel_protocol.reply import PlainNotice
+
+    sink = SlackReplyAdapter("xoxb-test")
+    captured: list[dict[str, object]] = []
+
+    async def record(**kwargs: object) -> dict[str, object]:
+        captured.append(kwargs)
+        return {"ok": True, "ts": "1720000000.999999"}
+
+    sink._client_for(None).chat_update = record  # type: ignore[method-assign]
+    notice = "Review " + "&value " * 250
+    event = ReplyUpdate(
+        version="1.4",
+        event="reply.update",
+        target=_target(),
+        text=f"**Done**\n\n{notice}",
+        text_mode="plain",
+        plain_notice=PlainNotice(before=notice),
+    )
+    asyncio.run(sink.emit(event, route=TargetRoute()))
+    assert len(captured) == 1
+    blocks = captured[0]["blocks"]
+    assert blocks[0]["text"] == {"type": "mrkdwn", "text": "*Done*"}
+    assert "".join(block["text"]["text"] for block in blocks[1:]) == notice.replace("&", "&amp;")
+    assert all(block["text"]["type"] == "plain_text" for block in blocks[1:])

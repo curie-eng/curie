@@ -20,6 +20,7 @@ card renderer imports them so the two sides cannot drift.
 
 from __future__ import annotations
 
+import html
 import json
 import logging
 import re
@@ -465,7 +466,7 @@ def settled_approval_card(
                 "emoji": True,
             },
         },
-        {"type": "section", "text": {"type": "mrkdwn", "text": summary}},
+        {"type": "section", "text": {"type": "plain_text", "text": summary, "emoji": False}},
     ]
     # Omitted rather than rendered empty when unknown: a card remembered before
     # #1084 carries no requester, and "Requested by <@" of nothing reads as a
@@ -565,10 +566,11 @@ def _card_summary_text(message: dict[str, Any]) -> str:
     """
 
     parts = [
-        text
+        escape_mrkdwn(html.unescape(text))
         for block in message.get("blocks") or []
         if block.get("type") == "section"
-        for text in [(block.get("text") or {}).get("text")]
+        for text_object in [block.get("text") or {}]
+        for text in [text_object.get("text")]
         if text
     ]
     return "\n".join(parts)

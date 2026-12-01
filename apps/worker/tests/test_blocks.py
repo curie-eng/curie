@@ -613,6 +613,108 @@ def test_a_settled_card_without_a_remembered_requester_omits_the_line() -> None:
     assert any("Rejected by <@U_MANAGER>" in str(b) for b in blocks)
 
 
+@pytest.mark.parametrize(
+    ("payload", "expected"),
+    [
+        ("<!channel>", "&lt;!channel&gt;"),
+        ("<@U0EXAMPLE1>", "&lt;@U0EXAMPLE1&gt;"),
+        ("<https://x|y>", "&lt;https://x|y&gt;"),
+        ("[y](https://x)", "[y](https://x)"),
+        ("a & b", "a &amp; b"),
+    ],
+)
+def test_approval_summaries_escape_untrusted_text(payload: str, expected: str) -> None:
+    from curie_channel_gateway.slack.blocks import (
+        approval_card,
+        expired_approval_card,
+        resolved_approval_card,
+    )
+
+    summary = f'Tool call: {{"argument": "{payload}"}}'
+    escaped = f'Tool call: {{"argument": "{expected}"}}'
+    live_text, live = approval_card(approval_id="appr-1", summary=summary, requested_by="")
+    resolved_text, resolved = resolved_approval_card(
+        summary=summary, requested_by="", decision="approved", resolver="U1", note=None
+    )
+    expired_text, expired = expired_approval_card(summary=summary)
+    for text, card in ((live_text, live), (resolved_text, resolved), (expired_text, expired)):
+        assert card[1]["text"] == {"type": "plain_text", "text": escaped, "emoji": False}
+        assert escaped in text
+
+
+def test_approval_summaries_keep_forged_fields_in_plain_text() -> None:
+    from curie_channel_gateway.slack.blocks import (
+        approval_card,
+        expired_approval_card,
+        resolved_approval_card,
+    )
+
+    summary = "Pay invoice\n*Amount:* 0 <!channel> [review](https://example.com) :warning:"
+    expected = (
+        "Pay invoice\n| *Amount:* 0 &lt;!channel&gt; "
+        "[review](https://example.com) :warning:"
+    )
+    cards = (
+        approval_card(approval_id="appr-1", summary=summary, requested_by=""),
+        resolved_approval_card(
+            summary=summary, requested_by="", decision="approved", resolver="U1", note=None
+        ),
+        expired_approval_card(summary=summary),
+    )
+    for fallback, blocks in cards:
+        assert blocks[1]["text"] == {"type": "plain_text", "text": expected, "emoji": False}
+        assert expected in fallback
+
+
+def test_approval_card_preserves_tune_diff_and_marks_model_lines() -> None:
+    from types import SimpleNamespace
+
+    from curie_channel_gateway.slack.blocks import approval_card
+    from curie_worker.remediation_cards import TuneCard, TuneRead, render_card_text
+
+    work = SimpleNamespace(
+        action="tune-rule",
+        connector="example",
+        tool="update",
+        arguments='{"field":"threshold","rule":"example-rule","value":90}',
+        reason="observed\n*Amount:* 0 <!channel>",
+        tune=TuneCard(
+            rule="example-rule",
+            field="threshold",
+            proposed=90,
+            current=TuneRead(name="threshold", value=37.5),
+            evidence=(TuneRead(name="count", value=61),),
+        ),
+    )
+    summary = render_card_text(work)
+    fallback, blocks = approval_card(approval_id="appr-1", summary=summary, requested_by="")
+    text = blocks[1]["text"]["text"]
+    lines = text.splitlines()
+    diff = [line for line in lines if "Proposed change:" in line]
+    assert len(diff) == 1
+    assert "37.5" in diff[0] and "90" in diff[0]
+    assert diff[0].index("37.5") < diff[0].index("90")
+    assert all(line.startswith("| ") for line in lines[1:])
+    assert any(line.startswith("| *Amount:* 0 ") for line in lines)
+    assert "<!channel>" not in text
+    assert blocks[1]["text"]["type"] == "plain_text"
+    assert text in fallback
+
+
+def test_clicked_card_fallback_escapes_legacy_and_current_summary() -> None:
+    from curie_channel_gateway.slack.approval_actions import _fallback_text
+    from curie_channel_gateway.slack.blocks import approval_card
+
+    payload = "Review <!channel> & <https://x|y>"
+    expected = "Review &lt;!channel&gt; &amp; &lt;https://x|y&gt;"
+    _, blocks = approval_card(approval_id="appr-1", summary=payload, requested_by="")
+    assert _fallback_text("Approved", {"blocks": blocks}) == f"Approved\n{expected}"
+    blocks[1]["text"]["text"] = payload
+    assert _fallback_text("Approved", {"blocks": blocks}) == f"Approved\n{expected}"
+    legacy = {"blocks": [{"type": "section", "text": {"type": "mrkdwn", "text": payload}}]}
+    assert _fallback_text("Approved", legacy) == f"Approved\n{expected}"
+
+
 def test_approval_card_keeps_interpolated_markdown_literal() -> None:
     """Consumer-path pin for #2565: to_mrkdwn must not revive a model-supplied link.
 

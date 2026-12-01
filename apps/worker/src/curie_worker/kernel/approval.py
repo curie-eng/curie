@@ -21,7 +21,9 @@ from channel_protocol import (
     OutboundMessage,
 )
 from channel_protocol.reply import (
+    PLAIN_REPLY_WIRE_VERSION,
     REPLY_WIRE_VERSION,
+    PlainNotice,
     ReplyAck,
     ReplyPost,
     ReplyTarget,
@@ -1257,6 +1259,9 @@ async def _pause_for_approval(
     # the notice and never starts with the marker, so the notice stays the
     # single marker-leading, trailing block the CLI expects.
     notice_summary = " ".join(display_summary.split())
+    verified_user: str | None = None
+    notice_before = ""
+    notice_after = ""
     if card_in_thread:
         notice = constants._IN_THREAD_APPROVAL_NOTICE
     elif slack_dm_pause_is_plain(
@@ -1272,9 +1277,12 @@ async def _pause_for_approval(
         # recipient on the creation receipt
         # (CreatedApproval.delivery.recipient). It is display, not authority
         # (ADR 0271 decision 8). Chosen here, before the card is posted.
-        notice = constants._SLACK_DM_APPROVAL_NOTICE.replace(
-            "{what}", _pause_notice_what(display_summary)
-        ).replace("{who}", _slack_dm_approver_words(created))
+        who = _slack_dm_approver_words(created)
+        notice_before, notice_after = constants._SLACK_DM_APPROVAL_NOTICE.split("{who}")
+        notice_before = notice_before.replace("{what}", _pause_notice_what(display_summary))
+        if who != "an approver":
+            verified_user = who[2:-1]
+        notice = notice_before + who + notice_after
     elif is_publication:
         notice = (
             f"Awaiting approval ({created.id}): {notice_summary}\n"
@@ -1293,7 +1301,24 @@ async def _pause_for_approval(
     # run. Cancellation still propagates.
     persisted_ref = self._target_for(qevent).reply_ref
     try:
-        await self._reply_for(qevent, route, delivery._join_reply_blocks(base, inference, notice))
+        safe_notice = None
+        if (
+            handle.kind == "slack"
+            and route.adapter != CLUSTER_MESSAGE_ADAPTER
+            and not card_in_thread
+        ):
+            safe_notice = (
+                PlainNotice(before=notice_before, after=notice_after, user_id=verified_user)
+                if verified_user
+                else PlainNotice(before=notice)
+            )
+        await self._reply_for(
+            qevent,
+            route,
+            delivery._join_reply_blocks(base, inference, notice),
+            plain_text=safe_notice is not None,
+            plain_notice=safe_notice,
+        )
     except Exception as exc:  # noqa: BLE001 - the approval is already durable
         logger.warning("pending notice delivery failed for approval %s: %s", created.id, exc)
     else:
@@ -1440,7 +1465,12 @@ async def _pause_for_approval(
         try:
             await self._sink.emit(
                 ReplyPost(
-                    version=REPLY_WIRE_VERSION,
+                    version=(
+                        PLAIN_REPLY_WIRE_VERSION
+                        if notification_kind == "slack"
+                        else REPLY_WIRE_VERSION
+                    ),
+                    text_mode="plain" if notification_kind == "slack" else None,
                     event="reply.post",
                     target=ReplyTarget(
                         kind=notification_kind,

@@ -297,6 +297,10 @@ def render(text: str, nav: Navigation | None = None) -> tuple[str, list[dict[str
 _APPROVAL_SUMMARY_MAX = 2900
 
 
+def _approval_summary(summary: str) -> str:
+    return _slack_escaped("\n| ".join(summary.splitlines()))
+
+
 def approval_card(
     *,
     approval_id: str,
@@ -334,8 +338,9 @@ def approval_card(
     approve_action = APPROVE_NOTE_ACTION_ID if allow_free_text else APPROVE_ACTION_ID
     reject_action = REJECT_NOTE_ACTION_ID if allow_free_text else REJECT_ACTION_ID
 
-    clamped = _truncate(to_mrkdwn(summary), _APPROVAL_SUMMARY_MAX)
-    fallback = _truncate(f"Approval required: {summary}", _SLACK_TEXT_MAX)
+    escaped = _approval_summary(summary)
+    clamped = _truncate(escaped, _APPROVAL_SUMMARY_MAX)
+    fallback = _truncate(f"Approval required: {escaped}", _SLACK_TEXT_MAX)
     # The one requester-line renderer, shared with the settled card (#5515):
     # a mention only for a Slack user id, literal text for anything else, and
     # None (line omitted) for an empty requester.
@@ -349,7 +354,7 @@ def approval_card(
                 "emoji": True,
             },
         },
-        {"type": "section", "text": {"type": "mrkdwn", "text": clamped}},
+        {"type": "section", "text": {"type": "plain_text", "text": clamped, "emoji": False}},
         *([requester_block] if requester_block is not None else []),
         {
             "type": "actions",
@@ -401,7 +406,7 @@ def resolved_approval_card(
     )
 
     return settled_approval_card(
-        summary=_truncate(to_mrkdwn(summary), _APPROVAL_SUMMARY_MAX),
+        summary=_truncate(_approval_summary(summary), _APPROVAL_SUMMARY_MAX),
         requested_by=requested_by,
         verdict=settled_verdict_line(
             decision=decision, resolver=resolver, note=note, resolved_at=resolved_at
@@ -429,7 +434,7 @@ def expired_approval_card(
     )
 
     return settled_approval_card(
-        summary=_truncate(to_mrkdwn(summary), _APPROVAL_SUMMARY_MAX),
+        summary=_truncate(_approval_summary(summary), _APPROVAL_SUMMARY_MAX),
         requested_by=requested_by,
         verdict="This request expired and can no longer be approved or rejected.",
         header=settled_card_header("expired"),
