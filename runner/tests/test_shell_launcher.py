@@ -67,6 +67,10 @@ def test_cli_parent_cannot_take_shell_authority_from_input_env() -> None:
         {
             "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
             "ANTHROPIC_API_KEY": "sk-ant-PLACEHOLDER",
+            "OTEL_EXPORTER_OTLP_ENDPOINT": "https://collector.example.com",
+            "OTEL_EXPORTER_OTLP_HEADERS": "authorization=collector-example",
+            "OTEL_EXPORTER_OTLP_TRACES_HEADERS": "authorization=traces-example",
+            "CURIE_CONNECTOR_TOOL_GRANT": "ccg.example-grant",
             "CLAUDE_CODE_SHELL": "/workspace/untrusted-shell",
             "CURIE_SHELL_PYTHON": "/workspace/untrusted-python",
         }
@@ -76,6 +80,32 @@ def test_cli_parent_cannot_take_shell_authority_from_input_env() -> None:
     )
     assert parent["CURIE_SHELL_PYTHON"] == sys.executable
     assert parent["ANTHROPIC_API_KEY"] == "sk-ant-PLACEHOLDER"
+    assert parent["OTEL_EXPORTER_OTLP_ENDPOINT"] == "https://collector.example.com"
+    assert "OTEL_EXPORTER_OTLP_HEADERS" not in parent
+    assert "OTEL_EXPORTER_OTLP_TRACES_HEADERS" not in parent
+    assert "CURIE_CONNECTOR_TOOL_GRANT" not in parent
+
+
+def test_installed_launcher_hides_otlp_headers_and_tool_grant() -> None:
+    launch = subprocess_env.sdk_shell_env()
+    private = {
+        "OTEL_EXPORTER_OTLP_HEADERS": "authorization=collector-example",
+        "OTEL_EXPORTER_OTLP_TRACES_HEADERS": "authorization=traces-example",
+        "OTEL_EXPORTER_OTLP_METRICS_HEADERS": "authorization=metrics-example",
+        "OTEL_EXPORTER_OTLP_LOGS_HEADERS": "authorization=logs-example",
+        "CURIE_CONNECTOR_TOOL_GRANT": "ccg.example-grant",
+    }
+    result = subprocess.run(
+        [launch["CLAUDE_CODE_SHELL"], "-c", "/usr/bin/env"],
+        env=launch | private | {"ACME_CONNECTOR_SETTING": "example-setting"},
+        capture_output=True,
+        text=True,
+        timeout=15,
+        check=True,
+    )
+    observed_names = {line.partition("=")[0] for line in result.stdout.splitlines()}
+    assert "ACME_CONNECTOR_SETTING" in observed_names
+    assert not observed_names.intersection(private)
 
 
 def test_installed_launcher_scrubs_before_startup_and_ignores_python_injection(
