@@ -203,5 +203,29 @@ default_vap = find(plain_sandbox_docs, "ValidatingAdmissionPolicy", "acme-curie-
 default_expr = default_vap["spec"]["validations"][0]["expression"]
 assert "-proxy-identity" not in default_expr and "-tokens" in default_expr, default_expr
 
+# 8. CLI reconciler preflight contract: worker Deployment carries instance + component=worker labels
+#    and exposes CURIE_CONNECTOR_RECONCILE_INTERVAL_S iff worker.connectorReconciler.enabled=true.
+reconciler_worker = find(reconciler_docs, "Deployment", "acme-curie-worker")
+assert reconciler_worker["metadata"]["labels"]["app.kubernetes.io/instance"] == "acme"
+assert reconciler_worker["metadata"]["labels"]["app.kubernetes.io/component"] == "worker"
+reconciler_worker_env = {
+    e["name"]: e.get("value")
+    for e in next(
+        c for c in reconciler_worker["spec"]["template"]["spec"]["containers"] if c["name"] == "worker"
+    )["env"]
+}
+assert reconciler_worker_env.get("CURIE_CONNECTOR_RECONCILE_INTERVAL_S"), reconciler_worker_env
+
+default_worker = find(default_docs, "Deployment", "acme-curie-worker")
+assert default_worker["metadata"]["labels"]["app.kubernetes.io/instance"] == "acme"
+assert default_worker["metadata"]["labels"]["app.kubernetes.io/component"] == "worker"
+default_worker_env = {
+    e["name"]: e.get("value")
+    for e in next(
+        c for c in default_worker["spec"]["template"]["spec"]["containers"] if c["name"] == "worker"
+    )["env"]
+}
+assert "CURIE_CONNECTOR_RECONCILE_INTERVAL_S" not in default_worker_env, default_worker_env
+
 print("OK: connector proof workload TLS, public CA ConfigMap, strict TLS handshake, BYO, reuse-values, reserved-env, and worker-secrets admission assertions passed")
 PY

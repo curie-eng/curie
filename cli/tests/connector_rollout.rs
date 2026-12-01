@@ -115,3 +115,323 @@ exit 64
     );
     assert!(fix.contains("curie cluster deploy"), "{fix}");
 }
+
+fn sample_proxy_identity(
+    registered_public_key: Option<&str>,
+) -> curie::api::ConnectorProxyIdentitySpec {
+    curie::api::ConnectorProxyIdentitySpec {
+        connector: "billing".into(),
+        registration_id: "00000000-0000-0000-0000-000000000099".into(),
+        tenant_id: "00000000-0000-0000-0000-000000000001".into(),
+        audience: "urn:curie:connector:00000000-0000-0000-0000-000000000001:00000000-0000-0000-0000-000000000099".into(),
+        issuer: "urn:curie:installation:test".into(),
+        exchange_audience: "urn:curie:installation:test:connector-proof-exchange".into(),
+        secret_name: "curie-acme-bot-mcp-billing-proxy-identity".into(),
+        labels: BTreeMap::new(),
+        key_generation: 1,
+        registered_public_key: registered_public_key.map(str::to_string),
+    }
+}
+
+fn billing_manifests_and_mcp() -> (Vec<serde_json::Value>, BTreeMap<String, serde_json::Value>) {
+    let manifests = vec![json!({
+        "apiVersion": "apps/v1",
+        "kind": "Deployment",
+        "metadata": {"name": "curie-acme-bot-mcp-billing"},
+    })];
+    let mut mcp = BTreeMap::new();
+    mcp.insert(
+        "billing".into(),
+        json!({"url": "http://curie-acme-bot-mcp-billing.curie.svc.cluster.local:8000/mcp"}),
+    );
+    (manifests, mcp)
+}
+
+#[tokio::test]
+async fn proof_required_connector_refuses_when_reconciler_off_and_secret_missing() {
+    let _lock = crate::support::ENV_LOCK.lock().await;
+    let bin = tempfile::tempdir().expect("bin");
+    test_executable::install_in(
+        bin.path(),
+        "kubectl",
+        r#"#!/bin/sh
+case " $* " in
+  *" config view "*)
+    printf '%s\n' '{"clusters":[{"cluster":{"server":"https://cluster-a.example.com","certificate-authority-data":"Y2EtYQ=="}}]}'
+    exit 0
+    ;;
+  *" get secret "*)
+    printf '%s\n' 'Error from server (NotFound): secrets "curie-acme-bot-mcp-billing-proxy-identity" not found' >&2
+    exit 1
+    ;;
+  *" get deployment -l app.kubernetes.io/instance=curie,app.kubernetes.io/component=worker "*)
+    printf '%s\n' '{"items":[{"metadata":{"name":"curie-worker"},"spec":{"replicas":1,"template":{"spec":{"containers":[{"name":"worker","env":[{"name":"CURIE_NAMESPACE","value":"curie"}]}]}}}}]}'
+    exit 0
+    ;;
+  *" apply -f - "*)
+    printf 'kubectl apply must not run when proxy identity cannot be provisioned\n' >&2
+    exit 99
+    ;;
+esac
+printf 'unexpected kubectl invocation: %s\n' "$*" >&2
+exit 64
+"#,
+    );
+    let previous = prepend_path(bin.path());
+    let result = async {
+        let target = bind_current_cluster("curie", "curie")
+            .await
+            .expect("bind cluster");
+        let (manifests, mcp) = billing_manifests_and_mcp();
+        let prepared = prepare(
+            &manifests,
+            &mcp,
+            "",
+            &[],
+            &target.scope,
+            "acme-bot",
+            &BTreeMap::new(),
+        )
+        .expect("prepare")
+        .with_proxy_identities(&[sample_proxy_identity(None)])
+        .bind_target(target)
+        .expect("bind");
+        sync(prepared).await
+    }
+    .await;
+    restore_path(previous);
+
+    let err = result.expect_err("deploy must refuse before apply when reconciler is off");
+    let text = format!("{err:#}");
+    assert!(text.contains("billing"), "{text}");
+    assert!(
+        text.contains("curie-acme-bot-mcp-billing-proxy-identity"),
+        "{text}"
+    );
+    assert!(
+        text.contains("worker.connectorReconciler.enabled=true"),
+        "{text}"
+    );
+    let (class, _) = classify(&err);
+    assert_eq!(class, ExitClass::Usage);
+}
+
+#[tokio::test]
+async fn proof_required_connector_refuses_when_secret_exists_but_key_unregistered_and_reconciler_off(
+) {
+    let _lock = crate::support::ENV_LOCK.lock().await;
+    let bin = tempfile::tempdir().expect("bin");
+    test_executable::install_in(
+        bin.path(),
+        "kubectl",
+        r#"#!/bin/sh
+case " $* " in
+  *" config view "*)
+    printf '%s\n' '{"clusters":[{"cluster":{"server":"https://cluster-a.example.com","certificate-authority-data":"Y2EtYQ=="}}]}'
+    exit 0
+    ;;
+  *" get secret "*)
+    printf '%s\n' '{"metadata":{"name":"curie-acme-bot-mcp-billing-proxy-identity"},"data":{"identity.json":"e30="}}'
+    exit 0
+    ;;
+  *" get deployment -l app.kubernetes.io/instance=curie,app.kubernetes.io/component=worker "*)
+    printf '%s\n' '{"items":[{"metadata":{"name":"curie-worker"},"spec":{"replicas":1,"template":{"spec":{"containers":[{"name":"worker","env":[]}]}}}}]}'
+    exit 0
+    ;;
+  *" apply -f - "*)
+    printf 'kubectl apply must not run when key is unregistered and reconciler is off\n' >&2
+    exit 99
+    ;;
+esac
+printf 'unexpected kubectl invocation: %s\n' "$*" >&2
+exit 64
+"#,
+    );
+    let previous = prepend_path(bin.path());
+    let result = async {
+        let target = bind_current_cluster("curie", "curie")
+            .await
+            .expect("bind cluster");
+        let (manifests, mcp) = billing_manifests_and_mcp();
+        let prepared = prepare(
+            &manifests,
+            &mcp,
+            "",
+            &[],
+            &target.scope,
+            "acme-bot",
+            &BTreeMap::new(),
+        )
+        .expect("prepare")
+        .with_proxy_identities(&[sample_proxy_identity(None)])
+        .bind_target(target)
+        .expect("bind");
+        sync(prepared).await
+    }
+    .await;
+    restore_path(previous);
+
+    let err = result.expect_err("deploy must refuse unregistered key when reconciler is off");
+    let text = format!("{err:#}");
+    assert!(
+        text.contains("worker.connectorReconciler.enabled=true"),
+        "{text}"
+    );
+}
+
+#[tokio::test]
+async fn proof_required_connector_allows_when_reconciler_enabled_and_preserves_secret() {
+    let _lock = crate::support::ENV_LOCK.lock().await;
+    let bin = tempfile::tempdir().expect("bin");
+    let log_file = bin.path().join("delete.log");
+    let script = format!(
+        r#"#!/bin/sh
+case " $* " in
+  *" config view "*)
+    printf '%s\n' '{{"clusters":[{{"cluster":{{"server":"https://cluster-a.example.com","certificate-authority-data":"Y2EtYQ=="}}}}]}}'
+    exit 0
+    ;;
+  *" get secret "*)
+    printf '%s\n' 'Error from server (NotFound): secrets "curie-acme-bot-mcp-billing-proxy-identity" not found' >&2
+    exit 1
+    ;;
+  *" get deployment -l app.kubernetes.io/instance=curie,app.kubernetes.io/component=worker "*)
+    printf '%s\n' '{{"items":[{{"metadata":{{"name":"curie-worker"}},"spec":{{"replicas":1,"template":{{"spec":{{"containers":[{{"name":"worker","env":[{{"name":"CURIE_CONNECTOR_RECONCILE_INTERVAL_S","value":"60"}}]}}]}}}}}}}}]}}'
+    exit 0
+    ;;
+  *" apply -f - "*)
+    cat >/dev/null
+    exit 0
+    ;;
+  *" delete "*)
+    printf '%s\n' "$*" >> "{}"
+    exit 0
+    ;;
+  *" get deployment curie-acme-bot-mcp-billing "*)
+    printf '%s\n' '{{"metadata":{{"generation":1}},"spec":{{"replicas":1}},"status":{{"observedGeneration":1,"replicas":1,"updatedReplicas":1,"readyReplicas":1,"availableReplicas":1}}}}'
+    exit 0
+    ;;
+  *" get replicasets "*)
+    printf '%s\n' '{{"items":[]}}'
+    exit 0
+    ;;
+  *" get pods "*)
+    printf '%s\n' '{{"items":[]}}'
+    exit 0
+    ;;
+  *" get sandboxtemplates"*)
+    printf '%s\n' '{{"items":[]}}'
+    exit 0
+    ;;
+esac
+printf 'unexpected kubectl invocation: %s\n' "$*" >&2
+exit 64
+"#,
+        log_file.display()
+    );
+    test_executable::install_in(bin.path(), "kubectl", &script);
+    let previous = prepend_path(bin.path());
+    let result = async {
+        let target = bind_current_cluster("curie", "curie")
+            .await
+            .expect("bind cluster");
+        let (manifests, mcp) = billing_manifests_and_mcp();
+        let prepared = prepare(
+            &manifests,
+            &mcp,
+            "",
+            &[],
+            &target.scope,
+            "acme-bot",
+            &BTreeMap::new(),
+        )
+        .expect("prepare")
+        .with_proxy_identities(&[sample_proxy_identity(None)])
+        .bind_target(target)
+        .expect("bind");
+        sync(prepared).await
+    }
+    .await;
+    restore_path(previous);
+
+    result.expect("deploy must proceed when worker reconciler is enabled");
+    let delete_args = std::fs::read_to_string(&log_file).expect("prune log");
+    assert!(
+        delete_args.contains("metadata.name!=curie-acme-bot-mcp-billing-proxy-identity"),
+        "CLI prune must preserve proxy identity Secret: {delete_args}"
+    );
+}
+
+#[tokio::test]
+async fn proof_required_connector_allows_when_secret_preprovisioned_and_registered() {
+    let _lock = crate::support::ENV_LOCK.lock().await;
+    let bin = tempfile::tempdir().expect("bin");
+    test_executable::install_in(
+        bin.path(),
+        "kubectl",
+        r#"#!/bin/sh
+case " $* " in
+  *" config view "*)
+    printf '%s\n' '{"clusters":[{"cluster":{"server":"https://cluster-a.example.com","certificate-authority-data":"Y2EtYQ=="}}]}'
+    exit 0
+    ;;
+  *" get secret "*)
+    printf '%s\n' '{"metadata":{"name":"curie-acme-bot-mcp-billing-proxy-identity"},"data":{"identity.json":"e30="}}'
+    exit 0
+    ;;
+  *" apply -f - "*)
+    cat >/dev/null
+    exit 0
+    ;;
+  *" delete "*)
+    exit 0
+    ;;
+  *" get deployment curie-acme-bot-mcp-billing "*)
+    printf '%s\n' '{"metadata":{"generation":1},"spec":{"replicas":1},"status":{"observedGeneration":1,"replicas":1,"updatedReplicas":1,"readyReplicas":1,"availableReplicas":1}}'
+    exit 0
+    ;;
+  *" get replicasets "*)
+    printf '%s\n' '{"items":[]}'
+    exit 0
+    ;;
+  *" get pods "*)
+    printf '%s\n' '{"items":[]}'
+    exit 0
+    ;;
+  *" get sandboxtemplates"*)
+    printf '%s\n' '{"items":[]}'
+    exit 0
+    ;;
+esac
+printf 'unexpected kubectl invocation: %s\n' "$*" >&2
+exit 64
+"#,
+    );
+    let previous = prepend_path(bin.path());
+    let result = async {
+        let target = bind_current_cluster("curie", "curie")
+            .await
+            .expect("bind cluster");
+        let (manifests, mcp) = billing_manifests_and_mcp();
+        let prepared = prepare(
+            &manifests,
+            &mcp,
+            "",
+            &[],
+            &target.scope,
+            "acme-bot",
+            &BTreeMap::new(),
+        )
+        .expect("prepare")
+        .with_proxy_identities(&[sample_proxy_identity(Some(
+            "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+        ))])
+        .bind_target(target)
+        .expect("bind");
+        sync(prepared).await
+    }
+    .await;
+    restore_path(previous);
+
+    result.expect("deploy must allow pre-provisioned Secret with registered public key");
+}
