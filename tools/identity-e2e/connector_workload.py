@@ -25,6 +25,7 @@ import tarfile
 import time
 import urllib.error
 import urllib.request
+from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -34,11 +35,13 @@ from uuid import UUID, uuid4
 ROOT = Path(__file__).resolve().parents[2]
 CHART = ROOT / "charts" / "curie"
 NAME = "connector-proof-workload"
+FULLNAME = f"{NAME}-curie"
 NAMESPACE = f"test-{NAME}"
-API_SERVICE = f"{NAME}-api"
-WORKER_DEPLOYMENT = f"{NAME}-worker"
+API_SERVICE = f"{FULLNAME}-api"
+WORKER_DEPLOYMENT = f"{FULLNAME}-worker"
+CHART_SECRET = f"{FULLNAME}-secrets"
 PRIORITY_CLASSES = tuple(f"{NAMESPACE}-{purpose}" for purpose in ("platform", "sandbox"))
-CONNECTOR_NAME = "workload-fixture"
+CONNECTOR_NAME = "workload"
 TOOL_NAME = "verify_workload"
 ALPHA_AGENT = "acme-alpha"
 BETA_AGENT = "acme-beta"
@@ -169,6 +172,16 @@ def _build_bundle_tar_gz(fixture_image: str) -> bytes:
     return buf.getvalue()
 
 
+def _multipart_bundle(bundle_bytes: bytes) -> tuple[bytes, str]:
+    boundary = f"curie-{uuid4().hex}"
+    body = (
+        f"--{boundary}\r\n"
+        'Content-Disposition: form-data; name="file"; filename="bundle.tar.gz"\r\n'
+        "Content-Type: application/gzip\r\n\r\n"
+    ).encode("ascii") + bundle_bytes + f"\r\n--{boundary}--\r\n".encode("ascii")
+    return body, f"multipart/form-data; boundary={boundary}"
+
+
 def _free_port() -> int:
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
         sock.bind(("127.0.0.1", 0))
@@ -188,10 +201,12 @@ def _settings(
     worker_repo, worker_tag = _split_image(worker_image, "--worker-image")
     runner_repo, runner_tag = _split_image(runner_image, "--runner-image")
     return {
-        "fullnameOverride": NAME,
         "security": {"allowDevDefaults": True, "gvisor": {"mode": "off"}},
         "connectorCaller": {"signingKey": signing_key, "verifyKey": verify_key},
-        "api": {"image": {"repository": api_repo, "tag": api_tag, "pullPolicy": "Never"}},
+        "api": {
+            "apiKey": f"cpw-{uuid4().hex}",
+            "image": {"repository": api_repo, "tag": api_tag, "pullPolicy": "Never"},
+        },
         "worker": {
             "deploy": True,
             "image": {"repository": worker_repo, "tag": worker_tag, "pullPolicy": "Never"},
@@ -199,6 +214,7 @@ def _settings(
         },
         "agentSandbox": {
             "deploy": True,
+            "poolAgents": [ALPHA_AGENT, BETA_AGENT],
             "controller": {"deploy": deploy_controller},
             "warmPool": {"replicas": 0},
             "runner": {
@@ -295,7 +311,7 @@ class Scenario:
         )
 
     @contextmanager
-    def port_forward(self, service: str, remote_port: int):
+    def port_forward(self, service: str, remote_port: int) -> Iterator[int]:
         local_port = _free_port()
         proc = subprocess.Popen(
             [
@@ -333,9 +349,11 @@ class Scenario:
                 proc.kill()
                 proc.wait(timeout=5)
 
-    def api_key(self) -> str:
-        secret = json.loads(self.kube("get", "secret", NAME, "-o", "json", private=True))
-        return base64.b64decode(secret["data"]["apiKey"]).decode("utf-8").strip()
+    def release_credentials(self) -> tuple[str, str]:
+        secret = json.loads(self.kube("get", "secret", CHART_SECRET, "-o", "json", private=True))
+        api_key = base64.b64decode(secret["data"]["apiKey"]).decode("utf-8").strip()
+        valkey_password = base64.b64decode(secret["data"]["valkeyPassword"]).decode("utf-8").strip()
+        return api_key, valkey_password
 
     def api_json(
         self,
@@ -402,7 +420,10 @@ class Scenario:
             f"--timeout={timeout_s}s",
             timeout=timeout_s + 15,
         )
-        return json.loads(self.kube("get", "deployment", deployment_name, "-o", "json"))
+        deployment: dict[str, Any] = json.loads(
+            self.kube("get", "deployment", deployment_name, "-o", "json")
+        )
+        return deployment
 
     def server_logs(self, deployment_name: str) -> str:
         return self.kube("logs", f"deployment/{deployment_name}", "-c", "server").decode(
@@ -421,30 +442,30 @@ class Scenario:
         channel: str,
         bundle_bytes: bytes,
     ) -> tuple[dict[str, Any], dict[str, Any]]:
-        agent = self.api_json(port, api_key, "POST", "/agents", {"name": agent_name})
-        agent_id = agent["id"]
-        self.api_json(
+        agent = self.api_json(
             port,
             api_key,
             "POST",
-            f"/agents/{agent_id}/channels",
-            {"kind": "slack", "address": channel},
+            "/agents",
+            {"name": agent_name, "channel": {"kind": "slack", "address": channel}},
         )
+        agent_id = agent["id"]
         version = self.api_json(
             port,
             api_key,
             "POST",
             f"/agents/{agent_id}/versions",
-            {"version": "0.1.0", "created_by": "connector-workload-e2e"},
+            {"version_label": "0.1.0", "created_by": "connector-workload-e2e"},
         )
         version_id = version["id"]
+        multipart_body, multipart_ct = _multipart_bundle(bundle_bytes)
         self.api_json(
             port,
             api_key,
             "PUT",
             f"/agents/{agent_id}/versions/{version_id}/bundle",
-            raw_body=bundle_bytes,
-            content_type="application/gzip",
+            raw_body=multipart_body,
+            content_type=multipart_ct,
         )
         reg = self.api_json(
             port,
@@ -462,42 +483,47 @@ class Scenario:
         )
         return agent, reg
 
-    def cluster_message(self, agent: str, channel: str, text: str) -> dict[str, Any]:
+    def cluster_message(
+        self, agent: str, channel: str, text: str, *, api_key: str, valkey_password: str
+    ) -> dict[str, Any]:
         env = dict(os.environ)
-        env.pop("CURIE_API_KEY", None)
-        env.pop("CURIE_VALKEY_PASSWORD", None)
-        proc = subprocess.run(
-            [
-                self.curie_bin,
-                "cluster",
-                "message",
-                "--context",
-                self.context,
-                "--namespace",
-                NAMESPACE,
-                "--release",
-                NAME,
-                "--agent",
-                agent,
-                "--channel",
-                channel,
-                "--timeout-secs",
-                "180",
-                "--json",
-                text,
-            ],
-            capture_output=True,
-            timeout=240,
-            env=env,
-            check=False,
-        )
+        env["CURIE_API_KEY"] = api_key
+        env["CURIE_VALKEY_PASSWORD"] = valkey_password
+        with TemporaryDirectory(prefix="curie-msg-cfg-") as cfg_dir:
+            env["XDG_CONFIG_HOME"] = cfg_dir
+            proc = subprocess.run(
+                [
+                    self.curie_bin,
+                    "cluster",
+                    "message",
+                    "--context",
+                    self.context,
+                    "--namespace",
+                    NAMESPACE,
+                    "--release",
+                    NAME,
+                    "--agent",
+                    agent,
+                    "--channel",
+                    channel,
+                    "--timeout-secs",
+                    "180",
+                    "--json",
+                    text,
+                ],
+                capture_output=True,
+                timeout=240,
+                env=env,
+                check=False,
+            )
         if proc.returncode != 0:
             raise RuntimeError(
                 f"curie cluster message exited {proc.returncode}\n"
                 f"stdout: {proc.stdout.decode(errors='replace')}\n"
                 f"stderr: {proc.stderr.decode(errors='replace')}"
             )
-        return json.loads(proc.stdout.decode("utf-8"))
+        result: dict[str, Any] = json.loads(proc.stdout.decode("utf-8"))
+        return result
 
     def mint_probe_tokens(
         self, *, tenant_id: str, alpha_audience: str, beta_audience: str, alpha_subject: str
@@ -521,7 +547,8 @@ class Scenario:
             data=payload,
             private=True,
         )
-        return json.loads(out.decode("utf-8"))
+        probes: dict[str, str] = json.loads(out.decode("utf-8"))
+        return probes
 
     def mint_cct(self, agent: str) -> str:
         out = self.kube(
@@ -552,7 +579,7 @@ class Scenario:
             self.cluster("create", "-f", "-", data=json.dumps(namespace).encode("utf-8"))
             self.helm("install", NAME, str(CHART), "-f", str(values), timeout=720)
             self.wait_platform()
-            api_key = self.api_key()
+            api_key, valkey_password = self.release_credentials()
             bundle_bytes = _build_bundle_tar_gz(fixture_image)
 
             with self.port_forward(API_SERVICE, 8000) as api_port:
@@ -606,7 +633,13 @@ class Scenario:
 
             # Row 1: curie cluster message drives real agent MCP call verified via Verifier.
             directive = f"[fake:connector-tool {CONNECTOR_NAME} {TOOL_NAME} {{}}]"
-            reply = self.cluster_message(ALPHA_AGENT, ALPHA_CHANNEL, directive)
+            reply = self.cluster_message(
+                ALPHA_AGENT,
+                ALPHA_CHANNEL,
+                directive,
+                api_key=api_key,
+                valkey_password=valkey_password,
+            )
             reply_text = str(reply.get("reply") or "")
             expected_tokens = (
                 f"connector-tool {CONNECTOR_NAME}/{TOOL_NAME}: ok verified count=1",
@@ -616,7 +649,16 @@ class Scenario:
                 "scope=mcp",
             )
             for needle in expected_tokens:
-                assert needle in reply_text, f"missing {needle!r} in reply: {reply_text!r}"
+                if needle not in reply_text:
+                    proxy_logs = self.kube(
+                        "logs", f"deployment/{alpha_dep_name}", "-c", "caller-proxy", "--tail=60"
+                    ).decode(errors="replace")
+                    srv_logs = self.server_logs(alpha_dep_name)
+                    raise AssertionError(
+                        f"missing {needle!r} in reply: {reply_text!r}\n"
+                        f"--- caller-proxy logs ---\n{proxy_logs}\n"
+                        f"--- server logs ---\n{srv_logs}"
+                    )
             logs = self.server_logs(alpha_dep_name)
             assert self.count_handler_executions(logs) == 1, logs
             print(
@@ -689,7 +731,13 @@ class Scenario:
                 by_name = {r["connector"]: r for r in regs}
                 assert by_name[CONNECTOR_NAME]["id"] == alpha_reg["id"]
                 assert by_name[CONNECTOR_NAME]["audience"] == alpha_reg["audience"]
-                reply2 = self.cluster_message(ALPHA_AGENT, ALPHA_CHANNEL, directive)
+                reply2 = self.cluster_message(
+                    ALPHA_AGENT,
+                    ALPHA_CHANNEL,
+                    directive,
+                    api_key=api_key,
+                    valkey_password=valkey_password,
+                )
                 expected_count = 2
                 assert f"ok verified count={expected_count}" in str(reply2.get("reply") or ""), (
                     reply2
@@ -773,9 +821,9 @@ class Scenario:
 
     def cleanup(self) -> None:
         admission_names = (
-            f"{NAME}-runner-resources",
-            f"{NAME}-runner-claim-cleanup",
-            f"{NAME}-worker-secrets",
+            f"{FULLNAME}-runner-resources",
+            f"{FULLNAME}-runner-claim-cleanup",
+            f"{FULLNAME}-worker-secrets",
         )
         try:
             uninstall = self.helm("list", "--all", "--filter", f"^{NAME}$", "--short")
