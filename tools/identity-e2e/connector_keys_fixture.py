@@ -38,6 +38,7 @@ class PublicKeys(BaseHTTPRequestHandler):
 
 def serve():
     tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    tls.minimum_version = ssl.TLSVersion.TLSv1_2
     tls.load_cert_chain(TLS / "leaf.pem", TLS / "leaf-key.pem")
     with ThreadingHTTPServer(("0.0.0.0", 8443), PublicKeys) as server:
         server.socket = tls.wrap_socket(server.socket, server_side=True)
@@ -46,6 +47,7 @@ def serve():
 
 def jwks():
     tls = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    tls.minimum_version = ssl.TLSVersion.TLSv1_2
     tls.load_verify_locations(TLS / "ca.pem")
     result = {}
     for profile, path in PATHS.items():

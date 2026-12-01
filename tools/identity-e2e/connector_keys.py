@@ -84,6 +84,8 @@ def _certificates(directory):
             f"/CN=fixture-{ca}",
             "-addext",
             "basicConstraints=critical,CA:TRUE",
+            "-addext",
+            "keyUsage=critical,keyCertSign,cRLSign",
             "-keyout",
             str(directory / f"{ca}-key.pem"),
             "-out",

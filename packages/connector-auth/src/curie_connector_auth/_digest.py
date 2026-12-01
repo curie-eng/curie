@@ -1,7 +1,7 @@
 import hashlib
 import math
 from collections.abc import Iterable
-from decimal import Decimal, DecimalException
+from decimal import Context, Decimal, DecimalException
 
 import rfc8785
 
@@ -15,10 +15,11 @@ def _number(spelling: str) -> float:
     value = float(spelling)
     if not math.isfinite(value):
         raise ValueError("nonfinite binary64 number")
-    decimal = Decimal(spelling)
-    if decimal == decimal.to_integral_value() and abs(decimal) > MAX_INTEGER:
+    context = Context(prec=17)
+    decimal = Decimal(spelling, context=context)
+    if decimal == decimal.to_integral_value(context=context) and decimal.copy_abs() > MAX_INTEGER:
         raise ValueError("integer exceeds the exact range")
-    if decimal != Decimal(rfc8785.dumps(value).decode("ascii")):
+    if decimal != Decimal(rfc8785.dumps(value).decode("ascii"), context=context):
         raise ValueError("number changes after canonical serialization")
     return value
 

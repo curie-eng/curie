@@ -215,3 +215,11 @@ def test_missing_and_corrupt_keyset_fail_closed(install, tmp_path):
         .sub
         == SUBJECT
     )
+
+
+@pytest.mark.parametrize("installation", ["", " \t"])
+def test_signing_without_an_installation_fails_closed(install, monkeypatch, installation):
+    monkeypatch.setenv("CURIE_INSTALLATION_ID", installation)
+    signer = ConnectorProofSigner(Settings())
+    with pytest.raises(ProofRefused, match="^authority_unavailable$"):
+        mint_workload(signer)

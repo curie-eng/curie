@@ -1,4 +1,6 @@
+import hashlib
 import json
+from decimal import Context, localcontext
 from pathlib import Path
 
 import pytest
@@ -54,3 +56,14 @@ def test_omitted_arguments_mean_empty_object():
 def test_call_boundary_refuses_ambiguous_or_invalid_json(raw):
     with pytest.raises(ProofRefused, match="malformed"):
         mcp_args_sha256(raw)
+
+
+@pytest.mark.parametrize("precision", [14, 15])
+@pytest.mark.parametrize("sign", ["", "-"])
+def test_integer_boundaries_ignore_the_callers_decimal_context(precision, sign):
+    valid = f'{{"v":{sign}9007199254740991}}'
+    invalid = f'{{"v":{sign}9007199254740992}}'
+    with localcontext(Context(prec=precision)):
+        assert mcp_args_sha256(call(valid)) == hashlib.sha256(valid.encode()).hexdigest()
+        with pytest.raises(ProofRefused, match="^malformed$"):
+            mcp_args_sha256(call(invalid))

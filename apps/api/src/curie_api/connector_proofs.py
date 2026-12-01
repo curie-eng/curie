@@ -50,8 +50,8 @@ class _KeySet:
 
 def connector_proof_issuer(installation_id: str) -> str:
     """Give the existing, persisted installation identifier a canonical UUID."""
-    if not installation_id:
-        raise ValueError("installation identity is required")
+    if not installation_id.strip():
+        raise ProofRefused("authority_unavailable")
     identifier = uuid5(NAMESPACE_URL, f"urn:curie:installation-id:{installation_id}")
     return f"urn:curie:installation:{identifier}"
 

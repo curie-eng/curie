@@ -69,6 +69,8 @@ class KeySets:
         self._host = origin.hostname
         self._port = origin.port
         self._tls = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        self._tls.minimum_version = ssl.TLSVersion.TLSv1_2
+        self._tls.verify_flags |= ssl.VERIFY_X509_STRICT
         self._tls.load_verify_locations(cadata=settings.ca_pem.decode("ascii"))
 
     def _fetch(self, profile: Profile) -> _Cached:

@@ -1441,6 +1441,9 @@ api:
   # every API replica serves both keys. Switch the active PEM and keep the
   # old public key in the overlap array for 305 seconds (workload) or 65
   # seconds (approval) after all replicas stop signing with it.
+  # Publish each key once and keep the two purposes disjoint. A duplicate
+  # key ID in either keyset or across purposes disables both JWKS endpoints
+  # and both signers until the duplicate is removed. Requests receive 503.
   # With worker.connectorReconciler.enabled, a compromised worker can read
   # these keys via its namespace-wide Secret and Deployment privileges.
   # Worker isolation is a follow-up. Connector proofs defend against direct
