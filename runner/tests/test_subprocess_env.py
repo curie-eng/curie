@@ -114,6 +114,26 @@ def test_shell_and_hook_env_also_drops_the_model_key() -> None:
     assert "cct.example-caller" not in rendered
 
 
+def test_shell_and_hook_env_drops_otlp_headers_and_tool_grant() -> None:
+    private = {
+        "OTEL_EXPORTER_OTLP_HEADERS": "authorization=collector-example",
+        "OTEL_EXPORTER_OTLP_TRACES_HEADERS": "authorization=traces-example",
+        "OTEL_EXPORTER_OTLP_METRICS_HEADERS": "authorization=metrics-example",
+        "OTEL_EXPORTER_OTLP_LOGS_HEADERS": "authorization=logs-example",
+        "CURIE_CONNECTOR_TOOL_GRANT": "ccg.example-grant",
+    }
+    public = {
+        "OTEL_EXPORTER_OTLP_ENDPOINT": "https://collector.example.com",
+        "OTEL_EXPORTER_OTLP_TRACES_PROTOCOL": "http/protobuf",
+        "CONNECTOR_HEADERS": "x-example=connector-value",
+    }
+    assert shell_and_hook_env(
+        private | public | {"ACME_COPY": private["OTEL_EXPORTER_OTLP_HEADERS"]},
+        extra={"OTEL_EXPORTER_OTLP_LOGS_HEADERS": "authorization=override-example"},
+    ) == public
+    assert shell_and_hook_env(public, extra=private) == public
+
+
 @pytest.mark.parametrize("name", ("CURIE_STATE_TOKEN1", "CURIE_STATE_TOKEN_1"))
 def test_indexed_credentials_leave_public_digit_values_usable(name: str) -> None:
     child = shell_and_hook_env(
