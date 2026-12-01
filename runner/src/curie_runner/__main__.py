@@ -757,6 +757,13 @@ def _compose_system_prompt(
     return "\n\n".join(parts) if parts else None
 
 
+# The SDK passes the system prompt as one process argument, and Linux refuses
+# to start a process with an argument longer than 32 pages (131072 bytes with
+# 4 KiB pages, terminator included). The workspace instruction section is sized
+# to keep the composed prompt under that with some slack.
+_SYSTEM_PROMPT_ARGUMENT_BYTES = 120 * 1024
+
+
 def _instruction_hooks(
     instructions: WorkspaceInstructions | None,
 ) -> dict[str, list[HookMatcher]] | None:
@@ -998,6 +1005,17 @@ def build_runner(
     def compose_system_prompt(verification: dict[str, Any] | None) -> str | None:
         # The workspace block names the preflight result, so the prompt is
         # composed only once ``initialize`` has it.
+        without = compose_with(verification, None)
+        if workspace_instructions is None:
+            return without
+        # Read here, after the preflight, so the files are the ones the
+        # session starts with. The section gets the room the rest of the
+        # prompt leaves in its one process argument.
+        room = _SYSTEM_PROMPT_ARGUMENT_BYTES - len((without or "").encode("utf-8")) - 2
+        section = workspace_instructions.load(room)
+        return compose_with(verification, section) if section else without
+
+    def compose_with(verification: dict[str, Any] | None, instructions: str | None) -> str | None:
         return _compose_system_prompt(
             compiled.system_prompt,
             memory_preamble,
@@ -1007,11 +1025,7 @@ def build_runner(
             ),
             tool_manifest_preamble=tool_manifest_preamble,
             remote_docker_preamble=remote_docker_preamble,
-            # Read here, after the preflight, so the files are the ones the
-            # session starts with.
-            instructions_preamble=(
-                workspace_instructions.load() if workspace_instructions is not None else None
-            ),
+            instructions_preamble=instructions,
             attachment_preamble=(
                 LAZY_ATTACHMENT_NOTICE if config.attachment_access_enabled
                 else format_attachment_preamble(attachment_view)

@@ -18,21 +18,26 @@ and ``local`` sources used to load and delivers them explicitly:
 The file layout follows https://code.claude.com/docs/en/memory. The hook
 outputs follow https://code.claude.com/docs/en/hooks (``additionalContext``).
 
-The workspace is agent writable, so every path is untrusted. A file is read
-only when it is a regular file that resolves inside the working directory:
-a symlink out of the workspace, a device or a FIFO is skipped. Sizes are
-bounded. Nothing here reads a settings file.
+The workspace is agent writable, so every path is untrusted, and an agent
+process can rename files while the runner reads. A path is walked one
+component at a time from a descriptor of the working directory, never by a
+second lookup of the same name, so what is read is a regular file reached
+beneath that directory: a symlink out of the workspace, a device or a FIFO
+is skipped. File names must be printable. Sizes, file counts and the number
+of opens are bounded, and the session start section fits the room the
+caller gives it. Nothing here reads a settings file.
 """
 
 from __future__ import annotations
 
+import errno
 import hashlib
 import logging
 import os
 import re
 import stat
-from collections.abc import Iterator, Mapping
-from pathlib import Path
+from collections import deque
+from collections.abc import Iterator, Mapping, Sequence
 from typing import Any
 
 logger = logging.getLogger(__name__)
@@ -60,10 +65,20 @@ NESTED_FRAMING = (
     "at or below the directory."
 )
 
-MAX_FILE_BYTES = 128 * 1024
-MAX_TOTAL_BYTES = 256 * 1024
+# One file, and one whole section with its framing, in encoded bytes. The
+# session start section travels inside the system prompt, which the harness
+# passes as a single process argument; ``load`` takes the room left in it.
+MAX_FILE_BYTES = 32 * 1024
+MAX_TOTAL_BYTES = 64 * 1024
 MAX_FILES = 64
 MAX_IMPORT_HOPS = 5
+# Opens one collection may attempt, so repeated or dangling references cost a
+# bounded amount of work at session start and inside the read hook.
+MAX_READ_ATTEMPTS = 256
+MAX_SYMLINKS = 16
+MAX_RULE_DIRECTORIES = 64
+MAX_DIRECTORY_ENTRIES = 1024
+MAX_NESTED_DEPTH = 32
 
 _START_FILES = ("CLAUDE.md", ".claude/CLAUDE.md")
 _RULES_DIR = ".claude/rules"
@@ -72,30 +87,120 @@ _NESTED_FILES = ("CLAUDE.md", ".claude/CLAUDE.md", "CLAUDE.local.md")
 _FENCE = re.compile(r"^\s*(```|~~~)")
 _CODE_SPAN = re.compile(r"`[^`\n]*`")
 _IMPORT = re.compile(r"(?:^|\s)@((?:[^\s\\]|\\ )+)")
+_OPEN_FLAGS = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_NOCTTY | os.O_CLOEXEC
+_CLIPPED = "\n[cut short by the platform size limit; read the file from the workspace]"
+# Room kept for the left-out notice, and the least worth showing of one file.
+_NOTICE_BYTES = 160
+_MIN_ENTRY_BYTES = 64
 
 
-def _read_confined(root: Path, path: Path) -> tuple[Path, str] | None:
-    """The resolved path and text of a regular file inside ``root``, else None.
+def _parts(path: str) -> list[str]:
+    return [part for part in path.split("/") if part not in ("", ".")]
 
-    The file is opened first and checked afterwards: the opened file must be
-    the regular file now found at a symlink-free path inside ``root``. Swapping
-    a path component for a symlink between the two steps is then a skip, never
-    a read outside the workspace. ``O_NONBLOCK`` keeps a FIFO from blocking.
+
+def _inside(root: str, path: str) -> str | None:
+    """``path`` relative to ``root`` when it is textually at or below it."""
+
+    if path == root:
+        return ""
+    if path.startswith(root + "/"):
+        return path[len(root) + 1 :]
+    return None
+
+
+def _open_beneath(
+    root_fd: int, root: str, parts: Sequence[str]
+) -> tuple[int, tuple[str, ...], os.stat_result] | None:
+    """Open the file or directory ``parts`` names beneath the pinned root.
+
+    Returns its descriptor, which the caller closes, its symlink-free names
+    from the root, and its status; None when it is absent, special, or not
+    beneath the root.
+
+    Each component is opened relative to the descriptor of its parent and
+    never follows a symlink. A symlink is read and its target walked the same
+    way, an absolute target only when it names a path under the root. ``..``
+    steps back along the descriptors already held and never asks the kernel
+    for a parent. No name is looked up twice, so renaming a directory during
+    the walk cannot move the read outside the tree the root descriptor names.
     """
 
+    held: list[int] = []
+    names: list[str] = []
+    pending = deque(_parts("/".join(parts)))
+    links = 0
     try:
-        real = Path(os.path.realpath(path, strict=True))
-        if not real.is_relative_to(root):
-            return None
-        descriptor = os.open(real, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
-        with os.fdopen(descriptor, "rb") as handle:
-            opened = os.fstat(descriptor)
-            if (
-                not stat.S_ISREG(opened.st_mode)
-                or os.path.realpath(real, strict=True) != str(real)
-                or not os.path.samestat(opened, os.stat(real, follow_symlinks=False))
-            ):
+        while pending:
+            part = pending.popleft()
+            if part == "..":
+                if not held:
+                    return None
+                os.close(held.pop())
+                names.pop()
+                continue
+            parent = held[-1] if held else root_fd
+            try:
+                descriptor = os.open(part, _OPEN_FLAGS, dir_fd=parent)
+            except OSError as exc:
+                if exc.errno not in (errno.ELOOP, errno.EMLINK):
+                    return None
+                links += 1
+                if links > MAX_SYMLINKS:
+                    return None
+                target = os.readlink(part, dir_fd=parent)
+                if target.startswith("/"):
+                    relative = _inside(root, target)
+                    if relative is None:
+                        return None
+                    while held:
+                        os.close(held.pop())
+                    names.clear()
+                    target = relative
+                pending.extendleft(reversed(_parts(target)))
+                continue
+            try:
+                info = os.fstat(descriptor)
+            except OSError:
+                os.close(descriptor)
                 return None
+            if stat.S_ISDIR(info.st_mode):
+                held.append(descriptor)
+                names.append(part)
+                continue
+            if stat.S_ISREG(info.st_mode) and not pending:
+                return descriptor, (*names, part), info
+            os.close(descriptor)
+            return None
+        top = os.dup(held[-1] if held else root_fd)
+        try:
+            return top, tuple(names), os.fstat(top)
+        except OSError:
+            os.close(top)
+            return None
+    except (OSError, ValueError):
+        # ValueError: a name with an embedded NUL or an unencodable character.
+        return None
+    finally:
+        for descriptor in held:
+            os.close(descriptor)
+
+
+def _printable(names: Sequence[str]) -> bool:
+    """Names that can be shown: no control character and no undecodable byte."""
+
+    return all(name.isprintable() for name in names)
+
+
+def _clip(text: str, limit: int) -> str:
+    raw = text.encode("utf-8")
+    return text if len(raw) <= limit else raw[: max(limit, 0)].decode("utf-8", errors="ignore")
+
+
+def _read_text(descriptor: int) -> str | None:
+    """The text of an open regular file, bounded; None for a binary file. Closes it."""
+
+    try:
+        with os.fdopen(descriptor, "rb") as handle:
             raw = handle.read(MAX_FILE_BYTES + 1)
     except OSError:
         return None
@@ -104,7 +209,7 @@ def _read_confined(root: Path, path: Path) -> tuple[Path, str] | None:
     text = raw[:MAX_FILE_BYTES].decode("utf-8", errors="replace")
     if len(raw) > MAX_FILE_BYTES:
         text += f"\n[truncated by the platform at {MAX_FILE_BYTES} bytes]"
-    return real, text
+    return text
 
 
 def _import_targets(text: str) -> Iterator[str]:
@@ -123,56 +228,35 @@ def _import_targets(text: str) -> Iterator[str]:
                 yield target
 
 
-def _rule_files(root: Path) -> list[Path]:
-    """Every ``.md`` file under the rules directory, sorted by path."""
+def _rule_files(root_fd: int, root: str) -> list[tuple[str, ...]]:
+    """Every ``.md`` name under the rules directory, sorted, within the walk bounds."""
 
-    found: list[Path] = []
-    for folder, _folders, files in os.walk(root / _RULES_DIR, followlinks=False):
-        found.extend(Path(folder) / name for name in files if name.endswith(".md"))
-        if len(found) > MAX_FILES:
-            break
+    found: list[tuple[str, ...]] = []
+    pending: list[tuple[str, ...]] = [tuple(_parts(_RULES_DIR))]
+    visited = 0
+    while pending and visited < MAX_RULE_DIRECTORIES and len(found) <= MAX_FILES:
+        names = pending.pop()
+        opened = _open_beneath(root_fd, root, names)
+        if opened is None:
+            continue
+        descriptor, _resolved, info = opened
+        try:
+            if not stat.S_ISDIR(info.st_mode):
+                continue
+            visited += 1
+            with os.scandir(descriptor) as entries:
+                for index, entry in enumerate(entries):
+                    if index >= MAX_DIRECTORY_ENTRIES:
+                        break
+                    if entry.name.endswith(".md"):
+                        found.append((*names, entry.name))
+                    elif entry.is_dir():
+                        pending.append((*names, entry.name))
+        except OSError:
+            continue
+        finally:
+            os.close(descriptor)
     return sorted(found)
-
-
-class _Collected:
-    """Instruction files gathered in order, each read once, within the size bounds."""
-
-    def __init__(self, root: Path, seen: set[Path] | None = None) -> None:
-        self._root = root
-        self.seen: set[Path] = set() if seen is None else seen
-        self._bytes = 0
-        self.entries: list[tuple[str, str]] = []
-        self.dropped = 0
-
-    def add(self, path: Path, *, imported_by: str | None = None, hops: int = 0) -> None:
-        found = _read_confined(self._root, path)
-        if found is None or found[0] in self.seen:
-            return
-        real, text = found
-        self.seen.add(real)
-        size = len(text.encode("utf-8"))
-        if len(self.entries) >= MAX_FILES or self._bytes + size > MAX_TOTAL_BYTES:
-            self.dropped += 1
-            return
-        self._bytes += size
-        name = real.relative_to(self._root).as_posix()
-        label = f"{name} (imported by {imported_by})" if imported_by else name
-        self.entries.append((label, text))
-        if hops >= MAX_IMPORT_HOPS:
-            return
-        for target in _import_targets(text):
-            # ``~`` and paths outside the workspace are not followed.
-            if not target.startswith("~"):
-                self.add(real.parent / target, imported_by=name, hops=hops + 1)
-
-    def body(self) -> str:
-        parts = [f"Contents of {label}:\n\n{text.rstrip()}" for label, text in self.entries]
-        if self.dropped:
-            parts.append(
-                f"[{self.dropped} more instruction file(s) were left out by the platform "
-                f"size limit; read them from the workspace.]"
-            )
-        return "\n\n".join(parts)
 
 
 def _section(open_prefix: str, close_prefix: str, framing: str, body: str, detail: str) -> str:
@@ -188,6 +272,82 @@ def _section(open_prefix: str, close_prefix: str, framing: str, body: str, detai
     )
 
 
+def _body_room(limit: int, open_prefix: str, close_prefix: str, framing: str, detail: str) -> int:
+    """Bytes left for file entries in a section of at most ``limit`` encoded bytes."""
+
+    frame = len(_section(open_prefix, close_prefix, framing, "", detail).encode("utf-8"))
+    return limit - frame - _NOTICE_BYTES
+
+
+class _Collected:
+    """Instruction files gathered in order, each read once, within the bounds."""
+
+    def __init__(
+        self, root_fd: int, root: str, room: int, seen: set[tuple[int, int]] | None = None
+    ) -> None:
+        self._root_fd = root_fd
+        self._root = root
+        self._room = room
+        self._attempts = 0
+        # Device and inode of every file already taken, so one file reached by
+        # two names, or named many times, is read once.
+        self.seen: set[tuple[int, int]] = set() if seen is None else seen
+        self.entries: list[tuple[str, str]] = []
+        self.dropped = 0
+
+    def add(self, parts: Sequence[str], *, imported_by: str | None = None, hops: int = 0) -> None:
+        if self._attempts >= MAX_READ_ATTEMPTS:
+            return
+        self._attempts += 1
+        opened = _open_beneath(self._root_fd, self._root, parts)
+        if opened is None:
+            return
+        descriptor, names, info = opened
+        identity = (info.st_dev, info.st_ino)
+        if not stat.S_ISREG(info.st_mode) or identity in self.seen or not _printable(names):
+            os.close(descriptor)
+            return
+        self.seen.add(identity)
+        name = "/".join(names)
+        label = f"{name} (imported by {imported_by})" if imported_by else name
+        header = f"Contents of {label}:\n\n"
+        room = self._room - len(header.encode("utf-8")) - 2
+        if len(self.entries) >= MAX_FILES or room < _MIN_ENTRY_BYTES:
+            os.close(descriptor)
+            self.dropped += 1
+            return
+        text = _read_text(descriptor)
+        if text is None or not text.strip():
+            return
+        text = text.rstrip()
+        if len(text.encode("utf-8")) > room:
+            text = _clip(text, room - len(_CLIPPED.encode("utf-8"))) + _CLIPPED
+        self._room = room - len(text.encode("utf-8"))
+        self.entries.append((label, text))
+        if hops >= MAX_IMPORT_HOPS:
+            return
+        for target in dict.fromkeys(_import_targets(text)):
+            if target.startswith("~"):
+                # The user's home is not part of the workspace.
+                continue
+            if target.startswith("/"):
+                relative = _inside(self._root, target)
+                if relative is None:
+                    continue
+                self.add(_parts(relative), imported_by=name, hops=hops + 1)
+            else:
+                self.add((*names[:-1], *target.split("/")), imported_by=name, hops=hops + 1)
+
+    def body(self) -> str:
+        parts = [f"Contents of {label}:\n\n{text}" for label, text in self.entries]
+        if self.dropped:
+            parts.append(
+                f"[{self.dropped} more instruction file(s) were left out by the platform "
+                f"size limit; read them from the workspace.]"
+            )
+        return "\n\n".join(parts)
+
+
 def _field(hook_input: Any, name: str) -> Any:
     if isinstance(hook_input, Mapping):
         return hook_input.get(name)
@@ -198,64 +358,123 @@ class WorkspaceInstructions:
     """The instruction files of one working directory, for one runner process."""
 
     def __init__(self, cwd: str | os.PathLike[str]) -> None:
-        self._root = Path(os.path.realpath(cwd))
+        self._root = os.path.realpath(cwd)
+        # The same directory as callers may spell it in an absolute path.
+        self._spellings = tuple(dict.fromkeys((self._root, os.path.abspath(cwd))))
         self._section: str | None = None
-        self._start_files: frozenset[Path] = frozenset()
-        # (agent, directory) pairs whose nested instructions were delivered.
-        self._delivered: set[tuple[str | None, Path]] = set()
+        self._start_files: frozenset[tuple[int, int]] = frozenset()
+        # (session, agent, directory) triples whose nested instructions were
+        # delivered. A reset starts a new model session with a new id and the
+        # same hooks, so the session id is part of the key.
+        self._delivered: set[tuple[str | None, str | None, tuple[str, ...]]] = set()
 
-    def load(self) -> str | None:
-        """Read the session start files and return their prompt section, or None."""
+    def _open_root(self) -> int | None:
+        try:
+            return os.open(self._root, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+        except OSError:
+            return None
 
-        collected = _Collected(self._root)
-        for name in _START_FILES:
-            collected.add(self._root / name)
-        for path in _rule_files(self._root):
-            collected.add(path)
-        collected.add(self._root / _LOCAL_FILE)
+    def load(self, room: int | None = None) -> str | None:
+        """Read the session start files and return their prompt section, or None.
+
+        ``room`` is the encoded size the section may take. The section is
+        never larger than that or than ``MAX_TOTAL_BYTES``.
+        """
+
+        self._section = None
+        self._start_files = frozenset()
         self._delivered.clear()
+        limit = MAX_TOTAL_BYTES if room is None else min(MAX_TOTAL_BYTES, room)
+        body_room = _body_room(limit, OPEN_PREFIX, CLOSE_PREFIX, FRAMING, f"files={MAX_FILES}")
+        root_fd = self._open_root()
+        if root_fd is None:
+            return None
+        try:
+            collected = _Collected(root_fd, self._root, body_room)
+            for name in _START_FILES:
+                collected.add(_parts(name))
+            for names in _rule_files(root_fd, self._root):
+                collected.add(names)
+            collected.add(_parts(_LOCAL_FILE))
+        finally:
+            os.close(root_fd)
         self._start_files = frozenset(collected.seen)
         if not collected.entries:
-            self._section = None
+            if collected.dropped:
+                logger.warning(
+                    "workspace instructions left out: no room in the system prompt files=%d",
+                    collected.dropped,
+                )
             return None
-        self._section = _section(
+        section = _section(
             OPEN_PREFIX, CLOSE_PREFIX, FRAMING, collected.body(), f"files={len(collected.entries)}"
         )
+        size = len(section.encode("utf-8"))
+        if size > limit:
+            logger.error("workspace instructions left out: section %d over limit %d", size, limit)
+            return None
+        self._section = section
         logger.info(
-            "workspace instructions loaded files=%d dropped=%d",
+            "workspace instructions loaded files=%d dropped=%d bytes=%d",
             len(collected.entries),
             collected.dropped,
+            size,
         )
-        return self._section
+        return section
 
-    def nested_for(self, file_path: str, agent: str | None) -> str | None:
+    def nested_for(
+        self, file_path: str, agent: str | None, session: str | None = None
+    ) -> str | None:
         """Sections for directories between the root and ``file_path`` not yet delivered."""
 
-        try:
-            target = Path(os.path.realpath(self._root / file_path))
-            relative = target.parent.relative_to(self._root)
-        except (OSError, ValueError):
+        relative: str | None = file_path
+        if file_path.startswith("/"):
+            relative = next(
+                (
+                    inside
+                    for spelling in self._spellings
+                    if (inside := _inside(spelling, file_path)) is not None
+                ),
+                None,
+            )
+        if relative is None:
             return None
-        sections: list[str] = []
-        directory = self._root
-        for part in relative.parts:
-            directory = directory / part
-            if (agent, directory) in self._delivered:
-                continue
-            self._delivered.add((agent, directory))
-            collected = _Collected(self._root, set(self._start_files))
-            for name in _NESTED_FILES:
-                collected.add(directory / name)
-            if collected.entries:
-                sections.append(
-                    _section(
-                        NESTED_OPEN_PREFIX,
-                        NESTED_CLOSE_PREFIX,
-                        NESTED_FRAMING,
-                        collected.body(),
-                        f"directory={directory.relative_to(self._root).as_posix()}",
-                    )
+        root_fd = self._open_root()
+        if root_fd is None:
+            return None
+        try:
+            opened = _open_beneath(root_fd, self._root, relative.split("/")[:-1])
+            if opened is None:
+                return None
+            descriptor, names, _info = opened
+            os.close(descriptor)
+            sections: list[str] = []
+            seen = set(self._start_files)
+            for depth in range(1, min(len(names), MAX_NESTED_DEPTH) + 1):
+                directory = names[:depth]
+                key = (session, agent, directory)
+                if key in self._delivered or not _printable(directory):
+                    continue
+                self._delivered.add(key)
+                detail = f"directory={'/'.join(directory)}"
+                room = _body_room(
+                    MAX_TOTAL_BYTES, NESTED_OPEN_PREFIX, NESTED_CLOSE_PREFIX, NESTED_FRAMING, detail
                 )
+                collected = _Collected(root_fd, self._root, room, seen)
+                for name in _NESTED_FILES:
+                    collected.add((*directory, *_parts(name)))
+                if collected.entries:
+                    sections.append(
+                        _section(
+                            NESTED_OPEN_PREFIX,
+                            NESTED_CLOSE_PREFIX,
+                            NESTED_FRAMING,
+                            collected.body(),
+                            detail,
+                        )
+                    )
+        finally:
+            os.close(root_fd)
         return "\n\n".join(sections) or None
 
     def hook_callbacks(self) -> dict[str, tuple[str | None, Any]]:
@@ -282,7 +501,12 @@ class WorkspaceInstructions:
             if not isinstance(file_path, str) or not file_path:
                 return {}
             agent = _field(hook_input, "agent_id")
-            nested = self.nested_for(file_path, agent if isinstance(agent, str) else None)
+            session = _field(hook_input, "session_id")
+            nested = self.nested_for(
+                file_path,
+                agent if isinstance(agent, str) else None,
+                session if isinstance(session, str) else None,
+            )
             if nested is None:
                 return {}
             return {

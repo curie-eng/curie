@@ -591,18 +591,30 @@ them itself (`workspace_instructions.py`):
    system prompt after the bundle prompt and the model identity.
 2. Every subagent starts with the same section.
 3. A `CLAUDE.md` in a directory below the working directory is delivered the
-   first time an agent reads a file at or below that directory.
+   first time an agent reads a file at or below that directory, once per agent
+   and model session. A session reset starts a new model session, so it is
+   delivered again.
 
-A path is read only when it is a regular file that resolves inside the working
-directory. Each file is cut at 128 KiB and the section holds at most 64 files
-and 256 KiB; what is left out is named in the section.
+A path is read only when it is a regular file reached beneath the working
+directory. The runner walks each path one component at a time from a
+descriptor of that directory and resolves symlinks itself, so a symlink that
+stays inside the workspace is followed and one that leaves it is skipped, and
+renaming a directory during the walk cannot move the read outside. A file
+whose name holds a control character or an undecodable byte is skipped.
+
+Each file is cut at 32 KiB, and a section holds at most 64 files and 64 KiB.
+The session start section is also cut to the room the rest of the system
+prompt leaves: the prompt is one process argument, which Linux caps at 128
+KiB, and the runner keeps the whole prompt under 120 KiB. What is cut or left
+out is named in the section.
 
 Not reproduced from the CLI's own loading: any file when no workspace is
 mounted, files in directories above the working directory, the user's
 `CLAUDE.md`, imports that leave the working
 directory (including `~`), and loading a rule file with a `paths` list only
 when a matching file is read (it is shown at session start with its list). A
-file edited after the session started is not shown again.
+file edited after the session started is not shown again. Files over the size
+bounds above are cut, where the CLI loaded them whole.
 
 ## Build and smoke
 

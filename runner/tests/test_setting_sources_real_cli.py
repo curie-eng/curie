@@ -444,3 +444,30 @@ def test_workspace_instruction_files_reach_the_model_without_any_setting_source(
     subagent = [r for r in requests if "SUBAGENT-PROMPT" in json.dumps(r.body["messages"][:1])]
     assert subagent, "the subagent sent no request"
     assert "ROOT-MD-MARK" in json.dumps(subagent[0].body["messages"])
+
+
+def test_oversized_instruction_files_do_not_stop_the_session(case: Case, tmp_path: Path) -> None:
+    """The system prompt is one process argument, which Linux caps at 131072 bytes.
+
+    A session whose instruction files are larger than that still starts: the
+    section is cut to the room the rest of the prompt leaves, and says so.
+    """
+    from curie_runner.workspace_instructions import CLOSE_PREFIX, OPEN_PREFIX
+
+    workspace = case.installation.workspace
+    _git(workspace, "init", "--quiet")
+    _text(workspace / "CLAUDE.md", "ROOT-MD-MARK\n" + "root line\n" * 30_000)
+    for index in range(8):
+        _text(workspace / ".claude" / "rules" / f"{index}.md", f"RULE-{index}\n" + "r" * 60_000)
+    script(case.installation, [TextReply("done")])
+
+    finals = drive(boot(case, tmp_path), ["Go."])
+
+    assert [final.status for final in finals] == [SessionStatus.DONE]
+    own = [r for r in case.installation.proxy.model_requests() if OPEN_PREFIX in r.system]
+    assert own, "no request carried the workspace instructions section"
+    system = own[0].system
+    assert len(system.encode()) < 131_072
+    section = system[system.index(OPEN_PREFIX) : system.index(CLOSE_PREFIX)]
+    assert "ROOT-MD-MARK" in section and "RULE-0" in section
+    assert "left out by the platform size limit" in section

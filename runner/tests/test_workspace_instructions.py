@@ -191,18 +191,41 @@ def test_a_fifo_or_a_binary_file_is_skipped_without_blocking(workspace: Path) ->
     assert names == ["Contents of .claude/CLAUDE.md:"]
 
 
-def test_a_path_swapped_for_a_symlink_after_it_resolved_is_not_read(
-    workspace: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+def test_a_symlink_that_stays_in_the_workspace_is_followed(workspace: Path) -> None:
+    write(workspace / "AGENTS.md", "AGENTS-RULE\n")
+    (workspace / "CLAUDE.md").symlink_to("AGENTS.md")
+    write(workspace / "shared" / "rules" / "style.md", "SHARED-RULE\n")
+    (workspace / ".claude").mkdir()
+    (workspace / ".claude" / "rules").symlink_to(workspace / "shared" / "rules")
+    (workspace / "loop-a.md").symlink_to("loop-b.md")
+    (workspace / "loop-b.md").symlink_to("loop-a.md")
+    (workspace / "CLAUDE.local.md").symlink_to("loop-a.md")
+
+    section = WorkspaceInstructions(workspace).load()
+
+    assert section is not None
+    names = [line for line in section.splitlines() if line.startswith("Contents of ")]
+    assert names == ["Contents of AGENTS.md:", "Contents of shared/rules/style.md:"]
+
+
+@pytest.mark.parametrize("moment", ["before the directory is opened", "after it is opened"])
+def test_a_directory_swapped_for_a_symlink_during_the_walk_reads_nothing_outside(
+    workspace: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, moment: str
 ) -> None:
     outside = write(tmp_path / "outside" / "CLAUDE.md", "OUTSIDE-SECRET\n")
     write(workspace / "sub" / "CLAUDE.md", "INSIDE-RULE\n")
     write(workspace / "CLAUDE.md", "ROOT-RULE\n@sub/CLAUDE.md\n")
     real_open = os.open
+    trigger = "sub" if moment == "before the directory is opened" else "CLAUDE.md"
 
     def swapping_open(path: Any, flags: int, *args: Any, **kwargs: Any) -> int:
-        # The directory becomes a symlink out of the workspace between the
-        # path check and the open, the window an agent process could race.
-        if str(path).endswith("sub/CLAUDE.md") and not (workspace / "sub").is_symlink():
+        # An agent process renames the directory away and leaves a symlink out
+        # of the workspace under its name while the runner walks the path.
+        directory = kwargs.get("dir_fd")
+        below_root = directory is not None and os.readlink(f"/proc/self/fd/{directory}").endswith(
+            "/sub" if trigger == "CLAUDE.md" else "/workspace"
+        )
+        if path == trigger and below_root and not (workspace / "sub").is_symlink():
             (workspace / "sub").rename(workspace / "sub-moved")
             (workspace / "sub").symlink_to(outside.parent)
         return real_open(path, flags, *args, **kwargs)
@@ -215,24 +238,115 @@ def test_a_path_swapped_for_a_symlink_after_it_resolved_is_not_read(
     assert section is not None
     assert "ROOT-RULE" in section
     assert "OUTSIDE-SECRET" not in section
+    # Once the directory is open, the file read is the one in that directory,
+    # whatever its name points at now.
+    assert ("INSIDE-RULE" in section) == (moment == "after it is opened")
+
+
+def frame_bytes() -> int:
+    """Bytes a start section takes before any file entry."""
+
+    return -workspace_instructions._body_room(
+        0, OPEN_PREFIX, CLOSE_PREFIX, workspace_instructions.FRAMING, "files=64"
+    )
 
 
 def test_oversized_input_is_bounded_and_says_so(
     workspace: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr(workspace_instructions, "MAX_FILE_BYTES", 16)
-    monkeypatch.setattr(workspace_instructions, "MAX_TOTAL_BYTES", 70)
     write(workspace / "CLAUDE.md", "A" * 64)
     for index in range(4):
         write(workspace / ".claude" / "rules" / f"{index}.md", f"RULE-{index}")
+    # Room for the truncated root file and one rule file, not for a second.
+    room = frame_bytes() + 82 + 99 + 10
+
+    section = WorkspaceInstructions(workspace).load(room)
+
+    assert section is not None
+    assert len(section.encode()) <= room
+    assert "A" * 16 + "\n[truncated by the platform at 16 bytes]" in section
+    assert "A" * 17 not in section
+    assert "RULE-0" in section and "RULE-1" not in section
+    assert "[3 more instruction file(s) were left out by the platform size limit" in section
+
+
+def test_the_section_never_exceeds_the_room_it_is_given(workspace: Path) -> None:
+    write(workspace / "CLAUDE.md", "START-MARK\n" + "é" * 40_000)
+    for index in range(8):
+        write(workspace / ".claude" / "rules" / f"{index}.md", f"RULE-{index}\n" + "b" * 30_000)
+
+    whole = WorkspaceInstructions(workspace).load()
+    assert whole is not None
+    assert len(whole.encode()) <= workspace_instructions.MAX_TOTAL_BYTES
+    assert "START-MARK" in whole and "RULE-0" in whole
+    assert "left out by the platform size limit" in whole
+
+    room = frame_bytes() + 2_000
+    small = WorkspaceInstructions(workspace).load(room)
+    assert small is not None
+    assert len(small.encode()) <= room
+    assert "START-MARK" in small and "cut short by the platform size limit" in small
+    small.encode("utf-8")
+
+    assert WorkspaceInstructions(workspace).load(frame_bytes()) is None
+    assert WorkspaceInstructions(workspace).load(0) is None
+
+
+def test_a_file_name_that_cannot_be_shown_is_skipped(workspace: Path) -> None:
+    write(workspace / "CLAUDE.md", "ROOT-RULE\n")
+    rules = workspace / ".claude" / "rules"
+    write(rules / "good.md", "GOOD-RULE\n")
+    write(rules / "line\nbreak.md", "BREAK-RULE\n")
+    with open(os.fsencode(rules) + b"/bad\xff.md", "wb") as handle:
+        handle.write(b"BAD-NAME-RULE\n")
+    os.mkdir(os.fsencode(workspace) + b"/dir\xff")
+    with open(os.fsencode(workspace) + b"/dir\xff/CLAUDE.md", "wb") as handle:
+        handle.write(b"BAD-DIRECTORY-RULE\n")
+    instructions = WorkspaceInstructions(workspace)
+
+    section = instructions.load()
+
+    assert section is not None
+    names = [line for line in section.splitlines() if line.startswith("Contents of ")]
+    assert names == ["Contents of CLAUDE.md:", "Contents of .claude/rules/good.md:"]
+    below = os.fsdecode(os.fsencode(workspace) + b"/dir\xff/file.py")
+    assert instructions.nested_for(below, None) is None
+    assert instructions.nested_for("\ud800/file.py", None) is None
+    assert instructions.nested_for("nul\0/file.py", None) is None
+
+
+def test_repeated_and_dangling_imports_cost_a_bounded_number_of_opens(
+    workspace: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    write(workspace / "CLAUDE.md", "ROOT-RULE\n" + "@big.md @./big.md\n" * 1_000)
+    write(workspace / "big.md", "BIG-RULE\n" + "x" * 20_000)
+    write(
+        workspace / "CLAUDE.local.md",
+        "LOCAL-RULE\n" + "".join(f"@missing-{index}.md\n" for index in range(1_500)),
+    )
+    reads: list[int] = []
+    opens: list[Any] = []
+    real_read, real_open = workspace_instructions._read_text, workspace_instructions._open_beneath
+
+    def counting_read(descriptor: int) -> str | None:
+        reads.append(descriptor)
+        return real_read(descriptor)
+
+    def counting_open(*args: Any) -> Any:
+        opens.append(args)
+        return real_open(*args)
+
+    monkeypatch.setattr(workspace_instructions, "_read_text", counting_read)
+    monkeypatch.setattr(workspace_instructions, "_open_beneath", counting_open)
 
     section = WorkspaceInstructions(workspace).load()
 
     assert section is not None
-    assert "A" * 16 + "\n[truncated by the platform at 16 bytes]" in section
-    assert "A" * 17 not in section
-    assert "RULE-0" in section and "RULE-3" not in section
-    assert "more instruction file(s) were left out by the platform size limit" in section
+    assert section.count("BIG-RULE") == 1 and "LOCAL-RULE" in section
+    # The root file, the imported file and the local file: one read each.
+    assert len(reads) == 3
+    assert len(opens) <= workspace_instructions.MAX_READ_ATTEMPTS + 1
 
 
 def hook(instructions: WorkspaceInstructions, event: str, hook_input: dict[str, Any]) -> Any:
@@ -256,8 +370,17 @@ def test_a_subagent_starts_with_the_same_section(workspace: Path) -> None:
     }
 
 
-def read_context(instructions: WorkspaceInstructions, path: Path, agent: str | None = None) -> str:
-    hook_input: dict[str, Any] = {"tool_name": "Read", "tool_input": {"file_path": str(path)}}
+def read_context(
+    instructions: WorkspaceInstructions,
+    path: Path,
+    agent: str | None = None,
+    session: str = "session-1",
+) -> str:
+    hook_input: dict[str, Any] = {
+        "session_id": session,
+        "tool_name": "Read",
+        "tool_input": {"file_path": str(path)},
+    }
     if agent is not None:
         hook_input["agent_id"] = agent
     output = hook(instructions, "PostToolUse", hook_input)
@@ -290,3 +413,17 @@ def test_a_nested_file_is_delivered_once_per_agent_on_the_first_read_below_it(
     assert read_context(instructions, target) == ""
     assert "DEEP-RULE" in read_context(instructions, target, agent="a1")
     assert hook(instructions, "PostToolUse", {"tool_input": {"pattern": "x"}}) == {}
+
+
+def test_a_new_model_session_gets_the_nested_file_again(workspace: Path) -> None:
+    """A reset starts a new model session with a new id and the same hooks."""
+    write(workspace / "pkg" / "CLAUDE.md", "PKG-RULE\n")
+    target = write(workspace / "pkg" / "module.py", "x = 1\n")
+    instructions = WorkspaceInstructions(workspace)
+    instructions.load()
+
+    assert "PKG-RULE" in read_context(instructions, target)
+    assert read_context(instructions, target) == ""
+    assert "PKG-RULE" in read_context(instructions, target, session="session-2")
+    assert read_context(instructions, target, session="session-2") == ""
+    assert read_context(instructions, Path("pkg/module.py"), session="session-3").count("PKG") == 1

@@ -76,10 +76,14 @@ environment of the process that holds the credential.
    authority puts repository guidance: after the bundle prompt, before learned
    rules and requester preferences. Every subagent starts with the same
    section. A `CLAUDE.md` in a directory below the working directory is
-   delivered the first time an agent reads a file at or below it.
-4. Every instruction path is untrusted. The runner reads a path only when it is
-   a regular file that resolves inside the working directory, and it bounds the
-   size of each file and of the whole section.
+   delivered the first time an agent reads a file at or below it, once per
+   agent and model session.
+4. Every instruction path is untrusted, and the agent can rename files while
+   the runner reads. The runner walks each path from a descriptor of the
+   working directory, one component at a time, and reads only a regular file
+   reached beneath it. It bounds the size of each file, the number of files and
+   opens, and the whole section, which must also fit the room the rest of the
+   system prompt leaves in its one process argument.
 5. The runner no longer inspects workspace settings at connect. They are inert,
    and refusing them would stop every repository that commits Claude settings.
 
@@ -103,7 +107,8 @@ environment of the process that holds the credential.
    session start with that list, not on the first matching read. The section
    is read once per session start, so a later edit shows only when the model
    reads the file. The files are in the system prompt, where the CLI put them
-   in the first user message.
+   in the first user message. A file or a set of files over the size bounds is
+   cut, and the section says so.
 4. A CLI upgrade could change what an empty list means. Tests that run the
    real CLI pin it: planted hooks leave no marker and planted `env` reaches no
    shell, for a mid-session write, the user file and the checkout top, and a
