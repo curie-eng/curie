@@ -57,39 +57,34 @@ def presentation_text(text: str, tool: object) -> str:
 
 _MACHINE_PREFIX = "Tool call awaiting approval: "
 _DISPLAY_LIMIT = 2400
-# Top-level opaque metadata stays in stored, grant-bound arguments and out of
-# rendered approval details (ADR 0271 decision 8 for approval_ticket, plus
-# opaque tool request ids).
-_OPAQUE_ARGUMENT_KEYS = frozenset(
-    {
-        "approval_ticket",
-        "request_id",
-        "requestId",
-        "request-id",
-    }
-)
 
 
 def _value(value: Any) -> str:
-    if isinstance(value, (dict, list)):
-        # Nested keys and JSON types are requested content, not action metadata.
-        return json.dumps(value, ensure_ascii=False)
+    if isinstance(value, (str, dict, list)):
+        # Escape the field separator inside JSON values for both the card and
+        # the requester's compact notice, which splits on semicolons.
+        return json.dumps(value, ensure_ascii=False).replace(";", r"\u003b")
     if value is None:
         return "none"
     if isinstance(value, bool):
         return "yes" if value else "no"
-    return str(value) or "(empty)"
+    return str(value)
 
 
 def describe_approval(tool: object, arguments: dict[str, Any] | None) -> str:
     """Render values without deriving approval authority from display wording."""
     text = f"Approve {action_label(tool)}."
-    shown = {k: v for k, v in (arguments or {}).items() if k not in _OPAQUE_ARGUMENT_KEYS}
+    # ADR 0271 decision 8 excludes only the top-level opaque ticket.
+    shown = {k: v for k, v in (arguments or {}).items() if k != "approval_ticket"}
     if shown:
-        details = "; ".join(
+        fields = [
             f"{action_label(key).capitalize()}: {_value(value)}"
             for key, value in sorted(shown.items())
-        )
+        ]
+        details = "; ".join(fields)
+        if len(text) + 1 + len(details) > _DISPLAY_LIMIT:
+            # Retain short fields before a long value consumes the preview.
+            details = "; ".join(sorted(fields, key=len))
         text += " " + details
     elif arguments is None:
         text += " Details are incomplete; review the original request before approving."

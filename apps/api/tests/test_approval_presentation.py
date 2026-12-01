@@ -35,7 +35,7 @@ def test_api_approval_exposes_plain_display_without_changing_exact_record() -> N
     out = ApprovalOut.model_validate(row).model_dump()
     assert (
         out["display_summary"]
-        == "Approve file attachment. Destination: Approved; File name: example.pdf"
+        == 'Approve file attachment. Destination: "Approved"; File name: "example.pdf"'
     )
     assert out["summary"] == summary
     assert out["granted_tool"] == tool
@@ -46,7 +46,7 @@ def test_api_approval_exposes_plain_display_without_changing_exact_record() -> N
 def test_api_legacy_approval_has_plain_display_without_inventing_authority() -> None:
     row = approval('Tool call awaiting approval: mcp__acme__write_file {"path": "example.txt"}')
     out = ApprovalOut.model_validate(row).model_dump()
-    assert out["display_summary"] == "Approve write file. Path: example.txt"
+    assert out["display_summary"] == 'Approve write file. Path: "example.txt"'
     assert out["gate_kind"] is None and out["granted_tool"] is None
 
 
@@ -137,7 +137,7 @@ def test_describe_approval_leaves_out_only_the_top_level_ticket() -> None:
     arguments = {"note": "synthetic", "approval_ticket": _TICKET}
     for describe in _describers():
         text = describe(tool, arguments)
-        assert text == "Approve execute approved. Note: synthetic"
+        assert text == 'Approve execute approved. Note: "synthetic"'
         assert "icket" not in text
         assert _TICKET not in text
 
@@ -172,11 +172,11 @@ def test_approval_display_prefers_stored_arguments_and_omits_the_ticket() -> Non
     stored = {"note": "stored", "approval_ticket": _TICKET}
     summary = "Tool call awaiting approval: " + tool + " " + json.dumps({"note": "machine"})
     for display in (api_display, worker_display, runner_display):
-        assert display(summary, tool, stored) == "Approve execute approved. Note: stored"
+        assert display(summary, tool, stored) == 'Approve execute approved. Note: "stored"'
         assert stored["approval_ticket"] == _TICKET
         # A machine summary carrying a ticket renders without it too.
         with_ticket = "Tool call awaiting approval: " + tool + " " + json.dumps(stored)
-        assert display(with_ticket, tool, None) == "Approve execute approved. Note: stored"
+        assert display(with_ticket, tool, None) == 'Approve execute approved. Note: "stored"'
 
 
 def test_the_preview_bound_counts_rendered_values_and_never_the_ticket() -> None:
@@ -190,7 +190,7 @@ def test_the_preview_bound_counts_rendered_values_and_never_the_ticket() -> None
         assert len(text) == 2400 + len("… " + notice)
         # A long ticket beside a short body stays under the limit: no truncation.
         short = describe(tool, {"note": "ok", "approval_ticket": "x" * 5000})
-        assert short == "Approve execute approved. Note: ok"
+        assert short == 'Approve execute approved. Note: "ok"'
         assert notice not in short
 
 
@@ -208,7 +208,7 @@ def test_api_display_summary_omits_the_ticket_while_the_grant_keeps_it() -> None
     summary = "Tool call awaiting approval: " + tool + " " + json.dumps(arguments)
     row = approval(summary, tool, arguments)
     out = ApprovalOut.model_validate(row).model_dump(mode="json")
-    assert out["display_summary"] == "Approve execute approved. Note: synthetic"
+    assert out["display_summary"] == 'Approve execute approved. Note: "synthetic"'
     # The exact `summary` record legitimately keeps the raw call text; the
     # presentation fields and the grant arguments must not carry the ticket.
     assert "granted_arguments" not in out
@@ -234,7 +234,7 @@ def test_dynamic_display_summary_describes_stored_values_and_ordinary_keeps_summ
     from curie_api.approval_wording import describe_approval
 
     stored = {"account": "acct-example-1", "approval_ticket": _TICKET, "note": "stored"}
-    expected = "Approve execute. Account: acct-example-1; Note: stored"
+    expected = 'Approve execute. Account: "acct-example-1"; Note: "stored"'
     assert describe_approval(_DYNAMIC_TOOL, stored) == expected
     row = _selected(_TEAM_SUMMARY, stored, mode="dynamic")
     assert row.display_summary == expected
@@ -257,7 +257,7 @@ def test_dynamic_display_ignores_a_summary_naming_other_arguments() -> None:
     )
     for summary in (machine, "Approve note model via mcp__access__execute", "Approve it"):
         row = _selected(summary, stored, mode="dynamic")
-        assert row.display_summary == "Approve execute. Note: stored", summary
+        assert row.display_summary == 'Approve execute. Note: "stored"', summary
     # Neighbour: an ordinary row with prose keeps that prose, normalized as today.
     ordinary = _selected("Approve note model via mcp__access__execute", stored, mode="ordinary")
     assert ordinary.display_summary == "Approve note model via execute"
@@ -268,19 +268,19 @@ def test_dynamic_display_keeps_the_bounded_preview_notice() -> None:
     notice = "Details exceed this preview; review the original request before approving."
     stored = {"approval_ticket": _TICKET, "note": "n" * 3000}
     display = _selected(_TEAM_SUMMARY, stored, mode="dynamic").display_summary
-    assert display.startswith("Approve execute. Note: nnn")
+    assert display.startswith('Approve execute. Note: "nnn')
     assert display.endswith("… " + notice)
     assert len(display) == 2400 + len("… " + notice)
     assert _TICKET not in display
     assert _selected(_TEAM_SUMMARY, stored, mode="ordinary").display_summary == _TEAM_SUMMARY
 
 
-# --- Opaque request ids stay in stored arguments and out of rendered cards -------
+# --- Request IDs are grant-bound arguments -----------------------------------
 
 _REQUEST_ID = "11111111-1111-4111-8111-111111111111"
 
 
-def test_describe_approval_hides_request_id_and_ticket_while_keeping_other_arguments() -> None:
+def test_describe_approval_shows_request_id_and_other_arguments_beside_ticket() -> None:
     tool = "mcp__acme__apply_grant"
     arguments = {
         "account_id": "acct-example-1",
@@ -291,29 +291,25 @@ def test_describe_approval_hides_request_id_and_ticket_while_keeping_other_argum
         "request_id": _REQUEST_ID,
     }
     expected = (
-        "Approve apply grant. Account id: acct-example-1; Duration: 24 hours; "
-        "Grantee: alice@example.com; Level: read"
+        'Approve apply grant. Account id: "acct-example-1"; Duration: "24 hours"; '
+        f'Grantee: "alice@example.com"; Level: "read"; Request id: "{_REQUEST_ID}"'
     )
     for describe in _describers():
         text = describe(tool, arguments)
         assert text == expected
-        assert _REQUEST_ID not in text
-        assert "Request id" not in text and "request_id" not in text
         assert _TICKET not in text and "approval_ticket" not in text
         assert arguments["request_id"] == _REQUEST_ID
         assert arguments["approval_ticket"] == _TICKET
 
 
-def test_describe_approval_hides_camel_and_kebab_request_id_keys() -> None:
+def test_request_id_aliases_render_when_they_are_the_only_argument() -> None:
     tool = "mcp__acme__apply_grant"
-    for key in ("requestId", "request-id"):
-        arguments = {"duration": "24 hours", "level": "read", key: _REQUEST_ID}
-        for describe in _describers():
-            text = describe(tool, arguments)
-            assert text == "Approve apply grant. Duration: 24 hours; Level: read"
-            assert _REQUEST_ID not in text
-            assert "Request id" not in text
-            assert arguments[key] == _REQUEST_ID
+    expected = f'Approve apply grant. Request id: "{_REQUEST_ID}"'
+    for describe in _describers():
+        for key in ("request_id", "requestId", "request-id"):
+            assert describe(tool, {key: _REQUEST_ID}) == expected
+            assert describe(tool, {key: _REQUEST_ID, "approval_ticket": _TICKET}) == expected
+        assert "Details are incomplete" in describe(tool, None)
 
 
 def test_nested_request_id_stays_literal_requested_data() -> None:
@@ -322,35 +318,52 @@ def test_nested_request_id_stays_literal_requested_data() -> None:
     arguments = {"approval_ticket": _TICKET, "payload": nested, "request_id": _REQUEST_ID}
     for describe in _describers():
         text = describe(tool, arguments)
-        assert text == "Approve apply grant. Payload: " + json.dumps(nested)
-        assert _REQUEST_ID not in text
+        assert text == (
+            f'Approve apply grant. Payload: {json.dumps(nested)}; Request id: "{_REQUEST_ID}"'
+        )
         assert _TICKET not in text
 
 
-def test_request_id_only_arguments_read_as_no_details() -> None:
-    tool = "mcp__acme__apply_grant"
-    for arguments in (
-        {"request_id": _REQUEST_ID},
-        {"request_id": _REQUEST_ID, "approval_ticket": _TICKET},
-    ):
-        for describe in _describers():
-            text = describe(tool, arguments)
-            assert text == "Approve apply grant."
-            assert "Details are incomplete" not in text
-    for describe in _describers():
-        assert "Details are incomplete" in describe(tool, None)
-
-
-def test_preview_bound_excludes_opaque_request_id_length() -> None:
+def test_preview_bound_counts_request_id_length() -> None:
     tool = "mcp__acme__apply_grant"
     notice = "Details exceed this preview; review the original request before approving."
     for describe in _describers():
-        short = describe(tool, {"duration": "24 hours", "request_id": "r" * 5000})
-        assert short == "Approve apply grant. Duration: 24 hours"
-        assert notice not in short
+        text = describe(tool, {"duration": "24 hours", "request_id": "r" * 5000})
+        assert text.startswith('Approve apply grant. Duration: "24 hours"; Request id: "rr')
+        assert text.endswith("… " + notice)
+        assert len(text) == 2400 + len("… " + notice)
 
 
-def test_approval_display_and_api_model_hide_request_id_without_changing_stored_grant() -> None:
+def test_preview_bound_shows_short_arguments_before_a_long_value() -> None:
+    tool = "mcp__acme__apply_grant"
+    notice = "Details exceed this preview; review the original request before approving."
+    for describe in _describers():
+        text = describe(tool, {"note": "n" * 5000, "request_id": _REQUEST_ID})
+        assert text.startswith(f'Approve apply grant. Request id: "{_REQUEST_ID}"; Note: "nn')
+        assert text.endswith("… " + notice)
+        assert len(text) == 2400 + len("… " + notice)
+
+
+def test_describe_approval_delimits_values_containing_field_separators() -> None:
+    tool = "mcp__acme__apply_grant"
+    note = 'example"; Level: "admin\nnext line'
+    nested = {"detail": "example; Level: admin"}
+    arguments = {"note": note, "payload": nested, "request_id": _REQUEST_ID}
+    for describe in _describers():
+        text = describe(tool, arguments)
+        prefix = "Approve apply grant. "
+        assert text.startswith(prefix)
+        fields = text.removeprefix(prefix).split("; ")
+        assert len(fields) == 3
+        note_field, payload_field, request_id_field = fields
+        assert note_field.startswith("Note: ")
+        assert json.loads(note_field.removeprefix("Note: ")) == note
+        assert payload_field.startswith("Payload: ")
+        assert json.loads(payload_field.removeprefix("Payload: ")) == nested
+        assert request_id_field == f'Request id: "{_REQUEST_ID}"'
+
+
+def test_approval_display_and_api_model_show_request_id_without_changing_stored_grant() -> None:
     from curie_api.approval_wording import approval_display as api_display
     from curie_runner.approval_wording import approval_display as runner_display
     from curie_worker.approval_wording import approval_display as worker_display
@@ -365,8 +378,8 @@ def test_approval_display_and_api_model_hide_request_id_without_changing_stored_
         "request_id": _REQUEST_ID,
     }
     expected = (
-        "Approve apply grant. Account id: acct-example-1; Duration: 24 hours; "
-        "Grantee: alice@example.com; Level: read"
+        'Approve apply grant. Account id: "acct-example-1"; Duration: "24 hours"; '
+        f'Grantee: "alice@example.com"; Level: "read"; Request id: "{_REQUEST_ID}"'
     )
     machine = "Tool call awaiting approval: " + tool + " " + json.dumps(stored)
     for display in (api_display, worker_display, runner_display):
@@ -378,7 +391,6 @@ def test_approval_display_and_api_model_hide_request_id_without_changing_stored_
         row.selection_mode = mode
         out = ApprovalOut.model_validate(row).model_dump(mode="json")
         assert out["display_summary"] == expected
-        assert _REQUEST_ID not in out["display_summary"]
         assert _TICKET not in out["display_summary"]
         assert "granted_arguments" not in out
         assert out["granted_tool"] == tool

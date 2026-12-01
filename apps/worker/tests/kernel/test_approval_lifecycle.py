@@ -3635,8 +3635,8 @@ def test_slack_dm_requester_gets_a_plain_pause_notice(
             assert thread, h.sink.updates
             notice = _notice_block(thread[-1])
             expected = (
-                "Approval requested to apply grant (Duration hours: 48; Grantee: acme; "
-                f"Level: write; Resource: example). {who} has the card in a direct "
+                'Approval requested to apply grant (Duration hours: 48; Grantee: "acme"; '
+                f'Level: "write"; Resource: "example"). {who} has the card in a direct '
                 "message and will decide it; this thread resumes when they do."
             )
             assert notice == expected

@@ -52,7 +52,7 @@ SELECTED = (
     {"tenant_id": "00000000-0000-4000-8000-000000000001",
      "issuer": "https://idp.example.test/directory", "subject": "SyntheticApproverA"},
 )
-EXPECTED = "Approve execute approved. Account: acct-example-1; Note: stored-note-value"
+EXPECTED = 'Approve execute approved. Account: "acct-example-1"; Note: "stored-note-value"'
 PREVIEW_NOTICE = "Details exceed this preview; review the original request before approving."
 POLICY_CHANNEL = "C0EXAMPLE1"
 
@@ -206,16 +206,15 @@ def test_v2_stored_values_render_the_card_notice_notification_and_card_memory(
 
 
 @pytest.mark.parametrize("display", [BUNDLE_DISPLAY, None], ids=["bundle-display", "no-display"])
-def test_v1_receipt_keeps_todays_rendering_exactly(
+def test_v1_receipt_prefers_runner_display_when_present(
     make_harness: Any, display: str | None,
 ) -> None:
-    """@spec REQUEST-APPROVAL-8 neighbour: without stored values nothing changes.
+    """@spec REQUEST-APPROVAL-8 neighbour: a V1 receipt prefers the runner's display.
 
-    The runner's ``approval_display`` still wins when present; otherwise the
-    model's own call is described, as today.
+    Without a runner display the model's own call is described.
     """
     expected = display or approval_display(MACHINE, TOOL, MODEL_ARGUMENTS)
-    assert expected == (display or "Approve execute approved. Note: model-authored-note")
+    assert expected == (display or 'Approve execute approved. Note: "model-authored-note"')
 
     async def go() -> None:
         approvals = StoredApprovals(None)
@@ -313,23 +312,23 @@ def test_selected_identity_creation_renders_the_receipts_stored_values(make_harn
     asyncio.run(go())
 
 
-def test_v2_stored_values_hide_request_id_while_keeping_grant_arguments(make_harness: Any) -> None:
-    """Opaque top-level request_id stays out of card, notice, notification and settlement."""
+def test_v2_stored_values_show_request_id_and_delimit_argument_content(make_harness: Any) -> None:
+    """The card and its companion messages delimit the stored grant arguments."""
     require_stored_fields()
     request_id = "11111111-1111-4111-8111-111111111111"
     stored_with_id = {
         "account_id": "acct-example-1",
         "approval_ticket": TICKET,
-        "duration": "24 hours",
+        "duration": '24 hours; Level: "admin"',
         "grantee": "alice@example.com",
         "level": "read",
         "request_id": request_id,
     }
     expected = (
-        "Approve execute approved. Account id: acct-example-1; Duration: 24 hours; "
-        "Grantee: alice@example.com; Level: read"
+        'Approve execute approved. Account id: "acct-example-1"; '
+        r'Duration: "24 hours\u003b Level: \"admin\""; '
+        f'Grantee: "alice@example.com"; Level: "read"; Request id: "{request_id}"'
     )
-    assert describe_approval(TOOL, stored_with_id) == expected
 
     async def go() -> None:
         approvals = StoredApprovals(stored_with_id)
@@ -370,8 +369,7 @@ def test_v2_stored_values_hide_request_id_while_keeping_grant_arguments(make_har
                 summary,
             )
             for text in rendered:
-                assert request_id not in text
-                assert "Request id" not in text and "request_id" not in text
+                assert f'Request id: "{request_id}"' in text
                 assert TICKET not in text and "approval_ticket" not in text
             assert stored_with_id["request_id"] == request_id
             assert stored_with_id["approval_ticket"] == TICKET
