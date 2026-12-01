@@ -5,6 +5,8 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from curie_connector_auth import Policy, ProofRefused
 from curie_connector_auth.replay import InMemoryReplayStore
 
+OTHER_ID = "55555555-5555-4555-8555-555555555555"
+
 
 @pytest.mark.parametrize(("profile", "maximum"), [("workload", 300), ("approval", 60)])
 def test_token_time_window(proofs, profile, maximum):
@@ -65,9 +67,9 @@ def test_signature_and_purpose_key_binding(proofs):
         ("issuer", None, "malformed"),
         ("iat", True, "malformed"),
         ("jti", "bad-nonce", "malformed"),
-        ("iss", f"urn:curie:installation:{uuid4()}", "binding_mismatch"),
-        ("tenant_id", str(uuid4()), "binding_mismatch"),
-        ("sub", f"urn:curie:agent:{uuid4()}:{uuid4()}", "binding_mismatch"),
+        ("iss", f"urn:curie:installation:{OTHER_ID}", "binding_mismatch"),
+        ("tenant_id", OTHER_ID, "binding_mismatch"),
+        ("sub", f"urn:curie:agent:{OTHER_ID}:{OTHER_ID}", "binding_mismatch"),
     ],
 )
 def test_signed_claims_are_strict_and_bound(proofs, field, value, code):
@@ -111,15 +113,18 @@ def test_approval_call_bindings_and_policy_do_not_consume_nonce(proofs):
         proofs.consume(verifier, approval, store=store)
 
 
-@pytest.mark.parametrize("issuer", ["https://id.example.com", "https://other.example.com"])
-def test_distinct_people_requires_matching_issuers_and_distinct_subjects(proofs, issuer):
+@pytest.mark.parametrize(
+    ("issuer", "subject"),
+    [("https://id.example.com", "member"), ("https://other.example.com", "caller")],
+)
+def test_distinct_people_requires_matching_issuers_and_distinct_subjects(proofs, issuer, subject):
     verifier = proofs.verifier()
-    requester = {"issuer": issuer, "kind": "slack", "subject": "member"}
+    requester = {"issuer": issuer, "kind": "slack", "subject": subject}
     headers = proofs.headers("approval", requester=requester)
     with pytest.raises(ProofRefused, match="^identity_policy$"):
         proofs.consume(verifier, headers)
     policy = Policy(frozenset({"oidc"}), False, "v1")
-    assert proofs.consume(verifier, headers, policy=policy).requester.subject == "member"
+    assert proofs.consume(verifier, headers, policy=policy).requester.subject == subject
 
 
 def test_peer_workload_cannot_authorize_a_gated_call(proofs):
