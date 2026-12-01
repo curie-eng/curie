@@ -39,7 +39,7 @@ from multidict import CIMultiDict, CIMultiDictProxy
 from nacl.signing import VerifyKey
 from yarl import URL
 
-from . import caller
+from . import caller, proof
 from .canonical import canonical_arguments
 
 LISTEN_PORT_ENV = "CURIE_CALLER_PROXY_PORT"
@@ -54,6 +54,20 @@ GRANT_STORE_ENV = "CURIE_CALLER_PROXY_GRANT_STORE"
 # GRANT_STORE_ENV carries no credential; the URL is assembled in memory.
 GRANT_STORE_PASSWORD_ENV = "CURIE_CALLER_PROXY_GRANT_STORE_PASSWORD"
 ROUTES_ENV = "CURIE_CALLER_PROXY_ROUTES"
+# ADR 0297 workload proof exchange configuration.
+PROOF_REQUIRED_ENV = "CURIE_CALLER_PROXY_PROOF_REQUIRED"
+PROOF_ISSUER_ENV = "CURIE_CALLER_PROXY_PROOF_ISSUER"
+PROOF_AUDIENCE_ENV = "CURIE_CALLER_PROXY_PROOF_AUDIENCE"
+PROOF_EXCHANGE_URL_ENV = "CURIE_CALLER_PROXY_PROOF_EXCHANGE_URL"
+PROOF_CA_FILE_ENV = "CURIE_CALLER_PROXY_PROOF_CA_FILE"
+PROOF_IDENTITY_FILE_ENV = "CURIE_CALLER_PROXY_PROOF_IDENTITY_FILE"
+_PROOF_ENV_NAMES = (
+    PROOF_ISSUER_ENV,
+    PROOF_AUDIENCE_ENV,
+    PROOF_EXCHANGE_URL_ENV,
+    PROOF_CA_FILE_ENV,
+    PROOF_IDENTITY_FILE_ENV,
+)
 
 GRANT_HEADER = "X-Curie-Connector-Grant"
 REFUSAL_STATUS = 403
@@ -97,6 +111,10 @@ _NOT_FORWARDED = frozenset(
         # ADR 0271 decision 7: likewise forged on every path. The proxy sets
         # one only for the grant this very request spent.
         caller.GRANT_VERIFIED_HEADER.lower(),
+        # ADR 0297: inbound proof headers are never trusted from the caller;
+        # the proxy strips them on every path and sets X-Curie-Workload itself.
+        proof.WORKLOAD_HEADER.lower(),
+        proof.APPROVAL_HEADER.lower(),
     }
 )
 
@@ -324,6 +342,8 @@ class ProxyConfig:
     routes: tuple[RouteConfig, ...] = ()
     upload_only: bool = False
     upload_path: str | None = None
+    # ADR 0297: when present, every admitted MCP request requires workload proof.
+    proof: proof.ProofProxyConfig | None = None
 
     @classmethod
     def from_env(cls, env: Mapping[str, str]) -> ProxyConfig:
@@ -371,7 +391,29 @@ class ProxyConfig:
             grant_store=_ValkeyGrantStore(store_url) if store_url else None,
             upstream_host=upstream_host,
             routes=_routes(env),
+            proof=_proof_from_env(env),
         )
+
+
+def _proof_from_env(env: Mapping[str, str]) -> proof.ProofProxyConfig | None:
+    raw_flag = env.get(PROOF_REQUIRED_ENV, "").strip().lower()
+    if raw_flag in ("", "false"):
+        dangling = [name for name in _PROOF_ENV_NAMES if env.get(name, "").strip()]
+        if dangling:
+            raise ValueError(f"{dangling[0]} is set without {PROOF_REQUIRED_ENV}=true")
+        return None
+    if raw_flag != "true":
+        raise ValueError(f"{PROOF_REQUIRED_ENV} must be 'true' or 'false'")
+    missing = [name for name in _PROOF_ENV_NAMES if not env.get(name, "").strip()]
+    if missing:
+        raise ValueError(f"{missing[0]} is required when {PROOF_REQUIRED_ENV}=true")
+    return proof.load_proof_config(
+        issuer=env[PROOF_ISSUER_ENV],
+        audience=env[PROOF_AUDIENCE_ENV],
+        exchange_url=env[PROOF_EXCHANGE_URL_ENV],
+        ca_file=env[PROOF_CA_FILE_ENV],
+        identity_file=env[PROOF_IDENTITY_FILE_ENV],
+    )
 
 
 def _grant_store_dsn(env: Mapping[str, str]) -> str:
@@ -446,9 +488,32 @@ def _forwardable(headers: CIMultiDictProxy[str]) -> CIMultiDict[str]:
     )
 
 
+def proof_refusal_body(code: str) -> dict[str, object]:
+    return {
+        "jsonrpc": "2.0",
+        "id": None,
+        "error": {
+            "code": _REFUSAL_CODE,
+            "message": f"proof refused: {code}",
+            "data": {"curie_proof": code},
+        },
+    }
+
+
+def _has_ambiguous_proof_headers(headers: CIMultiDictProxy[str]) -> bool:
+    """True when an inbound proof header is repeated or comma-joined (ADR 0297)."""
+
+    for name in (proof.WORKLOAD_HEADER, proof.APPROVAL_HEADER):
+        values = headers.getall(name, [])
+        if len(values) > 1 or any("," in value for value in values):
+            return True
+    return False
+
+
 _CONFIG = web.AppKey("config", ProxyConfig)
 _CLOCK: web.AppKey[Callable[[], float]] = web.AppKey("clock")
 _UPSTREAM = web.AppKey("upstream", ClientSession)
+_PROOF_CLIENT = web.AppKey("proof_client", ClientSession)
 
 
 @dataclass(frozen=True)
@@ -610,13 +675,14 @@ def _grant_spent(config: ProxyConfig, grant: caller.Grant, now: int) -> str | No
 class _GrantCheck:
     """What the grant checks decided for one admitted POST (ADR 0271 decision 7).
 
-    ``refusal`` is the sub-reason of the check that failed. ``attested`` is the
-    ``jti`` of the grant this request spent. At most one is set; with neither,
-    the request forwards unattested.
+    ``refusal`` is the sub-reason of the check that failed. ``grant`` is the
+    verified matching grant awaiting spend, and ``attested`` is the ``jti`` of
+    the grant this request spent.
     """
 
     refusal: str | None = None
     attested: str | None = None
+    grant: caller.Grant | None = None
 
 
 def _unusable(grant: caller.Grant, agent: str, now: int) -> str | None:
@@ -661,27 +727,11 @@ def _matching_grant(
     return None
 
 
-def _grant_refused(request: web.Request, agent: str, body: bytes, now: int) -> _GrantCheck:
-    """Refuse, attest or forward the tools/call in this admitted POST (ADR 0271 decision 7).
-
-    A gated call needs exactly one live grant for it, spent here. Two gated
-    calls, or a gated call inside a batch, are refused before any spend; then
-    the one presented grant must verify, carry a canonical UUID ``jti``, be
-    unexpired, and name this agent, connector, tool and canonical arguments.
-
-    An ungated call is considered only when a presented grant verifies and
-    names it (``_matching_grant``). That grant then needs a single call that is
-    not a batch, no second grant header, the same ``jti``, expiry and agent
-    checks, and a spend; a failure refuses. Any other grant is the runner's
-    static header riding along on an unrelated call: the call forwards
-    unattested and nothing is spent.
-
-    Every spend goes through ``_grant_spent``, which also refuses a replay. A
-    spend happens before forwarding and is never undone.
-    """
+def _grant_validated(request: web.Request, agent: str, body: bytes, now: int) -> _GrantCheck:
+    """Inspect this admitted POST and validate any required or matching grant without spending."""
 
     config = request.app[_CONFIG]
-    inspect_mcp = bool(config.gated_tools)
+    inspect_mcp = bool(config.gated_tools) or (config.proof is not None)
     try:
         found = _tool_calls(body, inspect_mcp=inspect_mcp)
     except _McpInspectionError as exc:
@@ -724,10 +774,19 @@ def _grant_refused(request: web.Request, agent: str, body: bytes, now: int) -> _
         refusal = _unusable(grant, agent, now)
         if refusal is not None:
             return _GrantCheck(refusal=refusal)
-    refusal = _grant_spent(config, grant, now)
+    return _GrantCheck(grant=grant)
+
+
+def _grant_refused(request: web.Request, agent: str, body: bytes, now: int) -> _GrantCheck:
+    """Refuse, attest or forward the tools/call in this admitted POST (ADR 0271 decision 7)."""
+
+    check = _grant_validated(request, agent, body, now)
+    if check.refusal is not None or check.grant is None:
+        return check
+    refusal = _grant_spent(request.app[_CONFIG], check.grant, now)
     if refusal is not None:
         return _GrantCheck(refusal=refusal)
-    return _GrantCheck(attested=grant.jti)
+    return _GrantCheck(attested=check.grant.jti)
 
 
 def _decide(request: web.Request) -> caller.Decision:
@@ -901,6 +960,13 @@ async def _handle(request: web.Request, handler: Handler) -> web.StreamResponse:
     # other path only a ``cct``, so neither token reaches the other's paths.
     # Another spelling of a route is neither: it is refused outright.
     config = request.app[_CONFIG]
+    if config.proof is not None and _has_ambiguous_proof_headers(request.headers):
+        logger.info(
+            "caller=- outcome=proof_refused code=malformed method=%s path=%r",
+            request.method,
+            request.path,
+        )
+        return web.json_response(proof_refusal_body("malformed"), status=REFUSAL_STATUS)
     if config.upload_path is not None and _spelling(request.rel_url.raw_path) == _spelling(
         config.upload_path
     ):
@@ -915,16 +981,28 @@ async def _handle(request: web.Request, handler: Handler) -> web.StreamResponse:
     forwarded = _forwardable(request.headers)
     grant_reason: str | None = None
     attested: str | None = None
+    pending_grant: caller.Grant | None = None
+    workload_token: str | None = None
     body: bytes | None = None
     counted: _CountedBody | None = None
+    now = int(request.app[_CLOCK]())
     if refusal is None and route is not None:
+        if config.proof is not None:
+            logger.info(
+                "caller=%s outcome=proof_refused code=binding_mismatch method=%s path=%r route=%r",
+                decision.agent or "-",
+                request.method,
+                request.path,
+                route.path,
+            )
+            return web.json_response(proof_refusal_body("binding_mismatch"), status=REFUSAL_STATUS)
         # Never buffered: a declared route takes files, and the limit is its own.
         if _declared_too_large(request, route.max_body_bytes):
             return _too_large(request, decision.agent, route)
         if request.body_exists:
             counted = _CountedBody(request, route.max_body_bytes)
     elif refusal is None:
-        inspect_mcp = bool(config.gated_tools)
+        inspect_mcp = bool(config.gated_tools) or (config.proof is not None)
         if inspect_mcp:
             grant_reason = _mcp_transport_refusal(request, forwarded)
         read_post = request.method == "POST" and (inspect_mcp or request.body_exists)
@@ -937,8 +1015,12 @@ async def _handle(request: web.Request, handler: Handler) -> web.StreamResponse:
                 return _too_large(request, decision.agent, None)
             if len(body) > _MAX_BODY_BYTES:
                 return _too_large(request, decision.agent, None)
-            check = _grant_refused(request, decision.agent or "", body, int(request.app[_CLOCK]()))
-            grant_reason, attested = check.refusal, check.attested
+            if config.proof is not None:
+                check = _grant_validated(request, decision.agent or "", body, now)
+                grant_reason, pending_grant = check.refusal, check.grant
+            else:
+                check = _grant_refused(request, decision.agent or "", body, now)
+                grant_reason, attested = check.refusal, check.attested
         elif grant_reason is None and request.body_exists:
             # ADR 0240 decision 3: other methods stream under the same 1 MiB limit.
             if _declared_too_large(request, _MAX_BODY_BYTES):
@@ -946,6 +1028,32 @@ async def _handle(request: web.Request, handler: Handler) -> web.StreamResponse:
             counted = _CountedBody(request, _MAX_BODY_BYTES)
         if grant_reason is not None:
             refusal = caller.GRANT_REQUIRED
+    if refusal is None and config.proof is not None:
+        raw_tokens = request.headers.getall(caller.HEADER, [])
+        if len(raw_tokens) != 1 or not raw_tokens[0]:
+            return web.json_response(proof_refusal_body("missing"), status=REFUSAL_STATUS)
+        try:
+            workload_token = await proof.obtain_workload_proof(
+                request.app[_PROOF_CLIENT],
+                config.proof,
+                caller_token=raw_tokens[0],
+                now=now,
+            )
+        except proof.ProofExchangeError as exc:
+            logger.info(
+                "caller=%s outcome=proof_refused code=%s method=%s path=%r",
+                decision.agent or "-",
+                exc.code,
+                request.method,
+                request.path,
+            )
+            return web.json_response(proof_refusal_body(exc.code), status=exc.status)
+        if pending_grant is not None:
+            grant_reason = _grant_spent(config, pending_grant, now)
+            if grant_reason is not None:
+                refusal = caller.GRANT_REQUIRED
+            else:
+                attested = pending_grant.jti
     # The path is decoded, so it is quoted: an encoded newline in it stays
     # `\n` inside this line rather than starting a line of its own.
     # ``grant=`` names which grant check refused, from a fixed set, and is
@@ -991,6 +1099,8 @@ async def _handle(request: web.Request, handler: Handler) -> web.StreamResponse:
     # verified claims as headers only this proxy can set.
     for name, value in _identity_headers(decision, route=route is not None, attested=attested):
         forwarded.add(name, value)
+    if workload_token is not None:
+        forwarded.add(proof.WORKLOAD_HEADER, workload_token)
     data: object
     if body is not None:
         data = body
@@ -1048,8 +1158,21 @@ def make_app(config: ProxyConfig, *, clock: Callable[[], float] = time.time) -> 
         yield
         await session.close()
 
+    async def proof_client(app: web.Application) -> AsyncIterator[None]:
+        if config.proof is None:
+            yield
+            return
+        session = ClientSession(
+            connector=TCPConnector(ssl=config.proof.ssl_context(), limit=0),
+            timeout=ClientTimeout(total=5, sock_connect=3),
+        )
+        app[_PROOF_CLIENT] = session
+        yield
+        await session.close()
+
     app = web.Application(middlewares=[_handle], handler_args=_HANDLER_ARGS)
     app[_CONFIG] = config
     app[_CLOCK] = clock
     app.cleanup_ctx.append(upstream)
+    app.cleanup_ctx.append(proof_client)
     return app

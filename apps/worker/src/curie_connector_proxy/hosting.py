@@ -19,13 +19,24 @@ from urllib.parse import quote
 from aiohttp import web
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
-from . import caller, network
-from .server import GRANT_STORE_PASSWORD_ENV, ProxyConfig, RouteConfig, _ValkeyGrantStore, make_app
+from . import caller, network, proof
+from .server import (
+    GRANT_STORE_PASSWORD_ENV,
+    PROOF_IDENTITY_FILE_ENV,
+    ProxyConfig,
+    RouteConfig,
+    _ValkeyGrantStore,
+    make_app,
+)
 
 CONFIG_ENV = "CURIE_CONNECTOR_SERVE_CONFIG"
 PASSWORD_ENV = "CURIE_CONNECTOR_GRANT_STORE_PASSWORD"
 Port = Annotated[int, Field(ge=1, le=65535)]
 Name = Annotated[str, Field(pattern=r"^[a-z][a-z0-9_-]{0,62}$")]
+
+
+class UnsupportedUploadProofError(RuntimeError):
+    """Raised when a static connector manifest requests upload.proof_required in run 2a."""
 
 
 class _Model(BaseModel):
@@ -105,11 +116,49 @@ class Upload(_Model):
     upstream_port: Port = 8001
     path: str
     max_body_bytes: Annotated[int, Field(ge=1, le=256 * 1024 * 1024)]
+    proof_required: bool = False
 
     @field_validator("path")
     @classmethod
     def canonical_path(cls, value: str) -> str:
         return Route.canonical_path(value)
+
+
+class ProofConfig(_Model):
+    issuer: str
+    audience: str
+    jwks_origin: str
+    exchange_url: str
+    ca_file: str
+    proxy_identity_file: str
+
+    @field_validator("issuer")
+    @classmethod
+    def valid_issuer(cls, value: str) -> str:
+        return proof._parse_issuer(value)
+
+    @field_validator("audience")
+    @classmethod
+    def valid_audience(cls, value: str) -> str:
+        proof._parse_connector_audience(value)
+        return value
+
+    @field_validator("jwks_origin")
+    @classmethod
+    def valid_origin(cls, value: str) -> str:
+        return proof._validate_https_url(value, origin_only=True).rstrip("/")
+
+    @field_validator("exchange_url")
+    @classmethod
+    def valid_exchange_url(cls, value: str) -> str:
+        return proof._validate_https_url(value)
+
+    @field_validator("ca_file", "proxy_identity_file")
+    @classmethod
+    def absolute_file(cls, value: str) -> str:
+        if not Path(value).is_absolute():
+            raise ValueError("proof files must use absolute mounted paths")
+        return value
 
 
 class GrantStore(_Model):
@@ -151,6 +200,8 @@ class HostConfig(_Model):
     routes: list[Route] = Field(default_factory=list)
     grant_store: GrantStore
     upload: Upload | None = None
+    proof_required: bool = False
+    proof: ProofConfig | None = None
 
     @field_validator("version", mode="before")
     @classmethod
@@ -186,6 +237,15 @@ class HostConfig(_Model):
             raise ValueError("public listeners must use distinct ports outside task loopback")
         if len(set(paths)) != len(paths):
             raise ValueError("route and upload paths must be distinct")
+        if self.upload is not None and self.upload.proof_required:
+            raise UnsupportedUploadProofError(
+                "upload.proof_required is not yet supported in ADR 0297 run 2a; "
+                "workload proof on the upload listener is implemented in run 2b"
+            )
+        if self.proof_required and self.proof is None:
+            raise ValueError("proof configuration is required when proof_required is true")
+        if not self.proof_required and self.proof is not None:
+            raise ValueError("proof configuration requires proof_required=true")
         return self
 
     def grant_spender(self, env: Mapping[str, str]) -> _ValkeyGrantStore:
@@ -203,6 +263,17 @@ class HostConfig(_Model):
 
     def proxy_configs(self, env: Mapping[str, str]) -> tuple[ProxyConfig, ProxyConfig | None]:
         keys = tuple(caller.public_key(text) for text in self.public_keys)
+        proof_config = (
+            proof.load_proof_config(
+                issuer=self.proof.issuer,
+                audience=self.proof.audience,
+                exchange_url=self.proof.exchange_url,
+                ca_file=self.proof.ca_file,
+                identity_file=self.proof.proxy_identity_file,
+            )
+            if self.proof_required and self.proof is not None
+            else None
+        )
         main = ProxyConfig(
             listen_port=self.listener.port,
             upstream_port=self.implementation.port,
@@ -214,6 +285,7 @@ class HostConfig(_Model):
             routes=tuple(route.proxy_route() for route in self.routes),
             grant_store=self.grant_spender(env),
             upload_path=self.upload.path if self.upload is not None else None,
+            proof=proof_config,
         )
         upload = None
         if self.upload is not None:
@@ -248,15 +320,28 @@ def load_config(env: Mapping[str, str]) -> HostConfig:
             raise ValueError
         document = json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=_unique_object)
         return HostConfig.model_validate(document)
+    except UnsupportedUploadProofError:
+        raise
     except (KeyError, OSError, ValueError):
         raise ValueError(
             "invalid connector host configuration; check the mounted JSON file"
         ) from None
 
 
-def _implementation_env(env: Mapping[str, str]) -> dict[str, str]:
-    proxy_passwords = {PASSWORD_ENV, GRANT_STORE_PASSWORD_ENV}
-    return {name: value for name, value in env.items() if name not in proxy_passwords}
+def _implementation_env(env: Mapping[str, str], config: HostConfig | None = None) -> dict[str, str]:
+    proxy_secrets = {PASSWORD_ENV, GRANT_STORE_PASSWORD_ENV, PROOF_IDENTITY_FILE_ENV}
+    filtered = {name: value for name, value in env.items() if name not in proxy_secrets}
+    if config is not None and config.proof_required and config.proof is not None:
+        filtered.update(
+            {
+                "CURIE_CONNECTOR_PROOF_REQUIRED": "true",
+                "CURIE_CONNECTOR_PROOF_ISSUER": config.proof.issuer,
+                "CURIE_CONNECTOR_PROOF_AUDIENCE": config.proof.audience,
+                "CURIE_CONNECTOR_PROOF_JWKS_ORIGIN": config.proof.jwks_origin,
+                "CURIE_CONNECTOR_PROOF_CA_FILE": config.proof.ca_file,
+            }
+        )
+    return filtered
 
 
 async def serve(config: HostConfig, env: Mapping[str, str]) -> int:
@@ -278,7 +363,9 @@ async def serve(config: HostConfig, env: Mapping[str, str]) -> int:
     for sig in (signal.SIGTERM, signal.SIGINT):
         loop.add_signal_handler(sig, stop_requested, sig)
     child = await asyncio.create_subprocess_exec(
-        *config.implementation.command, env=_implementation_env(env), start_new_session=True
+        *config.implementation.command,
+        env=_implementation_env(env, config),
+        start_new_session=True,
     )
     runners: list[web.AppRunner] = []
     child_exit = asyncio.create_task(child.wait())
@@ -356,6 +443,9 @@ def main() -> int:
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s %(message)s")
     try:
         return asyncio.run(serve(load_config(os.environ), os.environ))
+    except UnsupportedUploadProofError as exc:
+        print(f"connector host startup refused: {exc}", file=sys.stderr)
+        return 2
     except (OSError, ValueError):
         print(
             "connector host startup failed; check configuration and mounted TLS files",
