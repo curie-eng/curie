@@ -32,29 +32,19 @@ _HEADING_RE = re.compile(r"^[ ]{0,3}#{1,6}[ \t]+(.*?)[ \t]*#*[ \t]*$", re.MULTIL
 _BULLET_RE = re.compile(r"^([ \t]*)[-*] ", re.MULTILINE)
 
 
-def _convert_segment(text: str, *, links: bool) -> str:
+def _convert_segment(text: str) -> str:
     """Rewrite the Markdown constructs Slack renders differently."""
 
     text = _HEADING_RE.sub(lambda m: f"*{m.group(1).strip()}*", text)
     text = _BULLET_RE.sub(lambda m: f"{m.group(1)}• ", text)
     text = _BOLD_RE.sub(lambda m: f"*{m.group(1)}*", text)
-    if links:
-        text = _LINK_RE.sub(lambda m: f"<{m.group(2)}|{m.group(1)}>", text)
+    text = _LINK_RE.sub(lambda m: f"<{m.group(2)}|{m.group(1)}>", text)
     return text
 
 
 def to_mrkdwn(text: str) -> str:
     """Convert Markdown to Slack mrkdwn, leaving code spans/fences untouched."""
 
-    return _to_mrkdwn(text, links=True)
-
-
-def approval_summary_mrkdwn(text: str) -> str:
-    """Convert summary formatting without creating links from untrusted text."""
-    return _to_mrkdwn(text, links=False)
-
-
-def _to_mrkdwn(text: str, *, links: bool) -> str:
     if not text:
         return text
     out: list[str] = []
@@ -66,5 +56,5 @@ def _to_mrkdwn(text: str, *, links: bool) -> str:
             if len(code_part) >= 2 and code_part.startswith("`") and code_part.endswith("`"):
                 out.append(code_part)
             else:
-                out.append(_convert_segment(code_part, links=links))
+                out.append(_convert_segment(code_part))
     return "".join(out)

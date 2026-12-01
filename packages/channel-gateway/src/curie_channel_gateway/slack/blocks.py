@@ -40,7 +40,7 @@ from channel_protocol import (
 )
 from pydantic import ValidationError
 
-from .mrkdwn import approval_summary_mrkdwn, to_mrkdwn
+from .mrkdwn import to_mrkdwn
 from .navigation import Navigation, navigation_buttons
 
 # Slack hard-caps a section's text at 3000 chars; stay under it with margin.
@@ -334,8 +334,8 @@ def approval_card(
     approve_action = APPROVE_NOTE_ACTION_ID if allow_free_text else APPROVE_ACTION_ID
     reject_action = REJECT_NOTE_ACTION_ID if allow_free_text else REJECT_ACTION_ID
 
-    escaped = _slack_escaped(summary)
-    clamped = _truncate(approval_summary_mrkdwn(escaped), _APPROVAL_SUMMARY_MAX)
+    escaped = _slack_escaped(" ".join(summary.splitlines()))
+    clamped = _truncate(escaped, _APPROVAL_SUMMARY_MAX)
     fallback = _truncate(f"Approval required: {escaped}", _SLACK_TEXT_MAX)
     # The one requester-line renderer, shared with the settled card (#5515):
     # a mention only for a Slack user id, literal text for anything else, and
@@ -350,7 +350,7 @@ def approval_card(
                 "emoji": True,
             },
         },
-        {"type": "section", "text": {"type": "mrkdwn", "text": clamped}},
+        {"type": "section", "text": {"type": "plain_text", "text": clamped, "emoji": False}},
         *([requester_block] if requester_block is not None else []),
         {
             "type": "actions",
@@ -402,7 +402,7 @@ def resolved_approval_card(
     )
 
     return settled_approval_card(
-        summary=_truncate(approval_summary_mrkdwn(_slack_escaped(summary)), _APPROVAL_SUMMARY_MAX),
+        summary=_truncate(_slack_escaped(" ".join(summary.splitlines())), _APPROVAL_SUMMARY_MAX),
         requested_by=requested_by,
         verdict=settled_verdict_line(
             decision=decision, resolver=resolver, note=note, resolved_at=resolved_at
@@ -430,7 +430,7 @@ def expired_approval_card(
     )
 
     return settled_approval_card(
-        summary=_truncate(approval_summary_mrkdwn(_slack_escaped(summary)), _APPROVAL_SUMMARY_MAX),
+        summary=_truncate(_slack_escaped(" ".join(summary.splitlines())), _APPROVAL_SUMMARY_MAX),
         requested_by=requested_by,
         verdict="This request expired and can no longer be approved or rejected.",
         header=settled_card_header("expired"),
