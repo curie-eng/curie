@@ -254,7 +254,7 @@ def test_every_inbound_verified_header_is_dropped_on_an_admitted_path(path: str)
                     path=_REVIEW_ROUTE.path,
                 )
             else:
-                body = b"{}" if path == "cct_post" else _PROTECTED_CALL
+                body = _TOOLS_LIST if path == "cct_post" else _PROTECTED_CALL
                 status, _ = await _send(proxy, [*_admitted(), *forged], body)
             # Liveness: a forged attestation is dropped, not refused.
             assert status == 201
@@ -470,7 +470,6 @@ _NON_MATCHES = [
     "bad_signature",
     "not_a_grant",
     "not_a_tools_call",
-    "invalid_json",
 ]
 
 
@@ -491,7 +490,6 @@ def test_a_grant_that_does_not_match_the_ungated_call_rides_along_unspent(case: 
         "bad_signature": (_grant(_PROTECTED, _ARGS, jti=jti, seed=_OTHER_SEED), _PROTECTED_CALL),
         "not_a_grant": ("ccg.not.signed", _PROTECTED_CALL),
         "not_a_tools_call": (static, _TOOLS_LIST),
-        "invalid_json": (static, _PROTECTED_CALL[:-1]),
     }[case]
     ledger = _Ledger()
 
@@ -508,6 +506,22 @@ def test_a_grant_that_does_not_match_the_ungated_call_rides_along_unspent(case: 
             # its own call exactly once.
             await _attests_once(proxy, upstream, static, _PROTECTED_CALL, jti)
             assert ledger.spent == [jti]
+
+    _run(go)
+
+
+# @spec REQUEST-APPROVAL-7
+def test_mcp_inspection_refusal_leaves_the_presented_grant_unspent() -> None:
+    jti = _jti()
+    grant = _mint_grant(_PROTECTED, _ARGS, jti=jti)
+    ledger = _Ledger()
+
+    async def go() -> None:
+        async with _gated(grant_store=ledger) as (upstream, proxy):
+            _assert_grant_required(*(await _send(proxy, _admitted(grant), b"{")))
+            assert upstream.seen == []
+            assert ledger.asked == []
+            await _attests_once(proxy, upstream, grant, _PROTECTED_CALL, jti)
 
     _run(go)
 
