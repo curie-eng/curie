@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet};
+use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
 use serde_json::{json, Value};
@@ -325,6 +326,30 @@ fn secret_references(env: &[Value]) -> impl Iterator<Item = String> + '_ {
     })
 }
 
+async fn patch_registered_template(command: &OpsCommand, name: &str, fullname: &str) -> Result<()> {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+    let policy = format!("ValidatingAdmissionPolicy '{fullname}-runner-resources'");
+    loop {
+        let (ok, _, stderr) = run_capture(command).await?;
+        if ok {
+            return Ok(());
+        }
+        // Admission resolves parameter objects from a watch cache. A refusal
+        // from this binding precedes the write, so the resourceVersion-tested
+        // patch can be tried again while that cache observes the ConfigMap.
+        if !stderr.contains(&policy)
+            || !stderr.contains("no params found for policy binding")
+            || tokio::time::Instant::now() >= deadline
+        {
+            bail!(
+                "could not update SandboxTemplate {name}: {}",
+                crate::schema_window::redact_probe_text(stderr.trim())
+            );
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+}
+
 async fn read_json(command: &OpsCommand) -> Result<Value> {
     let (ok, stdout, stderr) = run_capture(command).await?;
     if !ok {
@@ -481,14 +506,7 @@ pub(super) async fn reconcile(common: &CommonOpts) -> Result<()> {
                 plain(patch.to_string()),
             ],
         );
-        let (ok, _, stderr) = run_capture(&command).await?;
-        if !ok {
-            bail!(
-                "could not reconcile SandboxTemplate {}: {}",
-                template.name,
-                crate::schema_window::redact_probe_text(stderr.trim())
-            );
-        }
+        patch_registered_template(&command, template.name, &fullname).await?;
     }
     Ok(())
 }

@@ -263,7 +263,7 @@ for doc in docs("runner-resources-admission.yaml"):
     elif kind == "ValidatingAdmissionPolicyBinding":
         vapb.append(doc["metadata"]["name"])
         apply.append(doc)
-    elif kind == "ConfigMap":
+    elif kind in ("ConfigMap", "Role", "RoleBinding"):
         doc["metadata"]["namespace"] = ns
         apply.append(doc)
 if not vap:

@@ -95,6 +95,35 @@ metadata:
   labels:
     {{- include "curie.labels" . | nindent 4 }}
 ---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ $admissionConfig }}
+  labels:
+    {{- include "curie.labels" . | nindent 4 }}
+    app.kubernetes.io/component: runner-admission
+rules:
+  - apiGroups: [""]
+    resources: ["configmaps"]
+    resourceNames: [{{ $admissionConfig | quote }}]
+    verbs: ["get"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ $admissionConfig }}
+  labels:
+    {{- include "curie.labels" . | nindent 4 }}
+    app.kubernetes.io/component: runner-admission
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: {{ $admissionConfig }}
+subjects:
+  - kind: ServiceAccount
+    name: {{ $workerSA }}
+    namespace: {{ .Release.Namespace }}
+---
 apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingAdmissionPolicy
 metadata:
@@ -322,6 +351,10 @@ metadata:
     app.kubernetes.io/component: worker
 spec:
   policyName: {{ $fullname }}-runner-resources
+  matchResources:
+    namespaceSelector:
+      matchLabels:
+        kubernetes.io/metadata.name: {{ .Release.Namespace | quote }}
   paramRef:
     name: {{ $admissionConfig }}
     namespace: {{ .Release.Namespace }}

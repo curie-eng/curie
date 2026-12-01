@@ -293,10 +293,16 @@ def assert_secret_and_network_rules(root, rail_on):
         "name": parameter, "namespace": NAMESPACE, "parameterNotFoundAction": "Deny",
     }:
         die("runner admission must read the release ConfigMap in its own namespace")
-    worker_role = named(docs, "Role", f"{FULLNAME}-worker")
-    configmap_rules = [r for r in worker_role["rules"] if "configmaps" in r["resources"]]
-    if configmap_rules != [{"apiGroups": [""], "resources": ["configmaps"], "resourceNames": [parameter], "verbs": ["get"]}]:
+    if binding["spec"]["matchResources"]["namespaceSelector"]["matchLabels"] != {"kubernetes.io/metadata.name": NAMESPACE}:
+        die("a release's admission parameter must be resolved only for requests in its namespace")
+    reader = named(docs, "Role", parameter)
+    reader_binding = named(docs, "RoleBinding", parameter)
+    if reader["rules"] != [{"apiGroups": [""], "resources": ["configmaps"], "resourceNames": [parameter], "verbs": ["get"]}]:
         die("worker must have read-only access to the release runner admission ConfigMap")
+    if reader_binding["roleRef"] != {"apiGroup": "rbac.authorization.k8s.io", "kind": "Role", "name": parameter} or reader_binding["subjects"] != [
+        {"kind": "ServiceAccount", "name": f"{FULLNAME}-worker", "namespace": NAMESPACE},
+    ]:
+        die("the runner admission reader must bind only the release worker ServiceAccount")
     for message, fields in (
         (SECRET_ENV_MSG, ("containers", "initContainers", "secretKeyRef")),
         (ENV_FROM_MSG, ("containers", "initContainers", "envFrom", "secretRef")),

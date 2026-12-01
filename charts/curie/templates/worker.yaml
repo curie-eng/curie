@@ -85,10 +85,6 @@ rules:
     resources: ["resourcequotas"]
     verbs: ["get"]
   {{- if .Values.agentSandbox.deploy }}
-  - apiGroups: [""]
-    resources: ["configmaps"]
-    resourceNames: [{{ printf "%s-runner-admission" (include "curie.fullname" .) | quote }}]
-    verbs: ["get"]
   # Per-agent runner resources (#3209) and per-claim token templates (#3842).
   # get reads the chart template and the source warm pool. create and patch
   # write only worker-owned copies. Templates also need delete (rollback of a
