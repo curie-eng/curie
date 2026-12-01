@@ -35,8 +35,6 @@ from collections.abc import Iterator, Mapping
 from pathlib import Path
 from typing import Any
 
-from claude_agent_sdk import HookMatcher
-
 logger = logging.getLogger(__name__)
 
 OPEN_PREFIX = "<<<curie-workspace-instructions"
@@ -260,8 +258,13 @@ class WorkspaceInstructions:
                 )
         return "\n\n".join(sections) or None
 
-    def hooks(self) -> dict[str, list[HookMatcher]]:
-        """Platform hooks that deliver the instructions to subagents and on reads."""
+    def hook_callbacks(self) -> dict[str, tuple[str | None, Any]]:
+        """Callbacks that deliver the instructions to subagents and on reads.
+
+        Keyed by hook event, each with the tool matcher it applies to. The
+        caller wraps them in the harness's own hook type, so this module
+        imports no harness SDK.
+        """
 
         async def subagent_start(hook_input: Any, _tool_use_id: Any, _context: Any) -> Any:
             if self._section is None:
@@ -289,11 +292,7 @@ class WorkspaceInstructions:
                 }
             }
 
-        # Typed Any, as hooks.py does: the SDK's HookCallback union is narrower
-        # than the mapping-or-dataclass input these callbacks accept.
-        on_subagent_start: Any = subagent_start
-        on_read: Any = after_read
         return {
-            "SubagentStart": [HookMatcher(matcher=None, hooks=[on_subagent_start])],
-            "PostToolUse": [HookMatcher(matcher="Read", hooks=[on_read])],
+            "SubagentStart": (None, subagent_start),
+            "PostToolUse": ("Read", after_read),
         }

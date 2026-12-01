@@ -236,11 +236,10 @@ def test_oversized_input_is_bounded_and_says_so(
 
 
 def hook(instructions: WorkspaceInstructions, event: str, hook_input: dict[str, Any]) -> Any:
-    [matcher] = instructions.hooks()[event]
-    [callback] = matcher.hooks
+    _matcher, callback = instructions.hook_callbacks()[event]
 
     async def call() -> Any:
-        return await callback(hook_input, None, None)  # type: ignore[arg-type]
+        return await callback(hook_input, None, None)
 
     return anyio.run(call)
 

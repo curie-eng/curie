@@ -757,6 +757,19 @@ def _compose_system_prompt(
     return "\n\n".join(parts) if parts else None
 
 
+def _instruction_hooks(
+    instructions: WorkspaceInstructions | None,
+) -> dict[str, list[HookMatcher]] | None:
+    """The workspace instruction callbacks as SDK hook matchers (ADR 0298)."""
+
+    if instructions is None:
+        return None
+    return {
+        event: [HookMatcher(matcher=matcher, hooks=[callback])]
+        for event, (matcher, callback) in instructions.hook_callbacks().items()
+    }
+
+
 def _merge_pre_tool_use_hooks(
     *sources: dict[str, list[HookMatcher]] | None,
 ) -> dict[str, list[HookMatcher]] | None:
@@ -1406,7 +1419,7 @@ def build_runner(
                 ),
                 # Subagents and reads below the root get the workspace
                 # instruction files from the runner (ADR 0298).
-                workspace_instructions.hooks() if workspace_instructions is not None else None,
+                _instruction_hooks(workspace_instructions),
             ),
             tool_access,
         )
