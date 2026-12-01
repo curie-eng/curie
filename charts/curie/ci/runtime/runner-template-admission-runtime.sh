@@ -13,10 +13,8 @@
 # admission policies and bindings from templates/runner-resources-admission.yaml
 # and the worker ServiceAccount, Role and RoleBinding from templates/worker.yaml.
 # The rendered runner SandboxTemplate from templates/agent-sandbox.yaml is the
-# fixture source; it is never applied as the chart would apply it. Requests are
-# made as the worker ServiceAccount through impersonation with
-# --dry-run=server, so each one is authorized by the rendered Role and admitted
-# or refused by the rendered policies exactly as the worker's own token would be.
+# fixture source. Worker requests are impersonated and denials use server-side
+# dry-run, so a refused fixture can never reach a controller.
 #
 # Must admit, as the worker:
 #   - a copy of the chart's runner template named *-resources (liveness: the
@@ -50,7 +48,7 @@ NS="test-3842-rta-${RUN_ID}"
 FULL="${REL}-curie"
 WORKER_SA="${FULL}-worker"
 CHART_TEMPLATE="${FULL}-runner"
-TEMPLATE_CRD="sandboxtemplates.extensions.agents.x-k8s.io"
+CRD_TYPES=(sandboxtemplates.extensions.agents.x-k8s.io sandboxclaims.extensions.agents.x-k8s.io sandboxes.agents.x-k8s.io)
 RESOURCES_POLICY="${FULL}-runner-resources"
 CLEANUP_POLICY="${FULL}-runner-claim-cleanup"
 SECRETS_POLICY="${FULL}-worker-secrets"
@@ -68,6 +66,10 @@ SECRET_VOLUME_MSG="runner templates must select approved Secret keys in Secret v
 PROJECTED_SECRET_MSG="runner templates must select approved Secret keys in projected volumes"
 SELECTOR_LABELS_MSG="runner templates must keep the chart runner sandbox selector labels"
 NETWORK_POLICY_MSG="runner templates must use Unmanaged network policy management when Rail 1 is enabled"
+VOLUME_SOURCE_MSG="runner templates must use chart-rendered volume and projection sources or the claim TLS volume"
+CLAIM_VOLUME_MSG="worker runner templates and claims must not define standalone volume claim templates"
+CLAIM_LABEL_MSG="worker claims may add only their own admission claim label to runner pods"
+SANDBOX_UPDATE_MSG="worker Sandbox updates may change only operatingMode"
 
 k() { kubectl --context "$CTX" "$@"; }
 as_worker() {
@@ -79,7 +81,7 @@ OUT="$(mktemp -d)"
 OWNED_VAP=()
 OWNED_VAPB=()
 CREATED_NS=0
-CREATED_CRD=0
+OWNED_CRDS=()
 
 # absent KIND NAME [NAMESPACE]: 0 only on a real NotFound. Any other lookup
 # error is not proof the object is gone.
@@ -111,9 +113,9 @@ cleanup() {
   if (( CREATED_NS )); then
     k delete namespace "$NS" --ignore-not-found --wait=true --timeout=180s >/dev/null 2>&1
   fi
-  if (( CREATED_CRD )); then
-    k delete crd "$TEMPLATE_CRD" --ignore-not-found --wait=true --timeout=120s >/dev/null 2>&1
-  fi
+  for name in "${OWNED_CRDS[@]}"; do
+    k delete crd "$name" --ignore-not-found --wait=true --timeout=120s >/dev/null 2>&1
+  done
   for name in "${OWNED_VAPB[@]}"; do
     absent validatingadmissionpolicybinding "$name" || leaked+=("validatingadmissionpolicybinding/$name")
   done
@@ -123,9 +125,9 @@ cleanup() {
   if (( CREATED_NS )); then
     absent namespace "$NS" || leaked+=("namespace/$NS")
   fi
-  if (( CREATED_CRD )); then
-    absent crd "$TEMPLATE_CRD" || leaked+=("crd/$TEMPLATE_CRD")
-  fi
+  for name in "${OWNED_CRDS[@]}"; do
+    absent crd "$name" || leaked+=("crd/$name")
+  done
   rm -rf -- "$OUT"
   if (( ${#leaked[@]} )); then
     echo "FAIL cleanup left objects behind (or could not prove them gone): ${leaked[*]}" >&2
@@ -197,24 +199,23 @@ KUBE_VERSION="$(k version -o json | python3 -c 'import json,sys; print(json.load
 [[ -n "$KUBE_VERSION" ]] || fail "could not read the server version of $CTX"
 absent namespace "$NS" || fail "namespace $NS already exists or cannot be looked up; this script never adopts a namespace"
 
-# --- CRD: only the template CRD is needed; install it only when absent ------
-if absent crd "$TEMPLATE_CRD"; then
-  CREATED_CRD=1
-  k apply -f "$CHART/crds/crd-sandboxtemplates.yaml" >/dev/null || fail "apply the SandboxTemplate CRD"
-  # Poll rather than `kubectl wait`: a CRD read before the API server writes
-  # status.conditions makes `wait` fail at once instead of waiting.
-  established=""
-  for _ in $(seq 1 60); do
-    established="$(k get crd "$TEMPLATE_CRD" \
-      -o jsonpath='{.status.conditions[?(@.type=="Established")].status}' 2>/dev/null || true)"
-    [[ "$established" == "True" ]] && break
-    sleep 1
-  done
-  [[ "$established" == "True" ]] || fail "the SandboxTemplate CRD did not become Established"
-  echo "installed $TEMPLATE_CRD for this run (deleted on exit)"
-else
-  k get crd "$TEMPLATE_CRD" -o name >/dev/null || fail "could not read $TEMPLATE_CRD"
-fi
+for crd in "${CRD_TYPES[@]}"; do
+  if absent crd "$crd"; then
+    OWNED_CRDS+=("$crd")
+    k create -f "$CHART/crds/crd-${crd%%.*}.yaml" >/dev/null || fail "create $crd"
+    established=""
+    for _ in $(seq 1 60); do
+      established="$(k get crd "$crd" \
+        -o jsonpath='{.status.conditions[?(@.type=="Established")].status}' 2>/dev/null || true)"
+      [[ "$established" == "True" ]] && break
+      sleep 1
+    done
+    [[ "$established" == "True" ]] || fail "$crd did not become Established"
+    echo "installed $crd for this run (deleted on exit)"
+  else
+    k get crd "$crd" -o name >/dev/null || fail "could not read $crd"
+  fi
+done
 
 # --- render, never piped ----------------------------------------------------
 mkdir -p "$OUT/render" "$OUT/fixtures" "$OUT/messages"
@@ -223,6 +224,9 @@ helm template "$REL" "$CHART" -n "$NS" \
   --set agentSandbox.runner.fakeModel=false \
   --set security.gvisor.mode=off \
   --set-string agentSandbox.runner.credentials=placeholder \
+  --set-string agentSandbox.resourceProfiles.standard.scratchVolume.type=ephemeral \
+  --set-string agentSandbox.connectorSecrets.acme.EXAMPLE_CONNECTOR_KEY=placeholder \
+  --set-string 'placement.sandbox.podLabels.example\.com/placement=runner' \
   --api-versions admissionregistration.k8s.io/v1/ValidatingAdmissionPolicy \
   --api-versions admissionregistration.k8s.io/v1/ValidatingAdmissionPolicyBinding \
   --output-dir "$OUT/render" >/dev/null \
@@ -278,18 +282,16 @@ for kind in ("ServiceAccount", "Role", "RoleBinding"):
 (out / "vap.txt").write_text("\n".join(vap) + "\n")
 (out / "vapb.txt").write_text("\n".join(vapb) + "\n")
 
-templates = [
-    d for d in docs("agent-sandbox.yaml")
-    if d.get("kind") == "SandboxTemplate" and d["metadata"]["name"] == chart_template
-]
-if len(templates) != 1:
-    sys.exit(f"templates/agent-sandbox.yaml rendered no SandboxTemplate {chart_template}")
-source = templates[0]
+templates = {
+    d["metadata"]["name"]: d
+    for d in docs("agent-sandbox.yaml") if d.get("kind") == "SandboxTemplate"
+}
+source = templates[chart_template]
 
 
-def base(name, labels=None):
-    doc = copy.deepcopy(source)
-    meta = {"name": name, "namespace": ns, "labels": dict(source["metadata"].get("labels") or {})}
+def base(name, labels=None, template=source):
+    doc = copy.deepcopy(template)
+    meta = {"name": name, "namespace": ns, "labels": dict(template["metadata"].get("labels") or {})}
     meta["labels"].update(labels or {})
     doc["metadata"] = meta
     doc.pop("status", None)
@@ -326,6 +328,7 @@ claim = "rta-claim"
 claim_label = {"curietech.ai/sandbox-claim": claim}
 claim_secret = f"{claim}-tokens"
 write("chart-copy", base("rta-copy-resources"))
+write("agent-copy", base("rta-agent-copy-resources", template=templates[f"{full}-agent-acme-runner"]))
 
 doc = base(f"{claim}-resources", claim_label)
 doc["spec"]["podTemplate"]["metadata"]["labels"].update(claim_label)
@@ -353,12 +356,37 @@ attester = next(
 )
 if credentials["name"] != attester["name"]:
     sys.exit("the attester denial fixture must target a Secret whose credentials key the runner may read")
-doc = base("rta-projected-resources")
-add_volume({"name": "rta-projected", "projected": {"sources": [{
-    "secret": {"name": credentials["name"], "items": [{"key": credentials["key"], "path": "key"}]},
-}]}})(doc)
+doc = base("rta-config-resources")
 runner(doc)["envFrom"] = [{"configMapRef": {"name": "example-runner-config"}}]
-write("projected-copy", doc)
+write("config-copy", doc)
+
+write("sandbox", {
+    "apiVersion": "agents.x-k8s.io/v1beta1", "kind": "Sandbox",
+    "metadata": {"name": "rta-sandbox", "namespace": ns},
+    "spec": {"operatingMode": "Suspended", "podTemplate": source["spec"]["podTemplate"]},
+})
+write("sandbox-mode", {"spec": {"operatingMode": "Running"}})
+write("sandbox-template-change", {
+    "spec": {"podTemplate": {"metadata": {"labels": {"example.com/extra": "test"}}}},
+})
+write("sandbox-label-change", {"metadata": {"labels": {"example.com/extra": "test"}}})
+write("sandbox-storage-change", {"spec": {"volumeClaimTemplates": [{"spec": {}}]}})
+
+
+def claim_fixture(name, labels, **fields):
+    return {
+        "apiVersion": "extensions.agents.x-k8s.io/v1beta1", "kind": "SandboxClaim",
+        "metadata": {"name": name, "namespace": ns},
+        "spec": {"warmPoolRef": {"name": f"{chart_template}-pool"},
+                 "additionalPodMetadata": {"labels": labels}, **fields},
+    }
+
+
+admission_label = "sandbox.users.io/curie-admission-claim"
+write("claim", claim_fixture(claim, {admission_label: claim}))
+write("deny-claim-label", claim_fixture(claim, {admission_label: claim, "example.com/extra": "test"}))
+write("deny-claim-other", claim_fixture(claim, {admission_label: "rta-other"}))
+write("deny-claim-storage", claim_fixture(claim, {admission_label: claim}, volumeClaimTemplates=[{"spec": {}}]))
 
 if not pod(source).get("initContainers"):
     sys.exit(f"{chart_template} renders no init container; the init image case cannot run")
@@ -370,6 +398,8 @@ def mutate(case, fn, *, per_claim=False):
     name = f"rta-deny-{case}"
     labels = {"curietech.ai/sandbox-claim": name} if per_claim else None
     doc = base(f"{name}-resources", labels)
+    if labels:
+        doc["spec"]["podTemplate"]["metadata"]["labels"].update(labels)
     fn(doc)
     write(f"deny-{case}", doc)
 
@@ -421,6 +451,37 @@ mutate("changed-label", lambda d: d["spec"]["podTemplate"]["metadata"]["labels"]
 mutate("missing-label", lambda d: d["spec"]["podTemplate"]["metadata"]["labels"].pop("app.kubernetes.io/component"))
 mutate("managed", lambda d: d["spec"].update(networkPolicyManagement="Managed"))
 mutate("default-managed", lambda d: d["spec"].pop("networkPolicyManagement"))
+mutate("extra-label", lambda d: d["spec"]["podTemplate"]["metadata"]["labels"].update(
+    {"example.com/extra": "test"},
+))
+mutate("unknown-agent", lambda d: d["spec"]["podTemplate"]["metadata"]["labels"].update(
+    {"curietech.ai/agent": "unlisted"},
+))
+mutate("other-claim-label", lambda d: d["spec"]["podTemplate"]["metadata"]["labels"].update(
+    {"curietech.ai/sandbox-claim": "rta-other"},
+), per_claim=True)
+mutate("missing-claim-label", lambda d: d["spec"]["podTemplate"]["metadata"]["labels"].pop(
+    "curietech.ai/sandbox-claim",
+), per_claim=True)
+mutate("csi-volume", add_volume({"name": "rta-csi", "csi": {
+    "driver": "example.com", "nodePublishSecretRef": {"name": "example-unlisted-secret"},
+}}))
+mutate("legacy-volume", add_volume({"name": "rta-legacy", "azureFile": {
+    "secretName": "example-unlisted-secret", "shareName": "example-share",
+}}))
+mutate("pvc-volume", add_volume({"name": "rta-pvc", "persistentVolumeClaim": {"claimName": "example-claim"}}))
+mutate("image-volume", add_volume({"name": "rta-image", "image": {"reference": "registry.example.com/test:1"}}))
+mutate("certificate-projection", add_volume({"name": "rta-cert", "projected": {"sources": [{
+    "podCertificate": {"signerName": "example.com/test", "keyType": "ED25519",
+                       "credentialBundlePath": "bundle.pem"},
+}]}}))
+mutate("configmap-projection", add_volume({"name": "rta-projection", "projected": {"sources": [{
+    "configMap": {"name": "example-config"},
+}]}}))
+mutate("ephemeral-data-source", lambda d: next(
+    v["ephemeral"]["volumeClaimTemplate"]["spec"] for v in pod(d)["volumes"] if "ephemeral" in v
+).update(dataSource={"kind": "PersistentVolumeClaim", "name": "example-claim"}))
+mutate("claim-template-volume", lambda d: d["spec"].update(volumeClaimTemplates=[{"spec": {}}]))
 
 
 def secret(name, labels, kind=None, annotations=None):
@@ -474,8 +535,11 @@ done
 
 # --- must admit -----------------------------------------------------------
 expect_admitted "chart runner template copy (chart images, SA, automount off)" worker_create "$(fixture chart-copy)"
-expect_admitted "per-claim template copy with a token secretKeyRef and selected TLS files" worker_create "$(fixture claim-copy)"
-expect_admitted "explicit chart Secret projection and ConfigMap envFrom" worker_create "$(fixture projected-copy)"
+expect_admitted "chart per-agent template copy with exact placement and agent labels" worker_create "$(fixture agent-copy)"
+expect_admitted "per-claim template copy with a token secretKeyRef and selected TLS files" \
+  as_worker create -n "$NS" -f "$(fixture claim-copy)"
+expect_admitted "ConfigMap envFrom" worker_create "$(fixture config-copy)"
+expect_admitted "per-claim request with its admission claim label" worker_create "$(fixture claim)"
 expect_admitted "labelled Opaque -tokens Secret" worker_create "$(fixture secret-claim)"
 admin_create "$(fixture owned-template)" >/dev/null || fail "admin create of $OWNED_TEMPLATE"
 expect_admitted "delete of a per-claim template" \
@@ -521,7 +585,40 @@ check_template_denied "changed runner selector label" "$SELECTOR_LABELS_MSG" cha
 check_template_denied "missing runner selector label" "$SELECTOR_LABELS_MSG" missing-label
 check_template_denied "Managed network policy" "$NETWORK_POLICY_MSG" managed
 check_template_denied "omitted network policy management defaults to Managed" "$NETWORK_POLICY_MSG" default-managed
-(( new_check_failures == 0 )) || fail "$new_check_failures runner Secret or network checks failed"
+check_template_denied "extra pod label" "$SELECTOR_LABELS_MSG" extra-label
+check_template_denied "unlisted agent label" "$SELECTOR_LABELS_MSG" unknown-agent
+check_template_denied "different pod claim label" "$SELECTOR_LABELS_MSG" other-claim-label
+check_template_denied "missing pod claim label" "$SELECTOR_LABELS_MSG" missing-claim-label
+check_template_denied "CSI volume" "$VOLUME_SOURCE_MSG" csi-volume
+check_template_denied "legacy volume" "$VOLUME_SOURCE_MSG" legacy-volume
+check_template_denied "existing claim volume" "$VOLUME_SOURCE_MSG" pvc-volume
+check_template_denied "OCI image volume" "$VOLUME_SOURCE_MSG" image-volume
+check_template_denied "pod certificate projection" "$VOLUME_SOURCE_MSG" certificate-projection
+check_template_denied "unlisted ConfigMap projection" "$VOLUME_SOURCE_MSG" configmap-projection
+check_template_denied "ephemeral volume with a data source" "$VOLUME_SOURCE_MSG" ephemeral-data-source
+check_template_denied "template with a standalone PVC template" "$CLAIM_VOLUME_MSG" claim-template-volume
+
+check_worker_denied() {
+  local name="$1" message="$2"; shift 2
+  if (expect_denied "$name" "$RESOURCES_POLICY" "$message" "$@"); then
+    pass=$((pass + 1))
+  else
+    new_check_failures=$((new_check_failures + 1))
+  fi
+}
+check_worker_denied "claim with extra pod labels" "$CLAIM_LABEL_MSG" worker_create "$(fixture deny-claim-label)"
+check_worker_denied "claim with another claim's admission label" "$CLAIM_LABEL_MSG" worker_create "$(fixture deny-claim-other)"
+check_worker_denied "claim with a standalone PVC template" "$CLAIM_VOLUME_MSG" worker_create "$(fixture deny-claim-storage)"
+
+admin_create "$(fixture sandbox)" >/dev/null || fail "admin create of the suspended Sandbox"
+worker_patch_sandbox() {
+  as_worker patch sandbox rta-sandbox -n "$NS" --type=merge --dry-run=server --patch-file "$1"
+}
+expect_admitted "Sandbox operating mode update" worker_patch_sandbox "$(fixture sandbox-mode)"
+check_worker_denied "Sandbox pod template update" "$SANDBOX_UPDATE_MSG" worker_patch_sandbox "$(fixture sandbox-template-change)"
+check_worker_denied "Sandbox metadata label update" "$SANDBOX_UPDATE_MSG" worker_patch_sandbox "$(fixture sandbox-label-change)"
+check_worker_denied "Sandbox storage template update" "$SANDBOX_UPDATE_MSG" worker_patch_sandbox "$(fixture sandbox-storage-change)"
+(( new_check_failures == 0 )) || fail "$new_check_failures runner admission checks failed"
 
 # --- must deny: Secrets and deletes ----------------------------------------
 SECRET_MESSAGES="$(policy_messages "$SECRETS_POLICY")"

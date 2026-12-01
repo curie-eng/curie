@@ -1494,9 +1494,15 @@ ServiceAccount enforce the shape (Kubernetes 1.30 or newer, rendered with
   in each container and init container environment reference and in each Secret
   or projected volume item. The allowed pairs come from the rendered runner
   templates, plus the matching claim's token keys and Docker TLS file keys.
-  Whole-Secret imports through `envFrom` and volumes are refused. The policy
-  also requires the chart's runner sandbox selector labels on the pod template
-  and requires `Unmanaged` network policy management while Rail 1 is enabled.
+  Whole-Secret imports through `envFrom` and volumes are refused. Volume and
+  projection types must come from rendered templates, with an allowance for
+  the claim's TLS volume. Generic ephemeral volumes must match rendered
+  scratch volumes. Templates and claims cannot add standalone PVC templates.
+  Pod labels must match a rendered runner template's full label set, plus the
+  template's own claim label on a per-claim copy. A claim can add only its own
+  admission claim label. Templates use `Unmanaged` while Rail 1 is enabled.
+  The worker can patch a Sandbox's operating mode for suspension and resumption.
+  Admission keeps its pod template and other fields fixed during worker updates.
 - `<fullname>-runner-claim-cleanup` lets the worker delete only SandboxTemplates
   labelled `curietech.ai/sandbox-claim`, never the chart's.
 - `<fullname>-worker-secrets` lets the worker create only Opaque `*-tokens`

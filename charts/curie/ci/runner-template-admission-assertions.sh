@@ -124,6 +124,10 @@ SECRET_VOLUME_MSG = "runner templates must select approved Secret keys in Secret
 PROJECTED_SECRET_MSG = "runner templates must select approved Secret keys in projected volumes"
 SELECTOR_LABELS_MSG = "runner templates must keep the chart runner sandbox selector labels"
 NETWORK_POLICY_MSG = "runner templates must use Unmanaged network policy management when Rail 1 is enabled"
+VOLUME_SOURCE_MSG = "runner templates must use chart-rendered volume and projection sources or the claim TLS volume"
+CLAIM_VOLUME_MSG = "worker runner templates and claims must not define standalone volume claim templates"
+CLAIM_LABEL_MSG = "worker claims may add only their own admission claim label to runner pods"
+SANDBOX_UPDATE_MSG = "worker Sandbox updates may change only operatingMode"
 
 # message -> substrings its expression must contain
 RULES = {
@@ -250,13 +254,18 @@ def assert_rules(root, runner_sa):
             die(f"with serviceAccount.create=false the pin must admit absent or default: {sa_expr!r}")
         if f"'{FULLNAME}-runner'" in sa_expr:
             die(f"with serviceAccount.create=false the pin still names the chart runner SA: {sa_expr!r}")
-    ops = sorted(
-        op
-        for r in ((policy.get("spec") or {}).get("matchConstraints") or {}).get("resourceRules") or []
-        for op in r.get("operations") or []
-    )
-    if ops != ["CREATE", "UPDATE"]:
-        die(f"{FULLNAME}-runner-resources operations are {ops}, want CREATE and UPDATE only")
+    rules = policy["spec"]["matchConstraints"]["resourceRules"]
+    got = {
+        (group, resource): set(rule["operations"])
+        for rule in rules for group in rule["apiGroups"] for resource in rule["resources"]
+    }
+    expected = {
+        (GROUP, resource): {"CREATE", "UPDATE"}
+        for resource in ("sandboxtemplates", "sandboxwarmpools", "sandboxclaims")
+    }
+    expected[("agents.x-k8s.io", "sandboxes")] = {"UPDATE"}
+    if got != expected:
+        die(f"{FULLNAME}-runner-resources matches {got}, expected {expected}")
     print(f"  ok: one validation per rule, guarded to sandboxtemplates; SA pin {runner_sa or 'absent/default'}")
 
 
@@ -282,7 +291,8 @@ def assert_secret_and_network_rules(root, rail_on):
         (ENV_FROM_MSG, ("containers", "initContainers", "envFrom", "secretRef")),
         (SECRET_VOLUME_MSG, ("volumes", "secretName", "items")),
         (PROJECTED_SECRET_MSG, ("volumes", "projected", "sources", "secret", "items")),
-        (SELECTOR_LABELS_MSG, ("object.spec.podTemplate.metadata", "labels")),
+        (SELECTOR_LABELS_MSG, ("object.spec.podTemplate.metadata.labels", "chartRunnerLabelSets", "templateClaim")),
+        (VOLUME_SOURCE_MSG, ("chartRunnerVolumeSources", "chartRunnerProjectionSources", "chartRunnerEphemeralVolumes")),
     ):
         expr = rule(policy, message)
         if GUARD not in expr or any(field not in expr for field in fields):
@@ -291,7 +301,8 @@ def assert_secret_and_network_rules(root, rail_on):
     variables = {v["name"]: v["expression"] for v in policy["spec"]["variables"]}
     allowed = json.loads(variables["chartRunnerSecretKeys"])
     expected = {}
-    for template in runner_templates(docs):
+    templates = runner_templates(docs)
+    for template in templates:
         pod = pod_spec(template)
         for container in pod.get("containers", []) + pod.get("initContainers", []):
             for entry in container.get("env", []):
@@ -301,13 +312,48 @@ def assert_secret_and_network_rules(root, rail_on):
     if {name: set(keys) for name, keys in allowed.items()} != expected:
         die("runner Secret allowlist must equal the rendered templates' explicit Secret name/key pairs")
 
+    label_sets = [template["spec"]["podTemplate"]["metadata"]["labels"] for template in templates]
+    if {
+        json.dumps(labels, sort_keys=True) for labels in json.loads(variables["chartRunnerLabelSets"])
+    } != {json.dumps(labels, sort_keys=True) for labels in label_sets}:
+        die("admission must accept only complete rendered runner label sets before adding the claim label")
+
+    volumes = [v for template in templates for v in pod_spec(template).get("volumes", [])]
+    if set(json.loads(variables["chartRunnerVolumeSources"])) != {key for v in volumes for key in v if key != "name"}:
+        die("runner volume source types differ from rendered templates")
+    if set(json.loads(variables["chartRunnerProjectionSources"])) != {
+        key for v in volumes for source in v.get("projected", {}).get("sources", []) for key in source
+    }:
+        die("runner projection source types differ from rendered templates")
+    ephemeral = {
+        (v["name"], v["storage"], v["storageClassName"])
+        for v in json.loads(variables["chartRunnerEphemeralVolumes"])
+    }
+    expected_ephemeral = set()
+    for v in volumes:
+        if "ephemeral" in v:
+            spec = v["ephemeral"]["volumeClaimTemplate"]["spec"]
+            expected_ephemeral.add((v["name"], spec["resources"]["requests"]["storage"], spec.get("storageClassName", "")))
+    if ephemeral != expected_ephemeral:
+        die("generic ephemeral volumes differ from rendered templates")
+
+    for message, fields in (
+        (CLAIM_VOLUME_MSG, ("sandboxtemplates", "sandboxclaims", "volumeClaimTemplates")),
+        (CLAIM_LABEL_MSG, ("sandboxclaims", "additionalPodMetadata", "object.metadata.name")),
+        (SANDBOX_UPDATE_MSG, ("sandboxes", "operatingMode", "oldObject.spec", "oldObject.metadata")),
+    ):
+        expr = rule(policy, message)
+        if any(field not in expr for field in fields):
+            die(f"validation {message!r} must check {fields}: {expr!r}")
+
     if rail_on:
         expr = rule(policy, NETWORK_POLICY_MSG)
         if GUARD not in expr or "object.spec.networkPolicyManagement == 'Unmanaged'" not in expr:
             die(f"Rail 1 validation must require Unmanaged on SandboxTemplates: {expr!r}")
         selector = named(docs, "NetworkPolicy", f"{FULLNAME}-runner-default-deny-egress")
-        if json.loads(variables["runnerSelectorLabels"]) != selector["spec"]["podSelector"]["matchLabels"]:
-            die("admission's runner selector labels must equal the Rail 1 NetworkPolicy selector")
+        match_labels = selector["spec"]["podSelector"]["matchLabels"]
+        if any(not match_labels.items() <= labels.items() for labels in label_sets):
+            die("each admitted runner label set must match the Rail 1 NetworkPolicy selector")
     elif any(v.get("message") == NETWORK_POLICY_MSG for v in validations(policy)):
         die("admission must leave network policy management to the controller when Rail 1 is disabled")
     print(f"  ok: explicit Secret references and runner selector are constrained (Rail 1 enabled: {rail_on})")
@@ -462,6 +508,9 @@ CUSTOM_SECRET_OUT="$(render_dir custom-secret \
   --set-string 'agentSandbox.runner.extraEnv[0].name=EXAMPLE_SECRET' \
   --set-string 'agentSandbox.runner.extraEnv[0].valueFrom.secretKeyRef.name=example-extra' \
   --set-string 'agentSandbox.runner.extraEnv[0].valueFrom.secretKeyRef.key=example.extra')"
+EPHEMERAL_OUT="$(render_dir ephemeral \
+  --set-string agentSandbox.resourceProfiles.standard.scratchVolume.type=ephemeral \
+  --set-string 'placement.sandbox.podLabels.example\.com/placement=runner')"
 
 echo "=== Assertion 1: one validation per rule on the runner-resources policy ==="
 check "$DEFAULT_OUT" rules "${FULLNAME}-runner" || fail "assertion 1 (default render)"
@@ -527,7 +576,7 @@ echo "  ok: distinct role ARNs render"
 echo "  ok: no annotation renders (default render above)"
 
 echo "=== Assertion 8: Secret references, selector labels and Rail 1 management ==="
-for out in "$DEFAULT_OUT" "$ACME_OUT" "$NOBF_OUT" "$CUSTOM_SECRET_OUT"; do
+for out in "$DEFAULT_OUT" "$ACME_OUT" "$NOBF_OUT" "$CUSTOM_SECRET_OUT" "$EPHEMERAL_OUT"; do
   check "$out" secret-and-network-rules rail-on || fail "assertion 8 (Rail 1 enabled)"
 done
 check "$NO_RAIL_OUT" secret-and-network-rules || fail "assertion 8 (Rail 1 disabled)"
