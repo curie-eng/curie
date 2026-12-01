@@ -120,7 +120,9 @@ DeliveryId = Annotated[
 # The fields newer wires added. Absent, each is left out of the serialized body rather
 # than sent as null: a 1.0-built adapter's closed models refuse an unknown key
 # even when its value is null.
-_OPTIONAL_WIRE_FIELDS = ("delivery_id", "progress", "text_mode", "message_mode", "audience_user")
+_OPTIONAL_WIRE_FIELDS = (
+    "delivery_id", "progress", "text_mode", "message_mode", "audience_user", "plain_notice"
+)
 _DELIVERY_ID_DESCRIPTION = (
     "Reply wire 1.1. The platform-minted idempotency key of this one post or edit; "
     "a retry of an ambiguous attempt carries the same value. Outbound, and unrelated "
@@ -255,6 +257,20 @@ class TurnStatus(_ReplyEventBase):
     status: str
 
 
+class PlainNotice(BaseModel):
+    """A platform notice with an optional verified Slack user mention."""
+
+    model_config = _STRICT
+
+    before: str
+    after: str = ""
+    user_id: Annotated[str, StringConstraints(pattern=r"^[UW][A-Z0-9]{2,}$")] | None = None
+
+    def text(self) -> str:
+        mention = f"<@{self.user_id}>" if self.user_id is not None else ""
+        return self.before + mention + self.after
+
+
 class ReplyUpdate(_DeliveredEvent):
     """The turn's reply, edited in place where the channel supports it.
 
@@ -283,6 +299,7 @@ class ReplyUpdate(_DeliveredEvent):
         default=None,
         description="Reply wire 1.2 verbatim or 1.4 plain-text rendering.",
     )
+    plain_notice: PlainNotice | None = None
     message_mode: Literal["replace"] | None = Field(
         default=None,
         description=(
@@ -296,6 +313,13 @@ class ReplyUpdate(_DeliveredEvent):
         if (
             self.text_mode != "plain"
             or not self.text
+            or (
+                self.plain_notice is not None
+                and (
+                    not self.plain_notice.text()
+                    or not self.text.endswith(self.plain_notice.text())
+                )
+            )
             or any(
                 value is not None
                 for value in (
@@ -347,6 +371,8 @@ class ReplyUpdate(_DeliveredEvent):
 
     @model_validator(mode="after")
     def _verbatim_is_text_only(self) -> Self:
+        if self.plain_notice is not None and self.version != PLAIN_REPLY_WIRE_VERSION:
+            raise PydanticCustomError("reply_wire_version", "plain notice requires reply wire 1.4")
         if self.version == VERBATIM_REPLY_WIRE_VERSION:
             if self.text_mode != "verbatim":
                 raise PydanticCustomError(

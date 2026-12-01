@@ -40,6 +40,7 @@ from aci_protocol.turn import DEFAULT_IDENTITY, slack_speaking_identity
 from channel_protocol import ConfirmIntent, OutboundMessage, ProgressCard, ProgressMilestone
 from channel_protocol.reply import (
     NavAffordance,
+    PlainNotice,
     ReplyAck,
     ReplyEvent,
     ReplyPost,
@@ -64,6 +65,7 @@ from .blocks import (
     _reply_from_message,
     _slack_escaped,
     approval_card,
+    chunk,
     expired_approval_card,
     parse_reply,
     progress_card,
@@ -87,6 +89,26 @@ def _plain_payload(text: str) -> tuple[str, list[dict[str, Any]]]:
             "text": {"type": "plain_text", "text": _slack_escaped(part.content), "emoji": False},
         }
         for part in parts
+    ]
+
+
+def _notice_blocks(notice: PlainNotice) -> list[dict[str, Any]]:
+    if notice.user_id is None:
+        return _plain_payload(notice.text())[1]
+    return [
+        {
+            "type": "rich_text",
+            "elements": [
+                {
+                    "type": "rich_text_section",
+                    "elements": [
+                        {"type": "text", "text": _slack_escaped(notice.before)},
+                        {"type": "user", "user_id": notice.user_id},
+                        {"type": "text", "text": _slack_escaped(notice.after)},
+                    ],
+                }
+            ],
+        }
     ]
 
 
@@ -721,9 +743,18 @@ class SlackReplyAdapter:
     ) -> str | None:
         """Ack only after sequential delivery; retries keep the same create keys."""
         target = event.target
-        plain_text = event.text_mode == "plain"
+        notice = event.plain_notice
+        plain_text = event.text_mode == "plain" and notice is None
         verbatim = event.text_mode == "verbatim"
-        if verbatim or plain_text:
+        if notice is not None:
+            source = event.text or ""
+            base = source[: -len(notice.text())]
+            if base.endswith("\n\n"):
+                base = base[:-2]
+            rendered, blocks = render(base, _nav_pack(event.nav)) if base else ("", None)
+            parts = split_answer(rendered)
+            structured = parse_reply(base) if base else None
+        elif verbatim or plain_text:
             rendered = event.text or ""
             blocks = None
             parts = (
@@ -774,7 +805,7 @@ class SlackReplyAdapter:
                     endpoint=endpoint,
                     identity=identity,
                     best_effort_unreachable=best_effort_unreachable,
-                    allow_block_fallback=not (verbatim or plain_text),
+                    allow_block_fallback=not (verbatim or plain_text or notice is not None),
                 )
                 return True
             if posted_any:
@@ -790,7 +821,7 @@ class SlackReplyAdapter:
                 identity=identity,
                 best_effort_unreachable=best_effort_unreachable,
                 client_msg_id=key,
-                allow_block_fallback=not (verbatim or plain_text),
+                allow_block_fallback=not (verbatim or plain_text or notice is not None),
             )
             if posted is None:
                 return False
@@ -832,13 +863,30 @@ class SlackReplyAdapter:
                         _nav_pack(event.nav) if last else None,
                     ),
                 )
+            if notice is not None and index == len(parts) - 1:
+                body_text, body_blocks = payload
+                if body_blocks is None:
+                    body_blocks = [
+                        {"type": "section", "text": {"type": "mrkdwn", "text": piece}}
+                        for piece in chunk(body_text)
+                    ]
+                notice_blocks = _notice_blocks(notice)
+                if len(body_blocks) + len(notice_blocks) > 50:
+                    raise ValueError("approval reply exceeds Slack block limit")
+                notice_text = (
+                    _slack_escaped(notice.before)
+                    + (f"<@{notice.user_id}>" if notice.user_id else "")
+                    + _slack_escaped(notice.after)
+                )
+                fallback = f"{body_text}\n\n{notice_text}" if body_text else notice_text
+                payload = (fallback, [*body_blocks, *notice_blocks])
             key = event.delivery_id if index == 0 else create_key(index)
             try:
                 if not await send(payload, index=index, key=key, slot=True):
                     return ref  # The existing approval-resume best-effort exception.
                 continue
             except SlackApiError as exc:
-                if _slack_error_code(exc) != "msg_too_long":
+                if notice is not None or _slack_error_code(exc) != "msg_too_long":
                     raise
             # Slack documents msg_too_long for both chat.update and
             # chat.postMessage. Resend this part losslessly as smaller parts:

@@ -315,6 +315,39 @@
       "title": "OutboundMessage",
       "type": "object"
     },
+    "PlainNotice": {
+      "additionalProperties": false,
+      "description": "A platform notice with an optional verified Slack user mention.",
+      "properties": {
+        "after": {
+          "default": "",
+          "title": "After",
+          "type": "string"
+        },
+        "before": {
+          "title": "Before",
+          "type": "string"
+        },
+        "user_id": {
+          "anyOf": [
+            {
+              "pattern": "^[UW][A-Z0-9]{2,}$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "User Id"
+        }
+      },
+      "required": [
+        "before"
+      ],
+      "title": "PlainNotice",
+      "type": "object"
+    },
     "ProgressCard": {
       "additionalProperties": false,
       "description": "The semantic form of a turn chain's one mutable progress card.",
@@ -693,6 +726,17 @@
           "anyOf": [
             {
               "$ref": "#/$defs/NavAffordance"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "plain_notice": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/PlainNotice"
             },
             {
               "type": "null"

@@ -156,3 +156,28 @@ def test_plain_post_refuses_interaction_and_links() -> None:
     }
     with pytest.raises(ValidationError):
         _decode(body)
+
+
+def test_plain_notice_keeps_verified_mention_separate_from_untrusted_text() -> None:
+    notice = {"before": "Review <!channel> ", "user_id": "U0EXAMPLE1", "after": " decides"}
+    body = {
+        "version": "1.4",
+        "event": "reply.update",
+        "target": _TARGET,
+        "text_mode": "plain",
+        "plain_notice": notice,
+        "text": "**Answer**\n\nReview <!channel> <@U0EXAMPLE1> decides",
+    }
+    parsed = _decode(body)
+    assert isinstance(parsed, ReplyUpdate)
+    assert parsed.plain_notice is not None
+    assert parsed.plain_notice.user_id == "U0EXAMPLE1"
+    assert _decode(json.loads(parsed.model_dump_json())) == parsed
+    for bad in (
+        body | {"text": "different text"},
+        body | {"plain_notice": notice | {"user_id": "<!channel>"}},
+        body | {"version": "1.0"},
+        body | {"version": "1.2", "text_mode": "verbatim", "delivery_id": _ID},
+    ):
+        with pytest.raises(ValidationError):
+            _decode(bad)

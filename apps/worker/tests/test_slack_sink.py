@@ -1585,3 +1585,31 @@ def test_plain_wire_does_not_fall_back_to_markup_on_block_rejection(kind: str) -
         asyncio.run(sink.emit(event, route=TargetRoute()))
     assert len(calls) == 1
     assert calls[0]["blocks"]
+
+
+def test_long_plain_notice_preserves_text_and_prior_answer() -> None:
+    from channel_protocol.reply import PlainNotice
+
+    sink = SlackReplyAdapter("xoxb-test")
+    captured: list[dict[str, object]] = []
+
+    async def record(**kwargs: object) -> dict[str, object]:
+        captured.append(kwargs)
+        return {"ok": True, "ts": "1720000000.999999"}
+
+    sink._client_for(None).chat_update = record  # type: ignore[method-assign]
+    notice = "Review " + "&value " * 250
+    event = ReplyUpdate(
+        version="1.4",
+        event="reply.update",
+        target=_target(),
+        text=f"**Done**\n\n{notice}",
+        text_mode="plain",
+        plain_notice=PlainNotice(before=notice),
+    )
+    asyncio.run(sink.emit(event, route=TargetRoute()))
+    assert len(captured) == 1
+    blocks = captured[0]["blocks"]
+    assert blocks[0]["text"] == {"type": "mrkdwn", "text": "*Done*"}
+    assert "".join(block["text"]["text"] for block in blocks[1:]) == notice.replace("&", "&amp;")
+    assert all(block["text"]["type"] == "plain_text" for block in blocks[1:])
