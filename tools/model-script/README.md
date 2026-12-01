@@ -7,7 +7,10 @@ text of its first user message and the number of assistant messages in its
 conversation. This keeps interleaved implementer and reviewer conversations
 in separate lanes. System prompts, tool definitions, model names and later
 messages do not affect matching. The scrubber replaces volatile ids, commit
-hashes, timestamps, plain dates, decimal durations in seconds and URLs.
+hashes, timestamps, plain dates, decimal durations in seconds and URLs, and
+drops the Claude Code gitStatus system-reminder. That reminder is workspace
+context the CLI attaches. Its branch, status and recent commits change
+between runs, so they are not part of the lane key.
 A lane or ordinal the transcript does not contain returns HTTP 422 and the
 process exits unsuccessfully with an unexpected model request.
 

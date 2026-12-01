@@ -12,7 +12,9 @@ for attempt in 1 2 3; do
     status=$?
   fi
   cat "$output" >&2
-  if (( attempt == 3 )) || ! grep -Eiq '502|bad gateway' "$output"; then
+  # Retry only a registry's transient server errors (500, 502, 503, 504).
+  # Auth, missing manifests and rate limits fail at once.
+  if (( attempt == 3 )) || ! grep -Eiq '502|bad gateway|status: 50[034]|internal server error|service unavailable|gateway timeout' "$output"; then
     exit "$status"
   fi
   sleep 5

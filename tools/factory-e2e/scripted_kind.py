@@ -21,6 +21,7 @@ import ssl
 import subprocess
 import sys
 import tempfile
+import textwrap
 import threading
 import time
 import uuid
@@ -37,6 +38,7 @@ import one_ticket_run
 import one_ticket_scenario
 import scripted_lanes
 import scripted_scenario as scenario
+from kind_install import DOCKER_HUB_MIRROR_PATCH
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 FIXTURE = REPO_ROOT / "tools/factory-e2e/fixtures/unitconv"
@@ -344,6 +346,171 @@ def verdict(preflight_outcome: str, publication_paths: list[str]) -> int:
     return 0
 
 
+_REDACT_TEXT: Any = None
+_INSTALL_EVIDENCE_TEXT_LIMIT = 4000
+_INSTALL_DIAGNOSTIC_BUDGET_SECONDS = 45.0
+
+
+def _redact_text(value: str) -> str:
+    """``redact_text`` from the telemetry package, without requiring an install."""
+
+    global _REDACT_TEXT
+    if _REDACT_TEXT is None:
+        try:
+            from curie_telemetry.redact import redact_text
+        except ImportError:
+            path = REPO_ROOT / "packages/telemetry/src/curie_telemetry/redact.py"
+            spec = importlib.util.spec_from_file_location("_curie_install_redact", path)
+            if spec is None or spec.loader is None:
+                raise ImportError(str(path)) from None
+            module = importlib.util.module_from_spec(spec)
+            # dataclasses resolves a class's module through sys.modules.
+            sys.modules[spec.name] = module
+            try:
+                spec.loader.exec_module(module)
+            except BaseException:
+                sys.modules.pop(spec.name, None)
+                raise
+            redact_text = module.redact_text
+        _REDACT_TEXT = redact_text
+    return _REDACT_TEXT(value)
+
+
+class _RedactionUnavailable(RuntimeError):
+    """The telemetry redactor could not be loaded, so evidence is not written."""
+
+
+# A private key whose END line never arrives because the text was cut short.
+# A complete key is left for the telemetry redactor's own pem_private_key rule.
+_TRUNCATED_PRIVATE_KEY = re.compile(
+    r"-----BEGIN ([A-Z0-9 ]*PRIVATE KEY)-----(?:(?!-----END \1-----).)*\Z", re.DOTALL
+)
+# A private key whose BEGIN line was dropped because a bounded read kept only
+# the tail (kubectl logs --tail). Applied after the redactor has removed every
+# complete key, so any END line left has no BEGIN: all text before it goes.
+_HEADLESS_PRIVATE_KEY = re.compile(r"\A.*-----END [A-Z0-9 ]*PRIVATE KEY-----", re.DOTALL)
+# Free-text fields can name hosts, registries and paths that no redaction rule
+# recognises. They stay in the private diagnostics database; the published
+# digest carries only statuses, reasons, counts and the release's own names.
+_PRIVATE_ONLY_EVIDENCE_KEYS = frozenset({"install_output", "description", "logs", "message"})
+
+
+def _public_install_digest(value: Any) -> Any:
+    if isinstance(value, dict):
+        return {
+            key: _public_install_digest(item)
+            for key, item in value.items()
+            if key not in _PRIVATE_ONLY_EVIDENCE_KEYS
+        }
+    if isinstance(value, list):
+        return [_public_install_digest(item) for item in value]
+    return value
+
+
+def _bounded_text(value: str) -> str:
+    if len(value) <= _INSTALL_EVIDENCE_TEXT_LIMIT:
+        return value
+    return value[-_INSTALL_EVIDENCE_TEXT_LIMIT:]
+
+
+def _json_object(raw: str) -> Any:
+    try:
+        return json.loads(raw)
+    except ValueError:
+        return None
+
+
+def _object_list(document: Any) -> list[dict[str, Any]]:
+    items = document.get("items") if isinstance(document, dict) else document
+    if not isinstance(items, list):
+        return []
+    return [item for item in items if isinstance(item, dict)]
+
+
+def _event_rows(events: list[dict[str, Any]], kind: str, name: str) -> list[dict[str, Any]]:
+    rows = []
+    for event in events:
+        involved = event.get("involvedObject")
+        involved = involved if isinstance(involved, dict) else {}
+        if involved.get("kind") != kind or involved.get("name") != name:
+            continue
+        rows.append(
+            {
+                "type": event.get("type"),
+                "reason": event.get("reason"),
+                "message": event.get("message"),
+                "count": event.get("count"),
+                "kind": kind,
+                "name": name,
+            }
+        )
+    return rows
+
+
+def _condition_rows(conditions: Any) -> list[dict[str, Any]]:
+    rows = []
+    for condition in conditions or []:
+        if not isinstance(condition, dict):
+            continue
+        rows.append(
+            {
+                "type": condition.get("type"),
+                "status": condition.get("status"),
+                "reason": condition.get("reason"),
+                "message": condition.get("message"),
+            }
+        )
+    return rows
+
+
+def _waiting_rows(status: dict[str, Any]) -> list[dict[str, Any]]:
+    rows = []
+    for key in ("initContainerStatuses", "containerStatuses", "ephemeralContainerStatuses"):
+        for container in status.get(key) or []:
+            if not isinstance(container, dict):
+                continue
+            state = container.get("state") if isinstance(container.get("state"), dict) else {}
+            waiting = state.get("waiting") if isinstance(state.get("waiting"), dict) else None
+            if not waiting:
+                continue
+            rows.append(
+                {
+                    "container": container.get("name"),
+                    "reason": waiting.get("reason"),
+                    "message": waiting.get("message"),
+                }
+            )
+    return rows
+
+
+def _hook_needs_evidence(job: dict[str, Any]) -> bool:
+    metadata = job.get("metadata") if isinstance(job.get("metadata"), dict) else {}
+    raw_annotations = metadata.get("annotations")
+    annotations = raw_annotations if isinstance(raw_annotations, dict) else {}
+    if "helm.sh/hook" not in annotations:
+        return False
+    status = job.get("status") if isinstance(job.get("status"), dict) else {}
+    if status.get("succeeded") and not status.get("failed") and not status.get("active"):
+        failed = any(
+            item.get("type") == "Failed" and item.get("status") == "True"
+            for item in _condition_rows(status.get("conditions"))
+        )
+        if not failed:
+            return False
+    return True
+
+
+def _pod_owned_by(pod: dict[str, Any], job_name: str) -> bool:
+    metadata = pod.get("metadata") if isinstance(pod.get("metadata"), dict) else {}
+    labels = metadata.get("labels") if isinstance(metadata.get("labels"), dict) else {}
+    if labels.get("job-name") == job_name:
+        return True
+    for owner in metadata.get("ownerReferences") or []:
+        if isinstance(owner, dict) and owner.get("kind") == "Job" and owner.get("name") == job_name:
+            return True
+    return False
+
+
 def docker_command_environment(environment: dict[str, str]) -> dict[str, str]:
     """Use one caller-selected endpoint for Docker, kind and buildx."""
 
@@ -563,15 +730,29 @@ class ScriptedRun:
         print(f"factory-e2e [{self.run_id}]: starting {operation}", file=sys.stderr, flush=True)
         if self.deadline is not None:
             timeout = min(timeout, max(0.1, self.deadline - time.monotonic()))
-        result = subprocess.run(
-            argv,
-            cwd=REPO_ROOT,
-            env=self.env,
-            capture_output=True,
-            text=True,
-            check=False,
-            timeout=timeout,
-        )
+        try:
+            result = subprocess.run(
+                argv,
+                cwd=REPO_ROOT,
+                env=self.env,
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=timeout,
+            )
+        except subprocess.TimeoutExpired as exc:
+            print(
+                f"factory-e2e [{self.run_id}]: timed out {operation} "
+                f"after {time.monotonic() - started:.1f}s",
+                file=sys.stderr,
+                flush=True,
+            )
+            if self._is_helm_install(argv):
+                raw = exc.stderr or exc.stdout or ""
+                if isinstance(raw, bytes):
+                    raw = raw.decode("utf-8", errors="replace")
+                self.capture_install_failure_evidence(argv, raw, "timeout")
+            raise
         print(
             f"factory-e2e [{self.run_id}]: finished {operation} "
             f"in {time.monotonic() - started:.1f}s (exit {result.returncode})",
@@ -579,9 +760,343 @@ class ScriptedRun:
             flush=True,
         )
         if result.returncode:
-            tail, _ = fe.redact_agent_text((result.stderr or result.stdout)[-2000:], self.secrets)
+            raw = result.stderr or result.stdout or ""
+            if self._is_helm_install(argv):
+                self.capture_install_failure_evidence(argv, raw, result.returncode)
+                # Redact the whole output before bounding it, so a secret whose
+                # prefix falls just outside the kept tail is still recognised.
+                # Without the redactor the output is withheld: the agent-text
+                # rules alone miss credentials in URLs and key bodies.
+                try:
+                    tail: str | None = self._scrub_evidence_text(raw)[-2000:]
+                except _RedactionUnavailable:
+                    tail = f"exit {result.returncode} (output withheld: redactor unavailable)"
+            else:
+                tail, _ = fe.redact_agent_text(raw[-2000:], self.secrets)
             raise ScriptedScenarioError(f"{argv[0]} {argv[1]} failed: {tail}")
         return result.stdout
+
+    def _is_helm_install(self, argv: tuple[str, ...]) -> bool:
+        return Path(argv[0]).name == "helm" and "install" in argv[1:]
+
+    def _install_identity(self, argv: tuple[str, ...]) -> tuple[str, str, str]:
+        context = self.context
+        namespace = self.namespace
+        release = "curie"
+        positionals: list[str] = []
+        saw_install = False
+        index = 0
+        while index < len(argv):
+            token = argv[index]
+            if token in {"--kube-context", "--namespace", "-n", "--kubeconfig"}:
+                value = argv[index + 1] if index + 1 < len(argv) else ""
+                if token == "--kube-context" and value:
+                    context = value
+                elif token in {"--namespace", "-n"} and value:
+                    namespace = value
+                index += 2
+                continue
+            if token.startswith("--kube-context="):
+                context = token.split("=", 1)[1]
+            elif token.startswith("--namespace="):
+                namespace = token.split("=", 1)[1]
+            elif token == "install":
+                saw_install = True
+            elif saw_install and not token.startswith("-"):
+                positionals.append(token)
+            index += 1
+        if positionals:
+            release = positionals[0]
+        return context, namespace, release
+
+    def _scrub_evidence_text(self, value: str) -> str:
+        """Redact one evidence string in full, then bound it.
+
+        A private key cut off by a bounded read (kubectl logs --limit-bytes)
+        has no END line, so it is removed to the end of the text first. One
+        whose start was dropped (kubectl logs --tail) has no BEGIN line, so the
+        text before its END line is removed after the redactor runs.
+        Without the telemetry redactor no evidence is written at all: the
+        digest is a public artifact, and the agent-text rules alone do not
+        cover tokens, URLs with credentials or key bodies.
+        """
+
+        value = _TRUNCATED_PRIVATE_KEY.sub("[REDACTED:pem_private_key]", value)
+        try:
+            redacted = _redact_text(value)
+        except (ImportError, OSError, AttributeError, SyntaxError) as exc:
+            raise _RedactionUnavailable from exc
+        redacted = _HEADLESS_PRIVATE_KEY.sub("[REDACTED:pem_private_key]", redacted)
+        return _bounded_text(fe.redact_agent_text(redacted, self.secrets)[0] or "")
+
+    def _scrub_evidence(self, value: Any) -> Any:
+        if isinstance(value, str):
+            return self._scrub_evidence_text(value)
+        if isinstance(value, list):
+            return [self._scrub_evidence(item) for item in value]
+        if isinstance(value, dict):
+            return {str(key): self._scrub_evidence(item) for key, item in value.items()}
+        if isinstance(value, (int, float, bool)) or value is None:
+            return value
+        return self._scrub_evidence(str(value))
+
+    def _diagnostic_text(self, argv: tuple[str, ...], deadline: float) -> tuple[int | str, str]:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return "budget", ""
+        try:
+            result = subprocess.run(
+                argv,
+                cwd=REPO_ROOT,
+                env=self.env,
+                capture_output=True,
+                text=True,
+                # A bounded read (kubectl logs --limit-bytes) can stop inside a
+                # multi-byte character; one bad byte must not drop the digest.
+                errors="replace",
+                check=False,
+                timeout=min(10, remaining),
+            )
+        except subprocess.TimeoutExpired:
+            return "timeout", ""
+        except OSError as exc:
+            return type(exc).__name__, ""
+        output = result.stdout if result.returncode == 0 else (result.stderr or result.stdout or "")
+        return result.returncode, output
+
+    def _unavailable(self, code: int | str) -> dict[str, str]:
+        if isinstance(code, int):
+            return {"unavailable": f"exit {code}"}
+        return {"unavailable": str(code)}
+
+    def capture_install_failure_evidence(
+        self, argv: tuple[str, ...], output: str, exit_code: int | str
+    ) -> None:
+        """Write what a failed ``helm install`` was waiting on, with secrets removed."""
+
+        try:
+            self._write_install_failure_evidence(argv, output, exit_code)
+        except Exception:  # noqa: BLE001 - evidence must not replace the install error
+            print(
+                f"factory-e2e [{self.run_id}]: install failure evidence was not written",
+                file=sys.stderr,
+                flush=True,
+            )
+
+    def _write_install_failure_evidence(
+        self, argv: tuple[str, ...], output: str, exit_code: int | str
+    ) -> None:
+        context, namespace, release = self._install_identity(argv)
+        deadline = time.monotonic() + _INSTALL_DIAGNOSTIC_BUDGET_SECONDS
+        status_code, status_raw = self._diagnostic_text(
+            ("helm", "--kube-context", context, "status", release, "-n", namespace, "-o", "json"),
+            deadline,
+        )
+        history_code, history_raw = self._diagnostic_text(
+            ("helm", "--kube-context", context, "history", release, "-n", namespace, "-o", "json"),
+            deadline,
+        )
+        jobs_code, jobs_raw = self._diagnostic_text(
+            ("kubectl", "--context", context, "-n", namespace, "get", "jobs", "-o", "json"),
+            deadline,
+        )
+        pods_code, pods_raw = self._diagnostic_text(
+            ("kubectl", "--context", context, "-n", namespace, "get", "pods", "-o", "json"),
+            deadline,
+        )
+        events_code, events_raw = self._diagnostic_text(
+            ("kubectl", "--context", context, "-n", namespace, "get", "events", "-o", "json"),
+            deadline,
+        )
+        nodes_code, nodes_raw = self._diagnostic_text(
+            ("kubectl", "--context", context, "get", "nodes", "-o", "json"),
+            deadline,
+        )
+        jobs = _object_list(_json_object(jobs_raw)) if jobs_code == 0 else []
+        pods = _object_list(_json_object(pods_raw)) if pods_code == 0 else []
+        events = _object_list(_json_object(events_raw)) if events_code == 0 else []
+        hook_jobs = []
+        for job in jobs:
+            if not _hook_needs_evidence(job):
+                continue
+            metadata = job.get("metadata") if isinstance(job.get("metadata"), dict) else {}
+            annotations = (
+                metadata.get("annotations") if isinstance(metadata.get("annotations"), dict) else {}
+            )
+            status = job.get("status") if isinstance(job.get("status"), dict) else {}
+            name = str(metadata.get("name") or "")
+            owned = [pod for pod in pods if name and _pod_owned_by(pod, name)][:4]
+            hook_pods = []
+            for pod in owned:
+                pod_meta = pod.get("metadata") if isinstance(pod.get("metadata"), dict) else {}
+                pod_name = str(pod_meta.get("name") or "")
+                pod_status = pod.get("status") if isinstance(pod.get("status"), dict) else {}
+                logs = ""
+                if pod_name:
+                    log_code, log_raw = self._diagnostic_text(
+                        (
+                            "kubectl",
+                            "--context",
+                            context,
+                            "-n",
+                            namespace,
+                            "logs",
+                            pod_name,
+                            "--all-containers=true",
+                            "--tail=80",
+                            "--limit-bytes=4096",
+                        ),
+                        deadline,
+                    )
+                    logs = log_raw if log_code == 0 else ""
+                pod_events = _event_rows(events, "Pod", pod_name) if pod_name else []
+                hook_pods.append(
+                    {
+                        "name": pod_name,
+                        "phase": pod_status.get("phase"),
+                        "waiting": _waiting_rows(pod_status),
+                        "logs": logs,
+                        "events": pod_events[:20],
+                    }
+                )
+            hook_jobs.append(
+                {
+                    "name": name,
+                    "hook": annotations.get("helm.sh/hook"),
+                    "delete_policy": annotations.get("helm.sh/hook-delete-policy"),
+                    "succeeded": status.get("succeeded"),
+                    "failed": status.get("failed"),
+                    "active": status.get("active"),
+                    "conditions": _condition_rows(status.get("conditions")),
+                    # A Job that cannot create its pod (FailedCreate) reports
+                    # that only on events about the Job itself.
+                    "events": _event_rows(events, "Job", name)[:20] if name else [],
+                    "pods": hook_pods,
+                }
+            )
+        pod_rows = []
+        for pod in pods[:40]:
+            metadata = pod.get("metadata") if isinstance(pod.get("metadata"), dict) else {}
+            status = pod.get("status") if isinstance(pod.get("status"), dict) else {}
+            pod_rows.append(
+                {
+                    "name": metadata.get("name"),
+                    "phase": status.get("phase"),
+                    "waiting": _waiting_rows(status),
+                }
+            )
+        node_rows = []
+        if nodes_code == 0:
+            for node in _object_list(_json_object(nodes_raw))[:8]:
+                metadata = node.get("metadata") if isinstance(node.get("metadata"), dict) else {}
+                status = node.get("status") if isinstance(node.get("status"), dict) else {}
+                node_rows.append(
+                    {
+                        "name": metadata.get("name"),
+                        "conditions": _condition_rows(status.get("conditions")),
+                    }
+                )
+        document: dict[str, Any] = {
+            "operation": "helm install",
+            "release": release,
+            "namespace": namespace,
+            "context": context,
+            "install_exit": exit_code,
+            "install_output": output,
+            "helm_status": (
+                self._helm_status_evidence(status_raw)
+                if status_code == 0
+                else self._unavailable(status_code)
+            ),
+            "helm_history": (
+                self._helm_history_evidence(history_raw)
+                if history_code == 0
+                else [self._unavailable(history_code)]
+            ),
+            "hook_jobs": hook_jobs,
+            "pods": pod_rows,
+            "nodes": node_rows,
+        }
+        if jobs_code != 0:
+            document["jobs_unavailable"] = self._unavailable(jobs_code)["unavailable"]
+        if pods_code != 0:
+            document["pods_unavailable"] = self._unavailable(pods_code)["unavailable"]
+        if events_code != 0:
+            document["events_unavailable"] = self._unavailable(events_code)["unavailable"]
+        if nodes_code != 0:
+            document["nodes_unavailable"] = self._unavailable(nodes_code)["unavailable"]
+        document = self._scrub_evidence(document)
+        self._store_install_failure(document)
+        document = _public_install_digest(document)
+        self.evidence["install_failure"] = document
+        relative = f"target/factory-e2e/admitted-install-failure-{self.run_id}.json"
+        path = REPO_ROOT / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        payload = json.dumps(document, sort_keys=True) + "\n"
+        descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(descriptor, "w") as stream:
+            stream.write(payload)
+        path.chmod(0o600)
+        print(
+            f"factory-e2e [{self.run_id}]: install failure evidence {relative}",
+            file=sys.stderr,
+            flush=True,
+        )
+
+    def _helm_status_evidence(self, raw: str) -> dict[str, Any]:
+        document = _json_object(raw)
+        if not isinstance(document, dict):
+            return {"unavailable": "unparsed"}
+        info = document.get("info") if isinstance(document.get("info"), dict) else {}
+        # ``config`` and ``manifest`` are the rendered values and templates.
+        # Both can carry the release's credentials, so they stay out of the digest.
+        return {
+            "name": document.get("name"),
+            "namespace": document.get("namespace"),
+            "version": document.get("version"),
+            "status": info.get("status"),
+            "description": info.get("description"),
+        }
+
+    def _helm_history_evidence(self, raw: str) -> list[dict[str, Any]]:
+        document = _json_object(raw)
+        if not isinstance(document, list):
+            return [{"unavailable": "unparsed"}]
+        rows = []
+        for item in document:
+            if not isinstance(item, dict):
+                continue
+            rows.append(
+                {
+                    "revision": item.get("revision"),
+                    "status": item.get("status"),
+                    "description": item.get("description"),
+                    "chart": item.get("chart"),
+                }
+            )
+        return rows
+
+    def _store_install_failure(self, document: dict[str, Any]) -> None:
+        path = getattr(self, "diagnostic_path", None)
+        if not isinstance(path, Path):
+            return
+        try:
+            descriptor = os.open(path, os.O_WRONLY | os.O_CREAT, 0o600)
+            os.close(descriptor)
+            path.chmod(0o600)
+            with sqlite3.connect(path) as database:
+                database.execute(
+                    "CREATE TABLE IF NOT EXISTS install_failures ("
+                    "id INTEGER PRIMARY KEY, operation TEXT NOT NULL, "
+                    "evidence TEXT NOT NULL, recorded_at REAL NOT NULL)"
+                )
+                database.execute(
+                    "INSERT INTO install_failures (operation, evidence, recorded_at) "
+                    "VALUES (?, ?, ?)",
+                    ("helm install", json.dumps(document), time.time()),
+                )
+        except (OSError, sqlite3.Error):
+            return
 
     def kubectl(self, *argv: str, timeout: float = 300) -> str:
         return self.command("kubectl", "--context", self.context, *argv, timeout=timeout)
@@ -802,11 +1317,16 @@ class ScriptedRun:
         # can open localhost:<port> when the engine is another machine.
         registry_port, registry_ref = self.start_registry()
         config = self.workdir / "kind.yaml"
+        # The node's containerd does not read the host daemon's mirrors, so the
+        # chart's Docker Hub images (busybox for the AVX preflight hook, among
+        # others) need the same pull-through cache every CI kind cluster uses,
+        # or they hit Docker Hub's shared-IP rate limit.
         config.write_text(
             "kind: Cluster\napiVersion: kind.x-k8s.io/v1alpha4\n"
             "containerdConfigPatches:\n  - |\n"
             f'    [plugins."io.containerd.grpc.v1.cri".registry.mirrors."{registry_ref}"]\n'
             f'      endpoint = ["http://{self.registry}:5000"]\n'
+            + textwrap.indent(DOCKER_HUB_MIRROR_PATCH, "    ")
         )
         self.cluster_attempted = True
         self.command(
