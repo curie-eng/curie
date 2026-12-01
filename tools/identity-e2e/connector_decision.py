@@ -393,6 +393,14 @@ def main() -> None:
             ], timeout=900, cwd=REPO, env={"CURIE_CONFIG_DIR": target.private_config})
             scenario(harness)
     finally:
+        run([
+            "helm", "--kube-context", args.context, "-n", NAMESPACE,
+            "uninstall", NAME, "--no-hooks", "--ignore-not-found", "--wait", "--timeout", "120s",
+        ], check=False)
+        target.kubectl(
+            "delete", "sandboxclaims,sandboxes,sandboxwarmpools,sandboxtemplates,pvc",
+            "--all", "--ignore-not-found", "--wait=false", check=False,
+        )
         failures = []
         for kind, names in resources:
             deleted = run([*kube, "delete", kind, *names, "--ignore-not-found", "--wait=true",
