@@ -14,7 +14,7 @@ Cloud selectors, ``ANTHROPIC_AUTH_TOKEN``, ``ANTHROPIC_API_KEY`` and
 gateway session or managed policy that forces gateway login outranks the whole
 list. This module therefore removes every removable source from the CLI parent
 env, points the CLI at fresh config directories, and refuses to launch when a
-workspace or managed settings file would reintroduce a competing source.
+managed settings file would reintroduce a competing source.
 
 The CLI parent env keeps a fixed list from the provider namespaces (``CLAUDE_*``
 and ``ANTHROPIC_*``, leading underscores ignored): model selection, the
@@ -30,9 +30,9 @@ reviewer model. Outside the namespaces the cloud, Google credential discovery
 and CLI OAuth switches are removed and everything else, transport included, is
 kept.
 
-Workspace settings are agent writable, so their ``env`` may set no namespace
-name at all and no transport key, and they may not set ``availableModels`` or
-``fallbackModel``. Managed policy ``env`` may set the kept ``CLAUDE_*`` names
+Workspace and user settings are agent writable. The CLI starts with no setting
+source in either mode (ADR 0298), so it never loads them and nothing here
+inspects them. Managed policy ``env`` may set the kept ``CLAUDE_*`` names
 and names outside the namespaces that do not compete, a managed
 ``availableModels`` must list both the implementer and the reviewer model,
 managed ``modelOverrides`` and ``deniedModels`` must be absent or empty, and
@@ -228,19 +228,6 @@ def require_owner_grant(env: Mapping[str, str]) -> str:
 _CREDENTIAL_HELPER_KEYS = frozenset(
     {"apiKeyHelper", "awsAuthRefresh", "awsCredentialExport", "gcpAuthRefresh"}
 )
-# A workspace availableModels that leaves a role's model out makes the role
-# inherit the implementer's model, and fallbackModel takes over a role's failed
-# request. Managed model keys are mandatory policy, checked against both role
-# models in inspect_managed_policy.
-_WORKSPACE_REFUSED_KEYS = _CREDENTIAL_HELPER_KEYS | {
-    "availableModels",
-    "fallbackModel",
-    "forceLoginMethod",
-    "forceLoginGatewayUrl",
-    "forceLoginOrgUUID",
-    "gatewayInternalNetworks",
-    "modelOverrides",
-}
 # policyHelper computes policy at launch and policyHelpers installs a helper's
 # payload as managed settings after this guard, so neither can be classified.
 _MANAGED_REFUSED_KEYS = _CREDENTIAL_HELPER_KEYS | {
@@ -250,19 +237,6 @@ _MANAGED_REFUSED_KEYS = _CREDENTIAL_HELPER_KEYS | {
 }
 # Managed model routing keys allowed only absent or equal to this empty value.
 _MANAGED_EMPTY_ONLY_KEYS: dict[str, object] = {"modelOverrides": {}, "deniedModels": []}
-# Workspace settings are agent writable, so their transport keys are not
-# installation-controlled. Compared case-insensitively.
-_WORKSPACE_TRANSPORT_KEYS = frozenset(
-    {
-        "HTTPS_PROXY",
-        "HTTP_PROXY",
-        "ALL_PROXY",
-        "NO_PROXY",
-        "NODE_EXTRA_CA_CERTS",
-        "SSL_CERT_FILE",
-        "SSL_CERT_DIR",
-    }
-)
 
 
 def _refused(source: str, path: Path, reason: str) -> PersonalLaunchRefusedError:
@@ -304,17 +278,6 @@ def _refused_policy_env(name: str) -> bool:
     return is_competing_auth_key(upper)
 
 
-def _refused_workspace_env(name: str) -> bool:
-    """Workspace ``env`` is agent writable, so no namespace name and no transport key."""
-
-    upper = name.upper()
-    return (
-        _in_provider_namespace(upper)
-        or is_competing_auth_key(upper)
-        or upper in _WORKSPACE_TRANSPORT_KEYS
-    )
-
-
 def _settings_refusals(
     settings: Mapping[str, object],
     refused_keys: Collection[str],
@@ -330,28 +293,6 @@ def _settings_refusals(
         else:
             found.extend(f"env.{name}" for name in sorted(env) if refused_env(name))
     return found
-
-
-def inspect_workspace_settings(cwd: str | os.PathLike[str]) -> None:
-    """Refuse when project or local settings in ``cwd`` add a competing source.
-
-    These are the ``project`` and ``local`` setting sources ADR 0189 keeps
-    loading: ``<cwd>/.claude/settings.json`` and ``settings.local.json``.
-    """
-
-    for name in ("settings.json", "settings.local.json"):
-        path = Path(cwd) / ".claude" / name
-        settings = _read_settings("workspace settings", path)
-        if settings is None:
-            continue
-        found = _settings_refusals(settings, _WORKSPACE_REFUSED_KEYS, _refused_workspace_env)
-        if found:
-            raise _refused(
-                "workspace settings",
-                path,
-                f"sets {', '.join(found)}, which would compete with the owner grant or "
-                f"move a role off its configured model",
-            )
 
 
 def _managed_files(root: Path) -> list[Path]:

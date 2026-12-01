@@ -221,6 +221,7 @@ from .verification import (
     blocked_checks,
     preflight_workspace_verification,
 )
+from .workspace_instructions import WorkspaceInstructions
 from .workspace_snapshot import workspace_snapshotter
 
 logger = logging.getLogger("curie_runner")
@@ -698,6 +699,7 @@ def _compose_system_prompt(
     guidance_preamble: str | None = None,
     rules_preamble: str | None = None,
     requester_preamble: str | None = None,
+    instructions_preamble: str | None = None,
 ) -> str | None:
     """Compose durable memory, mounted-workspace facts, bundle instructions, and model identity.
 
@@ -726,6 +728,10 @@ def _compose_system_prompt(
     The accepted learned rules for the repository (#5798) sit between the model
     identity and the requester section, so the order on the page is the order
     of authority both sections state. Absent, the prompt is byte-identical too.
+
+    The workspace's own instruction files (ADR 0298) come before the learned
+    rules, the place that order gives repository guidance. The runner reads
+    them because the CLI loads no setting source. Absent, nothing changes.
     """
 
     model_preamble = f"Configured model: {model}" if model else None
@@ -741,6 +747,7 @@ def _compose_system_prompt(
             progress_preamble,
             base,
             model_preamble,
+            instructions_preamble,
             rules_preamble,
             requester_preamble,
             attachment_preamble,
@@ -750,12 +757,30 @@ def _compose_system_prompt(
     return "\n\n".join(parts) if parts else None
 
 
-def _merge_pre_tool_use_hooks(
-    approval_hooks: dict[str, list[HookMatcher]] | None,
-    bundle_hooks: dict[str, list[HookMatcher]] | None,
-    factory_hooks: dict[str, list[HookMatcher]] | None,
+# The SDK passes the system prompt as one process argument, and Linux refuses
+# to start a process with an argument longer than 32 pages (131072 bytes with
+# 4 KiB pages, terminator included). The workspace instruction section is sized
+# to keep the composed prompt under that with some slack.
+_SYSTEM_PROMPT_ARGUMENT_BYTES = 120 * 1024
+
+
+def _instruction_hooks(
+    instructions: WorkspaceInstructions | None,
 ) -> dict[str, list[HookMatcher]] | None:
-    """Merge approval, bundle, and factory PreToolUse matchers (#1852).
+    """The workspace instruction callbacks as SDK hook matchers (ADR 0298)."""
+
+    if instructions is None:
+        return None
+    return {
+        event: [HookMatcher(matcher=matcher, hooks=[callback])]
+        for event, (matcher, callback) in instructions.hook_callbacks().items()
+    }
+
+
+def _merge_pre_tool_use_hooks(
+    *sources: dict[str, list[HookMatcher]] | None,
+) -> dict[str, list[HookMatcher]] | None:
+    """Merge approval, bundle, factory and platform hook matchers, in that order (#1852).
 
     Merge, never replace: dropping the bundle's declared PreToolUse guardrails
     (#272) would silently disarm them, and dropping the approval matcher leaves
@@ -772,7 +797,7 @@ def _merge_pre_tool_use_hooks(
     """
 
     merged: dict[str, list[HookMatcher]] = {}
-    for source in (approval_hooks, bundle_hooks, factory_hooks):
+    for source in sources:
         if not source:
             continue
         for event, matchers in source.items():
@@ -970,10 +995,27 @@ def build_runner(
     # before #4777; only the workspace block waits for the preflight.
     tool_manifest_preamble = _format_tool_manifest_preamble(tool_manifest)
     remote_docker_preamble = _format_remote_docker_preamble()
+    # The CLI loads no setting source (ADR 0298), so the runner reads the
+    # mounted workspace's instruction files itself. Without a workspace the
+    # CLI runs in the image's own directory, which holds none.
+    workspace_instructions = (
+        WorkspaceInstructions(mounted_workspace) if mounted_workspace is not None else None
+    )
 
     def compose_system_prompt(verification: dict[str, Any] | None) -> str | None:
         # The workspace block names the preflight result, so the prompt is
         # composed only once ``initialize`` has it.
+        without = compose_with(verification, None)
+        if workspace_instructions is None:
+            return without
+        # Read here, after the preflight, so the files are the ones the
+        # session starts with. The section gets the room the rest of the
+        # prompt leaves in its one process argument.
+        room = _SYSTEM_PROMPT_ARGUMENT_BYTES - len((without or "").encode("utf-8")) - 2
+        section = workspace_instructions.load(room)
+        return compose_with(verification, section) if section else without
+
+    def compose_with(verification: dict[str, Any] | None, instructions: str | None) -> str | None:
         return _compose_system_prompt(
             compiled.system_prompt,
             memory_preamble,
@@ -983,6 +1025,7 @@ def build_runner(
             ),
             tool_manifest_preamble=tool_manifest_preamble,
             remote_docker_preamble=remote_docker_preamble,
+            instructions_preamble=instructions,
             attachment_preamble=(
                 LAZY_ATTACHMENT_NOTICE if config.attachment_access_enabled
                 else format_attachment_preamble(attachment_view)
@@ -1388,6 +1431,9 @@ def build_runner(
                     build_subagent_guard(requester_gate) if issue_read is not None else None,
                     build_learned_rules_guard(rules_gate) if issue_read is not None else None,
                 ),
+                # Subagents and reads below the root get the workspace
+                # instruction files from the runner (ADR 0298).
+                _instruction_hooks(workspace_instructions),
             ),
             tool_access,
         )

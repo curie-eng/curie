@@ -13,6 +13,7 @@ production deployments.
 import json
 import re
 from functools import lru_cache
+from pathlib import Path
 from typing import Annotated, Any, Literal
 from urllib.parse import quote, unquote, urlsplit, urlunsplit
 
@@ -559,6 +560,10 @@ class Settings(BaseSettings):
     # (#2374, mirrored from WorkerConfig.installation_id). Blank is standalone
     # or Compose, which use the legacy release-wide key.
     installation_id: str = Field(default="", validation_alias="CURIE_INSTALLATION_ID")
+    connector_proof_key_dir: Path = Field(
+        default=Path("/var/run/curie/connector-proof"),
+        validation_alias="CURIE_CONNECTOR_PROOF_KEY_DIR",
+    )
 
     connector_proof_issuer: str = Field(default="", validation_alias="CURIE_CONNECTOR_PROOF_ISSUER")
 

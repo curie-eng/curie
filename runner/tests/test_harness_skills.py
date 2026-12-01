@@ -4,7 +4,7 @@ The Claude Code CLI ships its own built-in skills (``update-config`` among them,
 which steered #3625's "sign every reply" request away from ``remember``). With
 ``skills`` unset the SDK keeps every one of them in the model's listing. The
 runner therefore always passes ``skills`` as the bundle's own list, and an
-explicit ``setting_sources`` so the SDK does not quietly drop ``local``.
+explicit empty ``setting_sources`` so the CLI loads no settings file (ADR 0298).
 """
 
 import importlib
@@ -21,9 +21,9 @@ import pytest
 from curie_runner import build_options, load_plugins
 from runner_boot_session import initialized_session_sync
 
-# Today's settings loading, kept on purpose. With ``skills`` set and
-# ``setting_sources`` left unset, the SDK fills in ``["user", "project"]``.
-_SETTING_SOURCES = ["user", "project", "local"]
+# No setting source (ADR 0298). With ``skills`` set and ``setting_sources``
+# left unset, the SDK would fill in ``["user", "project"]``.
+_SETTING_SOURCES: list[str] = []
 
 
 def _bundle(root: Path, skills: dict[str, str]) -> str:
@@ -316,7 +316,7 @@ def test_the_local_skill_name_rule_matches_the_sdk(name: str) -> None:
 # --- personal mode keeps the settings loading (#5373, ADR 0268) -------------------------
 #
 # Personal mode changes who authenticates, not what the CLI loads: the same
-# explicit setting sources (ADR 0189), the same bundle skill list and strict MCP
+# empty setting sources (ADR 0298), the same bundle skill list and strict MCP
 # config, and never ``--bare`` (bare mode skips CLAUDE_CODE_OAUTH_TOKEN:
 # https://code.claude.com/docs/en/authentication, "Generate a long-lived token").
 # The reviewer alias resolves from the explicit reviewer model alone.
@@ -366,7 +366,7 @@ def test_personal_options_keep_settings_loading_and_take_the_explicit_reviewer(
         prompt="", options=replace(options, cli_path="claude")
     )._build_command()  # noqa: SLF001 -- the argv the CLI is spawned with
     assert "--bare" not in command
-    assert "--setting-sources=user,project,local" in command
+    assert "--setting-sources=" in command
     assert "--strict-mcp-config" in command
 
 

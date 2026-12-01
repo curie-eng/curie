@@ -19,6 +19,8 @@ from aci_protocol import (
     parse_ndjson,
     parse_ndjson_line,
 )
+from aiohttp import web
+from aiohttp.test_utils import TestServer
 from claude_agent_sdk import (
     AssistantMessage,
     ClaudeAgentOptions,
@@ -1658,6 +1660,43 @@ def test_tracer_provider_accepts_standard_traces_endpoint_without_typed_fallback
 
     assert provider is not None
     provider.shutdown()
+
+
+@pytest.mark.parametrize("signal", ["", "_TRACES"])
+def test_runner_exports_with_its_own_otlp_headers(
+    signal: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    received: list[str | None] = []
+
+    async def collect(request: web.Request) -> web.Response:
+        await request.read()
+        received.append(request.headers.get("Authorization"))
+        return web.Response()
+
+    async def run() -> None:
+        app = web.Application()
+        app.router.add_post("/v1/traces", collect)
+        async with TestServer(app, host="127.0.0.1") as server:
+            monkeypatch.delenv("OTEL_SDK_DISABLED", raising=False)
+            monkeypatch.delenv("OTEL_EXPORTER_OTLP_HEADERS", raising=False)
+            monkeypatch.delenv("OTEL_EXPORTER_OTLP_TRACES_HEADERS", raising=False)
+            monkeypatch.setenv(
+                "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT", str(server.make_url("/v1/traces"))
+            )
+            monkeypatch.setenv("OTEL_EXPORTER_OTLP_TRACES_PROTOCOL", "http/protobuf")
+            monkeypatch.setenv(
+                f"OTEL_EXPORTER_OTLP{signal}_HEADERS", "authorization=Bearer%20collector-example"
+            )
+            provider = build_tracer_provider(OtelConfig(), "session-example")
+            assert provider is not None
+            try:
+                provider.get_tracer(__name__).start_span("runner-export-control").end()
+                assert await anyio.to_thread.run_sync(provider.force_flush, 5_000)
+            finally:
+                await anyio.to_thread.run_sync(provider.shutdown)
+
+    anyio.run(run)
+    assert received == ["Bearer collector-example"]
 
 
 def test_tracer_provider_honors_standard_sdk_disable_switch(

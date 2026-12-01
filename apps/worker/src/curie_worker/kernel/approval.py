@@ -1533,7 +1533,7 @@ def _pause_notice_what(display_summary: str) -> str:
             if key.split()[-1:] and key.split()[-1].lower() in _ID_KEY_WORDS:
                 continue
             value = value.strip()
-            if value:
+            if value and not re.fullmatch(r'"\s*"', value):
                 fields.append((key.strip(), value))
         if not fields:
             return f" to {action}"

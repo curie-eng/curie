@@ -57,6 +57,10 @@ RANDOM_DOCS = {
     ("Job", "acme-curie-upgrade-drain-hold"),
     ("Job", "acme-curie-upgrade-drain-release"),
 }
+CONNECTOR_PROOF_SECRETS = {
+    ("Secret", f"acme-curie-connector-proof-{purpose}")
+    for purpose in ("workload", "approval")
+}
 PLAIN = {"dispatcher": {"slack": {"appToken": "xapp-example", "botToken": "xoxb-example"}}}
 
 count = 0
@@ -154,6 +158,12 @@ def same_objects(label, left, right, ignore=(), *, is_upgrade):
                 f"{label}: {key} carries a different set of keys"
             )
             continue
+        if key in CONNECTOR_PROOF_SECRETS:
+            for document in (a[key], b[key]):
+                assert set(document["data"]) == {"keyset.json"}, (
+                    f"{label}: {key} carries a different set of signing key entries"
+                )
+                document["data"]["keyset.json"] = "<generated>"
         if key == ("Job", "acme-curie-schema-migrate"):
             # Validate the real identity resolution against the managed Secret
             # and persisted lookup fixture, then compare the complete Job.

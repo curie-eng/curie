@@ -13,6 +13,7 @@ members = [
     "curie-api",
     "curie-channel-gateway",
     "curie-channel-protocol",
+    "curie-connector-auth",
     "curie-discord-adapter",
     "curie-dispatcher",
     "curie-doclint",
@@ -802,6 +803,7 @@ dependencies = [
     { name = "boto3-stubs", extra = ["s3"] },
     { name = "curie-channel-gateway" },
     { name = "curie-channel-protocol" },
+    { name = "curie-connector-auth" },
     { name = "curie-internal" },
     { name = "curie-protected-hooks" },
     { name = "curie-telemetry" },
@@ -831,6 +833,7 @@ requires-dist = [
     { name = "boto3-stubs", extras = ["s3"], specifier = ">=1.43.57" },
     { name = "curie-channel-gateway", editable = "packages/channel-gateway" },
     { name = "curie-channel-protocol", editable = "packages/channel-protocol" },
+    { name = "curie-connector-auth", editable = "packages/connector-auth" },
     { name = "curie-internal", editable = "packages/curie-internal" },
     { name = "curie-protected-hooks", editable = "packages/protected-hooks" },
     { name = "curie-telemetry", editable = "packages/telemetry" },
@@ -894,6 +897,21 @@ dependencies = [
 
 [package.metadata]
 requires-dist = [{ name = "pydantic", specifier = ">=2.9" }]
+
+[[package]]
+name = "curie-connector-auth"
+version = "0.0.0"
+source = { editable = "packages/connector-auth" }
+dependencies = [
+    { name = "cryptography" },
+    { name = "rfc8785" },
+]
+
+[package.metadata]
+requires-dist = [
+    { name = "cryptography", specifier = ">=44" },
+    { name = "rfc8785", specifier = ">=0.1.4,<0.2" },
+]
 
 [[package]]
 name = "curie-discord-adapter"

@@ -114,17 +114,21 @@ def platform_credential_names(source: Mapping[str, str]) -> frozenset[str]:
 
     Token name components cover runner, state, memory, history, progress, and
     caller tokens, including indexed names. The upload credential file path
-    stays available to bundle clients. Model credential variables and
-    any name ``CURIE_MODEL_ENV_KEY`` points at are included too.
+    stays available to bundle clients. Collector headers and connector tool
+    grants stay with the runner's exporter and relay.
     """
 
-    names = set(model_credential_names(source))
+    names = set(model_credential_names(source)) | {"CURIE_CONNECTOR_TOOL_GRANT"}
     names.update(
         key
         for key in source
         if key.startswith("CURIE_")
         and _PLATFORM_TOKEN_NAME.search(key)
         and key != UPLOAD_TOKENS_FILE_ENV
+    )
+    names.update(
+        key for key in source
+        if key.startswith("OTEL_EXPORTER_OTLP_") and key.endswith("_HEADERS")
     )
     return frozenset(names)
 
@@ -211,8 +215,9 @@ def cli_parent_env(source: Mapping[str, str]) -> dict[str, str]:
     """Env to install for the moment the CLI is spawned.
 
     Same as the shell env, plus model SDK variables that were already set, plus
-    the mandatory isolated shell launcher. ``BASH_ENV`` remains defense for
-    native nested Bash commands. ``LD_PRELOAD`` loads the
+    the mandatory isolated shell launcher. Curie exports platform telemetry in
+    the runner. Claude Code telemetry is a separate opt-in exporter.
+    ``BASH_ENV`` remains defense for native nested Bash commands. ``LD_PRELOAD`` loads the
     constructor library because exec clears the environ lock. Callers restore
     the previous process env after spawn. The CLI copies this mapping at start.
     """

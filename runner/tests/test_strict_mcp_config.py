@@ -272,21 +272,55 @@ def test_ambient_workspace_mcp_json_does_not_load_but_the_bundle_server_does(
     assert [tool["name"] for tool in own["tools"]] == ["ping"]
 
 
+def _with_project_source(options: Any, *, strict: bool) -> Any:
+    """The runner's options with the CLI's ``project`` setting source turned back on.
+
+    The runner passes no setting source (ADR 0298), which by itself keeps a
+    workspace ``.mcp.json`` from loading. The controls below turn the source
+    on so that strict mode is the only thing left between the session and the
+    ambient server.
+    """
+
+    return dataclasses.replace(options, setting_sources=["project"], strict_mcp_config=strict)
+
+
 @pytest.mark.skipif(not _CLI_AVAILABLE, reason="requires the Claude Code CLI the SDK spawns")
 def test_negative_control_without_strict_the_workspace_server_loads(
     tmp_path: Path, isolated_home: Path
 ) -> None:
     # Proves the fixture above is capable of failing: the same workspace, with
-    # only strict mode turned back off, registers the ambient server.
+    # the project source on and strict mode off, registers the ambient server.
     plugin_dir, workspace = _session_under_test(tmp_path)
-    options = dataclasses.replace(
-        _options(plugins=load_plugins(str(plugin_dir)), cwd=str(workspace)),
-        strict_mcp_config=False,
+    options = _with_project_source(
+        _options(plugins=load_plugins(str(plugin_dir)), cwd=str(workspace)), strict=False
     )
 
     names = {s["name"] for s in anyio.run(_registered, options)}
 
     assert "ambient" in names, names
+
+
+@pytest.mark.skipif(not _CLI_AVAILABLE, reason="requires the Claude Code CLI the SDK spawns")
+def test_strict_mode_alone_keeps_the_workspace_server_out(
+    tmp_path: Path, isolated_home: Path
+) -> None:
+    # The other half of the control: with the project source still on, strict
+    # mode by itself drops the ambient server. Strict mode stays a guard of
+    # its own and does not lean on the empty setting sources list.
+    plugin_dir, workspace = _session_under_test(tmp_path)
+    options = _with_project_source(
+        _options(
+            plugins=load_plugins(str(plugin_dir)),
+            mcp_servers=bundle_mcp_servers(str(plugin_dir)),
+            cwd=str(workspace),
+        ),
+        strict=True,
+    )
+
+    by_name = {s["name"]: s for s in anyio.run(_registered, options)}
+
+    assert "ambient" not in by_name, by_name
+    assert by_name["plugin:probe-bundle:own"]["status"] == "connected", by_name
 
 
 @pytest.mark.skipif(not _CLI_AVAILABLE, reason="requires the Claude Code CLI the SDK spawns")

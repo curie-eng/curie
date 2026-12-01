@@ -5,6 +5,7 @@ description = "Curie API server (FastAPI): agents/versions/deployments CRUD, aut
 requires-python = ">=3.13"
 dependencies = [
     "curie-internal",
+    "curie-connector-auth",
     "fastapi>=0.139.2",
     "uvicorn[standard]>=0.51.0",
     "sqlalchemy[asyncio]>=2.0",
