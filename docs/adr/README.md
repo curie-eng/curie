@@ -312,5 +312,5 @@ read verbatim from its `Status:` line. **Do not hand-edit it.** Run
 | 0294 | [Selected Slack receivers can trust app attribution per installation](0294-selected-slack-receivers-can-trust-app-attribution-per-installation.md) | Accepted |
 | 0295 | [Selected Slack app attribution does not require a posting bot user](0295-selected-slack-app-attribution-does-not-require-a-posting-bot-user.md) | Accepted |
 | 0296 | [A halted permission pause answers with the blocked call's own response](0296-a-halted-permission-pause-answers-with-the-blocked-calls-own-response.md) | Accepted |
-| 0297 | [Connectors verify the caller and the human decision](0297-connectors-verify-the-caller-and-the-human-decision.md) | Draft |
+| 0297 | [Connectors verify the caller and the human decision](0297-connectors-verify-the-caller-and-the-human-decision.md) | Accepted |
 <!-- END GENERATED: adr-index -->

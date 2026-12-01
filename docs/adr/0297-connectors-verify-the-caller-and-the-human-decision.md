@@ -2,7 +2,9 @@
 
 Date: 2026-12-01
 
-Status: Draft
+Status: Accepted
+
+The maintainer explicitly approved acceptance on 2026-12-01, with implementation following in runs 1 to 6, beginning with `packages/connector-auth` and the connector key router in `apps/api`.
 
 Amends [ADR 0271](0271-per-request-approver-sets-and-separation-of-duties.md) decisions 1, 2, 3, 4, 5 and 7 for proof-required calls. The amendment introduces a provenance-only signer and route binding, seals source and decision facts, preserves the explicit-users resolution path and delivers a signed receipt to the connector.
 
