@@ -1097,10 +1097,44 @@ jobs:
             dist/compose.release.yaml.spdx.json
           if-no-files-found: error
 
+  connector-wheel:
+    name: Build the connector verifier wheel
+    needs: [authorize-release]
+    if: startsWith(github.ref, 'refs/tags/v') && needs.authorize-release.result == 'success'
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        with:
+          python-version: "3.13"
+      - name: Build the versioned connector wheel
+        id: wheel
+        run: |
+          wheel="$(python3 release/build_connector_wheel.py --version "${GITHUB_REF_NAME#v}" --dist dist)"
+          echo "filename=$wheel" >> "$GITHUB_OUTPUT"
+      - name: Generate the connector wheel SBOM
+        uses: anchore/sbom-action@dfcb83b97731532d72be422cbc51ee64adb6fd56 # v0.24.4
+        with:
+          file: dist/${{ steps.wheel.outputs.filename }}
+          format: spdx-json
+          output-file: dist/${{ steps.wheel.outputs.filename }}.spdx.json
+          upload-artifact: false
+          upload-release-assets: false
+      - name: Upload connector wheel artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: release-asset-connector-wheel
+          path: |
+            dist/${{ steps.wheel.outputs.filename }}
+            dist/${{ steps.wheel.outputs.filename }}.spdx.json
+          if-no-files-found: error
+
   release:
     name: Attach binaries to the GitHub Release
     if: startsWith(github.ref, 'refs/tags/v') && needs.release-kind-tier.result == 'success'
-    needs: [release-kind-tier, merge, cli-binaries, chart, worker-local-merge, dark-factory-runner-merge]
+    needs: [release-kind-tier, merge, cli-binaries, chart, connector-wheel, worker-local-merge, dark-factory-runner-merge]
     runs-on: ubuntu-24.04
     permissions:
       contents: write
