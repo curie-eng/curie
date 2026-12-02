@@ -135,6 +135,13 @@ AGENT_SELECTOR_REQUIRES_REQUESTER_IDENTITY_CHECK = (
     "connector_requester_identity OR NOT COALESCE(jsonb_path_exists(approval_routes, "
     "'strict $.* ? (@.type() == \"object\" && exists(@.approver_ticket))', '{}', true), false)"
 )
+# ADR 0297: the same holds for a ``source_ticket_signer`` key. Migration 0201
+# carries a frozen copy.
+AGENT_SIGNER_REQUIRES_REQUESTER_IDENTITY_CHECK = (
+    "connector_requester_identity OR NOT COALESCE(jsonb_path_exists(approval_routes, "
+    "'strict $.* ? (@.type() == \"object\" && exists(@.source_ticket_signer))', '{}', true), "
+    "false)"
+)
 
 
 class Agent(Base):
@@ -173,6 +180,10 @@ class Agent(Base):
         CheckConstraint(
             AGENT_SELECTOR_REQUIRES_REQUESTER_IDENTITY_CHECK,
             name="agents_approver_ticket_requires_requester_identity_ck",
+        ),
+        CheckConstraint(
+            AGENT_SIGNER_REQUIRES_REQUESTER_IDENTITY_CHECK,
+            name="agents_source_ticket_signer_requires_requester_identity_ck",
         ),
         CheckConstraint(
             "factory_slack_channel IS NULL OR factory_slack_channel ~ '^[CG][A-Z0-9]{6,}$'",
@@ -605,8 +616,10 @@ class ThreadWorkspace(Base):
 # snapshotted revision. Migration 0201 carries a frozen copy.
 APPROVAL_SOURCE_ACK_CHECK = (
     "(source_provenance IS NULL OR status <> 'approved' "
-    "OR (source_provenance ->> 'ai_transcribed') = 'false' "
-    "OR (proof_source_ack ->> 'source_revision') = (source_provenance ->> 'source_revision')"
+    "OR (source_provenance -> 'ai_transcribed') = 'false'::jsonb "
+    "OR (jsonb_typeof(proof_source_ack -> 'source_revision') = 'string' "
+    "AND length(proof_source_ack ->> 'source_revision') > 0 "
+    "AND (proof_source_ack ->> 'source_revision') = (source_provenance ->> 'source_revision'))"
     ") IS TRUE"
 )
 APPROVAL_SELECTION_MODE_CHECK = "selection_mode IN ('ordinary', 'dynamic')"

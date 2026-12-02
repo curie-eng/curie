@@ -1080,9 +1080,10 @@ async def answer_listed_http_approval(
         saved = verified_capsule(runtime, row)
         if saved is None or row.purpose != "session":
             _refuse(403, "identity_policy")
-        _source_ack(row, decision, source_revision, source_revision_sha256)
         snapshot = approval_record_digest(row)
         captured_actor = await _listed_actor(reader, row, saved, principal)
+        # After the listed actor is established, never before it.
+        _source_ack(row, decision, source_revision, source_revision_sha256)
 
     original = original_approval_invocation(saved)
     assert row.proof_request is not None
@@ -1245,9 +1246,9 @@ async def _answer(
             saved = verified_capsule(runtime, row)
             if saved is None or saved.status != "pending" or row.purpose != "session":
                 _refuse(403, "unsupported_approval")
-            _source_ack(
-                row, answer.decision, answer.source_revision, answer.source_revision_sha256,
-            )
+            # ADR 0297: the acknowledgement is judged only in the writer phase,
+            # after the actor is authenticated and authorized, so a caller who
+            # may not answer learns nothing about the row's revision.
             route_binding = await approvals_crud.get_approval_route_binding(session, row)
             # Detached while fully loaded, so a rollback of this reader cannot
             # expire it: the capture refusal audit below reads it exactly as the

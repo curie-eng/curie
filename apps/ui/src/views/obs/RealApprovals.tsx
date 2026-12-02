@@ -458,6 +458,7 @@ export function RealApprovals() {
 
       {open ? (
         <ApprovalDetail
+          key={open.id}
           approval={open}
           session={session}
           onClose={() => setOpenId(null)}

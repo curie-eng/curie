@@ -952,10 +952,17 @@ impl crate::ui::CliOutput for ApprovalsOutput {
                             ),
                             None => format!("members of {card} (routeless default)"),
                         };
+                        // ADR 0297: a flagged approval names the signed revision the
+                        // resolver must confirm with --source-revision.
+                        let source = r
+                            .source_revision
+                            .as_deref()
+                            .map(|rev| format!(", source revision: {rev}"))
+                            .unwrap_or_default();
                         ui.kv(
                             &r.id,
                             &format!(
-                                "{}: {} [action: {tool}, route: {route}, channel: {card}, current route approvers: {approvers}, by: {}]",
+                                "{}: {} [action: {tool}, route: {route}, channel: {card}, current route approvers: {approvers}, by: {}{source}]",
                                 display, r.conversation_id, r.author
                             ),
                         );

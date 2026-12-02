@@ -609,3 +609,61 @@ fn local_resolve_sends_an_explicit_source_revision_only_when_given() {
         assert_eq!(body, expected, "flags {extra:?}");
     }
 }
+
+/// ADR 0297: the human pending list names a flagged approval's signed source
+/// revision, so the operator knows the exact value `--source-revision` must
+/// carry, and says nothing about it for an unflagged approval.
+#[test]
+fn human_list_names_the_source_revision_of_a_flagged_approval() {
+    const AGENT: &str = "11111111-1111-1111-1111-111111111111";
+    const PLAIN: &str = "33333333-3333-3333-3333-333333333333";
+    let server = serve(|request| match request.path.split('?').next().unwrap() {
+        "/agents" => Response::json(
+            200,
+            &format!(
+                r#"[{{"id":"{AGENT}","name":"weather","channels":[],"approval_required_tools":[],"approval_routes":{{"ops":{{"resolution":{{"kind":"slack","address":"C0EXAMPLE1"}},"approvers":{{"users":["U0EXAMPLE1"]}}}}}},"memory":false}}]"#
+            ),
+        ),
+        "/approvals" => Response::json(
+            200,
+            &format!(
+                r#"[
+                  {{"id":"{APPROVAL_ID}","author":"U0REQUEST","route":"ops","gate_kind":"policy","granted_tool":"Bash","status":"pending","conversation_id":"thread-1","summary":"post entry","expires_at":null,"resolved_by":null,"card_channel":"C0EXAMPLE1","source_revision":"doc-rev-7f3a91c2"}},
+                  {{"id":"{PLAIN}","author":"U0REQUEST","route":"ops","gate_kind":"policy","granted_tool":"Bash","status":"pending","conversation_id":"thread-2","summary":"check status","expires_at":null,"resolved_by":null,"card_channel":"C0EXAMPLE1"}}
+                ]"#
+            ),
+        ),
+        other => panic!("unexpected request: {other}"),
+    });
+    let output = Command::new(bin())
+        .args([
+            "local",
+            "approvals",
+            "weather",
+            "--list",
+            "--api-url",
+            &server.base_url,
+            "--api-key",
+            TEST_API_KEY,
+        ])
+        .env_remove("CURIE_API_URL")
+        .env_remove("CURIE_API_KEY")
+        .env("NO_COLOR", "1")
+        .output()
+        .expect("run curie local approvals --list");
+    assert!(output.status.success(), "{}", text(&output));
+    let stdout = String::from_utf8(output.stdout).expect("UTF-8 output");
+    let flagged = stdout
+        .lines()
+        .find(|line| line.contains(APPROVAL_ID))
+        .unwrap_or_else(|| panic!("flagged row listed: {stdout}"));
+    assert!(
+        flagged.contains("source revision: doc-rev-7f3a91c2"),
+        "{flagged}"
+    );
+    let plain = stdout
+        .lines()
+        .find(|line| line.contains(PLAIN))
+        .unwrap_or_else(|| panic!("plain row listed: {stdout}"));
+    assert!(!plain.contains("source revision"), "{plain}");
+}

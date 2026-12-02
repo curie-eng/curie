@@ -17,15 +17,27 @@ import httpx
 import pytest
 import redis
 from curie_channel_gateway.slack.approval_actions import (
+    APPROVE_NOTE_ACTION_ID,
     SOURCE_ACK_ACTION_ID,
     SOURCE_ACK_BLOCK_ID,
     SOURCE_ACK_LABEL,
+    ResolveOutcome,
     checked_source_ack,
     source_ack_value,
 )
 from curie_channel_gateway.slack.blocks import approval_card
 from curie_channel_gateway.slack.config import DispatcherConfig
+from slack_bolt.adapter.socket_mode import SocketModeHandler
 
+from .conftest import FakeSocketClient, ScriptedResolver
+from .test_approval_note_dialog import (
+    APPROVAL_ID,
+    CARD_CHANNEL,
+    _build,
+    _drain,
+    _note_click,
+    _note_submit,
+)
 from .test_http_receiver import BASE, HttpRig, api
 from .test_http_receiver_answers import _click, _handle, _proof, _resolved
 from .test_http_receiver_dispatch import APPROVAL, _selected
@@ -54,7 +66,9 @@ def _ack_blocks(blocks: list[dict[str, Any]]) -> list[dict[str, Any]]:
 
 def test_a_flagged_card_shows_the_revision_and_an_unchecked_control() -> None:
     _, blocks = approval_card(
-        approval_id=APPROVAL, summary="Post the entry", requested_by="U0EXAMPLE",
+        approval_id=APPROVAL,
+        summary="Post the entry",
+        requested_by="U0EXAMPLE",
         source_revision=REVISION,
     )
     texts = [block["text"]["text"] for block in blocks if block.get("type") == "section"]
@@ -73,7 +87,9 @@ def test_a_flagged_card_shows_the_revision_and_an_unchecked_control() -> None:
 
 def test_an_unflagged_card_carries_no_source_control() -> None:
     _, blocks = approval_card(
-        approval_id=APPROVAL, summary="Post the entry", requested_by="U0EXAMPLE",
+        approval_id=APPROVAL,
+        summary="Post the entry",
+        requested_by="U0EXAMPLE",
     )
     assert _ack_blocks(blocks) == []
     assert not any("Source revision" in json.dumps(block) for block in blocks)
@@ -93,7 +109,8 @@ def test_an_unflagged_card_carries_no_source_control() -> None:
     ],
 )
 def test_only_a_well_formed_checked_option_acknowledges(
-    body: dict[str, Any], expected: str | None,
+    body: dict[str, Any],
+    expected: str | None,
 ) -> None:
     assert checked_source_ack(body) == expected
 
@@ -117,7 +134,8 @@ def _submitted(config: DispatcherConfig, redis_client: redis.Redis, request: Any
 
 
 def test_an_unchecked_approve_click_submits_no_acknowledgement(
-    config: DispatcherConfig, redis_client: redis.Redis,
+    config: DispatcherConfig,
+    redis_client: redis.Redis,
 ) -> None:
     request = _click("env-unchecked")
     request.payload["state"] = _state()
@@ -125,10 +143,43 @@ def test_an_unchecked_approve_click_submits_no_acknowledgement(
 
 
 def test_a_checked_approve_click_submits_the_revision_digest(
-    config: DispatcherConfig, redis_client: redis.Redis,
+    config: DispatcherConfig,
+    redis_client: redis.Redis,
 ) -> None:
     request = _click("env-checked")
     request.payload["state"] = _state(f"sha256:{DIGEST}")
     assert _submitted(config, redis_client, request) == {
-        "decision": "approved", "source_revision_sha256": DIGEST,
+        "decision": "approved",
+        "source_revision_sha256": DIGEST,
     }
+
+
+@pytest.mark.parametrize(("checked", "expected"), [(False, None), (True, DIGEST)])
+def test_the_note_dialog_carries_the_click_acknowledgement_to_the_submission(
+    config: DispatcherConfig,
+    redis_client: redis.Redis,
+    checked: bool,
+    expected: str | None,
+) -> None:
+    resolver = ScriptedResolver(
+        ResolveOutcome(status_code=200, resolved_by="U_MANAGER", decision="approved")
+    )
+    app, web_client = _build(config, redis_client, resolver)
+    handler = SocketModeHandler(app, app_token="xapp-test")
+    click = _note_click("env-note-open", action_id=APPROVE_NOTE_ACTION_ID)
+    click.payload["state"] = _state(f"sha256:{DIGEST}") if checked else _state()
+    handler.handle(FakeSocketClient(), click)
+    _drain(app)
+    assert resolver.calls == []
+    meta = json.loads(web_client.views_open.call_args.kwargs["view"]["private_metadata"])
+    assert meta.get("source_revision_sha256") == expected
+
+    app, _ = _build(config, redis_client, resolver)
+    handler = SocketModeHandler(app, app_token="xapp-test")
+    submit = _note_submit("env-note-submit", note=None)
+    submit.payload["view"]["private_metadata"] = json.dumps(meta)
+    handler.handle(FakeSocketClient(), submit)
+    _drain(app)
+    (call,) = resolver.calls
+    assert (call["approval_id"], call["actor_channel"]) == (APPROVAL_ID, CARD_CHANNEL)
+    assert call.get("source_revision_sha256") == expected

@@ -14,6 +14,7 @@ Revises: 0200
 
 from collections.abc import Sequence
 
+import sqlalchemy as sa
 from alembic import op
 
 revision: str = "0201"
@@ -24,10 +25,22 @@ depends_on: str | Sequence[str] | None = None
 # Frozen copy of ``models.APPROVAL_SOURCE_ACK_CHECK``.
 _SOURCE_ACK_CHECK = (
     "(source_provenance IS NULL OR status <> 'approved' "
-    "OR (source_provenance ->> 'ai_transcribed') = 'false' "
-    "OR (proof_source_ack ->> 'source_revision') = (source_provenance ->> 'source_revision')"
+    "OR (source_provenance -> 'ai_transcribed') = 'false'::jsonb "
+    "OR (jsonb_typeof(proof_source_ack -> 'source_revision') = 'string' "
+    "AND length(proof_source_ack ->> 'source_revision') > 0 "
+    "AND (proof_source_ack ->> 'source_revision') = (source_provenance ->> 'source_revision'))"
     ") IS TRUE"
 )
+
+# Frozen copy of ``models.AGENT_SIGNER_REQUIRES_REQUESTER_IDENTITY_CHECK``: a route
+# map carrying a ``source_ticket_signer`` key, even a malformed one, keeps the
+# requester flag on for every writer, as 0153 does for ``approver_ticket``.
+_HAS_SIGNER = (
+    "COALESCE(jsonb_path_exists(approval_routes, "
+    "'strict $.* ? (@.type() == \"object\" && exists(@.source_ticket_signer))', '{}', true), "
+    "false)"
+)
+_SIGNER_FLAG_CHECK = f"connector_requester_identity OR NOT {_HAS_SIGNER}"
 
 # 0153's ``enforce_approver_ticket_route_lock`` extended to a source signer route.
 _ROUTE_LOCK_FUNCTION = """
@@ -57,8 +70,16 @@ BEGIN
             CONTINUE WHEN jsonb_typeof(entry.value) IS DISTINCT FROM 'object'
                 OR ((entry.value -> 'approver_ticket') IS NULL
                     AND (entry.value -> 'source_ticket_signer') IS NULL);
-            -- A route holding both keys keeps the selector rules, which no
-            -- source provenance row satisfies: it fails closed.
+            -- The two registrations are mutually exclusive: a route holding
+            -- both is invalid state and refuses every creation for the agent.
+            IF (entry.value -> 'approver_ticket') IS NOT NULL
+               AND (entry.value -> 'source_ticket_signer') IS NOT NULL THEN
+                CONTINUE WHEN NOT created;
+                RAISE EXCEPTION USING
+                    ERRCODE = '23514',
+                    MESSAGE = 'approver_ticket_state_invalid: a stored route of this agent '
+                        || 'registers both an approver_ticket and a source_ticket_signer';
+            END IF;
             signer := (entry.value -> 'approver_ticket') IS NULL;
             registration := COALESCE(
                 entry.value -> 'approver_ticket', entry.value -> 'source_ticket_signer'
@@ -211,11 +232,39 @@ def upgrade() -> None:
         "CREATE UNIQUE INDEX approvals_source_nonce_key ON curie.approvals "
         "(agent_id, (source_provenance ->> 'nonce')) WHERE source_provenance IS NOT NULL"
     )
+    op.execute(
+        "ALTER TABLE curie.agents ADD CONSTRAINT "
+        "agents_source_ticket_signer_requires_requester_identity_ck CHECK "
+        f"({_SIGNER_FLAG_CHECK})"
+    )
     op.execute(_ROUTE_LOCK_FUNCTION)
 
 
 def downgrade() -> None:
+    bind = op.get_bind()
     op.execute("SET LOCAL lock_timeout = '15s'")
+    # As in 0153: hold both tables so no flagged row or signer registration is
+    # written between the count and the drop.
+    op.execute("LOCK TABLE curie.agents, curie.approvals IN ACCESS EXCLUSIVE MODE")
+    flagged = bind.execute(
+        sa.text("SELECT count(*) FROM curie.approvals WHERE source_provenance IS NOT NULL")
+    ).scalar_one()
+    registered = bind.execute(
+        sa.text(f"SELECT count(*) FROM curie.agents WHERE {_HAS_SIGNER}")  # noqa: S608
+    ).scalar_one()
+    if flagged or registered:
+        raise RuntimeError(
+            f"refusing to downgrade below revision 0201: {flagged} approval(s) with source "
+            f"provenance and {registered} agent(s) with a source_ticket_signer registration "
+            "exist. The downgrade would drop each row's snapshotted revision and spent "
+            "ticket nonce, so a flagged row could be approved without its acknowledgement "
+            "and its ticket used again, and no older release enforces a signer "
+            "registration. Roll the application forward instead."
+        )
+    op.execute(
+        "ALTER TABLE curie.agents DROP CONSTRAINT "
+        "agents_source_ticket_signer_requires_requester_identity_ck"
+    )
     op.execute(_ROUTE_LOCK_FUNCTION_0153)
     op.execute("DROP INDEX curie.approvals_source_nonce_key")
     op.execute(

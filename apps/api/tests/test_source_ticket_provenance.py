@@ -10,7 +10,9 @@ neighbor. Keys, people and revisions are synthetic.
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
+import importlib.util
 import json
 import uuid
 from types import SimpleNamespace
@@ -20,6 +22,7 @@ import pytest
 from approval_answer_support import (
     NATIVE_A,
     NATIVE_B,
+    NATIVE_OUTSIDER,
     _turn,
     actions,
     answer_headers,
@@ -59,8 +62,9 @@ from curie_internal.approver_ticket import (
 from pydantic import ValidationError
 from sqlalchemy.exc import IntegrityError
 
-from apps.api.tests._migration_support import sql_rows
+from apps.api.tests._migration_support import ALEMBIC_DIR, sql_rows
 from apps.api.tests.test_http_approval_creation import rows
+from apps.api.tests.test_http_approval_legacy_writers import operator_headers
 
 REVISION = "doc-rev-7f3a91c2"
 ARGS: dict[str, Any] = {"account": "acct-example-1", "change": {"role": "reader"}, "count": 2}
@@ -540,3 +544,136 @@ def test_the_database_refuses_an_unacknowledged_flagged_approval(
             {"id": row["id"]},
         )
     still_pending(row["id"])
+
+
+def test_the_ack_check_needs_a_boolean_flag_and_a_nonempty_string_revision(
+    selection_case: SimpleNamespace,
+) -> None:
+    case = selection_case
+    register_source(case)
+    row = created(case)
+    for statement in (
+        "UPDATE curie.approvals SET status = 'approved', "
+        'proof_source_ack = \'{"source_revision": ""}\'::jsonb WHERE id = :id',
+        "UPDATE curie.approvals SET status = 'approved', "
+        "source_provenance = jsonb_set(source_provenance, '{ai_transcribed}', '\"false\"') "
+        "WHERE id = :id",
+    ):
+        with pytest.raises(IntegrityError):
+            sql_rows(statement, {"id": row["id"]})
+        still_pending(row["id"])
+
+
+def test_the_database_keeps_the_requester_flag_on_while_a_signer_is_registered(
+    selection_case: SimpleNamespace,
+) -> None:
+    case = selection_case
+    register_source(case)
+    with pytest.raises(IntegrityError):
+        sql_rows(
+            "UPDATE curie.agents SET connector_requester_identity = false WHERE id = :id",
+            {"id": case.scope["agent"]},
+        )
+    assert sql_rows(
+        "SELECT connector_requester_identity FROM curie.agents WHERE id = :id",
+        {"id": case.scope["agent"]},
+    ) == [(True,)]
+
+
+def test_a_route_holding_both_registrations_refuses_creation(
+    selection_case: SimpleNamespace,
+) -> None:
+    case = selection_case
+    register_source(case)
+    sql_rows(
+        "UPDATE curie.agents SET approval_routes = jsonb_set(approval_routes, "
+        "ARRAY[:route, 'approver_ticket'], CAST(:ticket AS jsonb)) WHERE id = :id",
+        {
+            "id": case.scope["agent"],
+            "route": ROUTE,
+            "ticket": json.dumps(registration(case.key, case.scope["role_version"])),
+        },
+    )
+    request = source_request(case, {})
+    response = create(case.client, request)
+    exactly(response, 409, "approver_ticket_state_invalid")
+    assert rows(request["approval"]["dedupe_key"]) == []
+
+
+def _downgrade_0201() -> None:
+    """Run revision 0201's downgrade in a transaction that is always rolled back."""
+    from alembic.operations import Operations
+    from alembic.runtime.migration import MigrationContext
+    from curie_api.config import get_settings
+    from sqlalchemy.engine import Connection
+    from sqlalchemy.ext.asyncio import create_async_engine
+
+    path = next((ALEMBIC_DIR / "versions").glob("0201_*.py"))
+    spec = importlib.util.spec_from_file_location("revision_0201", path)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+
+    def run(conn: Connection) -> None:
+        with Operations.context(MigrationContext.configure(conn)):
+            module.downgrade()
+
+    async def go() -> None:
+        engine = create_async_engine(get_settings().database_url)
+        try:
+            async with engine.connect() as conn:
+                transaction = await conn.begin()
+                try:
+                    await conn.run_sync(run)
+                finally:
+                    await transaction.rollback()
+        finally:
+            await engine.dispose()
+
+    asyncio.run(go())
+
+
+def test_the_downgrade_refuses_while_source_provenance_exists(
+    selection_case: SimpleNamespace,
+) -> None:
+    case = selection_case
+    register_source(case)
+    row = created(case)
+    with pytest.raises(RuntimeError, match="refusing to downgrade below revision 0201"):
+        _downgrade_0201()
+    assert approval_row(row["id"])["source_provenance"]["source_revision"] == REVISION
+
+
+def test_a_caller_who_may_not_answer_learns_nothing_about_the_revision(
+    selection_case: SimpleNamespace,
+) -> None:
+    """Authorization is judged before the acknowledgement, for a chat and an operator."""
+    case = selection_case
+    register_source(case)
+    row = created(case)
+    wrong = {"decision": "approved", "source_revision_sha256": "0" * 64}
+    for body in ({"decision": "approved"}, wrong):
+        outsider = answer(case, row, NATIVE_OUTSIDER, body)
+        assert outsider.status_code == 403, outsider.text
+        assert outsider.json() != {"detail": "source_ack_required"}
+    operator = case.client.post(
+        f"/approvals/{row['id']}/resolve",
+        json={"decision": "approved"},
+        headers=operator_headers(),
+    )
+    assert operator.status_code == 403, operator.text
+    assert operator.json() != {"detail": "source_ack_required"}
+    still_pending(row["id"])
+
+
+def test_a_spent_source_ticket_cannot_create_a_second_approval(
+    selection_case: SimpleNamespace,
+) -> None:
+    case = selection_case
+    register_source(case)
+    first = source_request(case, {})
+    assert create(case.client, first).status_code == 201
+    second = source_request(case, {})
+    second["approval"]["granted_arguments"] = first["approval"]["granted_arguments"]
+    exactly(create(case.client, second), 409, "approval_ticket_replayed")
+    assert rows(second["approval"]["dedupe_key"]) == []
