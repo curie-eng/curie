@@ -1,6 +1,24 @@
 {
   "schema_version": "v1",
   "metrics": {
+    "curie.factory.intake.label_pass.age_seconds": {
+      "type": "gauge",
+      "unit": "s",
+      "description": "Age of the last clean repository label pass.",
+      "monotonic": false,
+      "attributes": {
+        "repository": {
+          "kind": "bounded",
+          "ceiling": 20,
+          "reserved": [
+            "other"
+          ],
+          "overflow": "other",
+          "pattern": "^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$"
+        }
+      },
+      "cardinality_bound": 21
+    },
     "curie.factory.intake.notice.oldest_owed_age_seconds": {
       "type": "gauge",
       "unit": "s",
@@ -1356,6 +1374,9 @@
           "/agents/{agent_id}/budget",
           "/agents/{agent_id}/channels",
           "/agents/{agent_id}/channels/callers",
+          "/agents/{agent_id}/connectors",
+          "/agents/{agent_id}/connectors/{connector}",
+          "/agents/{agent_id}/connectors/{connector}/proxy-key",
           "/agents/{agent_id}/cost",
           "/agents/{agent_id}/hook-secret",
           "/agents/{agent_id}/kill",
@@ -1575,6 +1596,7 @@
           "/v1/work-item-progress/{request_id}/verification",
           "/v1/turn-progress/{progress_id}",
           "/v1/factory/cards/{token}.svg",
+          "/v1/connector-proofs/exchange",
           "/forges/credentials/health",
           "/factory/facts",
           "/remediation-nominations",
@@ -1617,7 +1639,7 @@
           "5xx"
         ]
       },
-      "cardinality_bound": 10360
+      "cardinality_bound": 10520
     },
     "curie.http.server.request.duration": {
       "type": "histogram",
@@ -1649,6 +1671,9 @@
           "/agents/{agent_id}/budget",
           "/agents/{agent_id}/channels",
           "/agents/{agent_id}/channels/callers",
+          "/agents/{agent_id}/connectors",
+          "/agents/{agent_id}/connectors/{connector}",
+          "/agents/{agent_id}/connectors/{connector}/proxy-key",
           "/agents/{agent_id}/cost",
           "/agents/{agent_id}/hook-secret",
           "/agents/{agent_id}/kill",
@@ -1868,6 +1893,7 @@
           "/v1/work-item-progress/{request_id}/verification",
           "/v1/turn-progress/{progress_id}",
           "/v1/factory/cards/{token}.svg",
+          "/v1/connector-proofs/exchange",
           "/forges/credentials/health",
           "/factory/facts",
           "/remediation-nominations",
@@ -1910,7 +1936,7 @@
           "5xx"
         ]
       },
-      "cardinality_bound": 10360
+      "cardinality_bound": 10520
     },
     "curie.http.server.active": {
       "type": "up_down_counter",
@@ -1942,6 +1968,9 @@
           "/agents/{agent_id}/budget",
           "/agents/{agent_id}/channels",
           "/agents/{agent_id}/channels/callers",
+          "/agents/{agent_id}/connectors",
+          "/agents/{agent_id}/connectors/{connector}",
+          "/agents/{agent_id}/connectors/{connector}/proxy-key",
           "/agents/{agent_id}/cost",
           "/agents/{agent_id}/hook-secret",
           "/agents/{agent_id}/kill",
@@ -2161,6 +2190,7 @@
           "/v1/work-item-progress/{request_id}/verification",
           "/v1/turn-progress/{progress_id}",
           "/v1/factory/cards/{token}.svg",
+          "/v1/connector-proofs/exchange",
           "/forges/credentials/health",
           "/factory/facts",
           "/remediation-nominations",
@@ -2196,7 +2226,7 @@
           "OTHER"
         ]
       },
-      "cardinality_bound": 2072
+      "cardinality_bound": 2104
     },
     "curie.background.loop": {
       "type": "counter",
@@ -2644,24 +2674,6 @@
         ]
       },
       "cardinality_bound": 18
-    },
-    "curie.factory.intake.label_pass.age_seconds": {
-      "type": "gauge",
-      "unit": "s",
-      "description": "Age of the last clean repository label pass.",
-      "monotonic": false,
-      "attributes": {
-        "repository": {
-          "kind": "bounded",
-          "ceiling": 20,
-          "reserved": [
-            "other"
-          ],
-          "overflow": "other",
-          "pattern": "^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$"
-        }
-      },
-      "cardinality_bound": 21
     }
   }
 }

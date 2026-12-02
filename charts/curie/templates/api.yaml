@@ -9,6 +9,7 @@
 {{- if eq $workloadProofRef.name $approvalProofRef.name }}
 {{- fail "api.connectorProofKeys requires separate Secrets for workload and approval" }}
 {{- end }}
+{{- $connectorProofTls := include "curie.connectorProofTlsRef" . | fromJson }}
 {{- $connectorProofRefs := dict "workload" $workloadProofRef "approval" $approvalProofRef }}
 {{- $checksumExtraEnv := include "curie.extraEnv" (dict "root" . "workload" "api" "env" .Values.api.extraEnv "additionalReserved" (merge (dict "FORWARDED_ALLOW_IPS" "socket peer identity" "S3_REGION" "rustfs.region") (include "curie.slack.reservedEnv" (dict "root" . "workload" "api") | fromJson))) -}}
 {{- $checksumRefs := list
@@ -57,6 +58,9 @@ spec:
       {{- if and (eq .Values.api.service.type "NodePort") .Values.api.service.nodePort }}
       nodePort: {{ .Values.api.service.nodePort }}
       {{- end }}
+    - name: https
+      port: {{ $connectorProofTls.port }}
+      targetPort: {{ $connectorProofTls.port }}
 ---
 apiVersion: apps/v1
 kind: Deployment
@@ -341,6 +345,22 @@ spec:
             # them, like every other long-running workload a turn depends on.
             - name: CURIE_CONNECTOR_PRIORITY_CLASS
               value: {{ .Values.priorityClasses.platform.name | default "" | quote }}
+            # Internal HTTPS listener and workload proof rendering configuration
+            # (ADR 0297 Run 2a). Connector pods mount only the public CA ConfigMap.
+            - name: CURIE_API_TLS_PORT
+              value: {{ $connectorProofTls.port | quote }}
+            - name: CURIE_API_TLS_CERT_FILE
+              value: "/var/run/curie/api-tls/tls.crt"
+            - name: CURIE_API_TLS_KEY_FILE
+              value: "/var/run/curie/api-tls/tls.key"
+            - name: CURIE_CONNECTOR_PROOF_JWKS_ORIGIN
+              value: {{ include "curie.connectorProofJwksOrigin" . | quote }}
+            - name: CURIE_CONNECTOR_PROOF_CA_CONFIGMAP_NAME
+              value: {{ $connectorProofTls.caConfigMapName | quote }}
+            - name: CURIE_CONNECTOR_PROOF_CA_CONFIGMAP_KEY
+              value: {{ $connectorProofTls.caConfigMapKey | quote }}
+            - name: CURIE_CONNECTOR_PROOF_REQUIRED
+              value: {{ include "curie.connectorProofRequired" . | quote }}
             {{- $e2e := .Values.e2eConnector }}
             {{- if and $e2e.enabled (or (not $e2e.ownerLabel.value) (not $e2e.serviceAccount) (not $e2e.serviceAccountNamespace) (not $e2e.workerClusterRole)) }}
             {{- fail "e2eConnector.enabled requires ownerLabel.value, serviceAccount, serviceAccountNamespace, and workerClusterRole" }}
@@ -572,6 +592,8 @@ spec:
           ports:
             - name: http
               containerPort: 8000
+            - name: https
+              containerPort: {{ $connectorProofTls.port }}
           readinessProbe:
             httpGet:
               path: /ready
@@ -592,6 +614,9 @@ spec:
               mountPath: /var/run/curie/connector-proof/{{ $purpose }}
               readOnly: true
             {{- end }}
+            - name: api-connector-proof-tls
+              mountPath: /var/run/curie/api-tls
+              readOnly: true
             {{- include "curie.channelGateway.clientMount" . | nindent 12 }}
             {{- include "curie.codeHostTrust.volumeMount" . | nindent 12 }}
             {{- include "curie.factory.credentialMount" . | nindent 12 }}
@@ -610,6 +635,15 @@ spec:
               - key: {{ $ref.key | quote }}
                 path: keyset.json
         {{- end }}
+        - name: api-connector-proof-tls
+          secret:
+            secretName: {{ $connectorProofTls.secretName | quote }}
+            defaultMode: 0440
+            items:
+              - key: tls.crt
+                path: tls.crt
+              - key: tls.key
+                path: tls.key
         {{- include "curie.channelGateway.clientVolume" . | nindent 8 }}
         {{- include "curie.codeHostTrust.volume" . | nindent 8 }}
         {{- include "curie.factory.credentialVolume" . | nindent 8 }}

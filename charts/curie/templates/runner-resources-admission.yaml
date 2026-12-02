@@ -386,12 +386,27 @@ spec:
     - name: worker-service-account
       expression: {{ printf "request.userInfo.username == 'system:serviceaccount:%s:%s'" .Release.Namespace $workerSA | quote }}
   validations:
+    {{- if .Values.worker.connectorReconciler.enabled }}
+    - expression: >-
+        has(object.metadata.labels) &&
+        (!has(object.type) || object.type == 'Opaque') &&
+        (('curietech.ai/sandbox-claim' in object.metadata.labels &&
+          object.metadata.name.endsWith('-tokens')) ||
+         ('curie.dev/connector-owner' in object.metadata.labels &&
+          'app.kubernetes.io/component' in object.metadata.labels &&
+          object.metadata.labels['app.kubernetes.io/component'] == 'mcp-connector' &&
+          'app.kubernetes.io/part-of' in object.metadata.labels &&
+          object.metadata.labels['app.kubernetes.io/part-of'] == '{{ .Release.Name }}' &&
+          object.metadata.name.endsWith('-proxy-identity')))
+      message: the worker may create only Opaque per-claim -tokens Secrets or connector reconciler -proxy-identity Secrets
+    {{- else }}
     - expression: >-
         has(object.metadata.labels) &&
         'curietech.ai/sandbox-claim' in object.metadata.labels &&
         object.metadata.name.endsWith('-tokens') &&
         (!has(object.type) || object.type == 'Opaque')
       message: the worker may create only Opaque per-claim -tokens Secrets labelled curietech.ai/sandbox-claim
+    {{- end }}
 ---
 apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingAdmissionPolicyBinding

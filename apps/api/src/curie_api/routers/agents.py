@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Any, NoReturn
 
 from aci_protocol.turn import route_identity
+from curie_connector_auth import ProofRefused
 from curie_protected_hooks.source_policy_sql import (
     SourceGate,
     SourceGateInvalid,
@@ -21,8 +22,8 @@ from fastapi.encoders import jsonable_encoder
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from fastapi.routing import APIRoute
-from plugin_format import connector_lock
-from plugin_format.connector_render import AmbiguousObjectName
+from plugin_format import connector_lock, connector_render
+from plugin_format.connector_render import AmbiguousObjectName, ConnectorProof
 from plugin_format.deploy_targets import connectors_for_agent, restrict_connectors
 from pydantic import BaseModel
 from sqlalchemy import select
@@ -33,6 +34,7 @@ from starlette.concurrency import run_in_threadpool
 from curie_api.crud import agents as crud_agents
 from curie_api.crud import channels as crud_channels
 from curie_api.crud import deployments as crud_deployments
+from curie_api.crud import hosted_connectors as crud_hosted_connectors
 from curie_api.crud import versions as crud_versions
 from curie_api.forges.registry import ForgeRegistry, forges_registry
 from curie_api.forges.surfaces import TRACKER_SURFACE_KINDS, SurfaceUnconfigured, resolve_surface
@@ -45,6 +47,12 @@ from curie_api.schemas.channels import (
     ChannelRouteWrite,
     validate_allowed_callers,
 )
+from curie_api.schemas.connectors import (
+    ConnectorProxyIdentitySpec,
+    ConnectorProxyKeyRegister,
+    HostedConnectorProofUpdate,
+    HostedConnectorRegistrationOut,
+)
 from curie_api.schemas.deployments import ConnectorManifests
 from curie_api.schemas.versions import BundleFile, BundleFiles, VersionCreate, VersionOut
 
@@ -52,10 +60,15 @@ from .. import approver_tickets, bundles, deploy, hook_signing
 from ..action_forward import RESTORE_TOOL
 from ..approver_dm import dm_route
 from ..auth import require_api_key
-from ..config import get_settings
+from ..config import Settings, get_settings
+from ..connector_proofs import (
+    ConnectorProofSigner,
+    connector_audience,
+    exchange_audience,
+)
 from ..deps import SessionDep, StoreDep
 from ..e2e_connector import prepare_connectors
-from ..models import Agent, AgentChannel, ConnectorCapability
+from ..models import Agent, AgentChannel, ConnectorCapability, HostedConnectorRegistration
 from ..publication_policy import PublicationPolicyConflict
 from ..runner_resources import RunnerResourcesError, quota_refusal
 
@@ -1090,6 +1103,109 @@ def _with_probed_restore(
     return gated if restore in gated else (*gated, restore)
 
 
+_CONNECTOR_NAME_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$")
+
+
+def _registration_out(
+    row: HostedConnectorRegistration, settings: Settings
+) -> HostedConnectorRegistrationOut:
+    return HostedConnectorRegistrationOut(
+        id=row.id,
+        tenant_id=row.tenant_id,
+        agent_id=row.agent_id,
+        connector=row.connector,
+        audience=connector_audience(row.tenant_id, row.id),
+        proof_required=row.proof_required,
+        effective_proof_required=bool(settings.connector_proof_required or row.proof_required),
+        proxy_key_generation=row.proxy_key_generation,
+        has_proxy_public_key=bool(row.proxy_public_key),
+        admitted_agents=row.admitted_agents,
+        created_at=row.created_at,
+        updated_at=row.updated_at,
+    )
+
+
+@router.get("/{agent_id}/connectors", response_model=list[HostedConnectorRegistrationOut])
+async def list_agent_connectors(
+    agent_id: uuid.UUID, session: SessionDep
+) -> list[HostedConnectorRegistrationOut]:
+    """List this agent's persistent hosted connector registrations and proof status."""
+    await _agent_or_404(session, agent_id)
+    settings = get_settings()
+    rows = await crud_hosted_connectors.list_registrations(session, agent_id)
+    return [_registration_out(row, settings) for row in rows]
+
+
+@router.put("/{agent_id}/connectors/{connector}", response_model=HostedConnectorRegistrationOut)
+async def configure_agent_connector(
+    agent_id: uuid.UUID,
+    connector: str,
+    data: HostedConnectorProofUpdate,
+    session: SessionDep,
+) -> HostedConnectorRegistrationOut:
+    """Operator-owned connector proof configuration (ADR 0297 Run 2a).
+
+    Allocates the connector's immutable UUID on first reference and preserves it
+    across updates and upgrades. Setting ``rotate_proxy_key`` increments
+    ``proxy_key_generation`` and clears ``proxy_public_key`` (unless an explicit
+    replacement public key is provided in the same request) so the reconciler
+    provisions a fresh keypair locally and registers only the new public key.
+    """
+    if _CONNECTOR_NAME_RE.fullmatch(connector) is None:
+        raise HTTPException(
+            status.HTTP_422_UNPROCESSABLE_ENTITY,
+            "connector name must be 1 to 63 lowercase letters, digits or hyphens",
+        )
+    agent = await _agent_or_404(session, agent_id)
+    settings = get_settings()
+    fields = data.model_fields_set
+    row = await crud_hosted_connectors.set_connector_proof_config(
+        session,
+        tenant_id=agent.tenant_id,
+        agent_id=agent.id,
+        connector=connector,
+        proof_required=data.proof_required,
+        proxy_public_key=data.proxy_public_key,
+        proxy_public_key_provided="proxy_public_key" in fields,
+        rotate_proxy_key=data.rotate_proxy_key,
+        admitted_agents=data.admitted_agents,
+        admitted_agents_provided="admitted_agents" in fields,
+    )
+    return _registration_out(row, settings)
+
+
+@router.put(
+    "/{agent_id}/connectors/{connector}/proxy-key",
+    response_model=HostedConnectorRegistrationOut,
+)
+async def register_agent_connector_proxy_key(
+    agent_id: uuid.UUID,
+    connector: str,
+    data: ConnectorProxyKeyRegister,
+    session: SessionDep,
+) -> HostedConnectorRegistrationOut:
+    """Register ONLY the public half of a locally generated connector proxy keypair."""
+    if _CONNECTOR_NAME_RE.fullmatch(connector) is None:
+        raise HTTPException(
+            status.HTTP_422_UNPROCESSABLE_ENTITY,
+            "connector name must be 1 to 63 lowercase letters, digits or hyphens",
+        )
+    await _agent_or_404(session, agent_id)
+    try:
+        row = await crud_hosted_connectors.register_proxy_public_key(
+            session,
+            agent_id=agent_id,
+            connector=connector,
+            key_generation=data.key_generation,
+            proxy_public_key=data.proxy_public_key,
+        )
+    except crud_hosted_connectors.ProxyKeyConflictError as exc:
+        raise HTTPException(status.HTTP_409_CONFLICT, str(exc)) from exc
+    if row is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "connector registration not found")
+    return _registration_out(row, get_settings())
+
+
 @router.get("/{agent_id}/versions/{version_id}/connectors", response_model=ConnectorManifests)
 async def read_version_connectors(
     agent_id: uuid.UUID,
@@ -1102,15 +1218,10 @@ async def read_version_connectors(
 ) -> ConnectorManifests:
     """Render this version's declared connectors into Kubernetes objects.
 
-    Read-only and side-effect free: the API computes the manifests and returns
-    them; the CALLER applies them with its own cluster credentials. That split
-    is deliberate -- rendering is a pure function, so the API needs no cluster
-    access for it, and this service (which receives internet webhooks) keeps the
-    read-only `pods: list` + `pods/log: get` RBAC it has today (ADR-0086).
-
-    `release`, `namespace`, and `app_name` are supplied by the caller because
-    they are install-time facts the API does not know: the Helm release name and
-    nameOverride live with whoever ran `cluster up`, not in the bundle.
+    Read-only with respect to Kubernetes: the API computes the manifests and
+    returns them; the CALLER applies them with its own cluster credentials.
+    Each hosted connector allocates one immutable UUID in Postgres so workload
+    proof audiences stay stable across upgrades (ADR 0297).
     """
 
     version = await crud_versions.get_version(session, version_id)
@@ -1118,11 +1229,6 @@ async def read_version_connectors(
         raise HTTPException(status.HTTP_404_NOT_FOUND, "version not found")
     if version.bundle_ref is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "no bundle stored for this version")
-    # Object names are scoped to the agent, not just the release (#1116). Curie
-    # runs many agents per release, so a release-scoped name lets two agents
-    # that each declare `grafana` overwrite one another's Deployment, Service,
-    # and credential with no error. The agent NAME (not the id) is used so the
-    # objects stay recognisable in `kubectl get`.
     agent = await crud_agents.get_agent(session, agent_id)
     if agent is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "agent not found")
@@ -1130,8 +1236,9 @@ async def read_version_connectors(
     settings = get_settings()
     agent_name = agent.name
     capable = await _restore_capable_digests(session, agent_id)
+    e2e_install = settings.e2e_install()
 
-    def _render() -> ConnectorManifests:
+    def _extract() -> tuple[Any, tuple[str, ...], list[Any]]:
         with tempfile.TemporaryDirectory() as tmp:
             bundles.extract_and_validate(
                 data,
@@ -1140,23 +1247,6 @@ async def read_version_connectors(
                 max_compression_ratio=settings.bundle_max_compression_ratio,
                 max_members=settings.bundle_max_members,
             )
-            # Resolve every `build:` connector to the digest the bundle already
-            # records before anything renders (ADR 0113). `apply_lock` reads a
-            # recorded fact and never resolves or builds one, so the API stays a
-            # pure renderer under ADR-0087.
-            #
-            # `portable=True` because EVERY consumer of this route applies what
-            # it returns to a Kubernetes cluster: the worker's connector
-            # reconcile loop (`curie_worker.connector_loop.HttpManifestSource`,
-            # ADR-0090) and `curie cluster deploy`'s `sync_connectors`
-            # (`cli/src/dispatch/cluster_action.rs`, ADR-0086). Nothing reads these manifests for
-            # display. A `local-daemon` lock records a bare docker image id that
-            # names nothing a node can pull, so rendering one here yields a
-            # Deployment that ImagePullBackOffs long after the deploy reported
-            # success -- with every gate green. Bundle intake keeps
-            # `portable=False` (`plugin_format.validate`): a local-tier version
-            # is a legitimate stored artifact. The refusal belongs at the render
-            # that feeds an applier, which is this one.
             try:
                 declared = connector_lock.apply_lock(
                     bundles.read_connectors(Path(tmp)),
@@ -1164,93 +1254,159 @@ async def read_version_connectors(
                     portable=True,
                 )
             except ValueError as exc:
-                # 422, matching how this service reports a stored bundle that
-                # cannot yield a deployable artifact (`create_deployment`,
-                # `upload_bundle`): the request is well formed, the bundle is
-                # not applicable. A 500 would read as an API fault and send the
-                # operator to the API logs instead of to `curie build
-                # --plugin-dir <dir> --registry <ref>`, which the message names.
                 raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, str(exc)) from exc
-            # @spec ADR-0168 d8: the agent's targets decide which connectors
-            # run, and every consumer of this route applies and prunes it.
             declared = restrict_connectors(
                 declared,
                 connectors_for_agent(bundles.read_deploy_targets(Path(tmp)), agent_name),
             )
-            # Per-agent too: a release-scoped Secret means deploying the prod
-            # agent overwrites the dev agent's token in place (#1116).
-            secret_name = f"{release}-{agent_name}-connector-secrets"
-            # ADR-0168 decision 7: every hosted connector this install renders
-            # gets the caller proxy once a key is configured. No key is a 422
-            # from the renderer's named refusal, not an ungated connector.
-            proxy = settings.connector_proxy()
-            patterns = bundles.approval_tool_patterns(Path(tmp), agent.approval_required_tools)
-            gated = {
-                name: _with_probed_restore(
-                    name,
-                    bundles.gated_tools_for_connector(name, patterns),
-                    spec.image if spec.is_hosted else None,
-                    capable,
-                )
-                for name, spec in declared.connectors.items()
-            }
-            e2e_install = settings.e2e_install()
             try:
                 declared = prepare_connectors(declared, e2e_install)
-                # #5550: the proxy gets a credential-free address and reads the
-                # password from the chart Secret; a missing Secret name is a 422.
-                grant_store = settings.connector_grant_store() if proxy is not None else None
-                manifests = bundles.render_connector_manifests(
-                    declared,
-                    release=release,
-                    agent=agent_name,
-                    namespace=namespace,
-                    app_name=app_name,
-                    secret_name=secret_name,
-                    proxy=proxy,
-                    grant_store=grant_store,
-                    gated_tools=gated,
-                    e2e=e2e_install,
-                    # The operator's ServiceAccount for each of this agent's
-                    # connectors that has one; the bundle cannot name one.
-                    service_accounts=settings.connector_service_accounts_for(agent_name),
-                    # ADR-0059 decision 5: the chart's platform class, so a
-                    # sandbox cannot preempt the connector its turn depends on.
-                    priority_class=settings.connector_priority_class.strip() or None,
-                )
             except ValueError as exc:
                 raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, str(exc)) from exc
-            return ConnectorManifests(
-                manifests=manifests,
-                mcp_entries=bundles.connector_mcp_entries(
-                    declared, release=release, agent=agent_name, namespace=namespace
-                ),
-                # Which keys the CALLER must resolve a value for. Stated rather
-                # than inferable: a referenced Secret's key renders an identical
-                # secretKeyRef, and resolving it would defeat the point (#1163).
-                owned_secret_name=secret_name,
-                owned_secret_keys=bundles.owned_secret_keys(declared),
-                version_id=version.id,
-                triggers=bundles.read_manifest_triggers(Path(tmp)),
-            )
+            patterns = bundles.approval_tool_patterns(Path(tmp), agent.approval_required_tools)
+            triggers = bundles.read_manifest_triggers(Path(tmp))
+            return declared, patterns, triggers
 
-    # `object_name` fails closed on an agent name that forges its `-mcp-` join
-    # (#1446), and that raise surfaces HERE: every derivation the renderer
-    # touches goes through it. The create path refuses such a name now, so the
-    # only rows still holding one predate that validator -- which is exactly the
-    # case this read-only endpoint has to survive.
-    #
-    # 422 rather than letting it fall through as a 500. The request is
-    # well-formed -- real ids, a stored bundle, valid install-time params -- and
-    # nothing about it can be corrected; what cannot be satisfied is the STORED
-    # agent name. A 500 tells an operator running `cluster deploy` only that the
-    # server broke, with no name in the body and nothing to act on, and the name
-    # is not necessarily one they are holding: the bundle's deploy.yaml chose
-    # which agent this renders for.
-    #
-    # "Recreate", not "rename": `AgentUpdate` carries no `name` field, so there
-    # is no in-place rename to point them at. Saying "rename" would send them
-    # looking for an API that does not exist.
+    declared, patterns, triggers = await run_in_threadpool(_extract)
+    proxy = settings.connector_proxy()
+    existing_regs = {
+        row.connector: row
+        for row in await crud_hosted_connectors.list_registrations(session, agent.id)
+    }
+    proofs: dict[str, ConnectorProof] = {}
+    proxy_identities: list[ConnectorProxyIdentitySpec] = []
+    signer_cache: tuple[str, str, str, str] | None = None
+
+    for name, spec in sorted(declared.connectors.items()):
+        if not spec.is_hosted:
+            if name in existing_regs and existing_regs[name].proof_required:
+                raise HTTPException(
+                    status.HTTP_422_UNPROCESSABLE_ENTITY,
+                    f"connector {name!r} is a remote connector and cannot enforce workload proof",
+                )
+            continue
+        row = await crud_hosted_connectors.ensure_registration(
+            session,
+            tenant_id=agent.tenant_id,
+            agent_id=agent.id,
+            connector=name,
+        )
+        admitted = connector_render.resolved_admits(spec, agent_name)
+        effective_proof = bool(settings.connector_proof_required or row.proof_required)
+        if not effective_proof:
+            await crud_hosted_connectors.sync_registration_render_state(
+                session, row, admitted_agents=admitted
+            )
+            continue
+        if proxy is None:
+            raise HTTPException(
+                status.HTTP_422_UNPROCESSABLE_ENTITY,
+                "workload proof requires the connector caller proxy to be configured",
+            )
+        if not spec.workload_proof_verification:
+            raise HTTPException(
+                status.HTTP_422_UNPROCESSABLE_ENTITY,
+                f"connector_proof_receiver_unsupported: connector {name!r} must declare "
+                "workload_proof_verification: true in connectors.yaml before proof_required "
+                "can be enabled",
+            )
+        if signer_cache is None:
+            try:
+                signer = ConnectorProofSigner(settings)
+                issuer = signer.issuer
+                signer.jwks("workload")
+                jwks_origin = settings.validated_connector_proof_origin()
+                ca_cm = settings.connector_proof_ca_configmap_name.strip()
+                if not ca_cm:
+                    raise ValueError(
+                        "CURIE_CONNECTOR_PROOF_CA_CONFIGMAP_NAME must be configured "
+                        "when workload proof is required"
+                    )
+                ca_key = settings.connector_proof_ca_configmap_key.strip() or "ca.crt"
+            except (ProofRefused, ValueError) as exc:
+                raise HTTPException(
+                    status.HTTP_422_UNPROCESSABLE_ENTITY,
+                    f"workload proof authority is not ready to render connector {name!r}: {exc}",
+                ) from exc
+            signer_cache = (issuer, jwks_origin, ca_cm, ca_key)
+        issuer, jwks_origin, ca_cm, ca_key = signer_cache
+        await crud_hosted_connectors.sync_registration_render_state(
+            session, row, admitted_agents=admitted
+        )
+        aud = connector_audience(row.tenant_id, row.id)
+        secret_name = connector_render.proxy_identity_secret_name(release, agent_name, name)
+        proofs[name] = ConnectorProof(
+            issuer=issuer,
+            audience=aud,
+            jwks_origin=jwks_origin,
+            ca_configmap_name=ca_cm,
+            ca_configmap_key=ca_key,
+            proxy_identity_secret_name=secret_name,
+            proxy_key_generation=row.proxy_key_generation,
+        )
+        proxy_identities.append(
+            ConnectorProxyIdentitySpec(
+                connector=name,
+                registration_id=row.id,
+                tenant_id=row.tenant_id,
+                audience=aud,
+                issuer=issuer,
+                exchange_audience=exchange_audience(issuer),
+                secret_name=secret_name,
+                labels={
+                    "app.kubernetes.io/name": connector_render.object_name(
+                        release, agent_name, name
+                    ),
+                    "app.kubernetes.io/part-of": release,
+                    "app.kubernetes.io/component": "mcp-connector",
+                },
+                key_generation=row.proxy_key_generation,
+                registered_public_key=row.proxy_public_key,
+            )
+        )
+
+    def _render() -> ConnectorManifests:
+        secret_name = f"{release}-{agent_name}-connector-secrets"
+        gated = {
+            name: _with_probed_restore(
+                name,
+                bundles.gated_tools_for_connector(name, patterns),
+                spec.image if spec.is_hosted else None,
+                capable,
+            )
+            for name, spec in declared.connectors.items()
+        }
+        try:
+            grant_store = settings.connector_grant_store() if proxy is not None else None
+            manifests = bundles.render_connector_manifests(
+                declared,
+                release=release,
+                agent=agent_name,
+                namespace=namespace,
+                app_name=app_name,
+                secret_name=secret_name,
+                proxy=proxy,
+                grant_store=grant_store,
+                gated_tools=gated,
+                e2e=e2e_install,
+                service_accounts=settings.connector_service_accounts_for(agent_name),
+                priority_class=settings.connector_priority_class.strip() or None,
+                proofs=proofs,
+            )
+        except ValueError as exc:
+            raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, str(exc)) from exc
+        return ConnectorManifests(
+            manifests=manifests,
+            mcp_entries=bundles.connector_mcp_entries(
+                declared, release=release, agent=agent_name, namespace=namespace
+            ),
+            owned_secret_name=secret_name,
+            owned_secret_keys=bundles.owned_secret_keys(declared),
+            version_id=version.id,
+            triggers=triggers,
+            proxy_identities=proxy_identities,
+        )
+
     try:
         return await run_in_threadpool(_render)
     except AmbiguousObjectName as exc:

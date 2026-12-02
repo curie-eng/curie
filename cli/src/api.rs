@@ -207,6 +207,22 @@ pub struct ListedTargets {
 }
 
 #[derive(Debug, Clone, Deserialize, Default)]
+pub struct ConnectorProxyIdentitySpec {
+    pub connector: String,
+    pub registration_id: String,
+    pub tenant_id: String,
+    pub audience: String,
+    pub issuer: String,
+    pub exchange_audience: String,
+    pub secret_name: String,
+    #[serde(default)]
+    pub labels: std::collections::BTreeMap<String, String>,
+    pub key_generation: u64,
+    #[serde(default)]
+    pub registered_public_key: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
 pub struct ConnectorManifests {
     #[serde(default)]
     pub manifests: Vec<serde_json::Value>,
@@ -226,6 +242,10 @@ pub struct ConnectorManifests {
     /// list means no triggers (the schema's empty default).
     #[serde(default)]
     pub triggers: Vec<serde_json::Value>,
+    /// Public metadata for proof-required connectors whose proxy keypair is
+    /// generated locally where its Secret is created (ADR 0297).
+    #[serde(default)]
+    pub proxy_identities: Vec<ConnectorProxyIdentitySpec>,
 }
 
 /// One of an agent's channel bindings (ADR-0118, #1525): `kind` names the

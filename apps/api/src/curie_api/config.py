@@ -564,6 +564,31 @@ class Settings(BaseSettings):
         default=Path("/var/run/curie/connector-proof"),
         validation_alias="CURIE_CONNECTOR_PROOF_KEY_DIR",
     )
+    # Optional internal HTTPS listener for connector proof JWKS and exchange
+    # endpoints (ADR 0297). Served alongside the existing HTTP port when set.
+    api_tls_port: int | None = Field(
+        default=None,
+        ge=1,
+        le=65535,
+        validation_alias="CURIE_API_TLS_PORT",
+    )
+    api_tls_cert_file: str = Field(default="", validation_alias="CURIE_API_TLS_CERT_FILE")
+    api_tls_key_file: str = Field(default="", validation_alias="CURIE_API_TLS_KEY_FILE")
+    # HTTPS origin (no path/query) and public-only CA ConfigMap rendered to
+    # hosted connectors when workload proof is required (ADR 0297 Run 2a).
+    connector_proof_jwks_origin: str = Field(
+        default="", validation_alias="CURIE_CONNECTOR_PROOF_JWKS_ORIGIN"
+    )
+    connector_proof_ca_configmap_name: str = Field(
+        default="", validation_alias="CURIE_CONNECTOR_PROOF_CA_CONFIGMAP_NAME"
+    )
+    connector_proof_ca_configmap_key: str = Field(
+        default="ca.crt", validation_alias="CURIE_CONNECTOR_PROOF_CA_CONFIGMAP_KEY"
+    )
+    # Cluster-wide operator toggle enforcing workload proof on hosted connectors.
+    connector_proof_required: bool = Field(
+        default=False, validation_alias="CURIE_CONNECTOR_PROOF_REQUIRED"
+    )
 
     connector_proof_issuer: str = Field(default="", validation_alias="CURIE_CONNECTOR_PROOF_ISSUER")
 
@@ -1342,6 +1367,47 @@ class Settings(BaseSettings):
                 "(remediation.enabled requires actionExecutor.enabled)"
             )
         return self
+
+    @model_validator(mode="after")
+    def _validate_api_tls(self) -> "Settings":
+        """Require complete TLS listener settings when any TLS option is set."""
+        cert = self.api_tls_cert_file.strip()
+        key = self.api_tls_key_file.strip()
+        present = [self.api_tls_port is not None, bool(cert), bool(key)]
+        if any(present) and not all(present):
+            raise ValueError(
+                "CURIE_API_TLS_PORT, CURIE_API_TLS_CERT_FILE and CURIE_API_TLS_KEY_FILE "
+                "must be set together"
+            )
+        if cert and not Path(cert).is_absolute():
+            raise ValueError("CURIE_API_TLS_CERT_FILE must be an absolute path")
+        if key and not Path(key).is_absolute():
+            raise ValueError("CURIE_API_TLS_KEY_FILE must be an absolute path")
+        return self
+
+    def validated_connector_proof_origin(self) -> str:
+        """Return the validated HTTPS JWKS/exchange origin without a trailing slash."""
+        raw = self.connector_proof_jwks_origin.strip()
+        if not raw or any(ch.isspace() or ord(ch) < 32 for ch in raw):
+            raise ValueError("CURIE_CONNECTOR_PROOF_JWKS_ORIGIN must be an HTTPS origin")
+        parts = urlsplit(raw)
+        _ = parts.port
+        if (
+            parts.scheme != "https"
+            or not parts.hostname
+            or parts.username is not None
+            or parts.password is not None
+            or parts.path not in ("", "/")
+            or parts.query
+            or parts.fragment
+            or "#" in raw
+            or "?" in raw
+        ):
+            raise ValueError(
+                "CURIE_CONNECTOR_PROOF_JWKS_ORIGIN must be an https:// origin "
+                "with no path, query, fragment or credentials"
+            )
+        return raw.rstrip("/")
 
     @model_validator(mode="after")
     def _validate_connector_proxy(self) -> "Settings":

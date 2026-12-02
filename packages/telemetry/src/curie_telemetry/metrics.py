@@ -356,6 +356,9 @@ _HTTP_OPERATIONS = [
     "/agents/{agent_id}/budget",
     "/agents/{agent_id}/channels",
     "/agents/{agent_id}/channels/callers",
+    "/agents/{agent_id}/connectors",
+    "/agents/{agent_id}/connectors/{connector}",
+    "/agents/{agent_id}/connectors/{connector}/proxy-key",
     "/agents/{agent_id}/cost",
     "/agents/{agent_id}/hook-secret",
     "/agents/{agent_id}/kill",
@@ -596,6 +599,7 @@ _HTTP_OPERATIONS = [
     # Deliberate progress from a running turn (ADR 0130).
     "/v1/turn-progress/{progress_id}",
     "/v1/factory/cards/{token}.svg",
+    "/v1/connector-proofs/exchange",
     # Forge credential health (#4630).
     "/forges/credentials/health",
     "/factory/facts",

@@ -584,6 +584,7 @@ def render_connector_manifests(
     e2e: E2EInstall | None = None,
     service_accounts: Mapping[str, str] | None = None,
     priority_class: str | None = None,
+    proofs: Mapping[str, connector_render.ConnectorProof] | None = None,
 ) -> list[dict[str, Any]]:
     """Kubernetes objects for a bundle's hosted connectors (ADR-0086, #1063).
 
@@ -622,6 +623,7 @@ def render_connector_manifests(
                 gated_tools=tools,
                 grant_store=grant_store if proxy is not None else None,
                 service_account=(service_accounts or {}).get(name),
+                proof=(proofs or {}).get(name),
             )
         )
     if install.enabled and CONNECTOR_NAME in connectors.connectors:

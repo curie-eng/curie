@@ -41,6 +41,7 @@ from dataclasses import dataclass
 from pathlib import PurePosixPath
 from typing import Any
 from urllib.parse import urlsplit
+from uuid import UUID
 
 from .connectors import ADMITS_SELF, ConnectorSpec
 
@@ -231,6 +232,105 @@ class GrantStore:
             raise ValueError(f"the grant store Secret {name!r} is not a Secret name")
         if not self.secret_key:
             raise ValueError("the grant store Secret key is empty")
+
+
+# ADR 0297: mounted paths and reserved env names for hosted connector workload proofs.
+CONNECTOR_PROOF_CA_MOUNT_DIR = "/var/run/curie/connector-proof-ca"
+CONNECTOR_PROOF_CA_MOUNT_PATH = f"{CONNECTOR_PROOF_CA_MOUNT_DIR}/ca.crt"
+CONNECTOR_PROXY_IDENTITY_MOUNT_DIR = "/var/run/curie/connector-proxy-identity"
+CONNECTOR_PROXY_IDENTITY_MOUNT_PATH = f"{CONNECTOR_PROXY_IDENTITY_MOUNT_DIR}/identity.json"
+CONNECTOR_PROOF_EXCHANGE_PATH = "/v1/connector-proofs/exchange"
+CONNECTOR_PROOF_ENV_PREFIX = "CURIE_CONNECTOR_PROOF_"
+PROXY_KEY_GENERATION_ANNOTATION = "curie.dev/proxy-key-generation"
+_PROXY_IDENTITY_SUFFIX = "-proxy-identity"
+_CONFIGMAP_KEY = re.compile(r"^[A-Za-z0-9._-]+$")
+
+
+def _canonical_uuid(text: str) -> bool:
+    try:
+        return bool(text) and text == str(UUID(text))
+    except ValueError:
+        return False
+
+
+def _is_valid_issuer_urn(text: str) -> bool:
+    prefix = "urn:curie:installation:"
+    return text.startswith(prefix) and _canonical_uuid(text.removeprefix(prefix))
+
+
+def _is_valid_connector_audience(text: str) -> bool:
+    prefix = "urn:curie:connector:"
+    if not text.startswith(prefix):
+        return False
+    tenant, separator, connector_id = text.removeprefix(prefix).partition(":")
+    return bool(separator) and _canonical_uuid(tenant) and _canonical_uuid(connector_id)
+
+
+def _is_valid_https_origin(text: str) -> bool:
+    if not text or any(ch.isspace() or ord(ch) < 32 for ch in text):
+        return False
+    try:
+        parts = urlsplit(text)
+        _ = parts.port
+    except ValueError:
+        return False
+    return (
+        parts.scheme == "https"
+        and bool(parts.hostname)
+        and parts.username is None
+        and parts.password is None
+        and parts.path in ("", "/")
+        and "?" not in text
+        and "#" not in text
+    )
+
+
+def proxy_identity_secret_name(release: str, agent: str, connector: str) -> str:
+    """Per-connector Secret carrying only the caller-proxy's signed exchange key."""
+
+    return f"{object_name(release, agent, connector)}{_PROXY_IDENTITY_SUFFIX}"
+
+
+@dataclass(frozen=True)
+class ConnectorProof:
+    """Operator workload proof settings rendered to proxy and receiver (ADR 0297).
+
+    Carries only public routing and Secret-reference metadata; the per-connector
+    proxy private key is generated where its Secret is created and never passes
+    through this renderer or any API response.
+    """
+
+    issuer: str
+    audience: str
+    jwks_origin: str
+    ca_configmap_name: str
+    ca_configmap_key: str
+    proxy_identity_secret_name: str
+    proxy_key_generation: int = 1
+
+    def __post_init__(self) -> None:
+        if not _is_valid_issuer_urn(self.issuer):
+            raise ValueError("connector proof issuer must be a canonical installation URN")
+        if not _is_valid_connector_audience(self.audience):
+            raise ValueError("connector proof audience must be a canonical connector URN")
+        if not _is_valid_https_origin(self.jwks_origin):
+            raise ValueError("connector proof jwks_origin must be an HTTPS origin")
+        if not is_secret_name(self.ca_configmap_name):
+            raise ValueError("connector proof CA ConfigMap name is invalid")
+        if not self.ca_configmap_key or not _CONFIGMAP_KEY.fullmatch(self.ca_configmap_key):
+            raise ValueError("connector proof CA ConfigMap key is invalid")
+        if not is_secret_name(self.proxy_identity_secret_name):
+            raise ValueError("connector proxy identity Secret name is invalid")
+        if type(self.proxy_key_generation) is not int or self.proxy_key_generation < 1:
+            raise ValueError("connector proxy key generation must be a positive integer")
+
+    @property
+    def normalized_origin(self) -> str:
+        return self.jwks_origin.rstrip("/")
+
+    @property
+    def exchange_url(self) -> str:
+        return f"{self.normalized_origin}{CONNECTOR_PROOF_EXCHANGE_PATH}"
 
 
 def caller_proxy_port(spec: ConnectorSpec) -> int:
@@ -584,6 +684,7 @@ def render_deployment(
     gated_tools: tuple[str, ...] = (),
     grant_store: GrantStore | None = None,
     service_account: str | None = None,
+    proof: ConnectorProof | None = None,
 ) -> dict[str, Any]:
     if service_account is not None and not is_service_account_name(service_account):
         raise ValueError(
@@ -591,6 +692,19 @@ def render_deployment(
             "Kubernetes ServiceAccount name (lowercase alphanumeric, `-` or `.`, starting "
             f"and ending alphanumeric, at most {_SECRET_NAME_MAX} characters)"
         )
+    if proof is not None:
+        if proxy is None:
+            raise ValueError(
+                "hosted_connector_requires_caller_key: proof-required hosted connector "
+                "requires a caller proxy"
+            )
+        if not spec.workload_proof_verification:
+            raise ValueError(
+                f"connector_proof_receiver_unsupported: connector {connector!r} must declare "
+                "workload_proof_verification: true in connectors.yaml before proof_required "
+                "can be enabled"
+            )
+        _check_proof_bundle_conflicts(connector, spec)
     name = object_name(release, agent, connector)
     subs = substitutions(release, agent, connector, namespace, spec.port)
     env: list[dict[str, Any]] = [
@@ -695,6 +809,48 @@ def render_deployment(
         volumes.append({"name": "scratch", "emptyDir": {"sizeLimit": spec.scratch.size_limit}})
         volume_mounts.append({"name": "scratch", "mountPath": spec.scratch.path})
 
+    if proof is not None:
+        env.extend(
+            [
+                {"name": "CURIE_CONNECTOR_PROOF_REQUIRED", "value": "true"},
+                {"name": "CURIE_CONNECTOR_PROOF_ISSUER", "value": proof.issuer},
+                {"name": "CURIE_CONNECTOR_PROOF_AUDIENCE", "value": proof.audience},
+                {"name": "CURIE_CONNECTOR_PROOF_JWKS_ORIGIN", "value": proof.normalized_origin},
+                {"name": "CURIE_CONNECTOR_PROOF_CA_FILE", "value": CONNECTOR_PROOF_CA_MOUNT_PATH},
+            ]
+        )
+        volumes.append(
+            {
+                "name": "connector-proof-ca",
+                "configMap": {
+                    "name": proof.ca_configmap_name,
+                    "items": [{"key": proof.ca_configmap_key, "path": "ca.crt"}],
+                    "optional": False,
+                },
+            }
+        )
+        volumes.append(
+            {
+                "name": "connector-proxy-identity",
+                "secret": {
+                    "secretName": proof.proxy_identity_secret_name,
+                    "items": [{"key": "identity.json", "path": "identity.json"}],
+                    "defaultMode": 0o440,
+                    "optional": False,
+                },
+            }
+        )
+        # Mount ONLY the public CA bundle into the connector server container;
+        # the proxy identity Secret is mounted exclusively into caller-proxy.
+        volume_mounts.append(
+            {
+                "name": "connector-proof-ca",
+                "mountPath": CONNECTOR_PROOF_CA_MOUNT_PATH,
+                "subPath": "ca.crt",
+                "readOnly": True,
+            }
+        )
+
     return {
         "apiVersion": "apps/v1",
         "kind": "Deployment",
@@ -703,7 +859,18 @@ def render_deployment(
             "replicas": 1,
             "selector": {"matchLabels": _labels(release, agent, connector)},
             "template": {
-                "metadata": {"labels": _labels(release, agent, connector)},
+                "metadata": {
+                    "labels": _labels(release, agent, connector),
+                    **(
+                        {
+                            "annotations": {
+                                PROXY_KEY_GENERATION_ANNOTATION: str(proof.proxy_key_generation)
+                            }
+                        }
+                        if proof is not None
+                        else {}
+                    ),
+                },
                 "spec": {
                     # Hardened by construction. The author never writes this, so
                     # the author cannot omit it.
@@ -717,7 +884,7 @@ def render_deployment(
                         # fsGroup applies to every volume in the pod and there
                         # is no reason to widen ownership for a connector that
                         # mounts nothing.
-                        **({"fsGroup": 65532} if spec.secret_files else {}),
+                        **({"fsGroup": 65532} if (spec.secret_files or proof is not None) else {}),
                     },
                     "containers": [
                         {
@@ -750,6 +917,7 @@ def render_deployment(
                                     proxy,
                                     gated_tools=gated_tools,
                                     grant_store=grant_store,
+                                    proof=proof,
                                 )
                             ]
                             if proxy is not None
@@ -781,6 +949,40 @@ def render_deployment(
     }
 
 
+def _paths_overlap(left: str, right: str) -> bool:
+    a = left.rstrip("/") or "/"
+    b = right.rstrip("/") or "/"
+    return a == b or a.startswith(b + "/") or b.startswith(a + "/")
+
+
+def _check_proof_bundle_conflicts(connector: str, spec: ConnectorSpec) -> None:
+    """Refuse bundle declarations that would shadow operator proof configuration."""
+
+    declared_names = (
+        list(spec.env)
+        + [item if isinstance(item, str) else item.name for item in spec.secrets]
+        + list(spec.config)
+    )
+    for name in declared_names:
+        if name.startswith(CONNECTOR_PROOF_ENV_PREFIX):
+            raise ValueError(
+                f"connector_proof_config_conflict: connector {connector!r} may not declare "
+                f"operator-managed proof environment variable {name!r}"
+            )
+    for mount in spec.secret_files.values():
+        if _paths_overlap(mount, CONNECTOR_PROOF_CA_MOUNT_DIR):
+            raise ValueError(
+                f"connector_proof_config_conflict: connector {connector!r} secret_files path "
+                f"{mount!r} overlaps operator-managed CA mount {CONNECTOR_PROOF_CA_MOUNT_DIR!r}"
+            )
+    if spec.scratch is not None and _paths_overlap(spec.scratch.path, CONNECTOR_PROOF_CA_MOUNT_DIR):
+        raise ValueError(
+            f"connector_proof_config_conflict: connector {connector!r} scratch path "
+            f"{spec.scratch.path!r} overlaps operator-managed CA mount "
+            f"{CONNECTOR_PROOF_CA_MOUNT_DIR!r}"
+        )
+
+
 def _proxy_container(
     agent: str,
     connector: str,
@@ -789,6 +991,7 @@ def _proxy_container(
     *,
     gated_tools: tuple[str, ...] = (),
     grant_store: GrantStore | None = None,
+    proof: ConnectorProof | None = None,
 ) -> dict[str, Any]:
     """The caller proxy: it checks each request's token and forwards to the server.
 
@@ -837,9 +1040,7 @@ def _proxy_container(
     # ADR 0229: the Host presented on admitted requests only. The server
     # and both Services render unchanged, so a direct caller keeps its Host.
     if spec.proxy_upstream_host is not None:
-        env.append(
-            {"name": "CURIE_CALLER_PROXY_UPSTREAM_HOST", "value": spec.proxy_upstream_host}
-        )
+        env.append({"name": "CURIE_CALLER_PROXY_UPSTREAM_HOST", "value": spec.proxy_upstream_host})
     # ADR 0240 decision 3. `callers` stays out: the proxy cannot tell one
     # sandbox process from another, so the runner enforces it.
     if spec.routes:
@@ -859,12 +1060,47 @@ def _proxy_container(
                 ),
             }
         )
+    proxy_mounts: list[dict[str, Any]] = []
+    if proof is not None:
+        env.extend(
+            [
+                {"name": "CURIE_CALLER_PROXY_PROOF_REQUIRED", "value": "true"},
+                {"name": "CURIE_CALLER_PROXY_PROOF_ISSUER", "value": proof.issuer},
+                {"name": "CURIE_CALLER_PROXY_PROOF_AUDIENCE", "value": proof.audience},
+                {"name": "CURIE_CALLER_PROXY_PROOF_EXCHANGE_URL", "value": proof.exchange_url},
+                {
+                    "name": "CURIE_CALLER_PROXY_PROOF_CA_FILE",
+                    "value": CONNECTOR_PROOF_CA_MOUNT_PATH,
+                },
+                {
+                    "name": "CURIE_CALLER_PROXY_PROOF_IDENTITY_FILE",
+                    "value": CONNECTOR_PROXY_IDENTITY_MOUNT_PATH,
+                },
+            ]
+        )
+        proxy_mounts.extend(
+            [
+                {
+                    "name": "connector-proof-ca",
+                    "mountPath": CONNECTOR_PROOF_CA_MOUNT_PATH,
+                    "subPath": "ca.crt",
+                    "readOnly": True,
+                },
+                {
+                    "name": "connector-proxy-identity",
+                    "mountPath": CONNECTOR_PROXY_IDENTITY_MOUNT_PATH,
+                    "subPath": "identity.json",
+                    "readOnly": True,
+                },
+            ]
+        )
     return {
         "name": CALLER_PROXY_CONTAINER,
         "image": proxy.image,
         **({"imagePullPolicy": proxy.pull_policy} if proxy.pull_policy is not None else {}),
         "command": ["python", "-m", "curie_connector_proxy"],
         "env": env,
+        **({"volumeMounts": proxy_mounts} if proxy_mounts else {}),
         "ports": [{"name": _CALLER_PORT_NAME, "containerPort": port}],
         "readinessProbe": _readiness_probe(_CALLER_PORT_NAME),
         "securityContext": {
@@ -1014,6 +1250,7 @@ def render(
     gated_tools: tuple[str, ...] = (),
     grant_store: GrantStore | None = None,
     service_account: str | None = None,
+    proof: ConnectorProof | None = None,
 ) -> list[dict[str, Any]]:
     """Every object needed to run one hosted connector. Empty for a remote one.
 
@@ -1037,6 +1274,11 @@ def render(
     """
 
     if not spec.is_hosted:
+        if proof is not None:
+            raise ValueError(
+                f"proof_required_requires_hosted_connector: connector {connector!r} is a remote "
+                "connector and cannot enforce ADR 0297 workload proof"
+            )
         return []
     if spec.image is None:
         raise ValueError(
@@ -1050,6 +1292,12 @@ def render(
     if proxy is None:
         raise ValueError(
             "hosted_connector_requires_caller_key: a hosted connector needs a caller public key"
+        )
+    if proof is not None and not spec.workload_proof_verification:
+        raise ValueError(
+            f"connector_proof_receiver_unsupported: connector {connector!r} must declare "
+            "workload_proof_verification: true in connectors.yaml before proof_required "
+            "can be enabled"
         )
     return [
         render_service(release, agent, connector, spec, proxy),
@@ -1065,6 +1313,7 @@ def render(
             gated_tools=gated_tools,
             grant_store=grant_store,
             service_account=service_account,
+            proof=proof,
         ),
         render_networkpolicy(release, agent, app_name, connector, spec, proxy),
         render_ingress_networkpolicy(release, agent, app_name, connector, spec, proxy),

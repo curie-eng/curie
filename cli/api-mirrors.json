@@ -524,6 +524,11 @@
       "omissions": []
     },
     {
+      "struct": "ConnectorProxyIdentitySpec",
+      "schema": "ConnectorProxyIdentitySpec",
+      "omissions": []
+    },
+    {
       "struct": "ConnectorManifests",
       "schema": "ConnectorManifests",
       "omissions": []

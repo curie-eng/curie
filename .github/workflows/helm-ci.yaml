@@ -214,6 +214,11 @@ jobs:
       - name: helm render assertions (HTTP identity operator files)
         run: bash charts/curie/ci/http-identity-mount-assertions.sh
 
+      # Prove ADR 0297 Run 2a connector proof TLS, public CA ConfigMap, and
+      # worker-secrets admission policy carve-out render and fail closed.
+      - name: helm render assertions (connector proof workload)
+        run: bash charts/curie/ci/connector-proof-workload-assertions.sh
+
       # Prove the factory.* block renders CURIE_FORGES with mounted credential
       # files and that a removed api.* factory key is refused (#4397).
       - name: helm render assertions (factory forges)

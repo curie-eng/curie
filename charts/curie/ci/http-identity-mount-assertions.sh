@@ -18,6 +18,10 @@ base = {
             purpose: {"existingSecret": f"acme-proof-{purpose}"}
             for purpose in ("workload", "approval")
         },
+        "connectorProofTls": {
+            "existingSecret": "acme-api-proof-tls",
+            "caConfigMapName": "acme-proof-ca",
+        },
     },
     "dispatcher": {"slack": {"appToken": "xapp-example", "botToken": "xoxb-example"}},
     "channelGateway": {"tlsSecret": "acme-gateway-tls"},
