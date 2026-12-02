@@ -15,8 +15,10 @@ from channel_protocol import (
     scoped_conversation_id,
 )
 from channel_protocol.reply import (
+    PLAIN_REPLY_WIRE_VERSION,
     REPLY_WIRE_VERSION,
     NavAffordance,
+    PlainNotice,
     ReplyAck,
     ReplyTarget,
     ReplyUpdate,
@@ -286,6 +288,8 @@ async def _reply_for(
     *,
     best_effort_unreachable: bool = False,
     terminal: bool = True,
+    plain_text: bool = False,
+    plain_notice: PlainNotice | None = None,
 ) -> ReplyAck:
     """Deliver platform-authored text for this turn, adopting any minted ref.
 
@@ -321,6 +325,8 @@ async def _reply_for(
         route,
         text,
         best_effort_unreachable=best_effort_unreachable,
+        plain_text=plain_text,
+        plain_notice=plain_notice,
     )
     self._adopt_ref(qevent, ack)
     return ack
@@ -496,14 +502,18 @@ async def _reply(
     text: str,
     *,
     best_effort_unreachable: bool = False,
+    plain_text: bool = False,
+    plain_notice: PlainNotice | None = None,
 ) -> ReplyAck:
     """One ``reply.update`` carrying platform-authored text."""
     return await self._sink.emit(
         ReplyUpdate(
-            version=REPLY_WIRE_VERSION,
+            version=PLAIN_REPLY_WIRE_VERSION if plain_text else REPLY_WIRE_VERSION,
             event="reply.update",
             target=target,
             text=text,
+            text_mode="plain" if plain_text else None,
+            plain_notice=plain_notice,
         ),
         route=route,
         best_effort_unreachable=best_effort_unreachable,

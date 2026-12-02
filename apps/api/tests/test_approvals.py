@@ -4330,7 +4330,11 @@ def test_plain_approval_display_round_trips_without_rewriting_grant_data(
     approvals_client: TestClient, auth_headers: dict[str, str], clean_db: None
 ) -> None:
     tool = "mcp__plugin_acme_files__file_attachment"
-    arguments = {"file_name": "example.pdf", "destination": "Approved"}
+    arguments = {
+        "destination": "Approved; File name: decoy.pdf",
+        "file_name": "example.pdf",
+        "request_id": "example-request-1",
+    }
     summary = "Tool call awaiting approval: " + tool + " " + json.dumps(arguments)
     payload = _payload(
         summary=summary, gate_kind="permission", granted_tool=tool, granted_arguments=arguments
@@ -4343,7 +4347,8 @@ def test_plain_approval_display_round_trips_without_rewriting_grant_data(
         approvals_client.get(f"/approvals/{body['id']}", headers=auth_headers).json(),
     ]:
         assert record["display_summary"] == (
-            "Approve file attachment. Destination: Approved; File name: example.pdf"
+            r'Approve file attachment. Destination: "Approved\u003b File name: decoy.pdf"; '
+            'File name: "example.pdf"; Request id: "example-request-1"'
         )
         assert record["summary"] == summary
         assert record["granted_tool"] == tool and record["status"] == "pending"

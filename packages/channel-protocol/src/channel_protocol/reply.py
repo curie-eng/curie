@@ -25,7 +25,7 @@ Two contracts an adapter must build against:
 ``reply_ref`` is OPAQUE and adapter-minted: Slack's is the placeholder ``ts``,
 email's is the upstream message id. The platform never parses it.
 
-Four wire versions, and a body carries the one it needs (ADR-0130 section 4,
+Five wire versions, and a body carries the one it needs (ADR-0130 section 4,
 ADR-0227):
 
 - **1.0** (``REPLY_WIRE_VERSION``) is every form above. The models are closed,
@@ -55,11 +55,15 @@ ADR-0227):
   ``audience_user`` and no ``progress``, and its ``message`` has no
   ``interaction``.
 
+- **1.4** (``PLAIN_REPLY_WIRE_VERSION``) is an opt-in text-only update or post
+  with ``text_mode: "plain"``; adapters display its text without markup.
+
 The version is ``"1.1"`` when the body carries ``delivery_id`` without
-``text_mode``, ``"1.2"`` exactly when it carries ``text_mode``, and ``"1.3"``
-for a replace edit or a private post. A body carrying ``progress`` carries
-``delivery_id``, except a 1.3 body, which is refused for its own shape before
-that rule. ``turn.status`` and ``turn.completed`` have no 1.1 field and are
+``text_mode``, ``"1.2"`` for verbatim updates, ``"1.3"`` for a replace
+edit or a private post, and ``"1.4"`` for plain-text updates or posts.
+A body carrying ``progress`` carries
+``delivery_id``, except 1.3 and 1.4 bodies, which are refused for their own
+shapes before that rule. ``turn.status`` and ``turn.completed`` have no 1.1 field and are
 1.0 only. A body that breaks either rule is refused at validation, so no
 producer can put a 1.1 version on a body a 1.0 adapter could otherwise have
 read, or a 1.1 field on a body labelled 1.0.
@@ -99,11 +103,12 @@ from pydantic_core import PydanticCustomError
 from .models import OutboundMessage
 from .progress import ProgressCard, ProgressMilestone
 
-ReplyWireVersion = Literal["1.0", "1.1", "1.2", "1.3"]
+ReplyWireVersion = Literal["1.0", "1.1", "1.2", "1.3", "1.4"]
 REPLY_WIRE_VERSION: Literal["1.0"] = "1.0"
 PROGRESS_REPLY_WIRE_VERSION: Literal["1.1"] = "1.1"
 VERBATIM_REPLY_WIRE_VERSION: Literal["1.2"] = "1.2"
 SCOPED_REPLY_WIRE_VERSION: Literal["1.3"] = "1.3"
+PLAIN_REPLY_WIRE_VERSION: Literal["1.4"] = "1.4"
 _STRICT = ConfigDict(extra="forbid")
 
 DeliveryId = Annotated[
@@ -115,7 +120,9 @@ DeliveryId = Annotated[
 # The fields newer wires added. Absent, each is left out of the serialized body rather
 # than sent as null: a 1.0-built adapter's closed models refuse an unknown key
 # even when its value is null.
-_OPTIONAL_WIRE_FIELDS = ("delivery_id", "progress", "text_mode", "message_mode", "audience_user")
+_OPTIONAL_WIRE_FIELDS = (
+    "delivery_id", "progress", "text_mode", "message_mode", "audience_user", "plain_notice"
+)
 _DELIVERY_ID_DESCRIPTION = (
     "Reply wire 1.1. The platform-minted idempotency key of this one post or edit; "
     "a retry of an ambiguous attempt carries the same value. Outbound, and unrelated "
@@ -192,10 +199,17 @@ class _DeliveredEvent(_ReplyEventBase):
         """Refuse a 1.3 body that is not a well-shaped replace edit or audience post."""
         raise NotImplementedError
 
+    def _require_plain_shape(self) -> None:
+        """Refuse a plain-text body with conflicting content."""
+        raise NotImplementedError
+
     @model_validator(mode="after")
     def _version_names_the_wire_the_body_uses(self) -> Self:
         # 1.3 does not require delivery_id. Its shape errors win over the 1.1
         # progress rules and over the 1.2 text_mode rule, which run later.
+        if self.version == PLAIN_REPLY_WIRE_VERSION:
+            self._require_plain_shape()
+            return self
         if self.version == SCOPED_REPLY_WIRE_VERSION:
             self._require_scoped_shape()
             return self
@@ -243,6 +257,20 @@ class TurnStatus(_ReplyEventBase):
     status: str
 
 
+class PlainNotice(BaseModel):
+    """A platform notice with an optional verified Slack user mention."""
+
+    model_config = _STRICT
+
+    before: str
+    after: str = ""
+    user_id: Annotated[str, StringConstraints(pattern=r"^[UW][A-Z0-9]{2,}$")] | None = None
+
+    def text(self) -> str:
+        mention = f"<@{self.user_id}>" if self.user_id is not None else ""
+        return self.before + mention + self.after
+
+
 class ReplyUpdate(_DeliveredEvent):
     """The turn's reply, edited in place where the channel supports it.
 
@@ -267,10 +295,11 @@ class ReplyUpdate(_DeliveredEvent):
             "the body then carries no text, message, settled or nav."
         ),
     )
-    text_mode: Literal["verbatim"] | None = Field(
+    text_mode: Literal["verbatim", "plain"] | None = Field(
         default=None,
-        description="Reply wire 1.2. Preserve this text-only answer literally.",
+        description="Reply wire 1.2 verbatim or 1.4 plain-text rendering.",
     )
+    plain_notice: PlainNotice | None = None
     message_mode: Literal["replace"] | None = Field(
         default=None,
         description=(
@@ -279,6 +308,30 @@ class ReplyUpdate(_DeliveredEvent):
             "or text_mode, and message.interaction is absent."
         ),
     )
+
+    def _require_plain_shape(self) -> None:
+        if (
+            self.text_mode != "plain"
+            or not self.text
+            or (
+                self.plain_notice is not None
+                and (
+                    not self.plain_notice.text()
+                    or not self.text.endswith(self.plain_notice.text())
+                )
+            )
+            or any(
+                value is not None
+                for value in (
+                    self.message,
+                    self.settled,
+                    self.nav,
+                    self.progress,
+                    self.message_mode,
+                )
+            )
+        ):
+            raise PydanticCustomError("plain_reply_shape", "plain update needs only text")
 
     def _progress_wire(self) -> tuple[str | None, ProgressCard | None]:
         return self.delivery_id, self.progress
@@ -318,6 +371,8 @@ class ReplyUpdate(_DeliveredEvent):
 
     @model_validator(mode="after")
     def _verbatim_is_text_only(self) -> Self:
+        if self.plain_notice is not None and self.version != PLAIN_REPLY_WIRE_VERSION:
+            raise PydanticCustomError("reply_wire_version", "plain notice requires reply wire 1.4")
         if self.version == VERBATIM_REPLY_WIRE_VERSION:
             if self.text_mode != "verbatim":
                 raise PydanticCustomError(
@@ -336,7 +391,7 @@ class ReplyUpdate(_DeliveredEvent):
                     "a verbatim update needs nonempty text and no message, settled, "
                     "nav or progress",
                 )
-        elif self.text_mode is not None:
+        elif self.text_mode is not None and self.version != PLAIN_REPLY_WIRE_VERSION:
             raise PydanticCustomError(
                 "reply_wire_version", "text_mode verbatim requires reply wire 1.2"
             )
@@ -351,7 +406,7 @@ class ReplyPost(_DeliveredEvent):
     ``message.text`` is the complete plain-text fallback in every form.
     """
 
-    version: Literal["1.0", "1.1", "1.3"]
+    version: Literal["1.0", "1.1", "1.3", "1.4"]
     event: Literal["reply.post"]
     message: OutboundMessage
     requested_by: str
@@ -365,6 +420,7 @@ class ReplyPost(_DeliveredEvent):
             ),
         )
     )
+    text_mode: Literal["plain"] | None = None
     audience_user: (
         Annotated[str, StringConstraints(min_length=1, max_length=64, pattern=r"^[A-Z0-9]+$")]
         | None
@@ -375,6 +431,27 @@ class ReplyPost(_DeliveredEvent):
             "carries no progress, and message.interaction is absent."
         ),
     )
+
+    def _require_plain_shape(self) -> None:
+        if (
+            self.text_mode != "plain"
+            or not self.message.text
+            or self.message.interaction is not None
+            or self.message.links
+            or self.message.fields
+            or self.message.header is not None
+            or self.message.status is not None
+            or self.message.footer is not None
+            or self.progress is not None
+            or self.audience_user is not None
+        ):
+            raise PydanticCustomError("plain_reply_shape", "plain post needs only text")
+
+    @model_validator(mode="after")
+    def _plain_mode_requires_version(self) -> Self:
+        if self.text_mode is not None and self.version != PLAIN_REPLY_WIRE_VERSION:
+            raise PydanticCustomError("reply_wire_version", "plain mode requires reply wire 1.4")
+        return self
 
     def _progress_wire(self) -> tuple[str | None, ProgressCard | ProgressMilestone | None]:
         return self.delivery_id, self.progress

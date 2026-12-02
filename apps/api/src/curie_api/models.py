@@ -135,6 +135,13 @@ AGENT_SELECTOR_REQUIRES_REQUESTER_IDENTITY_CHECK = (
     "connector_requester_identity OR NOT COALESCE(jsonb_path_exists(approval_routes, "
     "'strict $.* ? (@.type() == \"object\" && exists(@.approver_ticket))', '{}', true), false)"
 )
+# ADR 0297: the same holds for a ``source_ticket_signer`` key. Migration 0202
+# carries a frozen copy.
+AGENT_SIGNER_REQUIRES_REQUESTER_IDENTITY_CHECK = (
+    "connector_requester_identity OR NOT COALESCE(jsonb_path_exists(approval_routes, "
+    "'strict $.* ? (@.type() == \"object\" && exists(@.source_ticket_signer))', '{}', true), "
+    "false)"
+)
 
 
 class Agent(Base):
@@ -179,6 +186,10 @@ class Agent(Base):
             "(factory_slack_channel IS NULL AND "
             "factory_public_slack_channel ~ '^[CG][A-Z0-9]{6,}$')",
             name="agents_factory_public_slack_channel_ck",
+        ),
+        CheckConstraint(
+            AGENT_SIGNER_REQUIRES_REQUESTER_IDENTITY_CHECK,
+            name="agents_source_ticket_signer_requires_requester_identity_ck",
         ),
         CheckConstraint(
             "factory_slack_channel IS NULL OR factory_slack_channel ~ '^[CG][A-Z0-9]{6,}$'",
@@ -608,6 +619,16 @@ class ThreadWorkspace(Base):
     )
 
 
+# ADR 0297: an approved flagged row stores the acknowledgement of exactly the
+# snapshotted revision. Migration 0202 carries a frozen copy.
+APPROVAL_SOURCE_ACK_CHECK = (
+    "(source_provenance IS NULL OR status <> 'approved' "
+    "OR (source_provenance -> 'ai_transcribed') = 'false'::jsonb "
+    "OR (jsonb_typeof(proof_source_ack -> 'source_revision') = 'string' "
+    "AND length(proof_source_ack ->> 'source_revision') > 0 "
+    "AND (proof_source_ack ->> 'source_revision') = (source_provenance ->> 'source_revision'))"
+    ") IS TRUE"
+)
 APPROVAL_SELECTION_MODE_CHECK = "selection_mode IN ('ordinary', 'dynamic')"
 _SELECTION_SNAPSHOT_COLUMNS = (
     "selection_requester",
@@ -671,6 +692,19 @@ class Approval(Base):
         CheckConstraint(
             APPROVAL_SELECTION_SNAPSHOT_CHECK, name="approvals_selection_snapshot_ck",
         ),
+        CheckConstraint(
+            "proof_request IS NULL OR status <> 'approved' OR proof_approver IS NOT NULL",
+            name="approvals_connector_decision_required_ck",
+        ),
+        CheckConstraint(APPROVAL_SOURCE_ACK_CHECK, name="approvals_source_ack_required_ck"),
+        # ADR 0297: a provenance snapshot spends its ticket nonce once per agent.
+        Index(
+            "approvals_source_nonce_key",
+            "agent_id",
+            text("(source_provenance ->> 'nonce')"),
+            unique=True,
+            postgresql_where=text("source_provenance IS NOT NULL"),
+        ),
         # A ticket nonce is single use per agent, only among rows that carry one.
         Index(
             "approvals_selection_nonce_key",
@@ -699,6 +733,16 @@ class Approval(Base):
     # The human-readable statement of what needs approval, from the run's
     # approval request (the ACI final's approval_summary).
     summary: Mapped[str]
+
+    @property
+    def source_revision(self) -> str | None:
+        """The flagged revision an approval must acknowledge (ADR 0297), for display."""
+        provenance = self.source_provenance
+        if not isinstance(provenance, dict) or provenance.get("ai_transcribed") is not True:
+            return None
+        revision = provenance.get("source_revision")
+        return revision if isinstance(revision, str) else None
+
     @property
     def display_summary(self) -> str:
         """Computed presentation; grants still bind to the stored exact fields.
@@ -800,6 +844,18 @@ class Approval(Base):
     selection_nonce: Mapped[str | None] = mapped_column(Text, default=None)
     selection_arguments_sha256: Mapped[str | None] = mapped_column(Text, default=None)
     selected_approvers: Mapped[list[dict[str, Any]] | None] = mapped_column(
+        JSONB(none_as_null=True), default=None
+    )
+
+    # Private connector proof facts. Unsealed historical and non-proof rows keep SQL NULL.
+    proof_request: Mapped[dict[str, Any] | None] = mapped_column(JSONB(none_as_null=True))
+    proof_approver: Mapped[dict[str, Any] | None] = mapped_column(JSONB(none_as_null=True))
+    proof_source_ack: Mapped[dict[str, Any] | None] = mapped_column(JSONB(none_as_null=True))
+    proof_destination_audience: Mapped[str | None] = mapped_column(Text)
+    # ADR 0297 source provenance, snapshotted from a verified ``cat2`` preparation
+    # ticket at creation (``approver_tickets.provenance_for``). Private like the
+    # selection columns; NULL on every row created without a ``cat2`` ticket.
+    source_provenance: Mapped[dict[str, Any] | None] = mapped_column(
         JSONB(none_as_null=True), default=None
     )
 
@@ -6365,3 +6421,124 @@ class FactoryVoiceDraft(Base):
     admission_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True))
     disposition: Mapped[str | None] = mapped_column(Text)
     refusal: Mapped[str | None] = mapped_column(Text)
+
+
+class HostedConnectorRegistration(Base):
+    """Immutable UUID identity and operator proof configuration for one hosted connector.
+
+    ADR 0297: every hosted connector registration allocates one persistent UUID
+    whose audience URN is ``urn:curie:connector:<tenant_id>:<id>``. The proxy
+    private key is never stored here; only the derived or externally registered
+    Ed25519 public key (unpadded base64url raw 32 bytes) is persisted.
+    """
+
+    __tablename__ = "hosted_connector_registrations"
+    __table_args__ = (
+        ForeignKeyConstraint(
+            ["tenant_id", "agent_id"],
+            [f"{SCHEMA}.agents.tenant_id", f"{SCHEMA}.agents.id"],
+            name="hosted_connector_registrations_tenant_agent_fkey",
+            ondelete="CASCADE",
+        ),
+        UniqueConstraint(
+            "agent_id",
+            "connector",
+            name="hosted_connector_registrations_agent_connector_key",
+        ),
+        CheckConstraint(
+            "char_length(connector) BETWEEN 1 AND 63",
+            name="hosted_connector_registrations_connector_ck",
+        ),
+        CheckConstraint(
+            "proxy_key_generation >= 1",
+            name="hosted_connector_registrations_proxy_key_generation_ck",
+        ),
+        CheckConstraint(
+            "admitted_agents IS NULL OR jsonb_typeof(admitted_agents) = 'array'",
+            name="hosted_connector_registrations_admitted_agents_ck",
+        ),
+        CheckConstraint(
+            "peer_callers IS NULL OR jsonb_typeof(peer_callers) = 'array'",
+            name="hosted_connector_registrations_peer_callers_ck",
+        ),
+        CheckConstraint(
+            "peer_credential_sha256 IS NULL OR peer_credential_sha256 ~ '^[0-9a-f]{64}$'",
+            name="hosted_connector_registrations_peer_credential_sha256_ck",
+        ),
+        Index("ix_hosted_connector_registrations_tenant_id", "tenant_id"),
+        Index(
+            "ux_hosted_connector_registrations_peer_credential_sha256",
+            "peer_credential_sha256",
+            unique=True,
+            postgresql_where=text("peer_credential_sha256 IS NOT NULL"),
+        ),
+        {"schema": SCHEMA},
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    tenant_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True))
+    agent_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True))
+    connector: Mapped[str] = mapped_column(Text)
+    proof_required: Mapped[bool] = mapped_column(default=False, server_default="false")
+    proxy_key_generation: Mapped[int] = mapped_column(Integer, default=1, server_default="1")
+    proxy_public_key: Mapped[str | None] = mapped_column(Text, default=None)
+    admitted_agents: Mapped[list[str] | None] = mapped_column(JSONB, default=None)
+    # ADR 0297 hosted peer calls: the registration IDs admitted to call this
+    # connector as a peer, this connector's rendered caller-proxy MCP URL and
+    # its operator-configured upload URL. A calling connector's peer-exchange
+    # credential is stored only as the SHA-256 of its bytes.
+    peer_callers: Mapped[list[str] | None] = mapped_column(JSONB, default=None)
+    peer_mcp_url: Mapped[str | None] = mapped_column(Text, default=None)
+    peer_upload_url: Mapped[str | None] = mapped_column(Text, default=None)
+    peer_credential_sha256: Mapped[str | None] = mapped_column(Text, default=None)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now()
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), onupdate=func.now()
+    )
+
+
+class ConnectorApprovalRedemption(Base):
+    """The one execution grant and redeemed approval assertion of a proof approval.
+
+    ADR 0297: the worker registers the single execution grant of an approved,
+    proof-required resume against its approval row. The caller proxy redeems it
+    once; the redeeming transaction spends the grant and stores the signed
+    assertion bytes, nonce and expiry together, so an identical retry by the
+    same destination before expiry gets the original bytes.
+    """
+
+    __tablename__ = "connector_approval_redemptions"
+    __table_args__ = (
+        UniqueConstraint("grant_jti", name="connector_approval_redemptions_grant_jti_key"),
+        UniqueConstraint("nonce", name="connector_approval_redemptions_nonce_key"),
+        CheckConstraint(
+            "(redeemed_at IS NULL AND assertion IS NULL AND nonce IS NULL "
+            "AND expires_at IS NULL AND destination_audience IS NULL) OR "
+            "(redeemed_at IS NOT NULL AND assertion IS NOT NULL AND nonce IS NOT NULL "
+            "AND expires_at IS NOT NULL AND destination_audience IS NOT NULL)",
+            name="connector_approval_redemptions_redeemed_ck",
+        ),
+        {"schema": SCHEMA},
+    )
+
+    approval_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey(
+            f"{SCHEMA}.approvals.id",
+            ondelete="CASCADE",
+            name="connector_approval_redemptions_approval_id_fkey",
+        ),
+        primary_key=True,
+    )
+    grant_jti: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True))
+    grant_exp: Mapped[int] = mapped_column(BigInteger)
+    registered_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now()
+    )
+    destination_audience: Mapped[str | None] = mapped_column(Text, default=None)
+    redeemed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), default=None)
+    assertion: Mapped[str | None] = mapped_column(Text, default=None)
+    nonce: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), default=None)
+    expires_at: Mapped[int | None] = mapped_column(BigInteger, default=None)

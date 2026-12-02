@@ -1130,8 +1130,13 @@ if sys.argv[1:3] == ['template', 'curie-values-lint']:
     test_executable::install(&bin_dir.join("helm"), &wrapper);
 }
 
+/// The Helm reads a surface makes to plan its values, up to the Helm upgrade.
+///
+/// Directly ahead of that upgrade, `up` and `apply` prepare the deployed runner
+/// templates, which reads the serving revision: its history, then that
+/// revision's computed values. Those two reads plan nothing and are left out.
 fn factory_revision_calls(fixture: &HelmFixture) -> Vec<Vec<String>> {
-    fixture
+    let mut calls: Vec<Vec<String>> = fixture
         .calls()
         .lines()
         .take_while(|line| {
@@ -1141,7 +1146,23 @@ fn factory_revision_calls(fixture: &HelmFixture) -> Vec<Vec<String>> {
         })
         .filter_map(|line| line.strip_prefix("FACTORY_CALL: "))
         .map(|line| serde_json::from_str(line).unwrap())
-        .collect()
+        .collect();
+    let is = |call: &Vec<String>, verb: &[&str]| {
+        call.iter()
+            .skip(1)
+            .map(String::as_str)
+            .take(verb.len())
+            .eq(verb.iter().copied())
+    };
+    if let [.., history, values] = calls.as_slice() {
+        if is(history, &["history"])
+            && is(values, &["get", "values"])
+            && values.iter().any(|arg| arg == "--all")
+        {
+            calls.truncate(calls.len() - 2);
+        }
+    }
+    calls
 }
 
 fn factory_consumed_values(fixture: &HelmFixture) -> Vec<Value> {

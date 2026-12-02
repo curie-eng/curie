@@ -71,9 +71,14 @@ def test_candidate_requires_deploy_notices_after_ledger_schema(resource: str) ->
     # Factory question rounds require 0184.
     # Learned memory rules require 0185.
     # The plain feedback cap requires 0186.
+    # Connector decision facts require the 0198 schema.
+    # Hosted connector registrations require the 0199 schema.
+    # Hosted connector peer configuration requires the 0201 schema.
+    # Source-ticket provenance requires the 0202 schema.
     # Reading sealed execution input requires schema revision 0195.
     # Maintenance refusal settlement requires 0197.
-    assert window == {"schema_min": "0197", "schema_head": "0197"}
+    # The 0203 merge revision joins both chains, so it is the floor.
+    assert window == {"schema_min": "0203", "schema_head": "0203"}
 
 
 @pytest.mark.parametrize("field", ["cargo", "chart", "app"])
@@ -104,7 +109,7 @@ def test_new_candidate_has_its_own_window_and_append_only_revision() -> None:
     assert data["windows"].get("0.14.2") == {"schema_min": "0123", "schema_head": "0123"}
     assert data["windows"].get("0.14.3") == {"schema_min": "0140", "schema_head": "0140"}
     assert data["windows"].get("0.14.4") == {"schema_min": "0140", "schema_head": "0140"}
-    assert data["revisions"][-74:] == [
+    assert data["revisions"][-80:] == [
         "0095",
         "0096",
         "0097",
@@ -179,6 +184,12 @@ def test_new_candidate_has_its_own_window_and_append_only_revision() -> None:
         "0195",
         "0193",
         "0197",
+        "0198",
+        "0199",
+        "0200",
+        "0201",
+        "0202",
+        "0203",
     ]
     kinds = json.loads((ROOT / "apps/api/src/curie_api/revision_kinds.json").read_text())
     assert kinds["0102"] == "expand"
@@ -301,7 +312,7 @@ def test_released_0076_startup_refuses_without_migrating_then_candidate_starts(
                 pass
         assert current_revision() == "0100"
         command.upgrade(alembic_config(), load_window().schema_head)
-        assert current_revision() == "0197"
+        assert current_revision() == "0203"
         with TestClient(create_app()) as client:
             response = client.get("/health")
             assert response.status_code == 200
@@ -342,7 +353,7 @@ def test_both_train_heads_upgrade_without_losing_existing_rows(
 
     command.upgrade(alembic_config(), "head")
 
-    assert current_revision() == "0197"
+    assert current_revision() == "0203"
     assert sql_dicts("SELECT name FROM curie.agents WHERE id = :id", {"id": agent_id}) == [
         {"name": "acme-retained"}
     ]

@@ -1026,11 +1026,13 @@ def effective_name_value(values, key):
 
     A release value that is present wins even when it is "" or None (Helm
     deletes a null key, and an empty string renders as empty); only an absent
-    key falls back to the chart default.
+    key falls back to the chart default. The target chart's defaults name
+    nothing until that chart is the installed one.
     """
     if key in values:
         return values[key]
-    return chart_values().get(key)
+    installed = upgraded or scenario["before"] == scenario["after"]
+    return chart_values().get(key) if installed else None
 
 
 def fullname(values):
@@ -1063,7 +1065,18 @@ def sandbox_template(name, image):
                 "app.kubernetes.io/component": "agent-sandbox",
             },
         },
-        "spec": {"podTemplate": {"spec": {"containers": [{"name": "runner", "image": image}]}}},
+        "spec": {
+            "podTemplate": {
+                "metadata": {
+                    "labels": {
+                        "app.kubernetes.io/name": "curie",
+                        "app.kubernetes.io/instance": RELEASE,
+                        "app.kubernetes.io/component": "runner-sandbox",
+                    }
+                },
+                "spec": {"containers": [{"name": "runner", "image": image}]},
+            }
+        },
     }
 
 
@@ -1105,7 +1118,7 @@ def sandbox_templates():
         agent_image = stale.get(agent, agent_image)
         item = sandbox_template(f"{prefix}-agent-{agent}-runner", agent_image)
         item["metadata"]["annotations"] = {"meta.helm.sh/release-name": RELEASE}
-        item["spec"]["podTemplate"]["metadata"] = {"labels": {"curietech.ai/agent": agent}}
+        item["spec"]["podTemplate"]["metadata"]["labels"]["curietech.ai/agent"] = agent
         items.append(item)
     return items
 
@@ -1555,6 +1568,10 @@ if program == "kubectl":
             sys.exit(1)
         print("sandboxclaim deleted")
         sys.exit(0)
+    if args[:3] == ["patch", "namespace", NAMESPACE]:
+        # The runner admission registration of a deployed agent.
+        print(f"namespace/{NAMESPACE} patched")
+        sys.exit(0)
     if args[:2] == ["-n", NAMESPACE] and args[2:4] == ["patch", SANDBOX_TEMPLATES]:
         path = root / "runner-reconcile.json"
         document = json.loads(path.read_text())
@@ -1584,13 +1601,19 @@ if program == "kubectl":
                 sys.exit(1)
             emit(control)
         inputs = retirement_inputs()
+        applied = max(
+            (index for index, call in enumerate(previous) if call[:2] == ["helm", "upgrade"]),
+            default=0,
+        )
         prior_reads = sum(
             call[:5] == ["kubectl", "-n", NAMESPACE, "get", SANDBOX_TEMPLATES]
-            for call in previous
+            for call in previous[applied:]
         )
-        # Only retirement's first read fails; the later canary still sees
-        # the healthy rendered templates and can complete the upgrade.
-        if upgraded and prior_reads == 0:
+        # Template reconciliation reads the templates straight after Helm and
+        # retirement reads them next. Only retirement's read fails; reconciliation
+        # and the later canary still see the healthy rendered templates and can
+        # complete the upgrade.
+        if upgraded and prior_reads == 1:
             if inputs.get("fail_read") == "templates":
                 print("Error from server (Forbidden): templates is forbidden", file=sys.stderr)
                 sys.exit(1)

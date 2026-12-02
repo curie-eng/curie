@@ -15,6 +15,12 @@ else here is the platform's creation-side wiring of decisions 1, 2 and 4:
 4. Creation (decision 4): ``verify_creation`` is the pure ticket, scope and
    requester check; ``check_selected_approvers`` judges each selected person
    from canonical identity records inside the identity writer.
+5. Source provenance (ADR 0297): a ``source_ticket_signer`` registration on an
+   explicit-users route verifies ``cat2`` tickets with an empty ``approvers``
+   array (``verify_source_creation``). Both registration kinds share the
+   two-way route lock and one owner per connector tool, and a ``cat2`` ticket's
+   provenance is snapshotted on the row (``provenance_for``) for the resolve
+   owners' acknowledgement check.
 
 Every refusal here carries a stable code; the creation owners map it onto
 their own response envelope.
@@ -23,6 +29,7 @@ their own response envelope.
 from __future__ import annotations
 
 import hashlib
+import hmac
 import uuid
 from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass
@@ -31,7 +38,8 @@ from typing import Any
 from aci_protocol import ApprovalRequest
 from curie_internal import identity_context as codec
 from curie_internal.approver_ticket import (
-    ApprovalTicket,
+    AnyApprovalTicket,
+    ApprovalTicketV2,
     TicketError,
     check_execution_size,
     verify_preparation,
@@ -48,7 +56,11 @@ from .crud.deployments import list_active_deployment_versions
 from .models import Agent, AgentAccessPolicy, Approval, Principal
 from .remediation_nominations import canonical_text
 from .schemas.agent_access import IssuerSubjectSelectorV1, RoleConfigurationV1
-from .schemas.approvals import ApprovalRouteBinding, ApproverTicketRegistration
+from .schemas.approvals import (
+    ApprovalRouteBinding,
+    ApproverTicketRegistration,
+    SourceTicketSignerRegistration,
+)
 
 # --- refusal codes ------------------------------------------------------------------
 
@@ -77,8 +89,15 @@ REPLAYED = "approval_ticket_replayed"
 ARGUMENTS_UNSTABLE = "approval_ticket_arguments_unstable"
 APPROVER_INACTIVE = "approval_ticket_approver_inactive"
 OUTSIDE_CEILING = "approval_ticket_outside_ceiling"
+# ADR 0297: a source route verifies only ``cat2`` tickets whose approvers are
+# exactly ``[]``; a dynamic route still needs 1 to 16 selected approvers.
+APPROVERS_NOT_EMPTY = "approval_ticket_approvers_not_empty"
+APPROVERS_REQUIRED = "approval_ticket_approvers_required"
+VERSION_UNSUPPORTED = "approval_ticket_version_unsupported"
+SOURCE_SIGNER = "source_ticket_signer"
 
 TICKET_MEMBER = "approval_ticket"
+SELECTOR = "approver_ticket"
 _ROLE: TypeAdapter[Any] = TypeAdapter(RoleConfigurationV1)
 
 
@@ -120,7 +139,7 @@ def verify_ticket(
     key_id: str,
     arguments: dict[str, Any],
     clock: Callable[[], int],
-) -> ApprovalTicket:
+) -> AnyApprovalTicket:
     """Check signed preparation facts using the production argument canonicalizer.
 
     The only ticket source is arguments["approval_ticket"].
@@ -163,6 +182,27 @@ def has_selector(routes: Any) -> bool:
     return next(_selector_bindings(routes), None) is not None
 
 
+def _source_bindings(routes: Any) -> Iterator[tuple[str, dict[str, Any]]]:
+    """Every raw route binding that carries a ``source_ticket_signer`` key, even malformed."""
+
+    if isinstance(routes, dict):
+        for name, binding in routes.items():
+            if isinstance(binding, dict) and SOURCE_SIGNER in binding:
+                yield str(name), binding
+
+
+def has_source_signer(routes: Any) -> bool:
+    """Whether any route of a raw map carries a ``source_ticket_signer`` key, even malformed."""
+
+    return next(_source_bindings(routes), None) is not None
+
+
+def has_ticket_authority(routes: Any) -> bool:
+    """Whether a raw map registers either preparation signing authority (ADR 0271, 0297)."""
+
+    return has_selector(routes) or has_source_signer(routes)
+
+
 def has_separation(routes: Any) -> bool:
     """Whether any route of a raw map carries a ``separation`` key, even malformed."""
 
@@ -174,11 +214,12 @@ def has_separation(routes: Any) -> bool:
 def needs_configuration_version(routes: Any) -> bool:
     """Whether a raw map's replacement is versioned (ADR 0271 decisions 1 and 6).
 
-    Any ``approver_ticket`` or ``separation`` key, even malformed, puts the write
-    on the compare-and-set of ``connector_requester_identity_version``.
+    Any ``approver_ticket``, ``source_ticket_signer`` or ``separation`` key,
+    even malformed, puts the write on the compare-and-set of
+    ``connector_requester_identity_version``.
     """
 
-    return has_selector(routes) or has_separation(routes)
+    return has_ticket_authority(routes) or has_separation(routes)
 
 
 def live_pair(granted_tool: object) -> tuple[str, str] | None:
@@ -209,8 +250,10 @@ def _raw_pairs(routes: Any) -> list[tuple[str, str | None, str | None]]:
     """Every ``(route, connector, tool)`` a raw map registers; unreadable halves are None."""
 
     pairs: list[tuple[str, str | None, str | None]] = []
-    for name, binding in _selector_bindings(routes):
-        ticket = binding["approver_ticket"]
+    bindings = [(name, binding, SELECTOR) for name, binding in _selector_bindings(routes)]
+    bindings += [(name, binding, SOURCE_SIGNER) for name, binding in _source_bindings(routes)]
+    for name, binding, key in bindings:
+        ticket = binding[key]
         connector = ticket.get("connector") if isinstance(ticket, dict) else None
         tool = ticket.get("tool") if isinstance(ticket, dict) else None
         pairs.append(
@@ -244,7 +287,7 @@ def check_bundle_gate(
     for route, connector, tool in pairs:
         if connector is None or tool is None:
             raise BundleGateMismatch(
-                f"route {route!r} carries an approver_ticket registration whose connector "
+                f"route {route!r} carries a ticket signer registration whose connector "
                 "and tool cannot be read, so no bundle can be proven to gate it; rewrite "
                 "the registration"
             )
@@ -253,7 +296,8 @@ def check_bundle_gate(
             raise BundleGateMismatch(
                 f"{subject} does not gate {live!r} on approval route {route!r}, where this "
                 "agent registers its approver_ticket selector; the serving bundle's last "
-                "declaration for that tool must name that route"
+                "declaration for that tool must name that route (also for a "
+                "source_ticket_signer registration)"
             )
 
 
@@ -261,22 +305,27 @@ def check_bundle_gate(
 
 
 def check_pair_conflicts(bindings: dict[str, ApprovalRouteBinding]) -> None:
-    """One connector tool is registered on at most one route of a map."""
+    """One connector tool is registered on at most one route of a map.
+
+    ``approver_ticket`` and ``source_ticket_signer`` share the owner table, so
+    the two registrations are mutually exclusive for a pair (ADR 0297).
+    """
 
     owners: dict[tuple[str, str], str] = {}
     for name, binding in bindings.items():
-        ticket = binding.approver_ticket
-        if ticket is None:
-            continue
-        pair = (ticket.connector, ticket.tool)
-        if pair in owners:
-            raise ApproverTicketRefusal(
-                422,
-                PAIR_CONFLICT,
-                f"connector {ticket.connector!r} tool {ticket.tool!r} is registered on both "
-                f"{owners[pair]!r} and {name!r}; a pair belongs to exactly one route",
-            )
-        owners[pair] = name
+        for ticket in (binding.approver_ticket, binding.source_ticket_signer):
+            if ticket is None:
+                continue
+            pair = (ticket.connector, ticket.tool)
+            if pair in owners:
+                raise ApproverTicketRefusal(
+                    422,
+                    PAIR_CONFLICT,
+                    f"connector {ticket.connector!r} tool {ticket.tool!r} is registered on "
+                    f"both {owners[pair]!r} and {name!r}; a pair has exactly one signing "
+                    "authority on one route",
+                )
+            owners[pair] = name
 
 
 async def _pin_role(session: AsyncSession, agent: Agent, named_version: int) -> str:
@@ -479,14 +528,15 @@ async def prepare_selector_write(
     bindings = {name: ApprovalRouteBinding.model_validate(raw) for name, raw in proposed.items()}
     check_pair_conflicts(bindings)
     stored = agent.approval_routes
-    if any(b.approver_ticket is not None for b in bindings.values()) and not (
-        agent.connector_requester_identity
-    ):
+    if any(
+        b.approver_ticket is not None or b.source_ticket_signer is not None
+        for b in bindings.values()
+    ) and not agent.connector_requester_identity:
         raise ApproverTicketRefusal(
             422,
             REQUIRES_REQUESTER_IDENTITY,
-            "registering an approver_ticket selector requires the agent's "
-            "connector_requester_identity flag on",
+            "registering an approver_ticket selector or a source_ticket_signer requires "
+            "the agent's connector_requester_identity flag on",
         )
     written: dict[str, Any] = {}
     for name, binding in bindings.items():
@@ -529,8 +579,49 @@ async def prepare_selector_write(
             old_version=old_version,
             new_version=new_version,
         )
-        audits.extend(audit for audit in (selector, separation) if audit is not None)
+        source = _source_audit(
+            stored, written, name, old_version=old_version, new_version=new_version
+        )
+        audits.extend(audit for audit in (selector, separation, source) if audit is not None)
     return written, audits
+
+
+def _stored_source(routes: Any, name: str) -> Any:
+    binding = routes.get(name) if isinstance(routes, dict) else None
+    return binding.get(SOURCE_SIGNER) if isinstance(binding, dict) else None
+
+
+def _source_audit(
+    stored: Any,
+    written: dict[str, Any],
+    name: str,
+    *,
+    old_version: int,
+    new_version: int,
+) -> SelectorAudit | None:
+    """The ``source_ticket_signer`` row for one route: registered, replaced or removed."""
+
+    held = isinstance(stored, dict) and isinstance(stored.get(name), dict) and (
+        SOURCE_SIGNER in stored[name]
+    )
+    before, after = _stored_source(stored, name), _stored_source(written, name)
+    if not held and after is None or before == after:
+        return None
+    named = after if isinstance(after, dict) else before if isinstance(before, dict) else {}
+    details = {
+        "route": name,
+        "key_id": named.get("key_id"),
+        "connector": named.get("connector"),
+        "tool": named.get("tool"),
+        "old_key_id": before.get("key_id") if isinstance(before, dict) else None,
+        "old_configuration_version": old_version,
+        "new_configuration_version": new_version,
+    }
+    if not held:
+        return SelectorAudit("source_ticket_signer.registered", details)
+    if after is None:
+        return SelectorAudit("source_ticket_signer.removed", details)
+    return SelectorAudit("source_ticket_signer.replaced", details)
 
 
 def _selector_audit(
@@ -617,16 +708,62 @@ def stored_registrations(routes: Any) -> dict[tuple[str, str], StoredRegistratio
     return found
 
 
-def check_tool_route(agent: Agent | None, data: ApprovalRequest) -> StoredRegistration | None:
+@dataclass(frozen=True)
+class SourceRegistration:
+    """A stored ``source_ticket_signer`` registration read strictly (ADR 0297)."""
+
+    route: str
+    ticket: SourceTicketSignerRegistration
+
+    @property
+    def pair(self) -> tuple[str, str]:
+        return self.ticket.connector, self.ticket.tool
+
+
+Registration = StoredRegistration | SourceRegistration
+
+
+def stored_source_registrations(routes: Any) -> dict[tuple[str, str], SourceRegistration]:
+    """Every stored source signer by pair; malformed or duplicated pairs fail closed."""
+
+    found: dict[tuple[str, str], SourceRegistration] = {}
+    for name, raw in _source_bindings(routes):
+        try:
+            binding = ApprovalRouteBinding.model_validate(raw)
+            signer = binding.source_ticket_signer
+            if signer is None:
+                raise ValueError("incomplete stored registration")
+        except (ValidationError, ValueError, TypeError):
+            raise ApproverTicketRefusal(409, STATE_INVALID) from None
+        registration = SourceRegistration(name, signer)
+        if registration.pair in found:
+            raise ApproverTicketRefusal(409, STATE_INVALID)
+        found[registration.pair] = registration
+    return found
+
+
+def _all_registrations(routes: Any) -> dict[tuple[str, str], Registration]:
+    """Both registration kinds by pair; a pair held by both fails closed."""
+
+    selectors: dict[tuple[str, str], Registration] = dict(stored_registrations(routes))
+    sources = stored_source_registrations(routes)
+    if selectors.keys() & sources.keys():
+        raise ApproverTicketRefusal(409, STATE_INVALID)
+    selectors.update(sources)
+    return selectors
+
+
+def check_tool_route(agent: Agent | None, data: ApprovalRequest) -> Registration | None:
     """Lock a registered connector tool to its route, both ways (plan D7).
 
     The lock key is parsed only from ``granted_tool``; ``gate_kind`` never
     enables or bypasses it, and a routeless or empty route is not the owning
-    route. Returns the registration for a dynamic request, None for an
-    ordinary one.
+    route. Returns the registration (an ``approver_ticket`` selector or an
+    ADR 0297 ``source_ticket_signer``) for a ticket-bearing request, None for
+    an ordinary one.
     """
 
-    registered = stored_registrations(None if agent is None else agent.approval_routes)
+    registered = _all_registrations(None if agent is None else agent.approval_routes)
     pair = live_pair(data.granted_tool)
     owner = None if pair is None else registered.get(pair)
     if owner is not None and data.route != owner.route:
@@ -652,7 +789,7 @@ def check_tool_route(agent: Agent | None, data: ApprovalRequest) -> StoredRegist
 
 async def locked_tool_route(
     session: AsyncSession, data: ApprovalRequest,
-) -> StoredRegistration | None:
+) -> Registration | None:
     """``check_tool_route`` on the agent row locked in the inserting transaction.
 
     Decision 2 holds at the final creation commit, not only at the first read:
@@ -687,8 +824,61 @@ def verify_creation(
     data: ApprovalRequest,
     original: codec.InvocationContextV1,
     clock: Callable[[], int],
-) -> ApprovalTicket:
-    """The pure creation checks (plan D8), in order; returns the verified ticket."""
+) -> AnyApprovalTicket:
+    """The pure creation checks (plan D8), in order; returns the verified ticket.
+
+    A ``cat2`` ticket is accepted on a selector route too (ADR 0297), and still
+    needs 1 to 16 selected approvers there.
+    """
+
+    ticket = _verified_ticket(registration, agent=agent, data=data, original=original, clock=clock)
+    if not ticket.approvers:
+        raise ApproverTicketRefusal(422, APPROVERS_REQUIRED)
+    accounts: set[tuple[str, str, str, str]] = set()
+    for approver in ticket.approvers:
+        namespaces: set[tuple[str, str]] = set()
+        for account in approver.recipient_accounts or ():
+            place = (account.installation_id, account.namespace.id)
+            full = (account.provider, *place, account.account_id)
+            if place in namespaces or full in accounts:
+                raise _ticket_refusal("recipient_duplicate")
+            namespaces.add(place)
+            accounts.add(full)
+    return ticket
+
+
+def verify_source_creation(
+    registration: SourceRegistration,
+    *,
+    agent: Agent,
+    data: ApprovalRequest,
+    original: codec.InvocationContextV1,
+    clock: Callable[[], int],
+) -> ApprovalTicketV2:
+    """The provenance-only creation checks (ADR 0297); returns the verified ``cat2`` ticket.
+
+    The same signature, freshness, digest, scope and requester checks as a
+    selector route. The ticket must be ``cat2`` and its ``approvers`` exactly
+    ``[]``: the route's explicit users list decides who resolves.
+    """
+
+    ticket = _verified_ticket(registration, agent=agent, data=data, original=original, clock=clock)
+    if not isinstance(ticket, ApprovalTicketV2):
+        raise ApproverTicketRefusal(422, VERSION_UNSUPPORTED)
+    if ticket.approvers:
+        raise ApproverTicketRefusal(422, APPROVERS_NOT_EMPTY)
+    return ticket
+
+
+def _verified_ticket(
+    registration: Registration,
+    *,
+    agent: Agent,
+    data: ApprovalRequest,
+    original: codec.InvocationContextV1,
+    clock: Callable[[], int],
+) -> AnyApprovalTicket:
+    """Signature, freshness, digest, scope and original-requester checks, in order."""
 
     arguments = data.granted_arguments
     assert isinstance(arguments, dict)
@@ -721,23 +911,13 @@ def verify_creation(
         != (scope.tenant_id, canonical.issuer, canonical.subject)
     ):
         raise _ticket_refusal("requester_mismatch")
-    accounts: set[tuple[str, str, str, str]] = set()
-    for approver in ticket.approvers:
-        namespaces: set[tuple[str, str]] = set()
-        for account in approver.recipient_accounts or ():
-            place = (account.installation_id, account.namespace.id)
-            full = (account.provider, *place, account.account_id)
-            if place in namespaces or full in accounts:
-                raise _ticket_refusal("recipient_duplicate")
-            namespaces.add(place)
-            accounts.add(full)
     return ticket
 
 
 async def check_selected_approvers(
     session: AsyncSession,
     registration: StoredRegistration,
-    ticket: ApprovalTicket,
+    ticket: AnyApprovalTicket,
     *,
     tenant_id: uuid.UUID,
 ) -> None:
@@ -776,15 +956,25 @@ async def check_selected_approvers(
 
 
 async def nonce_spent(session: AsyncSession, agent_id: uuid.UUID, nonce: str) -> bool:
-    """Whether this agent already stored an approval spending ``nonce``."""
+    """Whether this agent already stored an approval spending ``nonce``.
+
+    A dynamic row spends it in ``selection_nonce``; a provenance snapshot
+    (ADR 0297) spends it in ``source_provenance``, which a unique index covers.
+    """
 
     found = await session.scalar(
-        select(Approval.id).where(Approval.agent_id == agent_id, Approval.selection_nonce == nonce)
+        select(Approval.id).where(
+            Approval.agent_id == agent_id,
+            (Approval.selection_nonce == nonce)
+            | (Approval.source_provenance["nonce"].astext == nonce),
+        ).limit(1)
     )
     return found is not None
 
 
-def selection_for(registration: StoredRegistration, ticket: ApprovalTicket) -> ApprovalSelection:
+def selection_for(
+    registration: StoredRegistration, ticket: AnyApprovalTicket,
+) -> ApprovalSelection:
     """The immutable selection snapshot a dynamic approval stores."""
 
     return ApprovalSelection(
@@ -807,14 +997,95 @@ def arguments_stable(stored: Any, requested: Any) -> bool:
         return False
 
 
+def provenance_for(
+    registration: Registration, ticket: AnyApprovalTicket,
+) -> dict[str, Any] | None:
+    """The immutable source provenance a ``cat2`` row stores (ADR 0297), else None.
+
+    Both resolve owners compare an acknowledgement with ``source_revision``
+    here, never with the stored ticket text.
+    """
+
+    if not isinstance(ticket, ApprovalTicketV2):
+        return None
+    return {
+        "registration": SOURCE_SIGNER if isinstance(registration, SourceRegistration) else SELECTOR,
+        "route": registration.route,
+        "connector": registration.ticket.connector,
+        "tool": registration.ticket.tool,
+        "key_id": registration.ticket.key_id,
+        "nonce": ticket.nonce,
+        "requester": ticket.requester.model_dump(),
+        "arguments_sha256": ticket.arguments_sha256,
+        "ai_transcribed": ticket.ai_transcribed,
+        "source_revision": ticket.source_revision,
+    }
+
+
+def flagged_revision(row: Approval) -> str | None:
+    """The revision a stored row requires an approval to acknowledge, or None.
+
+    A malformed snapshot fails closed as a revision nothing can equal.
+    """
+
+    provenance = row.source_provenance
+    if provenance is None:
+        return None
+    if not isinstance(provenance, dict) or type(provenance.get("ai_transcribed")) is not bool:
+        return ""
+    revision = provenance.get("source_revision")
+    if not provenance["ai_transcribed"]:
+        return None
+    return revision if isinstance(revision, str) and revision else ""
+
+
+SOURCE_ACK_REQUIRED = "source_ack_required"
+
+
+def source_acknowledgement(
+    row: Approval,
+    *,
+    decision: str,
+    revision: str | None,
+    revision_sha256: str | None,
+) -> dict[str, str] | None:
+    """The acknowledgement an approval stores, or a 403 ``source_ack_required``.
+
+    ADR 0297: approving a flagged row needs the exact snapshotted revision,
+    submitted as text (CLI and console) or as its SHA-256 (the Slack control,
+    whose option value cannot hold a 256-byte revision). A rejection, and any
+    row without a flagged snapshot, needs and stores none.
+    """
+
+    required = flagged_revision(row)
+    if decision != "approved" or required is None:
+        return None
+    if revision is not None:
+        matched = bool(required) and revision == required
+    else:
+        expected = hashlib.sha256(required.encode("utf-8")).hexdigest()
+        matched = (
+            bool(required)
+            and isinstance(revision_sha256, str)
+            and hmac.compare_digest(revision_sha256, expected)
+        )
+    if not matched:
+        raise ApproverTicketRefusal(403, SOURCE_ACK_REQUIRED)
+    return {"source_revision": required}
+
+
 def creation_evidence(
-    registration: StoredRegistration,
-    ticket: ApprovalTicket,
+    registration: Registration,
+    ticket: AnyApprovalTicket,
 ) -> dict[str, Any]:
     """The created audit entry's selection evidence; never the ticket text."""
 
-    return {
-        "kind": "approver_ticket_selection",
+    evidence: dict[str, Any] = {
+        "kind": (
+            "source_ticket_provenance"
+            if isinstance(registration, SourceRegistration)
+            else "approver_ticket_selection"
+        ),
         "route": registration.route,
         "key_id": registration.ticket.key_id,
         "connector": registration.ticket.connector,
@@ -823,6 +1094,13 @@ def creation_evidence(
         "arguments_sha256": ticket.arguments_sha256,
         "approver_count": len(ticket.approvers),
     }
+    if isinstance(ticket, ApprovalTicketV2):
+        evidence["ai_transcribed"] = ticket.ai_transcribed
+        revision = ticket.source_revision
+        evidence["source_revision_sha256"] = (
+            None if revision is None else hashlib.sha256(revision.encode("utf-8")).hexdigest()
+        )
+    return evidence
 
 
 async def serving_versions(

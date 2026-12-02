@@ -509,6 +509,11 @@
           ],
           "default": null,
           "title": "Url"
+        },
+        "workload_proof_verification": {
+          "default": false,
+          "title": "Workload Proof Verification",
+          "type": "boolean"
         }
       },
       "title": "ConnectorSpec",

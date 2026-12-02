@@ -406,6 +406,12 @@ class ConnectorSpec(BaseModel):
     # nothing writable, which keeps the render unchanged.
     scratch: ConnectorScratch | None = None
 
+    # Explicit receiver capability declaration for ADR 0297 workload proof.
+    # Hosted connectors must opt in here before an operator can enable
+    # `proof_required` on them; the renderer refuses to emit `CURIE_CONNECTOR_PROOF_*`
+    # for a connector that does not declare it enforces workload proofs.
+    workload_proof_verification: bool = Field(default=False, strict=True)
+
     # -- remote form --
     url: str | None = None
     headers: dict[str, str] = Field(default_factory=dict)
@@ -1101,6 +1107,15 @@ def validate_connectors(data: Any) -> tuple[ConnectorsFile | None, list[tuple[st
                     "connectors.remote_has_config",
                     f"{where}: `config` is delivered to a container Curie starts; a `url` "
                     "connector is already running elsewhere, so the setting would go nowhere",
+                )
+            )
+        if spec.url and spec.workload_proof_verification:
+            errors.append(
+                (
+                    "connectors.remote_has_workload_proof_verification",
+                    f"{where}: `workload_proof_verification` applies to a hosted connector "
+                    "Curie runs; a `url` connector is already running elsewhere and cannot "
+                    "receive ADR 0297 workload proof",
                 )
             )
         if spec.no_client_auth is not None and not spec.no_client_auth.strip():

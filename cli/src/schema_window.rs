@@ -791,10 +791,17 @@ print(json.dumps(graph))
         // Factory question rounds require 0184.
         // Learned memory rules require 0185.
         // The plain feedback cap requires 0186.
+        // The triage schema removal, a contract revision, requires 0188, the floor.
+        // Connector decision facts require the 0198 schema.
+        // Hosted connector registrations require the 0199 schema.
+        // Connector approval redemptions require the 0200 schema.
+        // Hosted connector peer configuration requires the 0201 schema.
+        // Source-ticket provenance requires the 0202 schema.
         // Reading sealed execution input requires schema revision 0195.
         // Maintenance refusal settlement requires 0197.
-        assert_eq!(candidate.schema_min, "0197");
-        assert_eq!(candidate.schema_head, "0197");
+        // The 0203 merge revision joins both chains, so it is the floor.
+        assert_eq!(candidate.schema_min, "0203");
+        assert_eq!(candidate.schema_head, "0203");
         assert_eq!(
             candidate.schema_head.as_str(),
             catalog().revisions.last().unwrap()
@@ -874,7 +881,13 @@ print(json.dumps(graph))
         assert!(!live_in_window("0194", &current));
         assert!(!live_in_window("0195", &current));
         assert!(!live_in_window("0193", &current));
-        assert!(live_in_window("0197", &current));
+        assert!(!live_in_window("0197", &current));
+        assert!(!live_in_window("0198", &current));
+        assert!(!live_in_window("0199", &current));
+        assert!(!live_in_window("0200", &current));
+        assert!(!live_in_window("0201", &current));
+        assert!(!live_in_window("0202", &current));
+        assert!(live_in_window("0203", &current));
         assert!(!live_in_window("0075", &current));
         assert!(!live_in_window("0076", &current));
         let retained = window_for("0.12.0").expect("published foundation remains catalogued");

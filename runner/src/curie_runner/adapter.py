@@ -73,7 +73,6 @@ from .personal_auth import (
     PersonalConfigDirs,
     effective_auth_mode,
     inspect_managed_policy,
-    inspect_workspace_settings,
     personal_cli_env,
     require_claude_reviewer_model,
     require_owner_grant,
@@ -184,13 +183,18 @@ def _recover_assistant_groups(
 # the flag-settings layer (``ClaudeAgentOptions.settings``, the ``--settings``
 # CLI flag, highest priority among user-controlled settings), and with both
 # texts empty the CLI emits no attribution instruction at all, so no model --
-# Claude or otherwise -- ever sees one.
+# Claude or otherwise -- ever sees one. This is the only settings layer the
+# runner uses (ADR 0298). It is passed as inline JSON on the CLI's argv, not
+# as a file, so there is nothing on disk for the agent to rewrite.
 _SDK_ATTRIBUTION_OFF_SETTINGS = json.dumps({"attribution": {"commit": "", "pr": ""}})
 _SDK_TITLE_MODEL_ENV = "ANTHROPIC_DEFAULT_HAIKU_MODEL"
 _SDK_REVIEWER_MODEL_ENV = "ANTHROPIC_DEFAULT_OPUS_MODEL"
-# The settings the CLI loads, passed explicitly (#3766, ADR-0189). Today's
-# loading, kept on purpose: ``[]`` would also stop a workspace ``CLAUDE.md``.
-_SETTING_SOURCES: tuple[SettingSource, ...] = ("user", "project", "local")
+# The CLI loads no setting source (ADR 0298, amending ADR 0189). The ``user``,
+# ``project`` and ``local`` settings files are all agent writable, and the CLI
+# applies a file written mid-session to the next tool call: its hooks run and
+# its ``env`` reaches the process that holds the model credential. The runner
+# reads the workspace instruction files itself (workspace_instructions.py).
+_SETTING_SOURCES: tuple[SettingSource, ...] = ()
 _SDK_DISABLE_TERMINAL_TITLE_ENV = "CLAUDE_CODE_DISABLE_TERMINAL_TITLE"
 
 
@@ -713,9 +717,9 @@ def build_options(
         # ADR-0189). ``None`` would mean "every skill the CLI has", built-ins
         # such as ``update-config`` included, so it is never passed.
         skills=list(skills or []),
-        # Explicit, because with ``skills`` set the SDK otherwise fills in
-        # ``["user", "project"]`` and quietly drops ``local``. This keeps the
-        # settings loading the runner had before ``skills`` was passed.
+        # Explicit and empty, because with ``skills`` set the SDK otherwise
+        # fills in ``["user", "project"]``. An empty list reaches the CLI as
+        # ``--setting-sources=``, which loads no settings file.
         setting_sources=list(_SETTING_SOURCES),
         **thinking_option,
         **cwd_option,
@@ -841,7 +845,6 @@ class ClaudeAgentSession:
         options_env = self._options.env
         # An explicit value, including an empty one, fences the inherited grant.
         grant = require_owner_grant({**snapshot, **options_env})
-        inspect_workspace_settings(self._options.cwd or os.getcwd())
         inspect_managed_policy(
             implementer_model=self._options.model,
             reviewer_model=options_env.get(_SDK_REVIEWER_MODEL_ENV),

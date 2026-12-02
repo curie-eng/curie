@@ -20,6 +20,8 @@ card renderer imports them so the two sides cannot drift.
 
 from __future__ import annotations
 
+import hashlib
+import html
 import json
 import logging
 import re
@@ -62,6 +64,60 @@ REJECT_NOTE_ACTION_ID = "curie-approval-reject-note"
 # ``private_metadata`` because a view submission carries no channel or message of
 # its own.
 NOTE_MODAL_CALLBACK_ID = "curie-approval-note"
+
+# ADR 0297: the initially unchecked "Verified against the source document"
+# control a card carries when its signed preparation flags AI-transcribed
+# content. Its one option's value is ``sha256:<hex>`` of the displayed revision
+# (a Slack option value holds at most 150 characters, a revision up to 256
+# bytes); an Approve click forwards the digest only while the box is checked,
+# and the API compares it with the revision it snapshotted at creation.
+# Toggling the box is an ordinary block action that resolves nothing.
+SOURCE_ACK_BLOCK_ID = "curie-approval-source-ack"
+SOURCE_ACK_ACTION_ID = "curie-approval-source-ack"
+SOURCE_ACK_LABEL = "Verified against the source document"
+_SOURCE_ACK_PREFIX = "sha256:"
+_SHA256_HEX = re.compile(r"[0-9a-f]{64}")
+
+
+def source_ack_value(revision: str) -> str:
+    """The checkbox option value that acknowledges ``revision``."""
+
+    return _SOURCE_ACK_PREFIX + hashlib.sha256(revision.encode("utf-8")).hexdigest()
+
+
+def checked_source_ack(body: dict[str, Any]) -> str | None:
+    """The revision digest a click's card has checked, or None when unchecked.
+
+    Read from the interaction's ``state.values`` for the acknowledgement block,
+    which Slack sends with every block action on the message.
+    """
+
+    state = body.get("state")
+    values = state.get("values") if isinstance(state, dict) else None
+    block = values.get(SOURCE_ACK_BLOCK_ID) if isinstance(values, dict) else None
+    element = block.get(SOURCE_ACK_ACTION_ID) if isinstance(block, dict) else None
+    selected = element.get("selected_options") if isinstance(element, dict) else None
+    if not isinstance(selected, list):
+        return None
+    for option in selected:
+        value = option.get("value") if isinstance(option, dict) else None
+        if isinstance(value, str) and value.startswith(_SOURCE_ACK_PREFIX):
+            digest = value[len(_SOURCE_ACK_PREFIX):]
+            if _SHA256_HEX.fullmatch(digest):
+                return digest
+    return None
+
+
+def _ack_digest(value: object) -> str | None:
+    return value if isinstance(value, str) and _SHA256_HEX.fullmatch(value) else None
+
+
+def ack_kwargs(digest: str | None) -> dict[str, Any]:
+    """Resolver keyword for a checked acknowledgement; nothing when unchecked."""
+
+    return {"source_revision_sha256": digest} if digest is not None else {}
+
+
 _NOTE_BLOCK_ID = "note"
 _NOTE_ACTION_ID = "note-input"
 
@@ -317,6 +373,7 @@ class ApprovalResolveClient:
         note: str | None = None,
         test_driver: bool = False,
         evidence: Mapping[str, object] | None = None,
+        source_revision_sha256: str | None = None,
     ) -> ResolveOutcome:
         body: dict[str, Any] = {"decision": decision}
         # Only send the key when the approver typed something. The field is
@@ -325,6 +382,8 @@ class ApprovalResolveClient:
         # resolution_note the resume turn then interpolates as ``Note: .``.
         if note:
             body["note"] = note
+        if source_revision_sha256 is not None:
+            body["source_revision_sha256"] = source_revision_sha256
         mint_args: dict[str, Any] = {
             "subject": actor,
             "actor_channel": actor_channel,
@@ -465,7 +524,7 @@ def settled_approval_card(
                 "emoji": True,
             },
         },
-        {"type": "section", "text": {"type": "mrkdwn", "text": summary}},
+        {"type": "section", "text": {"type": "plain_text", "text": summary, "emoji": False}},
     ]
     # Omitted rather than rendered empty when unknown: a card remembered before
     # #1084 carries no requester, and "Requested by <@" of nothing reads as a
@@ -565,10 +624,11 @@ def _card_summary_text(message: dict[str, Any]) -> str:
     """
 
     parts = [
-        text
+        escape_mrkdwn(html.unescape(text))
         for block in message.get("blocks") or []
         if block.get("type") == "section"
-        for text in [(block.get("text") or {}).get("text")]
+        for text_object in [block.get("text") or {}]
+        for text in [text_object.get("text")]
         if text
     ]
     return "\n".join(parts)
@@ -678,7 +738,8 @@ def _verdict_line(
 
 
 def build_note_modal(
-    *, approval_id: str, channel: str, card_ts: str, decision: str
+    *, approval_id: str, channel: str, card_ts: str, decision: str,
+    source_revision_sha256: str | None = None,
 ) -> dict[str, Any]:
     """The dialog that collects an OPTIONAL note before resolving (#1053).
 
@@ -699,6 +760,9 @@ def build_note_modal(
                 "channel": channel,
                 "card_ts": card_ts,
                 "decision": decision,
+                # ADR 0297: the card's checked acknowledgement, carried to submit.
+                **({} if source_revision_sha256 is None
+                   else {"source_revision_sha256": source_revision_sha256}),
             }
         ),
         "title": {"type": "plain_text", "text": f"{verb} request"},
@@ -754,6 +818,7 @@ def open_note_dialog(
     if not approval_id or not channel or not user or not card_ts:
         log.info("approval action without id/channel/user/message, skipping")
         return None
+    acknowledged = checked_source_ack(body)
 
     try:
         web_client.views_open(
@@ -763,6 +828,7 @@ def open_note_dialog(
                 channel=channel,
                 card_ts=card_ts,
                 decision=decision,
+                source_revision_sha256=acknowledged,
             ),
         )
         return None
@@ -781,6 +847,7 @@ def open_note_dialog(
         resolver=resolver,
         log=log,
         slack=approval_slack_evidence(body),
+        source_revision_sha256=acknowledged,
     )
     # Every outcome is rendered, not just the success (#1085). The in-view error
     # channel the submit path uses cannot fire here -- there is no view, that is
@@ -856,6 +923,7 @@ def resolve_note_submission(
         actor_channel=channel,
         note=note,
         **evidence_kwargs(approval_slack_evidence(body)),
+        **ack_kwargs(_ack_digest(meta.get("source_revision_sha256"))),
     )
     response_action = (
         None
@@ -1067,6 +1135,7 @@ def _resolve_and_render(
     resolver: ApprovalResolution[ResolveOutcome],
     log: logging.Logger,
     slack: dict[str, Any] | None = None,
+    source_revision_sha256: str | None = None,
 ) -> ResolveOutcome:
     """Resolve one approval and hand the verdict to ``_render_outcome``.
 
@@ -1084,6 +1153,7 @@ def _resolve_and_render(
         actor_channel=channel,
         note=note,
         **evidence_kwargs(slack),
+        **ack_kwargs(source_revision_sha256),
     )
     _render_outcome(
         approval_id=approval_id,
@@ -1228,6 +1298,7 @@ def resolve_approval_action(
         actor_channel=channel,
         note=None,
         **evidence_kwargs(approval_slack_evidence(body)),
+        **ack_kwargs(checked_source_ack(body)),
     )
     return ImmediateClick(
         approval_id=approval_id,

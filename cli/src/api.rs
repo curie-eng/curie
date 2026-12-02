@@ -207,6 +207,29 @@ pub struct ListedTargets {
 }
 
 #[derive(Debug, Clone, Deserialize, Default)]
+pub struct ConnectorProxyIdentitySpec {
+    pub connector: String,
+    pub registration_id: String,
+    pub tenant_id: String,
+    pub audience: String,
+    pub issuer: String,
+    pub exchange_audience: String,
+    pub secret_name: String,
+    #[serde(default)]
+    pub labels: std::collections::BTreeMap<String, String>,
+    pub key_generation: u64,
+    #[serde(default)]
+    pub registered_public_key: Option<String>,
+    /// ADR 0297 hosted peer calls: the Secret holding this connector's
+    /// peer-exchange credential, which the in-cluster reconciler writes.
+    #[serde(default)]
+    pub peer_credential_secret_name: Option<String>,
+    /// The SHA-256 the API holds for that credential, once registered.
+    #[serde(default)]
+    pub registered_peer_credential_sha256: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
 pub struct ConnectorManifests {
     #[serde(default)]
     pub manifests: Vec<serde_json::Value>,
@@ -226,6 +249,10 @@ pub struct ConnectorManifests {
     /// list means no triggers (the schema's empty default).
     #[serde(default)]
     pub triggers: Vec<serde_json::Value>,
+    /// Public metadata for proof-required connectors whose proxy keypair is
+    /// generated locally where its Secret is created (ADR 0297).
+    #[serde(default)]
+    pub proxy_identities: Vec<ConnectorProxyIdentitySpec>,
 }
 
 /// One of an agent's channel bindings (ADR-0118, #1525): `kind` names the
@@ -474,10 +501,15 @@ pub struct ApprovalRouteBindingResponse {
         skip_serializing_if = "Option::is_none"
     )]
     pub remind_every_s: Option<Option<u64>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proof_required_tools: Option<Vec<String>>,
     /// ADR 0271: the approver-ticket selector registered on this route, with
     /// the server-owned pinned `ceiling.approver_role`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub approver_ticket: Option<ApproverTicketResponse>,
+    /// ADR 0297: the source-ticket signer registered on this route.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_ticket_signer: Option<SourceTicketSignerResponse>,
     /// ADR 0271: the stored effective separation policy for the selector.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub separation: Option<ApprovalSeparationResponse>,
@@ -497,6 +529,20 @@ pub struct ApproverTicketResponse {
     pub public_key: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ceiling: Option<ApproverCeilingResponse>,
+}
+
+/// A route's source-ticket signer registration as the API returns it (ADR
+/// 0297). Tolerant of fields a newer server adds.
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
+pub struct SourceTicketSignerResponse {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub connector: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub public_key: Option<String>,
 }
 
 /// The operator-approved ceiling of a registration. `approver_role` is the
@@ -677,7 +723,11 @@ pub struct ApprovalRouteBindingWrite {
     )]
     pub remind_every_s: Option<Option<u64>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proof_required_tools: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub approver_ticket: Option<ApproverTicketWrite>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_ticket_signer: Option<SourceTicketSignerWrite>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub separation: Option<ApprovalSeparationWrite>,
 }
@@ -692,6 +742,17 @@ pub struct ApproverTicketWrite {
     pub key_id: String,
     pub public_key: String,
     pub ceiling: ApproverCeilingWrite,
+}
+
+/// A source-ticket signer registration as an operator writes it (ADR 0297).
+/// Strict: an unknown key is refused locally, never dropped.
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct SourceTicketSignerWrite {
+    pub connector: String,
+    pub tool: String,
+    pub key_id: String,
+    pub public_key: String,
 }
 
 /// The ceiling of a registration. `approver_role` is server-owned: it may be
@@ -843,7 +904,11 @@ pub struct RouteBindingInput {
     #[serde(default, deserialize_with = "deserialize_route_deadline")]
     pub expires_in_seconds: Option<Option<u64>>,
     #[serde(default)]
+    pub proof_required_tools: Option<Vec<String>>,
+    #[serde(default)]
     pub approver_ticket: Option<ApproverTicketWrite>,
+    #[serde(default)]
+    pub source_ticket_signer: Option<SourceTicketSignerWrite>,
     #[serde(default)]
     pub separation: Option<ApprovalSeparationWrite>,
     #[serde(
@@ -883,7 +948,9 @@ impl From<RouteBindingInput> for ApprovalRouteBindingWrite {
             notification: input.notification,
             approvers: input.approvers.map(Into::into),
             expires_in_seconds: input.expires_in_seconds,
+            proof_required_tools: input.proof_required_tools,
             approver_ticket: input.approver_ticket,
+            source_ticket_signer: input.source_ticket_signer,
             separation: input.separation,
             remind_every_s: input.remind_every_s,
         }
@@ -920,6 +987,10 @@ pub struct ApprovalRecord {
     /// channel applies.
     #[serde(default)]
     pub card_channel: Option<String>,
+    /// ADR 0297: the signed source revision an approver must verify and pass as
+    /// `--source-revision` to approve. None when the preparation is unflagged.
+    #[serde(default)]
+    pub source_revision: Option<String>,
 }
 
 /// The RECORDED outcome of one administrative recovery: the body of `POST
@@ -5975,10 +6046,12 @@ impl ApiClient {
         decision: &str,
         principal_token: &str,
         note: Option<&str>,
+        source_revision: Option<&str>,
     ) -> Result<ApprovalRecord> {
         let body = ApprovalResolve {
             decision: decision.to_string(),
             note: note.map(str::to_string),
+            source_revision: source_revision.map(str::to_string),
         };
         let resp = self
             .send_request(

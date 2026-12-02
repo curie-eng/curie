@@ -496,6 +496,31 @@ _NON_BOOT_ALLOWLIST: frozenset[str] = frozenset(
         "CURIE_CALLER_PROXY_CONNECTOR",
         "CURIE_CALLER_PROXY_GRANT_STORE",
         "CURIE_CALLER_PROXY_GRANT_STORE_PASSWORD",
+        # ADR 0297 workload proof exchange config, read by curie_connector_proxy.server
+        # inside the connector pod's caller-proxy sidecar container (never a sandbox).
+        "CURIE_CALLER_PROXY_PROOF_REQUIRED",
+        "CURIE_CALLER_PROXY_PROOF_ISSUER",
+        "CURIE_CALLER_PROXY_PROOF_AUDIENCE",
+        "CURIE_CALLER_PROXY_PROOF_EXCHANGE_URL",
+        "CURIE_CALLER_PROXY_PROOF_CA_FILE",
+        "CURIE_CALLER_PROXY_PROOF_IDENTITY_FILE",
+        # ADR 0297 run 4: the tools whose calls redeem an approval assertion,
+        # read by the same caller-proxy sidecar (never a sandbox).
+        "CURIE_CALLER_PROXY_PROOF_APPROVAL_TOOLS",
+        # ADR 0297 run 6: the peer connectors admitted to call this connector and
+        # the agents they may act for, read by the same caller-proxy sidecar.
+        "CURIE_CALLER_PROXY_PEER_CALLERS",
+        "CURIE_CALLER_PROXY_PEER_ADMITS",
+        # ADR 0297 workload proof verifier config, written by curie_connector_proxy.hosting
+        # onto the hosted connector server subprocess inside the connector pod (never a sandbox).
+        "CURIE_CONNECTOR_PROOF_REQUIRED",
+        "CURIE_CONNECTOR_PROOF_ISSUER",
+        "CURIE_CONNECTOR_PROOF_AUDIENCE",
+        "CURIE_CONNECTOR_PROOF_JWKS_ORIGIN",
+        "CURIE_CONNECTOR_PROOF_CA_FILE",
+        # ADR 0297 run 2b: written by curie_connector_proxy.hosting onto the static
+        # host's implementation when its upload listener requires proof (never a sandbox).
+        "CURIE_CONNECTOR_UPLOAD_PROOF_REQUIRED",
         # runner-local harness selection (ADR-0060, #844); read by the runner from
         # its own env to pick the active harness, unset selects the built-in
         # Claude. Not a boot contract key.

@@ -590,6 +590,11 @@ pub(crate) enum LocalAction {
         /// Optional note recorded with the resolution (with --resolve).
         #[arg(long)]
         note: Option<String>,
+        /// The source revision you verified against the source document (with
+        /// --resolve). Required to approve an approval whose signed preparation
+        /// flags AI-transcribed content; it must equal the revision shown by --list.
+        #[arg(long, value_name = "REVISION")]
+        source_revision: Option<String>,
         /// Administratively mint a reusable, subject-bound operator principal.
         /// The token is delivered once; export it as
         /// CURIE_APPROVAL_PRINCIPAL_TOKEN before resolving.

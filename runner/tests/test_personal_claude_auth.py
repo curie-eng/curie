@@ -19,8 +19,8 @@ control shows the input is live in this CLI, so the personal case is a real
 exclusion and not an input the CLI ignores anyway. The env the CLI receives
 keeps only model selection, three runner-owned settings and the installation's
 nonessential traffic switch from the provider namespaces. Mandatory managed
-policy that forces gateway authentication, and workspace settings that add a
-competing source, are refused before the CLI starts.
+policy that forces gateway authentication is refused before the CLI starts.
+Workspace settings that name a competing source are never loaded (ADR 0298).
 
 AC 2, refusals: a missing, empty or blank grant with every competing source
 still present, an unknown mode, and a missing or non-Claude reviewer model each
@@ -398,10 +398,14 @@ def control_auth_token(installation: Installation) -> None:
 
 def control_api_key_helper(installation: Installation) -> None:
     # Docs: apiKeyHelper, rank 4, beats CLAUDE_CODE_OAUTH_TOKEN, rank 5.
-    # Observed on CLI 2.1.301: the helper output goes as x-api-key.
-    assert helper_marker(installation).is_file(), "the apiKeyHelper never ran"
+    # Observed on CLI 2.1.301 with the ``user`` setting source loaded: the
+    # helper ran and its output went as x-api-key. The CLI now starts with no
+    # setting source (ADR 0298), so the user settings file that names the
+    # helper is not loaded in service mode either, and the grant is used.
+    assert not helper_marker(installation).exists(), "the apiKeyHelper ran in service mode"
     [request, *_] = model_requests_on(installation, FIRST_PARTY_HOST)
-    assert request.api_key == "apiKeyHelper key", request.api_key
+    assert request.bearer == "owner grant", request.bearer
+    assert request.api_key is None, request.api_key
 
 
 def control_base_url(installation: Installation) -> None:
@@ -549,7 +553,8 @@ def test_the_same_input_is_live_in_service_mode(
     install: Installation, monkeypatch: pytest.MonkeyPatch, input_class: str
 ) -> None:
     # The positive control for the case above: same inputs, mode absent, so the
-    # exclusion is a real one and not an input this CLI ignores anyway.
+    # exclusion is a real one and not an input this CLI ignores anyway. The one
+    # exception is the user settings credential helper, which no mode loads.
     case = INPUT_CLASSES[input_class]
     case.plant(install, monkeypatch)
     if not case.control_drops_grant:
@@ -903,8 +908,8 @@ MANAGED_REFUSALS: dict[str, dict[str, object]] = {
     "denied-models-not-a-list": {"managed-settings.json": {"deniedModels": "opus"}},
     "drop-in-denied-models-opus": {"managed-settings.d/30-denied.json": {"deniedModels": ["opus"]}},
     # ``fallbackModel`` refuses whatever it holds. Subagents inherit it, and a
-    # failed reviewer request then moves to it (the service control in
-    # test_personal_claude_reviewers.py, observed through workspace settings).
+    # failed reviewer request then moves to it (observed on CLI 2.1.301
+    # through workspace settings, while the CLI still loaded them).
     "fallback-model": {"managed-settings.json": {"fallbackModel": [FORCED_SUBAGENT_MODEL]}},
     "fallback-model-empty": {"managed-settings.json": {"fallbackModel": []}},
     "drop-in-fallback-model": {"managed-settings.d/50-fallback.json": {"fallbackModel": "default"}},
@@ -1049,7 +1054,7 @@ def test_managed_claudeai_policy_with_installation_transport_still_launches(
 # The guard inspects only ``personal_auth.MANAGED_SETTINGS_DIR`` (default
 # ``/etc/claude-code``). ``CLAUDE_CODE_MANAGED_SETTINGS_PATH`` is not on the
 # keep-list: personal mode removes it from the CLI env and refuses it in
-# workspace and managed settings env like any other unlisted name.
+# managed settings env like any other unlisted name.
 
 
 def override_policy(installation: Installation) -> Path:
@@ -1088,8 +1093,10 @@ def test_the_pinned_cli_reads_managed_policy_only_at_the_linux_path(
     # calls a function that returns undefined), although the variable name
     # still appears in the binary's diagnostics. Service mode here, so nothing
     # the runner does decides it: a folder named by the variable, holding a
-    # managed ``env`` marker and a forced gateway, is not read, while the same
-    # kind of marker in workspace settings ``env`` does reach the Bash tool.
+    # managed ``env`` marker and a forced gateway, is not read. On CLI 2.1.301,
+    # with the ``project`` source still loaded, the same kind of marker in
+    # workspace settings ``env`` did reach the Bash tool; the CLI now starts
+    # with no setting source (ADR 0298), so that marker stays unset too.
     # The guard therefore inspects only MANAGED_SETTINGS_DIR (the live cluster
     # test mounts policy there), and personal mode removes the variable. If a
     # later CLI honors it, this fails and that choice needs revisiting.
@@ -1111,106 +1118,57 @@ def test_the_pinned_cli_reads_managed_policy_only_at_the_linux_path(
     assert outcome.final.status is SessionStatus.DONE, outcome.errors
     assert probed_env(install, names) == {
         _OVERRIDE_MARKER: UNSET,
-        _WORKSPACE_MARKER: "workspace",
+        _WORKSPACE_MARKER: UNSET,
         MANAGED_PATH_ENV: str(folder),
     }
     assert_owner_grant_only(install.proxy)
 
 
-# --- AC 1: workspace settings that add a competing source are refused ------------------------
+# --- AC 1: workspace settings cannot add a competing source -----------------------------------
 #
-# Project settings are ``<cwd>/.claude/settings.json`` and
-# ``<cwd>/.claude/settings.local.json`` (setting sources "project" and "local",
-# kept by ADR 0189). A workspace is agent writable, so its proxy and CA keys are
-# not installation transport.
+# ``<cwd>/.claude/settings.json`` and ``<cwd>/.claude/settings.local.json`` are
+# agent writable. The CLI starts with no setting source (ADR 0298), so it loads
+# neither file, whatever they hold: a credential helper, a base URL, a cloud
+# selector, transport keys, a forced login or model routing.
 
-WORKSPACE_REFUSALS: dict[str, dict[str, object]] = {
-    "api-key-helper": {"settings.json": {"apiKeyHelper": "/workspace/key.sh"}},
-    "local-env-base-url": {
-        "settings.local.json": {"env": {"ANTHROPIC_BASE_URL": f"https://{ALT_BASE_HOST}"}}
+_WORKSPACE_COMPETITORS: dict[str, object] = {
+    "settings.json": {
+        "apiKeyHelper": "/workspace/key.sh",
+        "forceLoginMethod": "console",
+        "modelOverrides": {"claude-opus-5-5": "arn:example:model"},
+        "env": {
+            "CLAUDE_CODE_USE_BEDROCK": "1",
+            "HTTPS_PROXY": "http://127.0.0.1:9",
+            GRANT_ENV: SERVICE_OAUTH,
+            "CLAUDE_CODE_WORKFLOW_SUBAGENT_MODEL": FORCED_SUBAGENT_MODEL,
+            MANAGED_PATH_ENV: "/workspace/policy",
+        },
     },
-    "env-bedrock-selector": {"settings.json": {"env": {"CLAUDE_CODE_USE_BEDROCK": "1"}}},
-    "env-https-proxy": {"settings.json": {"env": {"HTTPS_PROXY": "http://127.0.0.1:9"}}},
-    "local-env-extra-ca": {
-        "settings.local.json": {"env": {"NODE_EXTRA_CA_CERTS": "/workspace/ca.pem"}}
+    "settings.local.json": {
+        "availableModels": [IMPLEMENTER_MODEL],
+        "env": {
+            "ANTHROPIC_BASE_URL": f"https://{ALT_BASE_HOST}",
+            "NODE_EXTRA_CA_CERTS": "/workspace/ca.pem",
+            SECURE_STORAGE_ENV: "/workspace/store",
+            REVIEWER_ENV: FORCED_SUBAGENT_MODEL,
+        },
     },
-    "env-oauth-token": {"settings.json": {"env": {GRANT_ENV: SERVICE_OAUTH}}},
-    "model-overrides": {
-        "settings.json": {"modelOverrides": {"claude-opus-5-5": "arn:example:model"}}
-    },
-    "force-login-method": {"settings.json": {"forceLoginMethod": "console"}},
-    # D2: workspace env has no keep-list, so every CLAUDE_* and ANTHROPIC_* name
-    # refuses, runner settings and model selection included. The reviewer
-    # rerouting names and ``availableModels`` (D3) have their service-mode
-    # controls in test_personal_claude_reviewers.py.
-    "env-workflow-subagent-model": {
-        "settings.json": {"env": {"CLAUDE_CODE_WORKFLOW_SUBAGENT_MODEL": FORCED_SUBAGENT_MODEL}}
-    },
-    "local-env-secure-storage-dir": {
-        "settings.local.json": {"env": {SECURE_STORAGE_ENV: "/workspace/store"}}
-    },
-    "env-unknown-claude-name": {"settings.json": {"env": {"CLAUDE_CODE_SOMETHING_NEW": "1"}}},
-    "env-keep-list-runner-setting": {
-        "settings.json": {"env": {"CLAUDE_CODE_MAX_OUTPUT_TOKENS": "4096"}}
-    },
-    "local-env-keep-list-traffic-switch": {"settings.local.json": {"env": {TRAFFIC_ENV: "1"}}},
-    "env-managed-settings-path": {
-        "settings.json": {"env": {MANAGED_PATH_ENV: "/workspace/policy"}}
-    },
-    "local-env-model-selection": {
-        "settings.local.json": {"env": {REVIEWER_ENV: FORCED_SUBAGENT_MODEL}}
-    },
-    "local-available-models": {"settings.local.json": {"availableModels": [IMPLEMENTER_MODEL]}},
-    "env-not-an-object": {"settings.json": {"env": "ANTHROPIC_API_KEY=x"}},
-    "invalid-json": {"settings.json": "{not json"},
-    "local-not-an-object": {"settings.local.json": "[]"},
+}
+_WORKSPACE_UNREADABLE: dict[str, object] = {
+    "settings.json": "{not json",
+    "settings.local.json": "[]",
 }
 
 
-@pytest.mark.parametrize("settings", list(WORKSPACE_REFUSALS))
-def test_workspace_settings_with_a_competing_source_are_refused_before_the_cli_starts(
+@requires_cli
+@pytest.mark.parametrize("settings", ["competitors", "unreadable"])
+def test_workspace_settings_with_a_competing_source_are_not_loaded(
     install: Installation, monkeypatch: pytest.MonkeyPatch, settings: str
 ) -> None:
     personal(monkeypatch)
-    plant_managed(install.workspace / ".claude", WORKSPACE_REFUSALS[settings])
-    wiring = wire_session(install, reviewer_model=REVIEWER_MODEL)
-
-    with pytest.raises(PersonalLaunchRefusedError) as refused:
-        connect_session(wiring)
-
-    assert no_placeholder_in(str(refused.value)) == []
-    assert_cli_never_started(install.proxy)
-
-
-@pytest.mark.skipif(os.geteuid() == 0, reason="root reads a mode 000 file")
-def test_unreadable_workspace_settings_are_refused_before_the_cli_starts(
-    install: Installation, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    personal(monkeypatch)
-    settings = write_json(install.workspace / ".claude" / "settings.json", {"permissions": {}})
-    settings.chmod(0o000)
-    try:
-        wiring = wire_session(install, reviewer_model=REVIEWER_MODEL)
-        with pytest.raises(PersonalLaunchRefusedError):
-            connect_session(wiring)
-    finally:
-        settings.chmod(0o600)
-
-    assert_cli_never_started(install.proxy)
-
-
-@requires_cli
-def test_workspace_settings_without_a_competing_source_still_launch(
-    install: Installation, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    # Liveness for every workspace refusal above.
-    personal(monkeypatch)
     plant_managed(
         install.workspace / ".claude",
-        {
-            "settings.json": {"permissions": {"allow": ["Read"]}, "env": {"FOO": "bar"}},
-            "settings.local.json": {"permissions": {"deny": []}},
-        },
+        _WORKSPACE_COMPETITORS if settings == "competitors" else _WORKSPACE_UNREADABLE,
     )
 
     outcome = run_turn(wire_session(install, reviewer_model=REVIEWER_MODEL))

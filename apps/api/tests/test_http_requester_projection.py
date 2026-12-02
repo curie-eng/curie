@@ -28,7 +28,7 @@ from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, Literal
 
 import pytest
 import redis
@@ -63,7 +63,7 @@ APPROVER_SUBJECT = "SyntheticApproverSubject"
 EMAIL_SUBJECT = "SyntheticEmailSubject"
 CONTEXT_FIELD = "curie_identity_context_v1"
 # Recorded directory shapes, by outcome. @spec HTTP-INVOCATION-EXECUTION-4.
-_VECTOR = {"resolved": 0, "inactive": 3, "unresolved": 7, "unavailable": 11}
+_VECTOR = {"resolved": 0, "inactive": 3, "revoked": 4, "unresolved": 7, "unavailable": 11}
 
 
 @pytest.fixture
@@ -167,7 +167,10 @@ def stores(
     return SimpleNamespace(valkey=valkey, stream=runs_stream, provider=synthetic_provider)
 
 
-def admit_raw_sender(scope: dict[str, Any]) -> None:
+def admit_raw_sender(
+    scope: dict[str, Any], *, role: Literal["invocation", "approver"] = "invocation",
+    native_id: str = membership.SENDER,
+) -> None:
     """Add the migrated raw-account selector for the registered human sender.
 
     This is the path ``source_permission`` tolerates without a canonical match,
@@ -180,13 +183,14 @@ def admit_raw_sender(scope: dict[str, Any]) -> None:
         async with factory() as session, session.begin():
             result = await agent_role_policy.apply_role_change(session, change=change(
                 uuid.UUID(scope["tenant"]), uuid.UUID(scope["agent"]),
-                version=scope["role_version"], target="invocation",
+                version=scope["role_version"], target=role,
+                operation="set_filter" if role == "invocation" else "migrate_role",
                 filter={"entries": [
                     {"kind": "issuer_group", "group": {"issuer": ISSUER, "id": membership.GROUP}},
                     {
                         "kind": "surface_account", "provider": "slack",
                         "namespace": scope["namespace"].model_dump(),
-                        "native_id": membership.SENDER,
+                        "native_id": native_id,
                     },
                 ]},
             ))

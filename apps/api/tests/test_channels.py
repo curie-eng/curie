@@ -1365,7 +1365,7 @@ def test_a_rebind_landing_after_verification_is_still_caught_at_the_enqueue(
 
 
 def _other_routes() -> list[tuple[str, str]]:
-    """Every registered route that is NOT the channel ingress, enumerated from
+    """Protected routes outside the channel ingress, enumerated from
     the app's own route table so a router added tomorrow is covered without
     anyone remembering to extend a list.
 
@@ -1400,6 +1400,9 @@ def _other_routes() -> list[tuple[str, str]]:
         # Logout takes no credential beyond the session cookie it revokes, and
         # always answers 204 so it is not an oracle for which tokens are live.
         "/console/logout",
+        # ADR 0297 publishes these keysets for unauthenticated receivers.
+        "/.well-known/curie/workload/jwks.json",
+        "/.well-known/curie/approval/jwks.json",
     }
     routes: list[tuple[str, str]] = []
     for route in _walk(create_app().routes):
@@ -1482,6 +1485,19 @@ def test_a_channel_token_is_refused_on_every_other_router(
         # sweep and requires its independently scoped browser proof.
         assert resp.status_code == 400, resp.text
         assert resp.json()["detail"] == "invalid or expired account connection"
+    elif (method, path) in {
+        ("POST", "/v1/connector-proofs/exchange"),
+        ("POST", "/v1/connector-proofs/approval-redemption"),
+        ("POST", "/v1/connector-proofs/peer-exchange"),
+    }:
+        # Proxy-authenticated proof routes (ADR 0297), served on the internal
+        # HTTPS listener only; plain HTTP refuses before auth, and HTTPS still
+        # refuses a channel token with 401: only a signed proxy assertion
+        # authenticates there, never X-API-Key.
+        assert resp.status_code == 403, resp.text
+        assert resp.json()["detail"] == "https_required"
+        https_resp = channels_client.request(method, f"https://testserver{concrete}", **kwargs)
+        assert https_resp.status_code == 401, https_resp.text
     else:
         assert resp.status_code == 401, resp.text
 

@@ -336,6 +336,8 @@ _REPLY_RETRY_ATTRIBUTES = {
     "retry_class": ["block-fallback", "rate-limit", "transport-fallback"],
 }
 _HTTP_OPERATIONS = [
+    "/.well-known/curie/approval/jwks.json",
+    "/.well-known/curie/workload/jwks.json",
     "/action-executions/claim",
     "/action-executions/{execution_id}",
     "/action-executions/{execution_id}/arguments",
@@ -354,6 +356,10 @@ _HTTP_OPERATIONS = [
     "/agents/{agent_id}/budget",
     "/agents/{agent_id}/channels",
     "/agents/{agent_id}/channels/callers",
+    "/agents/{agent_id}/connectors",
+    "/agents/{agent_id}/connectors/{connector}",
+    "/agents/{agent_id}/connectors/{connector}/proxy-key",
+    "/agents/{agent_id}/connectors/{connector}/peer-credential",
     "/agents/{agent_id}/cost",
     "/agents/{agent_id}/hook-secret",
     "/agents/{agent_id}/kill",
@@ -598,6 +604,10 @@ _HTTP_OPERATIONS = [
     # Deliberate progress from a running turn (ADR 0130).
     "/v1/turn-progress/{progress_id}",
     "/v1/factory/cards/{token}.svg",
+    "/v1/connector-proofs/exchange",
+    "/v1/connector-proofs/approval-redemption",
+    "/v1/connector-proofs/peer-exchange",
+    "/v1/internal/connector-proofs/approval-grants",
     # Forge credential health (#4630).
     "/forges/credentials/health",
     "/factory/facts",

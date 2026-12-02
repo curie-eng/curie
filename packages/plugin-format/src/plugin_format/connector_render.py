@@ -38,9 +38,11 @@ import json
 import re
 from collections.abc import Collection
 from dataclasses import dataclass
+from fnmatch import fnmatchcase
 from pathlib import PurePosixPath
 from typing import Any
 from urllib.parse import urlsplit
+from uuid import UUID
 
 from .connectors import ADMITS_SELF, ConnectorSpec
 
@@ -231,6 +233,241 @@ class GrantStore:
             raise ValueError(f"the grant store Secret {name!r} is not a Secret name")
         if not self.secret_key:
             raise ValueError("the grant store Secret key is empty")
+
+
+# ADR 0297: mounted paths and reserved env names for hosted connector workload proofs.
+CONNECTOR_PROOF_CA_MOUNT_DIR = "/var/run/curie/connector-proof-ca"
+CONNECTOR_PROOF_CA_MOUNT_PATH = f"{CONNECTOR_PROOF_CA_MOUNT_DIR}/ca.crt"
+CONNECTOR_PROXY_IDENTITY_MOUNT_DIR = "/var/run/curie/connector-proxy-identity"
+CONNECTOR_PROXY_IDENTITY_MOUNT_PATH = f"{CONNECTOR_PROXY_IDENTITY_MOUNT_DIR}/identity.json"
+CONNECTOR_PROOF_EXCHANGE_PATH = "/v1/connector-proofs/exchange"
+CONNECTOR_PROOF_ENV_PREFIX = "CURIE_CONNECTOR_PROOF_"
+PROXY_KEY_GENERATION_ANNOTATION = "curie.dev/proxy-key-generation"
+_PROXY_IDENTITY_SUFFIX = "-proxy-identity"
+# ADR 0297 hosted peer calls: the calling connector's opaque peer-exchange
+# credential, mounted read-only into its implementation alone.
+CONNECTOR_PEER_ENV_PREFIX = "CURIE_CONNECTOR_PEER_"
+CONNECTOR_PEER_CREDENTIAL_MOUNT_DIR = "/var/run/curie/connector-peer-credential"
+CONNECTOR_PEER_CREDENTIAL_KEY = "credential"
+CONNECTOR_PEER_CREDENTIAL_MOUNT_PATH = (
+    f"{CONNECTOR_PEER_CREDENTIAL_MOUNT_DIR}/{CONNECTOR_PEER_CREDENTIAL_KEY}"
+)
+CONNECTOR_PEER_EXCHANGE_PATH = "/v1/connector-proofs/peer-exchange"
+_PEER_CREDENTIAL_SUFFIX = "-peer-credential"
+_AGENT_URN = re.compile(
+    r"^urn:curie:agent:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}:"
+    r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+)
+_CONFIGMAP_KEY = re.compile(r"^[A-Za-z0-9._-]+$")
+
+
+def _canonical_uuid(text: str) -> bool:
+    try:
+        return bool(text) and text == str(UUID(text))
+    except ValueError:
+        return False
+
+
+def _is_valid_issuer_urn(text: str) -> bool:
+    prefix = "urn:curie:installation:"
+    return text.startswith(prefix) and _canonical_uuid(text.removeprefix(prefix))
+
+
+def _is_valid_connector_audience(text: str) -> bool:
+    prefix = "urn:curie:connector:"
+    if not text.startswith(prefix):
+        return False
+    tenant, separator, connector_id = text.removeprefix(prefix).partition(":")
+    return bool(separator) and _canonical_uuid(tenant) and _canonical_uuid(connector_id)
+
+
+def _is_valid_https_origin(text: str) -> bool:
+    if not text or any(ch.isspace() or ord(ch) < 32 for ch in text):
+        return False
+    try:
+        parts = urlsplit(text)
+        _ = parts.port
+    except ValueError:
+        return False
+    return (
+        parts.scheme == "https"
+        and bool(parts.hostname)
+        and parts.username is None
+        and parts.password is None
+        and parts.path in ("", "/")
+        and "?" not in text
+        and "#" not in text
+    )
+
+
+def proxy_identity_secret_name(release: str, agent: str, connector: str) -> str:
+    """Per-connector Secret carrying only the caller-proxy's signed exchange key."""
+
+    return f"{object_name(release, agent, connector)}{_PROXY_IDENTITY_SUFFIX}"
+
+
+def peer_credential_secret_name(release: str, agent: str, connector: str) -> str:
+    """Per-connector Secret carrying only the implementation's peer-exchange credential."""
+
+    return f"{object_name(release, agent, connector)}{_PEER_CREDENTIAL_SUFFIX}"
+
+
+def _is_peer_url(text: str, *, mcp: bool) -> bool:
+    if not text or any(ch.isspace() or ord(ch) < 32 for ch in text):
+        return False
+    try:
+        parts = urlsplit(text)
+        _ = parts.port
+    except ValueError:
+        return False
+    return (
+        parts.scheme in ("http", "https")
+        and bool(parts.hostname)
+        and parts.username is None
+        and parts.password is None
+        and "?" not in text
+        and "#" not in text
+        and (parts.path == "/mcp" if mcp else parts.path not in ("", "/"))
+    )
+
+
+@dataclass(frozen=True)
+class PeerTarget:
+    """A peer connector this connector's implementation may call (ADR 0297).
+
+    ``name`` is ``<agent>/<connector>``; ``mcp_url`` is the peer's caller-proxy
+    Service ``/mcp`` URL and ``upload_url`` its upload listener, if any.
+    """
+
+    name: str
+    audience: str
+    mcp_url: str
+    upload_url: str | None = None
+
+    def __post_init__(self) -> None:
+        agent, separator, connector = self.name.partition("/")
+        if not separator or not agent or not connector or "/" in connector:
+            raise ValueError("a peer target name is <agent>/<connector>")
+        if not _is_valid_connector_audience(self.audience):
+            raise ValueError("a peer target audience must be a canonical connector URN")
+        if not _is_peer_url(self.mcp_url, mcp=True):
+            raise ValueError("a peer target MCP URL must be an http(s) URL ending in /mcp")
+        if self.upload_url is not None and not _is_peer_url(self.upload_url, mcp=False):
+            raise ValueError("a peer target upload URL must be an http(s) URL with a path")
+
+
+@dataclass(frozen=True)
+class PeerCaller:
+    """A connector admitted to call this one as a peer, by audience and object names."""
+
+    audience: str
+    agent: str
+    connector: str
+
+    def __post_init__(self) -> None:
+        if not _is_valid_connector_audience(self.audience):
+            raise ValueError("a peer caller audience must be a canonical connector URN")
+        if not self.agent or not self.connector:
+            raise ValueError("a peer caller names its agent and connector")
+
+
+@dataclass(frozen=True)
+class ConnectorProof:
+    """Operator workload proof settings rendered to proxy and receiver (ADR 0297).
+
+    Carries only public routing and Secret-reference metadata; the per-connector
+    proxy private key is generated where its Secret is created and never passes
+    through this renderer or any API response.
+    """
+
+    issuer: str
+    audience: str
+    jwks_origin: str
+    ca_configmap_name: str
+    ca_configmap_key: str
+    proxy_identity_secret_name: str
+    proxy_key_generation: int = 1
+    # ADR 0297 run 4: upstream MCP tool names whose calls also need a human
+    # approval assertion, from the route bindings' ``proof_required_tools``.
+    approval_tools: tuple[str, ...] = ()
+    # ADR 0297 hosted peer calls. Targets are the peers this connector's
+    # implementation may call, with the Secret holding its peer credential.
+    # Callers are the connectors admitted to call this one, and peer admits
+    # the agent URNs a peer token's originating agent must be one of.
+    peer_targets: tuple[PeerTarget, ...] = ()
+    peer_credential_secret_name: str | None = None
+    peer_callers: tuple[PeerCaller, ...] = ()
+    peer_admits: tuple[str, ...] = ()
+
+    def __post_init__(self) -> None:
+        self._check_peers()
+        if not isinstance(self.approval_tools, tuple) or any(
+            not isinstance(tool, str) or not tool for tool in self.approval_tools
+        ) or len(set(self.approval_tools)) != len(self.approval_tools):
+            raise ValueError("connector proof approval tools must be distinct tool names")
+        if not _is_valid_issuer_urn(self.issuer):
+            raise ValueError("connector proof issuer must be a canonical installation URN")
+        if not _is_valid_connector_audience(self.audience):
+            raise ValueError("connector proof audience must be a canonical connector URN")
+        if not _is_valid_https_origin(self.jwks_origin):
+            raise ValueError("connector proof jwks_origin must be an HTTPS origin")
+        if not is_secret_name(self.ca_configmap_name):
+            raise ValueError("connector proof CA ConfigMap name is invalid")
+        if not self.ca_configmap_key or not _CONFIGMAP_KEY.fullmatch(self.ca_configmap_key):
+            raise ValueError("connector proof CA ConfigMap key is invalid")
+        if not is_secret_name(self.proxy_identity_secret_name):
+            raise ValueError("connector proxy identity Secret name is invalid")
+        if type(self.proxy_key_generation) is not int or self.proxy_key_generation < 1:
+            raise ValueError("connector proxy key generation must be a positive integer")
+
+    def _check_peers(self) -> None:
+        if not isinstance(self.peer_targets, tuple) or not all(
+            isinstance(item, PeerTarget) for item in self.peer_targets
+        ):
+            raise ValueError("connector proof peer targets must be PeerTarget values")
+        if len({item.name for item in self.peer_targets}) != len(self.peer_targets) or len(
+            {item.audience for item in self.peer_targets}
+        ) != len(self.peer_targets):
+            raise ValueError("connector proof peer targets must be distinct")
+        if bool(self.peer_targets) != (self.peer_credential_secret_name is not None):
+            raise ValueError(
+                "connector proof peer targets and the peer credential Secret go together"
+            )
+        if self.peer_credential_secret_name is not None and not is_secret_name(
+            self.peer_credential_secret_name
+        ):
+            raise ValueError("connector peer credential Secret name is invalid")
+        if not isinstance(self.peer_callers, tuple) or not all(
+            isinstance(item, PeerCaller) for item in self.peer_callers
+        ):
+            raise ValueError("connector proof peer callers must be PeerCaller values")
+        if len({item.audience for item in self.peer_callers}) != len(self.peer_callers):
+            raise ValueError("connector proof peer callers must be distinct")
+        if any(item.audience == self.audience for item in self.peer_callers) or any(
+            item.audience == self.audience for item in self.peer_targets
+        ):
+            raise ValueError("a connector cannot be its own peer")
+        if (
+            not isinstance(self.peer_admits, tuple)
+            or any(
+                not isinstance(item, str) or _AGENT_URN.fullmatch(item) is None
+                for item in self.peer_admits
+            )
+            or len(set(self.peer_admits)) != len(self.peer_admits)
+        ):
+            raise ValueError("connector proof peer admits must be distinct agent URNs")
+
+    @property
+    def normalized_origin(self) -> str:
+        return self.jwks_origin.rstrip("/")
+
+    @property
+    def exchange_url(self) -> str:
+        return f"{self.normalized_origin}{CONNECTOR_PROOF_EXCHANGE_PATH}"
+
+    @property
+    def peer_exchange_url(self) -> str:
+        return f"{self.normalized_origin}{CONNECTOR_PEER_EXCHANGE_PATH}"
 
 
 def caller_proxy_port(spec: ConnectorSpec) -> int:
@@ -584,6 +821,7 @@ def render_deployment(
     gated_tools: tuple[str, ...] = (),
     grant_store: GrantStore | None = None,
     service_account: str | None = None,
+    proof: ConnectorProof | None = None,
 ) -> dict[str, Any]:
     if service_account is not None and not is_service_account_name(service_account):
         raise ValueError(
@@ -591,6 +829,33 @@ def render_deployment(
             "Kubernetes ServiceAccount name (lowercase alphanumeric, `-` or `.`, starting "
             f"and ending alphanumeric, at most {_SECRET_NAME_MAX} characters)"
         )
+    if proof is not None:
+        if proxy is None:
+            raise ValueError(
+                "hosted_connector_requires_caller_key: proof-required hosted connector "
+                "requires a caller proxy"
+            )
+        if not spec.workload_proof_verification:
+            raise ValueError(
+                f"connector_proof_receiver_unsupported: connector {connector!r} must declare "
+                "workload_proof_verification: true in connectors.yaml before proof_required "
+                "can be enabled"
+            )
+        _check_proof_bundle_conflicts(connector, spec)
+        ungated = [
+            tool
+            for tool in proof.approval_tools
+            if not any(
+                fnmatchcase(candidate, pattern)
+                for pattern in gated_tools
+                for candidate in (f"{connector}/{tool}", f"mcp__{connector}__{tool}")
+            )
+        ]
+        if ungated:
+            raise ValueError(
+                f"connector_approval_proof_ungated: connector {connector!r} requires approval "
+                f"proof for {', '.join(sorted(ungated))}, which no approval gate covers"
+            )
     name = object_name(release, agent, connector)
     subs = substitutions(release, agent, connector, namespace, spec.port)
     env: list[dict[str, Any]] = [
@@ -695,6 +960,120 @@ def render_deployment(
         volumes.append({"name": "scratch", "emptyDir": {"sizeLimit": spec.scratch.size_limit}})
         volume_mounts.append({"name": "scratch", "mountPath": spec.scratch.path})
 
+    if proof is not None:
+        env.extend(
+            [
+                {"name": "CURIE_CONNECTOR_PROOF_REQUIRED", "value": "true"},
+                {"name": "CURIE_CONNECTOR_PROOF_ISSUER", "value": proof.issuer},
+                {"name": "CURIE_CONNECTOR_PROOF_AUDIENCE", "value": proof.audience},
+                {"name": "CURIE_CONNECTOR_PROOF_JWKS_ORIGIN", "value": proof.normalized_origin},
+                {"name": "CURIE_CONNECTOR_PROOF_CA_FILE", "value": CONNECTOR_PROOF_CA_MOUNT_PATH},
+            ]
+        )
+        if proof.approval_tools:
+            env.append(
+                {
+                    "name": "CURIE_CONNECTOR_PROOF_APPROVAL_TOOLS",
+                    "value": json.dumps(sorted(proof.approval_tools), separators=(",", ":")),
+                }
+            )
+        if proof.peer_callers:
+            # The receiver checks a peer token's subject against these.
+            env.append(
+                {
+                    "name": "CURIE_CONNECTOR_PROOF_PEER_CALLERS",
+                    "value": json.dumps(
+                        sorted(item.audience for item in proof.peer_callers),
+                        separators=(",", ":"),
+                    ),
+                }
+            )
+        if proof.peer_targets:
+            env.extend(
+                [
+                    {
+                        "name": "CURIE_CONNECTOR_PEER_CREDENTIAL_FILE",
+                        "value": CONNECTOR_PEER_CREDENTIAL_MOUNT_PATH,
+                    },
+                    {
+                        "name": "CURIE_CONNECTOR_PEER_EXCHANGE_URL",
+                        "value": proof.peer_exchange_url,
+                    },
+                    {
+                        "name": "CURIE_CONNECTOR_PEER_TARGETS",
+                        "value": json.dumps(
+                            {
+                                item.name: {
+                                    "audience": item.audience,
+                                    "mcp_url": item.mcp_url,
+                                    "upload_url": item.upload_url,
+                                }
+                                for item in proof.peer_targets
+                            },
+                            separators=(",", ":"),
+                            sort_keys=True,
+                        ),
+                    },
+                ]
+            )
+            assert proof.peer_credential_secret_name is not None
+            volumes.append(
+                {
+                    "name": "connector-peer-credential",
+                    "secret": {
+                        "secretName": proof.peer_credential_secret_name,
+                        "items": [
+                            {
+                                "key": CONNECTOR_PEER_CREDENTIAL_KEY,
+                                "path": CONNECTOR_PEER_CREDENTIAL_KEY,
+                            }
+                        ],
+                        "defaultMode": 0o440,
+                        "optional": False,
+                    },
+                }
+            )
+            # Mounted as a directory, not a subPath, so a rotated credential
+            # reaches the running implementation. The server alone mounts it.
+            volume_mounts.append(
+                {
+                    "name": "connector-peer-credential",
+                    "mountPath": CONNECTOR_PEER_CREDENTIAL_MOUNT_DIR,
+                    "readOnly": True,
+                }
+            )
+        volumes.append(
+            {
+                "name": "connector-proof-ca",
+                "configMap": {
+                    "name": proof.ca_configmap_name,
+                    "items": [{"key": proof.ca_configmap_key, "path": "ca.crt"}],
+                    "optional": False,
+                },
+            }
+        )
+        volumes.append(
+            {
+                "name": "connector-proxy-identity",
+                "secret": {
+                    "secretName": proof.proxy_identity_secret_name,
+                    "items": [{"key": "identity.json", "path": "identity.json"}],
+                    "defaultMode": 0o440,
+                    "optional": False,
+                },
+            }
+        )
+        # Mount ONLY the public CA bundle into the connector server container;
+        # the proxy identity Secret is mounted exclusively into caller-proxy.
+        volume_mounts.append(
+            {
+                "name": "connector-proof-ca",
+                "mountPath": CONNECTOR_PROOF_CA_MOUNT_PATH,
+                "subPath": "ca.crt",
+                "readOnly": True,
+            }
+        )
+
     return {
         "apiVersion": "apps/v1",
         "kind": "Deployment",
@@ -703,7 +1082,18 @@ def render_deployment(
             "replicas": 1,
             "selector": {"matchLabels": _labels(release, agent, connector)},
             "template": {
-                "metadata": {"labels": _labels(release, agent, connector)},
+                "metadata": {
+                    "labels": _labels(release, agent, connector),
+                    **(
+                        {
+                            "annotations": {
+                                PROXY_KEY_GENERATION_ANNOTATION: str(proof.proxy_key_generation)
+                            }
+                        }
+                        if proof is not None
+                        else {}
+                    ),
+                },
                 "spec": {
                     # Hardened by construction. The author never writes this, so
                     # the author cannot omit it.
@@ -717,7 +1107,7 @@ def render_deployment(
                         # fsGroup applies to every volume in the pod and there
                         # is no reason to widen ownership for a connector that
                         # mounts nothing.
-                        **({"fsGroup": 65532} if spec.secret_files else {}),
+                        **({"fsGroup": 65532} if (spec.secret_files or proof is not None) else {}),
                     },
                     "containers": [
                         {
@@ -750,6 +1140,7 @@ def render_deployment(
                                     proxy,
                                     gated_tools=gated_tools,
                                     grant_store=grant_store,
+                                    proof=proof,
                                 )
                             ]
                             if proxy is not None
@@ -781,6 +1172,40 @@ def render_deployment(
     }
 
 
+def _paths_overlap(left: str, right: str) -> bool:
+    a = left.rstrip("/") or "/"
+    b = right.rstrip("/") or "/"
+    return a == b or a.startswith(b + "/") or b.startswith(a + "/")
+
+
+def _check_proof_bundle_conflicts(connector: str, spec: ConnectorSpec) -> None:
+    """Refuse bundle declarations that would shadow operator proof configuration."""
+
+    declared_names = (
+        list(spec.env)
+        + [item if isinstance(item, str) else item.name for item in spec.secrets]
+        + list(spec.config)
+    )
+    for name in declared_names:
+        if name.startswith((CONNECTOR_PROOF_ENV_PREFIX, CONNECTOR_PEER_ENV_PREFIX)):
+            raise ValueError(
+                f"connector_proof_config_conflict: connector {connector!r} may not declare "
+                f"operator-managed proof environment variable {name!r}"
+            )
+    for managed in (CONNECTOR_PROOF_CA_MOUNT_DIR, CONNECTOR_PEER_CREDENTIAL_MOUNT_DIR):
+        for mount in spec.secret_files.values():
+            if _paths_overlap(mount, managed):
+                raise ValueError(
+                    f"connector_proof_config_conflict: connector {connector!r} secret_files "
+                    f"path {mount!r} overlaps operator-managed mount {managed!r}"
+                )
+        if spec.scratch is not None and _paths_overlap(spec.scratch.path, managed):
+            raise ValueError(
+                f"connector_proof_config_conflict: connector {connector!r} scratch path "
+                f"{spec.scratch.path!r} overlaps operator-managed mount {managed!r}"
+            )
+
+
 def _proxy_container(
     agent: str,
     connector: str,
@@ -789,6 +1214,7 @@ def _proxy_container(
     *,
     gated_tools: tuple[str, ...] = (),
     grant_store: GrantStore | None = None,
+    proof: ConnectorProof | None = None,
 ) -> dict[str, Any]:
     """The caller proxy: it checks each request's token and forwards to the server.
 
@@ -837,9 +1263,7 @@ def _proxy_container(
     # ADR 0229: the Host presented on admitted requests only. The server
     # and both Services render unchanged, so a direct caller keeps its Host.
     if spec.proxy_upstream_host is not None:
-        env.append(
-            {"name": "CURIE_CALLER_PROXY_UPSTREAM_HOST", "value": spec.proxy_upstream_host}
-        )
+        env.append({"name": "CURIE_CALLER_PROXY_UPSTREAM_HOST", "value": spec.proxy_upstream_host})
     # ADR 0240 decision 3. `callers` stays out: the proxy cannot tell one
     # sandbox process from another, so the runner enforces it.
     if spec.routes:
@@ -859,12 +1283,70 @@ def _proxy_container(
                 ),
             }
         )
+    proxy_mounts: list[dict[str, Any]] = []
+    if proof is not None:
+        env.extend(
+            [
+                {"name": "CURIE_CALLER_PROXY_PROOF_REQUIRED", "value": "true"},
+                {"name": "CURIE_CALLER_PROXY_PROOF_ISSUER", "value": proof.issuer},
+                {"name": "CURIE_CALLER_PROXY_PROOF_AUDIENCE", "value": proof.audience},
+                {"name": "CURIE_CALLER_PROXY_PROOF_EXCHANGE_URL", "value": proof.exchange_url},
+                {
+                    "name": "CURIE_CALLER_PROXY_PROOF_CA_FILE",
+                    "value": CONNECTOR_PROOF_CA_MOUNT_PATH,
+                },
+                {
+                    "name": "CURIE_CALLER_PROXY_PROOF_IDENTITY_FILE",
+                    "value": CONNECTOR_PROXY_IDENTITY_MOUNT_PATH,
+                },
+            ]
+        )
+        if proof.approval_tools:
+            env.append(
+                {
+                    "name": "CURIE_CALLER_PROXY_PROOF_APPROVAL_TOOLS",
+                    "value": json.dumps(sorted(proof.approval_tools), separators=(",", ":")),
+                }
+            )
+        if proof.peer_callers:
+            env.extend(
+                [
+                    {
+                        "name": "CURIE_CALLER_PROXY_PEER_CALLERS",
+                        "value": json.dumps(
+                            sorted(item.audience for item in proof.peer_callers),
+                            separators=(",", ":"),
+                        ),
+                    },
+                    {
+                        "name": "CURIE_CALLER_PROXY_PEER_ADMITS",
+                        "value": json.dumps(sorted(proof.peer_admits), separators=(",", ":")),
+                    },
+                ]
+            )
+        proxy_mounts.extend(
+            [
+                {
+                    "name": "connector-proof-ca",
+                    "mountPath": CONNECTOR_PROOF_CA_MOUNT_PATH,
+                    "subPath": "ca.crt",
+                    "readOnly": True,
+                },
+                {
+                    "name": "connector-proxy-identity",
+                    "mountPath": CONNECTOR_PROXY_IDENTITY_MOUNT_PATH,
+                    "subPath": "identity.json",
+                    "readOnly": True,
+                },
+            ]
+        )
     return {
         "name": CALLER_PROXY_CONTAINER,
         "image": proxy.image,
         **({"imagePullPolicy": proxy.pull_policy} if proxy.pull_policy is not None else {}),
         "command": ["python", "-m", "curie_connector_proxy"],
         "env": env,
+        **({"volumeMounts": proxy_mounts} if proxy_mounts else {}),
         "ports": [{"name": _CALLER_PORT_NAME, "containerPort": port}],
         "readinessProbe": _readiness_probe(_CALLER_PORT_NAME),
         "securityContext": {
@@ -933,6 +1415,7 @@ def render_ingress_networkpolicy(
     connector: str,
     spec: ConnectorSpec,
     proxy: ConnectorProxy | None = None,
+    peer_callers: tuple[PeerCaller, ...] = (),
 ) -> dict[str, Any]:
     """Ingress to this connector from one agent's sandboxes, and nothing else.
 
@@ -995,7 +1478,29 @@ def render_ingress_networkpolicy(
                         }
                     ],
                     "ports": [{"protocol": "TCP", "port": _policy_port(spec, proxy)}],
-                }
+                },
+                # ADR 0297 hosted peer calls: each admitted peer connector's
+                # pods, on the proxy port only. The implementation port stays
+                # closed to peers; the proxy verifies every peer token.
+                *(
+                    [
+                        {
+                            "from": [
+                                {
+                                    "podSelector": {
+                                        "matchLabels": _labels(
+                                            release, caller.agent, caller.connector
+                                        )
+                                    }
+                                }
+                                for caller in peer_callers
+                            ],
+                            "ports": [{"protocol": "TCP", "port": caller_proxy_port(spec)}],
+                        }
+                    ]
+                    if peer_callers and proxy is not None
+                    else []
+                ),
             ],
         },
     }
@@ -1014,6 +1519,7 @@ def render(
     gated_tools: tuple[str, ...] = (),
     grant_store: GrantStore | None = None,
     service_account: str | None = None,
+    proof: ConnectorProof | None = None,
 ) -> list[dict[str, Any]]:
     """Every object needed to run one hosted connector. Empty for a remote one.
 
@@ -1037,6 +1543,11 @@ def render(
     """
 
     if not spec.is_hosted:
+        if proof is not None:
+            raise ValueError(
+                f"proof_required_requires_hosted_connector: connector {connector!r} is a remote "
+                "connector and cannot enforce ADR 0297 workload proof"
+            )
         return []
     if spec.image is None:
         raise ValueError(
@@ -1050,6 +1561,12 @@ def render(
     if proxy is None:
         raise ValueError(
             "hosted_connector_requires_caller_key: a hosted connector needs a caller public key"
+        )
+    if proof is not None and not spec.workload_proof_verification:
+        raise ValueError(
+            f"connector_proof_receiver_unsupported: connector {connector!r} must declare "
+            "workload_proof_verification: true in connectors.yaml before proof_required "
+            "can be enabled"
         )
     return [
         render_service(release, agent, connector, spec, proxy),
@@ -1065,9 +1582,18 @@ def render(
             gated_tools=gated_tools,
             grant_store=grant_store,
             service_account=service_account,
+            proof=proof,
         ),
         render_networkpolicy(release, agent, app_name, connector, spec, proxy),
-        render_ingress_networkpolicy(release, agent, app_name, connector, spec, proxy),
+        render_ingress_networkpolicy(
+            release,
+            agent,
+            app_name,
+            connector,
+            spec,
+            proxy,
+            peer_callers=proof.peer_callers if proof is not None else (),
+        ),
     ]
 
 

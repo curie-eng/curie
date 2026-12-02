@@ -918,6 +918,7 @@ fn approvals_pending_and_resolved_json_shapes_are_pinned() {
         resolved_by: None,
         // #1078: the persisted card location for a route-bound approval.
         card_channel: Some("CFINANCE01".to_string()),
+        source_revision: None,
     };
     assert_eq!(
         ApprovalsOutput::Pending {
@@ -945,6 +946,7 @@ fn approvals_pending_and_resolved_json_shapes_are_pinned() {
                 // key by key, so a field the API carries and the CLI drops is
                 // visible in the diff rather than inferred.
                 "card_channel": "CFINANCE01",
+                "source_revision": null,
                 "current_route_approvers": null,
             }],
             "count": 1,

@@ -97,6 +97,7 @@ pub(crate) async fn prepare_connectors(
             app_name,
         )
         .await?;
+    curie::connectors::verify_proxy_identities_ready(&target, &rendered.proxy_identities).await?;
     curie::connectors::prepare(
         &rendered.manifests,
         &rendered.mcp_entries,
@@ -106,6 +107,7 @@ pub(crate) async fn prepare_connectors(
         connector_version.agent_name,
         &BTreeMap::new(),
     )?
+    .with_proxy_identities(&rendered.proxy_identities)
     .bind_target(target)
 }
 

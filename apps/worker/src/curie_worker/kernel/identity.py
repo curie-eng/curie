@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import logging
 import re
 import uuid
 from contextvars import ContextVar
@@ -41,6 +42,8 @@ from ..caller_token import CallerPrincipal
 from ..hook_runs import HookRunRecorderError
 from ..identity_authority import TurnAuthorityUnavailable
 from .approval import _approval_id_from_resume_event
+
+logger = logging.getLogger(__name__)
 
 if TYPE_CHECKING:
     from .core import Kernel
@@ -489,3 +492,24 @@ async def approval_grant(self: Kernel, agent_id: uuid.UUID) -> ApprovalGrantExpe
     if check.decision != "continue":
         raise TurnAuthorityUnavailable()
     return grant
+
+
+async def register_connector_grant(
+    self: Kernel, grant: ApprovalGrantExpectationV1, connector_grant: str
+) -> None:
+    """Bind the resume's one connector execution grant to its approval (ADR 0297).
+
+    Best effort: an approval that needs an approval assertion and has no
+    registered grant cannot be redeemed, so the caller proxy refuses the call
+    before it reaches the connector. A failure here therefore never runs an
+    unproven effect, and the turn still boots for every approval without proof.
+    """
+    register = getattr(self._identity_authority, "register_connector_grant", None)
+    if not callable(register):
+        return
+    try:
+        await register(grant.approval_id, connector_grant)
+    except Exception:  # noqa: BLE001 - the redemption refuses an unregistered grant.
+        logger.warning(
+            "connector grant registration unavailable for approval %s", grant.approval_id
+        )

@@ -135,7 +135,13 @@ def graph_payload() -> dict[str, Any]:
         ("0194", False),
         ("0195", False),
         ("0193", False),
-        ("0197", True),
+        ("0197", False),
+        ("0198", False),
+        ("0199", False),
+        ("0200", False),
+        ("0201", False),
+        ("0202", False),
+        ("0203", True),
         ("0000", True),
         ("future-expand", True),
     ],
@@ -186,12 +192,19 @@ def test_candidate_window_raises_the_floor_to_0174() -> None:
     Factory question rounds require 0184.
     Learned memory rules require 0185.
     The plain feedback cap requires 0186.
+    The triage schema removal, a contract revision, requires 0188, the floor.
+    Connector decision facts require the 0198 schema.
+    Hosted connector registrations require the 0199 schema.
+    Connector approval redemptions require the 0200 schema.
+    Hosted connector peer configuration requires the 0201 schema.
+    Source-ticket provenance requires the 0202 schema.
     Reading sealed execution input requires schema revision 0195.
     Maintenance refusal settlement requires 0197.
+    The 0203 merge revision joins both chains, so it is the floor.
     """
     window = shared().load_metadata().window
-    assert window.schema_min == "0197"
-    assert window.schema_head == "0197"
+    assert window.schema_min == "0203"
+    assert window.schema_head == "0203"
 
 
 @pytest.mark.parametrize("mutation", ["bounds", "parent", "cycle", "duplicate", "type"])

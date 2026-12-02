@@ -424,7 +424,11 @@ pub struct FakeUpgradeHost {
     runner_layers: RunnerLayerPlan,
     template_images: Option<ObservedTemplates>,
     apply_error: Option<String>,
+    prepare_templates_error: Option<String>,
+    reconcile_templates_error: Option<String>,
     applied: bool,
+    /// The cluster-changing steps Apply reached, in the order it ran them.
+    pub apply_steps: Vec<&'static str>,
     /// Agents whose claims Apply retired (#3422), in retirement order.
     pub retired_claims: Vec<String>,
     pub drain_calls: u32,
@@ -451,7 +455,10 @@ impl FakeUpgradeHost {
             runner_layers: RunnerLayerPlan::default(),
             template_images: None,
             apply_error: None,
+            prepare_templates_error: None,
+            reconcile_templates_error: None,
             applied: false,
+            apply_steps: Vec::new(),
             retired_claims: Vec::new(),
             drain_calls: 0,
             mutate_calls: 0,
@@ -562,6 +569,18 @@ impl FakeUpgradeHost {
         self
     }
 
+    /// Preparing the deployed runner templates ahead of Helm returns this error.
+    pub fn prepare_templates_error(mut self, message: &str) -> Self {
+        self.prepare_templates_error = Some(message.to_string());
+        self
+    }
+
+    /// Aligning the deployed runner templates after Helm returns this error.
+    pub fn reconcile_templates_error(mut self, message: &str) -> Self {
+        self.reconcile_templates_error = Some(message.to_string());
+        self
+    }
+
     pub fn clear_interrupt(&mut self) {
         self.interrupt_after = None;
         self.fail_at = None;
@@ -622,8 +641,16 @@ impl UpgradeDriver for FakeUpgradeHost {
         self.drain_calls += 1;
         Ok(self.in_flight.is_empty())
     }
+    fn prepare_runner_templates(&mut self) -> Result<()> {
+        self.apply_steps.push("prepare runner templates");
+        match &self.prepare_templates_error {
+            Some(message) => bail!("{message}"),
+            None => Ok(()),
+        }
+    }
     fn apply_target(&mut self, to: &str) -> Result<()> {
         self.mutate_calls += 1;
+        self.apply_steps.push("helm upgrade");
         if let Some(message) = &self.apply_error {
             bail!("{message}");
         }
@@ -631,7 +658,15 @@ impl UpgradeDriver for FakeUpgradeHost {
         self.set_current(Some(to.to_string()));
         Ok(())
     }
+    fn reconcile_runner_templates(&mut self) -> Result<()> {
+        self.apply_steps.push("reconcile runner templates");
+        match &self.reconcile_templates_error {
+            Some(message) => bail!("{message}"),
+            None => Ok(()),
+        }
+    }
     fn retire_runner_layer_claims(&mut self) -> Result<()> {
+        self.apply_steps.push("retire runner layer claims");
         self.retired_claims
             .extend(self.runner_layers.retired_agents());
         Ok(())
@@ -1596,6 +1631,19 @@ trait UpgradeDriver {
     fn prepare_apply(&mut self) -> Result<()> {
         Ok(())
     }
+    /// Make every deployed runner template admissible under the target
+    /// release before Helm installs its admission policy. Helm resumes the
+    /// worker as its last step, so nothing may be left to do after it that a
+    /// claim depends on. A failure here leaves the release unchanged.
+    fn prepare_runner_templates(&mut self) -> Result<()> {
+        Ok(())
+    }
+    /// Align every deployed runner template with the chart Helm just applied.
+    /// Runs straight after Helm and ahead of every other post-apply step, so
+    /// none of them can delay or skip it.
+    fn reconcile_runner_templates(&mut self) -> Result<()> {
+        Ok(())
+    }
     /// Retire the SandboxClaims of every agent [`Self::runner_layer_plan`]
     /// rebinds or clears after Apply (#3422, #4321), so a live thread's next
     /// turn cold-starts on its new runner instead of keeping the old layer.
@@ -1921,10 +1969,35 @@ fn execute_phase<H: UpgradeDriver>(
                 ));
                 return Ok(PhaseOutcome::Failed);
             }
+            if let Err(error) = host.prepare_runner_templates() {
+                record.fail_forward = Some(fail_forward_for(
+                    opts,
+                    false,
+                    &format!(
+                        "deployed runner templates could not be prepared for the target admission policy before Helm ran, so the release is unchanged; fix the cause and rerun the upgrade: {}",
+                        truncate_reason(&host.redact(&format!("{error:#}")))
+                    ),
+                ));
+                return Ok(PhaseOutcome::Failed);
+            }
             if let Err(error) = host.apply_target(&opts.to) {
                 // A Helm render or apply error used to leave the checkpoint
                 // at migrate / in_progress (#3849). Store the same terminal
                 // failure the other phases already record.
+                record.fail_forward = Some(fail_forward_for(
+                    opts,
+                    host.serving_previous(),
+                    &format!(
+                        "upgrade failed during apply: {}",
+                        truncate_reason(&host.redact(&format!("{error:#}")))
+                    ),
+                ));
+                return Ok(PhaseOutcome::Failed);
+            }
+            // Ahead of claim retirement: its deletes wait on pods, and a
+            // deployed template must not stay out of line with the applied
+            // chart behind them, or be left that way when one fails.
+            if let Err(error) = host.reconcile_runner_templates() {
                 record.fail_forward = Some(fail_forward_for(
                     opts,
                     host.serving_previous(),
@@ -5009,6 +5082,18 @@ impl UpgradeDriver for LiveHost {
     fn prepare_apply(&mut self) -> Result<()> {
         self.rebuild_repository_runners()
     }
+    fn prepare_runner_templates(&mut self) -> Result<()> {
+        tokio::task::block_in_place(|| {
+            tokio::runtime::Handle::current()
+                .block_on(super::runner_templates::prepare(&self.opts.common))
+        })
+    }
+    fn reconcile_runner_templates(&mut self) -> Result<()> {
+        tokio::task::block_in_place(|| {
+            tokio::runtime::Handle::current()
+                .block_on(super::runner_templates::reconcile(&self.opts.common))
+        })
+    }
     fn apply_target(&mut self, to: &str) -> Result<()> {
         let fullname = self.release_fullname();
         let deployments =
@@ -5055,10 +5140,7 @@ impl UpgradeDriver for LiveHost {
     fn retire_runner_layer_claims(&mut self) -> Result<()> {
         let agents = self.runner_layers.retired_agents();
         if agents.is_empty() {
-            return tokio::task::block_in_place(|| {
-                tokio::runtime::Handle::current()
-                    .block_on(super::runner_templates::reconcile(&self.opts.common))
-            });
+            return Ok(());
         }
         let templates = self.read_sandbox_templates().ok();
         let fullname = self.release_fullname();
@@ -5114,10 +5196,7 @@ impl UpgradeDriver for LiveHost {
                 );
             }
         }
-        tokio::task::block_in_place(|| {
-            tokio::runtime::Handle::current()
-                .block_on(super::runner_templates::reconcile(&self.opts.common))
-        })
+        Ok(())
     }
     fn observe_convergence(&self) -> Result<ConvergenceVerdict> {
         self.live_convergence()
