@@ -15,7 +15,9 @@ def _record(row: dict[str, object]) -> SimpleNamespace:
 
     Revisions 0153 and 0198 keep existing approvals ordinary and without proof.
     """
-    return SimpleNamespace(selection_mode="ordinary", proof_request=None, **row)
+    return SimpleNamespace(
+        selection_mode="ordinary", proof_request=None, source_provenance=None, **row
+    )
 
 
 def test_schedule_expansion_preserves_existing_approval_authority(

@@ -3063,6 +3063,14 @@ export const commandManifest = {
             },
             {
               "global": false,
+              "help": "The source revision you verified against the source document (with --resolve). Required to approve an approval whose signed preparation flags AI-transcribed content; it must equal the revision shown by --list",
+              "id": "source_revision",
+              "long": "source-revision",
+              "positional": false,
+              "required": false
+            },
+            {
+              "global": false,
               "help": "Administratively mint a reusable, subject-bound operator principal. The token is delivered once; export it as CURIE_APPROVAL_PRINCIPAL_TOKEN before resolving",
               "id": "mint_operator_principal",
               "long": "mint-operator-principal",
@@ -10695,6 +10703,14 @@ export const commandManifest = {
               "help": "Optional note recorded with the resolution (with --resolve)",
               "id": "note",
               "long": "note",
+              "positional": false,
+              "required": false
+            },
+            {
+              "global": false,
+              "help": "The source revision you verified against the source document (with --resolve). Required to approve an approval whose signed preparation flags AI-transcribed content; it must equal the revision shown by --list",
+              "id": "source_revision",
+              "long": "source-revision",
               "positional": false,
               "required": false
             },

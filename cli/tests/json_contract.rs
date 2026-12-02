@@ -2642,6 +2642,7 @@ fn approval_record() -> ApprovalRecord {
         resolved_by: None,
         // #1078: the persisted card location for a route-bound approval.
         card_channel: Some("CFINANCE01".to_string()),
+        source_revision: None,
     }
 }
 

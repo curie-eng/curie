@@ -11,6 +11,8 @@ pub struct ApprovalCmd {
     pub resolve: Option<String>,
     pub reject: bool,
     pub note: Option<String>,
+    /// `--source-revision`: the acknowledged source revision (ADR 0297).
+    pub source_revision: Option<String>,
     /// Administrative subject for a reusable operator-principal mint.
     pub mint_operator_principal: Option<String>,
     /// Administrative subject for a reusable remediation-operator principal mint.
@@ -269,6 +271,7 @@ pub(super) fn build_route_bindings(
                 expires_in_seconds: None,
                 proof_required_tools: None,
                 approver_ticket: None,
+                source_ticket_signer: None,
                 separation: None,
                 remind_every_s: None,
             });
@@ -360,7 +363,8 @@ pub(super) fn build_route_bindings(
     Ok(bindings)
 }
 
-/// Carry routes with approver tickets, separation, or connector proof into
+/// Carry routes with approver tickets, source-ticket signers, separation, or
+/// connector proof into
 /// a flag-only route edit. The write replaces the whole
 /// map and the response is never a writer, so each such route is rebuilt field
 /// by field from the readback, echoing the server-owned pin. An edited route
@@ -372,10 +376,11 @@ fn carry_over_selector_routes(
 ) -> Result<()> {
     use crate::api::{
         ApprovalSeparationWrite, ApproverCeilingWrite, ApproverTicketWrite, ApproverUserWrite,
-        ExemptGroupWrite,
+        ExemptGroupWrite, SourceTicketSignerWrite,
     };
     for (name, current) in existing.into_iter().flatten() {
         if current.approver_ticket.is_none()
+            && current.source_ticket_signer.is_none()
             && current.separation.is_none()
             && current.proof_required_tools.is_none()
         {
@@ -393,7 +398,7 @@ fn carry_over_selector_routes(
         let incomplete = || {
             anyhow::Error::from(
                 crate::exit::CliError::usage(format!(
-                    "route {name:?}: the API's approver_ticket or separation readback is \
+                    "route {name:?}: the API's ticket registration or separation readback is \
                      missing a field, so this edit cannot write the route back faithfully"
                 ))
                 .with_fix("write the whole route map with --routes-from"),
@@ -432,6 +437,15 @@ fn carry_over_selector_routes(
                 })
             }
         };
+        let signer = match &current.source_ticket_signer {
+            None => None,
+            Some(signer) => Some(SourceTicketSignerWrite {
+                connector: signer.connector.clone().ok_or_else(incomplete)?,
+                tool: signer.tool.clone().ok_or_else(incomplete)?,
+                key_id: signer.key_id.clone().ok_or_else(incomplete)?,
+                public_key: signer.public_key.clone().ok_or_else(incomplete)?,
+            }),
+        };
         let separation = match &current.separation {
             None => None,
             Some(separation) => Some(ApprovalSeparationWrite {
@@ -449,6 +463,9 @@ fn carry_over_selector_routes(
             Some(edited) => {
                 if edited.approver_ticket.is_none() {
                     edited.approver_ticket = ticket;
+                }
+                if edited.source_ticket_signer.is_none() {
+                    edited.source_ticket_signer = signer;
                 }
                 if edited.separation.is_none() {
                     edited.separation = separation;
@@ -476,6 +493,7 @@ fn carry_over_selector_routes(
                         remind_every_s: current.remind_every_s,
                         proof_required_tools: current.proof_required_tools.clone(),
                         approver_ticket: ticket,
+                        source_ticket_signer: signer,
                         separation,
                     },
                 );
@@ -786,6 +804,8 @@ pub(super) fn approval_record_json(r: &crate::api::ApprovalRecord) -> serde_json
         // #1078: the one field --resolve cannot be driven without. Null only
         // for an older row or a direct API write that omitted this field.
         "card_channel": r.card_channel,
+        // ADR 0297: approving needs `--source-revision` equal to this value.
+        "source_revision": r.source_revision,
     })
 }
 
@@ -932,10 +952,17 @@ impl crate::ui::CliOutput for ApprovalsOutput {
                             ),
                             None => format!("members of {card} (routeless default)"),
                         };
+                        // ADR 0297: a flagged approval names the signed revision the
+                        // resolver must confirm with --source-revision.
+                        let source = r
+                            .source_revision
+                            .as_deref()
+                            .map(|rev| format!(", source revision: {rev}"))
+                            .unwrap_or_default();
                         ui.kv(
                             &r.id,
                             &format!(
-                                "{}: {} [action: {tool}, route: {route}, channel: {card}, current route approvers: {approvers}, by: {}]",
+                                "{}: {} [action: {tool}, route: {route}, channel: {card}, current route approvers: {approvers}, by: {}{source}]",
                                 display, r.conversation_id, r.author
                             ),
                         );
@@ -1598,6 +1625,7 @@ pub async fn approvals(
                 decision,
                 &principal_token,
                 cmd.note.as_deref(),
+                cmd.source_revision.as_deref(),
             )
             .await?;
         return Ok(ApprovalsOutput::Resolved { record });

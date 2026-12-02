@@ -796,8 +796,9 @@ print(json.dumps(graph))
         // Hosted connector registrations require the 0199 schema.
         // Connector approval redemptions require the 0200 schema.
         // Hosted connector peer configuration requires the 0201 schema.
-        assert_eq!(candidate.schema_min, "0201");
-        assert_eq!(candidate.schema_head, "0201");
+        // Source-ticket provenance requires the 0202 schema.
+        assert_eq!(candidate.schema_min, "0202");
+        assert_eq!(candidate.schema_head, "0202");
         assert_eq!(
             candidate.schema_head.as_str(),
             catalog().revisions.last().unwrap()
@@ -874,7 +875,8 @@ print(json.dumps(graph))
         assert!(!live_in_window("0198", &current));
         assert!(!live_in_window("0199", &current));
         assert!(!live_in_window("0200", &current));
-        assert!(live_in_window("0201", &current));
+        assert!(!live_in_window("0201", &current));
+        assert!(live_in_window("0202", &current));
         assert!(!live_in_window("0075", &current));
         assert!(!live_in_window("0076", &current));
         let retained = window_for("0.12.0").expect("published foundation remains catalogued");

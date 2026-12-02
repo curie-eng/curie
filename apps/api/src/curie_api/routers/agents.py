@@ -432,7 +432,7 @@ async def update_agent(
         # under the agent row lock, where they are authoritative.
         _preflight_selector_write(agent, data, proposed)
         versions = await crud_deployments.list_active_deployment_versions(session, agent_id)
-        if not versions and approver_tickets.has_selector(proposed):
+        if not versions and approver_tickets.has_ticket_authority(proposed):
             raise HTTPException(
                 status.HTTP_422_UNPROCESSABLE_ENTITY,
                 {

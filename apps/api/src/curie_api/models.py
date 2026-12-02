@@ -135,6 +135,13 @@ AGENT_SELECTOR_REQUIRES_REQUESTER_IDENTITY_CHECK = (
     "connector_requester_identity OR NOT COALESCE(jsonb_path_exists(approval_routes, "
     "'strict $.* ? (@.type() == \"object\" && exists(@.approver_ticket))', '{}', true), false)"
 )
+# ADR 0297: the same holds for a ``source_ticket_signer`` key. Migration 0202
+# carries a frozen copy.
+AGENT_SIGNER_REQUIRES_REQUESTER_IDENTITY_CHECK = (
+    "connector_requester_identity OR NOT COALESCE(jsonb_path_exists(approval_routes, "
+    "'strict $.* ? (@.type() == \"object\" && exists(@.source_ticket_signer))', '{}', true), "
+    "false)"
+)
 
 
 class Agent(Base):
@@ -173,6 +180,10 @@ class Agent(Base):
         CheckConstraint(
             AGENT_SELECTOR_REQUIRES_REQUESTER_IDENTITY_CHECK,
             name="agents_approver_ticket_requires_requester_identity_ck",
+        ),
+        CheckConstraint(
+            AGENT_SIGNER_REQUIRES_REQUESTER_IDENTITY_CHECK,
+            name="agents_source_ticket_signer_requires_requester_identity_ck",
         ),
         CheckConstraint(
             "factory_slack_channel IS NULL OR factory_slack_channel ~ '^[CG][A-Z0-9]{6,}$'",
@@ -601,6 +612,16 @@ class ThreadWorkspace(Base):
     )
 
 
+# ADR 0297: an approved flagged row stores the acknowledgement of exactly the
+# snapshotted revision. Migration 0202 carries a frozen copy.
+APPROVAL_SOURCE_ACK_CHECK = (
+    "(source_provenance IS NULL OR status <> 'approved' "
+    "OR (source_provenance -> 'ai_transcribed') = 'false'::jsonb "
+    "OR (jsonb_typeof(proof_source_ack -> 'source_revision') = 'string' "
+    "AND length(proof_source_ack ->> 'source_revision') > 0 "
+    "AND (proof_source_ack ->> 'source_revision') = (source_provenance ->> 'source_revision'))"
+    ") IS TRUE"
+)
 APPROVAL_SELECTION_MODE_CHECK = "selection_mode IN ('ordinary', 'dynamic')"
 _SELECTION_SNAPSHOT_COLUMNS = (
     "selection_requester",
@@ -668,6 +689,15 @@ class Approval(Base):
             "proof_request IS NULL OR status <> 'approved' OR proof_approver IS NOT NULL",
             name="approvals_connector_decision_required_ck",
         ),
+        CheckConstraint(APPROVAL_SOURCE_ACK_CHECK, name="approvals_source_ack_required_ck"),
+        # ADR 0297: a provenance snapshot spends its ticket nonce once per agent.
+        Index(
+            "approvals_source_nonce_key",
+            "agent_id",
+            text("(source_provenance ->> 'nonce')"),
+            unique=True,
+            postgresql_where=text("source_provenance IS NOT NULL"),
+        ),
         # A ticket nonce is single use per agent, only among rows that carry one.
         Index(
             "approvals_selection_nonce_key",
@@ -696,6 +726,16 @@ class Approval(Base):
     # The human-readable statement of what needs approval, from the run's
     # approval request (the ACI final's approval_summary).
     summary: Mapped[str]
+
+    @property
+    def source_revision(self) -> str | None:
+        """The flagged revision an approval must acknowledge (ADR 0297), for display."""
+        provenance = self.source_provenance
+        if not isinstance(provenance, dict) or provenance.get("ai_transcribed") is not True:
+            return None
+        revision = provenance.get("source_revision")
+        return revision if isinstance(revision, str) else None
+
     @property
     def display_summary(self) -> str:
         """Computed presentation; grants still bind to the stored exact fields.
@@ -805,6 +845,12 @@ class Approval(Base):
     proof_approver: Mapped[dict[str, Any] | None] = mapped_column(JSONB(none_as_null=True))
     proof_source_ack: Mapped[dict[str, Any] | None] = mapped_column(JSONB(none_as_null=True))
     proof_destination_audience: Mapped[str | None] = mapped_column(Text)
+    # ADR 0297 source provenance, snapshotted from a verified ``cat2`` preparation
+    # ticket at creation (``approver_tickets.provenance_for``). Private like the
+    # selection columns; NULL on every row created without a ``cat2`` ticket.
+    source_provenance: Mapped[dict[str, Any] | None] = mapped_column(
+        JSONB(none_as_null=True), default=None
+    )
 
     publication: Mapped[Publication | None] = relationship(back_populates="approval", uselist=False)
 

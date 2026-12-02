@@ -2540,6 +2540,17 @@
             ],
             "title": "Route"
           },
+          "source_revision": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Source Revision"
+          },
           "status": {
             "title": "Status",
             "type": "string"
@@ -3336,6 +3347,17 @@
             ],
             "title": "Route"
           },
+          "source_revision": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Source Revision"
+          },
           "status": {
             "title": "Status",
             "type": "string"
@@ -3848,6 +3870,29 @@
               }
             ],
             "title": "Note"
+          },
+          "source_revision": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Source Revision"
+          },
+          "source_revision_sha256": {
+            "anyOf": [
+              {
+                "pattern": "^[0-9a-f]{64}$",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Source Revision Sha256"
           }
         },
         "required": [
@@ -3955,6 +4000,16 @@
                 "type": "null"
               }
             ]
+          },
+          "source_ticket_signer": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/SourceTicketSignerRegistration"
+              },
+              {
+                "type": "null"
+              }
+            ]
           }
         },
         "required": [
@@ -3964,7 +4019,7 @@
         "type": "object"
       },
       "ApprovalRouteBindingOut": {
-        "description": "The required resolution plus optional, redacted visibility policy.\n\n``approver_ticket`` and ``separation`` are omitted, not null, on a route\nwithout a selector, so every existing route reads back exactly as before.",
+        "description": "The required resolution plus optional, redacted visibility policy.\n\n``approver_ticket``, ``source_ticket_signer`` and ``separation`` are\nomitted, not null, on a route without them, so every existing route reads\nback exactly as before.",
         "properties": {
           "approver_ticket": {
             "anyOf": [
@@ -4050,6 +4105,16 @@
             "anyOf": [
               {
                 "$ref": "#/components/schemas/ApprovalSeparationOut"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "source_ticket_signer": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/SourceTicketSignerOut"
               },
               {
                 "type": "null"
@@ -19191,6 +19256,87 @@
           "revision"
         ],
         "title": "SourceBindingEntry",
+        "type": "object"
+      },
+      "SourceTicketSignerOut": {
+        "description": "Read projection of a source-ticket signer registration (ADR 0297). The\npublic key is public material and reads back so a readback can be written\nback.",
+        "properties": {
+          "connector": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Connector"
+          },
+          "key_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Key Id"
+          },
+          "public_key": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Public Key"
+          },
+          "tool": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Tool"
+          }
+        },
+        "title": "SourceTicketSignerOut",
+        "type": "object"
+      },
+      "SourceTicketSignerRegistration": {
+        "additionalProperties": false,
+        "description": "A provenance-only preparation signer on an explicit-users route (ADR 0297).\n\nThe same connector, tool, key id and public key as ``approver_ticket``, and\nno ceiling: the route's ``approvers.users`` list decides who resolves. Its\n``cat2`` tickets carry an empty ``approvers`` array and the signed source\nprovenance an approver must acknowledge. It enables neither dynamic\nselection nor requester exclusion, and is mutually exclusive with an\n``approver_ticket`` registration for the same connector tool.",
+        "properties": {
+          "connector": {
+            "title": "Connector",
+            "type": "string"
+          },
+          "key_id": {
+            "title": "Key Id",
+            "type": "string"
+          },
+          "public_key": {
+            "title": "Public Key",
+            "type": "string"
+          },
+          "tool": {
+            "title": "Tool",
+            "type": "string"
+          }
+        },
+        "required": [
+          "connector",
+          "tool",
+          "key_id",
+          "public_key"
+        ],
+        "title": "SourceTicketSignerRegistration",
         "type": "object"
       },
       "SourceTraceOut": {

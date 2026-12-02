@@ -2077,6 +2077,7 @@ fn route_write_refusal_names_every_deployment_declaring_a_removed_route() {
                         expires_in_seconds: None,
                         proof_required_tools: None,
                         approver_ticket: None,
+                        source_ticket_signer: None,
                         separation: None,
                         remind_every_s: None,
                     },

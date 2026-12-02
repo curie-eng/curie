@@ -58,6 +58,9 @@ enum Interaction {
         cancel: Action,
         #[serde(default)]
         allow_free_text: bool,
+        /// ADR 0297: the signed source revision to verify before confirming.
+        #[serde(default)]
+        source_revision: Option<String>,
     },
 }
 
@@ -189,10 +192,17 @@ pub fn parse_terminal_message(text: &str) -> Option<TerminalMessage> {
                 confirm,
                 cancel,
                 allow_free_text,
+                source_revision,
             }) if interaction_id_ok(&id)
                 && action_bounds_ok(&confirm)
                 && action_bounds_ok(&cancel) =>
             {
+                let prompt = match source_revision {
+                    Some(revision) => format!(
+                        "{prompt}\nVerify against the source document first: revision {revision}"
+                    ),
+                    None => prompt,
+                };
                 (
                     vec![
                         TerminalAction {

@@ -107,8 +107,9 @@ class SelectedApprover(CanonicalPrincipal):
         return value
 
 
-class ApprovalTicket(_Closed):
-    version: Literal[1]
+class _TicketClaims(_Closed):
+    """The fields every ticket version signs (ADR 0271, ADR 0297)."""
+
     purpose: Literal["approval_request"]
     tenant_id: CanonicalUUID
     agent_id: CanonicalUUID
@@ -121,9 +122,8 @@ class ApprovalTicket(_Closed):
     issued_at: Timestamp
     expires_at: Timestamp
     arguments_sha256: str
-    approvers: Annotated[list[SelectedApprover], Field(min_length=1, max_length=16)]
 
-    @field_validator("version", mode="before")
+    @field_validator("version", mode="before", check_fields=False)
     @classmethod
     def _version(cls, value: object) -> object:
         if type(value) is not int:
@@ -144,18 +144,75 @@ class ApprovalTicket(_Closed):
             raise ValueError("invalid argument digest")
         return value
 
-    @model_validator(mode="after")
-    def _selection(self) -> ApprovalTicket:
+    def _check_selection(self, approvers: list[SelectedApprover]) -> None:
         if not 0 < self.expires_at - self.issued_at <= 300:
             raise ValueError("invalid preparation lifetime")
-        people = [(p.tenant_id, p.issuer, p.subject) for p in self.approvers]
+        people = [(p.tenant_id, p.issuer, p.subject) for p in approvers]
         if len(set(people)) != len(people):
             raise ValueError("duplicate approver")
         if self.requester.tenant_id != self.tenant_id or any(
             p[0] != self.tenant_id for p in people
         ):
             raise ValueError("principal tenant mismatch")
+
+
+class ApprovalTicket(_TicketClaims):
+    """The ADR 0271 ``cat1`` ticket: a dynamic selection of 1 to 16 approvers."""
+
+    version: Literal[1]
+    approvers: Annotated[list[SelectedApprover], Field(min_length=1, max_length=16)]
+
+    @model_validator(mode="after")
+    def _selection(self) -> ApprovalTicket:
+        self._check_selection(self.approvers)
         return self
+
+    @property
+    def flagged_revision(self) -> str | None:
+        """A ``cat1`` ticket carries no source provenance."""
+        return None
+
+
+class ApprovalTicketV2(_TicketClaims):
+    """The ADR 0297 ``cat2`` preparation: ``cat1`` plus signed source provenance.
+
+    ``approvers`` is the empty array on a provenance-only explicit-users route
+    and 1 to 16 people on a dynamic selector route; the route owner decides
+    which it requires. ``source_revision`` is a nonempty immutable revision
+    exactly when ``ai_transcribed`` is true, and JSON null otherwise.
+    """
+
+    version: Literal[2]
+    approvers: Annotated[list[SelectedApprover], Field(max_length=16)]
+    ai_transcribed: bool
+    source_revision: ShortText | None
+
+    @model_validator(mode="after")
+    def _selection(self) -> ApprovalTicketV2:
+        self._check_selection(self.approvers)
+        if self.ai_transcribed != (self.source_revision is not None):
+            raise ValueError("source_revision must be present exactly when ai_transcribed")
+        return self
+
+    @property
+    def flagged_revision(self) -> str | None:
+        """The revision an approver must acknowledge, or None for an unflagged ticket."""
+        return self.source_revision if self.ai_transcribed else None
+
+
+AnyApprovalTicket = ApprovalTicket | ApprovalTicketV2
+_PREFIXES: dict[str, type[ApprovalTicket] | type[ApprovalTicketV2]] = {
+    "cat1": ApprovalTicket,
+    "cat2": ApprovalTicketV2,
+}
+
+
+def _wire_claims(claims: AnyApprovalTicket) -> dict[str, Any]:
+    """The signed JSON object: absent recipient accounts omitted, null revision kept."""
+    body = claims.model_dump(exclude_none=True)
+    if isinstance(claims, ApprovalTicketV2):
+        body["source_revision"] = claims.source_revision
+    return body
 
 
 def _json(value: object, *, ascii_only: bool = True) -> str:
@@ -176,13 +233,19 @@ def execution_arguments_sha256(arguments: dict[str, Any]) -> str:
 
 
 def sign_ticket(payload: dict[str, Any], *, signing_key: SigningKey) -> str:
-    """Mint a ticket from closed claims; callers supply a fresh random nonce."""
+    """Mint a ticket from closed claims; callers supply a fresh random nonce.
+
+    ``version`` 1 claims mint a ``cat1`` ticket, ``version`` 2 a ``cat2`` one.
+    """
     try:
-        claims = ApprovalTicket.model_validate(payload)
-        body = _json(claims.model_dump(exclude_none=True)).encode("ascii")
+        if type(payload) is not dict:
+            raise TypeError
+        prefix = "cat2" if payload.get("version") == 2 else "cat1"
+        claims = _PREFIXES[prefix].model_validate(payload)
+        body = _json(_wire_claims(claims)).encode("ascii")
     except (ValueError, TypeError, RecursionError):
         raise TicketError("invalid_ticket") from None
-    message = "cat1." + _b64(body)
+    message = prefix + "." + _b64(body)
     token = message + "." + _b64(signing_key.sign(message.encode("ascii")).signature)
     if len(token) > MAX_TICKET_CHARS:
         raise TicketError("ticket_too_large")
@@ -202,28 +265,29 @@ def _constant(value: str) -> Any:
     raise TicketError("invalid_ticket")
 
 
-def _ticket_envelope(token: str) -> tuple[bytes, bytes, bytes]:
+def _ticket_envelope(token: str) -> tuple[str, bytes, bytes, bytes]:
     try:
         if type(token) is not str or len(token) > MAX_TICKET_CHARS or not token.isascii():
             raise ValueError
         prefix, payload, signature = token.split(".")
-        if prefix != "cat1":
+        if prefix not in _PREFIXES:
             raise ValueError
         body, sig = _decode(payload), _decode(signature)
         if len(sig) != 64:
             raise ValueError
-        return ("cat1." + payload).encode("ascii"), body, sig
+        return prefix, (prefix + "." + payload).encode("ascii"), body, sig
     except (ValueError, TypeError):
         raise TicketError("invalid_ticket") from None
 
 
-def _ticket_claims(body: bytes) -> ApprovalTicket:
+def _ticket_claims(prefix: str, body: bytes) -> AnyApprovalTicket:
+    """The closed claims of ``prefix``'s version; the version member must agree."""
     try:
         parsed = json.loads(
             body.decode("ascii"), object_pairs_hook=_pairs, parse_constant=_constant
         )
-        claims = ApprovalTicket.model_validate(parsed)
-        if _json(claims.model_dump(exclude_none=True)).encode("ascii") != body:
+        claims = _PREFIXES[prefix].model_validate(parsed)
+        if _json(_wire_claims(claims)).encode("ascii") != body:
             raise ValueError
         return claims
     except (ValueError, TypeError, RecursionError):
@@ -239,7 +303,7 @@ def unverified_key_id(token: str) -> str:
     return unverified_claims(token).key_id
 
 
-def unverified_claims(token: str) -> ApprovalTicket:
+def unverified_claims(token: str) -> AnyApprovalTicket:
     """Read an UNTRUSTED ticket's closed claims; never proves origin or signature.
 
     The same bounded framing, closed shape and canonical JSON checks as
@@ -248,23 +312,23 @@ def unverified_claims(token: str) -> ApprovalTicket:
     runner's ticket carry, ADR 0288); every authority decision still verifies
     the original ticket with the registered key.
     """
-    _, body, _ = _ticket_envelope(token)
-    return _ticket_claims(body)
+    prefix, _, body, _ = _ticket_envelope(token)
+    return _ticket_claims(prefix, body)
 
 
-def parse_ticket(token: str, *, public_key: VerifyKey) -> ApprovalTicket:
+def parse_ticket(token: str, *, public_key: VerifyKey) -> AnyApprovalTicket:
     """Verify signature and closed wire shape, without preparation freshness."""
-    message, body, signature = _ticket_envelope(token)
+    prefix, message, body, signature = _ticket_envelope(token)
     try:
         public_key.verify(message, signature)
     except (ValueError, TypeError, BadSignatureError):
         raise TicketError("invalid_ticket") from None
-    return _ticket_claims(body)
+    return _ticket_claims(prefix, body)
 
 
 def verify_preparation(
     token: str, *, public_key: VerifyKey, key_id: str, now: int, arguments_sha256: str
-) -> ApprovalTicket:
+) -> AnyApprovalTicket:
     """Verify wire facts only; no route, registration, identity or nonce authority."""
     claims = parse_ticket(token, public_key=public_key)
     if claims.key_id != key_id:
@@ -274,6 +338,25 @@ def verify_preparation(
     if claims.arguments_sha256 != arguments_sha256:
         raise TicketError("arguments_mismatch")
     return claims
+
+
+def displayed_source_revision(arguments: object) -> str | None:
+    """The flagged revision an UNTRUSTED stored ticket names, for display only.
+
+    Reads ``arguments["approval_ticket"]`` without any signature or freshness
+    check. A card may show it beside the acknowledgement control; the API
+    compares every acknowledgement with the revision it snapshotted from the
+    verified ticket at creation, never with this value.
+    """
+    if not isinstance(arguments, dict):
+        return None
+    token = arguments.get("approval_ticket")
+    if type(token) is not str:
+        return None
+    try:
+        return unverified_claims(token).flagged_revision
+    except TicketError:
+        return None
 
 
 def check_execution_size(

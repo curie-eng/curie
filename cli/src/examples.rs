@@ -2696,6 +2696,7 @@ fn route_binding_as_write(
         expires_in_seconds: binding.expires_in_seconds,
         proof_required_tools: None,
         approver_ticket: None,
+        source_ticket_signer: None,
         separation: None,
         remind_every_s: binding.remind_every_s,
     }
@@ -2735,6 +2736,7 @@ fn sre_approvals_route_map(
                 .and_then(|binding| binding.expires_in_seconds),
             proof_required_tools: None,
             approver_ticket: None,
+            source_ticket_signer: None,
             separation: None,
             remind_every_s: existing
                 .and_then(|routes| routes.get(SRE_APPROVALS_ROUTE))

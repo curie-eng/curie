@@ -251,6 +251,16 @@
       "omissions": []
     },
     {
+      "struct": "SourceTicketSignerResponse",
+      "schema": "SourceTicketSignerOut",
+      "omissions": []
+    },
+    {
+      "struct": "SourceTicketSignerWrite",
+      "schema": "SourceTicketSignerRegistration",
+      "omissions": []
+    },
+    {
       "struct": "ApproverTicketWrite",
       "schema": "ApproverTicketRegistration",
       "omissions": []
@@ -876,7 +886,12 @@
     {
       "struct": "ApprovalResolve",
       "schema": "ApprovalResolve",
-      "omissions": []
+      "omissions": [
+        {
+          "field": "source_revision_sha256",
+          "why": "The Slack acknowledgement control's digest form (ADR 0297); the CLI acknowledges with the revision text through --source-revision."
+        }
+      ]
     },
     {
       "struct": "ApprovalRecover",

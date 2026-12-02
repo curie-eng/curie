@@ -583,6 +583,74 @@ selector exists. A downgrade would drop each dynamic approval's selection and it
 ticket nonce, so the row would read back ordinary and its ticket could be used again. Roll
 the application forward instead.
 
+## Source acknowledgement for transcribed requests (ADR 0297)
+
+A connector whose preparation tool works from a document a model transcribed can require
+the approving human to confirm they checked that document. The connector signs a `cat2`
+preparation ticket that carries `ai_transcribed` and, when it is true, the exact
+`source_revision` of the document. The agent passes the ticket in the gated call's
+`approval_ticket` argument, as with a selector ticket.
+
+### Registering a source signer
+
+Add `source_ticket_signer` to a route that lists its approvers explicitly:
+
+```json
+{
+  "approval_routes": {
+    "records_change": {
+      "resolution": { "kind": "slack", "address": "C0EXAMPLE1" },
+      "approvers": { "users": ["U0EXAMPLE1", "U0EXAMPLE2"] },
+      "source_ticket_signer": {
+        "connector": "records",
+        "tool": "post_change",
+        "key_id": "records-source-1",
+        "public_key": "<unpadded base64url of a 32-byte Ed25519 public key>"
+      }
+    }
+  }
+}
+```
+
+The write needs the requester identity flag on, an `approvers.users` list, and the same
+bundle gate check as a selector. A connector and tool pair holds either an `approver_ticket`
+or a `source_ticket_signer`, never both. Registering the signer adds no approver selection
+and no requester exclusion; a `separation` rule on the route still applies. The tool is
+locked to its route the same way a selector's is.
+
+### Creating and answering
+
+At creation the API verifies the ticket's signature, key, route, connector, tool,
+requester, argument digest, freshness and single-use nonce, and requires its `approvers` to
+be empty. A missing, stripped, altered or replayed ticket refuses creation. The approval
+stores the signed provenance.
+
+Approving a flagged approval needs an acknowledgement of exactly the stored revision.
+Rejection never does, and an approval whose ticket says `ai_transcribed: false` needs none.
+
+1. Slack: the card shows the revision and an unchecked "Verified against the source
+   document" checkbox. Approve submits the acknowledgement only while it is checked,
+   including through the note dialog.
+2. CLI: `curie cluster approvals <agent> --list` shows the revision, and
+   `--resolve <id> --source-revision <revision>` acknowledges it.
+3. Console: the approval detail shows the revision and the same checkbox.
+
+A missing or different acknowledgement is refused `403 source_ack_required` and the
+approval stays pending. The check runs only after the resolver is admitted, so a caller who
+may not answer gets its ordinary refusal. Listed operators and console sessions answer only
+on a route that also names the tool in `proof_required_tools`.
+
+### Upgrades and downgrades
+
+Roll the channel gateway (the dispatcher image) before or together with the worker. An older
+gateway refuses a card that carries a source revision, so a newer worker paired with it
+cannot post the card.
+
+Migration 0202 is an expand. The database refuses an approved flagged row without the
+matching acknowledgement and turning the requester identity flag off while a signer is
+registered, so an older API fails closed. Downgrading below 0202 is refused while any
+flagged approval or signer registration exists; roll the application forward instead.
+
 ## Delivering the card to the selected approver's DM (ADR 0272)
 
 A dynamic route can send its one card to the selected approver's Slack DM instead of a

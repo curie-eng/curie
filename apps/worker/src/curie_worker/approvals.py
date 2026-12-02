@@ -777,6 +777,8 @@ class ApprovalClient:
                 422: {
                     "approval deadline exceeds the supported timestamp range",
                     "approval_ticket_approver_inactive",
+                    "approval_ticket_approvers_not_empty",
+                    "approval_ticket_approvers_required",
                     "approval_ticket_arguments_mismatch",
                     "approval_ticket_arguments_unstable",
                     "approval_ticket_grant_too_large",
@@ -787,6 +789,7 @@ class ApprovalClient:
                     "approval_ticket_recipient_duplicate",
                     "approval_ticket_requester_mismatch",
                     "approval_ticket_scope_mismatch",
+                    "approval_ticket_version_unsupported",
                     "approver_dm_account_missing",
                     "approver_dm_account_unresolved",
                     "approver_dm_recipient_count",

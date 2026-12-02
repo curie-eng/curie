@@ -695,6 +695,8 @@ async def resolve_approval(
                 resolved = await answer_listed_http_approval(
                     request, approval_id, principal=principal,
                     decision=data.decision, note=data.note,
+                    source_revision=data.source_revision,
+                    source_revision_sha256=data.source_revision_sha256,
                 )
             else:
                 resolved = await answer_http_approval(
@@ -702,6 +704,8 @@ async def resolve_approval(
                     answer=ApprovalAnswer(
                         operation="resolve", decision=data.decision, note=data.note,
                         body=await request.body(), attestation=attestation or "", proof=proof or "",
+                        source_revision=data.source_revision,
+                        source_revision_sha256=data.source_revision_sha256,
                     ),
                 )
         except ApprovalSettled as settled:
@@ -726,6 +730,10 @@ async def resolve_approval(
         )
         return out
 
+    if approval.source_provenance is not None:
+        # ADR 0297: a provenance row is created and answered only through the
+        # HTTP identity composition, which judges its acknowledgement.
+        raise HTTPException(status.HTTP_403_FORBIDDEN, "unsupported_approval")
     # The route binding is read fresh at resolve time (#420), so revoking an
     # approver takes effect on the next click rather than at the next restart.
     binding = await crud_approvals.get_approval_route_binding(session, approval)

@@ -307,8 +307,14 @@ def approval_card(
     summary: str,
     requested_by: str,
     allow_free_text: bool = False,
+    source_revision: str | None = None,
 ) -> tuple[str, list[dict[str, Any]]]:
     """The Block Kit approval card: what needs approval plus Approve/Reject.
+
+    ``source_revision`` (ADR 0297) is the signed revision a flagged preparation
+    names. The card then shows it with an initially unchecked "Verified against
+    the source document" checkbox; an Approve click forwards that
+    acknowledgement only while it is checked.
 
     The button action ids are the dispatcher's click-to-resolve contract
     (``curie_channel_gateway.slack.approval_actions``); each button's ``value`` carries
@@ -356,6 +362,7 @@ def approval_card(
         },
         {"type": "section", "text": {"type": "plain_text", "text": clamped, "emoji": False}},
         *([requester_block] if requester_block is not None else []),
+        *_source_ack_blocks(source_revision),
         {
             "type": "actions",
             "elements": [
@@ -375,6 +382,48 @@ def approval_card(
         },
     ]
     return fallback, blocks
+
+
+def _source_ack_blocks(revision: str | None) -> list[dict[str, Any]]:
+    """The revision line and its unchecked acknowledgement control (ADR 0297)."""
+
+    if revision is None:
+        return []
+    from curie_channel_gateway.slack.approval_actions import (
+        SOURCE_ACK_ACTION_ID,
+        SOURCE_ACK_BLOCK_ID,
+        SOURCE_ACK_LABEL,
+        source_ack_value,
+    )
+
+    return [
+        {
+            "type": "section",
+            "text": {
+                "type": "plain_text",
+                "text": _truncate(f"Source revision: {revision}", _APPROVAL_SUMMARY_MAX),
+                "emoji": False,
+            },
+        },
+        {
+            "type": "actions",
+            "block_id": SOURCE_ACK_BLOCK_ID,
+            "elements": [
+                {
+                    "type": "checkboxes",
+                    "action_id": SOURCE_ACK_ACTION_ID,
+                    "options": [
+                        {
+                            "text": {
+                                "type": "plain_text", "text": SOURCE_ACK_LABEL, "emoji": False,
+                            },
+                            "value": source_ack_value(revision),
+                        }
+                    ],
+                }
+            ],
+        },
+    ]
 
 
 def resolved_approval_card(

@@ -85,7 +85,8 @@ def test_candidate_does_not_rewrite_released_windows() -> None:
     # Connector decision facts require the 0198 schema.
     # Hosted connector registrations require the 0199 schema.
     # Hosted connector peer configuration requires the 0201 schema.
-    candidate = {"schema_min": "0201", "schema_head": "0201"}
+    # Source-ticket provenance requires the 0202 schema.
+    candidate = {"schema_min": "0202", "schema_head": "0202"}
     assert catalog["windows"]["0.12.0"] == released
     assert catalog["windows"]["0.12.0-rc.1"] == released
     assert catalog["windows"]["0.12.1"] == stable
@@ -93,7 +94,7 @@ def test_candidate_does_not_rewrite_released_windows() -> None:
     assert catalog["windows"]["0.12.3"] == {"schema_min": "0076", "schema_head": "0093"}
     assert catalog["candidate"] == candidate
     assert catalog["windows"]["0.13.0"] == released_0130
-    assert catalog["revisions"][-71:] == [
+    assert catalog["revisions"][-72:] == [
         "0095",
         "0096",
         "0097",
@@ -165,6 +166,7 @@ def test_candidate_does_not_rewrite_released_windows() -> None:
         "0199",
         "0200",
         "0201",
+        "0202",
     ]
     assert "0074" not in catalog["revisions"]
     prior_windows = json.loads(

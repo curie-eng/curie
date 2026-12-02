@@ -314,6 +314,7 @@ class ScriptedResolver:
         note: str | None = None,
         test_driver: bool = False,
         evidence: Mapping[str, object] | None = None,
+        source_revision_sha256: str | None = None,
     ) -> ResolveOutcome:
         # `note` is recorded, not ignored: the dialog path's whole point is that
         # the approver's reason reaches the record, and a stand-in that dropped
@@ -329,6 +330,8 @@ class ScriptedResolver:
             call["test_driver"] = True
         if evidence is not None:
             call["slack"] = dict(evidence)
+        if source_revision_sha256 is not None:
+            call["source_revision_sha256"] = source_revision_sha256
         self.calls.append(call)
         return self.outcome
 
