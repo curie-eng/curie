@@ -176,7 +176,8 @@ def _parse_approval_targets(
     non-Slack resolver, an unknown target field, a half-configured transport,
     or duplicate targets must not produce a durable approval with ambiguous
     authority. The API evaluates ``approvers``, ``approver_ticket``,
-    ``separation``, and ``proof_required_tools``. The worker derives card targets
+    ``source_ticket_signer`` (ADR 0297), ``separation``, and
+    ``proof_required_tools``. The worker derives card targets
     from ``resolution`` and ``notification`` and refuses unknown route keys.
 
     ADR-0168 decision 3: a Slack notification names its identity in
@@ -192,6 +193,7 @@ def _parse_approval_targets(
         "approvers",
         "expires_in_seconds",
         "approver_ticket",
+        "source_ticket_signer",
         "separation",
         "remind_every_s",
         "proof_required_tools",
