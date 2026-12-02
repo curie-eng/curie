@@ -52,7 +52,7 @@ from connector_approval import (
     verify,
 )
 from connector_decision import SlackDirectory, signed_request
-from connector_workload import _env_value, _generate_valkey_tls, _mount_as
+from connector_workload import STATIC_VALKEY, _env_value, _generate_valkey_tls, _mount_as
 from curie_channel_gateway.slack.http_receiver import (
     HttpReceiverBindingV1,
     HttpReceiverScopeV1,
@@ -90,7 +90,8 @@ GATED_TOOL = "post_entry"
 GATES = [tickets.live_tool(RECEIVER, GATED_TOOL)]
 ARGS = {"entry": "acme-7", "units": 2}
 UPLOAD_HOST = f"{NAME}-upload"
-UPLOAD_VALKEY = f"{NAME}-valkey"
+# The shared TLS helper issues its leaf for this one Service name.
+UPLOAD_VALKEY = STATIC_VALKEY
 UPLOAD_SECRET = f"{NAME}-upload-config"
 UPLOAD_GRANT_USER = "ledger"
 UPLOAD_PATH = "/v1/upload"
