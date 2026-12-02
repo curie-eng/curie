@@ -477,3 +477,37 @@ def test_a_connector_that_loses_its_peer_targets_loses_its_credential(
     refused = _exchange(client, peers["relay_bearer"], parent_token, body)
     assert refused.status_code == 401, refused.text
     assert refused.json() == {"detail": "invalid_peer_credential"}
+
+
+def test_a_hosted_connector_turned_remote_forgets_its_peer_state(
+    client: TestClient, auth_headers: dict[str, str], peers: dict[str, Any]
+) -> None:
+    agent_id = peers["agent"]["id"]
+    listed = client.get(f"/agents/{agent_id}/connectors", headers=auth_headers)
+    before = {row["connector"]: row for row in listed.json()}["ledger"]
+    assert before["peer_mcp_url"] is not None
+    assert before["has_peer_credential"] is True
+
+    # Ledger drops proof, then the next bundle declares it as a remote connector.
+    off = client.put(
+        f"/agents/{agent_id}/connectors/ledger",
+        json={"proof_required": False},
+        headers=auth_headers,
+    )
+    assert off.status_code == 200, off.text
+    remote = _upload_bundle(
+        client,
+        auth_headers,
+        agent_id,
+        "connectors:\n"
+        "  ledger:\n"
+        "    url: https://ledger.example.com/mcp\n"
+        "  relay:\n"
+        "    image: acme/relay:1.0\n"
+        "    workload_proof_verification: true\n",
+    )
+    _render(client, auth_headers, agent_id, remote)
+    listed = client.get(f"/agents/{agent_id}/connectors", headers=auth_headers)
+    after = {row["connector"]: row for row in listed.json()}["ledger"]
+    assert after["peer_mcp_url"] is None
+    assert after["has_peer_credential"] is False

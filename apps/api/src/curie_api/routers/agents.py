@@ -1432,6 +1432,9 @@ async def read_version_connectors(
                     status.HTTP_422_UNPROCESSABLE_ENTITY,
                     f"connector {name!r} is a remote connector and cannot enforce workload proof",
                 )
+            # A hosted connector turned remote is no peer target and holds no peer credential.
+            if name in existing_regs:
+                await crud_hosted_connectors.clear_peer_state(session, existing_regs[name])
             continue
         row = await crud_hosted_connectors.ensure_registration(
             session,

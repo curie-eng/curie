@@ -209,6 +209,18 @@ async def revoke_peer_credential(
     return row
 
 
+async def clear_peer_state(
+    session: AsyncSession, row: HostedConnectorRegistration
+) -> HostedConnectorRegistration:
+    """Forget a connector's peer MCP URL and peer credential once it is no longer hosted."""
+    if row.peer_mcp_url is not None or row.peer_credential_sha256 is not None:
+        row.peer_mcp_url = None
+        row.peer_credential_sha256 = None
+        await session.commit()
+        await session.refresh(row)
+    return row
+
+
 async def resolve_proof_destination_audience(
     session: AsyncSession, *, tenant_id: uuid.UUID, agent_id: uuid.UUID, connector: str
 ) -> str:
