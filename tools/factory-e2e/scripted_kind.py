@@ -1876,8 +1876,8 @@ class ScriptedRun:
         removed = f"{registry_ref}/curie-facts-runner:absent"
         dockerfile = context / "Dockerfile"
         dockerfile.write_text(
-            "FROM python:3.13.15-slim-bookworm@sha256:"
-            "ed86c82274b3c69b52fb5820f358f0bd7df0b603332063cb5c6e32bd220c3e6e\n"
+            "FROM python:3.13.18-slim-bookworm@sha256:"
+            "f0fa218d5b06f9b9235024fa061cde2cb141f726de52134471053d2d9b5324a3\n"
             "RUN apt-get update && apt-get install -y --no-install-recommends jq "
             "&& rm -rf /var/lib/apt/lists/* && mkdir -p /etc/curie "
             '&& printf \'%s\\n\' \'{"schema_version":1,"tools":{"jq":true}}\' '
