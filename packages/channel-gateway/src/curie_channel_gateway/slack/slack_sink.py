@@ -1097,6 +1097,8 @@ class SlackReplyAdapter:
                 # note-dialog buttons (#1053). Reading it here rather than in the
                 # kernel keeps the widget decision below the seam.
                 allow_free_text=intent.allow_free_text,
+                # ADR 0297: the acknowledgement control for a flagged preparation.
+                source_revision=intent.source_revision,
             )
         elif plain_text:
             text, blocks = _plain_payload(message.text)

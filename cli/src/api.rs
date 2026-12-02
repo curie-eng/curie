@@ -946,6 +946,10 @@ pub struct ApprovalRecord {
     /// channel applies.
     #[serde(default)]
     pub card_channel: Option<String>,
+    /// ADR 0297: the signed source revision an approver must verify and pass as
+    /// `--source-revision` to approve. None when the preparation is unflagged.
+    #[serde(default)]
+    pub source_revision: Option<String>,
 }
 
 /// The RECORDED outcome of one administrative recovery: the body of `POST
@@ -5976,10 +5980,12 @@ impl ApiClient {
         decision: &str,
         principal_token: &str,
         note: Option<&str>,
+        source_revision: Option<&str>,
     ) -> Result<ApprovalRecord> {
         let body = ApprovalResolve {
             decision: decision.to_string(),
             note: note.map(str::to_string),
+            source_revision: source_revision.map(str::to_string),
         };
         let resp = self
             .send_request(

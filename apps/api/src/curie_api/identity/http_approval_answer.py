@@ -37,6 +37,7 @@ from curie_api import (
     agent_role_policy,
     approval_selection,
     approver_dm,
+    approver_tickets,
     identity_fence,
     principal_authority,
 )
@@ -258,6 +259,21 @@ class ApprovalAnswer:
     proof: str
     recovery_key: str | None = None
     recovery_facts: tuple[str, ...] = ()
+    # ADR 0297: the acknowledged source revision, as text or its SHA-256.
+    source_revision: str | None = None
+    source_revision_sha256: str | None = None
+
+
+def _source_ack(
+    row: Approval, decision: str, revision: str | None, revision_sha256: str | None,
+) -> dict[str, str] | None:
+    """The acknowledgement to store, or 403 ``source_ack_required`` (ADR 0297)."""
+    try:
+        return approver_tickets.source_acknowledgement(
+            row, decision=decision, revision=revision, revision_sha256=revision_sha256,
+        )
+    except approver_tickets.ApproverTicketRefusal as error:
+        _refuse(error.status, error.code)
 
 
 class ApprovalSettled(Exception):  # noqa: N818 - a settled outcome, not a failure.
@@ -1048,8 +1064,12 @@ async def _listed_actor(
 async def answer_listed_http_approval(
     request: Request, approval_id: uuid.UUID, *, principal: AuthenticatedApprovalPrincipal,
     decision: Literal["approved", "rejected"], note: str | None,
+    source_revision: str | None = None, source_revision_sha256: str | None = None,
 ) -> Approval:
-    """Resolve a proof approval with a separately authenticated listed principal."""
+    """Resolve a proof approval with a separately authenticated listed principal.
+
+    A flagged row (ADR 0297) approves only with the exact snapshotted revision.
+    """
     state = request.app.state
     runtime = getattr(state, "http_identity_runtime", None)
     if type(runtime) is not HttpInvocationRuntime:
@@ -1060,6 +1080,7 @@ async def answer_listed_http_approval(
         saved = verified_capsule(runtime, row)
         if saved is None or row.purpose != "session":
             _refuse(403, "identity_policy")
+        _source_ack(row, decision, source_revision, source_revision_sha256)
         snapshot = approval_record_digest(row)
         captured_actor = await _listed_actor(reader, row, saved, principal)
 
@@ -1084,7 +1105,9 @@ async def answer_listed_http_approval(
             actor = await _listed_actor(writer, row, saved, principal)
             if actor != captured_actor:
                 _refuse(403, "identity_policy")
+            source_ack = _source_ack(row, decision, source_revision, source_revision_sha256)
             row.status = ApprovalStatus(decision)
+            row.proof_source_ack = source_ack
             row.next_remind_at = None
             row.resolved_by = principal.subject
             row.resolution_note = note
@@ -1222,6 +1245,9 @@ async def _answer(
             saved = verified_capsule(runtime, row)
             if saved is None or saved.status != "pending" or row.purpose != "session":
                 _refuse(403, "unsupported_approval")
+            _source_ack(
+                row, answer.decision, answer.source_revision, answer.source_revision_sha256,
+            )
             route_binding = await approvals_crud.get_approval_route_binding(session, row)
             # Detached while fully loaded, so a rollback of this reader cannot
             # expire it: the capture refusal audit below reads it exactly as the
@@ -1320,7 +1346,12 @@ async def _decide(
                 .execution_options(populate_existing=True)
             )).scalar_one_or_none()
             locked = _pending(locked, snapshot)
+            # ADR 0297: judged again on the locked row the CAS commits.
+            source_ack = _source_ack(
+                locked, answer.decision, answer.source_revision, answer.source_revision_sha256,
+            )
             locked.status = ApprovalStatus(answer.decision)
+            locked.proof_source_ack = source_ack
             locked.next_remind_at = None
             locked.resolved_by = principal.subject
             locked.resolution_note = answer.note

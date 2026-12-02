@@ -67,11 +67,13 @@ async def insert_approval(
     approval_id: uuid.UUID | None = None,
     selection: "ApprovalSelection | None" = None,
     proof_request: DecisionRequest | None = None,
+    source_provenance: dict[str, Any] | None = None,
 ) -> Approval:
     """Borrowed insert/flush only. @spec HTTP-APPROVAL-CONTINUITY-5/9.
 
     ``selection`` is the verified approver ticket snapshot of a dynamic
     approval (ADR 0271 decision 4); None writes an ordinary row.
+    ``source_provenance`` is a verified ``cat2`` ticket's snapshot (ADR 0297).
     """
 
     schedule = await resolve_route_schedule(session, data)
@@ -115,6 +117,8 @@ async def insert_approval(
         approval.selected_approvers = selection.approvers
     if proof_request is not None:
         approval.proof_request = proof_request.model_dump(mode="json")
+    if source_provenance is not None:
+        approval.source_provenance = source_provenance
     if approval_id is not None:
         approval.id = approval_id
     session.add(approval)

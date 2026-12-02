@@ -14,7 +14,7 @@ from typing import Any, NoReturn
 from aci_protocol import READER_CONTEXT, ApprovalRequest, QueuedTurn
 from curie_internal import identity_approval as wire
 from curie_internal import identity_context as codec
-from curie_internal.approver_ticket import ApprovalTicket
+from curie_internal.approver_ticket import AnyApprovalTicket
 from curie_telemetry import TRACEPARENT_STREAM_FIELD, canonicalize_traceparent
 from fastapi import HTTPException, Request
 from sqlalchemy import select
@@ -180,6 +180,12 @@ def approval_record_digest(approval: Approval) -> str:
         fields += (
             "proof_request", "proof_approver", "proof_source_ack", "proof_destination_audience",
         )
+    if approval.source_provenance is not None:
+        # ADR 0297: covered only on a row with a provenance snapshot, so no
+        # earlier seal changes. The acknowledgement rides with it.
+        fields += ("source_provenance",)
+        if approval.proof_request is None:
+            fields += ("proof_source_ack",)
     return _digest(canonical_json({name: getattr(approval, name) for name in fields}))
 
 
@@ -598,7 +604,7 @@ def _ticket_refusal(error: approver_tickets.ApproverTicketRefusal) -> NoReturn:
 
 async def _serving_gate(
     request: Request,
-    registration: approver_tickets.StoredRegistration,
+    registration: approver_tickets.Registration,
     serving: list[tuple[str, str | None]],
 ) -> None:
     """Every serving bundle still gates the pair on its route (plan D9a).
@@ -626,7 +632,7 @@ async def _serving_gate(
 async def _admit_selection(
     writer: AsyncSession,
     registration: approver_tickets.StoredRegistration,
-    ticket: ApprovalTicket,
+    ticket: AnyApprovalTicket,
     data: ApprovalRequest,
 ) -> approver_tickets.ApprovalSelection:
     """Final-reader checks inside the identity writer, before insert (plan D9).
@@ -648,17 +654,22 @@ async def _admit_selection(
 
 
 def _created_audit(
-    row: Approval, registration: approver_tickets.StoredRegistration, ticket: ApprovalTicket,
+    row: Approval, registration: approver_tickets.Registration, ticket: AnyApprovalTicket,
 ) -> ApprovalAuditEntry:
     """The created entry with its selection evidence; never the ticket text.
 
     @spec REQUEST-APPROVAL-4.
     """
+    source = isinstance(registration, approver_tickets.SourceRegistration)
     return ApprovalAuditEntry(
         approval_id=row.id, action="created", actor="system", actor_channel=None,
         principal_kind=None, authenticated=False, principal_subject=None, decision="",
-        authorizer="ApproverTicketCreation", authorized=True,
-        reason="dynamic approval created from a verified approver ticket",
+        authorizer="SourceTicketCreation" if source else "ApproverTicketCreation",
+        authorized=True,
+        reason=(
+            "approval created from a verified source preparation ticket" if source
+            else "dynamic approval created from a verified approver ticket"
+        ),
         evidence=approver_tickets.creation_evidence(registration, ticket),
     )
 
@@ -846,7 +857,7 @@ async def _provider_configuration(
 
 async def _capture_dm(
     session: AsyncSession, runtime: HttpInvocationRuntime, agent: Agent, identity: str,
-    ticket: ApprovalTicket, origin: tuple[str, str],
+    ticket: AnyApprovalTicket, origin: tuple[str, str],
 ) -> _DmCapture:
     """Phase one: one selected person, a current receiver serving the origin
     (``origin`` is the turn's provider and binding id), one account on it.
@@ -1196,8 +1207,8 @@ async def create_http_approval(
     runtime, original, resume = _original(request, body)
     factory, valkey = request.app.state.sessionmaker, request.app.state.valkey
     data = body.approval
-    registration: approver_tickets.StoredRegistration | None = None
-    ticket: ApprovalTicket | None = None
+    registration: approver_tickets.Registration | None = None
+    ticket: AnyApprovalTicket | None = None
     selection_snapshot: str | None = None
     serving: list[tuple[str, str | None]] = []
     dm: _DmCapture | None = None
@@ -1225,10 +1236,17 @@ async def create_http_approval(
                 _refuse(409, "unsupported_approval")
             if registration is not None:
                 try:
-                    ticket = approver_tickets.verify_creation(
-                        registration, agent=agent, data=data, original=original,
-                        clock=lambda: int(time.time()),
-                    )
+                    if isinstance(registration, approver_tickets.SourceRegistration):
+                        # ADR 0297: provenance only; the route's explicit users resolve.
+                        ticket = approver_tickets.verify_source_creation(
+                            registration, agent=agent, data=data, original=original,
+                            clock=lambda: int(time.time()),
+                        )
+                    else:
+                        ticket = approver_tickets.verify_creation(
+                            registration, agent=agent, data=data, original=original,
+                            clock=lambda: int(time.time()),
+                        )
                 except approver_tickets.ApproverTicketRefusal as error:
                     _ticket_refusal(error)
                 selection_snapshot, serving = await _selection_snapshot(session, agent_id)
@@ -1236,7 +1254,10 @@ async def create_http_approval(
             if identity is not None:
                 # ADR 0272 decision 1: one selected person, one current receiver
                 # and one recipient account on its installation and namespace.
-                if registration is None or ticket is None:
+                if (
+                    not isinstance(registration, approver_tickets.StoredRegistration)
+                    or ticket is None
+                ):
                     _refuse(409, APPROVER_DM_REQUIRES_DYNAMIC)
                 dm = await _capture_dm(
                     session, runtime, agent, identity, ticket,
@@ -1308,8 +1329,18 @@ async def create_http_approval(
                     ):
                         _refuse(409, "unsupported_approval")
                     selection = None
-                    if registration is not None and ticket is not None:
+                    provenance = None
+                    if (
+                        isinstance(registration, approver_tickets.StoredRegistration)
+                        and ticket is not None
+                    ):
                         selection = await _admit_selection(writer, registration, ticket, data)
+                    elif registration is not None and ticket is not None and (
+                        await approver_tickets.nonce_spent(writer, agent_id, ticket.nonce)
+                    ):
+                        _refuse(409, approver_tickets.REPLAYED)
+                    if registration is not None and ticket is not None:
+                        provenance = approver_tickets.provenance_for(registration, ticket)
                     if dm is not None:
                         assert recipient is not None
                         await _recheck_dm(request, writer, runtime, dm, recipient, selection)
@@ -1320,6 +1351,7 @@ async def create_http_approval(
                         ),
                         selection=selection,
                         proof_request=proof_request,
+                        source_provenance=provenance,
                     )
                     if proof_request is not None:
                         # ADR 0297: the decision names the immutable hosted
@@ -1330,7 +1362,7 @@ async def create_http_approval(
                     # Seal the row as stored: JSONB normalizes some numbers.
                     await writer.flush()
                     await writer.refresh(row)
-                    if selection is not None and not approver_tickets.arguments_stable(
+                    if ticket is not None and not approver_tickets.arguments_stable(
                         row.granted_arguments, data.granted_arguments,
                     ):
                         # The signed arguments would not be the ones a grant is

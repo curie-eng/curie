@@ -30,6 +30,7 @@ from channel_protocol.reply import (
     ReplyUpdate,
     SettledOutcome,
 )
+from curie_internal.approver_ticket import displayed_source_revision
 from curie_internal.identity_approval import ApprovalCreationIdentityV1
 from curie_telemetry import agent_metric_label
 from curie_telemetry.redact import redact_text
@@ -276,7 +277,8 @@ def _parse_approval_targets(
 
 
 def _approval_card_message(
-    approval_id: str, summary: str, *, approver_emails: list[str]
+    approval_id: str, summary: str, *, approver_emails: list[str],
+    granted_arguments: object = None,
 ) -> OutboundMessage:
     """The approval card as a channel-neutral message (#246, ADR-0010/0020).
 
@@ -299,6 +301,10 @@ def _approval_card_message(
             prompt=summary,
             confirm=Action(label="Approve", value=approval_id),
             cancel=Action(label="Reject", value=approval_id),
+            # ADR 0297: display only. The revision a flagged preparation names,
+            # read from the stored arguments; the API judges every
+            # acknowledgement against its own creation snapshot.
+            source_revision=displayed_source_revision(granted_arguments),
             # An approval decision may carry a reason (#1053). This says
             # only that, semantically; each adapter decides how to
             # collect it (ADR-0020: the interaction is the port, the
@@ -1378,7 +1384,8 @@ async def _pause_for_approval(
     # the card, exactly as before.
     try:
         card_message = _approval_card_message(
-            created.id, display_summary, approver_emails=card_approver_emails
+            created.id, display_summary, approver_emails=card_approver_emails,
+            granted_arguments=created.granted_arguments,
         )
         # The card's own target: a policy-routed card belongs to no
         # conversation (it posts top-level in a channel that never asked),
@@ -1671,7 +1678,10 @@ async def _deliver_approver_dm_card(
                     conversation_id=None,
                     reply_ref=None,
                 ),
-                message=_approval_card_message(created.id, summary, approver_emails=[]),
+                message=_approval_card_message(
+                    created.id, summary, approver_emails=[],
+                    granted_arguments=created.granted_arguments,
+                ),
                 requested_by=requested_by,
             ),
             route=TargetRoute(endpoint=None, adapter=card_adapter),

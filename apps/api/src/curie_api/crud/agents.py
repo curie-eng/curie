@@ -282,11 +282,12 @@ async def check_requester_identity_invariant(
         # Re-read under the caller's row lock, never from the loaded object: a
         # selector registered since the read must still refuse the disable.
         stored = await session.scalar(select(Agent.approval_routes).where(Agent.id == agent.id))
-        if approver_tickets.has_selector(stored):
+        if approver_tickets.has_ticket_authority(stored):
             raise RequesterIdentityRefused(
                 approver_tickets.SELECTOR_REGISTERED,
                 "connector requester identity cannot be turned off while an approver_ticket "
-                "selector is registered on this agent; remove every registration first",
+                "selector or a source_ticket_signer is registered on this agent; remove "
+                "every registration first",
             )
         return
     missing = await http_identity_shortfall(session, agent, runtime=runtime)

@@ -347,13 +347,8 @@ class ApproverTicketCeiling(_StoredWithoutNulls):
         return value
 
 
-class ApproverTicketRegistration(_StoredWithoutNulls):
-    """A selector registered on one approval route (ADR 0271 decision 1).
-
-    One hosted connector and one exact upstream tool, the Ed25519 public key
-    (unpadded base64url of 32 bytes) and key id its tickets are verified with,
-    and the mandatory ceiling. The private key never reaches the platform.
-    """
+class _TicketSigner(_StoredWithoutNulls):
+    """One hosted connector tool and the Ed25519 key its preparation tickets carry."""
 
     model_config = ConfigDict(extra="forbid")
 
@@ -361,7 +356,6 @@ class ApproverTicketRegistration(_StoredWithoutNulls):
     tool: TicketText
     key_id: TicketText
     public_key: str
-    ceiling: ApproverTicketCeiling
 
     @field_validator("connector")
     @classmethod
@@ -389,6 +383,29 @@ class ApproverTicketRegistration(_StoredWithoutNulls):
 
     def public_key_bytes(self) -> bytes:
         return base64.urlsafe_b64decode(self.public_key + "=" * (-len(self.public_key) % 4))
+
+
+class ApproverTicketRegistration(_TicketSigner):
+    """A selector registered on one approval route (ADR 0271 decision 1).
+
+    One hosted connector and one exact upstream tool, the Ed25519 public key
+    (unpadded base64url of 32 bytes) and key id its tickets are verified with,
+    and the mandatory ceiling. The private key never reaches the platform.
+    """
+
+    ceiling: ApproverTicketCeiling
+
+
+class SourceTicketSignerRegistration(_TicketSigner):
+    """A provenance-only preparation signer on an explicit-users route (ADR 0297).
+
+    The same connector, tool, key id and public key as ``approver_ticket``, and
+    no ceiling: the route's ``approvers.users`` list decides who resolves. Its
+    ``cat2`` tickets carry an empty ``approvers`` array and the signed source
+    provenance an approver must acknowledge. It enables neither dynamic
+    selection nor requester exclusion, and is mutually exclusive with an
+    ``approver_ticket`` registration for the same connector tool.
+    """
 
 
 class ApprovalExemptGroup(_StoredWithoutNulls):
@@ -467,7 +484,26 @@ class ApprovalRouteBinding(_StoredWithoutNulls):
         return value
 
     approver_ticket: ApproverTicketRegistration | None = None
+    source_ticket_signer: SourceTicketSignerRegistration | None = None
     separation: ApprovalSeparation | None = None
+
+    @model_validator(mode="after")
+    def _source_signer_needs_explicit_users(self) -> "ApprovalRouteBinding":
+        # ADR 0297: the provenance-only path resolves through the explicit users
+        # list, and one route registers one signing authority.
+        if self.source_ticket_signer is None:
+            return self
+        if self.approver_ticket is not None:
+            raise ValueError(
+                "source_ticket_signer and approver_ticket are mutually exclusive: a "
+                "connector tool has one signing authority"
+            )
+        if self.approvers is None or not self.approvers.users:
+            raise ValueError(
+                "source_ticket_signer needs an explicit approvers.users list: the "
+                "provenance-only route resolves only through listed users"
+            )
+        return self
 
     @model_validator(mode="after")
     def _emails_need_the_requesting_surface(self) -> "ApprovalRouteBinding":
@@ -690,6 +726,19 @@ class ApprovalResolve(BaseModel):
 
     decision: Literal["approved", "rejected"]
     note: str | None = None
+    # ADR 0297: the source revision the approver verified, required to approve
+    # an approval whose signed preparation flags AI-transcribed content. The
+    # CLI and console send the revision; the Slack control sends its SHA-256.
+    source_revision: Annotated[str, AfterValidator(_ticket_text)] | None = None
+    source_revision_sha256: (
+        Annotated[str, Field(pattern=r"^[0-9a-f]{64}$")] | None
+    ) = None
+
+    @model_validator(mode="after")
+    def _one_acknowledgement(self) -> "ApprovalResolve":
+        if self.source_revision is not None and self.source_revision_sha256 is not None:
+            raise ValueError("send source_revision or source_revision_sha256, not both")
+        return self
 
     @model_validator(mode="before")
     @classmethod
@@ -900,6 +949,9 @@ class ApprovalOut(BaseModel):
     resolution_note: str | None
     created_at: datetime
     resolved_at: datetime | None
+    # ADR 0297: the signed source revision an approver must verify and submit
+    # to approve, when the preparation flagged AI-transcribed content.
+    source_revision: str | None = None
 
 
 class ApprovalCreateOut(ApprovalOut):

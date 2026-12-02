@@ -11,6 +11,8 @@ pub struct ApprovalCmd {
     pub resolve: Option<String>,
     pub reject: bool,
     pub note: Option<String>,
+    /// `--source-revision`: the acknowledged source revision (ADR 0297).
+    pub source_revision: Option<String>,
     /// Administrative subject for a reusable operator-principal mint.
     pub mint_operator_principal: Option<String>,
     /// Administrative subject for a reusable remediation-operator principal mint.
@@ -786,6 +788,8 @@ pub(super) fn approval_record_json(r: &crate::api::ApprovalRecord) -> serde_json
         // #1078: the one field --resolve cannot be driven without. Null only
         // for an older row or a direct API write that omitted this field.
         "card_channel": r.card_channel,
+        // ADR 0297: approving needs `--source-revision` equal to this value.
+        "source_revision": r.source_revision,
     })
 }
 
@@ -1598,6 +1602,7 @@ pub async fn approvals(
                 decision,
                 &principal_token,
                 cmd.note.as_deref(),
+                cmd.source_revision.as_deref(),
             )
             .await?;
         return Ok(ApprovalsOutput::Resolved { record });

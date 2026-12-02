@@ -44,4 +44,5 @@ class ApprovalResolution[Outcome](Protocol):
         actor_channel: str | None,
         note: str | None = None,
         evidence: Mapping[str, object] | None = None,
+        source_revision_sha256: str | None = None,
     ) -> Outcome: ...

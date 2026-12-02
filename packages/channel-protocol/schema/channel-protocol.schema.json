@@ -138,6 +138,20 @@
         "prompt": {
           "title": "Prompt",
           "type": "string"
+        },
+        "source_revision": {
+          "anyOf": [
+            {
+              "maxLength": 256,
+              "minLength": 1,
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Source Revision"
         }
       },
       "required": [

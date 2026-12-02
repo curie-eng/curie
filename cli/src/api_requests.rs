@@ -296,6 +296,9 @@ pub struct ApprovalResolve {
     pub decision: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
+    /// ADR 0297: the acknowledged source revision of a flagged approval.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_revision: Option<String>,
 }
 
 /// `POST /approvals/{id}/recover` (`ApprovalRecover`).

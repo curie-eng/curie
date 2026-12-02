@@ -329,6 +329,11 @@ _INTERACTIONS = frozenset({"block_actions", "view_submission"})
 _REFUSAL_WORDING = {
     (403, "caller_not_allowed"): "You are not allowed to answer this approval.",
     (403, "unsupported_approval"): "This approval can't be answered here.",
+    # ADR 0297: a flagged approval needs the card's acknowledgement checked.
+    (403, "source_ack_required"): (
+        "Check \u201cVerified against the source document\u201d on the card after "
+        "comparing it with the source, then approve again."
+    ),
     (503, "authority_unavailable"): (
         "Couldn't confirm your permission right now. Try again in a moment."
     ),
@@ -695,6 +700,7 @@ class HttpReceiverRuntime:
     def submit_answer(
         self, *, approval_id: str, decision: str, note: str | None, user: str, channel: str | None,
         slack: dict[str, Any] | None, attester_secret: str,
+        source_revision_sha256: str | None = None,
     ) -> ResolveOutcome:
         """One bounded, proved answer from the authenticated Bolt listener.
 
@@ -712,11 +718,19 @@ class HttpReceiverRuntime:
                 or not slack["interaction_user_team_id"]
                 or type(channel) is not str or not channel
                 or (note is not None and type(note) is not str)
+                or (
+                    source_revision_sha256 is not None
+                    and (type(source_revision_sha256) is not str
+                         or re.fullmatch(r"[0-9a-f]{64}", source_revision_sha256) is None)
+                )
             ):
                 return _ANSWER_REFUSED
             content: dict[str, str] = {"decision": decision}
             if note:
                 content["note"] = note
+            if source_revision_sha256 is not None:
+                # ADR 0297: the checked acknowledgement, inside the proved bytes.
+                content["source_revision_sha256"] = source_revision_sha256
             body = json.dumps(content, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
             attestation = mint_chat_principal(
                 attester_secret, subject=user, actor_channel=channel, approval_id=approval_id,
@@ -834,6 +848,7 @@ class SelectedApprovalAnswers:
         self, approval_id: str, *, decision: str, actor: str, actor_channel: str | None,
         note: str | None = None, test_driver: bool = False,
         evidence: Mapping[str, object] | None = None,
+        source_revision_sha256: str | None = None,
     ) -> ResolveOutcome:
         """@spec HTTP-APPROVAL-CONTINUITY-7."""
         if test_driver:
@@ -842,6 +857,7 @@ class SelectedApprovalAnswers:
             approval_id=approval_id, decision=decision, note=note, user=actor,
             channel=actor_channel, slack=dict(evidence) if evidence is not None else None,
             attester_secret=self._attester_secret,
+            source_revision_sha256=source_revision_sha256,
         )
 
 

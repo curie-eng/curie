@@ -535,11 +535,14 @@ def _no_selector_at_creation(
     so a registration here could only ever be refused later at its first use.
     """
 
-    if value is not None and any(b.approver_ticket is not None for b in value.values()):
+    if value is not None and any(
+        b.approver_ticket is not None or b.source_ticket_signer is not None
+        for b in value.values()
+    ):
         raise ValueError(
-            "approver_ticket cannot be registered when an agent is created: the "
-            "agent's connector_requester_identity flag starts off. Create the agent, "
-            "enable the flag, then register the selector with PATCH approval_routes"
+            "approver_ticket and source_ticket_signer cannot be registered when an agent "
+            "is created: the agent's connector_requester_identity flag starts off. Create "
+            "the agent, enable the flag, then register it with PATCH approval_routes"
         )
     return value
 

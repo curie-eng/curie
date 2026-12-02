@@ -1,9 +1,15 @@
 """Versioned semantic messages rendered by Slack, the Curie TUI, and future channels."""
 
 from enum import StrEnum
-from typing import Annotated, Literal
+from typing import Annotated, Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    SerializerFunctionWrapHandler,
+    model_serializer,
+)
 
 MessageVersion = Literal["1.0"]
 MESSAGE_VERSION: MessageVersion = "1.0"
@@ -73,6 +79,18 @@ class ConfirmIntent(BaseModel):
     confirm: Action
     cancel: Action
     allow_free_text: bool = False
+    # ADR 0297: the signed source revision an approver must verify before
+    # confirming. Adapters render an initially unchecked acknowledgement
+    # control beside it. Omitted from the wire when absent, so a card without
+    # it serializes exactly as before.
+    source_revision: str | None = Field(default=None, min_length=1, max_length=256)
+
+    @model_serializer(mode="wrap")
+    def _omit_absent_revision(self, handler: SerializerFunctionWrapHandler) -> dict[str, Any]:
+        data: dict[str, Any] = handler(self)
+        if data.get("source_revision") is None:
+            data.pop("source_revision", None)
+        return data
 
 
 InteractionIntent = Annotated[ChoiceIntent | ConfirmIntent, Field(discriminator="kind")]
