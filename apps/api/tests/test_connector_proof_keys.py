@@ -10,7 +10,11 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from cryptography.hazmat.primitives.serialization import Encoding, NoEncryption, PrivateFormat
 from curie_api.channel_token import CHANNEL_ENQUEUE_SCOPE, mint
 from curie_api.config import Settings, get_settings
-from curie_api.connector_proofs import ConnectorProofSigner
+from curie_api.connector_proofs import (
+    ConnectorProofSigner,
+    connector_proof_issuer,
+    installation_proof_issuer,
+)
 from curie_api.main import create_app
 from curie_connector_auth import PinnedKeys, Policy, ProofRefused, Verifier
 from curie_connector_auth._wire import Principal, b64encode
@@ -242,3 +246,20 @@ def test_signing_without_an_installation_fails_closed(install, monkeypatch, inst
     signer = ConnectorProofSigner(Settings())
     with pytest.raises(ProofRefused, match="^authority_unavailable$"):
         mint_workload(signer)
+
+
+def test_installation_proof_issuer_prefers_explicit_then_derives_from_installation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("CURIE_CONNECTOR_PROOF_ISSUER", raising=False)
+    monkeypatch.setenv("CURIE_INSTALLATION_ID", "proof-install")
+    derived = installation_proof_issuer(Settings())
+    assert derived == connector_proof_issuer("proof-install")
+    assert derived.startswith("urn:curie:installation:")
+    assert str(UUID(derived.removeprefix("urn:curie:installation:"))) in derived
+    explicit = "urn:curie:installation:77e53a16-9c60-4abe-8e71-55d0aff41a57"
+    monkeypatch.setenv("CURIE_CONNECTOR_PROOF_ISSUER", explicit)
+    assert installation_proof_issuer(Settings()) == explicit
+    monkeypatch.delenv("CURIE_CONNECTOR_PROOF_ISSUER")
+    monkeypatch.setenv("CURIE_INSTALLATION_ID", "")
+    assert installation_proof_issuer(Settings()) == ""

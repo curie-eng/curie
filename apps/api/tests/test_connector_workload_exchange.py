@@ -1263,3 +1263,61 @@ def test_dual_https_api_listener_serves_jwks_and_proxy_exchange_end_to_end(
             await asyncio.wait_for(server_task, timeout=10)
 
     asyncio.run(run())
+
+
+def test_route_approval_proof_needs_connector_proof_and_a_hosted_connector(
+    client: TestClient,
+    auth_headers: dict[str, str],
+    clean_db: None,
+    proof_env: dict[str, Path],
+) -> None:
+    """ADR 0297 run 4: a flagged tool renders only on a hosted, proof-required connector."""
+    agent = _create_agent(client, auth_headers, "acme-flagged")
+    connectors_yaml = (
+        "connectors:\n"
+        "  billing:\n"
+        "    image: acme/billing:1.0\n"
+        "    workload_proof_verification: true\n"
+        "  remote:\n"
+        "    url: https://remote.example.com/mcp\n"
+    )
+    ver = _upload_bundle(client, auth_headers, agent["id"], connectors_yaml)
+    params = {"release": "acme-rel", "namespace": "acme-ns", "app_name": "curie"}
+    render_url = f"/agents/{agent['id']}/versions/{ver}/connectors"
+
+    def flag(tool: str) -> None:
+        patched = client.patch(
+            f"/agents/{agent['id']}",
+            json={
+                "approval_routes": {
+                    "gate": {
+                        "resolution": {"kind": "slack", "address": "C0EXAMPLEGATE"},
+                        "proof_required_tools": [tool],
+                    }
+                }
+            },
+            headers=auth_headers,
+        )
+        assert patched.status_code == 200, patched.text
+
+    flag("mcp__billing__charge")
+    unenforced = client.get(render_url, params=params, headers=auth_headers)
+    assert unenforced.status_code == 422, unenforced.text
+    assert "connector_approval_proof_unenforceable" in unenforced.json()["detail"]
+
+    upd = client.put(
+        f"/agents/{agent['id']}/connectors/billing",
+        json={"proof_required": True},
+        headers=auth_headers,
+    )
+    assert upd.status_code == 200, upd.text
+    # With connector proof on, the next check is the bundle's own gate
+    # coverage (plugin-format), which this ungated fixture bundle fails.
+    rendered = client.get(render_url, params=params, headers=auth_headers)
+    assert rendered.status_code == 422, rendered.text
+    assert "connector_approval_proof_ungated" in rendered.json()["detail"]
+
+    flag("mcp__remote__charge")
+    remote = client.get(render_url, params=params, headers=auth_headers)
+    assert remote.status_code == 422, remote.text
+    assert "remote connector" in remote.json()["detail"]

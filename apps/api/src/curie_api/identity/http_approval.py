@@ -1095,11 +1095,14 @@ async def _historical(
         _refuse(409, "approval_provenance_conflict")
     # ADR 0297: a tool flagged for approval proof never replays a row sealed
     # without its proof facts, or with another operation's, as a receipt.
-    agent = None if row.agent_id is None else await session.get(Agent, row.agent_id)
+    agent = None if row.agent_id is None else await session.get(
+        Agent, row.agent_id, populate_existing=True,
+    )
     proof_pair = requested_proof(agent, body.approval)
     if proof_pair is not None and (
         row.proof_request is None
         or (row.proof_request.get("connector"), row.proof_request.get("tool")) != proof_pair
+        or row.proof_destination_audience is None
     ):
         _refuse(409, "approval_provenance_conflict")
     return _response(

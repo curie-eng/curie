@@ -1181,9 +1181,11 @@ async def _process_event(
                 )
                 if connector_grant is not None:
                     boot_env["CURIE_CONNECTOR_TOOL_GRANT"] = connector_grant
-                    if checked_grant is not None:
+                    if checked_grant is not None and _lease_still_held(lease):
                         # ADR 0297: the approval assertion is redeemed only
-                        # against this resume's registered grant.
+                        # against this resume's registered grant. An owner
+                        # that lost its delivery never replaces the grant a
+                        # reclaiming owner registered.
                         await identity.register_connector_grant(
                             self, checked_grant, connector_grant
                         )

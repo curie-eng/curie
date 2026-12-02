@@ -10,8 +10,10 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import contextlib
 import hashlib
 import json
+import time
 import uuid
 from typing import Any
 
@@ -23,6 +25,7 @@ from curie_internal.identity_approval import (
 )
 from curie_internal.identity_authority import TurnAuthorityRequestV1, TurnAuthorityResponseV1
 from curie_worker.binding import GRANT_ARGUMENTS_ENV, GRANT_TOOL_ENV, RESUMED_KIND_ENV
+from curie_worker.delivery_lease import DeliveryBudget, DeliveryLease
 from curie_worker.identity_authority import TurnAuthorityUnavailable
 
 from ..queue_fixtures import qevent
@@ -340,5 +343,42 @@ def test_non_connector_resume_registers_nothing(make_harness: Any) -> None:
         core = RegisteringCore(binding)
         async with make_harness(binding=binding, identity_authority=core) as h:
             await resume(h, approval)
+            assert core.registered == []
+    asyncio.run(run())
+
+
+def test_an_owner_that_lost_its_delivery_registers_no_grant(make_harness: Any) -> None:
+    """ADR 0297 run 4: a stale owner never replaces a reclaiming owner's grant."""
+    async def run() -> None:
+        approval = str(uuid.uuid4())
+        binding = GrantBinding()
+        binding.value = snapshot(binding, approval, granted_tool="mcp__acme__write")
+        lease = DeliveryLease(
+            stream="s", group="g", entry_id="1-0", owner="owner-a", generation=1,
+            budget=DeliveryBudget(
+                deadline_ms=600_000, anchor_server_ms=0, anchor_monotonic=time.monotonic(),
+            ),
+        )
+        lease.local_deadline_monotonic = time.monotonic() + 600
+
+        class LosingCore(RegisteringCore):
+            async def check_grant(self, request: Any) -> Any:
+                result = await super().check_grant(request)
+                # The delivery moves to another owner after the grant check.
+                lease.lost.set()
+                return result
+
+        core = LosingCore(binding)
+        seed = base64.b64encode(bytes(range(32))).decode("ascii")
+        async with make_harness(
+            binding=binding, identity_authority=core, connector_caller_signing_key=seed,
+        ) as h:
+            event = qevent("approved system message", event_id=f"approval-{approval}-resolved")
+            with contextlib.suppress(Exception):
+                await h.kernel.process_event(
+                    event, lease=lease, http_identity_context=CAPSULE,
+                    original_payload_sha256=ORIGINAL_HASH,
+                )
+            assert len(core.grants) == 1
             assert core.registered == []
     asyncio.run(run())

@@ -78,7 +78,8 @@ class FileReplayStore:
                     fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
                 except FileExistsError:
                     try:
-                        held = int(path.read_text(encoding="ascii") or "0")
+                        # An empty file is a reservation still being written.
+                        held = int(path.read_text(encoding="ascii"))
                     except (OSError, ValueError):
                         return False
                     if held > time.time():

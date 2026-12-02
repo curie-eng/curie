@@ -14,6 +14,7 @@ from typing import Annotated
 
 from curie_connector_auth import ProofRefused
 from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
+from sqlalchemy.exc import IntegrityError
 
 from .. import connector_redemption
 from ..__main__ import TLS_LISTENER_SCOPE_KEY
@@ -345,4 +346,11 @@ async def register_approval_grant(
     except ProofRefused as exc:
         await session.rollback()
         raise _refused(exc.code) from None
+    except IntegrityError:
+        # Another approval already holds this grant id.
+        await session.rollback()
+        raise _refused("replay") from None
+    except ValueError:
+        await session.rollback()
+        raise _refused("authority_unavailable") from None
     return ApprovalGrantRegistered(status="registered" if registered else "not_required")

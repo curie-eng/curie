@@ -123,6 +123,7 @@ async def _bound_decision(
     agent = await session.get(Agent, request.agent_id)
     if (
         agent is None
+        or agent.status != "active"
         or agent.tenant_id != request.tenant_id
         or agent.name != grant.agent
         or request.connector != grant.connector
@@ -155,6 +156,8 @@ async def register_grant(
         raise ProofRefused("binding_mismatch")
     if row.proof_request is None:
         return False
+    if runtime is None:
+        raise ProofRefused("authority_unavailable")
     grant = verify_grant(settings, token)
     if grant.exp <= now:
         raise ProofRefused("expired")
@@ -166,6 +169,7 @@ async def register_grant(
             select(ConnectorApprovalRedemption)
             .where(ConnectorApprovalRedemption.approval_id == approval_id)
             .with_for_update()
+            .execution_options(populate_existing=True)
         )
     ).scalar_one_or_none()
     if locked is None:
@@ -208,16 +212,29 @@ async def redeem(
         raise ProofRefused("binding_mismatch")
     if _grant_digest(grant) != args_sha256:
         raise ProofRefused("digest_mismatch")
+    # Lock order is the approval row, then its redemption row, the order
+    # register_grant takes, so a replacement registration racing this
+    # redemption waits instead of deadlocking.
+    approval_id = (
+        await session.execute(
+            select(ConnectorApprovalRedemption.approval_id).where(
+                ConnectorApprovalRedemption.grant_jti == grant.jti
+            )
+        )
+    ).scalar_one_or_none()
+    if approval_id is None:
+        raise ProofRefused("binding_mismatch")
+    decision = await _bound_decision(session, runtime, approval_id, grant)
     redemption = (
         await session.execute(
             select(ConnectorApprovalRedemption)
-            .where(ConnectorApprovalRedemption.grant_jti == grant.jti)
+            .where(ConnectorApprovalRedemption.approval_id == approval_id)
             .with_for_update()
+            .execution_options(populate_existing=True)
         )
     ).scalar_one_or_none()
-    if redemption is None or redemption.grant_exp != grant.exp:
+    if redemption is None or redemption.grant_jti != grant.jti or redemption.grant_exp != grant.exp:
         raise ProofRefused("binding_mismatch")
-    decision = await _bound_decision(session, runtime, redemption.approval_id, grant)
     audience = connector_audience(destination.tenant_id, destination.id)
     if (
         decision.destination_audience != audience

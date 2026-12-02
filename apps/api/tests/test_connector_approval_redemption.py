@@ -1,5 +1,6 @@
 """ADR 0297 run 4: grant registration and approval assertion redemption."""
 
+import asyncio
 import base64
 import hashlib
 import json
@@ -13,21 +14,33 @@ from uuid import UUID, uuid4
 import pytest
 import redis
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
-from cryptography.hazmat.primitives.serialization import Encoding, NoEncryption, PrivateFormat
+from cryptography.hazmat.primitives.serialization import (
+    Encoding,
+    NoEncryption,
+    PrivateFormat,
+    PublicFormat,
+)
 from curie_api import connector_redemption
 from curie_api.config import get_settings
 from curie_api.connector_proofs import ConnectorProofSigner, agent_subject, connector_audience
 from curie_api.crud import hosted_connectors
-from curie_api.models import Agent, Approval, ConnectorApprovalRedemption
+from curie_api.models import (
+    Agent,
+    Approval,
+    ConnectorApprovalRedemption,
+    HostedConnectorRegistration,
+)
 from curie_connector_auth import PinnedKeys, Policy, ProofRefused, Verifier
 from curie_connector_auth.replay import InMemoryReplayStore
 from curie_worker import connector_grant
 from nacl.signing import SigningKey
 from role_policy_support import run
 from sqlalchemy import select, text, update
+from sqlalchemy.exc import DBAPIError, IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from apps.api.tests.test_connector_decision_answers import OPERATOR, configure
+from apps.api.tests.test_connector_workload_exchange import _sign_proxy_auth
 from apps.api.tests.test_http_approval_creation import creation_case as creation_case
 from apps.api.tests.test_http_approval_creation import post, rows
 from apps.api.tests.test_http_approval_legacy_writers import operator_headers
@@ -400,3 +413,209 @@ def test_identical_creation_retry_of_a_row_without_proof_facts_is_refused(
 
     run(count)
     get_settings.cache_clear()
+
+
+def _set_registration(ctx: SimpleNamespace, **values: Any) -> None:
+    async def body(factory: async_sessionmaker[AsyncSession]) -> None:
+        async with factory() as session, session.begin():
+            await session.execute(
+                update(HostedConnectorRegistration)
+                .where(HostedConnectorRegistration.id == ctx.acme.id)
+                .values(**values)
+            )
+
+    run(body)
+
+
+def _set_agent_status(ctx: SimpleNamespace, value: str) -> None:
+    async def body(factory: async_sessionmaker[AsyncSession]) -> None:
+        async with factory() as session, session.begin():
+            await session.execute(
+                update(Agent).where(Agent.id == ctx.agent_id).values(status=value)
+            )
+
+    run(body)
+
+
+def test_redemption_route_is_https_proxy_authenticated_and_proof_gated(
+    approved: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ctx = approved
+    monkeypatch.setenv("CURIE_CONNECTOR_PROOF_REQUIRED", "false")
+    get_settings.cache_clear()
+    proxy_key = Ed25519PrivateKey.generate()
+    raw = proxy_key.public_key().public_bytes(Encoding.Raw, PublicFormat.Raw)
+    _set_registration(
+        ctx,
+        proxy_public_key=base64.urlsafe_b64encode(raw).rstrip(b"=").decode("ascii"),
+        proof_required=False,
+    )
+    grant = _grant(ctx.agent)
+    assert _register(ctx, grant) is True
+    auth = {
+        "X-Curie-Connector-Proxy-Auth": _sign_proxy_auth(
+            proxy_key,
+            issuer=INSTALLATION_ISSUER,
+            tenant_id=str(ctx.tenant_id),
+            connector_id=str(ctx.acme.id),
+        )
+    }
+    body = {"grant": grant, "args_sha256": _digest()}
+    path = "/v1/connector-proofs/approval-redemption"
+    client = ctx.case.client
+    plain = client.post(path, json=body, headers=auth)
+    assert (plain.status_code, plain.json()) == (403, {"detail": "https_required"})
+    url = f"https://testserver{path}"
+    assert client.post(url, json=body).status_code == 401
+    ungated = client.post(url, json=body, headers=auth)
+    assert (ungated.status_code, ungated.json()) == (403, {"detail": "binding_mismatch"})
+    assert _stored(ctx).redeemed_at is None  # type: ignore[union-attr]
+
+    _set_registration(ctx, proof_required=True)
+    other = client.post(url, json={**body, "args_sha256": _digest('{"n":2}')}, headers=auth)
+    assert (other.status_code, other.json()) == (403, {"detail": "digest_mismatch"})
+    assert other.headers["cache-control"] == "no-store"
+    redeemed = client.post(url, json=body, headers=auth)
+    assert redeemed.status_code == 200, redeemed.text
+    assert redeemed.headers["cache-control"] == "no-store"
+    token = redeemed.json()["approval_token"]
+    assert _stored(ctx).assertion == token  # type: ignore[union-attr]
+    again = client.post(url, json=body, headers=auth)
+    assert again.status_code == 200 and again.json()["approval_token"] == token
+
+
+def test_redemption_refuses_an_agent_that_is_no_longer_active(
+    approved: SimpleNamespace,
+) -> None:
+    ctx = approved
+    grant = _grant(ctx.agent)
+    _register(ctx, grant)
+    _set_agent_status(ctx, "paused")
+    assert _refusal(lambda: _redeem(ctx, grant)) == "binding_mismatch"
+    assert _stored(ctx).redeemed_at is None  # type: ignore[union-attr]
+    _set_agent_status(ctx, "active")
+    assert _redeem(ctx, grant)
+
+
+def test_registration_without_identity_authority_is_unavailable(
+    approved: SimpleNamespace,
+) -> None:
+    ctx = approved
+    unavailable = SimpleNamespace(**{**vars(ctx), "runtime": None})
+    assert _refusal(lambda: _register(unavailable, _grant(ctx.agent))) == ("authority_unavailable")
+    assert _stored(ctx) is None
+
+
+@pytest.mark.parametrize(
+    ("fault", "status", "code"),
+    [
+        (IntegrityError("insert", {}, Exception("grant_jti")), 403, "replay"),
+        (ValueError("stored approval caller mismatch"), 503, "authority_unavailable"),
+    ],
+)
+def test_internal_registration_route_maps_store_faults_to_refusals(
+    approved: SimpleNamespace,
+    monkeypatch: pytest.MonkeyPatch,
+    fault: Exception,
+    status: int,
+    code: str,
+) -> None:
+    ctx = approved
+
+    async def faulty(*_args: Any, **_kwargs: Any) -> bool:
+        raise fault
+
+    monkeypatch.setattr(connector_redemption, "register_grant", faulty)
+    refused = ctx.case.client.post(
+        "/v1/internal/connector-proofs/approval-grants",
+        json={"approval_id": str(ctx.approval_id), "grant": _grant(ctx.agent)},
+        headers={"X-Curie-Worker-Token": get_settings().internal_worker_token},
+    )
+    assert (refused.status_code, refused.json()) == (status, {"detail": code})
+    assert refused.headers["cache-control"] == "no-store"
+
+
+def test_identical_creation_retry_of_a_proof_row_without_destination_is_refused(
+    creation_case: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    case = creation_case
+    monkeypatch.setenv("CURIE_CONNECTOR_PROOF_ISSUER", INSTALLATION_ISSUER)
+    get_settings.cache_clear()
+    configure(case, {"users": [OPERATOR]})
+    created = post(case)
+    assert created.status_code == 201, created.text
+    row = rows(case.request["approval"]["dedupe_key"])[0]
+    assert row["proof_request"] is not None and row["proof_destination_audience"] is None
+    retried = post(case)
+    assert (retried.status_code, retried.json()) == (
+        409,
+        {"detail": "approval_provenance_conflict"},
+    )
+    get_settings.cache_clear()
+
+
+def test_redemption_takes_the_approval_lock_before_the_redemption_lock(
+    approved: SimpleNamespace,
+) -> None:
+    """A registration holding the approval row can still take the redemption row.
+
+    Both paths lock the approval row first, so a redemption waiting on the
+    approval row holds no redemption lock and the two never deadlock.
+    """
+    ctx = approved
+    grant = _grant(ctx.agent)
+    _register(ctx, grant)
+    settings = get_settings()
+    outcome: dict[str, Any] = {}
+
+    async def redeem_later(factory: async_sessionmaker[AsyncSession]) -> None:
+        async with factory() as session, session.begin():
+            outcome["token"] = await connector_redemption.redeem(
+                session,
+                ctx.runtime,
+                settings,
+                ConnectorProofSigner(settings),
+                ctx.acme,
+                token=grant,
+                args_sha256=_digest(),
+            )
+
+    async def body(factory: async_sessionmaker[AsyncSession]) -> None:
+        async with factory() as holder:
+            await holder.begin()
+            await holder.execute(
+                select(Approval.id).where(Approval.id == ctx.approval_id).with_for_update()
+            )
+            holder_pid = await holder.scalar(text("SELECT pg_backend_pid()"))
+            redeeming = asyncio.create_task(redeem_later(factory))
+            deadline = time.monotonic() + 30
+            async with factory() as observer:
+                while True:
+                    waiting = await observer.scalar(
+                        text(
+                            "SELECT count(*) FROM pg_stat_activity "
+                            "WHERE wait_event_type = 'Lock' AND pid <> :holder "
+                            "AND datname = current_database()"
+                        ),
+                        {"holder": holder_pid},
+                    )
+                    if waiting:
+                        break
+                    assert not redeeming.done() and time.monotonic() < deadline
+                    await observer.rollback()
+                    await asyncio.sleep(0)
+            try:
+                await holder.execute(
+                    select(ConnectorApprovalRedemption.approval_id)
+                    .where(ConnectorApprovalRedemption.approval_id == ctx.approval_id)
+                    .with_for_update(nowait=True)
+                )
+                outcome["second_lock"] = True
+            except DBAPIError:
+                outcome["second_lock"] = False
+            await holder.rollback()
+            await redeeming
+
+    run(body)
+    assert outcome["second_lock"] is True
+    assert outcome["token"] == _stored(ctx).assertion  # type: ignore[union-attr]
