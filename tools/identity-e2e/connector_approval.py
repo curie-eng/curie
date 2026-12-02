@@ -388,6 +388,8 @@ header64, payload64, _ = fresh.split(".")
 claims = json.loads(base64.urlsafe_b64decode(payload64 + "=" * (-len(payload64) % 4)))
 now = math.floor(time.time())
 claims.update(iat=now - 120, exp=now - 60, jti=str(uuid4()))
+# An approval is never issued before its decision (parse_approval refuses it).
+claims["approved_at"] = min(claims["approved_at"], now - 120)
 keyset = signer._keysets()["approval"]
 header = json.loads(base64.urlsafe_b64decode(header64 + "=" * (-len(header64) % 4)))
 encoded_header = b64encode(json.dumps(header, separators=(",", ":")).encode())
