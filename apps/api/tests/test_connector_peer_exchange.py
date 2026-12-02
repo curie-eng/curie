@@ -1,0 +1,431 @@
+"""ADR 0297 Run 6 tests: hosted peer exchange, peer credential registration and peer render."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+from pathlib import Path
+from typing import Any
+from uuid import UUID, uuid4
+
+import pytest
+from curie_api.config import Settings
+from curie_api.connector_proofs import ConnectorProofSigner, agent_subject
+from curie_connector_auth import PinnedKeys, Verifier
+from curie_connector_auth._wire import b64encode
+from fastapi.testclient import TestClient
+
+from apps.api.tests.test_connector_workload_exchange import _create_agent, _upload_bundle, proof_env
+
+__all__ = ["proof_env"]
+
+_PEER_URL = "https://testserver/v1/connector-proofs/peer-exchange"
+_PARAMS = {"release": "acme-rel", "namespace": "acme-ns", "app_name": "curie"}
+_BUNDLE = (
+    "connectors:\n"
+    "  ledger:\n"
+    "    image: acme/ledger:1.0\n"
+    "    workload_proof_verification: true\n"
+    "  relay:\n"
+    "    image: acme/relay:1.0\n"
+    "    workload_proof_verification: true\n"
+)
+_UPLOAD_URL = "http://acme-ledger-upload.acme-ns.svc:8481/upload"
+
+
+def _credential() -> tuple[str, str]:
+    raw = os.urandom(32)
+    return b64encode(raw), hashlib.sha256(raw).hexdigest()
+
+
+def _register(
+    client: TestClient, auth_headers: dict[str, str], agent_id: str, connector: str, digest: str
+) -> Any:
+    return client.put(
+        f"/agents/{agent_id}/connectors/{connector}/peer-credential",
+        json={"credential_sha256": digest},
+        headers=auth_headers,
+    )
+
+
+def _render(client: TestClient, auth_headers: dict[str, str], agent_id: str, ver: str) -> Any:
+    resp = client.get(
+        f"/agents/{agent_id}/versions/{ver}/connectors", params=_PARAMS, headers=auth_headers
+    )
+    assert resp.status_code == 200, resp.text
+    return resp.json()
+
+
+def _container_env(manifests: list[dict[str, Any]], obj: str, container: str) -> dict[str, Any]:
+    dep = next(m for m in manifests if m["kind"] == "Deployment" and m["metadata"]["name"] == obj)
+    spec = dep["spec"]["template"]["spec"]
+    found = next(c for c in spec["containers"] if c["name"] == container)
+    return {e["name"]: e.get("value") for e in found.get("env", [])}
+
+
+def _exchange(
+    client: TestClient, bearer: str | None, parent: str | None, body: dict[str, Any]
+) -> Any:
+    headers: dict[str, str] = {}
+    if bearer is not None:
+        headers["Authorization"] = f"Bearer {bearer}"
+    if parent is not None:
+        headers["X-Curie-Workload"] = parent
+    return client.post(_PEER_URL, json=body, headers=headers)
+
+
+@pytest.fixture
+def peers(
+    client: TestClient, auth_headers: dict[str, str], clean_db: None, proof_env: dict[str, Path]
+) -> dict[str, Any]:
+    """One agent with two proof connectors: relay calls ledger as a peer, and back."""
+    agent = _create_agent(client, auth_headers, "acme-dev")
+    stranger = _create_agent(client, auth_headers, "acme-stranger")
+    ver = _upload_bundle(client, auth_headers, agent["id"], _BUNDLE)
+    relay = client.put(
+        f"/agents/{agent['id']}/connectors/relay",
+        json={
+            "proof_required": True,
+            "peer_callers": [{"agent": "acme-dev", "connector": "ledger"}],
+        },
+        headers=auth_headers,
+    )
+    assert relay.status_code == 200, relay.text
+    ledger = client.put(
+        f"/agents/{agent['id']}/connectors/ledger",
+        json={
+            "proof_required": True,
+            "peer_callers": [{"agent": "acme-dev", "connector": "relay"}],
+            "peer_upload_url": _UPLOAD_URL,
+        },
+        headers=auth_headers,
+    )
+    assert ledger.status_code == 200, ledger.text
+    assert ledger.json()["peer_callers"] == [relay.json()["audience"]]
+    assert ledger.json()["peer_upload_url"] == _UPLOAD_URL
+    rendered = _render(client, auth_headers, agent["id"], ver)
+    relay_bearer, relay_digest = _credential()
+    ledger_bearer, ledger_digest = _credential()
+    assert _register(client, auth_headers, agent["id"], "relay", relay_digest).status_code == 200
+    assert _register(client, auth_headers, agent["id"], "ledger", ledger_digest).status_code == 200
+    signer = ConnectorProofSigner(Settings())
+    tenant = UUID(relay.json()["tenant_id"])
+    wl_jwks = client.get("/.well-known/curie/workload/jwks.json").content
+    ap_jwks = client.get("/.well-known/curie/approval/jwks.json").content
+    return {
+        "agent": agent,
+        "stranger": stranger,
+        "ver": ver,
+        "rendered": rendered,
+        "relay": relay.json(),
+        "ledger": ledger.json(),
+        "relay_bearer": relay_bearer,
+        "ledger_bearer": ledger_bearer,
+        "signer": signer,
+        "tenant": tenant,
+        "origin": agent_subject(tenant, UUID(agent["id"])),
+        "keys": PinnedKeys(wl_jwks, ap_jwks),
+    }
+
+
+def _parent(peers: dict[str, Any], *, audience: str, subject: str | None = None) -> str:
+    signed = peers["signer"].mint_workload(
+        tenant_id=peers["tenant"],
+        audience=audience,
+        subject=subject or peers["origin"],
+        scope="mcp",
+    )
+    return str(signed.token)
+
+
+def test_peer_render_mounts_the_credential_and_admits_the_caller(
+    client: TestClient, auth_headers: dict[str, str], peers: dict[str, Any]
+) -> None:
+    manifests = peers["rendered"]["manifests"]
+    assert all(m["kind"] != "Secret" for m in manifests)
+    relay_obj = "acme-rel-acme-dev-mcp-relay"
+    ledger_obj = "acme-rel-acme-dev-mcp-ledger"
+    names = {m["metadata"]["name"] for m in manifests if m["kind"] == "Deployment"}
+    assert {relay_obj, ledger_obj} <= names, names
+
+    relay_env = _container_env(manifests, relay_obj, "server")
+    assert relay_env["CURIE_CONNECTOR_PEER_CREDENTIAL_FILE"] == (
+        "/var/run/curie/connector-peer-credential/credential"
+    )
+    assert relay_env["CURIE_CONNECTOR_PEER_EXCHANGE_URL"] == (
+        "https://curie-api.curie.svc.cluster.local:8443/v1/connector-proofs/peer-exchange"
+    )
+    targets = json.loads(relay_env["CURIE_CONNECTOR_PEER_TARGETS"])
+    assert set(targets) == {"acme-dev/ledger"}
+    assert targets["acme-dev/ledger"]["audience"] == peers["ledger"]["audience"]
+    assert targets["acme-dev/ledger"]["upload_url"] == _UPLOAD_URL
+    assert targets["acme-dev/ledger"]["mcp_url"].startswith(f"http://{ledger_obj}.acme-ns.svc")
+
+    ledger_proxy = _container_env(manifests, ledger_obj, "caller-proxy")
+    assert ledger_proxy["CURIE_CALLER_PROXY_PEER_CALLERS"] == peers["relay"]["audience"]
+    assert ledger_proxy["CURIE_CALLER_PROXY_PEER_ADMITS"] == peers["origin"]
+
+    ingress = next(
+        m
+        for m in manifests
+        if m["kind"] == "NetworkPolicy" and m["metadata"]["name"] == f"{ledger_obj}-allow-ingress"
+    )
+    peer_rules = [
+        rule
+        for rule in ingress["spec"]["ingress"]
+        if any(
+            src.get("podSelector", {}).get("matchLabels", {}).get("app.kubernetes.io/name")
+            == relay_obj
+            for src in rule.get("from", [])
+        )
+    ]
+    assert len(peer_rules) == 1, ingress["spec"]["ingress"]
+
+    identities = {p["connector"]: p for p in peers["rendered"]["proxy_identities"]}
+    assert identities["relay"]["peer_credential_secret_name"] == f"{relay_obj}-peer-credential"
+    assert identities["relay"]["registered_peer_credential_sha256"] is None
+
+    # A second render reports the registered digest, so the reconciler keeps the Secret.
+    again = _render(client, auth_headers, peers["agent"]["id"], peers["ver"])
+    again_ids = {p["connector"]: p for p in again["proxy_identities"]}
+    assert again_ids["relay"]["registered_peer_credential_sha256"] is not None
+    listed = client.get(f"/agents/{peers['agent']['id']}/connectors", headers=auth_headers)
+    rows = {row["connector"]: row for row in listed.json()}
+    assert rows["relay"]["has_peer_credential"] is True
+    assert "peer_credential_sha256" not in listed.text
+
+
+def test_peer_exchange_mints_a_connector_subject_for_the_originating_agent(
+    client: TestClient, peers: dict[str, Any]
+) -> None:
+    parent_token = _parent(peers, audience=peers["relay"]["audience"])
+    ok = _exchange(
+        client,
+        peers["relay_bearer"],
+        parent_token,
+        {"aud": peers["ledger"]["audience"], "scope": "mcp"},
+    )
+    assert ok.status_code == 200, ok.text
+    assert ok.headers["cache-control"] == "no-store"
+    assert set(ok.json()) == {"workload_token"}
+    verifier = Verifier(peers["signer"].issuer, peers["ledger"]["audience"], peers["keys"])
+    claims = verifier.verify_workload([("X-Curie-Workload", ok.json()["workload_token"])], "mcp")
+    assert claims.sub == peers["relay"]["audience"]
+    assert claims.act is not None and claims.act.sub == peers["origin"]
+    assert claims.aud == peers["ledger"]["audience"]
+    parent_claims = Verifier(
+        peers["signer"].issuer, peers["relay"]["audience"], peers["keys"]
+    ).verify_workload([("X-Curie-Workload", parent_token)], "mcp")
+    assert claims.exp <= parent_claims.exp
+
+    digest = hashlib.sha256(b"upload body").hexdigest()
+    upload = _exchange(
+        client,
+        peers["relay_bearer"],
+        parent_token,
+        {"aud": peers["ledger"]["audience"], "scope": "upload", "body_sha256": digest},
+    )
+    assert upload.status_code == 200, upload.text
+    up_claims = verifier.verify_workload(
+        [("X-Curie-Workload", upload.json()["workload_token"])], "upload", digest
+    )
+    assert up_claims.sub == peers["relay"]["audience"]
+    assert up_claims.act is not None and up_claims.act.sub == peers["origin"]
+
+
+def test_peer_exchange_refuses_a_second_hop_and_wrong_audiences(
+    client: TestClient, peers: dict[str, Any]
+) -> None:
+    parent_token = _parent(peers, audience=peers["relay"]["audience"])
+    first = _exchange(
+        client,
+        peers["relay_bearer"],
+        parent_token,
+        {"aud": peers["ledger"]["audience"], "scope": "mcp"},
+    )
+    assert first.status_code == 200, first.text
+    peer_token = first.json()["workload_token"]
+
+    # The receiver presents the peer token it received to call back: no second hop.
+    second = _exchange(
+        client,
+        peers["ledger_bearer"],
+        peer_token,
+        {"aud": peers["relay"]["audience"], "scope": "mcp"},
+    )
+    assert second.status_code == 403, second.text
+    assert second.json()["detail"] == "binding_mismatch"
+
+    tenant = peers["relay"]["tenant_id"]
+    for aud in (
+        peers["relay"]["audience"],
+        f"urn:curie:connector:{tenant}:{uuid4()}",
+        f"urn:curie:connector:{uuid4()}:{peers['ledger']['id']}",
+        "urn:curie:connector:not-a-urn",
+    ):
+        refused = _exchange(
+            client, peers["relay_bearer"], parent_token, {"aud": aud, "scope": "mcp"}
+        )
+        assert refused.status_code == 403, (aud, refused.text)
+        assert refused.json()["detail"] == "wrong_audience", aud
+
+    # A parent token addressed to another connector is not the caller's to exchange.
+    foreign = _parent(peers, audience=peers["ledger"]["audience"])
+    refused = _exchange(
+        client, peers["relay_bearer"], foreign, {"aud": peers["ledger"]["audience"], "scope": "mcp"}
+    )
+    assert refused.status_code == 403
+    assert refused.json()["detail"] == "wrong_audience"
+
+
+def test_peer_exchange_refuses_bad_credentials_parents_and_bindings(
+    client: TestClient, auth_headers: dict[str, str], peers: dict[str, Any]
+) -> None:
+    body = {"aud": peers["ledger"]["audience"], "scope": "mcp"}
+    parent_token = _parent(peers, audience=peers["relay"]["audience"])
+
+    plain = client.post(
+        "/v1/connector-proofs/peer-exchange",
+        json=body,
+        headers={
+            "Authorization": f"Bearer {peers['relay_bearer']}",
+            "X-Curie-Workload": parent_token,
+            "X-Forwarded-Proto": "https",
+        },
+    )
+    assert plain.status_code == 403
+    assert plain.json() == {"detail": "https_required"}
+
+    unknown, _ = _credential()
+    for bearer in (None, unknown, "short", peers["relay_bearer"] + "A"):
+        resp = _exchange(client, bearer, parent_token, body)
+        assert resp.status_code == 401, (bearer, resp.text)
+        assert resp.json() == {"detail": "invalid_peer_credential"}
+        assert resp.headers["www-authenticate"] == "Bearer"
+        assert resp.headers["cache-control"] == "no-store"
+    doubled = client.post(
+        _PEER_URL,
+        json=body,
+        headers=[
+            ("Authorization", f"Bearer {peers['relay_bearer']}"),
+            ("Authorization", f"Bearer {peers['relay_bearer']}"),
+            ("X-Curie-Workload", parent_token),
+        ],
+    )
+    assert doubled.status_code == 401
+    assert client.post(_PEER_URL, json=body, headers=auth_headers).status_code == 401
+
+    missing = _exchange(client, peers["relay_bearer"], None, body)
+    assert missing.status_code == 403 and missing.json()["detail"] == "missing"
+    tampered = parent_token[:-4] + ("AAAA" if not parent_token.endswith("AAAA") else "BBBB")
+    for token, code in (
+        ("not-a-token", "malformed"),
+        (f"{parent_token},{parent_token}", "malformed"),
+        (tampered, "bad_signature"),
+    ):
+        resp = _exchange(client, peers["relay_bearer"], token, body)
+        assert resp.status_code == 403, (code, resp.text)
+        assert resp.json()["detail"] == code
+
+    digest = hashlib.sha256(b"x").hexdigest()
+    for bad_body in (
+        {"aud": peers["ledger"]["audience"], "scope": "upload"},
+        {"aud": peers["ledger"]["audience"], "scope": "mcp", "body_sha256": digest},
+    ):
+        resp = _exchange(client, peers["relay_bearer"], parent_token, bad_body)
+        assert resp.status_code == 403, (bad_body, resp.text)
+        assert resp.json()["detail"] == "binding_mismatch"
+
+    # An origin agent the receiving connector does not admit.
+    stranger = agent_subject(peers["tenant"], UUID(peers["stranger"]["id"]))
+    stranger_parent = _parent(peers, audience=peers["relay"]["audience"], subject=stranger)
+    resp = _exchange(client, peers["relay_bearer"], stranger_parent, body)
+    assert resp.status_code == 403 and resp.json()["detail"] == "binding_mismatch"
+
+    # A connector the target does not list as a peer caller (ledger is not listed by
+    # itself), and a target that has dropped the caller, are refused.
+    agent_id = peers["agent"]["id"]
+    dropped = client.put(
+        f"/agents/{agent_id}/connectors/ledger",
+        json={"peer_callers": []},
+        headers=auth_headers,
+    )
+    assert dropped.status_code == 200, dropped.text
+    resp = _exchange(client, peers["relay_bearer"], parent_token, body)
+    assert resp.status_code == 403 and resp.json()["detail"] == "wrong_audience"
+    restored = client.put(
+        f"/agents/{agent_id}/connectors/ledger",
+        json={"peer_callers": [{"agent": "acme-dev", "connector": "relay"}]},
+        headers=auth_headers,
+    )
+    assert restored.status_code == 200
+    assert _exchange(client, peers["relay_bearer"], parent_token, body).status_code == 200
+
+    # Turning proof off on either end refuses the exchange.
+    for connector in ("ledger", "relay"):
+        off = client.put(
+            f"/agents/{agent_id}/connectors/{connector}",
+            json={"proof_required": False},
+            headers=auth_headers,
+        )
+        assert off.status_code == 200, off.text
+        resp = _exchange(client, peers["relay_bearer"], parent_token, body)
+        assert resp.status_code == 403 and resp.json()["detail"] == "binding_mismatch", connector
+        on = client.put(
+            f"/agents/{agent_id}/connectors/{connector}",
+            json={"proof_required": True},
+            headers=auth_headers,
+        )
+        assert on.status_code == 200
+
+
+def test_peer_credential_registration_replaces_revokes_and_refuses_reuse(
+    client: TestClient, auth_headers: dict[str, str], peers: dict[str, Any]
+) -> None:
+    agent_id = peers["agent"]["id"]
+    body = {"aud": peers["ledger"]["audience"], "scope": "mcp"}
+    parent_token = _parent(peers, audience=peers["relay"]["audience"])
+
+    # Another connector's digest is refused with 409; a malformed digest is a 422.
+    stolen = hashlib.sha256(b"unused").hexdigest()
+    assert _register(client, auth_headers, agent_id, "ledger", stolen).status_code == 200
+    conflict = _register(client, auth_headers, agent_id, "relay", stolen)
+    assert conflict.status_code == 409, conflict.text
+    assert _register(client, auth_headers, agent_id, "relay", "ABC").status_code == 422
+    assert _register(client, auth_headers, agent_id, "missing", stolen).status_code == 404
+
+    # Re-registering the same digest is idempotent; a new one revokes the old credential.
+    new_bearer, new_digest = _credential()
+    assert _register(client, auth_headers, agent_id, "relay", new_digest).status_code == 200
+    assert _register(client, auth_headers, agent_id, "relay", new_digest).status_code == 200
+    old = _exchange(client, peers["relay_bearer"], parent_token, body)
+    assert old.status_code == 401
+    assert _exchange(client, new_bearer, parent_token, body).status_code == 200
+
+
+def test_peer_caller_configuration_is_validated(
+    client: TestClient, auth_headers: dict[str, str], peers: dict[str, Any]
+) -> None:
+    agent_id = peers["agent"]["id"]
+    for payload in (
+        {"peer_callers": [{"agent": "acme-missing", "connector": "relay"}]},
+        {"peer_callers": [{"agent": "acme-dev", "connector": "ledger"}]},
+        {"peer_callers": [{"agent": "acme-dev", "connector": "Bad_Name"}]},
+        {"peer_upload_url": "ftp://acme/upload"},
+        {"peer_upload_url": "https://acme.example/"},
+        {"peer_upload_url": "https://user:pw@acme.example/upload"},
+        {"peer_upload_url": "https://acme.example/upload?x=1"},
+    ):
+        resp = client.put(
+            f"/agents/{agent_id}/connectors/ledger", json=payload, headers=auth_headers
+        )
+        assert resp.status_code == 422, (payload, resp.text)
+    cleared = client.put(
+        f"/agents/{agent_id}/connectors/ledger",
+        json={"peer_upload_url": None},
+        headers=auth_headers,
+    )
+    assert cleared.status_code == 200
+    assert cleared.json()["peer_upload_url"] is None
+    assert cleared.json()["peer_callers"] == [peers["relay"]["audience"]]
