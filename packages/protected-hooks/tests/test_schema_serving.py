@@ -130,7 +130,8 @@ def graph_payload() -> dict[str, Any]:
         ("0186", False),
         ("0188", False),
         ("0198", False),
-        ("0199", True),
+        ("0199", False),
+        ("0200", True),
         ("0000", True),
         ("future-expand", True),
     ],
@@ -184,10 +185,11 @@ def test_candidate_window_raises_the_floor_to_0174() -> None:
     The triage schema removal, a contract revision, requires 0188, the floor.
     Connector decision facts require the 0198 schema.
     Hosted connector registrations require the 0199 schema.
+    Connector approval redemptions require the 0200 schema.
     """
     window = shared().load_metadata().window
-    assert window.schema_min == "0199"
-    assert window.schema_head == "0199"
+    assert window.schema_min == "0200"
+    assert window.schema_head == "0200"
 
 
 @pytest.mark.parametrize("mutation", ["bounds", "parent", "cycle", "duplicate", "type"])

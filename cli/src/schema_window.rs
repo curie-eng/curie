@@ -794,8 +794,9 @@ print(json.dumps(graph))
         // The triage schema removal, a contract revision, requires 0188, the floor.
         // Connector decision facts require the 0198 schema.
         // Hosted connector registrations require the 0199 schema.
-        assert_eq!(candidate.schema_min, "0199");
-        assert_eq!(candidate.schema_head, "0199");
+        // Connector approval redemptions require the 0200 schema.
+        assert_eq!(candidate.schema_min, "0200");
+        assert_eq!(candidate.schema_head, "0200");
         assert_eq!(
             candidate.schema_head.as_str(),
             catalog().revisions.last().unwrap()
@@ -870,7 +871,8 @@ print(json.dumps(graph))
         assert!(!live_in_window("0186", &current));
         assert!(!live_in_window("0188", &current));
         assert!(!live_in_window("0198", &current));
-        assert!(live_in_window("0199", &current));
+        assert!(!live_in_window("0199", &current));
+        assert!(live_in_window("0200", &current));
         assert!(!live_in_window("0075", &current));
         assert!(!live_in_window("0076", &current));
         let retained = window_for("0.12.0").expect("published foundation remains catalogued");
