@@ -16,7 +16,12 @@ from curie_connector_auth import PinnedKeys, Verifier
 from curie_connector_auth._wire import b64encode
 from fastapi.testclient import TestClient
 
-from apps.api.tests.test_connector_workload_exchange import _create_agent, _upload_bundle, proof_env
+from apps.api.tests.test_connector_workload_exchange import (
+    _create_agent,
+    _provision_proxy_key,
+    _upload_bundle,
+    proof_env,
+)
 
 __all__ = ["proof_env"]
 
@@ -605,3 +610,206 @@ def test_turning_proof_off_forgets_peer_state_before_any_render(
         assert resp.status_code == 200, resp.text
     # Proof is back on, but no render has recorded ledger as a peer again.
     _assert_ledger_is_no_peer(client, auth_headers, peers, toward=(403, "wrong_audience"))
+
+
+# --- edge 2 transition walk ----------------------------------------------------------
+
+_HOSTED = "    image: acme/{name}:1.0\n    workload_proof_verification: true\n"
+_REMOTE = "    url: https://{name}.example.com/mcp\n"
+# Columns that carry identity or time rather than configuration; every other column
+# of curie.hosted_connector_registrations is compared.
+_IDENTITY_COLUMNS = {"id", "tenant_id", "agent_id", "created_at", "updated_at"}
+
+
+def _bundle(**connectors: str) -> str:
+    body = "".join(
+        f"  {name}:\n" + (_HOSTED if kind == "hosted" else _REMOTE).format(name=name)
+        for name, kind in sorted(connectors.items())
+    )
+    return "connectors:\n" + body
+
+
+def _registration_rows(agent_id: str) -> list[dict[str, Any]]:
+    import asyncio
+
+    from sqlalchemy import text
+    from sqlalchemy.ext.asyncio import create_async_engine
+
+    async def read() -> list[dict[str, Any]]:
+        engine = create_async_engine(get_settings().database_url)
+        try:
+            async with engine.connect() as conn:
+                result = await conn.execute(
+                    text(
+                        "SELECT * FROM curie.hosted_connector_registrations "
+                        "WHERE agent_id = :agent_id"
+                    ),
+                    {"agent_id": agent_id},
+                )
+                return [dict(row) for row in result.mappings()]
+        finally:
+            await engine.dispose()
+
+    return asyncio.run(read())
+
+
+def _stored_state(agent_id: str, agent_name: str) -> dict[str, dict[str, Any]]:
+    """Every configuration column per connector, with identities made comparable."""
+    rows = _registration_rows(agent_id)
+    names = {str(row["id"]): row["connector"] for row in rows}
+
+    def plain(value: Any) -> Any:
+        return value.replace(agent_name, "<agent>") if isinstance(value, str) else value
+
+    state: dict[str, dict[str, Any]] = {}
+    for row in rows:
+        assert row.keys() >= _IDENTITY_COLUMNS
+        item: dict[str, Any] = {}
+        for column, value in row.items():
+            if column in _IDENTITY_COLUMNS:
+                continue
+            if column == "peer_callers" and value is not None:
+                value = sorted(names.get(str(v), str(v)) for v in value)
+            elif column == "admitted_agents" and value is not None:
+                value = sorted(plain(v) for v in value)
+            elif column in {"peer_credential_sha256", "proxy_public_key"}:
+                # Generated per install: compare whether one is registered.
+                value = value is not None
+            else:
+                value = plain(value)
+            item[column] = value
+        state[row["connector"]] = item
+    return state
+
+
+class _Install:
+    """One agent driven through operator config, deploy, render and reconciler passes."""
+
+    def __init__(self, client: TestClient, auth_headers: dict[str, str], agent: dict[str, Any]):
+        self.client, self.headers, self.agent = client, auth_headers, agent
+        self.deployments: list[str] = []
+
+    def configure(self, connector: str, payload: dict[str, Any]) -> None:
+        resp = self.client.put(
+            f"/agents/{self.agent['id']}/connectors/{connector}",
+            json=payload,
+            headers=self.headers,
+        )
+        assert resp.status_code == 200, (connector, resp.text)
+
+    def roll_out(self, bundle: str) -> None:
+        """Upload, deploy as the only active version, render, then one reconciler pass."""
+        ver = _upload_bundle(self.client, self.headers, self.agent["id"], bundle)
+        new = _deploy(self.client, self.headers, self.agent["id"], ver)
+        for old in self.deployments:
+            ended = self.client.delete(f"/deployments/{old}", headers=self.headers)
+            assert ended.status_code == 204, ended.text
+        self.deployments = [new]
+        rendered = _render(self.client, self.headers, self.agent["id"], ver)
+        for identity in rendered["proxy_identities"]:
+            if not identity["registered_public_key"]:
+                _provision_proxy_key(
+                    self.client, self.headers, self.agent["id"], rendered, identity["connector"]
+                )
+            if (
+                identity["peer_credential_secret_name"]
+                and not identity["registered_peer_credential_sha256"]
+            ):
+                _, digest = _credential()
+                registered = _register(
+                    self.client, self.headers, self.agent["id"], identity["connector"], digest
+                )
+                assert registered.status_code == 200, registered.text
+
+    def state(self) -> dict[str, dict[str, Any]]:
+        return _stored_state(self.agent["id"], self.agent["name"])
+
+
+def test_peer_state_after_each_transition_matches_a_clean_render(
+    client: TestClient,
+    auth_headers: dict[str, str],
+    clean_db: None,
+    proof_env: dict[str, Path],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Walk one install through every way a connector stops being a hosted peer.
+
+    After each step the stored registrations must equal what a fresh agent gets
+    from that step's final configuration alone, over every configuration column.
+    """
+
+    def global_proof(on: bool) -> None:
+        monkeypatch.setenv("CURIE_CONNECTOR_PROOF_REQUIRED", "true" if on else "false")
+        get_settings.cache_clear()
+
+    def peers_config(name: str, relay_proof: bool, ledger_proof: bool) -> list[Any]:
+        return [
+            (
+                "relay",
+                {
+                    "proof_required": relay_proof,
+                    "peer_callers": [{"agent": name, "connector": "ledger"}],
+                },
+            ),
+            (
+                "ledger",
+                {
+                    "proof_required": ledger_proof,
+                    "peer_callers": [{"agent": name, "connector": "relay"}],
+                    "peer_upload_url": _UPLOAD_URL,
+                },
+            ),
+        ]
+
+    # (label, global proof, relay proof, ledger proof, bundle)
+    steps = [
+        ("hosted peers", False, True, True, _bundle(ledger="hosted", relay="hosted")),
+        ("ledger turned remote", True, True, False, _bundle(ledger="remote", relay="hosted")),
+        ("relay removed", True, True, False, _bundle(ledger="hosted")),
+        (
+            "relay proof off under global proof",
+            True,
+            False,
+            False,
+            _bundle(ledger="hosted", relay="hosted"),
+        ),
+        (
+            "ledger proof on, global off",
+            False,
+            False,
+            True,
+            _bundle(ledger="hosted", relay="hosted"),
+        ),
+        (
+            "ledger proof true to false",
+            False,
+            False,
+            False,
+            _bundle(ledger="hosted", relay="hosted"),
+        ),
+    ]
+
+    walked = _Install(client, auth_headers, _create_agent(client, auth_headers, "acme-walk"))
+    for index, (label, on, relay_proof, ledger_proof, bundle) in enumerate(steps):
+        global_proof(on)
+        for connector, payload in peers_config("acme-walk", relay_proof, ledger_proof):
+            walked.configure(connector, payload)
+        walked.roll_out(bundle)
+
+        name = f"acme-clean-{index}"
+        clean = _Install(client, auth_headers, _create_agent(client, auth_headers, name))
+        for connector, payload in peers_config(name, relay_proof, ledger_proof):
+            clean.configure(connector, payload)
+        clean.roll_out(bundle)
+
+        got, want = walked.state(), clean.state()
+        differences = {
+            (connector, column): (
+                got.get(connector, {}).get(column),
+                want.get(connector, {}).get(column),
+            )
+            for connector in got.keys() | want.keys()
+            for column in got.get(connector, {}).keys() | want.get(connector, {}).keys()
+            if got.get(connector, {}).get(column) != want.get(connector, {}).get(column)
+        }
+        assert got.keys() == want.keys() and not differences, (label, differences)

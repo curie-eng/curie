@@ -1221,7 +1221,7 @@ async def configure_agent_connector(
     )
     if not (settings.connector_proof_required or row.proof_required):
         # Without proof the connector is no peer: re-enabling proof starts from a new render.
-        row = await crud_hosted_connectors.clear_peer_state(session, row)
+        row = await crud_hosted_connectors.clear_proof_state(session, row, keep_proxy_key=True)
     return _registration_out(row, settings)
 
 
@@ -1476,9 +1476,9 @@ async def read_version_connectors(
                     status.HTTP_422_UNPROCESSABLE_ENTITY,
                     f"connector {name!r} is a remote connector and cannot enforce workload proof",
                 )
-            # A hosted connector turned remote is no peer target and holds no peer credential.
+            # A hosted connector turned remote keeps none of its hosted render state.
             if name in existing_regs:
-                await crud_hosted_connectors.clear_peer_state(session, existing_regs[name])
+                await crud_hosted_connectors.forget_hosted_state(session, existing_regs[name])
             continue
         row = await crud_hosted_connectors.ensure_registration(
             session,
@@ -1498,7 +1498,7 @@ async def read_version_connectors(
             await crud_hosted_connectors.sync_registration_render_state(
                 session, row, admitted_agents=admitted, peer_mcp_url=None
             )
-            await crud_hosted_connectors.revoke_peer_credential(session, row)
+            await crud_hosted_connectors.clear_proof_state(session, row)
             continue
         if proxy is None:
             raise HTTPException(
@@ -1540,14 +1540,19 @@ async def read_version_connectors(
         )
         proof_rows.append((name, row, admitted))
 
-    # A registration this version no longer declares stays a peer only while
-    # some active deployment still declares it; rendering an old version
-    # changes nothing.
+    # A registration this version no longer declares keeps its hosted render
+    # state only while some active deployment still declares it; rendering an
+    # old version changes nothing.
     dropped = [
         row
         for name, row in sorted(existing_regs.items())
         if name not in declared.connectors
-        and (row.peer_mcp_url is not None or row.peer_credential_sha256 is not None)
+        and (
+            row.admitted_agents is not None
+            or row.proxy_public_key is not None
+            or row.peer_mcp_url is not None
+            or row.peer_credential_sha256 is not None
+        )
     ]
     if dropped:
         active = await crud_deployments.list_active_deployment_versions(session, agent.id)
@@ -1560,7 +1565,7 @@ async def read_version_connectors(
                 still_declared = None if names is None else still_declared | names
             for row in dropped:
                 if still_declared is not None and row.connector not in still_declared:
-                    await crud_hosted_connectors.clear_peer_state(session, row)
+                    await crud_hosted_connectors.forget_hosted_state(session, row)
 
     for name, row, admitted in proof_rows:
         assert signer_cache is not None

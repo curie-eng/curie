@@ -5,7 +5,7 @@ from __future__ import annotations
 import uuid
 from collections.abc import Sequence
 
-from sqlalchemy import select
+from sqlalchemy import null, select, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -209,13 +209,57 @@ async def revoke_peer_credential(
     return row
 
 
-async def clear_peer_state(
-    session: AsyncSession, row: HostedConnectorRegistration
+async def clear_proof_state(
+    session: AsyncSession, row: HostedConnectorRegistration, *, keep_proxy_key: bool = False
 ) -> HostedConnectorRegistration:
-    """Forget a connector's peer MCP URL and peer credential once it is no longer hosted."""
-    if row.peer_mcp_url is not None or row.peer_credential_sha256 is not None:
+    """Forget what only a proof connector holds once its effective proof is off.
+
+    That is its peer MCP URL and peer credential digest and, unless
+    ``keep_proxy_key``, its proxy public key; the reconciler registers a fresh
+    proxy key if proof comes back. The operator's proof switch keeps the key
+    until the next render, so the direct exchange still authenticates the
+    proxy and refuses on proof.
+    """
+    proxy_key = None if not keep_proxy_key else row.proxy_public_key
+    if (
+        row.proxy_public_key != proxy_key
+        or row.peer_mcp_url is not None
+        or row.peer_credential_sha256 is not None
+    ):
+        row.proxy_public_key = proxy_key
         row.peer_mcp_url = None
         row.peer_credential_sha256 = None
+        await session.commit()
+        await session.refresh(row)
+    return row
+
+
+async def forget_hosted_state(
+    session: AsyncSession, row: HostedConnectorRegistration
+) -> HostedConnectorRegistration:
+    """Forget what renders and reconciler passes recorded for a connector no longer hosted.
+
+    Its admitted agents, proxy public key, peer MCP URL and peer credential
+    digest describe a hosted pod that no longer exists; operator configuration
+    (proof, peer callers, upload URL, key generation) is kept.
+    """
+    if (
+        row.admitted_agents is not None
+        or row.proxy_public_key is not None
+        or row.peer_mcp_url is not None
+        or row.peer_credential_sha256 is not None
+    ):
+        # SQL NULL, not a JSON null, for the JSONB column.
+        await session.execute(
+            update(HostedConnectorRegistration)
+            .where(HostedConnectorRegistration.id == row.id)
+            .values(
+                admitted_agents=null(),
+                proxy_public_key=None,
+                peer_mcp_url=None,
+                peer_credential_sha256=None,
+            )
+        )
         await session.commit()
         await session.refresh(row)
     return row
