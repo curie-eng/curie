@@ -559,3 +559,53 @@ fn remediation_principal_mint_dry_run_prints_the_endpoint_and_sends_nothing() {
         );
     }
 }
+
+/// ADR 0297: `--source-revision` is the explicit acknowledgement a flagged
+/// approval needs. It crosses the boundary as the body's `source_revision`
+/// beside the decision, and an approve without it sends no such field, so the
+/// API (not the CLI) decides whether the request needed one.
+#[test]
+fn local_resolve_sends_an_explicit_source_revision_only_when_given() {
+    for (extra, expected) in [
+        (
+            vec!["--source-revision", "doc-rev-7f3a91c2"],
+            json!({"decision": "approved", "source_revision": "doc-rev-7f3a91c2"}),
+        ),
+        (vec![], json!({"decision": "approved"})),
+    ] {
+        let server = serve(
+            |request| match (request.method.as_str(), request.path.as_str()) {
+                ("POST", path) if path == format!("/approvals/{APPROVAL_ID}/resolve") => {
+                    Response::json(200, &approval_record_json(OPERATOR_SUBJECT))
+                }
+                other => panic!("unexpected request: {other:?}"),
+            },
+        );
+        let output = Command::new(bin())
+            .args([
+                "local",
+                "approvals",
+                "weather",
+                "--resolve",
+                APPROVAL_ID,
+                "--api-url",
+                &server.base_url,
+                "--api-key",
+                TEST_API_KEY,
+                "--json",
+            ])
+            .args(&extra)
+            .env_remove("CURIE_API_URL")
+            .env_remove("CURIE_API_KEY")
+            .env("CURIE_APPROVAL_PRINCIPAL_TOKEN", OPERATOR_PRINCIPAL)
+            .env("NO_COLOR", "1")
+            .output()
+            .expect("run curie local approvals --resolve");
+        assert!(output.status.success(), "{}", text(&output));
+        let recorded = server.recorded();
+        assert_eq!(recorded.len(), 1, "{recorded:?}");
+        let body: Value = serde_json::from_slice(&recorded[0].body)
+            .unwrap_or_else(|err| panic!("resolve body must be JSON: {err}"));
+        assert_eq!(body, expected, "flags {extra:?}");
+    }
+}
