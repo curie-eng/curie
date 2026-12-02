@@ -397,8 +397,9 @@ spec:
           object.metadata.labels['app.kubernetes.io/component'] == 'mcp-connector' &&
           'app.kubernetes.io/part-of' in object.metadata.labels &&
           object.metadata.labels['app.kubernetes.io/part-of'] == '{{ .Release.Name }}' &&
-          object.metadata.name.endsWith('-proxy-identity')))
-      message: the worker may create only Opaque per-claim -tokens Secrets or connector reconciler -proxy-identity Secrets
+          (object.metadata.name.endsWith('-proxy-identity') ||
+           object.metadata.name.endsWith('-peer-credential'))))
+      message: the worker may create only Opaque per-claim -tokens Secrets or connector reconciler -proxy-identity and -peer-credential Secrets
     {{- else }}
     - expression: >-
         has(object.metadata.labels) &&

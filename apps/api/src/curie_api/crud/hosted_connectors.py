@@ -7,6 +7,7 @@ from collections.abc import Sequence
 
 from sqlalchemy import select
 from sqlalchemy.dialects.postgresql import insert as pg_insert
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ..connector_proofs import connector_audience
@@ -90,8 +91,16 @@ async def set_connector_proof_config(
     rotate_proxy_key: bool = False,
     admitted_agents: Sequence[str] | None = None,
     admitted_agents_provided: bool = False,
+    peer_callers: Sequence[uuid.UUID] | None = None,
+    peer_callers_provided: bool = False,
+    peer_upload_url: str | None = None,
+    peer_upload_url_provided: bool = False,
 ) -> HostedConnectorRegistration:
-    """Create or update operator proof configuration while preserving the immutable UUID."""
+    """Create or update operator proof configuration while preserving the immutable UUID.
+
+    ``peer_callers`` are registration IDs already resolved in the same tenant
+    (ADR 0297 hosted peer calls); they are stored as canonical UUID text.
+    """
     row = await ensure_registration(
         session,
         tenant_id=tenant_id,
@@ -107,6 +116,12 @@ async def set_connector_proof_config(
         row.proxy_public_key = proxy_public_key
     if admitted_agents_provided:
         row.admitted_agents = list(admitted_agents) if admitted_agents is not None else None
+    if peer_callers_provided:
+        row.peer_callers = (
+            sorted({str(item) for item in peer_callers}) if peer_callers is not None else None
+        )
+    if peer_upload_url_provided:
+        row.peer_upload_url = peer_upload_url
     await session.commit()
     await session.refresh(row)
     return row
@@ -164,11 +179,15 @@ async def sync_registration_render_state(
     *,
     admitted_agents: list[str],
     proxy_public_key: str | None = None,
+    peer_mcp_url: str | None = None,
 ) -> HostedConnectorRegistration:
-    """Persist rendered admits list and derived proxy public key when changed."""
+    """Persist rendered admits list, peer MCP URL and derived proxy public key when changed."""
     changed = False
     if row.admitted_agents != admitted_agents:
         row.admitted_agents = admitted_agents
+        changed = True
+    if row.peer_mcp_url != peer_mcp_url:
+        row.peer_mcp_url = peer_mcp_url
         changed = True
     if proxy_public_key is not None and row.proxy_public_key != proxy_public_key:
         row.proxy_public_key = proxy_public_key
@@ -195,3 +214,97 @@ async def resolve_proof_destination_audience(
         commit=False,
     )
     return connector_audience(row.tenant_id, row.id)
+
+
+class PeerCredentialConflictError(ValueError):
+    """Another registration already holds this peer credential digest."""
+
+
+async def register_peer_credential(
+    session: AsyncSession,
+    *,
+    agent_id: uuid.UUID,
+    connector: str,
+    credential_sha256: str,
+) -> HostedConnectorRegistration | None:
+    """Bind the SHA-256 of a locally generated peer credential to this registration.
+
+    The credential bytes never reach the API. Registering a new digest replaces
+    the old one, which revokes the previous credential at once.
+    """
+    row: HostedConnectorRegistration | None = await session.scalar(
+        select(HostedConnectorRegistration)
+        .where(
+            HostedConnectorRegistration.agent_id == agent_id,
+            HostedConnectorRegistration.connector == connector,
+        )
+        .with_for_update()
+    )
+    if row is None:
+        return None
+    if row.peer_credential_sha256 != credential_sha256:
+        row.peer_credential_sha256 = credential_sha256
+        try:
+            await session.commit()
+        except IntegrityError:
+            await session.rollback()
+            raise PeerCredentialConflictError(
+                "this peer credential digest is registered to another connector"
+            ) from None
+        await session.refresh(row)
+    return row
+
+
+async def get_registration_by_peer_credential(
+    session: AsyncSession, credential_sha256: str
+) -> HostedConnectorRegistration | None:
+    row: HostedConnectorRegistration | None = await session.scalar(
+        select(HostedConnectorRegistration).where(
+            HostedConnectorRegistration.peer_credential_sha256 == credential_sha256
+        )
+    )
+    return row
+
+
+async def list_registrations_by_ids(
+    session: AsyncSession, tenant_id: uuid.UUID, ids: Sequence[uuid.UUID]
+) -> list[HostedConnectorRegistration]:
+    """The registrations with these IDs in ``tenant_id``; others are absent."""
+    if not ids:
+        return []
+    rows = await session.scalars(
+        select(HostedConnectorRegistration)
+        .where(
+            HostedConnectorRegistration.tenant_id == tenant_id,
+            HostedConnectorRegistration.id.in_(list(ids)),
+        )
+        .order_by(HostedConnectorRegistration.id)
+    )
+    return list(rows)
+
+
+async def list_peer_targets(
+    session: AsyncSession, *, tenant_id: uuid.UUID, caller_id: uuid.UUID
+) -> list[HostedConnectorRegistration]:
+    """Registrations in ``tenant_id`` that admit ``caller_id`` as a peer caller."""
+    rows = await session.scalars(
+        select(HostedConnectorRegistration)
+        .where(
+            HostedConnectorRegistration.tenant_id == tenant_id,
+            HostedConnectorRegistration.id != caller_id,
+            HostedConnectorRegistration.peer_callers.contains([str(caller_id)]),
+        )
+        .order_by(HostedConnectorRegistration.id)
+    )
+    return list(rows)
+
+
+def peer_caller_ids(row: HostedConnectorRegistration) -> frozenset[uuid.UUID]:
+    """The registration IDs ``row`` admits as peer callers; malformed entries are ignored."""
+    found: set[uuid.UUID] = set()
+    for item in row.peer_callers or []:
+        try:
+            found.add(uuid.UUID(str(item)))
+        except ValueError:
+            continue
+    return frozenset(found)

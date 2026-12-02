@@ -48,6 +48,7 @@ from curie_api.schemas.channels import (
     validate_allowed_callers,
 )
 from curie_api.schemas.connectors import (
+    ConnectorPeerCredentialRegister,
     ConnectorProxyIdentitySpec,
     ConnectorProxyKeyRegister,
     HostedConnectorProofUpdate,
@@ -64,6 +65,7 @@ from ..config import Settings, get_settings
 from ..connector_decisions import approval_proof_tools
 from ..connector_proofs import (
     ConnectorProofSigner,
+    agent_subject,
     connector_audience,
     exchange_audience,
 )
@@ -1121,6 +1123,17 @@ def _registration_out(
         proxy_key_generation=row.proxy_key_generation,
         has_proxy_public_key=bool(row.proxy_public_key),
         admitted_agents=row.admitted_agents,
+        peer_callers=(
+            [
+                connector_audience(row.tenant_id, caller)
+                for caller in sorted(crud_hosted_connectors.peer_caller_ids(row), key=str)
+            ]
+            if row.peer_callers is not None
+            else None
+        ),
+        peer_mcp_url=row.peer_mcp_url,
+        peer_upload_url=row.peer_upload_url,
+        has_peer_credential=bool(row.peer_credential_sha256),
         created_at=row.created_at,
         updated_at=row.updated_at,
     )
@@ -1160,6 +1173,29 @@ async def configure_agent_connector(
     agent = await _agent_or_404(session, agent_id)
     settings = get_settings()
     fields = data.model_fields_set
+    peer_callers: list[uuid.UUID] | None = None
+    if data.peer_callers is not None:
+        peer_callers = []
+        for ref in data.peer_callers:
+            caller_agent = await crud_agents.get_agent_by_name(session, ref.agent)
+            if caller_agent is None or caller_agent.tenant_id != agent.tenant_id:
+                raise HTTPException(
+                    status.HTTP_422_UNPROCESSABLE_ENTITY,
+                    f"peer caller agent {ref.agent!r} is not an agent in this tenant",
+                )
+            if caller_agent.id == agent.id and ref.connector == connector:
+                raise HTTPException(
+                    status.HTTP_422_UNPROCESSABLE_ENTITY,
+                    "a connector cannot be its own peer caller",
+                )
+            caller_row = await crud_hosted_connectors.ensure_registration(
+                session,
+                tenant_id=caller_agent.tenant_id,
+                agent_id=caller_agent.id,
+                connector=ref.connector,
+                commit=False,
+            )
+            peer_callers.append(caller_row.id)
     row = await crud_hosted_connectors.set_connector_proof_config(
         session,
         tenant_id=agent.tenant_id,
@@ -1171,6 +1207,10 @@ async def configure_agent_connector(
         rotate_proxy_key=data.rotate_proxy_key,
         admitted_agents=data.admitted_agents,
         admitted_agents_provided="admitted_agents" in fields,
+        peer_callers=peer_callers,
+        peer_callers_provided="peer_callers" in fields,
+        peer_upload_url=data.peer_upload_url,
+        peer_upload_url_provided="peer_upload_url" in fields,
     )
     return _registration_out(row, settings)
 
@@ -1205,6 +1245,106 @@ async def register_agent_connector_proxy_key(
     if row is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "connector registration not found")
     return _registration_out(row, get_settings())
+
+
+@router.put(
+    "/{agent_id}/connectors/{connector}/peer-credential",
+    response_model=HostedConnectorRegistrationOut,
+)
+async def register_agent_connector_peer_credential(
+    agent_id: uuid.UUID,
+    connector: str,
+    data: ConnectorPeerCredentialRegister,
+    session: SessionDep,
+) -> HostedConnectorRegistrationOut:
+    """Register ONLY the SHA-256 of a locally generated peer-exchange credential.
+
+    ADR 0297 hosted peer calls: the credential bytes stay in the connector's
+    Secret; a new digest replaces the old one and revokes the old credential.
+    """
+    if _CONNECTOR_NAME_RE.fullmatch(connector) is None:
+        raise HTTPException(
+            status.HTTP_422_UNPROCESSABLE_ENTITY,
+            "connector name must be 1 to 63 lowercase letters, digits or hyphens",
+        )
+    await _agent_or_404(session, agent_id)
+    try:
+        row = await crud_hosted_connectors.register_peer_credential(
+            session,
+            agent_id=agent_id,
+            connector=connector,
+            credential_sha256=data.credential_sha256,
+        )
+    except crud_hosted_connectors.PeerCredentialConflictError as exc:
+        raise HTTPException(status.HTTP_409_CONFLICT, str(exc)) from exc
+    if row is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "connector registration not found")
+    return _registration_out(row, get_settings())
+
+
+async def _peer_render_facts(
+    session: AsyncSession,
+    settings: Settings,
+    row: HostedConnectorRegistration,
+    admitted: list[str],
+) -> tuple[
+    tuple[connector_render.PeerTarget, ...],
+    tuple[connector_render.PeerCaller, ...],
+    tuple[str, ...],
+]:
+    """What ADR 0297 hosted peer calls render for one proof-required connector.
+
+    Targets are the proof-required registrations in this tenant that admit
+    ``row`` as a peer caller and have rendered a peer MCP URL. Callers are the
+    registrations ``row`` admits, by audience and object labels. Peer admits
+    are ``row``'s admitted agents as agent URNs, for the proxy to match a peer
+    token's originating agent against.
+    """
+
+    targets: list[connector_render.PeerTarget] = []
+    for target in await crud_hosted_connectors.list_peer_targets(
+        session, tenant_id=row.tenant_id, caller_id=row.id
+    ):
+        if not (settings.connector_proof_required or target.proof_required):
+            continue
+        if not target.peer_mcp_url:
+            continue
+        owner = await crud_agents.get_agent(session, target.agent_id)
+        if owner is None:
+            continue
+        targets.append(
+            connector_render.PeerTarget(
+                name=f"{owner.name}/{target.connector}",
+                audience=connector_audience(target.tenant_id, target.id),
+                mcp_url=target.peer_mcp_url,
+                upload_url=target.peer_upload_url,
+            )
+        )
+    callers: list[connector_render.PeerCaller] = []
+    for caller in await crud_hosted_connectors.list_registrations_by_ids(
+        session, row.tenant_id, sorted(crud_hosted_connectors.peer_caller_ids(row), key=str)
+    ):
+        owner = await crud_agents.get_agent(session, caller.agent_id)
+        if owner is None:
+            continue
+        callers.append(
+            connector_render.PeerCaller(
+                audience=connector_audience(caller.tenant_id, caller.id),
+                agent=owner.name,
+                connector=caller.connector,
+            )
+        )
+    admits: list[str] = []
+    if callers:
+        for name in admitted:
+            admitted_agent = await crud_agents.get_agent_by_name(session, name)
+            if admitted_agent is not None and admitted_agent.tenant_id == row.tenant_id:
+                admits.append(agent_subject(row.tenant_id, admitted_agent.id))
+    return (
+        tuple(sorted(targets, key=lambda item: item.name)),
+        tuple(sorted(callers, key=lambda item: item.audience)),
+        tuple(sorted(set(admits))),
+    )
 
 
 @router.get("/{agent_id}/versions/{version_id}/connectors", response_model=ConnectorManifests)
@@ -1306,7 +1446,7 @@ async def read_version_connectors(
             )
         if not effective_proof:
             await crud_hosted_connectors.sync_registration_render_state(
-                session, row, admitted_agents=admitted
+                session, row, admitted_agents=admitted, peer_mcp_url=None
             )
             continue
         if proxy is None:
@@ -1341,11 +1481,23 @@ async def read_version_connectors(
                 ) from exc
             signer_cache = (issuer, jwks_origin, ca_cm, ca_key)
         issuer, jwks_origin, ca_cm, ca_key = signer_cache
+        peer_mcp_url = (
+            f"http://{connector_render.service_dns(release, agent_name, name, namespace)}"
+            f":{spec.port}/mcp"
+        )
         await crud_hosted_connectors.sync_registration_render_state(
-            session, row, admitted_agents=admitted
+            session, row, admitted_agents=admitted, peer_mcp_url=peer_mcp_url
         )
         aud = connector_audience(row.tenant_id, row.id)
         secret_name = connector_render.proxy_identity_secret_name(release, agent_name, name)
+        peer_targets, peer_callers, peer_admits = await _peer_render_facts(
+            session, settings, row, admitted
+        )
+        peer_secret = (
+            connector_render.peer_credential_secret_name(release, agent_name, name)
+            if peer_targets
+            else None
+        )
         proofs[name] = ConnectorProof(
             issuer=issuer,
             audience=aud,
@@ -1355,6 +1507,10 @@ async def read_version_connectors(
             proxy_identity_secret_name=secret_name,
             proxy_key_generation=row.proxy_key_generation,
             approval_tools=approval_tools.get(name, ()),
+            peer_targets=peer_targets,
+            peer_credential_secret_name=peer_secret,
+            peer_callers=peer_callers,
+            peer_admits=peer_admits,
         )
         proxy_identities.append(
             ConnectorProxyIdentitySpec(
@@ -1374,6 +1530,10 @@ async def read_version_connectors(
                 },
                 key_generation=row.proxy_key_generation,
                 registered_public_key=row.proxy_public_key,
+                peer_credential_secret_name=peer_secret,
+                registered_peer_credential_sha256=(
+                    row.peer_credential_sha256 if peer_secret is not None else None
+                ),
             )
         )
 

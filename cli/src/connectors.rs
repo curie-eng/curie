@@ -2161,6 +2161,7 @@ mod tests {
             labels: BTreeMap::new(),
             key_generation: 1,
             registered_public_key: None,
+            peer_credential_secret_name: None,
         };
         let prepared = prepare(
             &[],
@@ -2176,6 +2177,42 @@ mod tests {
         assert_eq!(
             prepared.keep,
             vec!["curie-acme-bot-mcp-billing-proxy-identity".to_string()]
+        );
+    }
+
+    #[test]
+    fn with_proxy_identities_preserves_peer_credential_secret_from_prune() {
+        let scope = SecretScope {
+            cluster_identity: "cluster-a".into(),
+            release: "curie".into(),
+            namespace: "curie".into(),
+        };
+        let proxy_id = crate::api::ConnectorProxyIdentitySpec {
+            connector: "billing".into(),
+            secret_name: "curie-acme-bot-mcp-billing-proxy-identity".into(),
+            key_generation: 1,
+            peer_credential_secret_name: Some(
+                "curie-acme-bot-mcp-billing-peer-credential".into(),
+            ),
+            ..Default::default()
+        };
+        let prepared = prepare(
+            &[],
+            &BTreeMap::new(),
+            "",
+            &[],
+            &scope,
+            "acme-bot",
+            &BTreeMap::new(),
+        )
+        .expect("prepare")
+        .with_proxy_identities(&[proxy_id.clone(), proxy_id]);
+        assert_eq!(
+            prepared.keep,
+            vec![
+                "curie-acme-bot-mcp-billing-proxy-identity".to_string(),
+                "curie-acme-bot-mcp-billing-peer-credential".to_string(),
+            ]
         );
     }
 }
@@ -2346,8 +2383,12 @@ impl PreparedConnectorSync {
         proxy_identities: &[crate::api::ConnectorProxyIdentitySpec],
     ) -> Self {
         for proxy_id in proxy_identities {
-            if !self.keep.contains(&proxy_id.secret_name) {
-                self.keep.push(proxy_id.secret_name.clone());
+            let reconciled = std::iter::once(&proxy_id.secret_name)
+                .chain(proxy_id.peer_credential_secret_name.as_ref());
+            for name in reconciled {
+                if !self.keep.contains(name) {
+                    self.keep.push(name.clone());
+                }
             }
         }
         self.proxy_identities = proxy_identities.to_vec();

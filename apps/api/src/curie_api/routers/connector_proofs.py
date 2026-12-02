@@ -2,18 +2,22 @@
 
 Runs 2a and 2b: the workload proof exchange, for MCP calls and uploads. Run 4:
 the worker's registration of an approved resume's execution grant, and the
-proxy's approval redemption.
+proxy's approval redemption. Run 6: the hosted peer exchange, where a calling
+connector's implementation trades the agent workload token it received for one
+addressed to a peer connector.
 """
 
 from __future__ import annotations
 
 import math
 import time
+import uuid
 from dataclasses import dataclass
 from typing import Annotated
 
 from curie_connector_auth import ProofRefused
 from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
+from fastapi.responses import JSONResponse
 from sqlalchemy.exc import IntegrityError
 
 from .. import connector_redemption
@@ -28,7 +32,9 @@ from ..connector_proofs import (
     connector_audience,
     exchange_audience,
     parse_proxy_auth_unverified,
+    peer_credential_sha256,
     verify_caller_token,
+    verify_parent_workload,
     verify_proxy_auth_signature,
     verify_upload_token,
 )
@@ -36,12 +42,13 @@ from ..crud import agents as crud_agents
 from ..crud import hosted_connectors as crud_hosted_connectors
 from ..deps import SessionDep
 from ..identity.http_approval import identity_runtime
-from ..models import HostedConnectorRegistration
+from ..models import Agent, HostedConnectorRegistration
 from ..schemas.connectors import (
     ApprovalGrantRegistered,
     ApprovalGrantRegistration,
     ApprovalRedemptionRequest,
     ApprovalRedemptionResponse,
+    PeerExchangeRequest,
     WorkloadExchangeRequest,
     WorkloadExchangeResponse,
 )
@@ -64,6 +71,17 @@ def _refused(code: str) -> HTTPException:
     )
 
 
+def _require_https(request: Request) -> None:
+    """Refuse a request that did not arrive on the API's HTTPS listener."""
+    tls_listener = request.scope.get(TLS_LISTENER_SCOPE_KEY)
+    if tls_listener is False or (tls_listener is None and request.scope.get("scheme") != "https"):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="https_required",
+            headers={"Cache-Control": "no-store"},
+        )
+
+
 @dataclass(frozen=True, slots=True)
 class _AuthenticatedProxy:
     registration: HostedConnectorRegistration
@@ -82,15 +100,7 @@ async def _authenticate_connector_proxy(
     on missing, repeated, comma-joined, expired, wrong-audience, wrong-role or
     unverified proxy assertions, never accepting ``X-API-Key``.
     """
-    tls_listener = request.scope.get(TLS_LISTENER_SCOPE_KEY)
-    if tls_listener is False or (
-        tls_listener is None and request.scope.get("scheme") != "https"
-    ):
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="https_required",
-            headers={"Cache-Control": "no-store"},
-        )
+    _require_https(request)
     headers = request.headers.getlist(PROXY_AUTH_HEADER)
     if len(headers) != 1 or not headers[0] or "," in headers[0]:
         raise HTTPException(
@@ -281,6 +291,153 @@ async def exchange_workload_proof(
         ) from None
 
     return WorkloadExchangeResponse(workload_token=signed.token)
+
+
+WORKLOAD_HEADER = "X-Curie-Workload"
+_BEARER_PREFIX = "Bearer "
+
+
+def _peer_unauthorized() -> HTTPException:
+    return HTTPException(
+        status_code=status.HTTP_401_UNAUTHORIZED,
+        detail="invalid_peer_credential",
+        headers={"Cache-Control": "no-store", "WWW-Authenticate": "Bearer"},
+    )
+
+
+async def _authenticate_peer_caller(
+    request: Request, session: SessionDep
+) -> HostedConnectorRegistration:
+    """The calling connector whose peer credential digest the bearer text matches.
+
+    Refuses cleartext HTTP with 403 ``https_required`` and a missing, repeated,
+    malformed or unknown bearer with 401 before any body parsing.
+    """
+    _require_https(request)
+    values = request.headers.getlist("Authorization")
+    if len(values) != 1 or not values[0].startswith(_BEARER_PREFIX):
+        raise _peer_unauthorized()
+    try:
+        digest = peer_credential_sha256(values[0][len(_BEARER_PREFIX) :])
+    except ValueError:
+        raise _peer_unauthorized() from None
+    caller = await crud_hosted_connectors.get_registration_by_peer_credential(session, digest)
+    if caller is None:
+        raise _peer_unauthorized()
+    return caller
+
+
+PeerCallerDep = Annotated[HostedConnectorRegistration, Depends(_authenticate_peer_caller)]
+
+
+@router.post("/peer-exchange", response_model=WorkloadExchangeResponse)
+async def exchange_peer_workload_proof(
+    data: PeerExchangeRequest,
+    caller: PeerCallerDep,
+    request: Request,
+    session: SessionDep,
+) -> JSONResponse:
+    """Exchange an agent workload token received by A for one addressed to peer B.
+
+    A authenticates with its peer credential and presents, in
+    ``X-Curie-Workload``, the unexpired direct agent token its own proxy
+    forwarded to it. The minted token's ``sub`` is A's connector URN, its
+    ``act.sub`` is the originating agent, and its expiry is capped by the
+    parent. A peer token is never exchanged again (no second hop).
+    """
+    settings = get_settings()
+    signer = ConnectorProofSigner(settings)
+    now = math.floor(time.time())
+    if not (settings.connector_proof_required or caller.proof_required):
+        raise _refused("binding_mismatch")
+
+    presented = request.headers.getlist(WORKLOAD_HEADER)
+    if not presented:
+        raise _refused("missing")
+    if len(presented) != 1 or "," in presented[0]:
+        raise _refused("malformed")
+    caller_aud = connector_audience(caller.tenant_id, caller.id)
+    try:
+        parent = verify_parent_workload(signer, presented[0], audience=caller_aud, now=now)
+    except ProofRefused as exc:
+        raise _refused(exc.code) from None
+    # A direct agent token only: a peer token (``act`` set) is never exchanged
+    # again, and its subject is a connector, not an agent.
+    if parent.act is not None:
+        raise _refused("binding_mismatch")
+    if (data.scope, data.body_sha256 is None) not in (("mcp", True), ("upload", False)):
+        raise _refused("binding_mismatch")
+
+    target = await _peer_target(session, caller, data.aud)
+    if target is None:
+        raise _refused("wrong_audience")
+    if not (settings.connector_proof_required or target.proof_required):
+        raise _refused("binding_mismatch")
+    origin = await _origin_agent(session, parent.sub, caller.tenant_id)
+    if origin is None or not await _admitted_at(session, target, origin.name):
+        raise _refused("binding_mismatch")
+
+    try:
+        signed = signer.mint_workload(
+            tenant_id=caller.tenant_id,
+            audience=data.aud,
+            subject=caller_aud,
+            scope="upload" if data.scope == "upload" else "mcp",
+            origin_agent=parent.sub,
+            body_sha256=data.body_sha256,
+            parent_exp=parent.exp,
+        )
+    except ProofRefused as exc:
+        raise _refused(exc.code) from None
+    except ValueError:
+        raise _refused("expired") from None
+    return JSONResponse({"workload_token": signed.token}, headers={"Cache-Control": "no-store"})
+
+
+async def _peer_target(
+    session: SessionDep, caller: HostedConnectorRegistration, aud: str
+) -> HostedConnectorRegistration | None:
+    """The registration ``aud`` names when it admits ``caller`` as a peer, else None."""
+    prefix = "urn:curie:connector:"
+    tenant_text, _, connector_text = aud.removeprefix(prefix).partition(":")
+    try:
+        tenant_id, connector_id = uuid.UUID(tenant_text), uuid.UUID(connector_text)
+    except ValueError:
+        return None
+    if not aud.startswith(prefix) or aud != connector_audience(tenant_id, connector_id):
+        return None
+    if tenant_id != caller.tenant_id or connector_id == caller.id:
+        return None
+    target = await crud_hosted_connectors.get_registration_by_id(session, connector_id)
+    if target is None or target.tenant_id != caller.tenant_id:
+        return None
+    if caller.id not in crud_hosted_connectors.peer_caller_ids(target):
+        return None
+    return target
+
+
+async def _origin_agent(session: SessionDep, subject: str, tenant_id: uuid.UUID) -> Agent | None:
+    prefix = f"urn:curie:agent:{tenant_id}:"
+    if not subject.startswith(prefix):
+        return None
+    try:
+        agent_id = uuid.UUID(subject.removeprefix(prefix))
+    except ValueError:
+        return None
+    agent = await crud_agents.get_agent(session, agent_id)
+    if agent is None or agent.tenant_id != tenant_id:
+        return None
+    return agent
+
+
+async def _admitted_at(
+    session: SessionDep, target: HostedConnectorRegistration, agent_name: str
+) -> bool:
+    """Whether the receiving connector's admission list names ``agent_name``."""
+    if target.admitted_agents is not None:
+        return agent_name in target.admitted_agents
+    owner = await crud_agents.get_agent(session, target.agent_id)
+    return owner is not None and owner.name == agent_name
 
 
 @router.post("/approval-redemption", response_model=ApprovalRedemptionResponse)

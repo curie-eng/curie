@@ -130,6 +130,7 @@ fn sample_proxy_identity(
         labels: BTreeMap::new(),
         key_generation: 1,
         registered_public_key: registered_public_key.map(str::to_string),
+        peer_credential_secret_name: None,
     }
 }
 

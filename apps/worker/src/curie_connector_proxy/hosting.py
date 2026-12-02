@@ -27,6 +27,7 @@ from .server import (
     RouteConfig,
     _ValkeyGrantStore,
     make_app,
+    peer_from_lists,
 )
 
 CONFIG_ENV = "CURIE_CONNECTOR_SERVE_CONFIG"
@@ -223,6 +224,11 @@ class HostConfig(_Model):
     upload: Upload | None = None
     proof_required: bool = False
     proof: ProofConfig | None = None
+    # ADR 0297 hosted peer calls: connector URNs admitted to call this one as a
+    # peer, and the agent URNs a peer token's originating agent must be. Both
+    # listeners admit peers; the upload listener only with upload proof.
+    peer_callers: list[str] = Field(default_factory=list)
+    peer_admits: list[str] = Field(default_factory=list)
 
     @field_validator("version", mode="before")
     @classmethod
@@ -264,6 +270,10 @@ class HostConfig(_Model):
             raise ValueError("proof configuration is required when proof_required is true")
         if not self.proof_required and self.proof is not None:
             raise ValueError("proof configuration requires proof_required=true")
+        if (self.peer_callers or self.peer_admits) and not self.proof_required:
+            raise ValueError("peer_callers and peer_admits require proof_required=true")
+        if bool(self.peer_callers) != bool(self.peer_admits):
+            raise ValueError("peer_callers and peer_admits are configured together")
         return self
 
     def grant_spender(self, env: Mapping[str, str]) -> _ValkeyGrantStore:
@@ -292,6 +302,11 @@ class HostConfig(_Model):
             if self.proof_required and self.proof is not None
             else None
         )
+        peer = (
+            peer_from_lists(proof_config, callers=self.peer_callers, admits=self.peer_admits)
+            if proof_config is not None and self.peer_callers
+            else None
+        )
         main = ProxyConfig(
             listen_port=self.listener.port,
             upstream_port=self.implementation.port,
@@ -304,6 +319,7 @@ class HostConfig(_Model):
             grant_store=self.grant_spender(env),
             upload_path=self.upload.path if self.upload is not None else None,
             proof=proof_config,
+            peer=peer,
         )
         upload = None
         if self.upload is not None:
@@ -319,6 +335,7 @@ class HostConfig(_Model):
                 ),
                 upload_only=True,
                 proof=proof_config if self.upload.proof_required else None,
+                peer=peer if self.upload.proof_required else None,
             )
         return main, upload
 

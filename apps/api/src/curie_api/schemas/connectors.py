@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import re
 import uuid
 from datetime import datetime
+from urllib.parse import urlsplit
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
@@ -23,8 +25,56 @@ class HostedConnectorRegistrationOut(BaseModel):
     proxy_key_generation: int
     has_proxy_public_key: bool
     admitted_agents: list[str] | None = None
+    # ADR 0297 hosted peer calls: the connector URNs admitted to call this
+    # connector as a peer, its rendered peer MCP URL and its upload URL.
+    peer_callers: list[str] | None = None
+    peer_mcp_url: str | None = None
+    peer_upload_url: str | None = None
+    has_peer_credential: bool = False
     created_at: datetime
     updated_at: datetime
+
+
+_CONNECTOR_NAME = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$")
+
+
+class PeerCallerRef(BaseModel):
+    """One hosted connector, by its agent and connector names, in the same tenant."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    agent: str = Field(min_length=1, max_length=255)
+    connector: str = Field(min_length=1, max_length=63)
+
+    @field_validator("connector")
+    @classmethod
+    def _check_connector(cls, value: str) -> str:
+        if _CONNECTOR_NAME.fullmatch(value) is None:
+            raise ValueError("connector name must be 1 to 63 lowercase letters, digits or hyphens")
+        return value
+
+
+def validate_peer_upload_url(value: str) -> str:
+    """An absolute http(s) URL with a path and no credentials, query or fragment."""
+
+    if not value or any(ch.isspace() or ord(ch) < 32 for ch in value) or len(value) > 2048:
+        raise ValueError("peer_upload_url must be an absolute http(s) URL")
+    try:
+        parts = urlsplit(value)
+        _ = parts.port
+    except ValueError:
+        raise ValueError("peer_upload_url must be an absolute http(s) URL") from None
+    if (
+        parts.scheme not in ("http", "https")
+        or not parts.hostname
+        or parts.username is not None
+        or parts.password is not None
+        or "?" in value
+        or "#" in value
+        or parts.path in ("", "/")
+    ):
+        raise ValueError("peer_upload_url must be an absolute http(s) URL with an upload path")
+    return value
 
 
 class HostedConnectorProofUpdate(BaseModel):
@@ -34,6 +84,14 @@ class HostedConnectorProofUpdate(BaseModel):
     proxy_public_key: str | None = None
     rotate_proxy_key: bool = False
     admitted_agents: list[str] | None = None
+    # ADR 0297 hosted peer calls. Omitted leaves the stored value; null clears it.
+    peer_callers: list[PeerCallerRef] | None = Field(default=None, max_length=64)
+    peer_upload_url: str | None = None
+
+    @field_validator("peer_upload_url")
+    @classmethod
+    def _check_peer_upload_url(cls, value: str | None) -> str | None:
+        return None if value is None else validate_peer_upload_url(value)
 
     @field_validator("proxy_public_key")
     @classmethod
@@ -67,6 +125,14 @@ class ConnectorProxyKeyRegister(BaseModel):
         return value
 
 
+class ConnectorPeerCredentialRegister(BaseModel):
+    """Register ONLY the SHA-256 of a connector's locally generated peer credential."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    credential_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+
+
 class ConnectorProxyIdentitySpec(BaseModel):
     """Public metadata an applier uses to generate a per-connector proxy keypair.
 
@@ -85,6 +151,11 @@ class ConnectorProxyIdentitySpec(BaseModel):
     labels: dict[str, str] = Field(default_factory=dict)
     key_generation: int = Field(ge=1)
     registered_public_key: str | None = None
+    # ADR 0297 hosted peer calls: the Secret holding this connector's opaque
+    # peer-exchange credential, generated where the Secret is written, and the
+    # SHA-256 the API has registered for it. Both null when it calls no peer.
+    peer_credential_secret_name: str | None = None
+    registered_peer_credential_sha256: str | None = None
 
 
 class WorkloadExchangeRequest(BaseModel):
@@ -99,6 +170,17 @@ class WorkloadExchangeRequest(BaseModel):
 
 class WorkloadExchangeResponse(BaseModel):
     workload_token: str
+
+
+class PeerExchangeRequest(BaseModel):
+    """A calling connector asks for a workload token addressed to a peer (ADR 0297)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    aud: str = Field(min_length=1, max_length=256)
+    scope: str = Field(min_length=1, max_length=32)
+    # Required for scope ``upload`` and refused for scope ``mcp``.
+    body_sha256: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
 
 
 class ApprovalGrantRegistration(BaseModel):

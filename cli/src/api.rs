@@ -220,6 +220,10 @@ pub struct ConnectorProxyIdentitySpec {
     pub key_generation: u64,
     #[serde(default)]
     pub registered_public_key: Option<String>,
+    /// ADR 0297 hosted peer calls: the Secret holding this connector's
+    /// peer-exchange credential, which the in-cluster reconciler writes.
+    #[serde(default)]
+    pub peer_credential_secret_name: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize, Default)]
