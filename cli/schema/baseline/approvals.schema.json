@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://schemas.curietech.ai/cli/approvals/v2.6.json",
+  "$id": "https://schemas.curietech.ai/cli/approvals/v2.7.json",
   "title": "curie <tier> approvals --json",
   "description": "The agent-facing payload of `curie <tier> approvals <agent>`: the dry-run plan; the gate list (`manifest_unreadable` non-null when the deployed manifest could not be read); the pending approval records (`truncated` true when the server page cap was hit); a single resolved record; one-time operator-principal or console-login-code delivery; or the agent's approval route bindings. Each binding separates its verified interactive Slack `resolution`, optional text-only `notification`, and optional `approvers` authority. Administrative recovery (#2753) adds two further shapes: `identity_report`, the installation-wide report of approval identity FACTS (`facts`, a string array per row) plus the `declarations` skeleton, forwarded verbatim from the API so an unknown field still reaches the operator; and `recovered`, one approval administratively rejected under the recovery grant. The connector requester identity readback (ADR 0270 decision 1) adds one more: the agent's name and id, whether its hosted connector calls carry the verified requester (`connector_requester_identity`), and the version its next compare-and-set write must name (`connector_requester_identity_version`).",
   "$defs": {
@@ -74,6 +74,13 @@
         },
         "card_channel": {
           "description": "The channel the approval card was posted to, or null on an older row or a direct API write that omitted the field. The CLI uses the authenticated card channel in its resolve hint; resolver identity and channel are derived from the authenticated principal and are never asserted as request fields. Optional because a consumer can tolerate its absence in a payload from an older CLI.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "source_revision": {
+          "description": "The source revision a human must confirm before approving, present when the creating connector flagged the request as transcribed from a source document; null otherwise. Approval needs --source-revision equal to this value; rejection does not. Optional so payloads from earlier CLI versions remain valid.",
           "type": [
             "string",
             "null"
@@ -213,6 +220,28 @@
               "items": {
                 "type": "string"
               }
+            }
+          }
+        },
+        "source_ticket_signer": {
+          "type": [
+            "object",
+            "null"
+          ],
+          "additionalProperties": false,
+          "description": "ADR 0297 source-ticket signer registered on this route: the connector tool whose signed preparation ticket carries request provenance. Absent on a route with none. Mutually exclusive with approver_ticket.",
+          "properties": {
+            "connector": {
+              "type": "string"
+            },
+            "tool": {
+              "type": "string"
+            },
+            "key_id": {
+              "type": "string"
+            },
+            "public_key": {
+              "type": "string"
             }
           }
         },

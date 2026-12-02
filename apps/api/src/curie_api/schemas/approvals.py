@@ -646,6 +646,19 @@ class ApproverTicketOut(BaseModel):
     ceiling: ApproverTicketCeilingOut | None = None
 
 
+class SourceTicketSignerOut(BaseModel):
+    """Read projection of a source-ticket signer registration (ADR 0297). The
+    public key is public material and reads back so a readback can be written
+    back."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    connector: str | None = None
+    tool: str | None = None
+    key_id: str | None = None
+    public_key: str | None = None
+
+
 class ApprovalExemptGroupOut(BaseModel):
     """Read projection of a stored exempt group; tolerant for repair."""
 
@@ -673,8 +686,9 @@ class ApprovalSeparationOut(BaseModel):
 class ApprovalRouteBindingOut(BaseModel):
     """The required resolution plus optional, redacted visibility policy.
 
-    ``approver_ticket`` and ``separation`` are omitted, not null, on a route
-    without a selector, so every existing route reads back exactly as before.
+    ``approver_ticket``, ``source_ticket_signer`` and ``separation`` are
+    omitted, not null, on a route without them, so every existing route reads
+    back exactly as before.
     """
 
     model_config = ConfigDict(extra="ignore")
@@ -711,6 +725,9 @@ class ApprovalRouteBindingOut(BaseModel):
         default=None, exclude_if=lambda value: value is None
     )
     approver_ticket: ApproverTicketOut | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+    source_ticket_signer: SourceTicketSignerOut | None = Field(
         default=None, exclude_if=lambda value: value is None
     )
     separation: ApprovalSeparationOut | None = Field(

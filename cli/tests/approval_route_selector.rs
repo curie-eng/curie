@@ -885,3 +885,73 @@ fn an_edited_route_that_holds_separation_keeps_it_and_its_exempt_group() {
         assert_eq!(sent[0][ROUTES_EXPECTED], 3, "{name}: {}", sent[0]);
     }
 }
+
+fn source_signer_route() -> serde_json::Value {
+    serde_json::json!({
+        "resolution": {"kind": "slack", "address": "C0EXAMPLE8"},
+        "approvers": {"users": ["U0APPROVER1"]},
+        "source_ticket_signer": {
+            "connector": "ledger",
+            "tool": "prepare_entry",
+            "key_id": "prep-1",
+            "public_key": "MCowBQYDK2VwAyEAGb9ECWmEzf6FQbrBZ9w7lshQhqowtrbLDFw4rXAxZuE",
+        },
+    })
+}
+
+#[test]
+fn a_flag_only_edit_carries_a_source_ticket_signer_route_forward_unchanged() {
+    let signer = source_signer_route();
+    let api = api(
+        serde_json::json!({"ledger_source": signer.clone(), "deal_desk": plain_route("C0EXAMPLE5")}),
+        4,
+        false,
+    );
+    let run = run(&args(
+        &api.server.base_url,
+        &["--route-resolution", "deal_desk=C0EXAMPLE6"],
+    ));
+    assert_eq!(run.code, 0, "{}{}", run.stdout, run.stderr);
+    let sent = patches(&api.server);
+    assert_eq!(sent.len(), 1, "{sent:?}");
+    assert_eq!(
+        sent[0]["approval_routes"]["ledger_source"], signer,
+        "{}",
+        sent[0]
+    );
+}
+
+#[test]
+fn a_source_ticket_signer_route_reads_back_and_writes_from_a_routes_file() {
+    let stored = serde_json::json!({"ledger_source": source_signer_route()});
+    let listed_api = api(stored.clone(), 2, false);
+    let listed = run(&args(
+        &listed_api.server.base_url,
+        &["--list-routes", "--json"],
+    ));
+    assert_eq!(listed.code, 0, "{}{}", listed.stdout, listed.stderr);
+    let value = one_json(&listed);
+    assert_eq!(
+        value["routes"]["ledger_source"]["source_ticket_signer"],
+        source_signer_route()["source_ticket_signer"],
+        "{value}"
+    );
+    assert_matches_schema(approvals_schema(), &value);
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let written_api = api(serde_json::Value::Null, 1, false);
+    let file = write_routes(&dir, &stored);
+    let written = run(&args(
+        &written_api.server.base_url,
+        &["--routes-from", &file],
+    ));
+    assert_eq!(written.code, 0, "{}{}", written.stdout, written.stderr);
+    let sent = patches(&written_api.server);
+    assert_eq!(sent.len(), 1, "{sent:?}");
+    assert_eq!(
+        sent[0]["approval_routes"]["ledger_source"],
+        source_signer_route(),
+        "{}",
+        sent[0]
+    );
+}

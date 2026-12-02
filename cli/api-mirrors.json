@@ -251,6 +251,16 @@
       "omissions": []
     },
     {
+      "struct": "SourceTicketSignerResponse",
+      "schema": "SourceTicketSignerOut",
+      "omissions": []
+    },
+    {
+      "struct": "SourceTicketSignerWrite",
+      "schema": "SourceTicketSignerRegistration",
+      "omissions": []
+    },
+    {
       "struct": "ApproverTicketWrite",
       "schema": "ApproverTicketRegistration",
       "omissions": []

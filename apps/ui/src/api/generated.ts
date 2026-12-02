@@ -7008,8 +7008,9 @@ export interface components {
          * ApprovalRouteBindingOut
          * @description The required resolution plus optional, redacted visibility policy.
          *
-         *     ``approver_ticket`` and ``separation`` are omitted, not null, on a route
-         *     without a selector, so every existing route reads back exactly as before.
+         *     ``approver_ticket``, ``source_ticket_signer`` and ``separation`` are
+         *     omitted, not null, on a route without them, so every existing route reads
+         *     back exactly as before.
          */
         ApprovalRouteBindingOut: {
             approver_ticket?: components["schemas"]["ApproverTicketOut"] | null;
@@ -7024,6 +7025,7 @@ export interface components {
             /** Resolution */
             resolution: components["schemas"]["ApprovalTargetOut"] | components["schemas"]["ApprovalApproverDmTargetOut"] | components["schemas"]["ApprovalRequestingSurfaceTargetOut"];
             separation?: components["schemas"]["ApprovalSeparationOut"] | null;
+            source_ticket_signer?: components["schemas"]["SourceTicketSignerOut"] | null;
         };
         /**
          * ApprovalSeparation
@@ -13569,6 +13571,22 @@ export interface components {
             repository: string;
             /** Revision */
             revision: string;
+        };
+        /**
+         * SourceTicketSignerOut
+         * @description Read projection of a source-ticket signer registration (ADR 0297). The
+         *     public key is public material and reads back so a readback can be written
+         *     back.
+         */
+        SourceTicketSignerOut: {
+            /** Connector */
+            connector?: string | null;
+            /** Key Id */
+            key_id?: string | null;
+            /** Public Key */
+            public_key?: string | null;
+            /** Tool */
+            tool?: string | null;
         };
         /**
          * SourceTicketSignerRegistration
