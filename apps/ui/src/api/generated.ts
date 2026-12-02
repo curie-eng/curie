@@ -3647,7 +3647,7 @@ export interface paths {
         put?: never;
         /**
          * Exchange Workload Proof
-         * @description Exchange a verified caller ``cct`` for a short-lived ``curie-workload+jwt``.
+         * @description Exchange a verified ``cct`` (MCP) or ``ccu`` (upload) for a ``curie-workload+jwt``.
          */
         post: operations["exchange_workload_proof_v1_connector_proofs_exchange_post"];
         delete?: never;
@@ -14663,6 +14663,8 @@ export interface components {
         WorkloadExchangeRequest: {
             /** Aud */
             aud: string;
+            /** Body Sha256 */
+            body_sha256?: string | null;
             /** Caller Token */
             caller_token: string;
             /** Scope */

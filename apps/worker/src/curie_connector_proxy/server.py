@@ -19,11 +19,13 @@ grant's ``jti``. Inbound copies of that header are dropped on every path.
 
 from __future__ import annotations
 
+import hashlib
 import ipaddress
 import json
 import logging
 import posixpath
 import re
+import tempfile
 import time
 import uuid
 from collections.abc import AsyncIterator, Callable, Mapping
@@ -79,6 +81,9 @@ TOO_LARGE_STATUS = 413
 _ROUTE_MAX_BODY_BYTES_CEILING = 256 * 1024 * 1024
 _ROUTE_METHODS = frozenset({"POST", "PUT"})
 _RELAY_CHUNK_BYTES = 64 * 1024
+# ADR 0297: a proof-required upload is spooled before it is hashed and
+# forwarded; bodies past this size roll over from memory to a temporary file.
+_UPLOAD_SPOOL_MEMORY_BYTES = 1024 * 1024
 _REFUSAL_MESSAGES = {
     caller.MISSING: "no caller token was presented",
     caller.INVALID: "the caller token is not valid",
@@ -342,7 +347,8 @@ class ProxyConfig:
     routes: tuple[RouteConfig, ...] = ()
     upload_only: bool = False
     upload_path: str | None = None
-    # ADR 0297: when present, every admitted MCP request requires workload proof.
+    # ADR 0297: when present, every admitted MCP request requires workload
+    # proof; on an upload-only listener, every upload does (run 2b).
     proof: proof.ProofProxyConfig | None = None
 
     @classmethod
@@ -913,6 +919,53 @@ class _CountedBody:
             yield chunk
 
 
+class _UploadSpool:
+    """Hold one proof-required upload body so the hashed bytes are the bytes forwarded.
+
+    ADR 0297: every HTTP content octet after transfer framing is removed is
+    hashed in arrival order (multipart boundaries and a final newline
+    included). The listener never decompresses (``auto_decompress`` is off) and
+    refuses any content encoding other than identity, so content octets are the
+    bytes the receiver reads. Caller-supplied digest headers play no part.
+    """
+
+    def __init__(self, limit: int) -> None:
+        self._limit = limit
+        self._file = tempfile.SpooledTemporaryFile(max_size=_UPLOAD_SPOOL_MEMORY_BYTES)  # noqa: SIM115
+        self._hash = hashlib.sha256()
+        self.size = 0
+
+    @property
+    def sha256(self) -> str:
+        return self._hash.hexdigest()
+
+    async def fill(self, request: web.Request) -> None:
+        async for chunk in request.content.iter_chunked(_RELAY_CHUNK_BYTES):
+            self.size += len(chunk)
+            if self.size > self._limit:
+                raise _BodyTooLarge
+            self._hash.update(chunk)
+            self._file.write(chunk)
+
+    async def chunks(self) -> AsyncIterator[bytes]:
+        self._file.seek(0)
+        while chunk := self._file.read(_RELAY_CHUNK_BYTES):
+            yield chunk
+
+    def close(self) -> None:
+        self._file.close()
+
+
+def _identity_encoded(headers: CIMultiDictProxy[str]) -> bool:
+    """True when the body carries no content coding other than ``identity``."""
+
+    return all(
+        token.strip().lower() == "identity"
+        for value in headers.getall("Content-Encoding", [])
+        for token in value.split(",")
+    )
+
+
 def _declared_too_large(request: web.Request, limit: int) -> bool:
     length = request.content_length
     return length is not None and length > limit
@@ -974,6 +1027,17 @@ def _identity_headers(
 @web.middleware
 async def _handle(request: web.Request, handler: Handler) -> web.StreamResponse:
     del handler  # Every request is decided and answered here; never delegated.
+    spools: list[_UploadSpool] = []
+    try:
+        return await _decide_and_forward(request, spools)
+    finally:
+        for spool in spools:
+            spool.close()
+
+
+async def _decide_and_forward(
+    request: web.Request, spools: list[_UploadSpool]
+) -> web.StreamResponse:
     # A middleware, not a route: aiohttp's router unquotes a path before
     # matching it against a route's regex, and an unquoted embedded newline
     # (from `%0A`) fails `.*` (which does not match `\n`) even in a
@@ -1011,8 +1075,33 @@ async def _handle(request: web.Request, handler: Handler) -> web.StreamResponse:
     workload_token: str | None = None
     body: bytes | None = None
     counted: _CountedBody | None = None
+    spool: _UploadSpool | None = None
     now = int(request.app[_CLOCK]())
-    if refusal is None and route is not None:
+    if refusal is None and route is not None and config.upload_only and config.proof is not None:
+        # ADR 0297 run 2b: a proof-required upload is spooled within the
+        # route's limit and hashed before the workload exchange, so the
+        # signed body_sha256 covers exactly the bytes forwarded below.
+        if not _identity_encoded(request.headers):
+            logger.info(
+                "caller=%s outcome=proof_refused code=malformed method=%s path=%r route=%r",
+                decision.agent or "-",
+                request.method,
+                request.path,
+                route.path,
+            )
+            return web.json_response(proof_refusal_body("malformed"), status=REFUSAL_STATUS)
+        if _declared_too_large(request, route.max_body_bytes):
+            return _too_large(request, decision.agent, route)
+        spool = _UploadSpool(route.max_body_bytes)
+        spools.append(spool)
+        try:
+            await spool.fill(request)
+        except _BodyTooLarge:
+            return _too_large(request, decision.agent, route)
+        # A large upload can outlast the proxy authorization's lifetime, so
+        # the exchange is signed at the time spooling finished.
+        now = int(request.app[_CLOCK]())
+    elif refusal is None and route is not None:
         if config.proof is not None:
             logger.info(
                 "caller=%s outcome=proof_refused code=binding_mismatch method=%s path=%r route=%r",
@@ -1064,6 +1153,7 @@ async def _handle(request: web.Request, handler: Handler) -> web.StreamResponse:
                 config.proof,
                 caller_token=raw_tokens[0],
                 now=now,
+                body_sha256=spool.sha256 if spool is not None else None,
             )
         except proof.ProofExchangeError as exc:
             logger.info(
@@ -1128,7 +1218,11 @@ async def _handle(request: web.Request, handler: Handler) -> web.StreamResponse:
     if workload_token is not None:
         forwarded.add(proof.WORKLOAD_HEADER, workload_token)
     data: object
-    if body is not None:
+    if spool is not None:
+        forwarded.popall("Content-Length", None)
+        forwarded["Content-Length"] = str(spool.size)
+        data = spool.chunks()
+    elif body is not None:
         data = body
     elif counted is not None:
         data = counted.chunks()

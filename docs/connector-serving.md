@@ -240,6 +240,45 @@ The optional per-connector audience for ordinary `cct` tokens is not implemented
 Their existing per-agent trust boundary still applies, as documented in
 [hosted connector endpoints](connector-endpoints.md).
 
+## Workload proof
+
+[ADR 0297](adr/0297-connectors-verify-the-caller-and-the-human-decision.md)
+lets the receiving connector verify who called it. Set `proof_required: true`
+and a `proof` object with `issuer`, `audience`, `jwks_origin`, `exchange_url`,
+`ca_file` and `proxy_identity_file`. The MCP listener then obtains a workload
+token from the API exchange for every admitted request and sends it in
+`X-Curie-Workload`. The implementation receives the issuer, audience, JWKS
+origin and CA path as `CURIE_CONNECTOR_PROOF_*` variables and verifies each
+request with `curie_connector_auth.Verifier`.
+
+The upload listener keeps the signed `ccu` path unless `upload.proof_required`
+is `true`, which also requires `proof_required: true`. With it, the proxy reads
+the whole upload within `upload.max_body_bytes` before forwarding anything. It
+hashes every content octet after transfer framing is removed, including
+multipart boundaries and any final newline, in arrival order. It refuses any
+`Content-Encoding` other than `identity` with HTTP 403 and `curie_proof`
+`malformed`, and it ignores caller digest headers such as `Content-Digest`.
+It then exchanges the `ccu` for an upload workload token carrying that digest
+as `body_sha256`, and forwards exactly the bytes it hashed with an exact
+`Content-Length`. A signer the proxy cannot reach answers HTTP 503
+`authority_unavailable` and forwards nothing. The implementation receives
+`CURIE_CONNECTOR_UPLOAD_PROOF_REQUIRED=true` and must spool, hash with
+`upload_sha256`, and call `verify_workload` with scope `upload` and that digest
+before handling the body. Bodies over one MiB spool to the proxy's temporary
+directory, so the task needs writable temporary storage of that size.
+
+The proxy identity is a private key, and the implementation must not be able to
+read it. With proof configured, the host refuses to start unless it starts as
+root. Grant the task only the `SETUID` and `SETGID` capabilities. Before
+starting the implementation, the host runs a probe as UID 65532 that must be
+refused the identity file. It then runs the implementation as UID and GID 65532
+with no supplementary groups, and drops the proxy to effective UID and GID 65531
+with no capabilities. Mount the identity file owned by root with mode `0400`;
+without `DAC_OVERRIDE` the host can read only a file it owns. The proxy reads it, the proof CA and the listener TLS files before
+dropping privileges. It opens the grant store CA on each connection, so mount
+that CA readable by UID 65531. The implementation image must work as UID 65532,
+which is the base image's user.
+
 ## Container acceptance check
 
 Run `uv run pytest cli/tests/local/test_static_connector_host.py -q -s --reruns 0`

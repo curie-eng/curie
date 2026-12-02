@@ -270,15 +270,23 @@ async def obtain_workload_proof(
     *,
     caller_token: str,
     now: int,
+    body_sha256: str | None = None,
 ) -> str:
-    """Exchange an authenticated caller token for an audience-bound workload JWS."""
+    """Exchange an authenticated caller token for an audience-bound workload JWS.
+
+    Without ``body_sha256`` this asks for an MCP token from a ``cct``. With it,
+    the caller token is the upload listener's ``ccu`` and the API signs an
+    upload token bound to that digest of the spooled body (ADR 0297).
+    """
 
     proxy_auth = sign_proxy_auth(config, now=now)
     payload = {
         "caller_token": caller_token,
-        "scope": "mcp",
+        "scope": "mcp" if body_sha256 is None else "upload",
         "aud": config.audience,
     }
+    if body_sha256 is not None:
+        payload["body_sha256"] = body_sha256
     try:
         async with session.post(
             config.exchange_url,

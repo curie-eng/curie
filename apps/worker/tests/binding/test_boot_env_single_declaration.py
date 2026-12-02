@@ -511,6 +511,9 @@ _NON_BOOT_ALLOWLIST: frozenset[str] = frozenset(
         "CURIE_CONNECTOR_PROOF_AUDIENCE",
         "CURIE_CONNECTOR_PROOF_JWKS_ORIGIN",
         "CURIE_CONNECTOR_PROOF_CA_FILE",
+        # ADR 0297 run 2b: written by curie_connector_proxy.hosting onto the static
+        # host's implementation when its upload listener requires proof (never a sandbox).
+        "CURIE_CONNECTOR_UPLOAD_PROOF_REQUIRED",
         # runner-local harness selection (ADR-0060, #844); read by the runner from
         # its own env to pick the active harness, unset selects the built-in
         # Claude. Not a boot contract key.
