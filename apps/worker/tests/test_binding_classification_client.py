@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 import copy
 import json
+import uuid
 from typing import Any
 
 import httpx
@@ -175,3 +176,42 @@ def test_an_unchecked_request_refuses_before_any_http() -> None:
                 await client.classify_binding(wire_request())
 
     asyncio.run(go())
+
+
+@pytest.mark.parametrize(
+    ("status", "answer", "expected"),
+    [
+        (200, {"status": "registered"}, True),
+        (200, {"status": "not_required"}, False),
+        (403, {"detail": "binding_mismatch"}, None),
+        (200, {"status": "registered", "extra": 1}, None),
+        (404, {"detail": "Not Found"}, None),
+    ],
+)
+def test_connector_grant_registration_is_exact_and_fails_unavailable(
+    status: int, answer: dict[str, object], expected: bool | None
+) -> None:
+    """ADR 0297 run 4: the resume grant registration request and its bounded answers."""
+    module = api()
+    seen: list[httpx.Request] = []
+    approval_id = str(uuid.uuid4())
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        return httpx.Response(status, json=answer)
+
+    async def run() -> bool | None:
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as http:
+            client = module.HttpTurnAuthorityClient(
+                api_base_url=BASE, worker_token=TOKEN, client=http
+            )
+            try:
+                return await client.register_connector_grant(approval_id, "ccg.payload.sig")
+            except module.TurnAuthorityUnavailable:
+                return None
+
+    assert asyncio.run(run()) is expected
+    (request,) = seen
+    assert request.url.path == "/v1/internal/connector-proofs/approval-grants"
+    assert request.headers["X-Curie-Worker-Token"] == TOKEN
+    assert json.loads(request.content) == {"approval_id": approval_id, "grant": "ccg.payload.sig"}

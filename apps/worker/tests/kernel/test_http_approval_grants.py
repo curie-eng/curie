@@ -9,6 +9,7 @@ prove worker ordering and that only the checked snapshot reaches boot.
 from __future__ import annotations
 
 import asyncio
+import base64
 import hashlib
 import json
 import uuid
@@ -291,4 +292,53 @@ def test_snapshot_read_faults_never_fall_back_to_legacy_grants(
             assert binding.boots == [] and h.fake_k8s.claim_envs == []
             done = await h.async_redis.exists(h.config.done_key(event.event_id))
             assert bool(done) is (fault == "malformed-row")
+    asyncio.run(run())
+
+
+class RegisteringCore(GrantCore):
+    """Records ADR 0297 grant registrations; optionally fails them."""
+
+    def __init__(self, binding: Binding, *, fail: bool = False) -> None:
+        super().__init__(binding)
+        self.fail = fail
+        self.registered: list[tuple[str, str]] = []
+
+    async def register_connector_grant(self, approval_id: str, grant: str) -> bool:
+        self.registered.append((approval_id, grant))
+        if self.fail:
+            raise TurnAuthorityUnavailable()
+        return True
+
+
+@pytest.mark.parametrize("fail", [False, True])
+def test_connector_resume_registers_its_one_grant_before_boot(
+    make_harness: Any, fail: bool
+) -> None:
+    """ADR 0297 run 4: the booted connector grant is the registered one; failure still boots."""
+    async def run() -> None:
+        approval = str(uuid.uuid4())
+        binding = GrantBinding()
+        binding.value = snapshot(binding, approval, granted_tool="mcp__acme__write")
+        core = RegisteringCore(binding, fail=fail)
+        seed = base64.b64encode(bytes(range(32))).decode("ascii")
+        async with make_harness(
+            binding=binding, identity_authority=core, connector_caller_signing_key=seed,
+        ) as h:
+            await resume(h, approval)
+            envs = [env for env in h.fake_k8s.claim_envs if env is not None]
+            booted = [env["CURIE_CONNECTOR_TOOL_GRANT"] for env in envs]
+            assert len(booted) == 1
+            assert core.registered == [(approval, booted[0])]
+    asyncio.run(run())
+
+
+def test_non_connector_resume_registers_nothing(make_harness: Any) -> None:
+    async def run() -> None:
+        approval = str(uuid.uuid4())
+        binding = GrantBinding()
+        binding.value = snapshot(binding, approval)
+        core = RegisteringCore(binding)
+        async with make_harness(binding=binding, identity_authority=core) as h:
+            await resume(h, approval)
+            assert core.registered == []
     asyncio.run(run())

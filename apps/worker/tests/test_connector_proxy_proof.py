@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import datetime
+import hashlib
 import ipaddress
 import json
 import ssl
@@ -905,3 +906,151 @@ def test_proxy_config_from_env_rejects_partial_or_invalid_proof_config(tmp_path:
         server.ProxyConfig.from_env(
             {**valid, server.PROOF_IDENTITY_FILE_ENV: str(corrupt_identity)}
         )
+
+
+_FAKE_ASSERTION = ".".join(b64encode(part.encode()) for part in ("head", "payload", "sig"))
+
+
+@pytest.mark.parametrize("outcome", ["redeemed", "digest_mismatch", "unavailable"])
+def test_proxy_redeems_an_approval_assertion_instead_of_spending_the_grant(
+    tmp_path: Path, outcome: str
+) -> None:
+    """ADR 0297 run 4: an approval tool's grant is spent by the API at redemption."""
+
+    async def run() -> None:
+        ca_file, _wrong, leaf_file, leaf_key_file = _make_tls_bundle(tmp_path)
+        identity_file, _proxy_key = _write_proxy_identity(tmp_path)
+        signer = Ed25519PrivateKey.generate()
+        now = int(time.time())
+        cct = caller_token.mint(_CALLER_SEED, agent="acme-dev", exp=now + 120)
+        grant = connector_grant.mint(
+            _CALLER_SEED,
+            agent="acme-dev",
+            connector="billing",
+            tool="read_item",
+            args='{"id":"a"}',
+            exp=now + 120,
+            jti=str(uuid4()),
+        )
+        redemptions: list[dict[str, Any]] = []
+        upstream: list[dict[str, str]] = []
+        grant_store = _MemoryGrantStore()
+
+        async def handle_exchange(request: web.Request) -> web.Response:
+            token = _mint_workload_jwt(signer, now=now, exp=now + 60)
+            return web.json_response({"workload_token": token})
+
+        async def handle_redemption(request: web.Request) -> web.Response:
+            assert request.headers.get("X-Curie-Connector-Proxy-Auth")
+            redemptions.append(await request.json())
+            if outcome == "digest_mismatch":
+                return web.json_response({"detail": "digest_mismatch"}, status=403)
+            if outcome == "unavailable":
+                return web.json_response({"detail": "authority_unavailable"}, status=503)
+            return web.json_response({"approval_token": _FAKE_ASSERTION})
+
+        api = web.Application()
+        api.router.add_post("/v1/connector-proofs/exchange", handle_exchange)
+        api.router.add_post("/v1/connector-proofs/approval-redemption", handle_redemption)
+        tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        tls.load_cert_chain(str(leaf_file), str(leaf_key_file))
+
+        async def handle_upstream(request: web.Request) -> web.Response:
+            upstream.append(dict(request.headers))
+            return web.json_response({"jsonrpc": "2.0", "id": 1, "result": {}})
+
+        upstream_app = web.Application()
+        upstream_app.router.add_route("*", "/{tail:.*}", handle_upstream)
+        async with (
+            _https_server(api, tls) as api_port,
+            TestServer(upstream_app) as upstream_srv,
+        ):
+            config = server.ProxyConfig.from_env(
+                {
+                    server.LISTEN_PORT_ENV: "8480",
+                    server.UPSTREAM_PORT_ENV: str(upstream_srv.port),
+                    server.PUBLIC_KEYS_ENV: _CALLER_PUBLIC,
+                    server.ADMITS_ENV: '["acme-dev"]',
+                    server.CONNECTOR_ENV: "billing",
+                    server.GATED_TOOLS_ENV: '["billing/read_item"]',
+                    server.PROOF_REQUIRED_ENV: "true",
+                    server.PROOF_ISSUER_ENV: _ISSUER,
+                    server.PROOF_AUDIENCE_ENV: _AUDIENCE,
+                    server.PROOF_EXCHANGE_URL_ENV: (
+                        f"https://localhost:{api_port}/v1/connector-proofs/exchange"
+                    ),
+                    server.PROOF_CA_FILE_ENV: str(ca_file),
+                    server.PROOF_IDENTITY_FILE_ENV: str(identity_file),
+                    server.PROOF_APPROVAL_TOOLS_ENV: '["read_item"]',
+                }
+            )
+            assert config.approval_tools == frozenset({"read_item"})
+            config = server.ProxyConfig(
+                **{**config.__dict__, "grant_store": grant_store},
+            )
+            async with TestServer(server.make_app(config, clock=lambda: float(now))) as proxy_srv:
+                async with aiohttp.ClientSession() as client:
+                    async with client.post(
+                        proxy_srv.make_url("/mcp"),
+                        headers={
+                            caller.HEADER: cct,
+                            server.GRANT_HEADER: grant,
+                            "Content-Type": "application/json",
+                            "X-Curie-Approval": "forged.forged.forged",
+                        },
+                        data=_MCP_CALL,
+                    ) as resp:
+                        status, body = resp.status, await resp.json()
+        assert grant_store.spent == []
+        assert redemptions == [
+            {
+                "grant": grant,
+                "args_sha256": hashlib.sha256(b'{"id":"a"}').hexdigest(),
+            }
+        ]
+        if outcome == "redeemed":
+            assert status == 200
+            (forwarded,) = upstream
+            assert forwarded["X-Curie-Approval"] == _FAKE_ASSERTION
+            assert forwarded["X-Curie-Workload"]
+            assert forwarded[caller.GRANT_VERIFIED_HEADER]
+        else:
+            expected = (
+                (403, "digest_mismatch")
+                if outcome == "digest_mismatch"
+                else (503, "authority_unavailable")
+            )
+            assert (status, body["error"]["data"]["curie_proof"]) == expected
+            assert upstream == []
+
+    asyncio.run(run())
+
+
+def test_proxy_config_refuses_unenforceable_approval_tools(tmp_path: Path) -> None:
+    base = {
+        server.LISTEN_PORT_ENV: "8480",
+        server.UPSTREAM_PORT_ENV: "8000",
+        server.PUBLIC_KEYS_ENV: _CALLER_PUBLIC,
+        server.ADMITS_ENV: '["acme-dev"]',
+        server.CONNECTOR_ENV: "billing",
+        server.GATED_TOOLS_ENV: '["billing/read_item"]',
+    }
+    with pytest.raises(ValueError, match="requires"):
+        server.ProxyConfig.from_env({**base, server.PROOF_APPROVAL_TOOLS_ENV: '["read_item"]'})
+    ca_file, _wrong, _leaf, _leaf_key = _make_tls_bundle(tmp_path)
+    identity_file, _key = _write_proxy_identity(tmp_path)
+    proof_env = {
+        server.PROOF_REQUIRED_ENV: "true",
+        server.PROOF_ISSUER_ENV: _ISSUER,
+        server.PROOF_AUDIENCE_ENV: _AUDIENCE,
+        server.PROOF_EXCHANGE_URL_ENV: "https://localhost:1/v1/connector-proofs/exchange",
+        server.PROOF_CA_FILE_ENV: str(ca_file),
+        server.PROOF_IDENTITY_FILE_ENV: str(identity_file),
+    }
+    with pytest.raises(ValueError, match="no gate covers"):
+        server.ProxyConfig.from_env(
+            {**base, **proof_env, server.PROOF_APPROVAL_TOOLS_ENV: '["write_item"]'}
+        )
+    for bad in ('"read_item"', '["read_item","read_item"]', '[""]', "nope"):
+        with pytest.raises(ValueError, match="JSON list"):
+            server.ProxyConfig.from_env({**base, **proof_env, server.PROOF_APPROVAL_TOOLS_ENV: bad})

@@ -115,9 +115,7 @@ def approved(
         get_settings.cache_clear()
 
 
-def _grant(
-    agent: str, *, tool: str = "write", args: str = _ARGS, exp_in: int = 600
-) -> str:
+def _grant(agent: str, *, tool: str = "write", args: str = _ARGS, exp_in: int = 600) -> str:
     return connector_grant.mint(
         _CALLER_SEED,
         agent=agent,
@@ -236,24 +234,35 @@ def test_redemption_spends_the_registered_grant_once_and_replays_identical_bytes
     assert approval.exp - approval.iat == 60
     assert str(stored.nonce) == approval.jti
     # The identical retry carries the same nonce, so the receiver refuses it.
-    assert _refusal(
-        lambda: verifier.consume_approval(
-            [*headers, ("X-Curie-Approval", token)], workload, "write", _digest(), policy, replay
+    assert (
+        _refusal(
+            lambda: verifier.consume_approval(
+                [*headers, ("X-Curie-Approval", token)],
+                workload,
+                "write",
+                _digest(),
+                policy,
+                replay,
+            )
         )
-    ) == "replay"
+        == "replay"
+    )
     human = Policy(
         frozenset({"slack", "oidc"}), distinct_people=False, required_source_revision=None
     )
-    assert _refusal(
-        lambda: verifier.consume_approval(
-            [*headers, ("X-Curie-Approval", token)],
-            workload,
-            "write",
-            _digest(),
-            human,
-            InMemoryReplayStore(),
+    assert (
+        _refusal(
+            lambda: verifier.consume_approval(
+                [*headers, ("X-Curie-Approval", token)],
+                workload,
+                "write",
+                _digest(),
+                human,
+                InMemoryReplayStore(),
+            )
         )
-    ) == "identity_policy"
+        == "identity_policy"
+    )
 
 
 def test_redemption_refuses_every_other_binding_without_spending(
@@ -266,12 +275,15 @@ def test_redemption_refuses_every_other_binding_without_spending(
     assert _refusal(lambda: _redeem(ctx, grant, args_sha256=_digest(other_args))) == (
         "digest_mismatch"
     )
-    assert _refusal(lambda: _redeem(ctx, _grant(ctx.agent, args=other_args))) == (
-        "digest_mismatch"
+    assert _refusal(lambda: _redeem(ctx, _grant(ctx.agent, args=other_args))) == ("digest_mismatch")
+    assert (
+        _refusal(
+            lambda: _redeem(
+                ctx, _grant(ctx.agent, args=other_args), args_sha256=_digest(other_args)
+            )
+        )
+        == "binding_mismatch"
     )
-    assert _refusal(
-        lambda: _redeem(ctx, _grant(ctx.agent, args=other_args), args_sha256=_digest(other_args))
-    ) == "binding_mismatch"
     assert _refusal(lambda: _redeem(ctx, _grant(ctx.agent))) == "binding_mismatch"
     assert _refusal(lambda: _redeem(ctx, grant, destination=ctx.other)) == "binding_mismatch"
     assert _refusal(lambda: _redeem(ctx, _grant("someone-else"))) == "binding_mismatch"
@@ -298,8 +310,12 @@ def test_registration_replaces_an_unredeemed_grant_and_needs_proof_facts(
     assert _refusal(lambda: _register(ctx, _grant(ctx.agent, exp_in=-1))) == "expired"
     forged = connector_grant.mint(
         base64.b64encode(bytes(range(32, 64))).decode("ascii"),
-        agent=ctx.agent, connector="acme", tool="write", args=_ARGS,
-        exp=int(time.time()) + 600, jti=str(uuid4()),
+        agent=ctx.agent,
+        connector="acme",
+        tool="write",
+        args=_ARGS,
+        exp=int(time.time()) + 600,
+        jti=str(uuid4()),
     )
     assert _refusal(lambda: _register(ctx, forged)) == "bad_signature"
 
@@ -370,7 +386,8 @@ def test_identical_creation_retry_of_a_row_without_proof_facts_is_refused(
     run(lambda factory: flag(factory, True))
     retried = post(case)
     assert (retried.status_code, retried.json()) == (
-        409, {"detail": "approval_provenance_conflict"},
+        409,
+        {"detail": "approval_provenance_conflict"},
     )
 
     async def count(factory: async_sessionmaker[AsyncSession]) -> None:
@@ -383,4 +400,3 @@ def test_identical_creation_retry_of_a_row_without_proof_facts_is_refused(
 
     run(count)
     get_settings.cache_clear()
-
