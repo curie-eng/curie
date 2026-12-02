@@ -132,7 +132,8 @@ def graph_payload() -> dict[str, Any]:
         ("0198", False),
         ("0199", False),
         ("0200", False),
-        ("0201", True),
+        ("0201", False),
+        ("0202", True),
         ("0000", True),
         ("future-expand", True),
     ],
@@ -187,11 +188,12 @@ def test_candidate_window_raises_the_floor_to_0174() -> None:
     Connector decision facts require the 0198 schema.
     Hosted connector registrations require the 0199 schema.
     Connector approval redemptions require the 0200 schema.
-    Source-ticket provenance requires the 0201 schema.
+    Hosted connector peer configuration requires the 0201 schema.
+    Source-ticket provenance requires the 0202 schema.
     """
     window = shared().load_metadata().window
-    assert window.schema_min == "0201"
-    assert window.schema_head == "0201"
+    assert window.schema_min == "0202"
+    assert window.schema_head == "0202"
 
 
 @pytest.mark.parametrize("mutation", ["bounds", "parent", "cycle", "duplicate", "type"])

@@ -159,6 +159,16 @@ class HttpManifestSource:
             ],
         )
 
+    def register_peer_credential(
+        self, *, agent_id: str, connector: str, credential_sha256: str
+    ) -> None:
+        url = f"{self._base}/agents/{agent_id}/connectors/{connector}/peer-credential"
+        with httpx.Client(timeout=self._timeout) as client:
+            response = client.put(
+                url, json={"credential_sha256": credential_sha256}, headers=self._headers
+            )
+        response.raise_for_status()
+
     def register_proxy_public_key(
         self,
         *,

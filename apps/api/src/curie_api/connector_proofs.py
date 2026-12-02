@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import binascii
+import hashlib
 import json
 import math
 import re
@@ -28,6 +29,7 @@ from curie_connector_auth._wire import (
     Principal,
     Profile,
     Scope,
+    Workload,
     b64decode,
     b64encode,
     members,
@@ -61,6 +63,8 @@ _ISSUER_MAX_CHARS = 2048
 _SUBJECT_MAX_CHARS = 256
 _WORKER_TOKEN_PREFIXES = frozenset({"cct", "ccr", "ccu", "ccg"})
 _UPLOAD_CLAIMS = frozenset({"agent", "connector", "exp"})
+PEER_CREDENTIAL_BYTES = 32
+_MAX_WORKLOAD_TOKEN_CHARS = 4096
 
 
 @dataclass(frozen=True, slots=True)
@@ -344,6 +348,75 @@ def verify_upload_token(
     if exp <= now:
         raise ProofRefused("expired")
     return VerifiedCallerToken(agent=agent, exp=exp)
+
+
+def peer_credential_sha256(bearer: str) -> str:
+    """The registered digest of a peer credential presented as unpadded base64url text.
+
+    ADR 0297: the credential is 32 random bytes; the API stores only the
+    SHA-256 of those bytes. Anything else is not a peer credential.
+    """
+    if not isinstance(bearer, str) or not bearer.isascii() or len(bearer) != 43:
+        raise ValueError("malformed peer credential")
+    raw = b64decode(bearer, size=PEER_CREDENTIAL_BYTES)
+    return hashlib.sha256(raw).hexdigest()
+
+
+def verify_parent_workload(
+    signer: ConnectorProofSigner, token: str, *, audience: str, now: int
+) -> Workload:
+    """Verify a workload token this installation signed and addressed to ``audience``.
+
+    ADR 0297 peer exchange: the calling connector presents the agent workload
+    token its own proxy forwarded. The token must be a genuine, unexpired
+    workload token from this signer's workload keyset (retiring keys
+    included), issued by this installation to exactly ``audience``. Its subject
+    and actor are returned for the caller to judge; this function does not
+    decide whether a peer token may be exchanged again.
+    """
+    if not isinstance(token, str) or not token or len(token) > _MAX_WORKLOAD_TOKEN_CHARS:
+        raise ProofRefused("malformed")
+    if not token.isascii() or "," in token:
+        raise ProofRefused("malformed")
+    try:
+        header64, payload64, signature64 = token.split(".")
+        header = members(decode_object(b64decode(header64)), {"alg", "typ", "kid"})
+        if header["alg"] != "EdDSA" or not isinstance(header["typ"], str):
+            raise ValueError("invalid protected header")
+        kid = text(header["kid"])
+        b64decode(kid, size=32)
+        if header["typ"] != TYPES["workload"]:
+            raise ProofRefused("wrong_type")
+        payload_raw = b64decode(payload64)
+        signature = b64decode(signature64, size=64)
+    except (ValueError, RecursionError):
+        raise ProofRefused("malformed") from None
+    keys = {
+        key["kid"]: Ed25519PublicKey.from_public_bytes(b64decode(key["x"], size=32))
+        for key in signer.jwks("workload")["keys"]
+    }
+    key = keys.get(kid)
+    if key is None:
+        raise ProofRefused("unknown_key")
+    try:
+        key.verify(signature, f"{header64}.{payload64}".encode("ascii"))
+    except InvalidSignature:
+        raise ProofRefused("bad_signature") from None
+    try:
+        proof = parse_workload(decode_object(payload_raw))
+    except (ValueError, RecursionError):
+        raise ProofRefused("malformed") from None
+    if not 0 < proof.exp - proof.iat <= MAX_LIFETIME["workload"]:
+        raise ProofRefused("bad_lifetime")
+    if proof.iat > now:
+        raise ProofRefused("future_iat")
+    if now >= proof.exp:
+        raise ProofRefused("expired")
+    if proof.aud != audience:
+        raise ProofRefused("wrong_audience")
+    if proof.iss != signer.issuer or urn(proof.aud, "connector") != proof.tenant_id:
+        raise ProofRefused("binding_mismatch")
+    return proof
 
 
 def _read_keyset(path: Path) -> _KeySet:

@@ -130,6 +130,8 @@ fn sample_proxy_identity(
         labels: BTreeMap::new(),
         key_generation: 1,
         registered_public_key: registered_public_key.map(str::to_string),
+        peer_credential_secret_name: None,
+        registered_peer_credential_sha256: None,
     }
 }
 
@@ -277,6 +279,82 @@ exit 64
         text.contains("worker.connectorReconciler.enabled=true"),
         "{text}"
     );
+}
+
+#[tokio::test]
+async fn peer_caller_refuses_when_its_peer_credential_is_missing_and_reconciler_off() {
+    let _lock = crate::support::ENV_LOCK.lock().await;
+    let bin = tempfile::tempdir().expect("bin");
+    test_executable::install_in(
+        bin.path(),
+        "kubectl",
+        r#"#!/bin/sh
+case " $* " in
+  *" config view "*)
+    printf '%s\n' '{"clusters":[{"cluster":{"server":"https://cluster-a.example.com","certificate-authority-data":"Y2EtYQ=="}}]}'
+    exit 0
+    ;;
+  *" get secret curie-acme-bot-mcp-billing-peer-credential "*)
+    printf '%s\n' 'Error from server (NotFound): secrets "curie-acme-bot-mcp-billing-peer-credential" not found' >&2
+    exit 1
+    ;;
+  *" get secret "*)
+    printf '%s\n' '{"metadata":{"name":"curie-acme-bot-mcp-billing-proxy-identity"},"data":{"identity.json":"e30="}}'
+    exit 0
+    ;;
+  *" get deployment -l app.kubernetes.io/instance=curie,app.kubernetes.io/component=worker "*)
+    printf '%s\n' '{"items":[{"metadata":{"name":"curie-worker"},"spec":{"replicas":1,"template":{"spec":{"containers":[{"name":"worker","env":[]}]}}}}]}'
+    exit 0
+    ;;
+  *" apply -f - "*)
+    printf 'kubectl apply must not run without the peer credential\n' >&2
+    exit 99
+    ;;
+esac
+printf 'unexpected kubectl invocation: %s\n' "$*" >&2
+exit 64
+"#,
+    );
+    let previous = prepend_path(bin.path());
+    let result = async {
+        let target = bind_current_cluster("curie", "curie")
+            .await
+            .expect("bind cluster");
+        let (manifests, mcp) = billing_manifests_and_mcp();
+        let mut identity =
+            sample_proxy_identity(Some("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"));
+        identity.peer_credential_secret_name =
+            Some("curie-acme-bot-mcp-billing-peer-credential".into());
+        let prepared = prepare(
+            &manifests,
+            &mcp,
+            "",
+            &[],
+            &target.scope,
+            "acme-bot",
+            &BTreeMap::new(),
+        )
+        .expect("prepare")
+        .with_proxy_identities(&[identity])
+        .bind_target(target)
+        .expect("bind");
+        sync(prepared).await
+    }
+    .await;
+    restore_path(previous);
+
+    let err = result.expect_err("deploy must refuse a peer caller without its credential");
+    let text = format!("{err:#}");
+    assert!(
+        text.contains("curie-acme-bot-mcp-billing-peer-credential"),
+        "{text}"
+    );
+    assert!(
+        !text.contains("billing (Secret curie-acme-bot-mcp-billing-proxy-identity)"),
+        "{text}"
+    );
+    let (class, _) = classify(&err);
+    assert_eq!(class, ExitClass::Usage);
 }
 
 #[tokio::test]

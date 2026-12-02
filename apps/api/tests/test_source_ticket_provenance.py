@@ -608,16 +608,16 @@ def test_a_route_holding_both_registrations_refuses_creation(
     assert rows(request["approval"]["dedupe_key"]) == []
 
 
-def _downgrade_0201() -> None:
-    """Run revision 0201's downgrade in a transaction that is always rolled back."""
+def _downgrade_0202() -> None:
+    """Run revision 0202's downgrade in a transaction that is always rolled back."""
     from alembic.operations import Operations
     from alembic.runtime.migration import MigrationContext
     from curie_api.config import get_settings
     from sqlalchemy.engine import Connection
     from sqlalchemy.ext.asyncio import create_async_engine
 
-    path = next((ALEMBIC_DIR / "versions").glob("0201_*.py"))
-    spec = importlib.util.spec_from_file_location("revision_0201", path)
+    path = next((ALEMBIC_DIR / "versions").glob("0202_*.py"))
+    spec = importlib.util.spec_from_file_location("revision_0202", path)
     assert spec is not None and spec.loader is not None
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
@@ -647,10 +647,10 @@ def test_the_downgrade_refuses_while_source_provenance_exists(
     case = selection_case
     register_source(case)
     with pytest.raises(RuntimeError, match="0 approval.*1 agent"):
-        _downgrade_0201()
+        _downgrade_0202()
     row = created(case)
-    with pytest.raises(RuntimeError, match="refusing to downgrade below revision 0201"):
-        _downgrade_0201()
+    with pytest.raises(RuntimeError, match="refusing to downgrade below revision 0202"):
+        _downgrade_0202()
     assert approval_row(row["id"])["source_provenance"]["source_revision"] == REVISION
 
 

@@ -507,6 +507,10 @@ _NON_BOOT_ALLOWLIST: frozenset[str] = frozenset(
         # ADR 0297 run 4: the tools whose calls redeem an approval assertion,
         # read by the same caller-proxy sidecar (never a sandbox).
         "CURIE_CALLER_PROXY_PROOF_APPROVAL_TOOLS",
+        # ADR 0297 run 6: the peer connectors admitted to call this connector and
+        # the agents they may act for, read by the same caller-proxy sidecar.
+        "CURIE_CALLER_PROXY_PEER_CALLERS",
+        "CURIE_CALLER_PROXY_PEER_ADMITS",
         # ADR 0297 workload proof verifier config, written by curie_connector_proxy.hosting
         # onto the hosted connector server subprocess inside the connector pod (never a sandbox).
         "CURIE_CONNECTOR_PROOF_REQUIRED",

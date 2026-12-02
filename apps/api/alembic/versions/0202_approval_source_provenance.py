@@ -8,8 +8,8 @@ route lock also learns ``source_ticket_signer``: its owning route records the
 registered tool only as an ordinary row carrying that signer's provenance, and
 no other route records that tool.
 
-Revision ID: 0201
-Revises: 0200
+Revision ID: 0202
+Revises: 0201
 """
 
 from collections.abc import Sequence
@@ -17,8 +17,8 @@ from collections.abc import Sequence
 import sqlalchemy as sa
 from alembic import op
 
-revision: str = "0201"
-down_revision: str = "0200"
+revision: str = "0202"
+down_revision: str = "0201"
 branch_labels: str | Sequence[str] | None = None
 depends_on: str | Sequence[str] | None = None
 
@@ -254,7 +254,7 @@ def downgrade() -> None:
     ).scalar_one()
     if flagged or registered:
         raise RuntimeError(
-            f"refusing to downgrade below revision 0201: {flagged} approval(s) with source "
+            f"refusing to downgrade below revision 0202: {flagged} approval(s) with source "
             f"provenance and {registered} agent(s) with a source_ticket_signer registration "
             "exist. The downgrade would drop each row's snapshotted revision and spent "
             "ticket nonce, so a flagged row could be approved without its acknowledgement "

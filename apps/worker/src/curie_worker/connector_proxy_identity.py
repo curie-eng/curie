@@ -11,6 +11,7 @@ import base64
 import binascii
 import hashlib
 import json
+import secrets
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -24,7 +25,12 @@ from cryptography.hazmat.primitives.serialization import (
     PrivateFormat,
     load_pem_private_key,
 )
-from plugin_format.connector_render import PROXY_KEY_GENERATION_ANNOTATION
+from plugin_format.connector_render import (
+    CONNECTOR_PEER_CREDENTIAL_KEY,
+    PROXY_KEY_GENERATION_ANNOTATION,
+)
+
+PEER_CREDENTIAL_BYTES = 32
 
 
 @dataclass(frozen=True, slots=True)
@@ -41,6 +47,10 @@ class ProxyIdentitySpec:
     labels: dict[str, str] = field(default_factory=dict)
     key_generation: int = 1
     registered_public_key: str | None = None
+    # ADR 0297 hosted peer calls: the Secret holding this connector's opaque
+    # peer-exchange credential, and the SHA-256 the API has registered for it.
+    peer_credential_secret_name: str | None = None
+    registered_peer_credential_sha256: str | None = None
 
     @classmethod
     def from_api(cls, raw: dict[str, Any]) -> ProxyIdentitySpec:
@@ -57,6 +67,16 @@ class ProxyIdentitySpec:
             registered_public_key=(
                 str(raw["registered_public_key"])
                 if raw.get("registered_public_key") is not None
+                else None
+            ),
+            peer_credential_secret_name=(
+                str(raw["peer_credential_secret_name"])
+                if raw.get("peer_credential_secret_name") is not None
+                else None
+            ),
+            registered_peer_credential_sha256=(
+                str(raw["registered_peer_credential_sha256"])
+                if raw.get("registered_peer_credential_sha256") is not None
                 else None
             ),
         )
@@ -161,3 +181,50 @@ def extract_live_public_key(secret_obj: dict[str, Any], spec: ProxyIdentitySpec)
     if doc["kid"] != expected_kid:
         return None
     return pub_b64
+
+
+def generate_peer_credential(spec: ProxyIdentitySpec) -> tuple[dict[str, Any], str]:
+    """Generate a fresh 32-byte peer credential: ``(k8s_secret, sha256_hex)``.
+
+    ADR 0297 hosted peer calls: the Secret carries the unpadded base64url text
+    the implementation presents as its bearer; only the SHA-256 of the raw
+    bytes is registered with the API.
+    """
+
+    assert spec.peer_credential_secret_name is not None
+    raw = secrets.token_bytes(PEER_CREDENTIAL_BYTES)
+    secret = {
+        "apiVersion": "v1",
+        "kind": "Secret",
+        "type": "Opaque",
+        "metadata": {"name": spec.peer_credential_secret_name, "labels": dict(spec.labels)},
+        "stringData": {CONNECTOR_PEER_CREDENTIAL_KEY: _b64url_encode(raw)},
+    }
+    return secret, hashlib.sha256(raw).hexdigest()
+
+
+def extract_live_peer_credential_sha256(secret_obj: dict[str, Any]) -> str | None:
+    """The SHA-256 of a live peer credential Secret's bytes, or None when unusable."""
+
+    text: str | None = None
+    data = secret_obj.get("data")
+    if isinstance(data, dict) and isinstance(data.get(CONNECTOR_PEER_CREDENTIAL_KEY), str):
+        try:
+            text = base64.b64decode(data[CONNECTOR_PEER_CREDENTIAL_KEY]).decode("ascii")
+        except (binascii.Error, UnicodeDecodeError, ValueError):
+            return None
+    else:
+        string_data = secret_obj.get("stringData")
+        if isinstance(string_data, dict) and isinstance(
+            string_data.get(CONNECTOR_PEER_CREDENTIAL_KEY), str
+        ):
+            text = string_data[CONNECTOR_PEER_CREDENTIAL_KEY]
+    if text is None or len(text) != 43:
+        return None
+    try:
+        raw = base64.urlsafe_b64decode(text + "=")
+    except (binascii.Error, ValueError):
+        return None
+    if len(raw) != PEER_CREDENTIAL_BYTES or _b64url_encode(raw) != text:
+        return None
+    return hashlib.sha256(raw).hexdigest()

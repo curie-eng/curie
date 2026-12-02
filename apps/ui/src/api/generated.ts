@@ -612,6 +612,29 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/agents/{agent_id}/connectors/{connector}/peer-credential": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        /**
+         * Register Agent Connector Peer Credential
+         * @description Register ONLY the SHA-256 of a locally generated peer-exchange credential.
+         *
+         *     ADR 0297 hosted peer calls: the credential bytes stay in the connector's
+         *     Secret; a new digest replaces the old one and revokes the old credential.
+         */
+        put: operations["register_agent_connector_peer_credential_agents__agent_id__connectors__connector__peer_credential_put"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/agents/{agent_id}/connectors/{connector}/proxy-key": {
         parameters: {
             query?: never;
@@ -3673,6 +3696,32 @@ export interface paths {
          * @description Exchange a verified ``cct`` (MCP) or ``ccu`` (upload) for a ``curie-workload+jwt``.
          */
         post: operations["exchange_workload_proof_v1_connector_proofs_exchange_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/connector-proofs/peer-exchange": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Exchange Peer Workload Proof
+         * @description Exchange an agent workload token received by A for one addressed to peer B.
+         *
+         *     A authenticates with its peer credential and presents, in
+         *     ``X-Curie-Workload``, the unexpired direct agent token its own proxy
+         *     forwarded to it. The minted token's ``sub`` is A's connector URN, its
+         *     ``act.sub`` is the originating agent, and its expiry is capped by the
+         *     parent. A peer token is never exchanged again (no second hop).
+         */
+        post: operations["exchange_peer_workload_proof_v1_connector_proofs_peer_exchange_post"];
         delete?: never;
         options?: never;
         head?: never;
@@ -8555,6 +8604,14 @@ export interface components {
             version_id: string;
         };
         /**
+         * ConnectorPeerCredentialRegister
+         * @description Register ONLY the SHA-256 of a connector's locally generated peer credential.
+         */
+        ConnectorPeerCredentialRegister: {
+            /** Credential Sha256 */
+            credential_sha256: string;
+        };
+        /**
          * ConnectorProxyIdentitySpec
          * @description Public metadata an applier uses to generate a per-connector proxy keypair.
          *
@@ -8577,6 +8634,10 @@ export interface components {
             labels?: {
                 [key: string]: string;
             };
+            /** Peer Credential Secret Name */
+            peer_credential_secret_name?: string | null;
+            /** Registered Peer Credential Sha256 */
+            registered_peer_credential_sha256?: string | null;
             /** Registered Public Key */
             registered_public_key?: string | null;
             /**
@@ -10376,6 +10437,10 @@ export interface components {
         HostedConnectorProofUpdate: {
             /** Admitted Agents */
             admitted_agents?: string[] | null;
+            /** Peer Callers */
+            peer_callers?: components["schemas"]["PeerCallerRef"][] | null;
+            /** Peer Upload Url */
+            peer_upload_url?: string | null;
             /** Proof Required */
             proof_required: boolean;
             /** Proxy Public Key */
@@ -10406,6 +10471,11 @@ export interface components {
             created_at: string;
             /** Effective Proof Required */
             effective_proof_required: boolean;
+            /**
+             * Has Peer Credential
+             * @default false
+             */
+            has_peer_credential?: boolean;
             /** Has Proxy Public Key */
             has_proxy_public_key: boolean;
             /**
@@ -10413,6 +10483,12 @@ export interface components {
              * Format: uuid
              */
             id: string;
+            /** Peer Callers */
+            peer_callers?: string[] | null;
+            /** Peer Mcp Url */
+            peer_mcp_url?: string | null;
+            /** Peer Upload Url */
+            peer_upload_url?: string | null;
             /** Proof Required */
             proof_required: boolean;
             /** Proxy Key Generation */
@@ -11113,6 +11189,28 @@ export interface components {
             files: components["schemas"]["FileDescriptor"][];
             /** Next Cursor */
             next_cursor: string | null;
+        };
+        /**
+         * PeerCallerRef
+         * @description One hosted connector, by its agent and connector names, in the same tenant.
+         */
+        PeerCallerRef: {
+            /** Agent */
+            agent: string;
+            /** Connector */
+            connector: string;
+        };
+        /**
+         * PeerExchangeRequest
+         * @description A calling connector asks for a workload token addressed to a peer (ADR 0297).
+         */
+        PeerExchangeRequest: {
+            /** Aud */
+            aud: string;
+            /** Body Sha256 */
+            body_sha256?: string | null;
+            /** Scope */
+            scope: string;
         };
         /**
          * PersonalContextEnrollmentOut
@@ -15969,6 +16067,44 @@ export interface operations {
         requestBody: {
             content: {
                 "application/json": components["schemas"]["HostedConnectorProofUpdate"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HostedConnectorRegistrationOut"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    register_agent_connector_peer_credential_agents__agent_id__connectors__connector__peer_credential_put: {
+        parameters: {
+            query?: never;
+            header?: {
+                "x-api-key"?: string | null;
+            };
+            path: {
+                agent_id: string;
+                connector: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ConnectorPeerCredentialRegister"];
             };
         };
         responses: {
@@ -23021,6 +23157,39 @@ export interface operations {
         requestBody: {
             content: {
                 "application/json": components["schemas"]["WorkloadExchangeRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["WorkloadExchangeResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    exchange_peer_workload_proof_v1_connector_proofs_peer_exchange_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["PeerExchangeRequest"];
             };
         };
         responses: {

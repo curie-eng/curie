@@ -646,9 +646,9 @@ Roll the channel gateway (the dispatcher image) before or together with the work
 gateway refuses a card that carries a source revision, so a newer worker paired with it
 cannot post the card.
 
-Migration 0201 is an expand. The database refuses an approved flagged row without the
+Migration 0202 is an expand. The database refuses an approved flagged row without the
 matching acknowledgement and turning the requester identity flag off while a signer is
-registered, so an older API fails closed. Downgrading below 0201 is refused while any
+registered, so an older API fails closed. Downgrading below 0202 is refused while any
 flagged approval or signer registration exists; roll the application forward instead.
 
 ## Delivering the card to the selected approver's DM (ADR 0272)
