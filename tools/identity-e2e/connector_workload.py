@@ -477,10 +477,11 @@ def _env_value(container: dict[str, Any], name: str) -> str:
     raise AssertionError(f"rendered container has no {name}")
 
 
-def _mount_path(container: dict[str, Any], volume: str) -> str:
+def _mount_as(container: dict[str, Any], volume: str, name: str) -> dict[str, Any]:
+    """The container's mount of ``volume`` (path and subPath kept) under ``name``."""
     for mount in container.get("volumeMounts", []):
         if mount["name"] == volume:
-            return str(mount["mountPath"])
+            return {**mount, "name": name, "readOnly": True}
     raise AssertionError(f"rendered container does not mount {volume}")
 
 
@@ -862,8 +863,8 @@ class Scenario:
         containers = {c["name"]: c for c in pod_spec["containers"]}
         proxy, receiver = containers["caller-proxy"], containers["server"]
         volumes = {v["name"]: v for v in pod_spec["volumes"]}
-        ca_dir = _mount_path(proxy, "connector-proof-ca")
-        identity_dir = _mount_path(proxy, "connector-proxy-identity")
+        ca_mount = _mount_as(proxy, "connector-proof-ca", "proof-ca")
+        identity_mount = _mount_as(proxy, "connector-proxy-identity", "identity")
         ca_file = _env_value(proxy, "CURIE_CALLER_PROXY_PROOF_CA_FILE")
         identity_file = _env_value(proxy, "CURIE_CALLER_PROXY_PROOF_IDENTITY_FILE")
         password = uuid4().hex
@@ -967,6 +968,13 @@ class Scenario:
                         "image": fixture_image,
                         "imagePullPolicy": "Never",
                         "command": ["python3", "-m", "curie_connector_proxy.hosting"],
+                        # The host opens its listeners only after the
+                        # implementation is up, so Ready means both run.
+                        "readinessProbe": {
+                            "tcpSocket": {"port": 8081},
+                            "periodSeconds": 2,
+                            "failureThreshold": 90,
+                        },
                         # Static hosting with proof starts as root only to run the
                         # implementation and the proxy as two separate users.
                         "securityContext": {
@@ -994,8 +1002,8 @@ class Scenario:
                         "volumeMounts": [
                             {"name": "serve", "mountPath": "/config/serve", "readOnly": True},
                             {"name": "valkey", "mountPath": "/config/valkey", "readOnly": True},
-                            {"name": "proof-ca", "mountPath": ca_dir, "readOnly": True},
-                            {"name": "identity", "mountPath": identity_dir, "readOnly": True},
+                            ca_mount,
+                            identity_mount,
                         ],
                     }
                 ],
@@ -1073,8 +1081,7 @@ class Scenario:
             ], processes
 
         body = (
-            b"--acme\r\nContent-Disposition: form-data; name=file\r\n\r\n"
-            b"id,amount\r\n--acme--\r\n"
+            b"--acme\r\nContent-Disposition: form-data; name=file\r\n\r\nid,amount\r\n--acme--\r\n"
         )
         digest = hashlib.sha256(body).hexdigest()
         ccu = self.mint_ccu(ALPHA_AGENT)
