@@ -224,6 +224,9 @@ pub struct ConnectorProxyIdentitySpec {
     /// peer-exchange credential, which the in-cluster reconciler writes.
     #[serde(default)]
     pub peer_credential_secret_name: Option<String>,
+    /// The SHA-256 the API holds for that credential, once registered.
+    #[serde(default)]
+    pub registered_peer_credential_sha256: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize, Default)]

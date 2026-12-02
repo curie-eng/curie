@@ -1420,6 +1420,9 @@ async def read_version_connectors(
     # ADR 0297 run 4: a route's proof_required_tools need connector-level proof.
     approval_tools = approval_proof_tools(agent.approval_routes)
 
+    # Every proof-required connector's peer MCP URL is recorded before any peer
+    # facts are read, so a caller sees a same-agent target on the first render.
+    proof_rows: list[tuple[str, HostedConnectorRegistration, list[str]]] = []
     for name, spec in sorted(declared.connectors.items()):
         if not spec.is_hosted:
             if (name in existing_regs and existing_regs[name].proof_required) or (
@@ -1448,6 +1451,7 @@ async def read_version_connectors(
             await crud_hosted_connectors.sync_registration_render_state(
                 session, row, admitted_agents=admitted, peer_mcp_url=None
             )
+            await crud_hosted_connectors.revoke_peer_credential(session, row)
             continue
         if proxy is None:
             raise HTTPException(
@@ -1480,7 +1484,6 @@ async def read_version_connectors(
                     f"workload proof authority is not ready to render connector {name!r}: {exc}",
                 ) from exc
             signer_cache = (issuer, jwks_origin, ca_cm, ca_key)
-        issuer, jwks_origin, ca_cm, ca_key = signer_cache
         peer_mcp_url = (
             f"http://{connector_render.service_dns(release, agent_name, name, namespace)}"
             f":{spec.port}/mcp"
@@ -1488,6 +1491,11 @@ async def read_version_connectors(
         await crud_hosted_connectors.sync_registration_render_state(
             session, row, admitted_agents=admitted, peer_mcp_url=peer_mcp_url
         )
+        proof_rows.append((name, row, admitted))
+
+    for name, row, admitted in proof_rows:
+        assert signer_cache is not None
+        issuer, jwks_origin, ca_cm, ca_key = signer_cache
         aud = connector_audience(row.tenant_id, row.id)
         secret_name = connector_render.proxy_identity_secret_name(release, agent_name, name)
         peer_targets, peer_callers, peer_admits = await _peer_render_facts(
@@ -1498,6 +1506,8 @@ async def read_version_connectors(
             if peer_targets
             else None
         )
+        if peer_secret is None:
+            row = await crud_hosted_connectors.revoke_peer_credential(session, row)
         proofs[name] = ConnectorProof(
             issuer=issuer,
             audience=aud,

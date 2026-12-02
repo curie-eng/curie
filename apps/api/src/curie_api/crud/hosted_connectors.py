@@ -198,6 +198,17 @@ async def sync_registration_render_state(
     return row
 
 
+async def revoke_peer_credential(
+    session: AsyncSession, row: HostedConnectorRegistration
+) -> HostedConnectorRegistration:
+    """Forget a connector's peer credential digest once it renders no peer credential."""
+    if row.peer_credential_sha256 is not None:
+        row.peer_credential_sha256 = None
+        await session.commit()
+        await session.refresh(row)
+    return row
+
+
 async def resolve_proof_destination_audience(
     session: AsyncSession, *, tenant_id: uuid.UUID, agent_id: uuid.UUID, connector: str
 ) -> str:

@@ -303,7 +303,12 @@ class HostConfig(_Model):
             else None
         )
         peer = (
-            peer_from_lists(proof_config, callers=self.peer_callers, admits=self.peer_admits)
+            peer_from_lists(
+                proof_config,
+                callers=self.peer_callers,
+                admits=self.peer_admits,
+                jwks_origin=self.proof.jwks_origin if self.proof is not None else None,
+            )
             if proof_config is not None and self.peer_callers
             else None
         )

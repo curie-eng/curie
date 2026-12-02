@@ -79,6 +79,8 @@ PROOF_APPROVAL_TOOLS_ENV = "CURIE_CALLER_PROXY_PROOF_APPROVAL_TOOLS"
 # connector as a peer, and the agent URNs a peer token's originating agent must be.
 PEER_CALLERS_ENV = "CURIE_CALLER_PROXY_PEER_CALLERS"
 PEER_ADMITS_ENV = "CURIE_CALLER_PROXY_PEER_ADMITS"
+# The only address a peer reaches on the main listener (ADR 0297 peer MCP URL).
+PEER_MCP_PATH = "/mcp"
 _PROOF_ENV_NAMES = (
     PROOF_ISSUER_ENV,
     PROOF_AUDIENCE_ENV,
@@ -381,7 +383,11 @@ def _urns(items: object, name: str, kind: str, tenant: str) -> frozenset[str]:
 
 
 def peer_from_lists(
-    proof_config: proof.ProofProxyConfig, *, callers: object, admits: object
+    proof_config: proof.ProofProxyConfig,
+    *,
+    callers: object,
+    admits: object,
+    jwks_origin: str | None = None,
 ) -> PeerConfig:
     """Validate peer caller connector URNs and admitted agent URNs for this connector."""
 
@@ -390,18 +396,26 @@ def peer_from_lists(
         proof_config,
         callers=_urns(callers, "peer_callers", "connector", tenant),
         admits=_urns(admits, "peer_admits", "agent", tenant),
+        jwks_origin=jwks_origin,
     )
 
 
 def peer_config(
-    proof_config: proof.ProofProxyConfig, *, callers: frozenset[str], admits: frozenset[str]
+    proof_config: proof.ProofProxyConfig,
+    *,
+    callers: frozenset[str],
+    admits: frozenset[str],
+    jwks_origin: str | None = None,
 ) -> PeerConfig:
-    """A peer verifier pinned to this connector's issuer, audience and API origin and CA."""
+    """A peer verifier pinned to this connector's issuer, audience, key origin and CA.
+
+    The key origin is the configured JWKS origin when there is one (a static
+    host names it separately), otherwise the origin of the exchange URL.
+    """
 
     if proof_config.audience in callers:
         raise ValueError("a connector cannot be its own peer caller")
-    exchange = urlsplit(proof_config.exchange_url)
-    origin = f"https://{exchange.netloc}"
+    origin = jwks_origin or f"https://{urlsplit(proof_config.exchange_url).netloc}"
     verifier = Verifier(
         proof_config.issuer,
         proof_config.audience,
@@ -1449,9 +1463,13 @@ async def _peer_decide_and_forward(
         ) == _spelling(config.upload_path)
         if route is not None or _shadows_route(request) or upload:
             return _peer_refused(request, "binding_mismatch")
+        # The peer MCP address is exactly ``/mcp``; nothing else on the server is a peer's.
+        if request.rel_url.raw_path != PEER_MCP_PATH:
+            return _peer_refused(request, "binding_mismatch")
         if _mcp_transport_refusal(request, forwarded) is not None:
             return _peer_refused(request, "malformed")
-        if request.method == "POST" and request.body_exists:
+        # Every peer POST is read and inspected; one without a JSON-RPC body is malformed.
+        if request.method == "POST":
             if _declared_too_large(request, _MAX_BODY_BYTES):
                 return _too_large(request, None, None)
             try:

@@ -11,6 +11,7 @@ from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 from uuid import UUID, uuid4
 
 import aiohttp
@@ -272,6 +273,54 @@ def test_peer_call_with_a_foreign_signature_or_on_a_route_is_refused(tmp_path: P
     asyncio.run(run())
 
 
+async def _send(
+    proxy: TestServer, method: str, path: str, headers: dict[str, str], body: bytes | None
+) -> tuple[int, Any]:
+    async with aiohttp.ClientSession(skip_auto_headers=("Content-Type",)) as client:
+        async with client.request(method, proxy.make_url(path), headers=headers, data=body) as resp:
+            text = await resp.text()
+            try:
+                return resp.status, json.loads(text)
+            except ValueError:
+                return resp.status, text
+
+
+@pytest.mark.parametrize(
+    ("method", "path", "body", "code"),
+    [
+        ("GET", "/admin", None, "binding_mismatch"),
+        ("POST", "/metrics", b"", "binding_mismatch"),
+        ("POST", "/mcp/", None, "binding_mismatch"),
+        ("POST", "/MCP", None, "binding_mismatch"),
+        ("DELETE", "/mcp/../reload", None, "binding_mismatch"),
+        ("POST", "/mcp", None, "malformed"),
+        ("POST", "/mcp", b"", "malformed"),
+    ],
+)
+def test_peer_reaches_only_a_json_rpc_post_or_session_call_on_mcp(
+    tmp_path: Path, method: str, path: str, body: bytes | None, code: str
+) -> None:
+    async def run() -> None:
+        signer = _Signer()
+        async with _peer_proxy(tmp_path, signer) as (proxy, upstream, _spends):
+            headers = {"X-Curie-Workload": signer.token()}
+            if method == "POST":
+                headers["Content-Type"] = "application/json"
+            status, payload = await _send(proxy, method, path, headers, body)
+            assert status == 403, payload
+            assert _code(payload) == code
+            assert upstream.seen == []
+
+            # The MCP session calls on /mcp itself still reach the server.
+            status, payload = await _send(
+                proxy, "GET", "/mcp", {"X-Curie-Workload": signer.token()}, None
+            )
+            assert status == 200, payload
+            assert [seen["path"] for seen in upstream.seen] == ["/mcp"]
+
+    asyncio.run(run())
+
+
 def test_peer_token_without_peer_configuration_or_in_underscore_spelling_is_no_peer_call(
     tmp_path: Path,
 ) -> None:
@@ -382,6 +431,38 @@ def test_static_host_peer_config_reaches_both_listeners_only_with_upload_proof(
     del no_proof["proof"]
     with pytest.raises(ValueError, match="require proof_required"):
         hosting.HostConfig.model_validate(no_proof)
+
+
+def test_static_host_peer_keys_come_from_its_jwks_origin(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _make_tls_bundle(tmp_path)
+    _write_proxy_identity(tmp_path)
+    origins: list[str] = []
+    real = server.OnlineKeys
+
+    def recording(origin: str, ca_pem: bytes) -> Any:
+        origins.append(origin)
+        return real(origin, ca_pem)
+
+    monkeypatch.setattr(server, "OnlineKeys", recording)
+    document = _host_document(tmp_path, upload_proof=True)
+    document["proof"]["jwks_origin"] = "https://keys.localhost:9443"
+    hosting.HostConfig.model_validate(document).proxy_configs({hosting.PASSWORD_ENV: "pw"})
+    assert origins and set(origins) == {"https://keys.localhost:9443"}
+
+    origins.clear()
+    server.ProxyConfig.from_env(
+        _env(
+            tmp_path,
+            9000,
+            **{
+                server.PEER_CALLERS_ENV: json.dumps([_PEER_AUD]),
+                server.PEER_ADMITS_ENV: json.dumps([_AGENT_SUB]),
+            },
+        )
+    )
+    assert origins == [f"https://{urlsplit(_CLOSED_EXCHANGE).netloc}"]
 
 
 def test_peer_upload_is_bound_to_the_spooled_body(tmp_path: Path) -> None:

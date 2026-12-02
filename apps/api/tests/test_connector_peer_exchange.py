@@ -188,6 +188,11 @@ def test_peer_render_mounts_the_credential_and_admits_the_caller(
     assert identities["relay"]["peer_credential_secret_name"] == f"{relay_obj}-peer-credential"
     assert identities["relay"]["registered_peer_credential_sha256"] is None
 
+    # The first render also gives ledger, which sorts before its target relay, its target.
+    ledger_env = _container_env(manifests, ledger_obj, "server")
+    assert set(json.loads(ledger_env["CURIE_CONNECTOR_PEER_TARGETS"])) == {"acme-dev/relay"}
+    assert identities["ledger"]["peer_credential_secret_name"] == f"{ledger_obj}-peer-credential"
+
     # A second render reports the registered digest, so the reconciler keeps the Secret.
     again = _render(client, auth_headers, peers["agent"]["id"], peers["ver"])
     again_ids = {p["connector"]: p for p in again["proxy_identities"]}
@@ -436,3 +441,39 @@ def test_peer_caller_configuration_is_validated(
     assert cleared.status_code == 200
     assert cleared.json()["peer_upload_url"] is None
     assert cleared.json()["peer_callers"] == [peers["relay"]["audience"]]
+
+
+def test_a_connector_that_loses_its_peer_targets_loses_its_credential(
+    client: TestClient, auth_headers: dict[str, str], peers: dict[str, Any]
+) -> None:
+    agent_id = peers["agent"]["id"]
+    parent_token = _parent(peers, audience=peers["relay"]["audience"])
+    body = {"aud": peers["ledger"]["audience"], "scope": "mcp"}
+    assert _exchange(client, peers["relay_bearer"], parent_token, body).status_code == 200
+
+    # Ledger stops admitting relay: relay renders no peer credential, and the API
+    # forgets its digest, so the old credential is unknown even if ledger re-admits it.
+    dropped = client.put(
+        f"/agents/{agent_id}/connectors/ledger",
+        json={"proof_required": True, "peer_callers": []},
+        headers=auth_headers,
+    )
+    assert dropped.status_code == 200, dropped.text
+    rendered = _render(client, auth_headers, agent_id, peers["ver"])
+    identities = {p["connector"]: p for p in rendered["proxy_identities"]}
+    assert identities["relay"]["peer_credential_secret_name"] is None
+    listed = client.get(f"/agents/{agent_id}/connectors", headers=auth_headers)
+    rows = {row["connector"]: row for row in listed.json()}
+    assert rows["relay"]["has_peer_credential"] is False
+    readmitted = client.put(
+        f"/agents/{agent_id}/connectors/ledger",
+        json={
+            "proof_required": True,
+            "peer_callers": [{"agent": "acme-dev", "connector": "relay"}],
+        },
+        headers=auth_headers,
+    )
+    assert readmitted.status_code == 200, readmitted.text
+    refused = _exchange(client, peers["relay_bearer"], parent_token, body)
+    assert refused.status_code == 401, refused.text
+    assert refused.json() == {"detail": "invalid_peer_credential"}

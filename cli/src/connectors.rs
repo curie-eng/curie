@@ -2162,6 +2162,7 @@ mod tests {
             key_generation: 1,
             registered_public_key: None,
             peer_credential_secret_name: None,
+            registered_peer_credential_sha256: None,
         };
         let prepared = prepare(
             &[],
@@ -2192,6 +2193,7 @@ mod tests {
             secret_name: "curie-acme-bot-mcp-billing-proxy-identity".into(),
             key_generation: 1,
             peer_credential_secret_name: Some("curie-acme-bot-mcp-billing-peer-credential".into()),
+            registered_peer_credential_sha256: None,
             ..Default::default()
         };
         let prepared = prepare(
@@ -2979,6 +2981,16 @@ pub async fn verify_proxy_identities_ready(
                 proxy_id.connector, proxy_id.secret_name
             ));
         }
+        // ADR 0297 hosted peer calls: the peer credential Secret is mounted
+        // required, so a deploy without it leaves the pod unable to start.
+        if let Some(peer_secret) = &proxy_id.peer_credential_secret_name {
+            let peer_keys = inspect_secret_keys(target, namespace, peer_secret).await?;
+            if proxy_id.registered_peer_credential_sha256.is_none()
+                || !peer_keys.contains("credential")
+            {
+                missing.push(format!("{} (Secret {peer_secret})", proxy_id.connector));
+            }
+        }
     }
     if missing.is_empty() {
         return Ok(());
@@ -3002,8 +3014,8 @@ pub async fn verify_proxy_identities_ready(
         String::new()
     };
     Err(crate::exit::usage(format!(
-        "refusing to deploy proof-required connector(s) [{}]: proxy identity Secret(s) are not \
-         provisioned in namespace {namespace} and worker.connectorReconciler.enabled is not \
+        "refusing to deploy proof-required connector(s) [{}]: proxy identity or peer credential \
+         Secret(s) are not provisioned in namespace {namespace} and worker.connectorReconciler.enabled is not \
          enabled on release {release}{probe_note}. Enable the in-cluster reconciler with \
          `helm upgrade ... --set worker.connectorReconciler.enabled=true` so the worker \
          generates each connector's Ed25519 keypair locally and registers only its public key, \
