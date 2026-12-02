@@ -225,3 +225,177 @@ def test_single_dynamic_fails_on_two() -> None:
     with pytest.raises(StepFailed) as err:
         card.single_dynamic(rows, conversation_id=CONVERSATION, tool=TOOL)
     assert TICKET not in str(err.value)
+
+
+# --- PR #6031 request IDs, Unicode escaping & truncation order -----------------------
+
+
+def _hardened_text(
+    *,
+    tag: str = "abc123",
+    stored_marker: str = STORED,
+    long_len: int = 2500,
+    include_raw_unicode: bool = False,
+    omit_request_id: str | None = None,
+    truncate: bool = True,
+) -> str:
+    raw_u = f"u-{tag}-" + (
+        f"{card.UNICODE_LINE_SEP}-{card.UNICODE_ZERO_WIDTH}"
+        if include_raw_unicode
+        else f"{card.ESCAPED_UNICODE_TOKENS[0]}-{card.ESCAPED_UNICODE_TOKENS[1]}"
+    )
+    parts = [f'Query: "{stored_marker}"']
+    for key, prefix in (
+        ("request_id", "snake"),
+        ("requestId", "camel"),
+        ("request-id", "kebab"),
+    ):
+        if key != omit_request_id:
+            parts.append(f'Request id: "req-{prefix}-{tag}"')
+    parts.append(f'Unicode note: "{raw_u}"')
+    parts.append('Long payload: "' + ("L" * long_len) + '"')
+    full = "Approve search dashboards. " + "; ".join(parts)
+    if truncate and len(full) > LIMIT:
+        return full[:LIMIT] + NOTICE
+    return full
+
+
+def test_stored_card_arguments_shape() -> None:
+    args = card.stored_card_arguments(tag="tag01", stored_marker=STORED)
+    assert args["query"] == STORED
+    assert args["request_id"] == "req-snake-tag01"
+    assert args["requestId"] == "req-camel-tag01"
+    assert args["request-id"] == "req-kebab-tag01"
+    assert card.UNICODE_LINE_SEP in args["unicode_note"]
+    assert card.UNICODE_ZERO_WIDTH in args["unicode_note"]
+    assert args["long_payload"] == (
+        ("L" * card.LONG_PAYLOAD_PREFIX_LEN) + (";" * card.LONG_PAYLOAD_SEMICOLON_COUNT)
+    )
+
+
+def test_dynamic_row_verifies_request_ids_when_requested() -> None:
+    args = card.stored_card_arguments(tag="tag01", stored_marker=STORED)
+    full = {**args, "approval_ticket": TICKET}
+    rids = card.request_id_values(args)
+    out = card.require_dynamic_row(
+        row(arguments=full), tool=TOOL, stored_marker=STORED, request_ids=rids
+    )
+    assert out["id"] == "apr_0001"
+    tampered = {**full, "requestId": "req-wrong"}
+    with pytest.raises(StepFailed) as err:
+        card.require_dynamic_row(
+            row(arguments=tampered), tool=TOOL, stored_marker=STORED, request_ids=rids
+        )
+    assert "requestId" in str(err.value)
+
+
+def test_hardened_preview_passes_with_all_three_request_ids_escaped_unicode_and_truncation() -> (
+    None
+):
+    rids = ["req-snake-abc123", "req-camel-abc123", "req-kebab-abc123"]
+    text = _hardened_text()
+    assert len(text) == LIMIT + len(NOTICE)
+    result = card.require_hardened_preview(
+        text,
+        stored_marker=STORED,
+        template_marker=TEMPLATE,
+        ticket=TICKET,
+        request_ids=rids,
+        unicode_marker="u-abc123-",
+        expect_truncated=True,
+    )
+    assert result == {
+        "length": LIMIT + len(NOTICE),
+        "stored_marker": True,
+        "request_ids_count": 3,
+        "unicode_escaped": True,
+        "raw_unicode_absent": True,
+        "truncated": True,
+    }
+
+
+def test_hardened_preview_fails_on_missing_request_id() -> None:
+    rids = ["req-snake-abc123", "req-camel-abc123", "req-kebab-abc123"]
+    text = _hardened_text(omit_request_id="requestId")
+    with pytest.raises(StepFailed) as err:
+        card.require_hardened_preview(
+            text,
+            stored_marker=STORED,
+            template_marker=TEMPLATE,
+            ticket=TICKET,
+            request_ids=rids,
+            unicode_marker="u-abc123-",
+            expect_truncated=True,
+        )
+    assert "req-camel-abc123" in str(err.value)
+
+
+def test_hardened_preview_fails_on_raw_unicode() -> None:
+    rids = ["req-snake-abc123", "req-camel-abc123", "req-kebab-abc123"]
+    text = _hardened_text(include_raw_unicode=True)
+    with pytest.raises(StepFailed) as err:
+        card.require_hardened_preview(
+            text,
+            stored_marker=STORED,
+            template_marker=TEMPLATE,
+            ticket=TICKET,
+            request_ids=rids,
+            unicode_marker="u-abc123-",
+            expect_truncated=True,
+        )
+    assert "unicode" in str(err.value).lower()
+
+
+def test_hardened_preview_fails_when_not_truncated_at_bound() -> None:
+    rids = ["req-snake-abc123", "req-camel-abc123", "req-kebab-abc123"]
+    text = _hardened_text(long_len=10, truncate=False)
+    with pytest.raises(StepFailed) as err:
+        card.require_hardened_preview(
+            text,
+            stored_marker=STORED,
+            template_marker=TEMPLATE,
+            ticket=TICKET,
+            request_ids=rids,
+            unicode_marker="u-abc123-",
+            expect_truncated=True,
+        )
+    assert "truncated" in str(err.value).lower()
+
+
+def test_raw_replies_preserves_long_card_text_without_2000_char_clipping() -> None:
+    long_text = _hardened_text()
+    expected_len = LIMIT + len(NOTICE)
+    assert len(long_text) == expected_len
+
+    class _FakeHarness:
+        def agent_entry(self, name: str) -> dict[str, str]:
+            assert name == "agent-a"
+            return {"label": "agent-a"}
+
+        def records(self) -> list[dict[str, Any]]:
+            return [
+                {
+                    "type": "reply",
+                    "label": "agent-a",
+                    "at": "2026-12-01T12:00:05Z",
+                    "status": 200,
+                    "event": {
+                        "target": {"conversation_id": CONVERSATION},
+                        "message": {
+                            "text": long_text,
+                            "interaction": {
+                                "kind": "confirm",
+                                "id": "apr_0001",
+                                "prompt": long_text,
+                            },
+                        },
+                    },
+                }
+            ]
+
+    got = card.raw_replies(_FakeHarness(), "agent-a", 0.0, CONVERSATION)  # type: ignore[arg-type]
+    found = card.delivered_card(got, "apr_0001")
+    assert found is not None
+    assert found["text"] == long_text
+    assert found["prompt"] == long_text
+    assert len(str(found["text"])) == expected_len

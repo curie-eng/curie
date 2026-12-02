@@ -41,7 +41,15 @@ from typing import Any
 import approver_ticket_driver as tickets
 import identity_scenarios_attestation as attestation
 import identity_scenarios_requester as req_helpers
-from identity_e2e import Harness, caller_fingerprint, principal_header_value, turn_summary
+from identity_e2e import (
+    AGENT_LABEL,
+    Harness,
+    caller_fingerprint,
+    epoch,
+    principal_header_value,
+    ready_pod,
+    turn_summary,
+)
 from identity_scenarios import (
     CLOCK_SKEW_S,
     Evidence,
@@ -52,6 +60,7 @@ from identity_scenarios import (
     scenario,
     send_summary,
 )
+from identity_target import HarnessError
 
 SCENARIO = "stored-arguments-card"
 LIVE_TOOL = tickets.live_tool(tickets.CONNECTOR, tickets.TOOL)
@@ -63,6 +72,25 @@ TICKET_PREFIX = "cat1."
 # The shortest run of a ticket's characters that counts as showing it.
 TICKET_SLICE = 24
 _TICKET_LABELS = ("approval_ticket", "approval ticket")
+REQUEST_ID_KEYS = ("request_id", "requestId", "request-id")
+UNICODE_LINE_SEP = "\u2028"
+UNICODE_ZERO_WIDTH = "\u200b"
+ESCAPED_UNICODE_TOKENS = (r"\u2028", r"\u200b")
+RAW_UNICODE_CHARS = (UNICODE_LINE_SEP, UNICODE_ZERO_WIDTH)
+# 450 semicolons take 450 bytes inside the JSON arguments (staying well under
+# MAX_GRANT_CHARS=4096 alongside the 1.1 KiB approval_ticket), while expanding
+# 6x to 2,700 rendered characters (\u003b) in describe_approval so the preview
+# exceeds PREVIEW_LIMIT=2400 and exercises short-first sorting and truncation.
+LONG_PAYLOAD_PREFIX_LEN = 100
+LONG_PAYLOAD_SEMICOLON_COUNT = 450
+RUNNER_CONTAINER = "runner"
+RUNNER_COMPONENT_LABEL = "app.kubernetes.io/component=runner-sandbox"
+_WORDING_SCRIPT = """
+import importlib, json, sys
+p = json.load(sys.stdin)
+mod = importlib.import_module(p["module"])
+print(json.dumps({"text": mod.describe_approval(p["tool"], p["arguments"])}))
+"""
 # The pending notice is one fixed line when the card follows in the same thread
 # (kernel/constants.py ``_IN_THREAD_APPROVAL_NOTICE``), else it carries the
 # summary after this marker (kernel/approval.py ``_pause_for_approval``).
@@ -117,7 +145,32 @@ def require_stored_text(
     return {"length": len(text), "stored_marker": True}
 
 
-def require_dynamic_row(row: Mapping[str, Any], *, tool: str, stored_marker: str) -> dict[str, Any]:
+def stored_card_arguments(*, tag: str, stored_marker: str) -> dict[str, Any]:
+    """Call arguments proving PR #6031: 3 request-id spellings, unicode escapes and >2400 cap."""
+
+    return {
+        "query": stored_marker,
+        "request_id": f"req-snake-{tag}",
+        "requestId": f"req-camel-{tag}",
+        "request-id": f"req-kebab-{tag}",
+        "unicode_note": f"u-{tag}-{UNICODE_LINE_SEP}-{UNICODE_ZERO_WIDTH}",
+        "long_payload": ("L" * LONG_PAYLOAD_PREFIX_LEN) + (";" * LONG_PAYLOAD_SEMICOLON_COUNT),
+    }
+
+
+def request_id_values(arguments: Mapping[str, Any]) -> dict[str, str]:
+    """The three request-id spellings present in ``arguments``."""
+
+    return {key: str(arguments[key]) for key in REQUEST_ID_KEYS if key in arguments}
+
+
+def require_dynamic_row(
+    row: Mapping[str, Any],
+    *,
+    tool: str,
+    stored_marker: str,
+    request_ids: Mapping[str, str] | None = None,
+) -> dict[str, Any]:
     """A pending dynamic approval granting ``tool`` over the stored marker and a ticket.
 
     Returns the row id, its selection mode and the ticket's fingerprint only.
@@ -139,6 +192,11 @@ def require_dynamic_row(row: Mapping[str, Any], *, tool: str, stored_marker: str
         arguments.get("query") == stored_marker,
         "the approval's granted_arguments query is not the stored marker",
     )
+    for key, expected in (request_ids or {}).items():
+        check(
+            arguments.get(key) == expected,
+            f"the approval's granted_arguments {key} does not match the request id",
+        )
     ticket = arguments.get("approval_ticket")
     check(isinstance(ticket, str), "the approval's granted_arguments carry no approval_ticket text")
     assert isinstance(ticket, str)
@@ -160,6 +218,47 @@ def require_bounded_preview(text: str, limit: int) -> int:
     bound = limit + len(TRUNCATION_NOTICE)
     check(len(text) <= bound, f"the preview is {len(text)} characters, over its bound of {bound}")
     return len(text)
+
+
+def require_hardened_preview(
+    text: str,
+    *,
+    stored_marker: str,
+    template_marker: str,
+    ticket: str,
+    request_ids: Sequence[str],
+    unicode_marker: str | None = None,
+    expect_truncated: bool = False,
+) -> dict[str, Any]:
+    """Check stored-marker, request IDs, Unicode escaping and short-first truncation order."""
+
+    require_stored_text(
+        text, stored_marker=stored_marker, template_marker=template_marker, ticket=ticket
+    )
+    length = require_bounded_preview(text, PREVIEW_LIMIT)
+    for rid in request_ids:
+        expected = f'Request id: "{rid}"'
+        check(expected in text, f"the preview is missing {expected}")
+    for raw_char in RAW_UNICODE_CHARS:
+        check(raw_char not in text, "the preview contains unescaped control/separator Unicode")
+    for escaped in ESCAPED_UNICODE_TOKENS:
+        check(escaped in text, f"the preview does not escape Unicode sequence {escaped}")
+    if unicode_marker is not None:
+        check(unicode_marker in text, "the preview dropped the short unicode_note field")
+    if expect_truncated:
+        expected_len = PREVIEW_LIMIT + len(TRUNCATION_NOTICE)
+        check(
+            length == expected_len and text.endswith(TRUNCATION_NOTICE),
+            f"the preview was not truncated cleanly at {expected_len} characters (got {length})",
+        )
+    return {
+        "length": length,
+        "stored_marker": True,
+        "request_ids_count": len(request_ids),
+        "unicode_escaped": True,
+        "raw_unicode_absent": True,
+        "truncated": text.endswith(TRUNCATION_NOTICE),
+    }
 
 
 def single_dynamic(
@@ -184,8 +283,10 @@ def delivered_card(replies: Sequence[Mapping[str, Any]], approval_id: str) -> di
     """The card for ``approval_id`` among reply events: its text, prompt and event."""
 
     for reply in replies:
-        event = reply.get("event") if isinstance(reply.get("event"), Mapping) else {}
-        message = event.get("message") if isinstance(event.get("message"), Mapping) else {}
+        raw_event = reply.get("event")
+        event: Mapping[str, Any] = raw_event if isinstance(raw_event, Mapping) else {}
+        raw_message = event.get("message")
+        message: Mapping[str, Any] = raw_message if isinstance(raw_message, Mapping) else {}
         interaction = message.get("interaction")
         if (
             isinstance(interaction, Mapping)
@@ -210,7 +311,8 @@ def pending_notice(replies: Sequence[Mapping[str, Any]], approval_id: str) -> di
     awaiting = AWAITING_NOTICE.format(approval_id=approval_id)
     found = None
     for reply in replies:
-        event = reply.get("event") if isinstance(reply.get("event"), Mapping) else {}
+        raw_event = reply.get("event")
+        event: Mapping[str, Any] = raw_event if isinstance(raw_event, Mapping) else {}
         text = event.get("text")
         if not isinstance(text, str):
             continue
@@ -222,18 +324,35 @@ def pending_notice(replies: Sequence[Mapping[str, Any]], approval_id: str) -> di
 
 
 def require_notice(
-    notice: Mapping[str, Any], *, stored_marker: str, template_marker: str, ticket: str
+    notice: Mapping[str, Any],
+    *,
+    stored_marker: str,
+    template_marker: str,
+    ticket: str,
+    request_ids: Sequence[str] = (),
+    unicode_marker: str | None = None,
+    expect_truncated: bool = False,
 ) -> dict[str, Any]:
     """A summary-bearing notice must show the stored marker; any notice must stay clean."""
 
     text = str(notice["text"])
     marks = {"template_marker": template_marker, "ticket": ticket}
     if notice["form"] == "awaiting":
-        return {
-            "form": "awaiting",
-            **require_stored_text(text, stored_marker=stored_marker, **marks),
-        }
+        if request_ids or unicode_marker is not None or expect_truncated:
+            result = require_hardened_preview(
+                text,
+                stored_marker=stored_marker,
+                request_ids=request_ids,
+                unicode_marker=unicode_marker,
+                expect_truncated=expect_truncated,
+                **marks,
+            )
+        else:
+            result = require_stored_text(text, stored_marker=stored_marker, **marks)
+        return {"form": "awaiting", **result}
     require_clean(text, **marks)
+    for raw_char in RAW_UNICODE_CHARS:
+        check(raw_char not in text, "the in-thread notice contains unescaped Unicode")
     return {"form": "in_thread", "length": len(text), "stored_marker": stored_marker in text}
 
 
@@ -287,6 +406,44 @@ def await_rows(
         time.sleep(POLL_S)
 
 
+def raw_replies(
+    harness: Harness, name: str, since: float, conversation: str | None = None
+) -> list[dict[str, Any]]:
+    """Reply events without the 2,000-char ``REPLY_TEXT_LIMIT`` truncation used in summaries."""
+
+    label = harness.agent_entry(name)["label"]
+    out = []
+    for record in harness.records():
+        if record.get("type") != "reply" or record.get("label") != label:
+            continue
+        event = record.get("event") or {}
+        target = event.get("target") if isinstance(event, dict) else None
+        if conversation is not None and (
+            not isinstance(target, dict) or target.get("conversation_id") != conversation
+        ):
+            continue
+        at = str(record.get("at", ""))
+        if epoch(at) >= since:
+            out.append({"at": at, "status": record.get("status"), "event": event})
+    return out
+
+
+def await_raw_delivery(
+    harness: Harness, agent: str, conversation: str, since: float, approval_id: str, wait: float
+) -> list[dict[str, Any]]:
+    """Wait for card and pending notice, returning un-truncated reply events."""
+
+    deadline = time.monotonic() + wait
+    while True:
+        replies = raw_replies(harness, agent, since, conversation)
+        if (
+            delivered_card(replies, approval_id) is not None
+            and pending_notice(replies, approval_id) is not None
+        ) or time.monotonic() > deadline:
+            return replies
+        time.sleep(POLL_S)
+
+
 def await_delivery(
     harness: Harness, agent: str, conversation: str, since: float, approval_id: str, wait: float
 ) -> list[dict[str, Any]]:
@@ -301,6 +458,45 @@ def await_delivery(
         ) or time.monotonic() > deadline:
             return replies
         time.sleep(POLL_S)
+
+
+def find_runner_pod(harness: Harness, agent: str) -> str:
+    """Return a ready runner pod serving ``agent`` (or a pool runner pod in the release)."""
+
+    base = f"app.kubernetes.io/instance={harness.target.release},{RUNNER_COMPONENT_LABEL}"
+    for selector in (f"{base},{AGENT_LABEL}={agent}", base):
+        items = harness.target.kubectl_json("get", "pod", "-l", selector)["items"]
+        pod = ready_pod(items)
+        if pod is not None:
+            return pod
+    raise HarnessError(f"no ready runner pod found for release {harness.target.release}")
+
+
+def describe_in_pods(
+    harness: Harness, agent: str, *, tool: str, arguments: Mapping[str, Any]
+) -> dict[str, str]:
+    """Run ``describe_approval`` inside the live API, worker and runner containers."""
+
+    api_out = harness.target.pod_python(
+        _WORDING_SCRIPT,
+        {"module": "curie_api.approval_wording", "tool": tool, "arguments": dict(arguments)},
+    )
+    worker_out = harness.target.worker_python(
+        _WORDING_SCRIPT,
+        {"module": "curie_worker.approval_wording", "tool": tool, "arguments": dict(arguments)},
+    )
+    runner_pod = find_runner_pod(harness, agent)
+    runner_out = harness.target.exec_python(
+        runner_pod,
+        RUNNER_CONTAINER,
+        _WORDING_SCRIPT,
+        {"module": "curie_runner.approval_wording", "tool": tool, "arguments": dict(arguments)},
+    )
+    return {
+        "api": str(api_out["text"]),
+        "worker": str(worker_out["text"]),
+        "runner": str(runner_out["text"]),
+    }
 
 
 def _fingerprinted(result: Mapping[str, Any], text: str) -> dict[str, Any]:
@@ -346,6 +542,9 @@ def stored_arguments_card(harness: Harness, args: Any, evidence: Evidence) -> No
     state: dict[str, Any] = {}
     # The ticket lives only in this frame.
     secret: dict[str, str] = {}
+    arguments = stored_card_arguments(tag=tag, stored_marker=stored_marker)
+    request_ids = request_id_values(arguments)
+    unicode_marker = f"u-{tag}-"
     try:
         with evidence.step(
             "S0",
@@ -390,11 +589,10 @@ def stored_arguments_card(harness: Harness, args: Any, evidence: Evidence) -> No
             "S1",
             f"a ticket signed in the API pod rides the requester's call; the runner's gate "
             f"holds {LIVE_TOOL} and the worker creates one dynamic pending approval over the "
-            "stored marker and the ticket",
+            "stored marker, request IDs, escaped Unicode, long payload and the ticket",
         ) as seen:
             facts = run.turns["requester"]["capsule_facts"]
             scope = facts.get("scope") or {}
-            arguments = {"query": stored_marker}
             signed = run.drive(
                 "sign",
                 key={"seed_hex": run.key["seed_hex"], "key_id": run.key["key_id"]},
@@ -437,7 +635,9 @@ def stored_arguments_card(harness: Harness, args: Any, evidence: Evidence) -> No
                 turn = turn_summary(harness.replies(run.agent, since, conversation))
                 seen["turn"] = {"completed": turn["completed"], "outcome": turn["outcome"]}
             row = single_dynamic(rows, conversation_id=conversation, tool=LIVE_TOOL)
-            judged = require_dynamic_row(row, tool=LIVE_TOOL, stored_marker=stored_marker)
+            judged = require_dynamic_row(
+                row, tool=LIVE_TOOL, stored_marker=stored_marker, request_ids=request_ids
+            )
             seen["approval"] = {
                 **judged,
                 "route": row.get("route"),
@@ -459,20 +659,17 @@ def stored_arguments_card(harness: Harness, args: Any, evidence: Evidence) -> No
 
         with evidence.step(
             "S2",
-            "the card and the requester's pending notice as delivered to the email thread, and "
-            "GET /approvals/<id>'s display_summary, show the stored marker, never the template "
-            "marker or the ticket, within the describer's preview bound",
+            "the card, pending notice, GET /approvals/<id> display_summary, and live API/worker/"
+            "runner describe_approval outputs show request IDs, escaped Unicode, and short-first "
+            "truncation within the preview bound without leaking the template marker or ticket",
         ) as seen:
             approval_id = state["approval_id"]
-            marks = {
-                "stored_marker": stored_marker,
-                "template_marker": template_marker,
-                "ticket": secret["ticket"],
-            }
-            replies = await_delivery(
+            rid_list = list(request_ids.values())
+            replies = await_raw_delivery(
                 harness, run.agent, state["conversation"], state["since"], approval_id, wait
             )
-            delivery = req_helpers.approval_card(replies, approval_id) or {}
+            summarized = harness.replies(run.agent, state["since"], state["conversation"])
+            delivery = req_helpers.approval_card(summarized, approval_id) or {}
             seen["card_delivery"] = {key: delivery.get(key) for key in ("at", "event")}
             card = delivered_card(replies, approval_id)
             check(card is not None, f"no card for approval {approval_id} reached the email thread")
@@ -482,9 +679,32 @@ def stored_arguments_card(harness: Harness, args: Any, evidence: Evidence) -> No
                 isinstance(text, str) and isinstance(prompt, str),
                 "the card carries no text or no prompt",
             )
+            assert isinstance(text, str) and isinstance(prompt, str)
             seen["card"] = {
-                "text": _fingerprinted(require_stored_text(text, **marks), text),
-                "prompt": _fingerprinted(require_stored_text(prompt, **marks), prompt),
+                "text": _fingerprinted(
+                    require_hardened_preview(
+                        text,
+                        stored_marker=stored_marker,
+                        template_marker=template_marker,
+                        ticket=secret["ticket"],
+                        request_ids=rid_list,
+                        unicode_marker=unicode_marker,
+                        expect_truncated=True,
+                    ),
+                    text,
+                ),
+                "prompt": _fingerprinted(
+                    require_hardened_preview(
+                        prompt,
+                        stored_marker=stored_marker,
+                        template_marker=template_marker,
+                        ticket=secret["ticket"],
+                        request_ids=rid_list,
+                        unicode_marker=unicode_marker,
+                        expect_truncated=True,
+                    ),
+                    prompt,
+                ),
             }
             require_clean(
                 json.dumps(card["event"], ensure_ascii=False),
@@ -495,7 +715,18 @@ def stored_arguments_card(harness: Harness, args: Any, evidence: Evidence) -> No
             notice = pending_notice(replies, approval_id)
             check(notice is not None, f"no pending notice for {approval_id} reached the thread")
             assert notice is not None
-            seen["notice"] = _fingerprinted(require_notice(notice, **marks), str(notice["text"]))
+            seen["notice"] = _fingerprinted(
+                require_notice(
+                    notice,
+                    stored_marker=stored_marker,
+                    template_marker=template_marker,
+                    ticket=secret["ticket"],
+                    request_ids=rid_list,
+                    unicode_marker=unicode_marker,
+                    expect_truncated=True,
+                ),
+                str(notice["text"]),
+            )
             with harness.api() as api:
                 status, public = api.call("GET", f"/approvals/{approval_id}")
             check(
@@ -507,11 +738,32 @@ def stored_arguments_card(harness: Harness, args: Any, evidence: Evidence) -> No
             check(isinstance(display, str), "the approval has no display_summary")
             assert isinstance(display, str)
             seen["display_summary"] = {
-                **_fingerprinted(require_stored_text(display, **marks), display),
-                "bounded_length": require_bounded_preview(display, PREVIEW_LIMIT),
+                **_fingerprinted(
+                    require_hardened_preview(
+                        display,
+                        stored_marker=stored_marker,
+                        template_marker=template_marker,
+                        ticket=secret["ticket"],
+                        request_ids=rid_list,
+                        unicode_marker=unicode_marker,
+                        expect_truncated=True,
+                    ),
+                    display,
+                ),
                 "limit": PREVIEW_LIMIT,
             }
-            seen["card_text_equals_display_summary"] = text == display
+            pod_texts = describe_in_pods(harness, run.agent, tool=LIVE_TOOL, arguments=call)
+            seen["wording_parity"] = {
+                "card_text_equals_display_summary": text == display,
+                "card_prompt_equals_display_summary": prompt == display,
+                "api_equals_display_summary": pod_texts["api"] == display,
+                "worker_equals_display_summary": pod_texts["worker"] == display,
+                "runner_equals_display_summary": pod_texts["runner"] == display,
+            }
+            check(
+                all(seen["wording_parity"].values()),
+                "approval wording differs across card, API display_summary, API, worker or runner",
+            )
     finally:
         private = attestation.private_values(
             [human["subject"] for human in humans],
