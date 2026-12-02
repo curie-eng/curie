@@ -16,7 +16,8 @@ receiver checks the acknowledged revision with ``curie_connector_auth``.
 Prints one PASS or FAIL line per acceptance row, removes everything it created,
 and exits nonzero when any row failed.
 
-Images: ``<registry>curie-api:<tag>``, ``<registry>curie-worker:<tag>`` and
+Images: ``<registry>curie-api:<tag>``, ``<registry>curie-worker:<tag>``,
+``<registry>curie-dispatcher:<tag>`` (the channel gateway) and
 ``<registry>curie-runner:<tag>`` built from the candidate commit must be
 pullable (or preloaded, with no ``--registry``).
 """
@@ -942,6 +943,10 @@ def main() -> None:
                 "worker.image.repository": registry + "curie-worker",
                 "worker.image.tag": args.image_tag,
                 "worker.image.pullPolicy": pull,
+                # The channel gateway renders the card's acknowledgement control.
+                "dispatcher.image.repository": registry + "curie-dispatcher",
+                "dispatcher.image.tag": args.image_tag,
+                "dispatcher.image.pullPolicy": pull,
                 "agentSandbox.runner.image": registry + "curie-runner",
                 "agentSandbox.runner.tag": args.image_tag,
                 "agentSandbox.runner.imagePullPolicy": pull,
