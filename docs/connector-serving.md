@@ -279,6 +279,105 @@ dropping privileges. It opens the grant store CA on each connection, so mount
 that CA readable by UID 65531. The implementation image must work as UID 65532,
 which is the base image's user.
 
+## Verify approvals on the receiver
+
+[ADR 0297](adr/0297-connectors-verify-the-caller-and-the-human-decision.md)
+defines the wire contract for the approval proof: headers, claims, lifetimes and
+bindings. This section covers only what a receiver must do to use the published
+`curie-connector-auth` wheel safely. It does not change the formats.
+
+Build a `Verifier` once at startup, verify the workload proof on every request,
+and call `consume_approval` for each gated tool call. `consume_approval` checks
+the signature, audience, tenant, tool and argument digest against the workload,
+applies your `Policy`, and then reserves the approval's nonce in the replay
+store. Any failure raises `ProofRefused` with a stable `code`; refuse the call.
+
+```python
+from curie_connector_auth import (
+    PinnedKeys, Policy, ProofRefused, Verifier, mcp_args_sha256,
+)
+from curie_connector_auth.replay import InMemoryReplayStore
+
+verifier = Verifier(issuer, audience, PinnedKeys(workload_jwks, approval_jwks))
+policy = Policy(
+    allowed_approver_kinds=frozenset({"oidc"}),
+    distinct_people=True,
+    required_source_revision=None,
+)
+replay = InMemoryReplayStore()  # one process only; see the next section
+
+
+def handle(headers, scope, tool, raw_request):
+    workload = verifier.verify_workload(headers, scope)
+    digest = mcp_args_sha256(raw_request)  # the exact tools/call body bytes
+    try:
+        approval = verifier.consume_approval(
+            headers, workload, tool=tool, digest=digest, policy=policy, replay=replay
+        )
+    except ProofRefused as refusal:
+        return {"error": refusal.code}
+    return run_tool(raw_request, approved_by=approval.approver)
+```
+
+`headers` is the request's list of `(name, value)` pairs. In production pass
+`OnlineKeys(https_origin, ca_pem)` instead of `PinnedKeys` to fetch the JWKS
+from the proof origin the proxy supplies in `CURIE_CONNECTOR_PROOF_*`. The
+package's own tests exercise this exact flow with generated keys
+(`packages/connector-auth/tests/test_verifier.py`).
+
+### Shared replay store
+
+`InMemoryReplayStore` reserves nonces inside one process. A receiver with more
+than one replica, or one that restarts within an approval's lifetime, must use
+a shared store, or the same approval is accepted once per replica. The wheel
+ships `RedisReplayStore` for a shared Redis 6.2+ or Valkey instance:
+
+```python
+import redis
+from curie_connector_auth.replay import RedisReplayStore
+
+replay = RedisReplayStore(redis.Redis(host=..., ssl=True))
+```
+
+To use another shared system, implement the `ReplayStore` protocol. `reserve`
+must atomically record the `(issuer, audience, nonce)` binding until
+`retain_until` (a Unix time in seconds) and return `True` only for the first
+caller. Return `False` for a repeat. If the store fails, raise: the verifier
+turns any exception into `authority_unavailable` and refuses the call.
+
+```python
+class SqlReplayStore:
+    def reserve(self, issuer, audience, nonce, retain_until) -> bool:
+        # INSERT ... ON CONFLICT DO NOTHING, and purge rows past retain_until.
+        return inserted
+```
+
+### Strict certificate authority rule
+
+`OnlineKeys` validates the JWKS origin's TLS certificate with strict X.509
+(`VERIFY_X509_STRICT`) against the `ca_pem` you supply. A strict validator
+rejects a CA certificate that does not declare key usage, including keys for
+certificate signing. Issue the proof CA with `basicConstraints=CA:TRUE` and
+`keyUsage=keyCertSign,cRLSign`; a bare self-signed certificate without them
+fails with `authority_unavailable`.
+
+### Cap the request body on the receiver
+
+Enforce your own maximum request body size in the receiver, before parsing or
+hashing the body. Do not rely on the proxy listener's `max_body_bytes`: it
+protects only the path through the proxy, and a receiver reachable any other
+way, or one that buffers the body before the check, has no limit at all. Refuse
+an oversized body with HTTP 413 and do not read the rest of it.
+
+### What this does not protect against
+
+When the chart's connector reconciler (`worker.connectorReconciler.enabled`) is
+on, a compromised worker can read signer keys: the reconciler's Role lists
+Secrets and creates Deployments in the release namespace. A receiver therefore
+trusts approval and workload proofs signed by the worker only as far as it
+trusts the worker. A valid proof shows that the signer authorized the call, not
+that no one with access to the worker's namespace could have produced it.
+
 ## Container acceptance check
 
 Run `uv run pytest cli/tests/local/test_static_connector_host.py -q -s --reruns 0`
