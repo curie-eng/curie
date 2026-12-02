@@ -273,8 +273,8 @@ root. Grant the task only the `SETUID` and `SETGID` capabilities. Before
 starting the implementation, the host runs a probe as UID 65532 that must be
 refused the identity file. It then runs the implementation as UID and GID 65532
 with no supplementary groups, and drops the proxy to effective UID and GID 65531
-with no capabilities. Mount the identity file owned by root or by UID 65531 with
-mode `0400`. The proxy reads it, the proof CA and the listener TLS files before
+with no capabilities. Mount the identity file owned by root with mode `0400`;
+without `DAC_OVERRIDE` the host can read only a file it owns. The proxy reads it, the proof CA and the listener TLS files before
 dropping privileges. It opens the grant store CA on each connection, so mount
 that CA readable by UID 65531. The implementation image must work as UID 65532,
 which is the base image's user.

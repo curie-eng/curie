@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import hashlib
 import json
 import socket
@@ -111,6 +112,7 @@ def _host_document(
 @dataclass
 class _Harness:
     exchange_seen: list[dict[str, Any]] = field(default_factory=list)
+    exchange_auth: list[str] = field(default_factory=list)
     upstream_seen: list[dict[str, Any]] = field(default_factory=list)
     workload_signer: Ed25519PrivateKey = field(default_factory=Ed25519PrivateKey.generate)
 
@@ -126,6 +128,7 @@ ExchangeHandler = Callable[[web.Request, _Harness], Awaitable[web.Response]]
 async def _signing_exchange(request: web.Request, harness: _Harness) -> web.Response:
     body = await request.json()
     harness.exchange_seen.append(body)
+    harness.exchange_auth.append(request.headers.get("X-Curie-Connector-Proxy-Auth", ""))
     token = _mint_upload_jwt(
         harness.workload_signer, now=int(time.time()), body_sha256=body["body_sha256"]
     )
@@ -145,12 +148,14 @@ async def _upload_proxy(
     upload_proof: bool = True,
     max_body_bytes: int = 4096,
     exchange: ExchangeHandler | None = _signing_exchange,
+    clock: Callable[[], float] | None = None,
 ) -> AsyncIterator[tuple[TestServer, _Harness]]:
     """The static host's upload listener, configured through ``HostConfig``."""
 
     _ca, _wrong, leaf_file, leaf_key_file = _make_tls_bundle(tmp_path)
     _write_proxy_identity(tmp_path)
     harness = _Harness()
+    clock = clock or time.time
 
     async def handle_upstream(request: web.Request) -> web.Response:
         harness.upstream_seen.append(
@@ -189,7 +194,7 @@ async def _upload_proxy(
         config = hosting.HostConfig.model_validate(document)
         _main, upload = config.proxy_configs({hosting.PASSWORD_ENV: "test-password"})
         assert upload is not None
-        async with TestServer(server.make_app(upload)) as proxy:
+        async with TestServer(server.make_app(upload, clock=clock)) as proxy:
             yield proxy, harness
 
 
@@ -269,6 +274,43 @@ def test_proof_required_upload_hashes_spooled_bytes_and_forwards_exactly_those(
                     assert resp.status == 200, await resp.text()
                 assert harness.exchange_seen[-1]["body_sha256"] == vector["sha256"]
                 assert harness.upstream_seen[-1]["body"] == body
+
+    asyncio.run(run())
+
+
+def test_proof_required_upload_signs_the_exchange_when_spooling_finishes(tmp_path: Path) -> None:
+    # An upload that takes longer than the proxy authorization's lifetime
+    # still gets a fresh authorization: the clock is read after spooling.
+    start = time.time()
+    clock = [start]
+
+    async def run() -> None:
+        handling = asyncio.Event()
+
+        def read_clock() -> float:
+            handling.set()
+            return clock[0]
+
+        async def slow_body() -> AsyncIterator[bytes]:
+            yield _MULTIPART[:7]
+            # The proxy is handling the request before the rest of the body arrives.
+            await handling.wait()
+            clock[0] = start + 600
+            yield _MULTIPART[7:]
+
+        async with (
+            _upload_proxy(tmp_path, clock=read_clock) as (proxy, harness),
+            aiohttp.ClientSession() as client,
+        ):
+            async with client.post(
+                proxy.make_url(_UPLOAD_PATH), headers={caller.HEADER: _ccu()}, data=slow_body()
+            ) as resp:
+                assert resp.status == 200, await resp.text()
+            [auth] = harness.exchange_auth
+            payload = auth.split(".")[1]
+            claims = json.loads(base64.urlsafe_b64decode(payload + "=" * (-len(payload) % 4)))
+            assert claims["iat"] == int(start + 600)
+            assert harness.upstream_seen[-1]["body"] == _MULTIPART
 
     asyncio.run(run())
 

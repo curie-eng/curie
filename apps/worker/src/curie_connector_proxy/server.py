@@ -1098,6 +1098,9 @@ async def _decide_and_forward(
             await spool.fill(request)
         except _BodyTooLarge:
             return _too_large(request, decision.agent, route)
+        # A large upload can outlast the proxy authorization's lifetime, so
+        # the exchange is signed at the time spooling finished.
+        now = int(request.app[_CLOCK]())
     elif refusal is None and route is not None:
         if config.proof is not None:
             logger.info(

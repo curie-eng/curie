@@ -1139,12 +1139,13 @@ class Scenario:
                         rf"connector_proof_refused\b.*code={code}\b.*expected_profile=workload",
                         self.static_logs(),
                     )
+                    assert self.count_uploads() == 1, "a refused upload reached the handler"
             with row("direct upload with the genuine token and its own bytes accepted"):
                 status, payload = _http_post_upload(
                     direct, body, {"X-Curie-Workload": probes["valid"]}
                 )
                 assert status == 200, (status, payload)
-        assert self.count_uploads() == 2
+                assert self.count_uploads() == 2
 
     def execute(
         self,

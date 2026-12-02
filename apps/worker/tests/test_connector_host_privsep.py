@@ -2,8 +2,7 @@
 
 These tests run unprivileged, so they cover the refusals and the identity probe.
 The real user switch (root start, implementation as ``IMPLEMENTATION_UID``,
-proxy dropped to ``PROXY_UID``) is proved in a container by
-``cli/tests/local/test_static_connector_host.py`` and on a cluster by
+proxy dropped to ``PROXY_UID``) is proved on a cluster by
 ``tools/identity-e2e/connector_workload.py``.
 """
 
@@ -68,7 +67,10 @@ def test_proof_hosting_started_unprivileged_refuses_before_the_implementation_ru
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     _make_tls_bundle(tmp_path)
-    _write_proxy_identity(tmp_path)
+    identity, _key = _write_proxy_identity(tmp_path)
+    # Mounted root-owned 0400, the identity is unreadable to an unprivileged
+    # start; the root check must come before anything reads it.
+    identity.chmod(0o000)
     marker = tmp_path / "implementation-ran"
     config_file = tmp_path / "serve.json"
     config_file.write_text(json.dumps(_document(tmp_path, marker, proof=True)), encoding="utf-8")

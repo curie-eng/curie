@@ -380,12 +380,17 @@ class _ProofIsolation:
     def __init__(self, identity_file: str) -> None:
         self._identity_file = identity_file
 
-    async def require_unreadable(self) -> None:
+    @staticmethod
+    def require_root() -> None:
+        # Checked before anything reads the root-owned identity file, so a
+        # host started without root gets this message, not a file error.
         if os.geteuid() != 0:
             raise ProofIsolationError(
                 "proof_required static hosting must start as root to run the "
                 "implementation under a separate user"
             )
+
+    async def require_unreadable(self) -> None:
         probe = await asyncio.create_subprocess_exec(
             sys.executable,
             "-I",
@@ -397,7 +402,7 @@ class _ProofIsolation:
         if await probe.wait() != 0:
             raise ProofIsolationError(
                 "the proxy identity file must not be readable by the implementation "
-                f"user {IMPLEMENTATION_UID}; mount it owned by root or {PROXY_UID} with mode 0400"
+                f"user {IMPLEMENTATION_UID}; mount it owned by root with mode 0400"
             )
 
     @staticmethod
@@ -409,11 +414,17 @@ class _ProofIsolation:
         os.setgroups([])
         os.setresgid(IMPLEMENTATION_GID, PROXY_GID, PROXY_GID)
         os.setresuid(IMPLEMENTATION_UID, PROXY_UID, PROXY_UID)
-        if os.getresuid() != (IMPLEMENTATION_UID, PROXY_UID, PROXY_UID) or os.getgroups():
+        if (
+            os.getresuid() != (IMPLEMENTATION_UID, PROXY_UID, PROXY_UID)
+            or os.getresgid() != (IMPLEMENTATION_GID, PROXY_GID, PROXY_GID)
+            or os.getgroups()
+        ):
             raise ProofIsolationError("the proxy could not drop its privileges")
 
 
 async def serve(config: HostConfig, env: Mapping[str, str]) -> int:
+    if config.proof_required and config.proof is not None:
+        _ProofIsolation.require_root()
     main, upload = config.proxy_configs(env)
     listeners = [(config.listener, main)]
     if config.upload is not None and upload is not None:
