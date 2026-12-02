@@ -211,7 +211,7 @@ def verify_proxy_auth_signature(claims: ProxyAuthClaims, public_key_b64: str) ->
         raise ValueError("invalid proxy auth signature") from None
 
 
-def _decode_caller_public_keys(encoded_keys: Sequence[str]) -> tuple[Ed25519PublicKey, ...]:
+def decode_caller_public_keys(encoded_keys: Sequence[str]) -> tuple[Ed25519PublicKey, ...]:
     keys: list[Ed25519PublicKey] = []
     for encoded in encoded_keys:
         try:
@@ -251,7 +251,7 @@ def _verified_payload(
     public_keys: Sequence[str], token: str, *, expected_prefix: str
 ) -> dict[str, Any]:
     """Verify a worker-signed ``<prefix>.<payload>.<signature>`` token and decode its claims."""
-    keys = _decode_caller_public_keys(public_keys)
+    keys = decode_caller_public_keys(public_keys)
     if not isinstance(token, str) or not token or len(token) > _MAX_CALLER_TOKEN_CHARS:
         raise ProofRefused("malformed")
     if not token.isascii():

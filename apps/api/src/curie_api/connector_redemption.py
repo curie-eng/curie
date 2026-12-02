@@ -29,9 +29,9 @@ from .config import Settings
 from .connector_decisions import arguments_digest
 from .connector_proofs import (
     ConnectorProofSigner,
-    _decode_caller_public_keys,
     agent_subject,
     connector_audience,
+    decode_caller_public_keys,
 )
 from .crud import approvals as approvals_crud
 from .models import Agent, Approval, ConnectorApprovalRedemption, HostedConnectorRegistration
@@ -56,7 +56,7 @@ def verify_grant(settings: Settings, token: str) -> VerifiedGrant:
     proxy = settings.connector_proxy()
     if proxy is None or not proxy.public_keys:
         raise ProofRefused("authority_unavailable")
-    keys = _decode_caller_public_keys(proxy.public_keys)
+    keys = decode_caller_public_keys(proxy.public_keys)
     if not isinstance(token, str) or not token.isascii() or len(token) > _MAX_GRANT_CHARS:
         raise ProofRefused("malformed")
     parts = token.split(".")
