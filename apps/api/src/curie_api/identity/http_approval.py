@@ -30,7 +30,7 @@ from curie_api.connector_decisions import (
     installation_issuer,
     requested_proof,
 )
-from curie_api.connector_proofs import connector_audience
+from curie_api.connector_proofs import connector_audience, installation_proof_issuer
 from curie_api.crud import approvals as approvals_crud
 from curie_api.crud import channels as channels_crud
 from curie_api.crud import hosted_connectors as hosted_connectors_crud
@@ -1160,7 +1160,7 @@ def connector_requester(
         original.outcome == current.outcome == "unresolved" and original.independent_human
         and scope.namespace.kind == "slack_workspace"
     ):
-        issuer = installation_issuer(get_settings().connector_proof_issuer)
+        issuer = installation_issuer(installation_proof_issuer(get_settings()))
         return DecisionIdentity(
             kind="slack", issuer=f"{issuer}:slack:{scope.namespace.key}", subject=scope.native_id,
         )

@@ -50,6 +50,7 @@ from curie_api.approver_dm import DmCard
 from curie_api.authorizer import authorize_approval
 from curie_api.config import get_settings
 from curie_api.connector_decisions import DecisionIdentity, installation_issuer, proof_target
+from curie_api.connector_proofs import installation_proof_issuer
 from curie_api.crud import approvals as approvals_crud
 from curie_api.models import (
     Agent,
@@ -1023,7 +1024,7 @@ async def _listed_actor(
             or principal.subject not in approvers.users
         ):
             _refuse(403, "identity_policy")
-        issuer = installation_issuer(get_settings().connector_proof_issuer)
+        issuer = installation_issuer(installation_proof_issuer(get_settings()))
         actor = DecisionIdentity(
             kind="operator", issuer=f"{issuer}:operator", subject=principal.subject,
         )
@@ -1336,7 +1337,7 @@ async def _decide(
                         or sender.namespace.kind != "slack_workspace"
                     ):
                         _refuse(403, "identity_policy")
-                    issuer = installation_issuer(get_settings().connector_proof_issuer)
+                    issuer = installation_issuer(installation_proof_issuer(get_settings()))
                     sealed_actor = DecisionIdentity(
                         kind="slack", issuer=f"{issuer}:slack:{sender.namespace.key}",
                         subject=sender.native_id,
