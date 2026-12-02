@@ -894,7 +894,7 @@ fn source_signer_route() -> serde_json::Value {
             "connector": "ledger",
             "tool": "prepare_entry",
             "key_id": "prep-1",
-            "public_key": "MCowBQYDK2VwAyEAGb9ECWmEzf6FQbrBZ9w7lshQhqowtrbLDFw4rXAxZuE",
+            "public_key": "Gb9ECWmEzf6FQbrBZ9w7lshQhqowtrbLDFw4rXAxZuE",
         },
     })
 }

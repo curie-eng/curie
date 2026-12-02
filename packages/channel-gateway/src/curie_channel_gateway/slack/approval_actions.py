@@ -116,6 +116,8 @@ def ack_kwargs(digest: str | None) -> dict[str, Any]:
     """Resolver keyword for a checked acknowledgement; nothing when unchecked."""
 
     return {"source_revision_sha256": digest} if digest is not None else {}
+
+
 _NOTE_BLOCK_ID = "note"
 _NOTE_ACTION_ID = "note-input"
 

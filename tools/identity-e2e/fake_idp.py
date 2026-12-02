@@ -475,6 +475,25 @@ def _handler(provider: Provider, *, lookup: bool) -> type[BaseHTTPRequestHandler
                 self._send(200, {"ok": False, "error": "channel_not_found"})
                 return
             stamp = fields.get("ts") or f"{time.time():.6f}"
+            blocks = fields.get("blocks")
+            if isinstance(blocks, str):
+                try:
+                    blocks = json.loads(blocks)
+                except ValueError:
+                    blocks = None
+            # What a scenario reads back: where a card or reply landed and what
+            # it showed. Tokens arrive in headers and are never recorded.
+            provider.record(
+                {
+                    "type": "slack_post",
+                    "method": self.path.removeprefix("/api/"),
+                    "channel": channel,
+                    "thread_ts": fields.get("thread_ts"),
+                    "ts": stamp,
+                    "text": str(fields.get("text") or "")[:2000],
+                    "blocks": blocks if isinstance(blocks, list) else None,
+                }
+            )
             self._send(200, {"ok": True, "channel": channel, "ts": stamp})
 
         def _roster(self, raw: bytes) -> None:
