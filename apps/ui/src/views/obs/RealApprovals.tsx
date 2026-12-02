@@ -179,6 +179,11 @@ function ApprovalDetail({
   const [note, setNote] = useState("");
   const [busy, setBusy] = useState<"approved" | "rejected" | null>(null);
   const [resolveError, setResolveError] = useState<string | null>(null);
+  // A transcribed request names the source revision the connector flagged. The
+  // box starts unchecked; checking it is the human's statement that they
+  // compared the request against that revision, and only then is it sent.
+  const sourceRevision = approval.source_revision ?? null;
+  const [sourceVerified, setSourceVerified] = useState(false);
 
   const pending = approval.status === "pending";
 
@@ -203,6 +208,7 @@ function ApprovalDetail({
       await resolveApproval(approval.id, {
         decision,
         note: note.trim() || undefined,
+        ...(sourceRevision !== null && sourceVerified ? { source_revision: sourceRevision } : {}),
       });
       dispatch({ type: "toast", message: `Approval ${decision}` });
       onResolved();
@@ -289,6 +295,25 @@ function ApprovalDetail({
                 {session.subject}
               </span>
             </div>
+            {sourceRevision !== null ? (
+              <div data-testid="source-ack" style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+                <div style={{ color: C.text2, fontSize: 12.5 }}>
+                  Source revision:{" "}
+                  <span data-testid="source-revision" style={{ color: C.text, fontFamily: C.mono }}>
+                    {sourceRevision}
+                  </span>
+                </div>
+                <label style={{ display: "flex", gap: 8, alignItems: "center", color: C.text, fontSize: 13 }}>
+                  <input
+                    type="checkbox"
+                    aria-label="Verified against the source document"
+                    checked={sourceVerified}
+                    onChange={(e) => setSourceVerified(e.target.checked)}
+                  />
+                  Verified against the source document
+                </label>
+              </div>
+            ) : null}
             <textarea
               aria-label="note"
               value={note}

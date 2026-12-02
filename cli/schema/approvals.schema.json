@@ -79,6 +79,13 @@
             "null"
           ]
         },
+        "source_revision": {
+          "description": "The source revision a human must confirm before approving, present when the creating connector flagged the request as transcribed from a source document; null otherwise. Approval needs --source-revision equal to this value; rejection does not. Optional so payloads from earlier CLI versions remain valid.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "current_route_approvers": {
           "description": "Present on pending records only. The current explicit approvers block read from the agent route binding when the list was fetched, or null if there is no explicit block or no current binding. This is display context, not a creation time snapshot or a claim about who can resolve later. Resolution reads the route binding again. Optional so payloads from earlier CLI versions remain valid.",
           "type": [

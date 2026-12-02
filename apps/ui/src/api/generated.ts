@@ -6393,6 +6393,8 @@ export interface components {
             resolved_by: string | null;
             /** Route */
             route: string | null;
+            /** Source Revision */
+            source_revision?: string | null;
             /** Status */
             status: string;
             /** Summary */
@@ -6719,6 +6721,8 @@ export interface components {
             resolved_by: string | null;
             /** Route */
             route: string | null;
+            /** Source Revision */
+            source_revision?: string | null;
             /** Status */
             status: string;
             /** Summary */
@@ -6966,6 +6970,10 @@ export interface components {
             decision: "approved" | "rejected";
             /** Note */
             note?: string | null;
+            /** Source Revision */
+            source_revision?: string | null;
+            /** Source Revision Sha256 */
+            source_revision_sha256?: string | null;
         };
         /**
          * ApprovalRouteBinding
@@ -6994,6 +7002,7 @@ export interface components {
             /** Resolution */
             resolution: components["schemas"]["ApprovalResolutionTarget"] | components["schemas"]["ApprovalRequestingSurfaceTarget"] | components["schemas"]["ApprovalApproverDmTarget"];
             separation?: components["schemas"]["ApprovalSeparation"] | null;
+            source_ticket_signer?: components["schemas"]["SourceTicketSignerRegistration"] | null;
         };
         /**
          * ApprovalRouteBindingOut
@@ -13560,6 +13569,27 @@ export interface components {
             repository: string;
             /** Revision */
             revision: string;
+        };
+        /**
+         * SourceTicketSignerRegistration
+         * @description A provenance-only preparation signer on an explicit-users route (ADR 0297).
+         *
+         *     The same connector, tool, key id and public key as ``approver_ticket``, and
+         *     no ceiling: the route's ``approvers.users`` list decides who resolves. Its
+         *     ``cat2`` tickets carry an empty ``approvers`` array and the signed source
+         *     provenance an approver must acknowledge. It enables neither dynamic
+         *     selection nor requester exclusion, and is mutually exclusive with an
+         *     ``approver_ticket`` registration for the same connector tool.
+         */
+        SourceTicketSignerRegistration: {
+            /** Connector */
+            connector: string;
+            /** Key Id */
+            key_id: string;
+            /** Public Key */
+            public_key: string;
+            /** Tool */
+            tool: string;
         };
         /**
          * SourceTraceOut

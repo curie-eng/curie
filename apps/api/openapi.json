@@ -2540,6 +2540,17 @@
             ],
             "title": "Route"
           },
+          "source_revision": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Source Revision"
+          },
           "status": {
             "title": "Status",
             "type": "string"
@@ -3336,6 +3347,17 @@
             ],
             "title": "Route"
           },
+          "source_revision": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Source Revision"
+          },
           "status": {
             "title": "Status",
             "type": "string"
@@ -3848,6 +3870,29 @@
               }
             ],
             "title": "Note"
+          },
+          "source_revision": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Source Revision"
+          },
+          "source_revision_sha256": {
+            "anyOf": [
+              {
+                "pattern": "^[0-9a-f]{64}$",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Source Revision Sha256"
           }
         },
         "required": [
@@ -3950,6 +3995,16 @@
             "anyOf": [
               {
                 "$ref": "#/components/schemas/ApprovalSeparation"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "source_ticket_signer": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/SourceTicketSignerRegistration"
               },
               {
                 "type": "null"
@@ -19026,6 +19081,36 @@
           "revision"
         ],
         "title": "SourceBindingEntry",
+        "type": "object"
+      },
+      "SourceTicketSignerRegistration": {
+        "additionalProperties": false,
+        "description": "A provenance-only preparation signer on an explicit-users route (ADR 0297).\n\nThe same connector, tool, key id and public key as ``approver_ticket``, and\nno ceiling: the route's ``approvers.users`` list decides who resolves. Its\n``cat2`` tickets carry an empty ``approvers`` array and the signed source\nprovenance an approver must acknowledge. It enables neither dynamic\nselection nor requester exclusion, and is mutually exclusive with an\n``approver_ticket`` registration for the same connector tool.",
+        "properties": {
+          "connector": {
+            "title": "Connector",
+            "type": "string"
+          },
+          "key_id": {
+            "title": "Key Id",
+            "type": "string"
+          },
+          "public_key": {
+            "title": "Public Key",
+            "type": "string"
+          },
+          "tool": {
+            "title": "Tool",
+            "type": "string"
+          }
+        },
+        "required": [
+          "connector",
+          "tool",
+          "key_id",
+          "public_key"
+        ],
+        "title": "SourceTicketSignerRegistration",
         "type": "object"
       },
       "SourceTraceOut": {
