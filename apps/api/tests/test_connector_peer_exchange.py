@@ -163,8 +163,10 @@ def test_peer_render_mounts_the_credential_and_admits_the_caller(
     assert targets["acme-dev/ledger"]["mcp_url"].startswith(f"http://{ledger_obj}.acme-ns.svc")
 
     ledger_proxy = _container_env(manifests, ledger_obj, "caller-proxy")
-    assert ledger_proxy["CURIE_CALLER_PROXY_PEER_CALLERS"] == peers["relay"]["audience"]
-    assert ledger_proxy["CURIE_CALLER_PROXY_PEER_ADMITS"] == peers["origin"]
+    assert json.loads(ledger_proxy["CURIE_CALLER_PROXY_PEER_CALLERS"]) == [
+        peers["relay"]["audience"]
+    ]
+    assert json.loads(ledger_proxy["CURIE_CALLER_PROXY_PEER_ADMITS"]) == [peers["origin"]]
 
     ingress = next(
         m
@@ -348,7 +350,7 @@ def test_peer_exchange_refuses_bad_credentials_parents_and_bindings(
     agent_id = peers["agent"]["id"]
     dropped = client.put(
         f"/agents/{agent_id}/connectors/ledger",
-        json={"peer_callers": []},
+        json={"proof_required": True, "peer_callers": []},
         headers=auth_headers,
     )
     assert dropped.status_code == 200, dropped.text
@@ -356,7 +358,10 @@ def test_peer_exchange_refuses_bad_credentials_parents_and_bindings(
     assert resp.status_code == 403 and resp.json()["detail"] == "wrong_audience"
     restored = client.put(
         f"/agents/{agent_id}/connectors/ledger",
-        json={"peer_callers": [{"agent": "acme-dev", "connector": "relay"}]},
+        json={
+            "proof_required": True,
+            "peer_callers": [{"agent": "acme-dev", "connector": "relay"}],
+        },
         headers=auth_headers,
     )
     assert restored.status_code == 200
@@ -418,12 +423,14 @@ def test_peer_caller_configuration_is_validated(
         {"peer_upload_url": "https://acme.example/upload?x=1"},
     ):
         resp = client.put(
-            f"/agents/{agent_id}/connectors/ledger", json=payload, headers=auth_headers
+            f"/agents/{agent_id}/connectors/ledger",
+            json={"proof_required": True, **payload},
+            headers=auth_headers,
         )
         assert resp.status_code == 422, (payload, resp.text)
     cleared = client.put(
         f"/agents/{agent_id}/connectors/ledger",
-        json={"peer_upload_url": None},
+        json={"proof_required": True, "peer_upload_url": None},
         headers=auth_headers,
     )
     assert cleared.status_code == 200
