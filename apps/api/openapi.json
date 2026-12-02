@@ -7615,6 +7615,22 @@
         "title": "ConnectorManifests",
         "type": "object"
       },
+      "ConnectorPeerCredentialRegister": {
+        "additionalProperties": false,
+        "description": "Register ONLY the SHA-256 of a connector's locally generated peer credential.",
+        "properties": {
+          "credential_sha256": {
+            "pattern": "^[0-9a-f]{64}$",
+            "title": "Credential Sha256",
+            "type": "string"
+          }
+        },
+        "required": [
+          "credential_sha256"
+        ],
+        "title": "ConnectorPeerCredentialRegister",
+        "type": "object"
+      },
       "ConnectorProxyIdentitySpec": {
         "description": "Public metadata an applier uses to generate a per-connector proxy keypair.\n\nCarries zero private key material. The applier generates an Ed25519 keypair\nlocally, writes the Secret directly to Kubernetes, and registers only the\npublic key via ``PUT /agents/{agent_id}/connectors/{connector}/proxy-key``.",
         "properties": {
@@ -7645,6 +7661,28 @@
             },
             "title": "Labels",
             "type": "object"
+          },
+          "peer_credential_secret_name": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Peer Credential Secret Name"
+          },
+          "registered_peer_credential_sha256": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Registered Peer Credential Sha256"
           },
           "registered_public_key": {
             "anyOf": [
@@ -11841,6 +11879,32 @@
             ],
             "title": "Admitted Agents"
           },
+          "peer_callers": {
+            "anyOf": [
+              {
+                "items": {
+                  "$ref": "#/components/schemas/PeerCallerRef"
+                },
+                "maxItems": 64,
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Peer Callers"
+          },
+          "peer_upload_url": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Peer Upload Url"
+          },
           "proof_required": {
             "title": "Proof Required",
             "type": "boolean"
@@ -11906,6 +11970,11 @@
             "title": "Effective Proof Required",
             "type": "boolean"
           },
+          "has_peer_credential": {
+            "default": false,
+            "title": "Has Peer Credential",
+            "type": "boolean"
+          },
           "has_proxy_public_key": {
             "title": "Has Proxy Public Key",
             "type": "boolean"
@@ -11914,6 +11983,42 @@
             "format": "uuid",
             "title": "Id",
             "type": "string"
+          },
+          "peer_callers": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Peer Callers"
+          },
+          "peer_mcp_url": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Peer Mcp Url"
+          },
+          "peer_upload_url": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Peer Upload Url"
           },
           "proof_required": {
             "title": "Proof Required",
@@ -13422,6 +13527,66 @@
           "next_cursor"
         ],
         "title": "Page",
+        "type": "object"
+      },
+      "PeerCallerRef": {
+        "additionalProperties": false,
+        "description": "One hosted connector, by its agent and connector names, in the same tenant.",
+        "properties": {
+          "agent": {
+            "maxLength": 255,
+            "minLength": 1,
+            "title": "Agent",
+            "type": "string"
+          },
+          "connector": {
+            "maxLength": 63,
+            "minLength": 1,
+            "title": "Connector",
+            "type": "string"
+          }
+        },
+        "required": [
+          "agent",
+          "connector"
+        ],
+        "title": "PeerCallerRef",
+        "type": "object"
+      },
+      "PeerExchangeRequest": {
+        "additionalProperties": false,
+        "description": "A calling connector asks for a workload token addressed to a peer (ADR 0297).",
+        "properties": {
+          "aud": {
+            "maxLength": 256,
+            "minLength": 1,
+            "title": "Aud",
+            "type": "string"
+          },
+          "body_sha256": {
+            "anyOf": [
+              {
+                "pattern": "^[0-9a-f]{64}$",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Body Sha256"
+          },
+          "scope": {
+            "maxLength": 32,
+            "minLength": 1,
+            "title": "Scope",
+            "type": "string"
+          }
+        },
+        "required": [
+          "aud",
+          "scope"
+        ],
+        "title": "PeerExchangeRequest",
         "type": "object"
       },
       "PersonalContextEnrollmentOut": {
@@ -24423,6 +24588,85 @@
           }
         },
         "summary": "Configure Agent Connector",
+        "tags": [
+          "agents"
+        ]
+      }
+    },
+    "/agents/{agent_id}/connectors/{connector}/peer-credential": {
+      "put": {
+        "description": "Register ONLY the SHA-256 of a locally generated peer-exchange credential.\n\nADR 0297 hosted peer calls: the credential bytes stay in the connector's\nSecret; a new digest replaces the old one and revokes the old credential.",
+        "operationId": "register_agent_connector_peer_credential_agents__agent_id__connectors__connector__peer_credential_put",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "agent_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "title": "Agent Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "connector",
+            "required": true,
+            "schema": {
+              "title": "Connector",
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "x-api-key",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "X-Api-Key"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ConnectorPeerCredentialRegister"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HostedConnectorRegistrationOut"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Register Agent Connector Peer Credential",
         "tags": [
           "agents"
         ]
@@ -37890,6 +38134,48 @@
           }
         },
         "summary": "Exchange Workload Proof",
+        "tags": [
+          "connector proofs"
+        ]
+      }
+    },
+    "/v1/connector-proofs/peer-exchange": {
+      "post": {
+        "description": "Exchange an agent workload token received by A for one addressed to peer B.\n\nA authenticates with its peer credential and presents, in\n``X-Curie-Workload``, the unexpired direct agent token its own proxy\nforwarded to it. The minted token's ``sub`` is A's connector URN, its\n``act.sub`` is the originating agent, and its expiry is capped by the\nparent. A peer token is never exchanged again (no second hop).",
+        "operationId": "exchange_peer_workload_proof_v1_connector_proofs_peer_exchange_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PeerExchangeRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/WorkloadExchangeResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Exchange Peer Workload Proof",
         "tags": [
           "connector proofs"
         ]
