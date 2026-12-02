@@ -193,6 +193,8 @@ reconciler_docs = docs(
 reconciler_vap = find(reconciler_docs, "ValidatingAdmissionPolicy", "acme-curie-worker-secrets")
 reconciler_expr = reconciler_vap["spec"]["validations"][0]["expression"]
 assert "-proxy-identity" in reconciler_expr and "curie.dev/connector-owner" in reconciler_expr, reconciler_expr
+# ADR 0297 hosted peer calls: the reconciler also writes -peer-credential Secrets.
+assert "-peer-credential" in reconciler_expr, reconciler_expr
 plain_sandbox_docs = docs(
     render(
         "--kube-version", "1.31.0",
@@ -202,6 +204,7 @@ plain_sandbox_docs = docs(
 default_vap = find(plain_sandbox_docs, "ValidatingAdmissionPolicy", "acme-curie-worker-secrets")
 default_expr = default_vap["spec"]["validations"][0]["expression"]
 assert "-proxy-identity" not in default_expr and "-tokens" in default_expr, default_expr
+assert "-peer-credential" not in default_expr, default_expr
 
 # 8. CLI reconciler preflight contract: worker Deployment carries instance + component=worker labels
 #    and exposes CURIE_CONNECTOR_RECONCILE_INTERVAL_S iff worker.connectorReconciler.enabled=true.

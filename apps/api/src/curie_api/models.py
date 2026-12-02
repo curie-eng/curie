@@ -6076,7 +6076,21 @@ class HostedConnectorRegistration(Base):
             "admitted_agents IS NULL OR jsonb_typeof(admitted_agents) = 'array'",
             name="hosted_connector_registrations_admitted_agents_ck",
         ),
+        CheckConstraint(
+            "peer_callers IS NULL OR jsonb_typeof(peer_callers) = 'array'",
+            name="hosted_connector_registrations_peer_callers_ck",
+        ),
+        CheckConstraint(
+            "peer_credential_sha256 IS NULL OR peer_credential_sha256 ~ '^[0-9a-f]{64}$'",
+            name="hosted_connector_registrations_peer_credential_sha256_ck",
+        ),
         Index("ix_hosted_connector_registrations_tenant_id", "tenant_id"),
+        Index(
+            "ux_hosted_connector_registrations_peer_credential_sha256",
+            "peer_credential_sha256",
+            unique=True,
+            postgresql_where=text("peer_credential_sha256 IS NOT NULL"),
+        ),
         {"schema": SCHEMA},
     )
 
@@ -6088,6 +6102,14 @@ class HostedConnectorRegistration(Base):
     proxy_key_generation: Mapped[int] = mapped_column(Integer, default=1, server_default="1")
     proxy_public_key: Mapped[str | None] = mapped_column(Text, default=None)
     admitted_agents: Mapped[list[str] | None] = mapped_column(JSONB, default=None)
+    # ADR 0297 hosted peer calls: the registration IDs admitted to call this
+    # connector as a peer, this connector's rendered caller-proxy MCP URL and
+    # its operator-configured upload URL. A calling connector's peer-exchange
+    # credential is stored only as the SHA-256 of its bytes.
+    peer_callers: Mapped[list[str] | None] = mapped_column(JSONB, default=None)
+    peer_mcp_url: Mapped[str | None] = mapped_column(Text, default=None)
+    peer_upload_url: Mapped[str | None] = mapped_column(Text, default=None)
+    peer_credential_sha256: Mapped[str | None] = mapped_column(Text, default=None)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now()
     )

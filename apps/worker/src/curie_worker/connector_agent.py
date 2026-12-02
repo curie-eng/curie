@@ -61,7 +61,9 @@ from typing import Any, Protocol
 from .connector_apply import ApplyReport, ConnectorClient, execute
 from .connector_proxy_identity import (
     ProxyIdentitySpec,
+    extract_live_peer_credential_sha256,
     extract_live_public_key,
+    generate_peer_credential,
     generate_proxy_identity,
 )
 from .connector_reconcile import OWNER_LABEL, ReconcilePlan, identity, owner_of, plan
@@ -234,6 +236,19 @@ def reconcile_agent(
                 proxy_public_key=pub_b64,
             )
             provisioned_secrets.append(secret_id)
+        if spec.peer_credential_secret_name is not None:
+            provisioned_secrets.extend(
+                _provision_peer_credential(
+                    source,
+                    client,
+                    spec,
+                    agent=agent,
+                    agent_id=agent_id,
+                    namespace=namespace,
+                    live=owned_live_by_id,
+                    protected=protected,
+                )
+            )
 
     # Hidden from the plan rather than filtered out of its result: the plan's job
     # is "own it and no longer declare it -> delete it", and that judgement is
@@ -303,6 +318,45 @@ def reconcile_agent(
     if provisioned_secrets and outcome.report is not None:
         outcome.report.applied = [*provisioned_secrets, *outcome.report.applied]
     return outcome
+
+
+def _provision_peer_credential(
+    source: ManifestSource,
+    client: ConnectorClient,
+    spec: ProxyIdentitySpec,
+    *,
+    agent: str,
+    agent_id: str,
+    namespace: str,
+    live: dict[tuple[str, str], dict[str, Any]],
+    protected: set[tuple[str, str]],
+) -> list[tuple[str, str]]:
+    """Keep one connector's peer-exchange credential Secret and its registered digest equal.
+
+    ADR 0297 hosted peer calls: the credential is generated here, where its
+    Secret is written, and only its SHA-256 is registered with the API. A live
+    Secret whose digest is not the registered one is registered (the API
+    replaces the old digest); a missing or unusable Secret gets a fresh
+    credential. The Secret is written before its digest is registered, so a
+    crash between the two leaves a Secret the next pass registers.
+    """
+
+    assert spec.peer_credential_secret_name is not None
+    secret_id = ("Secret", spec.peer_credential_secret_name)
+    protected.add(secret_id)
+    register = getattr(source, "register_peer_credential", None)
+    if register is None:
+        raise RuntimeError("manifest source does not support registering peer credentials")
+    live_secret = live.get(secret_id)
+    digest = extract_live_peer_credential_sha256(live_secret) if live_secret else None
+    provisioned: list[tuple[str, str]] = []
+    if digest is None:
+        secret_obj, digest = generate_peer_credential(spec)
+        client.apply(namespace, own(secret_obj, agent))
+        provisioned.append(secret_id)
+    if digest != spec.registered_peer_credential_sha256:
+        register(agent_id=agent_id, connector=spec.connector, credential_sha256=digest)
+    return provisioned
 
 
 def prune_agent(

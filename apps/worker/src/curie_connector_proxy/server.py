@@ -15,10 +15,19 @@ accepts bodyless GET and DELETE. Declared routes admit connector-scoped
 ADR 0271 decision 7: when an admitted ``tools/call`` spends a grant, the proxy
 tells the connector so with one ``X-Curie-Grant-Verified`` header carrying the
 grant's ``jti``. Inbound copies of that header are dropped on every path.
+
+ADR 0297 hosted peer calls: a request with no caller token and exactly one
+``X-Curie-Workload`` is a peer call when peers are configured. The proxy
+verifies the peer token (issuer, its own audience, scope and, on the upload
+listener, the spooled body digest), requires its subject to be an admitted
+peer connector and its originating agent to be an admitted agent, refuses any
+gated tool with ``peer_gated_tool`` before redemption or forwarding, and
+forwards the same token. Grant and approval headers never pass.
 """
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import ipaddress
 import json
@@ -37,7 +46,7 @@ from urllib.parse import quote, unquote, urlsplit
 
 from aiohttp import ClientError, ClientSession, ClientTimeout, TCPConnector, web
 from aiohttp.typedefs import Handler
-from curie_connector_auth import ProofRefused, mcp_args_sha256
+from curie_connector_auth import OnlineKeys, ProofRefused, Verifier, mcp_args_sha256
 from multidict import CIMultiDict, CIMultiDictProxy
 from nacl.signing import VerifyKey
 from yarl import URL
@@ -66,6 +75,12 @@ PROOF_CA_FILE_ENV = "CURIE_CALLER_PROXY_PROOF_CA_FILE"
 PROOF_IDENTITY_FILE_ENV = "CURIE_CALLER_PROXY_PROOF_IDENTITY_FILE"
 # ADR 0297 run 4: upstream tools whose approved calls carry an approval assertion.
 PROOF_APPROVAL_TOOLS_ENV = "CURIE_CALLER_PROXY_PROOF_APPROVAL_TOOLS"
+# ADR 0297 hosted peer calls: the connector URNs admitted to call this
+# connector as a peer, and the agent URNs a peer token's originating agent must be.
+PEER_CALLERS_ENV = "CURIE_CALLER_PROXY_PEER_CALLERS"
+PEER_ADMITS_ENV = "CURIE_CALLER_PROXY_PEER_ADMITS"
+# The only address a peer reaches on the main listener (ADR 0297 peer MCP URL).
+PEER_MCP_PATH = "/mcp"
 _PROOF_ENV_NAMES = (
     PROOF_ISSUER_ENV,
     PROOF_AUDIENCE_ENV,
@@ -335,6 +350,100 @@ def _routes(env: Mapping[str, str]) -> tuple[RouteConfig, ...]:
 
 
 @dataclass(frozen=True)
+class PeerConfig:
+    """Who may call this connector as a peer (ADR 0297 hosted peer calls)."""
+
+    callers: frozenset[str]
+    admits: frozenset[str]
+    verifier: Verifier
+
+
+_UUID_TEXT = r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"
+
+
+def _urn_list(env: Mapping[str, str], name: str, kind: str, tenant: str) -> frozenset[str]:
+    problem = f"{name} must be a JSON list of {kind} URNs in this connector's tenant"
+    try:
+        items = json.loads(env.get(name, ""))
+    except ValueError:
+        raise ValueError(problem) from None
+    return _urns(items, name, kind, tenant)
+
+
+def _urns(items: object, name: str, kind: str, tenant: str) -> frozenset[str]:
+    problem = f"{name} must be a list of {kind} URNs in this connector's tenant"
+    pattern = re.compile(rf"urn:curie:{kind}:{re.escape(tenant)}:{_UUID_TEXT}")
+    if not isinstance(items, list) or not all(
+        isinstance(item, str) and pattern.fullmatch(item) for item in items
+    ):
+        raise ValueError(problem)
+    if len(set(items)) != len(items):
+        raise ValueError(f"{name} names one URN twice")
+    return frozenset(items)
+
+
+def peer_from_lists(
+    proof_config: proof.ProofProxyConfig,
+    *,
+    callers: object,
+    admits: object,
+    jwks_origin: str | None = None,
+) -> PeerConfig:
+    """Validate peer caller connector URNs and admitted agent URNs for this connector."""
+
+    tenant = proof_config.tenant_id
+    return peer_config(
+        proof_config,
+        callers=_urns(callers, "peer_callers", "connector", tenant),
+        admits=_urns(admits, "peer_admits", "agent", tenant),
+        jwks_origin=jwks_origin,
+    )
+
+
+def peer_config(
+    proof_config: proof.ProofProxyConfig,
+    *,
+    callers: frozenset[str],
+    admits: frozenset[str],
+    jwks_origin: str | None = None,
+) -> PeerConfig:
+    """A peer verifier pinned to this connector's issuer, audience, key origin and CA.
+
+    The key origin is the configured JWKS origin when there is one (a static
+    host names it separately), otherwise the origin of the exchange URL.
+    """
+
+    if proof_config.audience in callers:
+        raise ValueError("a connector cannot be its own peer caller")
+    origin = jwks_origin or f"https://{urlsplit(proof_config.exchange_url).netloc}"
+    verifier = Verifier(
+        proof_config.issuer,
+        proof_config.audience,
+        OnlineKeys(origin, proof_config.ca_pem.encode("ascii")),
+    )
+    return PeerConfig(callers=callers, admits=admits, verifier=verifier)
+
+
+def _peer_from_env(
+    env: Mapping[str, str], proof_config: proof.ProofProxyConfig | None
+) -> PeerConfig | None:
+    present = [name for name in (PEER_CALLERS_ENV, PEER_ADMITS_ENV) if env.get(name, "").strip()]
+    if not present:
+        return None
+    if proof_config is None:
+        raise ValueError(f"{present[0]} requires {PROOF_REQUIRED_ENV}=true")
+    if len(present) != 2:
+        missing = PEER_ADMITS_ENV if present[0] == PEER_CALLERS_ENV else PEER_CALLERS_ENV
+        raise ValueError(f"{missing} is required with {present[0]}")
+    tenant = proof_config.tenant_id
+    return peer_config(
+        proof_config,
+        callers=_urn_list(env, PEER_CALLERS_ENV, "connector", tenant),
+        admits=_urn_list(env, PEER_ADMITS_ENV, "agent", tenant),
+    )
+
+
+@dataclass(frozen=True)
 class ProxyConfig:
     listen_port: int
     upstream_port: int
@@ -356,6 +465,8 @@ class ProxyConfig:
     # ADR 0297 run 4: gated upstream tools whose grant is redeemed at the API
     # for a signed approval assertion instead of being spent in the grant store.
     approval_tools: frozenset[str] = frozenset()
+    # ADR 0297 hosted peer calls: present when peer connectors may call this one.
+    peer: PeerConfig | None = None
 
     @classmethod
     def from_env(cls, env: Mapping[str, str]) -> ProxyConfig:
@@ -387,6 +498,7 @@ class ProxyConfig:
         ):
             raise ValueError(f"{ADMITS_ENV} must be a JSON list of agent names")
         store_url = _grant_store_dsn(env)
+        proof_config = _proof_from_env(env)
         upstream_host = env.get(UPSTREAM_HOST_ENV)
         if upstream_host is not None and not _is_loopback_host(upstream_host):
             raise ValueError(
@@ -403,8 +515,9 @@ class ProxyConfig:
             grant_store=_ValkeyGrantStore(store_url) if store_url else None,
             upstream_host=upstream_host,
             routes=_routes(env),
-            proof=_proof_from_env(env),
+            proof=proof_config,
             approval_tools=_approval_tools(env),
+            peer=_peer_from_env(env, proof_config),
         )
         if config.approval_tools and config.proof is None:
             raise ValueError(f"{PROOF_APPROVAL_TOOLS_ENV} requires {PROOF_REQUIRED_ENV}=true")
@@ -1100,6 +1213,12 @@ async def _decide_and_forward(
             request.path,
         )
         return web.json_response(proof_refusal_body("malformed"), status=REFUSAL_STATUS)
+    if (
+        config.peer is not None
+        and not request.headers.getall(caller.HEADER, [])
+        and _peer_token(request.headers) is not None
+    ):
+        return await _peer_decide_and_forward(request, spools)
     if config.upload_path is not None and _spelling(request.rel_url.raw_path) == _spelling(
         config.upload_path
     ):
@@ -1255,23 +1374,6 @@ async def _decide_and_forward(
     )
     if refusal is not None:
         return web.json_response(refusal_body(refusal), status=REFUSAL_STATUS)
-    config = request.app[_CONFIG]
-    target = URL.build(
-        scheme="http",
-        host="127.0.0.1",
-        port=config.upstream_port,
-        path=request.rel_url.raw_path,
-        query_string=request.rel_url.raw_query_string,
-        encoded=True,
-    )
-    # ADR 0229. Only here, after every admission check: a refused request
-    # has already been answered, so the declared Host vouches only for callers
-    # the proxy verified.
-    if config.upstream_host is not None:
-        host = config.upstream_host
-        forwarded["Host"] = (
-            f"[{host}]:{config.upstream_port}" if ":" in host else f"{host}:{config.upstream_port}"
-        )
     # ADR 0178 decision 5. The token stays stripped. The connector sees the
     # verified claims as headers only this proxy can set.
     for name, value in _identity_headers(decision, route=route is not None, attested=attested):
@@ -1291,6 +1393,162 @@ async def _decide_and_forward(
         data = counted.chunks()
     else:
         data = request.content if request.body_exists else None
+    return await _relay(
+        request, forwarded, data, route=route, counted=counted, agent=decision.agent
+    )
+
+
+def _peer_token(headers: CIMultiDictProxy[str]) -> str | None:
+    """The one exactly spelled ``X-Curie-Workload`` value, or None.
+
+    Only the hyphenated spelling marks a peer call: an underscore spelling
+    never does, so it is stripped and the request falls to the caller path.
+    """
+
+    values = [
+        value for name, value in headers.items() if name.lower() == proof.WORKLOAD_HEADER.lower()
+    ]
+    return values[0] if len(values) == 1 and values[0] else None
+
+
+def _peer_refused(request: web.Request, code: str, status: int = REFUSAL_STATUS) -> web.Response:
+    logger.info(
+        "caller=peer outcome=proof_refused code=%s method=%s path=%r",
+        code,
+        request.method,
+        request.path,
+    )
+    return web.json_response(proof_refusal_body(code), status=status)
+
+
+async def _peer_decide_and_forward(
+    request: web.Request, spools: list[_UploadSpool]
+) -> web.StreamResponse:
+    """Admit, refuse or forward one peer call (ADR 0297 hosted peer calls).
+
+    The token is verified before anything else is decided about the call. A
+    peer reaches only ``/mcp`` on the main listener and the upload path on the
+    upload listener. A ``tools/call`` of any gated tool is refused
+    ``peer_gated_tool`` before redemption or forwarding, whatever grant or
+    approval header the request carries, since a peer cannot hold a grant
+    bound to this connector in this version.
+    """
+
+    config = request.app[_CONFIG]
+    peer = config.peer
+    assert peer is not None
+    token = _peer_token(request.headers)
+    assert token is not None
+    route = _route(request)
+    forwarded = _forwardable(request.headers)
+    body: bytes | None = None
+    spool: _UploadSpool | None = None
+    calls: tuple[_ToolCall, ...] = ()
+    if config.upload_only:
+        if route is None:
+            return _peer_refused(request, "binding_mismatch")
+        if not _identity_encoded(request.headers):
+            return _peer_refused(request, "malformed")
+        if _declared_too_large(request, route.max_body_bytes):
+            return _too_large(request, None, route)
+        spool = _UploadSpool(route.max_body_bytes)
+        spools.append(spool)
+        try:
+            await spool.fill(request)
+        except _BodyTooLarge:
+            return _too_large(request, None, route)
+    else:
+        upload = config.upload_path is not None and _spelling(
+            request.rel_url.raw_path
+        ) == _spelling(config.upload_path)
+        if route is not None or _shadows_route(request) or upload:
+            return _peer_refused(request, "binding_mismatch")
+        # The peer MCP address is exactly ``/mcp``; nothing else on the server is a peer's.
+        if request.rel_url.raw_path != PEER_MCP_PATH:
+            return _peer_refused(request, "binding_mismatch")
+        if _mcp_transport_refusal(request, forwarded) is not None:
+            return _peer_refused(request, "malformed")
+        # Every peer POST is read and inspected; one without a JSON-RPC body is malformed.
+        if request.method == "POST":
+            if _declared_too_large(request, _MAX_BODY_BYTES):
+                return _too_large(request, None, None)
+            try:
+                body = await request.read()
+            except web.HTTPRequestEntityTooLarge:
+                return _too_large(request, None, None)
+            if len(body) > _MAX_BODY_BYTES:
+                return _too_large(request, None, None)
+            try:
+                calls = _tool_calls(body, inspect_mcp=True).calls
+            except (ValueError, RecursionError):
+                return _peer_refused(request, "malformed")
+    try:
+        workload = await asyncio.to_thread(
+            peer.verifier.verify_workload,
+            [(proof.WORKLOAD_HEADER, token)],
+            "upload" if spool is not None else "mcp",
+            spool.sha256 if spool is not None else None,
+        )
+    except ProofRefused as exc:
+        status = 503 if exc.code == "authority_unavailable" else REFUSAL_STATUS
+        return _peer_refused(request, exc.code, status)
+    # A direct agent token reaches the server only through this proxy's own
+    # exchange; presented here without a caller token it is no peer call.
+    if (
+        workload.act is None
+        or workload.sub not in peer.callers
+        or workload.act.sub not in peer.admits
+    ):
+        return _peer_refused(request, "binding_mismatch")
+    if any(_is_gated(config, call.name) for call in calls):
+        return _peer_refused(request, "peer_gated_tool")
+    logger.info(
+        "caller=peer outcome=admitted method=%s path=%r%s",
+        request.method,
+        request.path,
+        f" route={route.path!r}" if route is not None else "",
+    )
+    forwarded.add(proof.WORKLOAD_HEADER, token)
+    data: object
+    if spool is not None:
+        forwarded.popall("Content-Length", None)
+        forwarded["Content-Length"] = str(spool.size)
+        data = spool.chunks()
+    elif body is not None:
+        data = body
+    else:
+        data = None
+    return await _relay(request, forwarded, data, route=route, counted=None, agent=None)
+
+
+async def _relay(
+    request: web.Request,
+    forwarded: CIMultiDict[str],
+    data: object,
+    *,
+    route: RouteConfig | None,
+    counted: _CountedBody | None,
+    agent: str | None,
+) -> web.StreamResponse:
+    """Forward an admitted request to the server on loopback and stream its answer back."""
+
+    config = request.app[_CONFIG]
+    target = URL.build(
+        scheme="http",
+        host="127.0.0.1",
+        port=config.upstream_port,
+        path=request.rel_url.raw_path,
+        query_string=request.rel_url.raw_query_string,
+        encoded=True,
+    )
+    # ADR 0229. Only here, after every admission check: a refused request
+    # has already been answered, so the declared Host vouches only for callers
+    # the proxy verified.
+    if config.upstream_host is not None:
+        host = config.upstream_host
+        forwarded["Host"] = (
+            f"[{host}]:{config.upstream_port}" if ":" in host else f"{host}:{config.upstream_port}"
+        )
     try:
         answer = await request.app[_UPSTREAM].request(
             request.method,
@@ -1300,16 +1558,16 @@ async def _decide_and_forward(
             allow_redirects=False,
         )
     except _BodyTooLarge:
-        return _too_large(request, decision.agent, route)
+        return _too_large(request, agent, route)
     except ClientError:
         if counted is not None and counted.exceeded:
-            return _too_large(request, decision.agent, route)
+            return _too_large(request, agent, route)
         return web.Response(status=502, text="the connector server is unreachable\n")
     if counted is not None and counted.exceeded:
         # The server answered before the body ran past the limit. What it
         # answered was about a truncated body, so the caller never sees it.
         answer.release()
-        return _too_large(request, decision.agent, route)
+        return _too_large(request, agent, route)
     try:
         response = web.StreamResponse(
             status=answer.status, reason=answer.reason, headers=_forwardable(answer.headers)
