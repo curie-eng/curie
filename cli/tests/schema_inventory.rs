@@ -168,7 +168,7 @@ fn approval_route_split_is_a_v2_schema_contract() {
         .iter()
         .find(|entry| entry["result"] == "ApprovalsOutput")
         .expect("ApprovalsOutput inventory entry");
-    assert_eq!(approvals["version"], "2.6");
+    assert_eq!(approvals["version"], "2.7");
 }
 
 #[test]

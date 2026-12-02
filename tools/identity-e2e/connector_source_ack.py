@@ -533,10 +533,11 @@ class Scenario:
             self.state["operator_token"] = json.loads(minted.stdout)["operator_principal"]["token"]
         return str(self.state["operator_token"])
 
-    def operator(self, approval_id: str, revision: str | None = None) -> int:
+    def operator(self, approval_id: str, revision: str | None = None) -> tuple[int, str]:
+        """The listed operator's CLI resolve: its exit code and its output, for diagnosis."""
         target = self.target
         extra = [] if revision is None else ["--source-revision", revision]
-        return run(
+        done = run(
             [
                 target.curie_bin,
                 "cluster",
@@ -560,7 +561,12 @@ class Scenario:
                 "CURIE_APPROVAL_PRINCIPAL_TOKEN": self.operator_token(),
             },
             cwd=REPO,
-        ).returncode
+        )
+        return done.returncode, (done.stdout + done.stderr).strip()[-600:]
+
+    def _ok_operator(self, approval_id: str, revision: str | None) -> None:
+        code, output = self.operator(approval_id, revision)
+        verify(code == 0, f"the operator resolve exited {code}: {output}")
 
     def console(self, approval_id: str, revision: str | None = None) -> tuple[int, Any]:
         if "console_cookie" not in self.state:
@@ -741,9 +747,17 @@ class Scenario:
             verify(SOURCE_ACK_LABEL in json.dumps(control), "the control label is wrong")
         with rows.row("bare and wrong-revision approval attempts leave the request pending"):
             approval_id = self.state["flagged_id"]
-            outcomes = {
+            cli = {
                 "cli without --source-revision": self.operator(approval_id),
                 "cli with a wrong revision": self.operator(approval_id, WRONG_REVISION),
+            }
+            for name, (code, output) in cli.items():
+                verify(
+                    code != 0 and "source_ack_required" in output,
+                    f"{name} was not refused for its acknowledgement: {output}",
+                )
+            outcomes = {
+                **{name: code for name, (code, _) in cli.items()},
                 "Slack unchecked": self.slack(approval_id, None),
                 "Slack checked for another revision": self.slack(
                     approval_id, source_ack_value(WRONG_REVISION)
@@ -782,7 +796,7 @@ class Scenario:
             self.state["empty_approvers"].append(approved["claims"]["approvers"])
         with rows.row("the listed CLI operator with --source-revision reaches the connector"):
             approved = self.approve_flagged(
-                lambda a: verify(self.operator(a, REVISION) == 0, "the operator resolve failed"),
+                lambda a: self._ok_operator(a, REVISION),
                 {"kind": "operator", "issuer": OPERATOR_ISSUER, "subject": OPERATOR},
             )
             self.state["empty_approvers"].append(approved["claims"]["approvers"])
@@ -808,7 +822,7 @@ class Scenario:
             conversation, _ = self.gated(ticket)
             approval_id = self.pending(conversation)
             decided = time.time()
-            verify(self.operator(approval_id) == 0, "the bare operator resolve failed")
+            self._ok_operator(approval_id, None)
             row = self.row(approval_id)
             verify(row["status"] == "approved", f"the approval is {row['status']}")
             verify(row["proof_source_ack"] is None, "an unflagged approval stored an ack")
