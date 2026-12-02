@@ -1387,7 +1387,15 @@ async def _pause_for_approval(
     try:
         card_message = _approval_card_message(
             created.id, display_summary, approver_emails=card_approver_emails,
-            granted_arguments=created.granted_arguments,
+            # A V1 receipt (an ordinary row, which a source signer route
+            # creates) echoes no arguments, so the card reads the revision
+            # from the arguments this turn sent. Display only: the API judges
+            # an acknowledgement against its own creation snapshot.
+            granted_arguments=(
+                created.granted_arguments
+                if created.granted_arguments is not None
+                else outcome.approval_granted_arguments
+            ),
         )
         # The card's own target: a policy-routed card belongs to no
         # conversation (it posts top-level in a channel that never asked),
