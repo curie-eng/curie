@@ -10,7 +10,7 @@ from typing import Any
 from uuid import UUID, uuid4
 
 import pytest
-from curie_api.config import Settings
+from curie_api.config import Settings, get_settings
 from curie_api.connector_proofs import ConnectorProofSigner, agent_subject
 from curie_connector_auth import PinnedKeys, Verifier
 from curie_connector_auth._wire import b64encode
@@ -381,7 +381,11 @@ def test_peer_exchange_refuses_bad_credentials_parents_and_bindings(
         )
         assert off.status_code == 200, off.text
         resp = _exchange(client, peers["relay_bearer"], parent_token, body)
-        assert resp.status_code == 403 and resp.json()["detail"] == "binding_mismatch", connector
+        # Proof off forgets peer state: ledger is no peer target, relay holds no credential.
+        expected = (
+            (403, "wrong_audience") if connector == "ledger" else (401, "invalid_peer_credential")
+        )
+        assert (resp.status_code, resp.json()["detail"]) == expected, connector
         on = client.put(
             f"/agents/{agent_id}/connectors/{connector}",
             json={"proof_required": True},
@@ -480,8 +484,15 @@ def test_a_connector_that_loses_its_peer_targets_loses_its_credential(
 
 
 def test_a_hosted_connector_turned_remote_forgets_its_peer_state(
-    client: TestClient, auth_headers: dict[str, str], peers: dict[str, Any]
+    client: TestClient,
+    auth_headers: dict[str, str],
+    peers: dict[str, Any],
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    # With proof required install-wide, turning the row's flag off keeps ledger a
+    # proof connector, so only the remote conversion itself can forget its state.
+    monkeypatch.setenv("CURIE_CONNECTOR_PROOF_REQUIRED", "true")
+    get_settings.cache_clear()
     agent_id = peers["agent"]["id"]
     listed = client.get(f"/agents/{agent_id}/connectors", headers=auth_headers)
     before = {row["connector"]: row for row in listed.json()}["ledger"]
@@ -507,7 +518,90 @@ def test_a_hosted_connector_turned_remote_forgets_its_peer_state(
         "    workload_proof_verification: true\n",
     )
     _render(client, auth_headers, agent_id, remote)
+    _assert_ledger_is_no_peer(client, auth_headers, peers)
+
+
+def _assert_ledger_is_no_peer(
+    client: TestClient,
+    auth_headers: dict[str, str],
+    peers: dict[str, Any],
+    toward: tuple[int, str] = (401, "invalid_peer_credential"),
+) -> None:
+    """Ledger holds no peer state, and no exchange reaches it or comes from it.
+
+    ``toward`` is the refusal for relay's exchange toward ledger: a render that
+    drops ledger also leaves relay with no target, so relay's own credential
+    is gone too; without a render relay keeps it and ledger is no target.
+    """
+    listed = client.get(f"/agents/{peers['agent']['id']}/connectors", headers=auth_headers)
+    ledger = {row["connector"]: row for row in listed.json()}["ledger"]
+    assert ledger["peer_mcp_url"] is None
+    assert ledger["has_peer_credential"] is False
+    resp = _exchange(
+        client,
+        peers["relay_bearer"],
+        _parent(peers, audience=peers["relay"]["audience"]),
+        {"aud": peers["ledger"]["audience"], "scope": "mcp"},
+    )
+    assert (resp.status_code, resp.json().get("detail")) == toward, resp.status_code
+    origin = _exchange(
+        client,
+        peers["ledger_bearer"],
+        _parent(peers, audience=peers["ledger"]["audience"]),
+        {"aud": peers["relay"]["audience"], "scope": "mcp"},
+    )
+    assert origin.status_code == 401, origin.status_code
+
+
+def _deploy(client: TestClient, auth_headers: dict[str, str], agent_id: str, ver: str) -> str:
+    resp = client.post(
+        "/deployments",
+        json={"agent_id": agent_id, "version_id": ver, "environment": "dev"},
+        headers=auth_headers,
+    )
+    assert resp.status_code == 201, resp.text
+    return str(resp.json()["id"])
+
+
+def test_a_connector_no_active_version_declares_forgets_its_peer_state(
+    client: TestClient, auth_headers: dict[str, str], peers: dict[str, Any]
+) -> None:
+    agent_id = peers["agent"]["id"]
+    first = _deploy(client, auth_headers, agent_id, peers["ver"])
+    without = _upload_bundle(
+        client,
+        auth_headers,
+        agent_id,
+        "connectors:\n  relay:\n    image: acme/relay:1.0\n    workload_proof_verification: true\n",
+    )
+
+    # Rendering a version no deployment runs changes nothing.
+    _render(client, auth_headers, agent_id, without)
     listed = client.get(f"/agents/{agent_id}/connectors", headers=auth_headers)
-    after = {row["connector"]: row for row in listed.json()}["ledger"]
-    assert after["peer_mcp_url"] is None
-    assert after["has_peer_credential"] is False
+    assert {row["connector"]: row for row in listed.json()}["ledger"]["has_peer_credential"]
+
+    # Once deployed, ledger stays a peer while the older active deployment declares it.
+    _deploy(client, auth_headers, agent_id, without)
+    _render(client, auth_headers, agent_id, without)
+    listed = client.get(f"/agents/{agent_id}/connectors", headers=auth_headers)
+    assert {row["connector"]: row for row in listed.json()}["ledger"]["has_peer_credential"]
+
+    ended = client.delete(f"/deployments/{first}", headers=auth_headers)
+    assert ended.status_code == 204, ended.text
+    _render(client, auth_headers, agent_id, without)
+    _assert_ledger_is_no_peer(client, auth_headers, peers)
+
+
+def test_turning_proof_off_forgets_peer_state_before_any_render(
+    client: TestClient, auth_headers: dict[str, str], peers: dict[str, Any]
+) -> None:
+    agent_id = peers["agent"]["id"]
+    for proof_required in (False, True):
+        resp = client.put(
+            f"/agents/{agent_id}/connectors/ledger",
+            json={"proof_required": proof_required},
+            headers=auth_headers,
+        )
+        assert resp.status_code == 200, resp.text
+    # Proof is back on, but no render has recorded ledger as a peer again.
+    _assert_ledger_is_no_peer(client, auth_headers, peers, toward=(403, "wrong_audience"))

@@ -71,9 +71,16 @@ from ..connector_proofs import (
 )
 from ..deps import SessionDep, StoreDep
 from ..e2e_connector import prepare_connectors
-from ..models import Agent, AgentChannel, ConnectorCapability, HostedConnectorRegistration
+from ..models import (
+    Agent,
+    AgentChannel,
+    AgentVersion,
+    ConnectorCapability,
+    HostedConnectorRegistration,
+)
 from ..publication_policy import PublicationPolicyConflict
 from ..runner_resources import RunnerResourcesError, quota_refusal
+from ..storage import ObjectStore
 
 
 def _carries_secret_input(error: dict[str, Any]) -> bool:
@@ -1212,6 +1219,9 @@ async def configure_agent_connector(
         peer_upload_url=data.peer_upload_url,
         peer_upload_url_provided="peer_upload_url" in fields,
     )
+    if not (settings.connector_proof_required or row.proof_required):
+        # Without proof the connector is no peer: re-enabling proof starts from a new render.
+        row = await crud_hosted_connectors.clear_peer_state(session, row)
     return _registration_out(row, settings)
 
 
@@ -1345,6 +1355,40 @@ async def _peer_render_facts(
         tuple(sorted(callers, key=lambda item: item.audience)),
         tuple(sorted(set(admits))),
     )
+
+
+async def _declared_connector_names(
+    store: ObjectStore, version: AgentVersion, settings: Settings, agent_name: str
+) -> set[str] | None:
+    """Connector names another active version declares for this agent.
+
+    None when the bundle cannot be read: the caller then clears nothing, so
+    no peer state is cleared on a guess.
+    """
+
+    if version.bundle_ref is None:
+        return set()
+    data = await store.get(version.bundle_ref)
+
+    def _names() -> set[str] | None:
+        with tempfile.TemporaryDirectory() as tmp:
+            try:
+                bundles.extract_and_validate(
+                    data,
+                    Path(tmp),
+                    max_uncompressed_bytes=settings.bundle_max_uncompressed_bytes,
+                    max_compression_ratio=settings.bundle_max_compression_ratio,
+                    max_members=settings.bundle_max_members,
+                )
+                declared = restrict_connectors(
+                    bundles.read_connectors(Path(tmp)),
+                    connectors_for_agent(bundles.read_deploy_targets(Path(tmp)), agent_name),
+                )
+            except Exception:  # noqa: BLE001 - unreadable means keep, never clear
+                return None
+            return set(declared.connectors)
+
+    return await run_in_threadpool(_names)
 
 
 @router.get("/{agent_id}/versions/{version_id}/connectors", response_model=ConnectorManifests)
@@ -1496,6 +1540,28 @@ async def read_version_connectors(
         )
         proof_rows.append((name, row, admitted))
 
+    # A registration this version no longer declares stays a peer only while
+    # some active deployment still declares it; rendering an old version
+    # changes nothing.
+    dropped = [
+        row
+        for name, row in sorted(existing_regs.items())
+        if name not in declared.connectors
+        and (row.peer_mcp_url is not None or row.peer_credential_sha256 is not None)
+    ]
+    if dropped:
+        active = await crud_deployments.list_active_deployment_versions(session, agent.id)
+        if any(item.id == version.id for item in active):
+            still_declared: set[str] | None = set()
+            for other in active:
+                if other.id == version.id or still_declared is None:
+                    continue
+                names = await _declared_connector_names(store, other, settings, agent_name)
+                still_declared = None if names is None else still_declared | names
+            for row in dropped:
+                if still_declared is not None and row.connector not in still_declared:
+                    await crud_hosted_connectors.clear_peer_state(session, row)
+
     for name, row, admitted in proof_rows:
         assert signer_cache is not None
         issuer, jwks_origin, ca_cm, ca_key = signer_cache
@@ -1549,6 +1615,7 @@ async def read_version_connectors(
                 ),
             )
         )
+
 
     def _render() -> ConnectorManifests:
         secret_name = f"{release}-{agent_name}-connector-secrets"

@@ -413,6 +413,9 @@ async def _peer_target(
         return None
     if caller.id not in crud_hosted_connectors.peer_caller_ids(target):
         return None
+    # Only a hosted connector whose render recorded its peer MCP URL is a peer target.
+    if target.peer_mcp_url is None:
+        return None
     return target
 
 
