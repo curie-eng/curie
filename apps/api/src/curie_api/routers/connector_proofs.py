@@ -1,4 +1,4 @@
-"""Signed proxy-to-API workload proof exchange endpoint (ADR 0297 Run 2a)."""
+"""Signed proxy-to-API workload proof exchange endpoint (ADR 0297 runs 2a and 2b)."""
 
 from __future__ import annotations
 
@@ -22,6 +22,7 @@ from ..connector_proofs import (
     parse_proxy_auth_unverified,
     verify_caller_token,
     verify_proxy_auth_signature,
+    verify_upload_token,
 )
 from ..crud import agents as crud_agents
 from ..crud import hosted_connectors as crud_hosted_connectors
@@ -130,7 +131,7 @@ async def exchange_workload_proof(
     session: SessionDep,
     response: Response,
 ) -> WorkloadExchangeResponse:
-    """Exchange a verified caller ``cct`` for a short-lived ``curie-workload+jwt``."""
+    """Exchange a verified ``cct`` (MCP) or ``ccu`` (upload) for a ``curie-workload+jwt``."""
     response.headers["Cache-Control"] = "no-store"
     registration = proxy.registration
     settings = proxy.settings
@@ -142,7 +143,9 @@ async def exchange_workload_proof(
             detail="wrong_audience",
             headers={"Cache-Control": "no-store"},
         )
-    if data.scope != "mcp":
+    # ADR 0297: an MCP token carries no body digest; an upload token always
+    # carries the digest of the exact bytes the proxy spooled.
+    if (data.scope, data.body_sha256 is None) not in (("mcp", True), ("upload", False)):
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="binding_mismatch",
@@ -164,9 +167,17 @@ async def exchange_workload_proof(
         )
 
     try:
-        verified_caller = verify_caller_token(
-            caller_proxy.public_keys, data.caller_token, now=proxy.now
-        )
+        if data.scope == "upload":
+            verified_caller = verify_upload_token(
+                caller_proxy.public_keys,
+                data.caller_token,
+                connector=registration.connector,
+                now=proxy.now,
+            )
+        else:
+            verified_caller = verify_caller_token(
+                caller_proxy.public_keys, data.caller_token, now=proxy.now
+            )
     except ProofRefused as exc:
         code = exc.code
         http_status = (
@@ -216,7 +227,8 @@ async def exchange_workload_proof(
             tenant_id=registration.tenant_id,
             audience=expected_connector_aud,
             subject=agent_subject(registration.tenant_id, caller_agent.id),
-            scope="mcp",
+            scope="upload" if data.scope == "upload" else "mcp",
+            body_sha256=data.body_sha256,
             parent_exp=verified_caller.exp,
         )
     except ProofRefused as exc:

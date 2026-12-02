@@ -7,6 +7,13 @@ with ``OnlineKeys`` against the rendered HTTPS JWKS origin and CA bundle before 
 MCP handler runs. Refusals return HTTP 403 (or 503 for ``authority_unavailable``) and
 emit ``curie_connector_auth``'s ``connector_proof_refused`` log event to stderr without
 executing any tool handler.
+
+When ``CURIE_CONNECTOR_UPLOAD_PROOF_REQUIRED`` is ``true`` it also serves
+``POST /v1/upload``: the body is spooled, hashed with ``upload_sha256`` and verified
+with ``verify_workload(scope="upload", body_sha256=...)`` before the upload handler
+records it. ``FIXTURE_BIND_HOST`` selects the bind address (static hosting needs
+loopback), and ``FIXTURE_IDENTITY_PROBE_PATH`` names a file the fixture tries to
+read once at startup, logging whether the read was denied.
 """
 
 from __future__ import annotations
@@ -22,9 +29,10 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
-from curie_connector_auth import OnlineKeys, ProofRefused, Verifier
+from curie_connector_auth import OnlineKeys, ProofRefused, Verifier, upload_sha256
 
 MCP_PATH = "/mcp"
+UPLOAD_PATH = "/v1/upload"
 DEFAULT_PORT = 8000
 MAX_REQUEST_BYTES = 1024 * 1024
 PROTOCOL_VERSIONS = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")
@@ -84,9 +92,10 @@ class WorkloadFixtureServer(ThreadingHTTPServer):
     allow_reuse_address = True
     daemon_threads = True
 
-    def __init__(self, address: tuple[str, int], verifier: Verifier) -> None:
+    def __init__(self, address: tuple[str, int], verifier: Verifier, *, uploads: bool) -> None:
         super().__init__(address, WorkloadFixtureHandler)
         self.verifier = verifier
+        self.uploads = uploads
         self._lock = threading.Lock()
         self._effect_count = 0
 
@@ -169,7 +178,33 @@ class WorkloadFixtureHandler(BaseHTTPRequestHandler):
         raw = self.rfile.read(length)
         return raw if len(raw) == length else None
 
+    def _upload(self) -> None:
+        # ADR 0297: spool, hash, verify, then release those same bytes.
+        raw = self._body()
+        if raw is None:
+            self._json(400, {"error": "framed body required"}, close=True)
+            return
+        try:
+            claims = self.server.verifier.verify_workload(
+                list(self.headers.items()), "upload", body_sha256=upload_sha256([raw])
+            )
+        except ProofRefused as exc:
+            status_code = 503 if exc.code == "authority_unavailable" else 403
+            self._json(status_code, {"error": exc.code}, close=True)
+            return
+        count = self.server.next_effect()
+        summary = (
+            f"verified count={count} sub={claims.sub} tenant_id={claims.tenant_id} "
+            f"aud={claims.aud} scope={claims.scope} body_sha256={claims.body_sha256} "
+            f"bytes={len(raw)}"
+        )
+        print(f"upload_executed {summary}", file=sys.stderr, flush=True)
+        self._json(200, {"result": summary})
+
     def do_POST(self) -> None:  # noqa: N802
+        if self.server.uploads and self.path.split("?", 1)[0] == UPLOAD_PATH:
+            self._upload()
+            return
         if not self._on_mcp():
             self._send(404, b"", content_type=None, close=True)
             return
@@ -253,6 +288,18 @@ class WorkloadFixtureHandler(BaseHTTPRequestHandler):
         self._error(200, request_id, METHOD_NOT_FOUND, "method not found")
 
 
+def _probe(path: Path) -> str:
+    """Try to read the proxy identity as the implementation's own user."""
+
+    try:
+        path.read_bytes()
+    except PermissionError:
+        return "denied"
+    except OSError:
+        return "unavailable"
+    return "readable"
+
+
 def main() -> None:
     _configure_logging()
     required = _require_env("CURIE_CONNECTOR_PROOF_REQUIRED")
@@ -265,12 +312,18 @@ def main() -> None:
     ca_pem = ca_file.read_bytes()
     verifier = Verifier(issuer, audience, OnlineKeys(jwks_origin, ca_pem))
     port = int(os.environ.get("PORT", str(DEFAULT_PORT)))
+    host = os.environ.get("FIXTURE_BIND_HOST", "0.0.0.0")
+    uploads = os.environ.get("CURIE_CONNECTOR_UPLOAD_PROOF_REQUIRED", "") == "true"
+    probe = os.environ.get("FIXTURE_IDENTITY_PROBE_PATH", "")
+    if probe:
+        print(f"identity_probe result={_probe(Path(probe))}", file=sys.stderr, flush=True)
     print(
-        f"connector_workload_fixture listening port={port} issuer={issuer} aud={audience}",
+        f"connector_workload_fixture listening port={port} issuer={issuer} aud={audience} "
+        f"uploads={uploads}",
         file=sys.stderr,
         flush=True,
     )
-    server = WorkloadFixtureServer(("0.0.0.0", port), verifier)
+    server = WorkloadFixtureServer((host, port), verifier, uploads=uploads)
     server.serve_forever()
 
 

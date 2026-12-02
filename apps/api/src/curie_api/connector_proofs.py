@@ -59,7 +59,8 @@ _CALLER_CLAIM_SETS = frozenset(
 _PRINCIPAL_FIELDS = frozenset({"tenant_id", "issuer", "subject"})
 _ISSUER_MAX_CHARS = 2048
 _SUBJECT_MAX_CHARS = 256
-_WRONG_CALLER_PREFIXES = frozenset({"ccr", "ccu", "ccg"})
+_WORKER_TOKEN_PREFIXES = frozenset({"cct", "ccr", "ccu", "ccg"})
+_UPLOAD_CLAIMS = frozenset({"agent", "connector", "exp"})
 
 
 @dataclass(frozen=True, slots=True)
@@ -231,10 +232,10 @@ def _validate_caller_principal(value: object) -> bool:
     )
 
 
-def verify_caller_token(
-    public_keys: Sequence[str], token: str, *, now: int
-) -> VerifiedCallerToken:
-    """Verify a worker-minted ``cct`` caller token matching the shared vector corpus."""
+def _verified_payload(
+    public_keys: Sequence[str], token: str, *, expected_prefix: str
+) -> dict[str, Any]:
+    """Verify a worker-signed ``<prefix>.<payload>.<signature>`` token and decode its claims."""
     keys = _decode_caller_public_keys(public_keys)
     if not isinstance(token, str) or not token or len(token) > _MAX_CALLER_TOKEN_CHARS:
         raise ProofRefused("malformed")
@@ -244,9 +245,9 @@ def verify_caller_token(
     if len(parts) != 3:
         raise ProofRefused("malformed")
     prefix, payload_part, sig_part = parts
-    if prefix in _WRONG_CALLER_PREFIXES:
-        raise ProofRefused("wrong_type")
-    if prefix != "cct":
+    if prefix != expected_prefix:
+        if prefix in _WORKER_TOKEN_PREFIXES:
+            raise ProofRefused("wrong_type")
         raise ProofRefused("malformed")
     try:
         payload_bytes = b64decode(payload_part)
@@ -267,10 +268,16 @@ def verify_caller_token(
         raise ProofRefused("bad_signature")
 
     try:
-        parsed = decode_object(payload_bytes)
+        return decode_object(payload_bytes)
     except ValueError:
         raise ProofRefused("malformed") from None
 
+
+def verify_caller_token(
+    public_keys: Sequence[str], token: str, *, now: int
+) -> VerifiedCallerToken:
+    """Verify a worker-minted ``cct`` caller token matching the shared vector corpus."""
+    parsed = _verified_payload(public_keys, token, expected_prefix="cct")
     if frozenset(parsed) not in _CALLER_CLAIM_SETS:
         raise ProofRefused("malformed")
     agent = parsed["agent"]
@@ -289,6 +296,36 @@ def verify_caller_token(
             raise ProofRefused("malformed")
     if "principal" in parsed and not _validate_caller_principal(parsed["principal"]):
         raise ProofRefused("malformed")
+    if exp <= now:
+        raise ProofRefused("expired")
+    return VerifiedCallerToken(agent=agent, exp=exp)
+
+
+def verify_upload_token(
+    public_keys: Sequence[str], token: str, *, connector: str, now: int
+) -> VerifiedCallerToken:
+    """Verify a worker-minted ``ccu`` upload capability bound to ``connector``.
+
+    Its signed claims are exactly ``agent``, ``connector`` and ``exp``, the shape
+    the upload listener admits; a capability for another connector is a binding
+    mismatch.
+    """
+    parsed = _verified_payload(public_keys, token, expected_prefix="ccu")
+    if frozenset(parsed) != _UPLOAD_CLAIMS:
+        raise ProofRefused("malformed")
+    agent = parsed["agent"]
+    named = parsed["connector"]
+    exp = parsed["exp"]
+    if (
+        not isinstance(agent, str)
+        or not agent
+        or not isinstance(named, str)
+        or not named
+        or type(exp) is not int
+    ):
+        raise ProofRefused("malformed")
+    if named != connector:
+        raise ProofRefused("binding_mismatch")
     if exp <= now:
         raise ProofRefused("expired")
     return VerifiedCallerToken(agent=agent, exp=exp)

@@ -1,18 +1,32 @@
-"""Prove ADR 0297 Run 2a workload proof on hosted MCP calls on a disposable Kubernetes context.
+"""Prove ADR 0297 workload proof on hosted MCP calls and static-host uploads.
 
-Load the source-built API, worker, runner, and workload-fixture images into the
-context before running this scenario. The scenario installs its own Helm release,
-creates two agents sharing one connector name and fixture image, drives real agent
-tool calls through ``curie cluster message``, exercises direct missing/expired/
-wrong-audience refusals and signer-unavailable ``503 authority_unavailable``
-semantics, checks immutable UUID preservation across ``helm upgrade``, and removes
-the release and namespace on exit.
+Load the source-built API, worker, runner, and workload-fixture images
+(``tools/identity-e2e/connector_workload_fixture.Dockerfile``) and the Valkey
+image into a disposable Kubernetes context before running this scenario. The
+scenario installs its own Helm release, creates two agents sharing one
+connector name and fixture image, drives real agent tool calls through
+``curie cluster message``, exercises direct missing/expired/wrong-audience
+refusals and signer-unavailable ``503 authority_unavailable`` semantics, checks
+immutable UUID preservation across ``helm upgrade``, and removes the release and
+namespace on exit.
+
+Run 2b adds a static connector host (``curie_connector_proxy.hosting``) for the
+first agent's connector, with a proof-required upload listener and a TLS Valkey
+grant store. It reuses the reconciled connector's proxy identity, so the API
+exchange authenticates it, and checks that the implementation cannot read that
+identity, that a verified upload reaches the handler, that direct uploads with
+no token, an expired token, the wrong audience or changed bytes are refused,
+and that with the signer down no upload reaches the handler.
+
+Every acceptance row prints one ``PASS <row>`` line; the first failure prints
+``FAIL <row>: <reason>`` and the scenario exits nonzero.
 """
 
 from __future__ import annotations
 
 import argparse
 import base64
+import hashlib
 import http.client
 import io
 import json
@@ -91,6 +105,104 @@ expired = f"{signing_input}.{sig}"
 
 print(json.dumps({"wrong_audience": wrong_aud, "expired": expired, "issuer": signer.issuer}))
 """
+
+MINT_UPLOAD_PROBES = """
+import json
+import math
+import sys
+import time
+from uuid import UUID, uuid4
+from curie_api.config import get_settings
+from curie_api.connector_proofs import ConnectorProofSigner
+from curie_connector_auth._wire import TYPES, b64encode
+
+req = json.loads(sys.stdin.read())
+signer = ConnectorProofSigner(get_settings())
+tenant = UUID(req["tenant_id"])
+digest = req["body_sha256"]
+
+
+def mint(audience):
+    return signer.mint_workload(
+        tenant_id=tenant,
+        audience=audience,
+        subject=req["subject"],
+        scope="upload",
+        body_sha256=digest,
+    ).token
+
+
+now = math.floor(time.time())
+keyset = signer._keysets()["workload"]
+header = {"alg": "EdDSA", "typ": TYPES["workload"], "kid": keyset.keys[0]["kid"]}
+claims = {
+    "iss": signer.issuer,
+    "tenant_id": str(tenant),
+    "aud": req["audience"],
+    "sub": req["subject"],
+    "act": None,
+    "iat": now - 120,
+    "exp": now - 60,
+    "jti": str(uuid4()),
+    "scope": "upload",
+    "body_sha256": digest,
+}
+encoded = ".".join(
+    b64encode(json.dumps(part, separators=(",", ":")).encode()) for part in (header, claims)
+)
+expired = f"{encoded}.{b64encode(keyset.active.sign(encoded.encode('ascii')))}"
+print(
+    json.dumps(
+        {
+            "valid": mint(req["audience"]),
+            "wrong_audience": mint(req["other_audience"]),
+            "expired": expired,
+        }
+    )
+)
+"""
+
+MINT_CCU = """
+import json
+import os
+import sys
+import time
+from curie_worker import caller_token
+
+req = json.loads(sys.stdin.read())
+seed = os.environ["CURIE_CONNECTOR_CALLER_SIGNING_KEY"].strip()
+tok = caller_token.mint_upload(
+    seed, agent=req["agent"], connector=req["connector"], exp=int(time.time()) + 300
+)
+print(json.dumps({"ccu": tok}))
+"""
+
+# Lists each process's user IDs inside the static host, as root via kubectl exec.
+PROCESS_IDS = """
+import json
+import pathlib
+
+rows = []
+for proc in pathlib.Path("/proc").iterdir():
+    if not proc.name.isdigit():
+        continue
+    try:
+        cmdline = (proc / "cmdline").read_bytes().replace(b"\\0", b" ").decode().strip()
+        status = (proc / "status").read_text()
+    except OSError:
+        continue
+    uids = next(line.split()[1:] for line in status.splitlines() if line.startswith("Uid:"))
+    rows.append({"cmdline": cmdline, "uids": [int(uid) for uid in uids]})
+print(json.dumps(rows))
+"""
+
+STATIC_HOST = "static-workload-host"
+STATIC_VALKEY = "static-valkey"
+STATIC_SECRET = "static-workload-host-config"
+STATIC_GRANT_USER = "workload"
+UPLOAD_PATH = "/v1/upload"
+IMPLEMENTATION_UID = 65532
+PROXY_UID = 65531
 
 MINT_CCT = """
 import json
@@ -269,6 +381,109 @@ def _http_post_raw(
         conn.close()
 
 
+@contextmanager
+def row(name: str) -> Iterator[None]:
+    """Print one PASS or FAIL line for an acceptance row; a failure stops the run."""
+    try:
+        yield
+    except BaseException as exc:
+        reason = str(exc).splitlines()[0] if str(exc) else type(exc).__name__
+        print(f"FAIL {name}: {reason}", flush=True)
+        raise
+    print(f"PASS {name}", flush=True)
+
+
+def _http_post_upload(
+    port: int, body: bytes, headers: dict[str, str]
+) -> tuple[int, dict[str, Any]]:
+    return _http_post_raw(
+        port, UPLOAD_PATH, body, {"Content-Type": "application/octet-stream", **headers}
+    )
+
+
+def _generate_valkey_tls(directory: Path) -> None:
+    """A CA and a leaf for the static Valkey Service, valid under strict X.509 checks."""
+    run(
+        "openssl",
+        "req",
+        "-x509",
+        "-newkey",
+        "ec",
+        "-pkeyopt",
+        "ec_paramgen_curve:P-256",
+        "-noenc",
+        "-days",
+        "1",
+        "-subj",
+        "/CN=static-valkey-ca",
+        "-addext",
+        "basicConstraints=critical,CA:TRUE",
+        "-addext",
+        "keyUsage=critical,keyCertSign,cRLSign",
+        "-keyout",
+        str(directory / "ca-key.pem"),
+        "-out",
+        str(directory / "ca.pem"),
+        private=True,
+    )
+    run(
+        "openssl",
+        "req",
+        "-new",
+        "-newkey",
+        "ec",
+        "-pkeyopt",
+        "ec_paramgen_curve:P-256",
+        "-noenc",
+        "-subj",
+        f"/CN={STATIC_VALKEY}",
+        "-addext",
+        f"subjectAltName=DNS:{STATIC_VALKEY}",
+        "-addext",
+        "keyUsage=critical,digitalSignature",
+        "-addext",
+        "extendedKeyUsage=serverAuth",
+        "-keyout",
+        str(directory / "key.pem"),
+        "-out",
+        str(directory / "leaf.csr"),
+        private=True,
+    )
+    run(
+        "openssl",
+        "x509",
+        "-req",
+        "-in",
+        str(directory / "leaf.csr"),
+        "-CA",
+        str(directory / "ca.pem"),
+        "-CAkey",
+        str(directory / "ca-key.pem"),
+        "-CAcreateserial",
+        "-days",
+        "1",
+        "-copy_extensions",
+        "copy",
+        "-out",
+        str(directory / "cert.pem"),
+        private=True,
+    )
+
+
+def _env_value(container: dict[str, Any], name: str) -> str:
+    for item in container.get("env", []):
+        if item.get("name") == name and "value" in item:
+            return str(item["value"])
+    raise AssertionError(f"rendered container has no {name}")
+
+
+def _mount_path(container: dict[str, Any], volume: str) -> str:
+    for mount in container.get("volumeMounts", []):
+        if mount["name"] == volume:
+            return str(mount["mountPath"])
+    raise AssertionError(f"rendered container does not mount {volume}")
+
+
 class Scenario:
     def __init__(self, context: str, *, curie_bin: str) -> None:
         self.context = context
@@ -312,7 +527,7 @@ class Scenario:
         )
 
     @contextmanager
-    def port_forward(self, service: str, remote_port: int) -> Iterator[int]:
+    def port_forward(self, service: str, remote_port: int, *, kind: str = "svc") -> Iterator[int]:
         local_port = _free_port()
         proc = subprocess.Popen(
             [
@@ -322,7 +537,7 @@ class Scenario:
                 "--namespace",
                 NAMESPACE,
                 "port-forward",
-                f"svc/{service}",
+                f"{kind}/{service}",
                 f"{local_port}:{remote_port}",
             ],
             stdout=subprocess.PIPE,
@@ -333,14 +548,14 @@ class Scenario:
             while time.monotonic() < deadline:
                 if proc.poll() is not None:
                     err = (proc.stderr.read() if proc.stderr else b"").decode(errors="replace")
-                    raise RuntimeError(f"port-forward svc/{service} exited early: {err}")
+                    raise RuntimeError(f"port-forward {kind}/{service} exited early: {err}")
                 try:
                     with socket.create_connection(("127.0.0.1", local_port), timeout=0.5):
                         break
                 except OSError:
                     time.sleep(0.1)
             else:
-                raise RuntimeError(f"timed out waiting for port-forward svc/{service}")
+                raise RuntimeError(f"timed out waiting for port-forward {kind}/{service}")
             yield local_port
         finally:
             proc.terminate()
@@ -565,7 +780,374 @@ class Scenario:
         )
         return str(json.loads(out.decode("utf-8"))["cct"])
 
-    def execute(self, values: Path, *, fixture_image: str, skip_upgrade: bool) -> None:
+    def mint_ccu(self, agent: str) -> str:
+        out = self.kube(
+            "exec",
+            "-i",
+            f"deployment/{WORKER_DEPLOYMENT}",
+            "--",
+            "python3",
+            "-c",
+            MINT_CCU,
+            data=json.dumps({"agent": agent, "connector": CONNECTOR_NAME}).encode("utf-8"),
+            private=True,
+        )
+        return str(json.loads(out.decode("utf-8"))["ccu"])
+
+    def mint_upload_probes(
+        self, *, tenant_id: str, audience: str, other_audience: str, subject: str, body: bytes
+    ) -> dict[str, str]:
+        out = self.kube(
+            "exec",
+            "-i",
+            f"deployment/{API_SERVICE}",
+            "--",
+            "python3",
+            "-c",
+            MINT_UPLOAD_PROBES,
+            data=json.dumps(
+                {
+                    "tenant_id": tenant_id,
+                    "audience": audience,
+                    "other_audience": other_audience,
+                    "subject": subject,
+                    "body_sha256": hashlib.sha256(body).hexdigest(),
+                }
+            ).encode("utf-8"),
+            private=True,
+        )
+        probes: dict[str, str] = json.loads(out.decode("utf-8"))
+        return probes
+
+    def static_logs(self) -> str:
+        return self.kube("logs", f"pod/{STATIC_HOST}").decode(errors="replace")
+
+    def count_uploads(self) -> int:
+        return sum(
+            1 for line in self.static_logs().splitlines() if line.startswith("upload_executed ")
+        )
+
+    def wait_pod_ready(self, name: str, *, timeout_s: int = 180) -> None:
+        try:
+            self.kube(
+                "wait",
+                "--for=condition=Ready",
+                f"pod/{name}",
+                f"--timeout={timeout_s}s",
+                timeout=timeout_s + 15,
+            )
+        except RuntimeError:
+            logs = subprocess.run(
+                ["kubectl", "--context", self.context, "-n", NAMESPACE, "logs", f"pod/{name}"],
+                capture_output=True,
+                timeout=30,
+                check=False,
+            )
+            raise RuntimeError(
+                f"pod/{name} not ready\n{logs.stdout.decode(errors='replace')[-3000:]}"
+                f"{logs.stderr.decode(errors='replace')[-1000:]}"
+            ) from None
+
+    def deploy_static_host(
+        self, hosted: dict[str, Any], *, fixture_image: str, valkey_image: str, verify_key: str
+    ) -> None:
+        """Serve the first agent's connector from a static host with proof-required uploads.
+
+        The proof settings, CA ConfigMap and reconciled proxy identity Secret are
+        read from the hosted Deployment, so the exchange authenticates this host
+        as the same registration. The host starts as root and must run the
+        implementation as a separate user that cannot read that identity.
+        """
+        pod_spec = hosted["spec"]["template"]["spec"]
+        containers = {c["name"]: c for c in pod_spec["containers"]}
+        proxy, receiver = containers["caller-proxy"], containers["server"]
+        volumes = {v["name"]: v for v in pod_spec["volumes"]}
+        ca_dir = _mount_path(proxy, "connector-proof-ca")
+        identity_dir = _mount_path(proxy, "connector-proxy-identity")
+        ca_file = _env_value(proxy, "CURIE_CALLER_PROXY_PROOF_CA_FILE")
+        identity_file = _env_value(proxy, "CURIE_CALLER_PROXY_PROOF_IDENTITY_FILE")
+        password = uuid4().hex
+        serve = {
+            "version": 1,
+            "connector": CONNECTOR_NAME,
+            "listener": {"host": "0.0.0.0", "port": 8080, "insecure_http": True},
+            "implementation": {
+                "command": ["python3", "/app/connector_workload_fixture.py"],
+                "port": 8000,
+            },
+            "public_keys": [verify_key],
+            "admits": [ALPHA_AGENT],
+            "gated_tools": [],
+            "grant_store": {
+                "host": STATIC_VALKEY,
+                "port": 6379,
+                "username": STATIC_GRANT_USER,
+                "ca_file": "/config/valkey/ca.pem",
+            },
+            "upload": {
+                "listener": {"host": "0.0.0.0", "port": 8081, "insecure_http": True},
+                "upstream_port": 8000,
+                "path": UPLOAD_PATH,
+                "max_body_bytes": 65536,
+                "proof_required": True,
+            },
+            "proof_required": True,
+            "proof": {
+                "issuer": _env_value(proxy, "CURIE_CALLER_PROXY_PROOF_ISSUER"),
+                "audience": _env_value(proxy, "CURIE_CALLER_PROXY_PROOF_AUDIENCE"),
+                "jwks_origin": _env_value(receiver, "CURIE_CONNECTOR_PROOF_JWKS_ORIGIN"),
+                "exchange_url": _env_value(proxy, "CURIE_CALLER_PROXY_PROOF_EXCHANGE_URL"),
+                "ca_file": ca_file,
+                "proxy_identity_file": identity_file,
+            },
+        }
+        with TemporaryDirectory(prefix="static-valkey-") as tmp:
+            directory = Path(tmp)
+            _generate_valkey_tls(directory)
+            files = {
+                "serve.json": json.dumps(serve),
+                "ca.pem": (directory / "ca.pem").read_text(),
+                "cert.pem": (directory / "cert.pem").read_text(),
+                "key.pem": (directory / "key.pem").read_text(),
+                "users.acl": (
+                    "user default off\n"
+                    f"user {STATIC_GRANT_USER} on >{password} "
+                    f"~connector-grant:{CONNECTOR_NAME}:* +set\n"
+                ),
+                "valkey.conf": (
+                    "port 0\ntls-port 6379\n"
+                    "tls-cert-file /config/valkey/cert.pem\n"
+                    "tls-key-file /config/valkey/key.pem\n"
+                    "tls-ca-cert-file /config/valkey/ca.pem\ntls-auth-clients no\n"
+                    'aclfile /config/valkey/users.acl\nsave ""\nappendonly no\n'
+                ),
+            }
+        secret = {
+            "apiVersion": "v1",
+            "kind": "Secret",
+            "metadata": {"name": STATIC_SECRET},
+            "stringData": {**files, "password": password},
+        }
+        labels = {"app.kubernetes.io/name": STATIC_VALKEY}
+        valkey_pod = {
+            "apiVersion": "v1",
+            "kind": "Pod",
+            "metadata": {"name": STATIC_VALKEY, "labels": labels},
+            "spec": {
+                "containers": [
+                    {
+                        "name": "valkey",
+                        "image": valkey_image,
+                        "imagePullPolicy": "IfNotPresent",
+                        "args": ["valkey-server", "/config/valkey/valkey.conf"],
+                        "volumeMounts": [
+                            {"name": "config", "mountPath": "/config/valkey", "readOnly": True}
+                        ],
+                    }
+                ],
+                "volumes": [{"name": "config", "secret": {"secretName": STATIC_SECRET}}],
+            },
+        }
+        valkey_service = {
+            "apiVersion": "v1",
+            "kind": "Service",
+            "metadata": {"name": STATIC_VALKEY},
+            "spec": {"selector": labels, "ports": [{"port": 6379, "targetPort": 6379}]},
+        }
+        host_labels = {"app.kubernetes.io/name": STATIC_HOST}
+        host_pod = {
+            "apiVersion": "v1",
+            "kind": "Pod",
+            "metadata": {"name": STATIC_HOST, "labels": host_labels},
+            "spec": {
+                "terminationGracePeriodSeconds": 30,
+                "containers": [
+                    {
+                        "name": "host",
+                        "image": fixture_image,
+                        "imagePullPolicy": "Never",
+                        "command": ["python3", "-m", "curie_connector_proxy.hosting"],
+                        # Static hosting with proof starts as root only to run the
+                        # implementation and the proxy as two separate users.
+                        "securityContext": {
+                            "runAsUser": 0,
+                            "runAsGroup": 0,
+                            "runAsNonRoot": False,
+                            "allowPrivilegeEscalation": False,
+                            "capabilities": {"drop": ["ALL"], "add": ["SETUID", "SETGID"]},
+                        },
+                        "env": [
+                            {
+                                "name": "CURIE_CONNECTOR_SERVE_CONFIG",
+                                "value": "/config/serve/serve.json",
+                            },
+                            {
+                                "name": "CURIE_CONNECTOR_GRANT_STORE_PASSWORD",
+                                "valueFrom": {
+                                    "secretKeyRef": {"name": STATIC_SECRET, "key": "password"}
+                                },
+                            },
+                            {"name": "PORT", "value": "8000"},
+                            {"name": "FIXTURE_BIND_HOST", "value": "127.0.0.1"},
+                            {"name": "FIXTURE_IDENTITY_PROBE_PATH", "value": identity_file},
+                        ],
+                        "volumeMounts": [
+                            {"name": "serve", "mountPath": "/config/serve", "readOnly": True},
+                            {"name": "valkey", "mountPath": "/config/valkey", "readOnly": True},
+                            {"name": "proof-ca", "mountPath": ca_dir, "readOnly": True},
+                            {"name": "identity", "mountPath": identity_dir, "readOnly": True},
+                        ],
+                    }
+                ],
+                "volumes": [
+                    {
+                        "name": "serve",
+                        "secret": {
+                            "secretName": STATIC_SECRET,
+                            "items": [{"key": "serve.json", "path": "serve.json"}],
+                        },
+                    },
+                    {
+                        "name": "valkey",
+                        "secret": {
+                            "secretName": STATIC_SECRET,
+                            "items": [{"key": "ca.pem", "path": "ca.pem"}],
+                            "defaultMode": 0o444,
+                        },
+                    },
+                    {"name": "proof-ca", "configMap": volumes["connector-proof-ca"]["configMap"]},
+                    {
+                        "name": "identity",
+                        "secret": {
+                            "secretName": volumes["connector-proxy-identity"]["secret"][
+                                "secretName"
+                            ],
+                            "defaultMode": 0o400,
+                        },
+                    },
+                ],
+            },
+        }
+        host_service = {
+            "apiVersion": "v1",
+            "kind": "Service",
+            "metadata": {"name": STATIC_HOST},
+            "spec": {
+                "selector": host_labels,
+                "ports": [
+                    {"name": "mcp", "port": 8080, "targetPort": 8080},
+                    {"name": "upload", "port": 8081, "targetPort": 8081},
+                ],
+            },
+        }
+        for manifest in (secret, valkey_pod, valkey_service):
+            self.kube("apply", "-f", "-", data=json.dumps(manifest).encode("utf-8"), private=True)
+        self.wait_pod_ready(STATIC_VALKEY)
+        for manifest in (host_pod, host_service):
+            self.kube("apply", "-f", "-", data=json.dumps(manifest).encode("utf-8"))
+        self.wait_pod_ready(STATIC_HOST)
+
+    def static_process_ids(self) -> list[dict[str, Any]]:
+        out = self.kube("exec", f"pod/{STATIC_HOST}", "--", "python3", "-c", PROCESS_IDS)
+        rows: list[dict[str, Any]] = json.loads(out.decode("utf-8"))
+        return rows
+
+    def upload_rows(
+        self,
+        *,
+        tenant_id: str,
+        alpha_audience: str,
+        beta_audience: str,
+        alpha_subject: str,
+    ) -> None:
+        """Run 2b: proof-required uploads through the static host."""
+        with row("static host keeps the proxy identity unreadable by the implementation"):
+            logs = self.static_logs()
+            assert "identity_probe result=denied" in logs, logs[-2000:]
+            processes = self.static_process_ids()
+            implementation = [p for p in processes if "connector_workload_fixture" in p["cmdline"]]
+            proxy = [p for p in processes if "curie_connector_proxy.hosting" in p["cmdline"]]
+            assert [p["uids"] for p in implementation] == [[IMPLEMENTATION_UID] * 4], processes
+            assert [p["uids"] for p in proxy] == [
+                [IMPLEMENTATION_UID, PROXY_UID, PROXY_UID, PROXY_UID]
+            ], processes
+
+        body = (
+            b"--acme\r\nContent-Disposition: form-data; name=file\r\n\r\n"
+            b"id,amount\r\n--acme--\r\n"
+        )
+        digest = hashlib.sha256(body).hexdigest()
+        ccu = self.mint_ccu(ALPHA_AGENT)
+        with row("proxied upload verified at the receiver (agent, audience, body digest)"):
+            with self.port_forward(STATIC_HOST, 8081) as port:
+                status, payload = _http_post_upload(port, body, {"X-Curie-Caller": ccu})
+            assert status == 200, (status, payload)
+            result = str(payload["result"])
+            for needle in (
+                "verified count=1",
+                f"sub={alpha_subject}",
+                f"tenant_id={tenant_id}",
+                f"aud={alpha_audience}",
+                "scope=upload",
+                f"body_sha256={digest}",
+            ):
+                assert needle in result, result
+            assert self.count_uploads() == 1
+
+        probes = self.mint_upload_probes(
+            tenant_id=tenant_id,
+            audience=alpha_audience,
+            other_audience=beta_audience,
+            subject=alpha_subject,
+            body=body,
+        )
+        changed = body.replace(b"id,amount", b"id,AMOUNT")
+        cases = (
+            ("direct upload with no workload token refused", body, {}, "missing"),
+            (
+                "direct upload with an expired workload token refused",
+                body,
+                {"X-Curie-Workload": probes["expired"]},
+                "expired",
+            ),
+            (
+                "direct upload with a wrong-audience workload token refused",
+                body,
+                {"X-Curie-Workload": probes["wrong_audience"]},
+                "wrong_audience",
+            ),
+            (
+                "direct upload with changed bytes refused",
+                changed,
+                {"X-Curie-Workload": probes["valid"]},
+                "digest_mismatch",
+            ),
+        )
+        with self.port_forward(STATIC_HOST, 8000, kind="pod") as direct:
+            for name, sent, headers, code in cases:
+                with row(name):
+                    status, payload = _http_post_upload(direct, sent, headers)
+                    assert (status, payload) == (403, {"error": code}), (status, payload)
+                    assert re.search(
+                        rf"connector_proof_refused\b.*code={code}\b.*expected_profile=workload",
+                        self.static_logs(),
+                    )
+            with row("direct upload with the genuine token and its own bytes accepted"):
+                status, payload = _http_post_upload(
+                    direct, body, {"X-Curie-Workload": probes["valid"]}
+                )
+                assert status == 200, (status, payload)
+        assert self.count_uploads() == 2
+
+    def execute(
+        self,
+        values: Path,
+        *,
+        fixture_image: str,
+        valkey_image: str,
+        verify_key: str,
+        skip_upgrade: bool,
+    ) -> None:
         for name in PRIORITY_CLASSES:
             assert not self.cluster(
                 "get", "priorityclass", name, "--ignore-not-found", "-o", "name"
@@ -721,6 +1303,22 @@ class Scenario:
                 flush=True,
             )
 
+            # Run 2b rows: proof-required uploads through a static connector host.
+            with row("static host starts with proof-required uploads"):
+                self.deploy_static_host(
+                    alpha_dep,
+                    fixture_image=fixture_image,
+                    valkey_image=valkey_image,
+                    verify_key=verify_key,
+                )
+            self.upload_rows(
+                tenant_id=tenant_id,
+                alpha_audience=alpha_reg["audience"],
+                beta_audience=beta_reg["audience"],
+                alpha_subject=alpha_subject,
+            )
+            upload_ccu = self.mint_ccu(ALPHA_AGENT)
+
             expected_count = 1
             if not skip_upgrade:
                 self.helm("upgrade", NAME, str(CHART), "-f", str(values), timeout=720)
@@ -782,6 +1380,18 @@ class Scenario:
                     "zero protected requests reached handler",
                     flush=True,
                 )
+                with row("signer down: proxied upload refused and nothing reaches the handler"):
+                    uploads_before = self.count_uploads()
+                    with self.port_forward(STATIC_HOST, 8081) as upload_port:
+                        status_up, body_up = _http_post_upload(
+                            upload_port, b"signer-down-upload", {"X-Curie-Caller": upload_ccu}
+                        )
+                    assert status_up == 503, (status_up, body_up)
+                    assert (
+                        body_up.get("error", {}).get("data", {}).get("curie_proof")
+                        == "authority_unavailable"
+                    ), body_up
+                    assert self.count_uploads() == uploads_before
             finally:
                 self.kube("scale", f"deployment/{API_SERVICE}", "--replicas=1")
                 self.kube(
@@ -877,6 +1487,7 @@ def main() -> None:
     parser.add_argument("--worker-image", default="curie-worker:connector-proof-workload")
     parser.add_argument("--runner-image", default="ghcr.io/curie-eng/curie-runner:0.17.5")
     parser.add_argument("--fixture-image", default="curie-connector-workload-fixture:e2e")
+    parser.add_argument("--valkey-image", default="valkey/valkey:8.1.10-alpine")
     parser.add_argument("--curie-bin", default="curie")
     parser.add_argument("--skip-upgrade", action="store_true")
     args = parser.parse_args()
@@ -899,7 +1510,13 @@ def main() -> None:
             ),
             encoding="utf-8",
         )
-        scenario.execute(values, fixture_image=args.fixture_image, skip_upgrade=args.skip_upgrade)
+        scenario.execute(
+            values,
+            fixture_image=args.fixture_image,
+            valkey_image=args.valkey_image,
+            verify_key=verify_key,
+            skip_upgrade=args.skip_upgrade,
+        )
 
 
 if __name__ == "__main__":

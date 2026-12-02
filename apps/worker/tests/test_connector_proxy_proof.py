@@ -688,8 +688,8 @@ def test_non_proof_proxy_still_strips_inbound_proof_headers() -> None:
     asyncio.run(run())
 
 
-def test_hosting_refuses_upload_proof_required_in_2a_and_allows_mcp_proof_with_plain_ccu_upload(
-    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+def test_hosting_accepts_upload_proof_required_and_allows_mcp_proof_with_plain_ccu_upload(
+    tmp_path: Path,
 ) -> None:
     ca_file, _wrong_ca, _leaf, _key = _make_tls_bundle(tmp_path)
     identity_file, _proxy_key = _write_proxy_identity(tmp_path)
@@ -746,19 +746,15 @@ def test_hosting_refuses_upload_proof_required_in_2a_and_allows_mcp_proof_with_p
     assert hosting.PASSWORD_ENV not in impl_env
     assert server.PROOF_IDENTITY_FILE_ENV not in impl_env
 
-    # upload.proof_required: true is refused loudly, naming upload.proof_required and run 2b.
-    refused_doc = json.loads(json.dumps(base_doc))
-    refused_doc["upload"]["proof_required"] = True
+    # ADR 0297 run 2b: upload.proof_required: true now loads, and the upload
+    # listener carries the same proof configuration as the MCP listener.
+    upload_proof_doc = json.loads(json.dumps(base_doc))
+    upload_proof_doc["upload"]["proof_required"] = True
     config_file = tmp_path / "serve.json"
-    config_file.write_text(json.dumps(refused_doc), encoding="utf-8")
-    with pytest.raises(hosting.UnsupportedUploadProofError, match="upload.proof_required.*2b"):
-        hosting.load_config({hosting.CONFIG_ENV: str(config_file)})
-
-    monkeypatch.setenv(hosting.CONFIG_ENV, str(config_file))
-    assert hosting.main() == 2
-    err = capsys.readouterr().err
-    assert "upload.proof_required" in err
-    assert "2b" in err
+    config_file.write_text(json.dumps(upload_proof_doc), encoding="utf-8")
+    loaded = hosting.load_config({hosting.CONFIG_ENV: str(config_file)})
+    _main, proved_upload = loaded.proxy_configs({hosting.PASSWORD_ENV: "test-password"})
+    assert proved_upload is not None and proved_upload.proof is not None
 
 
 def test_proxy_forwards_exchange_403_code_without_spending_grant(tmp_path: Path) -> None:
