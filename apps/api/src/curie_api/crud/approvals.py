@@ -149,14 +149,32 @@ class ConnectorDecision(NamedTuple):
 
 
 async def get_connector_decision(
-    session: AsyncSession, approval_id: uuid.UUID,
+    session: AsyncSession, approval_id: uuid.UUID, *, runtime: Any,
 ) -> ConnectorDecision | None:
-    """Read committed decision facts inside the caller's redemption transaction."""
-    row = await session.get(Approval, approval_id, populate_existing=True)
+    """Read committed decision facts inside the caller's redemption transaction.
+
+    The row is locked for the rest of the caller's transaction, and its facts
+    count only while the sealed identity capsule still names the row exactly
+    as stored: a row edited outside the sealing owners reads as no decision.
+    """
+    # Imported here: the identity owner imports this module.
+    from ..identity.http_approval import verified_capsule
+
+    row = (
+        await session.execute(
+            select(Approval)
+            .where(Approval.id == approval_id)
+            .with_for_update()
+            .execution_options(populate_existing=True)
+        )
+    ).scalar_one_or_none()
     if (
         row is None or row.status != ApprovalStatus.approved or row.resolved_at is None
         or row.proof_request is None or row.proof_approver is None
     ):
+        return None
+    saved = None if runtime is None else verified_capsule(runtime, row)
+    if saved is None or saved.status != ApprovalStatus.approved:
         return None
     request = DecisionRequest.model_validate_json(json.dumps(row.proof_request))
     if request.agent_id != row.agent_id:

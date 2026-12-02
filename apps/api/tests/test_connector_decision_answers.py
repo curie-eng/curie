@@ -139,7 +139,10 @@ def test_protected_connector_approval_records_the_winning_actor(
 
         async def read(factory: async_sessionmaker[AsyncSession]) -> None:
             async with factory() as session:
-                decision = await approvals.get_connector_decision(session, UUID(approval_id))
+                decision = await approvals.get_connector_decision(
+                    session, UUID(approval_id),
+                    runtime=case.client.app.state.http_identity_runtime,
+                )
                 assert decision is not None
                 assert decision.approver.model_dump() == actor
                 assert decision.approved_at == committed["approved_at"]

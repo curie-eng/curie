@@ -1,4 +1,9 @@
-"""Signed proxy-to-API workload proof exchange endpoint (ADR 0297 runs 2a and 2b)."""
+"""Signed proxy-to-API proof endpoints (ADR 0297).
+
+Runs 2a and 2b: the workload proof exchange, for MCP calls and uploads. Run 4:
+the worker's registration of an approved resume's execution grant, and the
+proxy's approval redemption.
+"""
 
 from __future__ import annotations
 
@@ -10,7 +15,9 @@ from typing import Annotated
 from curie_connector_auth import ProofRefused
 from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
 
+from .. import connector_redemption
 from ..__main__ import TLS_LISTENER_SCOPE_KEY
+from ..auth import require_internal_worker_token
 from ..config import Settings, get_settings
 from ..connector_proofs import (
     PROXY_AUTH_HEADER,
@@ -27,10 +34,33 @@ from ..connector_proofs import (
 from ..crud import agents as crud_agents
 from ..crud import hosted_connectors as crud_hosted_connectors
 from ..deps import SessionDep
+from ..identity.http_approval import identity_runtime
 from ..models import HostedConnectorRegistration
-from ..schemas.connectors import WorkloadExchangeRequest, WorkloadExchangeResponse
+from ..schemas.connectors import (
+    ApprovalGrantRegistered,
+    ApprovalGrantRegistration,
+    ApprovalRedemptionRequest,
+    ApprovalRedemptionResponse,
+    WorkloadExchangeRequest,
+    WorkloadExchangeResponse,
+)
 
 router = APIRouter(prefix="/v1/connector-proofs", tags=["connector proofs"])
+internal_router = APIRouter(
+    prefix="/v1/internal/connector-proofs",
+    tags=["internal-connector-proofs"],
+    dependencies=[Depends(require_internal_worker_token)],
+)
+
+
+def _refused(code: str) -> HTTPException:
+    return HTTPException(
+        status_code=status.HTTP_503_SERVICE_UNAVAILABLE
+        if code == "authority_unavailable"
+        else status.HTTP_403_FORBIDDEN,
+        detail=code,
+        headers={"Cache-Control": "no-store"},
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -250,3 +280,69 @@ async def exchange_workload_proof(
         ) from None
 
     return WorkloadExchangeResponse(workload_token=signed.token)
+
+
+@router.post("/approval-redemption", response_model=ApprovalRedemptionResponse)
+async def redeem_approval_proof(
+    data: ApprovalRedemptionRequest,
+    proxy: ProxyAuthDep,
+    request: Request,
+    session: SessionDep,
+    response: Response,
+) -> ApprovalRedemptionResponse:
+    """Spend the registered execution grant once for a signed approval assertion.
+
+    The authenticated proxy's own registration is the destination. An identical
+    retry before the assertion expires returns the original bytes.
+    """
+    response.headers["Cache-Control"] = "no-store"
+    registration = proxy.registration
+    if not (proxy.settings.connector_proof_required or registration.proof_required):
+        raise _refused("binding_mismatch")
+    runtime = identity_runtime(request.app.state)
+    if runtime is None:
+        raise _refused("authority_unavailable")
+    try:
+        token = await connector_redemption.redeem(
+            session,
+            runtime,
+            proxy.settings,
+            proxy.signer,
+            registration,
+            token=data.grant,
+            args_sha256=data.args_sha256,
+            now=proxy.now,
+        )
+        await session.commit()
+    except ProofRefused as exc:
+        await session.rollback()
+        raise _refused(exc.code) from None
+    except ValueError:
+        await session.rollback()
+        raise _refused("authority_unavailable") from None
+    return ApprovalRedemptionResponse(approval_token=token)
+
+
+@internal_router.post("/approval-grants", response_model=ApprovalGrantRegistered)
+async def register_approval_grant(
+    data: ApprovalGrantRegistration,
+    request: Request,
+    session: SessionDep,
+    response: Response,
+) -> ApprovalGrantRegistered:
+    """Register an approved resume's single execution grant against its approval row."""
+    response.headers["Cache-Control"] = "no-store"
+    runtime = identity_runtime(request.app.state)
+    try:
+        registered = await connector_redemption.register_grant(
+            session,
+            runtime,
+            get_settings(),
+            approval_id=data.approval_id,
+            token=data.grant,
+        )
+        await session.commit()
+    except ProofRefused as exc:
+        await session.rollback()
+        raise _refused(exc.code) from None
+    return ApprovalGrantRegistered(status="registered" if registered else "not_required")

@@ -99,3 +99,31 @@ class WorkloadExchangeRequest(BaseModel):
 
 class WorkloadExchangeResponse(BaseModel):
     workload_token: str
+
+
+class ApprovalGrantRegistration(BaseModel):
+    """The worker registers an approved resume's single execution grant (ADR 0297)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    approval_id: uuid.UUID
+    grant: str = Field(min_length=1, max_length=8192)
+
+
+class ApprovalGrantRegistered(BaseModel):
+    """``registered`` binds the grant; ``not_required`` means the row carries no proof."""
+
+    status: str
+
+
+class ApprovalRedemptionRequest(BaseModel):
+    """The proxy presents the verified matching grant and its inspected digest."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    grant: str = Field(min_length=1, max_length=8192)
+    args_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+
+
+class ApprovalRedemptionResponse(BaseModel):
+    approval_token: str

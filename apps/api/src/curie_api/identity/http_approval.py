@@ -30,8 +30,10 @@ from curie_api.connector_decisions import (
     installation_issuer,
     requested_proof,
 )
+from curie_api.connector_proofs import connector_audience
 from curie_api.crud import approvals as approvals_crud
 from curie_api.crud import channels as channels_crud
+from curie_api.crud import hosted_connectors as hosted_connectors_crud
 from curie_api.models import (
     Agent,
     AgentChannel,
@@ -1050,6 +1052,16 @@ def _response(
     })
 
 
+async def _proof_destination(session: AsyncSession, request: DecisionRequest) -> str | None:
+    """The audience of the agent's hosted registration of the connector, or None."""
+    registration = await hosted_connectors_crud.get_registration(
+        session, agent_id=request.agent_id, connector=request.connector,
+    )
+    if registration is None or registration.tenant_id != request.tenant_id:
+        return None
+    return connector_audience(registration.tenant_id, registration.id)
+
+
 async def _historical(
     session: AsyncSession,
     runtime: HttpInvocationRuntime,
@@ -1079,6 +1091,15 @@ async def _historical(
         or saved.original_event_id != original.original_event_id
         or saved.canonical != original.canonical
         or saved.principal != original.principal
+    ):
+        _refuse(409, "approval_provenance_conflict")
+    # ADR 0297: a tool flagged for approval proof never replays a row sealed
+    # without its proof facts, or with another operation's, as a receipt.
+    agent = None if row.agent_id is None else await session.get(Agent, row.agent_id)
+    proof_pair = requested_proof(agent, body.approval)
+    if proof_pair is not None and (
+        row.proof_request is None
+        or (row.proof_request.get("connector"), row.proof_request.get("tool")) != proof_pair
     ):
         _refuse(409, "approval_provenance_conflict")
     return _response(
@@ -1297,6 +1318,12 @@ async def create_http_approval(
                         selection=selection,
                         proof_request=proof_request,
                     )
+                    if proof_request is not None:
+                        # ADR 0297: the decision names the immutable hosted
+                        # registration its assertion may be redeemed for.
+                        row.proof_destination_audience = await _proof_destination(
+                            writer, proof_request,
+                        )
                     # Seal the row as stored: JSONB normalizes some numbers.
                     await writer.flush()
                     await writer.refresh(row)

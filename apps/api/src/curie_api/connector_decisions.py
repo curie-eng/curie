@@ -105,6 +105,21 @@ def proof_target(
     return pair
 
 
+def approval_proof_tools(routes: Any) -> dict[str, tuple[str, ...]]:
+    """Each connector's upstream tools some route binding flags for approval proof."""
+    found: dict[str, set[str]] = {}
+    if not isinstance(routes, dict):
+        return {}
+    for binding in routes.values():
+        if not isinstance(binding, dict):
+            continue
+        for live in binding.get("proof_required_tools") or ():
+            pair = approver_tickets.live_pair(live)
+            if pair is not None:
+                found.setdefault(pair[0], set()).add(pair[1])
+    return {connector: tuple(sorted(tools)) for connector, tools in found.items()}
+
+
 def requested_proof(agent: Agent | None, data: ApprovalRequest) -> tuple[str, str] | None:
     try:
         return proof_target(

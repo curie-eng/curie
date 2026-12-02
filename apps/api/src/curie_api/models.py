@@ -6094,3 +6094,48 @@ class HostedConnectorRegistration(Base):
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now(), onupdate=func.now()
     )
+
+
+class ConnectorApprovalRedemption(Base):
+    """The one execution grant and redeemed approval assertion of a proof approval.
+
+    ADR 0297: the worker registers the single execution grant of an approved,
+    proof-required resume against its approval row. The caller proxy redeems it
+    once; the redeeming transaction spends the grant and stores the signed
+    assertion bytes, nonce and expiry together, so an identical retry by the
+    same destination before expiry gets the original bytes.
+    """
+
+    __tablename__ = "connector_approval_redemptions"
+    __table_args__ = (
+        UniqueConstraint("grant_jti", name="connector_approval_redemptions_grant_jti_key"),
+        UniqueConstraint("nonce", name="connector_approval_redemptions_nonce_key"),
+        CheckConstraint(
+            "(redeemed_at IS NULL AND assertion IS NULL AND nonce IS NULL "
+            "AND expires_at IS NULL AND destination_audience IS NULL) OR "
+            "(redeemed_at IS NOT NULL AND assertion IS NOT NULL AND nonce IS NOT NULL "
+            "AND expires_at IS NOT NULL AND destination_audience IS NOT NULL)",
+            name="connector_approval_redemptions_redeemed_ck",
+        ),
+        {"schema": SCHEMA},
+    )
+
+    approval_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey(
+            f"{SCHEMA}.approvals.id",
+            ondelete="CASCADE",
+            name="connector_approval_redemptions_approval_id_fkey",
+        ),
+        primary_key=True,
+    )
+    grant_jti: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True))
+    grant_exp: Mapped[int] = mapped_column(BigInteger)
+    registered_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now()
+    )
+    destination_audience: Mapped[str | None] = mapped_column(Text, default=None)
+    redeemed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), default=None)
+    assertion: Mapped[str | None] = mapped_column(Text, default=None)
+    nonce: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), default=None)
+    expires_at: Mapped[int | None] = mapped_column(BigInteger, default=None)
