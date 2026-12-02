@@ -980,7 +980,8 @@ def test_python_pin_revert_is_rejected() -> None:
 
 def test_runner_image_uses_bundled_claude_cli_and_does_not_bless_bundle_mcp() -> None:
     dockerfile = _DOCKERFILE.read_text(encoding="utf-8")
-    assert _dockerfile_global_npm_operands(dockerfile) == []
+    # The only global npm install is npm itself, pinned exactly, in the node stage.
+    assert _dockerfile_global_npm_operands(dockerfile) == ["npm@12.2.3"]
     assert "@modelcontextprotocol/server-github" not in dockerfile
     assert "@zencoderai/slack-mcp-server" not in dockerfile
     assert "bless another authed third-party MCP server" not in dockerfile
