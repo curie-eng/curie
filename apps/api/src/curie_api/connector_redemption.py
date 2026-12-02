@@ -21,7 +21,8 @@ from typing import Any
 from cryptography.exceptions import InvalidSignature
 from curie_connector_auth import ProofRefused
 from curie_connector_auth._json import decode_object
-from curie_connector_auth._wire import Principal, b64decode
+from curie_connector_auth._wire import Principal as SignedPrincipal
+from curie_connector_auth._wire import b64decode
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -258,8 +259,9 @@ async def redeem(
         approved_at=decision.approved_at,
         tool=request.tool,
         args_sha256=request.args_sha256,
-        approver=Principal(**decision.approver.model_dump()),
-        requester=Principal(**request.requester.model_dump()),
+        # The signed claims' identity type, not the canonical principal model.
+        approver=SignedPrincipal(**decision.approver.model_dump()),
+        requester=SignedPrincipal(**request.requester.model_dump()),
         source_revision=None
         if decision.source_ack is None
         else decision.source_ack.source_revision,
