@@ -61,6 +61,7 @@ from ..action_forward import RESTORE_TOOL
 from ..approver_dm import dm_route
 from ..auth import require_api_key
 from ..config import Settings, get_settings
+from ..connector_decisions import approval_proof_tools
 from ..connector_proofs import (
     ConnectorProofSigner,
     connector_audience,
@@ -1276,10 +1277,14 @@ async def read_version_connectors(
     proofs: dict[str, ConnectorProof] = {}
     proxy_identities: list[ConnectorProxyIdentitySpec] = []
     signer_cache: tuple[str, str, str, str] | None = None
+    # ADR 0297 run 4: a route's proof_required_tools need connector-level proof.
+    approval_tools = approval_proof_tools(agent.approval_routes)
 
     for name, spec in sorted(declared.connectors.items()):
         if not spec.is_hosted:
-            if name in existing_regs and existing_regs[name].proof_required:
+            if (name in existing_regs and existing_regs[name].proof_required) or (
+                name in approval_tools
+            ):
                 raise HTTPException(
                     status.HTTP_422_UNPROCESSABLE_ENTITY,
                     f"connector {name!r} is a remote connector and cannot enforce workload proof",
@@ -1293,6 +1298,12 @@ async def read_version_connectors(
         )
         admitted = connector_render.resolved_admits(spec, agent_name)
         effective_proof = bool(settings.connector_proof_required or row.proof_required)
+        if not effective_proof and name in approval_tools:
+            raise HTTPException(
+                status.HTTP_422_UNPROCESSABLE_ENTITY,
+                f"connector_approval_proof_unenforceable: proof_required_tools on connector "
+                f"{name!r} requires the connector's proof_required",
+            )
         if not effective_proof:
             await crud_hosted_connectors.sync_registration_render_state(
                 session, row, admitted_agents=admitted
@@ -1343,6 +1354,7 @@ async def read_version_connectors(
             ca_configmap_key=ca_key,
             proxy_identity_secret_name=secret_name,
             proxy_key_generation=row.proxy_key_generation,
+            approval_tools=approval_tools.get(name, ()),
         )
         proxy_identities.append(
             ConnectorProxyIdentitySpec(

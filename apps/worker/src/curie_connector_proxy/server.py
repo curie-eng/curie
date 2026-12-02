@@ -37,6 +37,7 @@ from urllib.parse import quote, unquote, urlsplit
 
 from aiohttp import ClientError, ClientSession, ClientTimeout, TCPConnector, web
 from aiohttp.typedefs import Handler
+from curie_connector_auth import ProofRefused, mcp_args_sha256
 from multidict import CIMultiDict, CIMultiDictProxy
 from nacl.signing import VerifyKey
 from yarl import URL
@@ -63,6 +64,8 @@ PROOF_AUDIENCE_ENV = "CURIE_CALLER_PROXY_PROOF_AUDIENCE"
 PROOF_EXCHANGE_URL_ENV = "CURIE_CALLER_PROXY_PROOF_EXCHANGE_URL"
 PROOF_CA_FILE_ENV = "CURIE_CALLER_PROXY_PROOF_CA_FILE"
 PROOF_IDENTITY_FILE_ENV = "CURIE_CALLER_PROXY_PROOF_IDENTITY_FILE"
+# ADR 0297 run 4: upstream tools whose approved calls carry an approval assertion.
+PROOF_APPROVAL_TOOLS_ENV = "CURIE_CALLER_PROXY_PROOF_APPROVAL_TOOLS"
 _PROOF_ENV_NAMES = (
     PROOF_ISSUER_ENV,
     PROOF_AUDIENCE_ENV,
@@ -350,6 +353,9 @@ class ProxyConfig:
     # ADR 0297: when present, every admitted MCP request requires workload
     # proof; on an upload-only listener, every upload does (run 2b).
     proof: proof.ProofProxyConfig | None = None
+    # ADR 0297 run 4: gated upstream tools whose grant is redeemed at the API
+    # for a signed approval assertion instead of being spent in the grant store.
+    approval_tools: frozenset[str] = frozenset()
 
     @classmethod
     def from_env(cls, env: Mapping[str, str]) -> ProxyConfig:
@@ -387,7 +393,7 @@ class ProxyConfig:
                 f"{UPSTREAM_HOST_ENV} must be localhost, an IPv4 loopback address or ::1, "
                 f"got {upstream_host!r}"
             )
-        return cls(
+        config = cls(
             listen_port=port(LISTEN_PORT_ENV),
             upstream_port=port(UPSTREAM_PORT_ENV),
             public_keys=keys,
@@ -398,7 +404,33 @@ class ProxyConfig:
             upstream_host=upstream_host,
             routes=_routes(env),
             proof=_proof_from_env(env),
+            approval_tools=_approval_tools(env),
         )
+        if config.approval_tools and config.proof is None:
+            raise ValueError(f"{PROOF_APPROVAL_TOOLS_ENV} requires {PROOF_REQUIRED_ENV}=true")
+        ungated = sorted(tool for tool in config.approval_tools if not _is_gated(config, tool))
+        if ungated:
+            raise ValueError(
+                f"{PROOF_APPROVAL_TOOLS_ENV} names a tool no gate covers: {ungated[0]}"
+            )
+        return config
+
+
+def _approval_tools(env: Mapping[str, str]) -> frozenset[str]:
+    raw = env.get(PROOF_APPROVAL_TOOLS_ENV, "").strip()
+    if not raw:
+        return frozenset()
+    try:
+        tools = json.loads(raw)
+    except ValueError:
+        raise ValueError(f"{PROOF_APPROVAL_TOOLS_ENV} must be a JSON list of tool names") from None
+    if (
+        not isinstance(tools, list)
+        or not all(isinstance(tool, str) and tool for tool in tools)
+        or len(set(tools)) != len(tools)
+    ):
+        raise ValueError(f"{PROOF_APPROVAL_TOOLS_ENV} must be a JSON list of tool names")
+    return frozenset(tools)
 
 
 def _proof_from_env(env: Mapping[str, str]) -> proof.ProofProxyConfig | None:
@@ -1024,6 +1056,17 @@ def _identity_headers(
     return headers
 
 
+def _proof_refused(request: web.Request, agent: str | None, code: str, status: int) -> web.Response:
+    logger.info(
+        "caller=%s outcome=proof_refused code=%s method=%s path=%r",
+        agent or "-",
+        code,
+        request.method,
+        request.path,
+    )
+    return web.json_response(proof_refusal_body(code), status=status)
+
+
 @web.middleware
 async def _handle(request: web.Request, handler: Handler) -> web.StreamResponse:
     del handler  # Every request is decided and answered here; never delegated.
@@ -1073,6 +1116,7 @@ async def _decide_and_forward(
     attested: str | None = None
     pending_grant: caller.Grant | None = None
     workload_token: str | None = None
+    approval_token: str | None = None
     body: bytes | None = None
     counted: _CountedBody | None = None
     spool: _UploadSpool | None = None
@@ -1164,7 +1208,24 @@ async def _decide_and_forward(
                 request.path,
             )
             return web.json_response(proof_refusal_body(exc.code), status=exc.status)
-        if pending_grant is not None:
+        if pending_grant is not None and pending_grant.tool in config.approval_tools:
+            # ADR 0297: the API spends this grant at redemption; the grant
+            # store is not touched, so a lost answer can be retried.
+            assert body is not None
+            try:
+                approval_token = await proof.redeem_approval_proof(
+                    request.app[_PROOF_CLIENT],
+                    config.proof,
+                    grant=request.headers.getall(GRANT_HEADER)[0],
+                    args_sha256=mcp_args_sha256(body),
+                    now=now,
+                )
+            except ProofRefused as exc:
+                return _proof_refused(request, decision.agent, exc.code, REFUSAL_STATUS)
+            except proof.ProofExchangeError as exc:
+                return _proof_refused(request, decision.agent, exc.code, exc.status)
+            attested = pending_grant.jti
+        elif pending_grant is not None:
             grant_reason = _grant_spent(config, pending_grant, now)
             if grant_reason is not None:
                 refusal = caller.GRANT_REQUIRED
@@ -1217,6 +1278,8 @@ async def _decide_and_forward(
         forwarded.add(name, value)
     if workload_token is not None:
         forwarded.add(proof.WORKLOAD_HEADER, workload_token)
+    if approval_token is not None:
+        forwarded.add(proof.APPROVAL_HEADER, approval_token)
     data: object
     if spool is not None:
         forwarded.popall("Content-Length", None)

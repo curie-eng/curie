@@ -781,6 +781,7 @@ def create_app(
     app.include_router(config.router)
     app.include_router(connector_proof_keys.router)
     app.include_router(connector_proofs.router)
+    app.include_router(connector_proofs.internal_router)
     app.include_router(console.router)
     app.include_router(agents.router)
     app.include_router(hook_source_policy.router)

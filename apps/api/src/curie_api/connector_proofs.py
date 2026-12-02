@@ -102,6 +102,21 @@ def connector_proof_issuer(installation_id: str) -> str:
     return f"urn:curie:installation:{identifier}"
 
 
+def installation_proof_issuer(settings: Settings) -> str:
+    """The one issuer the signer signs and decision identities name, or "" when unset.
+
+    An explicit ``CURIE_CONNECTOR_PROOF_ISSUER`` wins; otherwise the issuer is
+    derived from the persisted installation identifier, so operator and
+    unlinked Slack identities share the signed ``iss`` on every install.
+    """
+    explicit = settings.connector_proof_issuer.strip()
+    if explicit:
+        return explicit
+    if not settings.installation_id.strip():
+        return ""
+    return connector_proof_issuer(settings.installation_id)
+
+
 def connector_audience(tenant_id: UUID, connector_id: UUID) -> str:
     return f"urn:curie:connector:{tenant_id}:{connector_id}"
 
@@ -196,7 +211,7 @@ def verify_proxy_auth_signature(claims: ProxyAuthClaims, public_key_b64: str) ->
         raise ValueError("invalid proxy auth signature") from None
 
 
-def _decode_caller_public_keys(encoded_keys: Sequence[str]) -> tuple[Ed25519PublicKey, ...]:
+def decode_caller_public_keys(encoded_keys: Sequence[str]) -> tuple[Ed25519PublicKey, ...]:
     keys: list[Ed25519PublicKey] = []
     for encoded in encoded_keys:
         try:
@@ -236,7 +251,7 @@ def _verified_payload(
     public_keys: Sequence[str], token: str, *, expected_prefix: str
 ) -> dict[str, Any]:
     """Verify a worker-signed ``<prefix>.<payload>.<signature>`` token and decode its claims."""
-    keys = _decode_caller_public_keys(public_keys)
+    keys = decode_caller_public_keys(public_keys)
     if not isinstance(token, str) or not token or len(token) > _MAX_CALLER_TOKEN_CHARS:
         raise ProofRefused("malformed")
     if not token.isascii():
@@ -351,11 +366,17 @@ def _read_keyset(path: Path) -> _KeySet:
 class ConnectorProofSigner:
     def __init__(self, settings: Settings) -> None:
         self._directory = settings.connector_proof_key_dir
-        self._installation = settings.installation_id
+        self._issuer = installation_proof_issuer(settings)
 
     @property
     def issuer(self) -> str:
-        return connector_proof_issuer(self._installation)
+        prefix = "urn:curie:installation:"
+        try:
+            if self._issuer != prefix + str(UUID(self._issuer.removeprefix(prefix))):
+                raise ValueError
+        except ValueError:
+            raise ProofRefused("authority_unavailable") from None
+        return self._issuer
 
     def _keysets(self) -> dict[Profile, _KeySet]:
         try:

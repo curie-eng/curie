@@ -337,3 +337,43 @@ def test_render_fails_closed_when_bundle_shadows_proof_config(spec: ConnectorSpe
             proxy=_proxy(),
             proof=_proof(),
         )
+
+
+def _render_with(proof: Any, gated_tools: tuple[str, ...]) -> list[dict[str, Any]]:
+    return r.render(
+        release="curie",
+        agent="acme",
+        namespace="curie",
+        app_name="curie",
+        connector="billing",
+        spec=_HOSTED,
+        secret_name="curie-acme-connector-secrets",
+        proxy=_proxy(),
+        gated_tools=gated_tools,
+        proof=proof,
+    )
+
+
+def test_render_carries_approval_tools_to_both_proxy_and_receiver() -> None:
+    """ADR 0297 run 4: the same approval requirement at the proxy and the receiver."""
+    objects = _render_with(
+        _proof(approval_tools=("void_invoice", "pay")),
+        ("mcp__billing__void_invoice", "billing/pay"),
+    )
+    deployment = next(obj for obj in objects if obj["kind"] == "Deployment")
+    containers = {c["name"]: c for c in deployment["spec"]["template"]["spec"]["containers"]}
+    proxy_env = _env_map(containers[r.CALLER_PROXY_CONTAINER])
+    server_env = _env_map(next(c for n, c in containers.items() if n != r.CALLER_PROXY_CONTAINER))
+    assert proxy_env["CURIE_CALLER_PROXY_PROOF_APPROVAL_TOOLS"] == '["pay","void_invoice"]'
+    assert server_env["CURIE_CONNECTOR_PROOF_APPROVAL_TOOLS"] == '["pay","void_invoice"]'
+    plain = _render_with(_proof(), ("billing/pay",))
+    plain_deployment = next(obj for obj in plain if obj["kind"] == "Deployment")
+    for container in plain_deployment["spec"]["template"]["spec"]["containers"]:
+        assert not any("APPROVAL_TOOLS" in name for name in _env_map(container))
+
+
+def test_render_refuses_an_approval_tool_no_gate_covers() -> None:
+    with pytest.raises(ValueError, match="connector_approval_proof_ungated"):
+        _render_with(_proof(approval_tools=("pay",)), ("billing/void_invoice",))
+    with pytest.raises(ValueError, match="distinct tool names"):
+        _proof(approval_tools=("pay", "pay"))

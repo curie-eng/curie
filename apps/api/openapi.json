@@ -2971,6 +2971,43 @@
         "title": "ApprovalGrantExpectationV1",
         "type": "object"
       },
+      "ApprovalGrantRegistered": {
+        "description": "``registered`` binds the grant; ``not_required`` means the row carries no proof.",
+        "properties": {
+          "status": {
+            "title": "Status",
+            "type": "string"
+          }
+        },
+        "required": [
+          "status"
+        ],
+        "title": "ApprovalGrantRegistered",
+        "type": "object"
+      },
+      "ApprovalGrantRegistration": {
+        "additionalProperties": false,
+        "description": "The worker registers an approved resume's single execution grant (ADR 0297).",
+        "properties": {
+          "approval_id": {
+            "format": "uuid",
+            "title": "Approval Id",
+            "type": "string"
+          },
+          "grant": {
+            "maxLength": 8192,
+            "minLength": 1,
+            "title": "Grant",
+            "type": "string"
+          }
+        },
+        "required": [
+          "approval_id",
+          "grant"
+        ],
+        "title": "ApprovalGrantRegistration",
+        "type": "object"
+      },
       "ApprovalIdentityFactsOut": {
         "description": "Per-row FACTS about one pending approval (#2753).\n\nFacts, never verdicts: nothing here says a row cannot be resolved. A route\nwhose approver set is the card channel's membership is a HEALTHY route that\nany attested chat click resolves, and it is reported like any other row.",
         "properties": {
@@ -3472,6 +3509,42 @@
           "recovered_at"
         ],
         "title": "ApprovalRecoveryOut",
+        "type": "object"
+      },
+      "ApprovalRedemptionRequest": {
+        "additionalProperties": false,
+        "description": "The proxy presents the verified matching grant and its inspected digest.",
+        "properties": {
+          "args_sha256": {
+            "pattern": "^[0-9a-f]{64}$",
+            "title": "Args Sha256",
+            "type": "string"
+          },
+          "grant": {
+            "maxLength": 8192,
+            "minLength": 1,
+            "title": "Grant",
+            "type": "string"
+          }
+        },
+        "required": [
+          "grant",
+          "args_sha256"
+        ],
+        "title": "ApprovalRedemptionRequest",
+        "type": "object"
+      },
+      "ApprovalRedemptionResponse": {
+        "properties": {
+          "approval_token": {
+            "title": "Approval Token",
+            "type": "string"
+          }
+        },
+        "required": [
+          "approval_token"
+        ],
+        "title": "ApprovalRedemptionResponse",
         "type": "object"
       },
       "ApprovalReplyIdentityDeclaration": {
@@ -37738,6 +37811,48 @@
         ]
       }
     },
+    "/v1/connector-proofs/approval-redemption": {
+      "post": {
+        "description": "Spend the registered execution grant once for a signed approval assertion.\n\nThe authenticated proxy's own registration is the destination. An identical\nretry before the assertion expires returns the original bytes.",
+        "operationId": "redeem_approval_proof_v1_connector_proofs_approval_redemption_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ApprovalRedemptionRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApprovalRedemptionResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Redeem Approval Proof",
+        "tags": [
+          "connector proofs"
+        ]
+      }
+    },
     "/v1/connector-proofs/exchange": {
       "post": {
         "description": "Exchange a verified ``cct`` (MCP) or ``ccu`` (upload) for a ``curie-workload+jwt``.",
@@ -38306,6 +38421,66 @@
         "summary": "Append Cluster Message Reply",
         "tags": [
           "internal-cluster-message-replies"
+        ]
+      }
+    },
+    "/v1/internal/connector-proofs/approval-grants": {
+      "post": {
+        "description": "Register an approved resume's single execution grant against its approval row.",
+        "operationId": "register_approval_grant_v1_internal_connector_proofs_approval_grants_post",
+        "parameters": [
+          {
+            "in": "header",
+            "name": "X-Curie-Worker-Token",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "X-Curie-Worker-Token"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ApprovalGrantRegistration"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApprovalGrantRegistered"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Register Approval Grant",
+        "tags": [
+          "internal-connector-proofs"
         ]
       }
     },

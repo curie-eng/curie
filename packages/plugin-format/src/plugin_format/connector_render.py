@@ -38,6 +38,7 @@ import json
 import re
 from collections.abc import Collection
 from dataclasses import dataclass
+from fnmatch import fnmatchcase
 from pathlib import PurePosixPath
 from typing import Any
 from urllib.parse import urlsplit
@@ -307,8 +308,15 @@ class ConnectorProof:
     ca_configmap_key: str
     proxy_identity_secret_name: str
     proxy_key_generation: int = 1
+    # ADR 0297 run 4: upstream MCP tool names whose calls also need a human
+    # approval assertion, from the route bindings' ``proof_required_tools``.
+    approval_tools: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
+        if not isinstance(self.approval_tools, tuple) or any(
+            not isinstance(tool, str) or not tool for tool in self.approval_tools
+        ) or len(set(self.approval_tools)) != len(self.approval_tools):
+            raise ValueError("connector proof approval tools must be distinct tool names")
         if not _is_valid_issuer_urn(self.issuer):
             raise ValueError("connector proof issuer must be a canonical installation URN")
         if not _is_valid_connector_audience(self.audience):
@@ -705,6 +713,20 @@ def render_deployment(
                 "can be enabled"
             )
         _check_proof_bundle_conflicts(connector, spec)
+        ungated = [
+            tool
+            for tool in proof.approval_tools
+            if not any(
+                fnmatchcase(candidate, pattern)
+                for pattern in gated_tools
+                for candidate in (f"{connector}/{tool}", f"mcp__{connector}__{tool}")
+            )
+        ]
+        if ungated:
+            raise ValueError(
+                f"connector_approval_proof_ungated: connector {connector!r} requires approval "
+                f"proof for {', '.join(sorted(ungated))}, which no approval gate covers"
+            )
     name = object_name(release, agent, connector)
     subs = substitutions(release, agent, connector, namespace, spec.port)
     env: list[dict[str, Any]] = [
@@ -819,6 +841,13 @@ def render_deployment(
                 {"name": "CURIE_CONNECTOR_PROOF_CA_FILE", "value": CONNECTOR_PROOF_CA_MOUNT_PATH},
             ]
         )
+        if proof.approval_tools:
+            env.append(
+                {
+                    "name": "CURIE_CONNECTOR_PROOF_APPROVAL_TOOLS",
+                    "value": json.dumps(sorted(proof.approval_tools), separators=(",", ":")),
+                }
+            )
         volumes.append(
             {
                 "name": "connector-proof-ca",
@@ -1078,6 +1107,13 @@ def _proxy_container(
                 },
             ]
         )
+        if proof.approval_tools:
+            env.append(
+                {
+                    "name": "CURIE_CALLER_PROXY_PROOF_APPROVAL_TOOLS",
+                    "value": json.dumps(sorted(proof.approval_tools), separators=(",", ":")),
+                }
+            )
         proxy_mounts.extend(
             [
                 {

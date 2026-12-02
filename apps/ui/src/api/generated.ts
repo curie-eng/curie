@@ -3636,6 +3636,29 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/connector-proofs/approval-redemption": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Redeem Approval Proof
+         * @description Spend the registered execution grant once for a signed approval assertion.
+         *
+         *     The authenticated proxy's own registration is the destination. An identical
+         *     retry before the assertion expires returns the original bytes.
+         */
+        post: operations["redeem_approval_proof_v1_connector_proofs_approval_redemption_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/connector-proofs/exchange": {
         parameters: {
             query?: never;
@@ -3803,6 +3826,26 @@ export interface paths {
         put?: never;
         /** Append Cluster Message Reply */
         post: operations["append_cluster_message_reply_v1_internal_cluster_message_replies__reply_ref__post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/internal/connector-proofs/approval-grants": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Register Approval Grant
+         * @description Register an approved resume's single execution grant against its approval row.
+         */
+        post: operations["register_approval_grant_v1_internal_connector_proofs_approval_grants_post"];
         delete?: never;
         options?: never;
         head?: never;
@@ -6541,6 +6584,27 @@ export interface components {
             granted_tool: string | null;
         };
         /**
+         * ApprovalGrantRegistered
+         * @description ``registered`` binds the grant; ``not_required`` means the row carries no proof.
+         */
+        ApprovalGrantRegistered: {
+            /** Status */
+            status: string;
+        };
+        /**
+         * ApprovalGrantRegistration
+         * @description The worker registers an approved resume's single execution grant (ADR 0297).
+         */
+        ApprovalGrantRegistration: {
+            /**
+             * Approval Id
+             * Format: uuid
+             */
+            approval_id: string;
+            /** Grant */
+            grant: string;
+        };
+        /**
          * ApprovalIdentityFactsOut
          * @description Per-row FACTS about one pending approval (#2753).
          *
@@ -6732,6 +6796,21 @@ export interface components {
             recovery_key: string | null;
             /** Status */
             status: string;
+        };
+        /**
+         * ApprovalRedemptionRequest
+         * @description The proxy presents the verified matching grant and its inspected digest.
+         */
+        ApprovalRedemptionRequest: {
+            /** Args Sha256 */
+            args_sha256: string;
+            /** Grant */
+            grant: string;
+        };
+        /** ApprovalRedemptionResponse */
+        ApprovalRedemptionResponse: {
+            /** Approval Token */
+            approval_token: string;
         };
         /**
          * ApprovalReplyIdentityDeclaration
@@ -22851,6 +22930,39 @@ export interface operations {
             };
         };
     };
+    redeem_approval_proof_v1_connector_proofs_approval_redemption_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ApprovalRedemptionRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApprovalRedemptionResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     exchange_workload_proof_v1_connector_proofs_exchange_post: {
         parameters: {
             query?: never;
@@ -23202,6 +23314,41 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["ClusterMessageReplyAck"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    register_approval_grant_v1_internal_connector_proofs_approval_grants_post: {
+        parameters: {
+            query?: never;
+            header?: {
+                "X-Curie-Worker-Token"?: string | null;
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ApprovalGrantRegistration"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApprovalGrantRegistered"];
                 };
             };
             /** @description Validation Error */
