@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import uuid
 from typing import Any, Never
 from urllib.parse import urlsplit
 
@@ -128,6 +129,9 @@ class HttpTurnAuthorityClient:
         self._classification_url = (
             api_base_url.rstrip("/") + "/v1/internal/identity/binding-classification/check"
         )
+        self._connector_grant_url = (
+            api_base_url.rstrip("/") + "/v1/internal/connector-proofs/approval-grants"
+        )
         self._token = worker_token
         self._client = client
 
@@ -219,6 +223,36 @@ class HttpTurnAuthorityClient:
                 raise ValueError
             return result
         except Exception:  # noqa: BLE001 - no transport, credential or effect bytes escape.
+            raise TurnAuthorityUnavailable() from None
+
+    async def register_connector_grant(self, approval_id: str, grant: str) -> bool:
+        """Bind an approved resume's execution grant to its approval (ADR 0297).
+
+        True when the approval needs an approval assertion and now names this
+        grant, False when it carries no proof facts. Any refusal or transport
+        failure raises ``TurnAuthorityUnavailable``; the grant then cannot be
+        redeemed, so the proxy refuses the call before it reaches the connector.
+        """
+        try:
+            payload = json.dumps(
+                {"approval_id": str(uuid.UUID(approval_id)), "grant": grant},
+                separators=(",", ":"),
+            ).encode("ascii")
+        except (ValueError, TypeError, UnicodeError):
+            raise ValueError("invalid_connector_grant_registration") from None
+        try:
+            outgoing = httpx.Request(
+                "POST", self._connector_grant_url, content=payload,
+                headers={"X-Curie-Worker-Token": self._token, "Content-Type": "application/json"},
+                extensions={"timeout": httpx.Timeout(5.0).as_dict()},
+            )
+            status, body = await exchange_identity_json(self._client, outgoing, budget_s=5.0)
+            if status != 200 or not isinstance(body, dict) or set(body) != {"status"}:
+                raise ValueError
+            if body["status"] not in ("registered", "not_required"):
+                raise ValueError
+            return bool(body["status"] == "registered")
+        except Exception:  # noqa: BLE001 - no transport, credential or grant bytes escape.
             raise TurnAuthorityUnavailable() from None
 
     async def classify_binding(
