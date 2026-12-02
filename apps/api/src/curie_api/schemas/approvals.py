@@ -967,8 +967,9 @@ class ApprovalOut(BaseModel):
     created_at: datetime
     resolved_at: datetime | None
     # ADR 0297: the signed source revision an approver must verify and submit
-    # to approve, when the preparation flagged AI-transcribed content.
-    source_revision: str | None = None
+    # to approve, when the preparation flagged AI-transcribed content. Omitted,
+    # not null, on every other row, so those read back exactly as before.
+    source_revision: str | None = Field(default=None, exclude_if=lambda value: value is None)
 
 
 class ApprovalCreateOut(ApprovalOut):

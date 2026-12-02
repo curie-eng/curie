@@ -248,11 +248,33 @@ def deploy_gate(harness: SourceHarness, api: Api, bundle: Path, signer: dict[str
         headers={"X-API-Key": target.platform_key(), "Content-Type": content_type},
     )
     verify(status == 201, f"uploading the gated bundle returned {status}")
-    api.ok(
-        "POST",
-        "/deployments",
-        {"agent_id": agent_id, "version_id": version["id"], "environment": "prod"},
-    )
+    # The signer write checks every active deployment's bundle, so the gated
+    # version replaces the serving one in each environment the agent serves in.
+    serving: dict[str, dict[str, Any]] = {}
+    for item in api.ok("GET", f"/deployments?agent_id={agent_id}"):
+        if item["status"] == "active":
+            serving[str(item["environment"])] = item
+    for environment in sorted(serving) or ["prod"]:
+        workspace = bool(serving.get(environment, {}).get("workspace_enabled"))
+        api.ok(
+            "POST",
+            "/deployments",
+            {
+                "agent_id": agent_id,
+                "version_id": version["id"],
+                "environment": environment,
+                "workspace_enabled": workspace,
+            },
+        )
+    for item in api.ok("GET", f"/deployments?agent_id={agent_id}"):
+        if item["status"] == "active" and item["version_id"] != version["id"]:
+            api.ok("DELETE", f"/deployments/{item['id']}")
+    live = {
+        str(item["version_id"])
+        for item in api.ok("GET", f"/deployments?agent_id={agent_id}")
+        if item["status"] == "active"
+    }
+    verify(live == {str(version["id"])}, f"the agent still serves {sorted(live)}")
     agent = api.ok("GET", f"/agents/{agent_id}")
     if agent["connector_requester_identity"] is not True:
         api.ok(
