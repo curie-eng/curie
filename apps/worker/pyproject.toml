@@ -22,6 +22,8 @@ dependencies = [
     "curie-channel-protocol",
     "curie-channel-gateway",
     "plugin-format",
+    # ADR 0297: the caller proxy hashes approved tool arguments with the receiver's parser.
+    "curie-connector-auth",
     "curie-e2e-connector",
     "aiohttp>=3.11",
     "httpx>=0.28",

@@ -246,6 +246,20 @@ def sign_proxy_auth(config: ProofProxyConfig, *, now: int) -> str:
     return f"{signing_input}.{signature}"
 
 
+_EXCHANGE_PATH = "/v1/connector-proofs/exchange"
+_REDEMPTION_PATH = "/v1/connector-proofs/approval-redemption"
+
+
+def redemption_url(config: ProofProxyConfig) -> str:
+    """The API approval redemption endpoint beside the configured exchange."""
+
+    parts = urlsplit(config.exchange_url)
+    if not parts.path.endswith(_EXCHANGE_PATH):
+        raise ProofExchangeError(503, "authority_unavailable")
+    path = parts.path.removesuffix(_EXCHANGE_PATH) + _REDEMPTION_PATH
+    return parts._replace(path=path, query="", fragment="").geturl()
+
+
 def _valid_compact_jws(value: object) -> str | None:
     if not isinstance(value, str) or not value or "," in value:
         return None
@@ -262,6 +276,87 @@ class ProofExchangeError(Exception):
         super().__init__(code)
         self.status = status
         self.code = code
+
+
+async def _post_proof_api(
+    session: ClientSession,
+    config: ProofProxyConfig,
+    url: str,
+    payload: dict[str, str],
+    *,
+    field: str,
+    now: int,
+) -> str:
+    """POST to a proxy-authenticated proof endpoint and return its one token field."""
+
+    proxy_auth = sign_proxy_auth(config, now=now)
+    try:
+        async with session.post(
+            url,
+            headers={
+                PROXY_AUTH_HEADER: proxy_auth,
+                "Content-Type": "application/json",
+                "Accept": "application/json",
+            },
+            json=payload,
+            allow_redirects=False,
+            timeout=ClientTimeout(total=_EXCHANGE_TIMEOUT_S, sock_connect=3.0),
+        ) as response:
+            raw = await response.content.read(_MAX_EXCHANGE_RESPONSE_BYTES + 1)
+            if len(raw) > _MAX_EXCHANGE_RESPONSE_BYTES:
+                raise ProofExchangeError(503, "authority_unavailable")
+            if response.status == 200:
+                try:
+                    body = json.loads(raw.decode("utf-8"), object_pairs_hook=_unique_object)
+                except (ValueError, UnicodeDecodeError):
+                    raise ProofExchangeError(503, "authority_unavailable") from None
+                if not isinstance(body, dict) or set(body) != {field}:
+                    raise ProofExchangeError(503, "authority_unavailable")
+                token = _valid_compact_jws(body[field])
+                if token is None:
+                    raise ProofExchangeError(503, "authority_unavailable")
+                return token
+            if response.status in (401, 403):
+                code = "binding_mismatch"
+                try:
+                    err_body = json.loads(raw.decode("utf-8"))
+                    detail = err_body.get("detail") if isinstance(err_body, dict) else None
+                    if isinstance(detail, str) and detail in _BOUNDED_REFUSALS:
+                        code = detail
+                except (ValueError, UnicodeDecodeError):
+                    pass
+                if code == "authority_unavailable":
+                    raise ProofExchangeError(503, code)
+                raise ProofExchangeError(403, code)
+            raise ProofExchangeError(503, "authority_unavailable")
+    except ProofExchangeError:
+        raise
+    except (ClientError, TimeoutError, OSError, ssl.SSLError):
+        raise ProofExchangeError(503, "authority_unavailable") from None
+
+
+async def redeem_approval_proof(
+    session: ClientSession,
+    config: ProofProxyConfig,
+    *,
+    grant: str,
+    args_sha256: str,
+    now: int,
+) -> str:
+    """Present the verified matching grant and inspected digest; return the assertion.
+
+    The API spends the grant at redemption. A lost response is retried with
+    the same grant, and an identical retry before expiry returns the same bytes.
+    """
+
+    return await _post_proof_api(
+        session,
+        config,
+        redemption_url(config),
+        {"grant": grant, "args_sha256": args_sha256},
+        field="approval_token",
+        now=now,
+    )
 
 
 async def obtain_workload_proof(
