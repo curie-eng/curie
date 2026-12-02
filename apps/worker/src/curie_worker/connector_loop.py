@@ -56,6 +56,7 @@ from .connector_agent import (
     reconcile_agent,
 )
 from .connector_apply import ConnectorClient
+from .connector_proxy_identity import ProxyIdentitySpec
 
 if TYPE_CHECKING:
     from .connector_probe import ProbeTrigger
@@ -152,7 +153,41 @@ class HttpManifestSource:
             manifests=list(body.get("manifests") or []),
             owned_secret_name=str(body.get("owned_secret_name") or ""),
             owned_secret_keys=list(body.get("owned_secret_keys") or []),
+            proxy_identities=[
+                ProxyIdentitySpec.from_api(item)
+                for item in (body.get("proxy_identities") or [])
+            ],
         )
+
+    def register_peer_credential(
+        self, *, agent_id: str, connector: str, credential_sha256: str
+    ) -> None:
+        url = f"{self._base}/agents/{agent_id}/connectors/{connector}/peer-credential"
+        with httpx.Client(timeout=self._timeout) as client:
+            response = client.put(
+                url, json={"credential_sha256": credential_sha256}, headers=self._headers
+            )
+        response.raise_for_status()
+
+    def register_proxy_public_key(
+        self,
+        *,
+        agent_id: str,
+        connector: str,
+        key_generation: int,
+        proxy_public_key: str,
+    ) -> None:
+        url = f"{self._base}/agents/{agent_id}/connectors/{connector}/proxy-key"
+        with httpx.Client(timeout=self._timeout) as client:
+            response = client.put(
+                url,
+                json={
+                    "key_generation": key_generation,
+                    "proxy_public_key": proxy_public_key,
+                },
+                headers=self._headers,
+            )
+        response.raise_for_status()
 
 
 class _ObservingClient:

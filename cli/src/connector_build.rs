@@ -117,6 +117,11 @@ pub struct ConnectorSpecDecl {
     /// [`scratch_size_bytes`].
     #[serde(default)]
     pub scratch: Option<ConnectorScratchDecl>,
+    /// Receiver capability declaration for ADR 0297 workload proof. Carried as
+    /// written; `plugin_format.connector_render` enforces it when `proof_required`
+    /// is enabled.
+    #[serde(default)]
+    pub workload_proof_verification: bool,
     /// Non-MCP routes the caller proxy admits a connector-scoped route token
     /// on (ADR 0240). Carried as written; `plugin_format.validate_connectors`
     /// and `validate_bundle` own the path, method, size and caller rules.
@@ -280,6 +285,7 @@ impl Default for ConnectorSpecDecl {
             sealed_secrets: BTreeMap::new(),
             secret_files: BTreeMap::new(),
             config: Vec::new(),
+            workload_proof_verification: false,
         }
     }
 }

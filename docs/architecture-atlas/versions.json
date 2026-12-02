@@ -1,6 +1,6 @@
 {
   "schemaVersion": "1.0",
-  "defaultVersion": "v0.17.5",
+  "defaultVersion": "v0.17.6",
   "versions": [
     {
       "id": "v0.7.1",
@@ -481,6 +481,14 @@
       "date": "2026-11-30",
       "branch": "main",
       "commit": "b995d2c03f9b3930b8c22efd379acecc8063ac7e"
+    },
+    {
+      "id": "v0.17.6",
+      "label": "v0.17.6",
+      "file": "snapshots/v0.17.6.json",
+      "date": "2026-12-02",
+      "branch": "main",
+      "commit": "464201a0db8d060d30c3f6bf171b79d9c73e653e"
     }
   ]
 }

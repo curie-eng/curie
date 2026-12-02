@@ -33,21 +33,44 @@ from fastapi import HTTPException, Request
 from sqlalchemy import select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from curie_api import approval_selection, approver_dm, identity_fence, principal_authority
+from curie_api import (
+    agent_role_policy,
+    approval_selection,
+    approver_dm,
+    approver_tickets,
+    identity_fence,
+    principal_authority,
+)
 from curie_api.approval_auth import AuthenticatedApprovalPrincipal
 from curie_api.approval_selection import SelectionRefused
-from curie_api.approval_teams import authenticated_actor_evidence, team_restriction
+from curie_api.approval_teams import (
+    authenticated_actor_evidence,
+    team_restriction,
+)
 from curie_api.approver_dm import DmCard
 from curie_api.authorizer import authorize_approval
+from curie_api.config import get_settings
+from curie_api.connector_decisions import DecisionIdentity, installation_issuer, proof_target
+from curie_api.connector_proofs import installation_proof_issuer
 from curie_api.crud import approvals as approvals_crud
-from curie_api.models import Agent, Approval, ApprovalAuditEntry, ApprovalStatus, Principal
+from curie_api.models import (
+    Agent,
+    AgentAccessPolicy,
+    Approval,
+    ApprovalAuditEntry,
+    ApprovalStatus,
+    Principal,
+    TenantIdentityProvider,
+)
 from curie_api.resumequeue import ApprovalResumeRefused, approval_trace_context
+from curie_api.schemas.approvals import ApprovalApprovers, oidc_approval_user
+from curie_api.schemas.channels import SLACK_USER_ID
 from curie_api.schemas.http_authority import HttpSelectionV1
 from curie_api.schemas.http_identity import LookupRequestV1, NamespaceV1, SenderV1, ValidatedFacts
 from curie_api.slack_approvers import SlackUserGroupMembers, approval_token_identity
 
 from .delivery_validity import identity_delivery_window
-from .http_approval import approval_record_digest, verified_capsule
+from .http_approval import approval_record_digest, connector_requester, verified_capsule
 from .http_credential_registry import ResolvedProviderCredential
 from .http_invocation import (
     AnyReceiverRegistration,
@@ -57,9 +80,11 @@ from .http_invocation import (
     ReceiverRegistrationV1,
     SourceCapture,
     capture_source,
+    current_http_approval_caller,
     lookup_request,
     registered_sender,
     resolved_identity,
+    revalidate_http_approval_caller,
     source_facts,
     source_permission,
     turn_invocation_source,
@@ -68,6 +93,7 @@ from .http_resume_publication import (
     ApprovedResumeAuthority,
     CurrentResumeAuthority,
     ResumeWindow,
+    original_approval_invocation,
 )
 from .http_transport import HttpIdentityClient, HttpIdentityObservation
 from .slack import INTERACTION_DELIVERIES, SlackEvidence
@@ -233,6 +259,21 @@ class ApprovalAnswer:
     proof: str
     recovery_key: str | None = None
     recovery_facts: tuple[str, ...] = ()
+    # ADR 0297: the acknowledged source revision, as text or its SHA-256.
+    source_revision: str | None = None
+    source_revision_sha256: str | None = None
+
+
+def _source_ack(
+    row: Approval, decision: str, revision: str | None, revision_sha256: str | None,
+) -> dict[str, str] | None:
+    """The acknowledgement to store, or 403 ``source_ack_required`` (ADR 0297)."""
+    try:
+        return approver_tickets.source_acknowledgement(
+            row, decision=decision, revision=revision, revision_sha256=revision_sha256,
+        )
+    except approver_tickets.ApproverTicketRefusal as error:
+        _refuse(error.status, error.code)
 
 
 class ApprovalSettled(Exception):  # noqa: N818 - a settled outcome, not a failure.
@@ -790,6 +831,13 @@ class _Composition:
             )
             current_facts[subject.role] = observed
         await self._judge_selection(session, current_facts)
+        if self.row.proof_request is not None and "invocation" in current_facts:
+            actor = connector_requester(
+                self.saved, current_facts["invocation"],
+                human=self.applications["invocation"].principal_id is not None,
+            )
+            if actor.model_dump(mode="json") != self.row.proof_request["requester"]:
+                _refuse(403, "identity_policy")
         return current_facts
 
     async def _judge_selection(
@@ -934,6 +982,209 @@ def _preserved_email_actor(
     )
 
 
+def explicit_decision_user(users: list[str] | None, actor: DecisionIdentity) -> bool:
+    if users is None:
+        return False
+    if actor.kind == "oidc":
+        return oidc_approval_user(actor.issuer, actor.subject) in users
+    return actor.kind == "operator" and bool(SLACK_USER_ID.fullmatch(actor.subject)) and (
+        actor.subject in users
+    )
+
+
+async def _listed_actor(
+    session: AsyncSession,
+    row: Approval,
+    saved: wire.ApprovalContextV1,
+    principal: AuthenticatedApprovalPrincipal,
+) -> DecisionIdentity:
+    """Evaluate the existing explicit user list and other route restrictions."""
+    if (
+        row.proof_request is None or row.agent_id is None or row.route is None
+        or row.reply_kind != "slack"
+    ):
+        _refuse(403, "identity_policy")
+    tenant_id = uuid.UUID(saved.scope.tenant_id)
+    agent = await session.scalar(select(Agent).where(
+        Agent.id == row.agent_id, Agent.tenant_id == tenant_id, Agent.status == "active",
+    ).with_for_update(read=True).execution_options(populate_existing=True))
+    if agent is None or not isinstance(agent.approval_routes, dict):
+        _refuse(403, "identity_policy")
+    binding = agent.approval_routes.get(row.route)
+    if not isinstance(binding, dict) or approval_selection.canonical_route(row, binding):
+        _refuse(403, "identity_policy")
+    try:
+        enabled = proof_target(agent.approval_routes, row.route, row.granted_tool)
+        approvers = ApprovalApprovers.model_validate(binding.get("approvers"))
+    except (TypeError, ValueError):
+        _refuse(403, "identity_policy")
+    if enabled != (row.proof_request["connector"], row.proof_request["tool"]):
+        _refuse(403, "binding_mismatch")
+    if not approvers.users:
+        _refuse(403, "identity_policy")
+
+    policy = (await session.execute(select(
+        AgentAccessPolicy, AgentAccessPolicy.role_configuration.is_(None),
+    ).where(AgentAccessPolicy.agent_id == agent.id))).one_or_none()
+    if policy is not None:
+        if policy[0].approver_team_id is not None:
+            _refuse(403, "identity_policy")
+        roles = agent_role_policy.stored_snapshot(policy[0], policy[1], tenant_id=tenant_id,
+                                                  agent_id=agent.id)
+        approver_role = None if roles is None else roles.roles.approver
+        if approver_role is not None and approver_role.filter is not None:
+            _refuse(403, "identity_policy")
+    if principal.kind == "operator":
+        if (
+            not SLACK_USER_ID.fullmatch(principal.subject)
+            or principal.subject not in approvers.users
+        ):
+            _refuse(403, "identity_policy")
+        issuer = installation_issuer(installation_proof_issuer(get_settings()))
+        actor = DecisionIdentity(
+            kind="operator", issuer=f"{issuer}:operator", subject=principal.subject,
+        )
+    elif principal.kind == "console" and principal.principal_id is not None:
+        person = await session.get(Principal, principal.principal_id, populate_existing=True)
+        idp = await session.get(TenantIdentityProvider, tenant_id, populate_existing=True)
+        if (
+            person is None or person.tenant_id != tenant_id or person.type != "human"
+            or person.status != "active" or idp is None or idp.issuer != person.idp_issuer
+            or not person.idp_issuer or not person.idp_subject
+        ):
+            _refuse(403, "identity_policy")
+        actor = DecisionIdentity(kind="oidc", issuer=person.idp_issuer, subject=person.idp_subject)
+    else:
+        _refuse(403, "identity_policy")
+    if not explicit_decision_user(approvers.users, actor):
+        _refuse(403, "identity_policy")
+    return actor
+
+
+async def answer_listed_http_approval(
+    request: Request, approval_id: uuid.UUID, *, principal: AuthenticatedApprovalPrincipal,
+    decision: Literal["approved", "rejected"], note: str | None,
+    source_revision: str | None = None, source_revision_sha256: str | None = None,
+) -> Approval:
+    """Resolve a proof approval with a separately authenticated listed principal.
+
+    A flagged row (ADR 0297) approves only with the exact snapshotted revision.
+    """
+    state = request.app.state
+    runtime = getattr(state, "http_identity_runtime", None)
+    if type(runtime) is not HttpInvocationRuntime:
+        _unavailable()
+    async with state.sessionmaker() as reader, reader.begin():
+        await identity_fence.lock_identity_reader(reader)
+        row = _pending(await reader.get(Approval, approval_id, populate_existing=True))
+        saved = verified_capsule(runtime, row)
+        if saved is None or row.purpose != "session":
+            _refuse(403, "identity_policy")
+        snapshot = approval_record_digest(row)
+        captured_actor = await _listed_actor(reader, row, saved, principal)
+        # After the listed actor is established, never before it.
+        _source_ack(row, decision, source_revision, source_revision_sha256)
+
+    original = original_approval_invocation(saved)
+    assert row.proof_request is not None
+    expected_requester = row.proof_request["requester"]
+    require_linked = original.canonical is not None
+    async with current_http_approval_caller(request, original) as caller:
+        if require_linked:
+            caller.require_original_requester()
+        invoker = connector_requester(original, caller.verified_facts(), human=require_linked)
+        if invoker.model_dump(mode="json") != expected_requester:
+            _refuse(403, "identity_policy")
+    async with identity_fence.mutation(state.sessionmaker, state.valkey) as writer:
+        async with writer.begin():
+            await revalidate_http_approval_caller(
+                request, writer, caller, original_requester=require_linked,
+            )
+            row = _pending(await writer.scalar(select(Approval).where(
+                Approval.id == approval_id,
+            ).with_for_update().execution_options(populate_existing=True)), snapshot)
+            actor = await _listed_actor(writer, row, saved, principal)
+            if actor != captured_actor:
+                _refuse(403, "identity_policy")
+            source_ack = _source_ack(row, decision, source_revision, source_revision_sha256)
+            row.status = ApprovalStatus(decision)
+            row.proof_source_ack = source_ack
+            row.next_remind_at = None
+            row.resolved_by = principal.subject
+            row.resolution_note = note
+            row.resolved_at = datetime.now(UTC).replace(tzinfo=None)
+            row.proof_approver = actor.model_dump(mode="json")
+            values = saved.model_dump()
+            values.update(
+                status=decision, decision_actor=actor.kind,
+                key_id=runtime._signing_key[0], key_generation=runtime._signing_key[1],
+                approval_record_sha256=approval_record_digest(row),
+            )
+            row.identity_context = wire.seal_approval_context(
+                wire.ApprovalContextV1.model_validate(values), runtime._context_keys,
+            )
+            writer.add(ApprovalAuditEntry(
+                approval_id=row.id, action="resolved", actor=principal.subject,
+                principal_kind=principal.kind, authenticated=True, decision=decision,
+                authorizer=_AUTHORIZER, authorized=True, reason=note,
+                evidence={"authenticated_actor": authenticated_actor_evidence(principal),
+                          **approvals_crud.connector_decision_evidence(row)},
+            ))
+            await writer.commit()
+    return row
+
+
+@asynccontextmanager
+async def _listed_resume(
+    request: Request, runtime: HttpInvocationRuntime, saved: wire.ApprovalContextV1, *,
+    preserve_inactive: bool,
+) -> AsyncIterator[ApprovedResumeCurrent]:
+    original = original_approval_invocation(saved)
+    require_linked = original.canonical is not None
+    async with current_http_approval_caller(
+        request, original, preserve_inactive=preserve_inactive,
+    ) as caller:
+        if require_linked:
+            caller.require_original_requester()
+        session = caller.session
+        row = await session.get(Approval, uuid.UUID(saved.approval_id), populate_existing=True)
+        if (
+            row is None or row.proof_approver is None or row.proof_request is None
+            or verified_capsule(runtime, row) != saved or saved.status != "approved"
+        ):
+            _refuse(403, "identity_policy")
+        requester = connector_requester(original, caller.verified_facts(), human=require_linked)
+        actor = DecisionIdentity.model_validate(row.proof_approver)
+        if (
+            actor.kind != saved.decision_actor
+            or requester.model_dump(mode="json") != row.proof_request["requester"]
+        ):
+            _refuse(403, "identity_policy")
+        if actor.kind == "oidc":
+            person = await session.scalar(select(Principal).where(
+                Principal.tenant_id == uuid.UUID(saved.scope.tenant_id),
+                Principal.idp_issuer == actor.issuer, Principal.idp_subject == actor.subject,
+            ))
+            if person is None:
+                _refuse(403, "identity_policy")
+            principal = AuthenticatedApprovalPrincipal(
+                str(person.id), "console", None, principal_id=person.id,
+            )
+        else:
+            principal = AuthenticatedApprovalPrincipal(actor.subject, "operator", None)
+        if await _listed_actor(session, row, saved, principal) != actor:
+            _refuse(403, "identity_policy")
+        stable, validity = caller.publication_window()
+        window = ResumeWindow(
+            validity.lower_seconds * 1_000_000 + validity.lower_microseconds,
+            validity.upper_seconds * 1_000_000 + validity.upper_microseconds,
+        )
+        yield ApprovedResumeCurrent(
+            CurrentResumeAuthority(session, stable, {"invocation": window}),
+            invoker=caller.verified_identity(), invoker_human=require_linked,
+        )
+
+
 async def answer_http_approval(
     request: Request,
     approval_id: uuid.UUID,
@@ -995,6 +1246,9 @@ async def _answer(
             saved = verified_capsule(runtime, row)
             if saved is None or saved.status != "pending" or row.purpose != "session":
                 _refuse(403, "unsupported_approval")
+            # ADR 0297: the acknowledgement is judged only in the writer phase,
+            # after the actor is authenticated and authorized, so a caller who
+            # may not answer learns nothing about the row's revision.
             route_binding = await approvals_crud.get_approval_route_binding(session, row)
             # Detached while fully loaded, so a rollback of this reader cannot
             # expire it: the capture refusal audit below reads it exactly as the
@@ -1093,11 +1347,42 @@ async def _decide(
                 .execution_options(populate_existing=True)
             )).scalar_one_or_none()
             locked = _pending(locked, snapshot)
+            sealed_actor: DecisionIdentity | None = None
+            if locked.proof_request is not None:
+                facts = current_facts["approver"]
+                identity = resolved_identity(facts)
+                if principal.kind != "chat" or principal.slack is None:
+                    _refuse(403, "identity_policy")
+                if identity is None:
+                    sender = actor.source.sender
+                    if (
+                        facts.outcome != "unresolved" or not actor.independent_human()
+                        or sender.namespace.kind != "slack_workspace"
+                    ):
+                        _refuse(403, "identity_policy")
+                    issuer = installation_issuer(installation_proof_issuer(get_settings()))
+                    sealed_actor = DecisionIdentity(
+                        kind="slack", issuer=f"{issuer}:slack:{sender.namespace.key}",
+                        subject=sender.native_id,
+                    )
+                else:
+                    sealed_actor = DecisionIdentity(
+                        kind="slack", issuer=identity.issuer, subject=identity.subject,
+                    )
+            # ADR 0297: judged on the locked row the CAS commits, and only once
+            # every eligibility check above has admitted the actor, so a caller
+            # who may not answer learns nothing about the row's revision.
+            source_ack = _source_ack(
+                locked, answer.decision, answer.source_revision, answer.source_revision_sha256,
+            )
             locked.status = ApprovalStatus(answer.decision)
+            locked.proof_source_ack = source_ack
             locked.next_remind_at = None
             locked.resolved_by = principal.subject
             locked.resolution_note = answer.note
             locked.resolved_at = datetime.now(UTC).replace(tzinfo=None)
+            if sealed_actor is not None:
+                locked.proof_approver = sealed_actor.model_dump(mode="json")
             await writer.flush()
             await writer.refresh(locked)
             locked.identity_context = _reseal(
@@ -1124,6 +1409,7 @@ async def _decide(
                 } if recovery else {
                     "kind": "http_approval_answer", "authenticated_actor": authenticated,
                     "route": composition.route_evidence,
+                    **approvals_crud.connector_decision_evidence(locked),
                     # @spec REQUEST-APPROVAL-5/6: the canonical-route judgment.
                     **({} if composition.selection_evidence is None
                        else {"selection": composition.selection_evidence}),
@@ -1307,6 +1593,12 @@ def approved_resume_current(
         ):
             _unavailable()
         request = cast(Request, SimpleNamespace(app=SimpleNamespace(state=state)))
+        if saved.decision_actor is not None:
+            async with _listed_resume(
+                request, runtime, saved, preserve_inactive=preserve_inactive,
+            ) as current:
+                yield current
+            return
         factory, valkey = state.sessionmaker, state.valkey
         approval_id = uuid.UUID(saved.approval_id)
         audited: Approval | None = None

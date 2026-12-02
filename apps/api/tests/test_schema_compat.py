@@ -91,9 +91,15 @@ CONTRACT = "0041"
 # Factory question rounds require 0184.
 # Learned memory rules require 0185.
 # The plain feedback cap requires 0186.
+# The triage schema removal, a contract revision, requires 0188, the floor.
+# Connector decision facts require the 0198 schema.
+# Hosted connector registrations (ADR 0297 Run 2a) require the 0199 schema.
+# Hosted connector peer configuration (ADR 0297 Run 6) requires the 0201 schema.
+# Source-ticket provenance (ADR 0297 Run 5) requires the 0202 schema.
 # Reading sealed execution input requires schema revision 0195.
 # Maintenance refusal settlement requires 0197.
-APP_SCHEMA_MIN = "0197"
+# The 0203 merge revision joins both chains, so it is the floor.
+APP_SCHEMA_MIN = "0203"
 REVIEW_SCHEMA_MIN = "0063"
 PREV = "0040"
 
@@ -126,7 +132,7 @@ def test_released_application_declares_a_machine_readable_window() -> None:
     window = load_window()
     assert window.schema_min == APP_SCHEMA_MIN
     assert window.schema_head == HEAD
-    assert HEAD == "0197"
+    assert HEAD == "0203"
     kinds = load_kinds()
     assert kinds[CONTRACT] == KIND_CONTRACT
     # 0103 drops the GitHub identity columns (ADR 0197): a contract below the floor.
@@ -268,6 +274,12 @@ def test_upgrade_from_either_train_applies_the_missing_sibling_and_preserves_row
             "0195",
             "0193",
             "0197",
+            "0198",
+            "0199",
+            "0200",
+            "0201",
+            "0202",
+            "0203",
         } <= pending
         assert not pending & {"0091", "0092", "0093"}
     else:
@@ -346,8 +358,14 @@ def test_upgrade_from_either_train_applies_the_missing_sibling_and_preserves_row
             "0195",
             "0193",
             "0197",
+            "0198",
+            "0199",
+            "0200",
+            "0201",
+            "0202",
+            "0203",
         }
-    assert current_revision() == "0197"
+    assert current_revision() == "0203"
     assert sql_rows("SELECT name FROM curie.agents WHERE id=:id", {"id": agent_id}) == [
         ("merge-example",)
     ]
@@ -472,9 +490,15 @@ def test_agent_reads_refuse_the_schema_before_deploy_notification_expand() -> No
     # Factory question rounds require 0184.
     # Learned memory rules require 0185.
     # The plain feedback cap requires 0186.
+    # The triage schema removal, a contract revision, requires 0188, the floor.
+    # Connector decision facts require the 0198 schema.
+    # Hosted connector registrations (ADR 0297 Run 2a) require the 0199 schema.
+    # Hosted connector peer configuration (ADR 0297 Run 6) requires the 0201 schema.
+    # Source-ticket provenance (ADR 0297 Run 5) requires the 0202 schema.
     # Reading sealed execution input requires schema revision 0195.
     # Maintenance refusal settlement requires 0197.
-    for revision in sorted(known - {"0197"}):
+    # The 0203 merge revision joins both chains, so it is the floor.
+    for revision in sorted(known - {"0203"}):
         assert can_serve(revision, window, known) is False
     assert can_serve("0140", window, known) is False
     assert can_serve("0141", window, known) is False
@@ -525,7 +549,13 @@ def test_agent_reads_refuse_the_schema_before_deploy_notification_expand() -> No
     assert can_serve("0194", window, known) is False
     assert can_serve("0195", window, known) is False
     assert can_serve("0193", window, known) is False
-    assert can_serve("0197", window, known) is True
+    assert can_serve("0197", window, known) is False
+    assert can_serve("0198", window, known) is False
+    assert can_serve("0199", window, known) is False
+    assert can_serve("0200", window, known) is False
+    assert can_serve("0201", window, known) is False
+    assert can_serve("0202", window, known) is False
+    assert can_serve("0203", window, known) is True
 
 
 def test_planner_refuses_irreversible_before_mutation() -> None:

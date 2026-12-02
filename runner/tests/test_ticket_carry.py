@@ -39,6 +39,7 @@ from curie_internal.approver_ticket import (
     TicketError,
     execution_arguments_sha256,
     sign_ticket,
+    unverified_claims,
     verify_preparation,
 )
 from curie_runner import __main__ as boot
@@ -204,6 +205,30 @@ def test_a_damaged_copy_is_recorded_with_the_connectors_exact_ticket() -> None:
     assert gate.pending_granted_tool == _GATED
     assert gate.pending_granted_arguments == {**_ARGS, "approval_ticket": ticket}
     assert _verifies(gate.pending_granted_arguments)
+
+
+def _source_ticket(arguments: dict[str, Any], revision: str = "doc-rev-7f3a91c2") -> str:
+    """A ``cat2`` source preparation (ADR 0297): no signed approvers, a flagged revision."""
+
+    claims = unverified_claims(_ticket(arguments)).model_dump(mode="json")
+    claims.update(version=2, approvers=[], ai_transcribed=True, source_revision=revision)
+    return sign_ticket(claims, signing_key=_SIGNING_KEY)
+
+
+def test_a_damaged_cat2_copy_is_recorded_with_the_connectors_exact_ticket() -> None:
+    ticket = _source_ticket(_ARGS)
+    assert ticket.startswith("cat2.")
+    gate = _gate()
+    assert _observe(gate, _PREPARE, _reply(ticket)) == {}
+
+    model_call = {**_ARGS, "approval_ticket": _damaged(ticket)}
+    assert not _verifies(model_call)
+    output = _decide(gate, _GATED, model_call)
+
+    assert output["hookSpecificOutput"]["permissionDecision"] == "deny"
+    assert gate.pending_granted_arguments == {**_ARGS, "approval_ticket": ticket}
+    assert _verifies(gate.pending_granted_arguments)
+    assert unverified_claims(ticket).flagged_revision == "doc-rev-7f3a91c2"
 
 
 @pytest.mark.parametrize("case", _VECTORS["positive"], ids=lambda c: c["name"])

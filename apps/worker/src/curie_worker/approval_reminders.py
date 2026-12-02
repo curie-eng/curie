@@ -4,7 +4,12 @@ import logging
 from datetime import UTC, datetime
 
 from channel_protocol import MESSAGE_VERSION, OutboundMessage
-from channel_protocol.reply import PROGRESS_REPLY_WIRE_VERSION, ReplyPost, ReplyTarget
+from channel_protocol.reply import (
+    PLAIN_REPLY_WIRE_VERSION,
+    PROGRESS_REPLY_WIRE_VERSION,
+    ReplyPost,
+    ReplyTarget,
+)
 from curie_internal.approval_reminder import ApprovalReminderV1
 
 from .approval_cards import ApprovalCardStore
@@ -39,9 +44,13 @@ async def deliver_reminder(
     if card.adapter == CLUSTER_MESSAGE_ADAPTER:
         logger.info("approval reminder skipped for cluster-message relay: %s", reminder.approval_id)
         return
+    summary = " ".join(card.summary.splitlines()) if card.kind == "slack" else card.summary
     await sink.emit(
         ReplyPost(
-            version=PROGRESS_REPLY_WIRE_VERSION,
+            version=(
+                PLAIN_REPLY_WIRE_VERSION if card.kind == "slack" else PROGRESS_REPLY_WIRE_VERSION
+            ),
+            text_mode="plain" if card.kind == "slack" else None,
             event="reply.post",
             delivery_id=reminder.delivery_id,
             target=ReplyTarget(
@@ -51,7 +60,8 @@ async def deliver_reminder(
                 reply_ref=card.ts,
             ),
             message=OutboundMessage(
-                version=MESSAGE_VERSION, text=f"Awaiting your decision: {card.summary}"
+                version=MESSAGE_VERSION,
+                text=f"Awaiting your decision: {summary}",
             ),
             requested_by="",
         ),

@@ -2,6 +2,40 @@
 // Do not edit by hand. Regenerate with `pnpm gen:api-types` in apps/ui and commit.
 
 export interface paths {
+    "/.well-known/curie/approval/jwks.json": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Get Approval Jwks */
+        get: operations["get_approval_jwks__well_known_curie_approval_jwks_json_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/.well-known/curie/workload/jwks.json": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Get Workload Jwks */
+        get: operations["get_workload_jwks__well_known_curie_workload_jwks_json_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/action-executions/claim": {
         parameters: {
             query?: never;
@@ -525,6 +559,95 @@ export interface paths {
          *     in FastAPI's own shape, like any other body error.
          */
         put: operations["set_agent_channel_callers_agents__agent_id__channels_callers_put"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/agents/{agent_id}/connectors": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * List Agent Connectors
+         * @description List this agent's persistent hosted connector registrations and proof status.
+         */
+        get: operations["list_agent_connectors_agents__agent_id__connectors_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/agents/{agent_id}/connectors/{connector}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        /**
+         * Configure Agent Connector
+         * @description Operator-owned connector proof configuration (ADR 0297 Run 2a).
+         *
+         *     Allocates the connector's immutable UUID on first reference and preserves it
+         *     across updates and upgrades. Setting ``rotate_proxy_key`` increments
+         *     ``proxy_key_generation`` and clears ``proxy_public_key`` (unless an explicit
+         *     replacement public key is provided in the same request) so the reconciler
+         *     provisions a fresh keypair locally and registers only the new public key.
+         */
+        put: operations["configure_agent_connector_agents__agent_id__connectors__connector__put"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/agents/{agent_id}/connectors/{connector}/peer-credential": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        /**
+         * Register Agent Connector Peer Credential
+         * @description Register ONLY the SHA-256 of a locally generated peer-exchange credential.
+         *
+         *     ADR 0297 hosted peer calls: the credential bytes stay in the connector's
+         *     Secret; a new digest replaces the old one and revokes the old credential.
+         */
+        put: operations["register_agent_connector_peer_credential_agents__agent_id__connectors__connector__peer_credential_put"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/agents/{agent_id}/connectors/{connector}/proxy-key": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        /**
+         * Register Agent Connector Proxy Key
+         * @description Register ONLY the public half of a locally generated connector proxy keypair.
+         */
+        put: operations["register_agent_connector_proxy_key_agents__agent_id__connectors__connector__proxy_key_put"];
         post?: never;
         delete?: never;
         options?: never;
@@ -1475,15 +1598,10 @@ export interface paths {
          * Read Version Connectors
          * @description Render this version's declared connectors into Kubernetes objects.
          *
-         *     Read-only and side-effect free: the API computes the manifests and returns
-         *     them; the CALLER applies them with its own cluster credentials. That split
-         *     is deliberate -- rendering is a pure function, so the API needs no cluster
-         *     access for it, and this service (which receives internet webhooks) keeps the
-         *     read-only `pods: list` + `pods/log: get` RBAC it has today (ADR-0086).
-         *
-         *     `release`, `namespace`, and `app_name` are supplied by the caller because
-         *     they are install-time facts the API does not know: the Helm release name and
-         *     nameOverride live with whoever ran `cluster up`, not in the bundle.
+         *     Read-only with respect to Kubernetes: the API computes the manifests and
+         *     returns them; the CALLER applies them with its own cluster credentials.
+         *     Each hosted connector allocates one immutable UUID in Postgres so workload
+         *     proof audiences stay stable across upgrades (ADR 0297).
          */
         get: operations["read_version_connectors_agents__agent_id__versions__version_id__connectors_get"];
         put?: never;
@@ -3561,6 +3679,75 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/connector-proofs/approval-redemption": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Redeem Approval Proof
+         * @description Spend the registered execution grant once for a signed approval assertion.
+         *
+         *     The authenticated proxy's own registration is the destination. An identical
+         *     retry before the assertion expires returns the original bytes.
+         */
+        post: operations["redeem_approval_proof_v1_connector_proofs_approval_redemption_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/connector-proofs/exchange": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Exchange Workload Proof
+         * @description Exchange a verified ``cct`` (MCP) or ``ccu`` (upload) for a ``curie-workload+jwt``.
+         */
+        post: operations["exchange_workload_proof_v1_connector_proofs_exchange_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/connector-proofs/peer-exchange": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Exchange Peer Workload Proof
+         * @description Exchange an agent workload token received by A for one addressed to peer B.
+         *
+         *     A authenticates with its peer credential and presents, in
+         *     ``X-Curie-Workload``, the unexpired direct agent token its own proxy
+         *     forwarded to it. The minted token's ``sub`` is A's connector URN, its
+         *     ``act.sub`` is the originating agent, and its expiry is capped by the
+         *     parent. A peer token is never exchanged again (no second hop).
+         */
+        post: operations["exchange_peer_workload_proof_v1_connector_proofs_peer_exchange_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/factory/cards/{token}.svg": {
         parameters: {
             query?: never;
@@ -3708,6 +3895,26 @@ export interface paths {
         put?: never;
         /** Append Cluster Message Reply */
         post: operations["append_cluster_message_reply_v1_internal_cluster_message_replies__reply_ref__post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/internal/connector-proofs/approval-grants": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Register Approval Grant
+         * @description Register an approved resume's single execution grant against its approval row.
+         */
+        post: operations["register_approval_grant_v1_internal_connector_proofs_approval_grants_post"];
         delete?: never;
         options?: never;
         head?: never;
@@ -6312,6 +6519,8 @@ export interface components {
             resolved_by: string | null;
             /** Route */
             route: string | null;
+            /** Source Revision */
+            source_revision?: string | null;
             /** Status */
             status: string;
             /** Summary */
@@ -6503,6 +6712,27 @@ export interface components {
             granted_tool: string | null;
         };
         /**
+         * ApprovalGrantRegistered
+         * @description ``registered`` binds the grant; ``not_required`` means the row carries no proof.
+         */
+        ApprovalGrantRegistered: {
+            /** Status */
+            status: string;
+        };
+        /**
+         * ApprovalGrantRegistration
+         * @description The worker registers an approved resume's single execution grant (ADR 0297).
+         */
+        ApprovalGrantRegistration: {
+            /**
+             * Approval Id
+             * Format: uuid
+             */
+            approval_id: string;
+            /** Grant */
+            grant: string;
+        };
+        /**
          * ApprovalIdentityFactsOut
          * @description Per-row FACTS about one pending approval (#2753).
          *
@@ -6617,6 +6847,8 @@ export interface components {
             resolved_by: string | null;
             /** Route */
             route: string | null;
+            /** Source Revision */
+            source_revision?: string | null;
             /** Status */
             status: string;
             /** Summary */
@@ -6694,6 +6926,21 @@ export interface components {
             recovery_key: string | null;
             /** Status */
             status: string;
+        };
+        /**
+         * ApprovalRedemptionRequest
+         * @description The proxy presents the verified matching grant and its inspected digest.
+         */
+        ApprovalRedemptionRequest: {
+            /** Args Sha256 */
+            args_sha256: string;
+            /** Grant */
+            grant: string;
+        };
+        /** ApprovalRedemptionResponse */
+        ApprovalRedemptionResponse: {
+            /** Approval Token */
+            approval_token: string;
         };
         /**
          * ApprovalReplyIdentityDeclaration
@@ -6849,6 +7096,10 @@ export interface components {
             decision: "approved" | "rejected";
             /** Note */
             note?: string | null;
+            /** Source Revision */
+            source_revision?: string | null;
+            /** Source Revision Sha256 */
+            source_revision_sha256?: string | null;
         };
         /**
          * ApprovalRouteBinding
@@ -6870,18 +7121,22 @@ export interface components {
             /** Expires In Seconds */
             expires_in_seconds?: number | null;
             notification?: components["schemas"]["ApprovalNotificationTarget"] | null;
+            /** Proof Required Tools */
+            proof_required_tools?: string[] | null;
             /** Remind Every S */
             remind_every_s?: number | null;
             /** Resolution */
             resolution: components["schemas"]["ApprovalResolutionTarget"] | components["schemas"]["ApprovalRequestingSurfaceTarget"] | components["schemas"]["ApprovalApproverDmTarget"];
             separation?: components["schemas"]["ApprovalSeparation"] | null;
+            source_ticket_signer?: components["schemas"]["SourceTicketSignerRegistration"] | null;
         };
         /**
          * ApprovalRouteBindingOut
          * @description The required resolution plus optional, redacted visibility policy.
          *
-         *     ``approver_ticket`` and ``separation`` are omitted, not null, on a route
-         *     without a selector, so every existing route reads back exactly as before.
+         *     ``approver_ticket``, ``source_ticket_signer`` and ``separation`` are
+         *     omitted, not null, on a route without them, so every existing route reads
+         *     back exactly as before.
          */
         ApprovalRouteBindingOut: {
             approver_ticket?: components["schemas"]["ApproverTicketOut"] | null;
@@ -6889,11 +7144,14 @@ export interface components {
             /** Expires In Seconds */
             expires_in_seconds?: number | null;
             notification?: components["schemas"]["ApprovalTargetOut"] | null;
+            /** Proof Required Tools */
+            proof_required_tools?: string[] | null;
             /** Remind Every S */
             remind_every_s?: number | null;
             /** Resolution */
             resolution: components["schemas"]["ApprovalTargetOut"] | components["schemas"]["ApprovalApproverDmTargetOut"] | components["schemas"]["ApprovalRequestingSurfaceTargetOut"];
             separation?: components["schemas"]["ApprovalSeparationOut"] | null;
+            source_ticket_signer?: components["schemas"]["SourceTicketSignerOut"] | null;
         };
         /**
          * ApprovalSeparation
@@ -8410,6 +8668,8 @@ export interface components {
              * @default
              */
             owned_secret_name?: string;
+            /** Proxy Identities */
+            proxy_identities?: components["schemas"]["ConnectorProxyIdentitySpec"][];
             /** Triggers */
             triggers?: {
                 [key: string]: unknown;
@@ -8419,6 +8679,66 @@ export interface components {
              * Format: uuid
              */
             version_id: string;
+        };
+        /**
+         * ConnectorPeerCredentialRegister
+         * @description Register ONLY the SHA-256 of a connector's locally generated peer credential.
+         */
+        ConnectorPeerCredentialRegister: {
+            /** Credential Sha256 */
+            credential_sha256: string;
+        };
+        /**
+         * ConnectorProxyIdentitySpec
+         * @description Public metadata an applier uses to generate a per-connector proxy keypair.
+         *
+         *     Carries zero private key material. The applier generates an Ed25519 keypair
+         *     locally, writes the Secret directly to Kubernetes, and registers only the
+         *     public key via ``PUT /agents/{agent_id}/connectors/{connector}/proxy-key``.
+         */
+        ConnectorProxyIdentitySpec: {
+            /** Audience */
+            audience: string;
+            /** Connector */
+            connector: string;
+            /** Exchange Audience */
+            exchange_audience: string;
+            /** Issuer */
+            issuer: string;
+            /** Key Generation */
+            key_generation: number;
+            /** Labels */
+            labels?: {
+                [key: string]: string;
+            };
+            /** Peer Credential Secret Name */
+            peer_credential_secret_name?: string | null;
+            /** Registered Peer Credential Sha256 */
+            registered_peer_credential_sha256?: string | null;
+            /** Registered Public Key */
+            registered_public_key?: string | null;
+            /**
+             * Registration Id
+             * Format: uuid
+             */
+            registration_id: string;
+            /** Secret Name */
+            secret_name: string;
+            /**
+             * Tenant Id
+             * Format: uuid
+             */
+            tenant_id: string;
+        };
+        /**
+         * ConnectorProxyKeyRegister
+         * @description Register ONLY the public half of a connector proxy's Ed25519 identity.
+         */
+        ConnectorProxyKeyRegister: {
+            /** Key Generation */
+            key_generation: number;
+            /** Proxy Public Key */
+            proxy_public_key: string;
         };
         /**
          * ConsoleLoginCodeMint
@@ -10224,6 +10544,77 @@ export interface components {
             /** Secret */
             secret: string;
         };
+        /** HostedConnectorProofUpdate */
+        HostedConnectorProofUpdate: {
+            /** Admitted Agents */
+            admitted_agents?: string[] | null;
+            /** Peer Callers */
+            peer_callers?: components["schemas"]["PeerCallerRef"][] | null;
+            /** Peer Upload Url */
+            peer_upload_url?: string | null;
+            /** Proof Required */
+            proof_required: boolean;
+            /** Proxy Public Key */
+            proxy_public_key?: string | null;
+            /**
+             * Rotate Proxy Key
+             * @default false
+             */
+            rotate_proxy_key?: boolean;
+        };
+        /** HostedConnectorRegistrationOut */
+        HostedConnectorRegistrationOut: {
+            /** Admitted Agents */
+            admitted_agents?: string[] | null;
+            /**
+             * Agent Id
+             * Format: uuid
+             */
+            agent_id: string;
+            /** Audience */
+            audience: string;
+            /** Connector */
+            connector: string;
+            /**
+             * Created At
+             * Format: date-time
+             */
+            created_at: string;
+            /** Effective Proof Required */
+            effective_proof_required: boolean;
+            /**
+             * Has Peer Credential
+             * @default false
+             */
+            has_peer_credential?: boolean;
+            /** Has Proxy Public Key */
+            has_proxy_public_key: boolean;
+            /**
+             * Id
+             * Format: uuid
+             */
+            id: string;
+            /** Peer Callers */
+            peer_callers?: string[] | null;
+            /** Peer Mcp Url */
+            peer_mcp_url?: string | null;
+            /** Peer Upload Url */
+            peer_upload_url?: string | null;
+            /** Proof Required */
+            proof_required: boolean;
+            /** Proxy Key Generation */
+            proxy_key_generation: number;
+            /**
+             * Tenant Id
+             * Format: uuid
+             */
+            tenant_id: string;
+            /**
+             * Updated At
+             * Format: date-time
+             */
+            updated_at: string;
+        };
         /**
          * HttpSelectionV1
          * @description @spec HTTP-AUTHORITY-CONFIG-V1-1.
@@ -10914,6 +11305,28 @@ export interface components {
             files: components["schemas"]["FileDescriptor"][];
             /** Next Cursor */
             next_cursor: string | null;
+        };
+        /**
+         * PeerCallerRef
+         * @description One hosted connector, by its agent and connector names, in the same tenant.
+         */
+        PeerCallerRef: {
+            /** Agent */
+            agent: string;
+            /** Connector */
+            connector: string;
+        };
+        /**
+         * PeerExchangeRequest
+         * @description A calling connector asks for a workload token addressed to a peer (ADR 0297).
+         */
+        PeerExchangeRequest: {
+            /** Aud */
+            aud: string;
+            /** Body Sha256 */
+            body_sha256?: string | null;
+            /** Scope */
+            scope: string;
         };
         /**
          * PersonalContextEnrollmentOut
@@ -13413,6 +13826,43 @@ export interface components {
             revision: string;
         };
         /**
+         * SourceTicketSignerOut
+         * @description Read projection of a source-ticket signer registration (ADR 0297). The
+         *     public key is public material and reads back so a readback can be written
+         *     back.
+         */
+        SourceTicketSignerOut: {
+            /** Connector */
+            connector?: string | null;
+            /** Key Id */
+            key_id?: string | null;
+            /** Public Key */
+            public_key?: string | null;
+            /** Tool */
+            tool?: string | null;
+        };
+        /**
+         * SourceTicketSignerRegistration
+         * @description A provenance-only preparation signer on an explicit-users route (ADR 0297).
+         *
+         *     The same connector, tool, key id and public key as ``approver_ticket``, and
+         *     no ceiling: the route's ``approvers.users`` list decides who resolves. Its
+         *     ``cat2`` tickets carry an empty ``approvers`` array and the signed source
+         *     provenance an approver must acknowledge. It enables neither dynamic
+         *     selection nor requester exclusion, and is mutually exclusive with an
+         *     ``approver_ticket`` registration for the same connector tool.
+         */
+        SourceTicketSignerRegistration: {
+            /** Connector */
+            connector: string;
+            /** Key Id */
+            key_id: string;
+            /** Public Key */
+            public_key: string;
+            /** Tool */
+            tool: string;
+        };
+        /**
          * SourceTraceOut
          * @description One resolved source trace: its id plus a link to view it in Langfuse.
          */
@@ -14644,6 +15094,22 @@ export interface components {
              */
             tokens?: number;
         };
+        /** WorkloadExchangeRequest */
+        WorkloadExchangeRequest: {
+            /** Aud */
+            aud: string;
+            /** Body Sha256 */
+            body_sha256?: string | null;
+            /** Caller Token */
+            caller_token: string;
+            /** Scope */
+            scope: string;
+        };
+        /** WorkloadExchangeResponse */
+        WorkloadExchangeResponse: {
+            /** Workload Token */
+            workload_token: string;
+        };
         /**
          * WorkspaceCredentialOut
          * @description The workspace clone credential, plus the base a factory WorkItem froze.
@@ -14708,6 +15174,54 @@ export interface components {
 }
 export type $defs = Record<string, never>;
 export interface operations {
+    get_approval_jwks__well_known_curie_approval_jwks_json_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        [key: string]: {
+                            [key: string]: string;
+                        }[];
+                    };
+                };
+            };
+        };
+    };
+    get_workload_jwks__well_known_curie_workload_jwks_json_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        [key: string]: {
+                            [key: string]: string;
+                        }[];
+                    };
+                };
+            };
+        };
+    };
     claim_execution_action_executions_claim_post: {
         parameters: {
             query?: never;
@@ -15702,6 +16216,153 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["AgentOut"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    list_agent_connectors_agents__agent_id__connectors_get: {
+        parameters: {
+            query?: never;
+            header?: {
+                "x-api-key"?: string | null;
+            };
+            path: {
+                agent_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HostedConnectorRegistrationOut"][];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    configure_agent_connector_agents__agent_id__connectors__connector__put: {
+        parameters: {
+            query?: never;
+            header?: {
+                "x-api-key"?: string | null;
+            };
+            path: {
+                agent_id: string;
+                connector: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["HostedConnectorProofUpdate"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HostedConnectorRegistrationOut"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    register_agent_connector_peer_credential_agents__agent_id__connectors__connector__peer_credential_put: {
+        parameters: {
+            query?: never;
+            header?: {
+                "x-api-key"?: string | null;
+            };
+            path: {
+                agent_id: string;
+                connector: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ConnectorPeerCredentialRegister"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HostedConnectorRegistrationOut"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    register_agent_connector_proxy_key_agents__agent_id__connectors__connector__proxy_key_put: {
+        parameters: {
+            query?: never;
+            header?: {
+                "x-api-key"?: string | null;
+            };
+            path: {
+                agent_id: string;
+                connector: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ConnectorProxyKeyRegister"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HostedConnectorRegistrationOut"];
                 };
             };
             /** @description Validation Error */
@@ -22698,6 +23359,105 @@ export interface operations {
             };
         };
     };
+    redeem_approval_proof_v1_connector_proofs_approval_redemption_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ApprovalRedemptionRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApprovalRedemptionResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    exchange_workload_proof_v1_connector_proofs_exchange_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["WorkloadExchangeRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["WorkloadExchangeResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    exchange_peer_workload_proof_v1_connector_proofs_peer_exchange_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["PeerExchangeRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["WorkloadExchangeResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     factory_status_card_v1_factory_cards__token__svg_get: {
         parameters: {
             query?: never;
@@ -23016,6 +23776,41 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["ClusterMessageReplyAck"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    register_approval_grant_v1_internal_connector_proofs_approval_grants_post: {
+        parameters: {
+            query?: never;
+            header?: {
+                "X-Curie-Worker-Token"?: string | null;
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ApprovalGrantRegistration"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApprovalGrantRegistered"];
                 };
             };
             /** @description Validation Error */

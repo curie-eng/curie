@@ -1,7 +1,8 @@
 """Carry a connector-issued approval ticket to its gated call (ADR 0288).
 
 ADR 0271 has a hosted connector's preparation tool return a signed
-``cat1.<payload>.<signature>`` ticket, and the model must copy it unchanged
+``cat1.<payload>.<signature>`` ticket (ADR 0297's ``cat2`` adds signed source
+provenance and is carried the same way), and the model must copy it unchanged
 into the top-level ``approval_ticket`` argument of the gated tool. A ticket is
 1,000 or more characters of base64url, and a model sometimes drops or changes
 part of it (long repeated runs are the usual casualty). The API then refuses the
@@ -61,8 +62,9 @@ TICKET_ARGUMENT = "approval_ticket"
 # start is tried on its own, so a malformed prefix cannot swallow the next
 # ticket. Only the framing is matched here; ``unverified_claims`` applies the
 # real bounded, closed-shape parser.
-_START = re.compile(r"cat1\.")
-_TOKEN = re.compile(r"cat1\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+")
+_START = re.compile(r"cat[12]\.")
+_TOKEN = re.compile(r"cat[12]\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+")
+_PREFIXES = ("cat1.", "cat2.")
 
 # Bounds on what one reply may cost: characters scanned, JSON nodes visited
 # (keys and values, each pulled lazily), nesting depth and candidate starts.
@@ -143,7 +145,7 @@ def _keys_and_values(mapping: Mapping[Any, Any]) -> Iterator[Any]:
 
 
 def _candidate_tokens(response: Any) -> tuple[list[str], bool]:
-    """The distinct ``cat1`` framings in a reply, in order, and whether it was read whole."""
+    """The distinct ticket framings in a reply, in order, and whether it was read whole."""
 
     found: list[str] = []
     seen: set[str] = set()
@@ -193,7 +195,7 @@ class _Remembered:
 
     @property
     def payload(self) -> str:
-        """The ``cat1.<payload>`` part."""
+        """The ``cat1.<payload>`` (or ``cat2.<payload>``) part."""
 
         return self.token.rpartition(".")[0]
 
@@ -337,7 +339,7 @@ def damaged_copy_of(copy: object, token: str) -> bool:
     signature cannot be told apart from a different ticket.
     """
 
-    if not isinstance(copy, str) or not copy.startswith("cat1.") or copy == token:
+    if not isinstance(copy, str) or not copy.startswith(_PREFIXES) or copy == token:
         return False
     if len(copy) > MAX_TICKET_CHARS:
         return False

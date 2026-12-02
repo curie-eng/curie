@@ -232,6 +232,10 @@ def host(tmp_path_factory: pytest.TempPathFactory) -> Iterator[Host]:
             "CURIE_CONNECTOR_SERVE_CONFIG=/config/serve.json",
             "-e",
             f"CURIE_CONNECTOR_GRANT_STORE_PASSWORD={PASSWORD}",
+            "-e",
+            "CURIE_CALLER_PROXY_GRANT_STORE_PASSWORD=proxy-example-password",
+            "-e",
+            "ACME_CONNECTOR_SETTING=example-setting",
             image,
         )
         docker("cp", str(directory), f"{containers[1]}:/config")
@@ -305,6 +309,16 @@ def host(tmp_path_factory: pytest.TempPathFactory) -> Iterator[Host]:
         assert not docker("ps", "-aq", "--filter", f"label={label}").stdout.strip()
         assert not docker("network", "ls", "-q", "--filter", f"label={label}").stdout.strip()
         assert not docker("image", "ls", "-q", "--filter", f"label={label}").stdout.strip()
+
+
+def test_static_connector_implementation_env(host: Host) -> None:
+    logs = host.docker("logs", host.container).stdout.decode()
+    names = [
+        json.loads(line.removeprefix("implementation environment "))
+        for line in logs.splitlines()
+        if line.startswith("implementation environment ")
+    ]
+    assert names == [["ACME_CONNECTOR_SETTING"]]
 
 
 def test_static_connector_container_authorization_and_shutdown(host: Host) -> None:

@@ -4217,6 +4217,38 @@ Use the protected-worker commissioning workflow to produce a new process file
 and provision the gateway; do not copy Slack tokens into the new worker's
 environment or edit the schema number alone.
 
+### Claude settings files are not applied in runner sessions (after 0.17.5)
+
+The runner starts the Claude CLI with no setting source
+([ADR 0298](adr/0298-the-runner-loads-no-claude-settings-source.md)). Claude
+settings committed to a repository, which are the workspace files
+`.claude/settings.json` and <!-- doclint:ignore-line -->
+`.claude/settings.local.json`, <!-- doclint:ignore-line -->
+and user settings in the runner's home are no longer applied: their hooks do
+not run, their permission rules do not allow or deny anything, and their `env`
+is not set. Earlier releases applied them, including a file the agent wrote
+during a turn.
+
+Move what a repository relied on into Curie before you upgrade:
+
+1. A `PreToolUse` command hook goes in the bundle (the manifest `hooks`
+   field), where exit code 2 denies the tool call. No other hook event has an
+   equivalent: the manifest accepts `PostToolUse`, `Stop`, `UserPromptSubmit`
+   and the rest, but the runner does not run them. A repository that relied on
+   one of those loses that behavior.
+2. Tool rules go in the bundle's `toolPolicy` and approval policy, or in the
+   operator's `CURIE_DISALLOWED_TOOLS`.
+3. Environment variables go in the runner environment the installation
+   declares (`agentSandbox.runner.extraEnv`).
+4. Subagents go in the bundle's `agents/`. Subagents defined under
+   `.claude/agents` in the workspace are no longer offered.
+
+Workspace instruction files still reach the model: `CLAUDE.md`,
+`.claude/CLAUDE.md`, the rule files under `.claude/rules`, <!-- doclint:ignore-line -->
+`CLAUDE.local.md` and the files they import.
+The [runner README](../runner/README.md#claude-settings-and-workspace-instructions)
+lists what is read and the differences from the CLI's own loading.
+
 ### Connector action executor (0.13.0)
 
 0.13.0 adds the connector action executor

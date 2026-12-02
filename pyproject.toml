@@ -32,6 +32,7 @@ members = [
     "packages/curie-internal",
     "packages/channel-protocol",
     "packages/channel-gateway",
+    "packages/connector-auth",
     "packages/protected-hooks",
     "packages/plugin-format",
     "packages/telemetry-schema",
@@ -55,6 +56,7 @@ aci-protocol = { workspace = true }
 curie-internal = { workspace = true }
 curie-channel-protocol = { workspace = true }
 curie-channel-gateway = { workspace = true }
+curie-connector-auth = { workspace = true }
 curie-protected-hooks = { workspace = true }
 curie-telemetry-schema = { workspace = true }
 curie-upgrade-pause = { workspace = true }
@@ -585,6 +587,7 @@ testpaths = [
     "packages/curie-internal/tests",
     "packages/channel-protocol/tests",
     "packages/channel-gateway/tests",
+    "packages/connector-auth/tests",
     "packages/plugin-format/tests",
     "packages/test-support/tests",
     "packages/upgrade-pause/tests",
@@ -686,6 +689,7 @@ mypy_path = [
     "packages/curie-internal/src",
     "packages/channel-protocol/src",
     "packages/channel-gateway/src",
+    "packages/connector-auth/src",
     "packages/protected-hooks/src",
     "packages/plugin-format/src",
     "packages/telemetry-schema/src",
@@ -708,6 +712,7 @@ files = [
     "packages/curie-internal/src",
     "packages/channel-protocol/src",
     "packages/channel-gateway/src",
+    "packages/connector-auth/src",
     "packages/protected-hooks/src",
     "packages/plugin-format/src",
     "packages/telemetry-schema/src",

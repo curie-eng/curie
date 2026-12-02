@@ -6,41 +6,52 @@ public key, unexpired, and names an agent on the connector's rendered
 request is refused in the shape ``tests/vectors/connector-caller-refusal.json``
 freezes, without contacting the server.
 
-Paths are not special-cased, except a route the connector declares (ADR
-0240). The bundled Claude CLI sends the header on its OAuth discovery and
-registration requests as well as on ``/mcp``, so those are checked and
-forwarded like any other; an admitted caller reaches whatever the server
-serves, and a refused one reaches nothing. A declared route admits only a
-``ccr`` route token for this connector, streams its body under the route's own
-limit, and is the only place such a token is admitted.
+The bundled Claude CLI sends the caller header on OAuth discovery and
+registration requests as well as on ``/mcp``. On a connector with gated
+tools, caller-token traffic requires inspectable JSON-RPC on POST and
+accepts bodyless GET and DELETE. Declared routes admit connector-scoped
+``ccr`` tokens and stream under their own body limits (ADR 0240).
 
 ADR 0271 decision 7: when an admitted ``tools/call`` spends a grant, the proxy
 tells the connector so with one ``X-Curie-Grant-Verified`` header carrying the
 grant's ``jti``. Inbound copies of that header are dropped on every path.
+
+ADR 0297 hosted peer calls: a request with no caller token and exactly one
+``X-Curie-Workload`` is a peer call when peers are configured. The proxy
+verifies the peer token (issuer, its own audience, scope and, on the upload
+listener, the spooled body digest), requires its subject to be an admitted
+peer connector and its originating agent to be an admitted agent, refuses any
+gated tool with ``peer_gated_tool`` before redemption or forwarding, and
+forwards the same token. Grant and approval headers never pass.
 """
 
 from __future__ import annotations
 
+import asyncio
+import hashlib
 import ipaddress
 import json
 import logging
 import posixpath
 import re
+import tempfile
 import time
 import uuid
 from collections.abc import AsyncIterator, Callable, Mapping
 from dataclasses import dataclass
+from email.headerregistry import ContentTypeHeader, HeaderRegistry
 from fnmatch import fnmatchcase
 from typing import Protocol
 from urllib.parse import quote, unquote, urlsplit
 
 from aiohttp import ClientError, ClientSession, ClientTimeout, TCPConnector, web
 from aiohttp.typedefs import Handler
+from curie_connector_auth import OnlineKeys, ProofRefused, Verifier, mcp_args_sha256
 from multidict import CIMultiDict, CIMultiDictProxy
 from nacl.signing import VerifyKey
 from yarl import URL
 
-from . import caller
+from . import caller, proof
 from .canonical import canonical_arguments
 
 LISTEN_PORT_ENV = "CURIE_CALLER_PROXY_PORT"
@@ -55,6 +66,28 @@ GRANT_STORE_ENV = "CURIE_CALLER_PROXY_GRANT_STORE"
 # GRANT_STORE_ENV carries no credential; the URL is assembled in memory.
 GRANT_STORE_PASSWORD_ENV = "CURIE_CALLER_PROXY_GRANT_STORE_PASSWORD"
 ROUTES_ENV = "CURIE_CALLER_PROXY_ROUTES"
+# ADR 0297 workload proof exchange configuration.
+PROOF_REQUIRED_ENV = "CURIE_CALLER_PROXY_PROOF_REQUIRED"
+PROOF_ISSUER_ENV = "CURIE_CALLER_PROXY_PROOF_ISSUER"
+PROOF_AUDIENCE_ENV = "CURIE_CALLER_PROXY_PROOF_AUDIENCE"
+PROOF_EXCHANGE_URL_ENV = "CURIE_CALLER_PROXY_PROOF_EXCHANGE_URL"
+PROOF_CA_FILE_ENV = "CURIE_CALLER_PROXY_PROOF_CA_FILE"
+PROOF_IDENTITY_FILE_ENV = "CURIE_CALLER_PROXY_PROOF_IDENTITY_FILE"
+# ADR 0297 run 4: upstream tools whose approved calls carry an approval assertion.
+PROOF_APPROVAL_TOOLS_ENV = "CURIE_CALLER_PROXY_PROOF_APPROVAL_TOOLS"
+# ADR 0297 hosted peer calls: the connector URNs admitted to call this
+# connector as a peer, and the agent URNs a peer token's originating agent must be.
+PEER_CALLERS_ENV = "CURIE_CALLER_PROXY_PEER_CALLERS"
+PEER_ADMITS_ENV = "CURIE_CALLER_PROXY_PEER_ADMITS"
+# The only address a peer reaches on the main listener (ADR 0297 peer MCP URL).
+PEER_MCP_PATH = "/mcp"
+_PROOF_ENV_NAMES = (
+    PROOF_ISSUER_ENV,
+    PROOF_AUDIENCE_ENV,
+    PROOF_EXCHANGE_URL_ENV,
+    PROOF_CA_FILE_ENV,
+    PROOF_IDENTITY_FILE_ENV,
+)
 
 GRANT_HEADER = "X-Curie-Connector-Grant"
 REFUSAL_STATUS = 403
@@ -66,6 +99,9 @@ TOO_LARGE_STATUS = 413
 _ROUTE_MAX_BODY_BYTES_CEILING = 256 * 1024 * 1024
 _ROUTE_METHODS = frozenset({"POST", "PUT"})
 _RELAY_CHUNK_BYTES = 64 * 1024
+# ADR 0297: a proof-required upload is spooled before it is hashed and
+# forwarded; bodies past this size roll over from memory to a temporary file.
+_UPLOAD_SPOOL_MEMORY_BYTES = 1024 * 1024
 _REFUSAL_MESSAGES = {
     caller.MISSING: "no caller token was presented",
     caller.INVALID: "the caller token is not valid",
@@ -98,6 +134,10 @@ _NOT_FORWARDED = frozenset(
         # ADR 0271 decision 7: likewise forged on every path. The proxy sets
         # one only for the grant this very request spent.
         caller.GRANT_VERIFIED_HEADER.lower(),
+        # ADR 0297: inbound proof headers are never trusted from the caller;
+        # the proxy strips them on every path and sets X-Curie-Workload itself.
+        proof.WORKLOAD_HEADER.lower(),
+        proof.APPROVAL_HEADER.lower(),
     }
 )
 
@@ -310,6 +350,100 @@ def _routes(env: Mapping[str, str]) -> tuple[RouteConfig, ...]:
 
 
 @dataclass(frozen=True)
+class PeerConfig:
+    """Who may call this connector as a peer (ADR 0297 hosted peer calls)."""
+
+    callers: frozenset[str]
+    admits: frozenset[str]
+    verifier: Verifier
+
+
+_UUID_TEXT = r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"
+
+
+def _urn_list(env: Mapping[str, str], name: str, kind: str, tenant: str) -> frozenset[str]:
+    problem = f"{name} must be a JSON list of {kind} URNs in this connector's tenant"
+    try:
+        items = json.loads(env.get(name, ""))
+    except ValueError:
+        raise ValueError(problem) from None
+    return _urns(items, name, kind, tenant)
+
+
+def _urns(items: object, name: str, kind: str, tenant: str) -> frozenset[str]:
+    problem = f"{name} must be a list of {kind} URNs in this connector's tenant"
+    pattern = re.compile(rf"urn:curie:{kind}:{re.escape(tenant)}:{_UUID_TEXT}")
+    if not isinstance(items, list) or not all(
+        isinstance(item, str) and pattern.fullmatch(item) for item in items
+    ):
+        raise ValueError(problem)
+    if len(set(items)) != len(items):
+        raise ValueError(f"{name} names one URN twice")
+    return frozenset(items)
+
+
+def peer_from_lists(
+    proof_config: proof.ProofProxyConfig,
+    *,
+    callers: object,
+    admits: object,
+    jwks_origin: str | None = None,
+) -> PeerConfig:
+    """Validate peer caller connector URNs and admitted agent URNs for this connector."""
+
+    tenant = proof_config.tenant_id
+    return peer_config(
+        proof_config,
+        callers=_urns(callers, "peer_callers", "connector", tenant),
+        admits=_urns(admits, "peer_admits", "agent", tenant),
+        jwks_origin=jwks_origin,
+    )
+
+
+def peer_config(
+    proof_config: proof.ProofProxyConfig,
+    *,
+    callers: frozenset[str],
+    admits: frozenset[str],
+    jwks_origin: str | None = None,
+) -> PeerConfig:
+    """A peer verifier pinned to this connector's issuer, audience, key origin and CA.
+
+    The key origin is the configured JWKS origin when there is one (a static
+    host names it separately), otherwise the origin of the exchange URL.
+    """
+
+    if proof_config.audience in callers:
+        raise ValueError("a connector cannot be its own peer caller")
+    origin = jwks_origin or f"https://{urlsplit(proof_config.exchange_url).netloc}"
+    verifier = Verifier(
+        proof_config.issuer,
+        proof_config.audience,
+        OnlineKeys(origin, proof_config.ca_pem.encode("ascii")),
+    )
+    return PeerConfig(callers=callers, admits=admits, verifier=verifier)
+
+
+def _peer_from_env(
+    env: Mapping[str, str], proof_config: proof.ProofProxyConfig | None
+) -> PeerConfig | None:
+    present = [name for name in (PEER_CALLERS_ENV, PEER_ADMITS_ENV) if env.get(name, "").strip()]
+    if not present:
+        return None
+    if proof_config is None:
+        raise ValueError(f"{present[0]} requires {PROOF_REQUIRED_ENV}=true")
+    if len(present) != 2:
+        missing = PEER_ADMITS_ENV if present[0] == PEER_CALLERS_ENV else PEER_CALLERS_ENV
+        raise ValueError(f"{missing} is required with {present[0]}")
+    tenant = proof_config.tenant_id
+    return peer_config(
+        proof_config,
+        callers=_urn_list(env, PEER_CALLERS_ENV, "connector", tenant),
+        admits=_urn_list(env, PEER_ADMITS_ENV, "agent", tenant),
+    )
+
+
+@dataclass(frozen=True)
 class ProxyConfig:
     listen_port: int
     upstream_port: int
@@ -325,6 +459,14 @@ class ProxyConfig:
     routes: tuple[RouteConfig, ...] = ()
     upload_only: bool = False
     upload_path: str | None = None
+    # ADR 0297: when present, every admitted MCP request requires workload
+    # proof; on an upload-only listener, every upload does (run 2b).
+    proof: proof.ProofProxyConfig | None = None
+    # ADR 0297 run 4: gated upstream tools whose grant is redeemed at the API
+    # for a signed approval assertion instead of being spent in the grant store.
+    approval_tools: frozenset[str] = frozenset()
+    # ADR 0297 hosted peer calls: present when peer connectors may call this one.
+    peer: PeerConfig | None = None
 
     @classmethod
     def from_env(cls, env: Mapping[str, str]) -> ProxyConfig:
@@ -356,13 +498,14 @@ class ProxyConfig:
         ):
             raise ValueError(f"{ADMITS_ENV} must be a JSON list of agent names")
         store_url = _grant_store_dsn(env)
+        proof_config = _proof_from_env(env)
         upstream_host = env.get(UPSTREAM_HOST_ENV)
         if upstream_host is not None and not _is_loopback_host(upstream_host):
             raise ValueError(
                 f"{UPSTREAM_HOST_ENV} must be localhost, an IPv4 loopback address or ::1, "
                 f"got {upstream_host!r}"
             )
-        return cls(
+        config = cls(
             listen_port=port(LISTEN_PORT_ENV),
             upstream_port=port(UPSTREAM_PORT_ENV),
             public_keys=keys,
@@ -372,7 +515,56 @@ class ProxyConfig:
             grant_store=_ValkeyGrantStore(store_url) if store_url else None,
             upstream_host=upstream_host,
             routes=_routes(env),
+            proof=proof_config,
+            approval_tools=_approval_tools(env),
+            peer=_peer_from_env(env, proof_config),
         )
+        if config.approval_tools and config.proof is None:
+            raise ValueError(f"{PROOF_APPROVAL_TOOLS_ENV} requires {PROOF_REQUIRED_ENV}=true")
+        ungated = sorted(tool for tool in config.approval_tools if not _is_gated(config, tool))
+        if ungated:
+            raise ValueError(
+                f"{PROOF_APPROVAL_TOOLS_ENV} names a tool no gate covers: {ungated[0]}"
+            )
+        return config
+
+
+def _approval_tools(env: Mapping[str, str]) -> frozenset[str]:
+    raw = env.get(PROOF_APPROVAL_TOOLS_ENV, "").strip()
+    if not raw:
+        return frozenset()
+    try:
+        tools = json.loads(raw)
+    except ValueError:
+        raise ValueError(f"{PROOF_APPROVAL_TOOLS_ENV} must be a JSON list of tool names") from None
+    if (
+        not isinstance(tools, list)
+        or not all(isinstance(tool, str) and tool for tool in tools)
+        or len(set(tools)) != len(tools)
+    ):
+        raise ValueError(f"{PROOF_APPROVAL_TOOLS_ENV} must be a JSON list of tool names")
+    return frozenset(tools)
+
+
+def _proof_from_env(env: Mapping[str, str]) -> proof.ProofProxyConfig | None:
+    raw_flag = env.get(PROOF_REQUIRED_ENV, "").strip().lower()
+    if raw_flag in ("", "false"):
+        dangling = [name for name in _PROOF_ENV_NAMES if env.get(name, "").strip()]
+        if dangling:
+            raise ValueError(f"{dangling[0]} is set without {PROOF_REQUIRED_ENV}=true")
+        return None
+    if raw_flag != "true":
+        raise ValueError(f"{PROOF_REQUIRED_ENV} must be 'true' or 'false'")
+    missing = [name for name in _PROOF_ENV_NAMES if not env.get(name, "").strip()]
+    if missing:
+        raise ValueError(f"{missing[0]} is required when {PROOF_REQUIRED_ENV}=true")
+    return proof.load_proof_config(
+        issuer=env[PROOF_ISSUER_ENV],
+        audience=env[PROOF_AUDIENCE_ENV],
+        exchange_url=env[PROOF_EXCHANGE_URL_ENV],
+        ca_file=env[PROOF_CA_FILE_ENV],
+        identity_file=env[PROOF_IDENTITY_FILE_ENV],
+    )
 
 
 def _grant_store_dsn(env: Mapping[str, str]) -> str:
@@ -431,6 +623,19 @@ def refusal_body(refusal: str) -> dict[str, object]:
     }
 
 
+_PROOF_HEADER_CANONICAL = frozenset(
+    {proof.WORKLOAD_HEADER.lower(), proof.APPROVAL_HEADER.lower()}
+)
+
+
+def _canonical_header_name(name: str) -> str:
+    return name.lower().replace("_", "-")
+
+
+def _is_proof_header(name: str) -> bool:
+    return _canonical_header_name(name) in _PROOF_HEADER_CANONICAL
+
+
 def _forwardable(headers: CIMultiDictProxy[str]) -> CIMultiDict[str]:
     # RFC 9110 7.6.1 lets a `Connection` header name additional hop-by-hop
     # headers, but `Host` is never one of them: a caller naming it there must
@@ -443,13 +648,49 @@ def _forwardable(headers: CIMultiDictProxy[str]) -> CIMultiDict[str]:
     return CIMultiDict(
         (key, value)
         for key, value in headers.items()
-        if key.lower() not in _NOT_FORWARDED and key.lower() not in named
+        if key.lower() not in _NOT_FORWARDED
+        and key.lower() not in named
+        and not _is_proof_header(key)
     )
+
+
+def proof_refusal_body(code: str) -> dict[str, object]:
+    return {
+        "jsonrpc": "2.0",
+        "id": None,
+        "error": {
+            "code": _REFUSAL_CODE,
+            "message": f"proof refused: {code}",
+            "data": {"curie_proof": code},
+        },
+    }
+
+
+def _has_ambiguous_proof_headers(headers: CIMultiDictProxy[str]) -> bool:
+    """True when an inbound proof header is repeated or comma-joined (ADR 0297).
+
+    Matches both hyphenated and underscore spellings (e.g. ``X-Curie-Workload``
+    and ``X_Curie_Workload``) so CGI/WSGI-normalized variants cannot bypass
+    ambiguity checks or smuggle a second value.
+    """
+
+    counts: dict[str, int] = {}
+    for key, value in headers.items():
+        if not _is_proof_header(key):
+            continue
+        if "," in value:
+            return True
+        canonical = _canonical_header_name(key)
+        counts[canonical] = counts.get(canonical, 0) + 1
+        if counts[canonical] > 1:
+            return True
+    return False
 
 
 _CONFIG = web.AppKey("config", ProxyConfig)
 _CLOCK: web.AppKey[Callable[[], float]] = web.AppKey("clock")
 _UPSTREAM = web.AppKey("upstream", ClientSession)
+_PROOF_CLIENT = web.AppKey("proof_client", ClientSession)
 
 
 @dataclass(frozen=True)
@@ -482,25 +723,76 @@ class _ToolCalls:
     batch: bool
 
 
-def _tool_calls(body: bytes) -> _ToolCalls:
-    """Tool calls in one JSON object or a top-level JSON array (a batch).
+class _McpInspectionError(ValueError):
+    """A fixed refusal reason safe to log."""
 
-    Invalid JSON, and a value that is neither an object nor an array, yields
-    no calls, so the body stays on the forward path. Each array element uses
-    the same per-object rules as a single request.
-    """
 
-    try:
+_MCP_PROTOCOL_KEYS = frozenset({"jsonrpc", "id", "method", "params", "name", "arguments", "_meta"})
+
+
+def _unique_object(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    result: dict[str, object] = {}
+    folded_keys: set[str] = set()
+    for key, value in pairs:
+        folded = key.casefold()
+        if folded in folded_keys:
+            raise _McpInspectionError("duplicate_json_key")
+        folded_keys.add(folded)
+        result[key] = value
+    return result
+
+
+def _require_protocol_key_spelling(fields: Mapping[str, object]) -> None:
+    if any(
+        key.casefold() in _MCP_PROTOCOL_KEYS and key not in _MCP_PROTOCOL_KEYS for key in fields
+    ):
+        raise _McpInspectionError("protocol_key_spelling")
+
+
+def _reject_json_constant(_: str) -> None:
+    raise _McpInspectionError("invalid_json")
+
+
+def _mcp_tool_call(message: object) -> _ToolCall | None:
+    if not isinstance(message, dict) or message.get("jsonrpc") != "2.0":
+        raise _McpInspectionError("unclassifiable_message")
+    _require_protocol_key_spelling(message)
+
+    method = message.get("method")
+    if isinstance(method, str) and method and "result" not in message and "error" not in message:
+        params = message.get("params")
+        if method == "tools/call" and isinstance(params, dict):
+            _require_protocol_key_spelling(params)
+        call = _tool_call(message)
+        if method != "tools/call" or call is not None:
+            return call
+    if (
+        "method" not in message
+        and "id" in message
+        and ("result" in message) != ("error" in message)
+    ):
+        return None
+    raise _McpInspectionError("unclassifiable_message")
+
+
+def _tool_calls(body: bytes, *, inspect_mcp: bool) -> _ToolCalls:
+    """Classify every message before applying grants on a gated connector."""
+
+    if inspect_mcp:
+        parsed = json.loads(
+            body.decode("utf-8"),
+            object_pairs_hook=_unique_object,
+            parse_constant=_reject_json_constant,
+        )
+    else:
         parsed = json.loads(body)
-    except ValueError:
-        return _ToolCalls(calls=(), batch=False)
-    if isinstance(parsed, dict):
-        call = _tool_call(parsed)
-        return _ToolCalls(calls=(call,) if call is not None else (), batch=False)
-    if not isinstance(parsed, list):
-        return _ToolCalls(calls=(), batch=False)
-    found = (_tool_call(item) for item in parsed)
-    return _ToolCalls(calls=tuple(call for call in found if call is not None), batch=True)
+    batch = isinstance(parsed, list)
+    messages = parsed if batch else [parsed]
+    if inspect_mcp and not messages:
+        raise _McpInspectionError("unclassifiable_message")
+    classify = _mcp_tool_call if inspect_mcp else _tool_call
+    found = (classify(message) for message in messages)
+    return _ToolCalls(calls=tuple(call for call in found if call is not None), batch=batch)
 
 
 def _is_gated(config: ProxyConfig, name: str) -> bool:
@@ -536,7 +828,6 @@ GRANT_TOOL_MISMATCH = "tool_mismatch"
 GRANT_ARGUMENTS_MISMATCH = "arguments_mismatch"
 GRANT_NO_STORE = "no_grant_store"
 GRANT_NOT_SPENT = "not_spent"
-GRANT_BODY_TOO_LARGE = "body_too_large"
 
 
 def _grant_spent(config: ProxyConfig, grant: caller.Grant, now: int) -> str | None:
@@ -561,13 +852,14 @@ def _grant_spent(config: ProxyConfig, grant: caller.Grant, now: int) -> str | No
 class _GrantCheck:
     """What the grant checks decided for one admitted POST (ADR 0271 decision 7).
 
-    ``refusal`` is the sub-reason of the check that failed. ``attested`` is the
-    ``jti`` of the grant this request spent. At most one is set; with neither,
-    the request forwards unattested.
+    ``refusal`` is the sub-reason of the check that failed. ``grant`` is the
+    verified matching grant awaiting spend, and ``attested`` is the ``jti`` of
+    the grant this request spent.
     """
 
     refusal: str | None = None
     attested: str | None = None
+    grant: caller.Grant | None = None
 
 
 def _unusable(grant: caller.Grant, agent: str, now: int) -> str | None:
@@ -612,29 +904,19 @@ def _matching_grant(
     return None
 
 
-def _grant_refused(request: web.Request, agent: str, body: bytes, now: int) -> _GrantCheck:
-    """Refuse, attest or forward the tools/call in this admitted POST (ADR 0271 decision 7).
-
-    A gated call needs exactly one live grant for it, spent here. Two gated
-    calls, or a gated call inside a batch, are refused before any spend; then
-    the one presented grant must verify, carry a canonical UUID ``jti``, be
-    unexpired, and name this agent, connector, tool and canonical arguments.
-
-    An ungated call is considered only when a presented grant verifies and
-    names it (``_matching_grant``). That grant then needs a single call that is
-    not a batch, no second grant header, the same ``jti``, expiry and agent
-    checks, and a spend; a failure refuses. Any other grant is the runner's
-    static header riding along on an unrelated call: the call forwards
-    unattested and nothing is spent.
-
-    Every spend goes through ``_grant_spent``, which also refuses a replay. A
-    spend happens before forwarding and is never undone.
-    """
+def _grant_validated(request: web.Request, agent: str, body: bytes, now: int) -> _GrantCheck:
+    """Inspect this admitted POST and validate any required or matching grant without spending."""
 
     config = request.app[_CONFIG]
-    found = _tool_calls(body)
-    presented = request.headers.getall(GRANT_HEADER, [])
+    inspect_mcp = bool(config.gated_tools) or (config.proof is not None)
+    try:
+        found = _tool_calls(body, inspect_mcp=inspect_mcp)
+    except _McpInspectionError as exc:
+        return _GrantCheck(refusal=str(exc))
+    except (ValueError, RecursionError):
+        return _GrantCheck(refusal="invalid_json" if inspect_mcp else None)
     gated = [call for call in found.calls if _is_gated(config, call.name)]
+    presented = request.headers.getall(GRANT_HEADER, [])
     if gated:
         if len(gated) > 1:
             return _GrantCheck(refusal=GRANT_MULTIPLE_CALLS)
@@ -669,10 +951,19 @@ def _grant_refused(request: web.Request, agent: str, body: bytes, now: int) -> _
         refusal = _unusable(grant, agent, now)
         if refusal is not None:
             return _GrantCheck(refusal=refusal)
-    refusal = _grant_spent(config, grant, now)
+    return _GrantCheck(grant=grant)
+
+
+def _grant_refused(request: web.Request, agent: str, body: bytes, now: int) -> _GrantCheck:
+    """Refuse, attest or forward the tools/call in this admitted POST (ADR 0271 decision 7)."""
+
+    check = _grant_validated(request, agent, body, now)
+    if check.refusal is not None or check.grant is None:
+        return check
+    refusal = _grant_spent(request.app[_CONFIG], check.grant, now)
     if refusal is not None:
         return _GrantCheck(refusal=refusal)
-    return _GrantCheck(attested=grant.jti)
+    return _GrantCheck(attested=check.grant.jti)
 
 
 def _decide(request: web.Request) -> caller.Decision:
@@ -699,10 +990,9 @@ def _route(request: web.Request) -> RouteConfig | None:
 
 
 def _spelling(path: str) -> str:
-    """A path as a lenient server might route it: decoded, slashes merged, dot
-    segments resolved, no trailing slash, case folded."""
+    """A path decoded, stripped of path parameters, normalized and case folded."""
 
-    decoded = unquote(path)
+    decoded = re.sub(r";[^/]*", "", unquote(path))
     merged = re.sub(r"/+", "/", decoded)
     resolved = posixpath.normpath(merged) if merged else "/"
     return resolved.rstrip("/").casefold() or "/"
@@ -717,6 +1007,39 @@ def _shadows_route(request: web.Request) -> bool:
 
     spelled = _spelling(request.rel_url.raw_path)
     return any(spelled == _spelling(route.path) for route in request.app[_CONFIG].routes)
+
+
+_HEADER_REGISTRY = HeaderRegistry()
+
+
+def _mcp_transport_refusal(request: web.Request, forwarded: CIMultiDict[str]) -> str | None:
+    if request.method not in {"POST", "GET", "DELETE"}:
+        return "unsupported_method"
+    if "Content-Encoding" in request.headers:
+        return "content_encoding"
+    if request.method != "POST" and request.body_exists:
+        return "session_body"
+
+    json_post = request.method == "POST" and request.body_exists
+    content_types = request.headers.getall("Content-Type", [])
+    if not content_types:
+        return "content_type" if json_post else None
+    if len(content_types) > 1:
+        return "content_type"
+    try:
+        content_type = _HEADER_REGISTRY("Content-Type", content_types[0])
+    except RecursionError:
+        return "content_type"
+    if not isinstance(content_type, ContentTypeHeader) or content_type.defects:
+        return "content_type"
+    charset = content_type.params.get("charset")
+    if charset is not None and charset.lower() != "utf-8":
+        return "charset"
+    if json_post and (
+        content_type.content_type != "application/json" or "Content-Type" not in forwarded
+    ):
+        return "content_type"
+    return None
 
 
 class _BodyTooLarge(Exception):
@@ -739,6 +1062,53 @@ class _CountedBody:
                 self.exceeded = True
                 raise _BodyTooLarge
             yield chunk
+
+
+class _UploadSpool:
+    """Hold one proof-required upload body so the hashed bytes are the bytes forwarded.
+
+    ADR 0297: every HTTP content octet after transfer framing is removed is
+    hashed in arrival order (multipart boundaries and a final newline
+    included). The listener never decompresses (``auto_decompress`` is off) and
+    refuses any content encoding other than identity, so content octets are the
+    bytes the receiver reads. Caller-supplied digest headers play no part.
+    """
+
+    def __init__(self, limit: int) -> None:
+        self._limit = limit
+        self._file = tempfile.SpooledTemporaryFile(max_size=_UPLOAD_SPOOL_MEMORY_BYTES)  # noqa: SIM115
+        self._hash = hashlib.sha256()
+        self.size = 0
+
+    @property
+    def sha256(self) -> str:
+        return self._hash.hexdigest()
+
+    async def fill(self, request: web.Request) -> None:
+        async for chunk in request.content.iter_chunked(_RELAY_CHUNK_BYTES):
+            self.size += len(chunk)
+            if self.size > self._limit:
+                raise _BodyTooLarge
+            self._hash.update(chunk)
+            self._file.write(chunk)
+
+    async def chunks(self) -> AsyncIterator[bytes]:
+        self._file.seek(0)
+        while chunk := self._file.read(_RELAY_CHUNK_BYTES):
+            yield chunk
+
+    def close(self) -> None:
+        self._file.close()
+
+
+def _identity_encoded(headers: CIMultiDictProxy[str]) -> bool:
+    """True when the body carries no content coding other than ``identity``."""
+
+    return all(
+        token.strip().lower() == "identity"
+        for value in headers.getall("Content-Encoding", [])
+        for token in value.split(",")
+    )
 
 
 def _declared_too_large(request: web.Request, limit: int) -> bool:
@@ -799,9 +1169,31 @@ def _identity_headers(
     return headers
 
 
+def _proof_refused(request: web.Request, agent: str | None, code: str, status: int) -> web.Response:
+    logger.info(
+        "caller=%s outcome=proof_refused code=%s method=%s path=%r",
+        agent or "-",
+        code,
+        request.method,
+        request.path,
+    )
+    return web.json_response(proof_refusal_body(code), status=status)
+
+
 @web.middleware
 async def _handle(request: web.Request, handler: Handler) -> web.StreamResponse:
     del handler  # Every request is decided and answered here; never delegated.
+    spools: list[_UploadSpool] = []
+    try:
+        return await _decide_and_forward(request, spools)
+    finally:
+        for spool in spools:
+            spool.close()
+
+
+async def _decide_and_forward(
+    request: web.Request, spools: list[_UploadSpool]
+) -> web.StreamResponse:
     # A middleware, not a route: aiohttp's router unquotes a path before
     # matching it against a route's regex, and an unquoted embedded newline
     # (from `%0A`) fails `.*` (which does not match `\n`) even in a
@@ -814,6 +1206,19 @@ async def _handle(request: web.Request, handler: Handler) -> web.StreamResponse:
     # other path only a ``cct``, so neither token reaches the other's paths.
     # Another spelling of a route is neither: it is refused outright.
     config = request.app[_CONFIG]
+    if config.proof is not None and _has_ambiguous_proof_headers(request.headers):
+        logger.info(
+            "caller=- outcome=proof_refused code=malformed method=%s path=%r",
+            request.method,
+            request.path,
+        )
+        return web.json_response(proof_refusal_body("malformed"), status=REFUSAL_STATUS)
+    if (
+        config.peer is not None
+        and not request.headers.getall(caller.HEADER, [])
+        and _peer_token(request.headers) is not None
+    ):
+        return await _peer_decide_and_forward(request, spools)
     if config.upload_path is not None and _spelling(request.rel_url.raw_path) == _spelling(
         config.upload_path
     ):
@@ -825,38 +1230,126 @@ async def _handle(request: web.Request, handler: Handler) -> web.StreamResponse:
     else:
         decision = _decide_route(request) if route is not None else _decide(request)
     refusal = decision.refusal
+    forwarded = _forwardable(request.headers)
     grant_reason: str | None = None
     attested: str | None = None
+    pending_grant: caller.Grant | None = None
+    workload_token: str | None = None
+    approval_token: str | None = None
     body: bytes | None = None
-    buffered = False
     counted: _CountedBody | None = None
-    if refusal is None and route is not None:
+    spool: _UploadSpool | None = None
+    now = int(request.app[_CLOCK]())
+    if refusal is None and route is not None and config.upload_only and config.proof is not None:
+        # ADR 0297 run 2b: a proof-required upload is spooled within the
+        # route's limit and hashed before the workload exchange, so the
+        # signed body_sha256 covers exactly the bytes forwarded below.
+        if not _identity_encoded(request.headers):
+            logger.info(
+                "caller=%s outcome=proof_refused code=malformed method=%s path=%r route=%r",
+                decision.agent or "-",
+                request.method,
+                request.path,
+                route.path,
+            )
+            return web.json_response(proof_refusal_body("malformed"), status=REFUSAL_STATUS)
+        if _declared_too_large(request, route.max_body_bytes):
+            return _too_large(request, decision.agent, route)
+        spool = _UploadSpool(route.max_body_bytes)
+        spools.append(spool)
+        try:
+            await spool.fill(request)
+        except _BodyTooLarge:
+            return _too_large(request, decision.agent, route)
+        # A large upload can outlast the proxy authorization's lifetime, so
+        # the exchange is signed at the time spooling finished.
+        now = int(request.app[_CLOCK]())
+    elif refusal is None and route is not None:
+        if config.proof is not None:
+            logger.info(
+                "caller=%s outcome=proof_refused code=binding_mismatch method=%s path=%r route=%r",
+                decision.agent or "-",
+                request.method,
+                request.path,
+                route.path,
+            )
+            return web.json_response(proof_refusal_body("binding_mismatch"), status=REFUSAL_STATUS)
         # Never buffered: a declared route takes files, and the limit is its own.
         if _declared_too_large(request, route.max_body_bytes):
             return _too_large(request, decision.agent, route)
         if request.body_exists:
             counted = _CountedBody(request, route.max_body_bytes)
-    elif refusal is None and request.method == "POST" and request.body_exists:
-        try:
-            body = await request.read()
-        except web.HTTPRequestEntityTooLarge:
-            # A body over 1 MiB is refused rather than forwarded unread.
-            return _too_large(request, decision.agent, None)
-        buffered = True
-        check = (
-            _GrantCheck(refusal=GRANT_BODY_TOO_LARGE)
-            if len(body) > _MAX_BODY_BYTES
-            else _grant_refused(request, decision.agent or "", body, int(request.app[_CLOCK]()))
-        )
-        grant_reason, attested = check.refusal, check.attested
+    elif refusal is None:
+        inspect_mcp = bool(config.gated_tools) or (config.proof is not None)
+        if inspect_mcp:
+            grant_reason = _mcp_transport_refusal(request, forwarded)
+        read_post = request.method == "POST" and (inspect_mcp or request.body_exists)
+        if grant_reason is None and read_post:
+            if _declared_too_large(request, _MAX_BODY_BYTES):
+                return _too_large(request, decision.agent, None)
+            try:
+                body = await request.read()
+            except web.HTTPRequestEntityTooLarge:
+                return _too_large(request, decision.agent, None)
+            if len(body) > _MAX_BODY_BYTES:
+                return _too_large(request, decision.agent, None)
+            if config.proof is not None:
+                check = _grant_validated(request, decision.agent or "", body, now)
+                grant_reason, pending_grant = check.refusal, check.grant
+            else:
+                check = _grant_refused(request, decision.agent or "", body, now)
+                grant_reason, attested = check.refusal, check.attested
+        elif grant_reason is None and request.body_exists:
+            # ADR 0240 decision 3: other methods stream under the same 1 MiB limit.
+            if _declared_too_large(request, _MAX_BODY_BYTES):
+                return _too_large(request, decision.agent, None)
+            counted = _CountedBody(request, _MAX_BODY_BYTES)
         if grant_reason is not None:
             refusal = caller.GRANT_REQUIRED
-    elif refusal is None and request.body_exists:
-        # ADR 0240 decision 3: an undeclared path keeps the 1 MiB limit for
-        # every method. Other methods stay streamed, but they are counted.
-        if _declared_too_large(request, _MAX_BODY_BYTES):
-            return _too_large(request, decision.agent, None)
-        counted = _CountedBody(request, _MAX_BODY_BYTES)
+    if refusal is None and config.proof is not None:
+        raw_tokens = request.headers.getall(caller.HEADER, [])
+        if len(raw_tokens) != 1 or not raw_tokens[0]:
+            return web.json_response(proof_refusal_body("missing"), status=REFUSAL_STATUS)
+        try:
+            workload_token = await proof.obtain_workload_proof(
+                request.app[_PROOF_CLIENT],
+                config.proof,
+                caller_token=raw_tokens[0],
+                now=now,
+                body_sha256=spool.sha256 if spool is not None else None,
+            )
+        except proof.ProofExchangeError as exc:
+            logger.info(
+                "caller=%s outcome=proof_refused code=%s method=%s path=%r",
+                decision.agent or "-",
+                exc.code,
+                request.method,
+                request.path,
+            )
+            return web.json_response(proof_refusal_body(exc.code), status=exc.status)
+        if pending_grant is not None and pending_grant.tool in config.approval_tools:
+            # ADR 0297: the API spends this grant at redemption; the grant
+            # store is not touched, so a lost answer can be retried.
+            assert body is not None
+            try:
+                approval_token = await proof.redeem_approval_proof(
+                    request.app[_PROOF_CLIENT],
+                    config.proof,
+                    grant=request.headers.getall(GRANT_HEADER)[0],
+                    args_sha256=mcp_args_sha256(body),
+                    now=now,
+                )
+            except ProofRefused as exc:
+                return _proof_refused(request, decision.agent, exc.code, REFUSAL_STATUS)
+            except proof.ProofExchangeError as exc:
+                return _proof_refused(request, decision.agent, exc.code, exc.status)
+            attested = pending_grant.jti
+        elif pending_grant is not None:
+            grant_reason = _grant_spent(config, pending_grant, now)
+            if grant_reason is not None:
+                refusal = caller.GRANT_REQUIRED
+            else:
+                attested = pending_grant.jti
     # The path is decoded, so it is quoted: an encoded newline in it stays
     # `\n` inside this line rather than starting a line of its own.
     # ``grant=`` names which grant check refused, from a fixed set, and is
@@ -881,6 +1374,164 @@ async def _handle(request: web.Request, handler: Handler) -> web.StreamResponse:
     )
     if refusal is not None:
         return web.json_response(refusal_body(refusal), status=REFUSAL_STATUS)
+    # ADR 0178 decision 5. The token stays stripped. The connector sees the
+    # verified claims as headers only this proxy can set.
+    for name, value in _identity_headers(decision, route=route is not None, attested=attested):
+        forwarded.add(name, value)
+    if workload_token is not None:
+        forwarded.add(proof.WORKLOAD_HEADER, workload_token)
+    if approval_token is not None:
+        forwarded.add(proof.APPROVAL_HEADER, approval_token)
+    data: object
+    if spool is not None:
+        forwarded.popall("Content-Length", None)
+        forwarded["Content-Length"] = str(spool.size)
+        data = spool.chunks()
+    elif body is not None:
+        data = body
+    elif counted is not None:
+        data = counted.chunks()
+    else:
+        data = request.content if request.body_exists else None
+    return await _relay(
+        request, forwarded, data, route=route, counted=counted, agent=decision.agent
+    )
+
+
+def _peer_token(headers: CIMultiDictProxy[str]) -> str | None:
+    """The one exactly spelled ``X-Curie-Workload`` value, or None.
+
+    Only the hyphenated spelling marks a peer call: an underscore spelling
+    never does, so it is stripped and the request falls to the caller path.
+    """
+
+    values = [
+        value for name, value in headers.items() if name.lower() == proof.WORKLOAD_HEADER.lower()
+    ]
+    return values[0] if len(values) == 1 and values[0] else None
+
+
+def _peer_refused(request: web.Request, code: str, status: int = REFUSAL_STATUS) -> web.Response:
+    logger.info(
+        "caller=peer outcome=proof_refused code=%s method=%s path=%r",
+        code,
+        request.method,
+        request.path,
+    )
+    return web.json_response(proof_refusal_body(code), status=status)
+
+
+async def _peer_decide_and_forward(
+    request: web.Request, spools: list[_UploadSpool]
+) -> web.StreamResponse:
+    """Admit, refuse or forward one peer call (ADR 0297 hosted peer calls).
+
+    The token is verified before anything else is decided about the call. A
+    peer reaches only ``/mcp`` on the main listener and the upload path on the
+    upload listener. A ``tools/call`` of any gated tool is refused
+    ``peer_gated_tool`` before redemption or forwarding, whatever grant or
+    approval header the request carries, since a peer cannot hold a grant
+    bound to this connector in this version.
+    """
+
+    config = request.app[_CONFIG]
+    peer = config.peer
+    assert peer is not None
+    token = _peer_token(request.headers)
+    assert token is not None
+    route = _route(request)
+    forwarded = _forwardable(request.headers)
+    body: bytes | None = None
+    spool: _UploadSpool | None = None
+    calls: tuple[_ToolCall, ...] = ()
+    if config.upload_only:
+        if route is None:
+            return _peer_refused(request, "binding_mismatch")
+        if not _identity_encoded(request.headers):
+            return _peer_refused(request, "malformed")
+        if _declared_too_large(request, route.max_body_bytes):
+            return _too_large(request, None, route)
+        spool = _UploadSpool(route.max_body_bytes)
+        spools.append(spool)
+        try:
+            await spool.fill(request)
+        except _BodyTooLarge:
+            return _too_large(request, None, route)
+    else:
+        upload = config.upload_path is not None and _spelling(
+            request.rel_url.raw_path
+        ) == _spelling(config.upload_path)
+        if route is not None or _shadows_route(request) or upload:
+            return _peer_refused(request, "binding_mismatch")
+        # The peer MCP address is exactly ``/mcp``; nothing else on the server is a peer's.
+        if request.rel_url.raw_path != PEER_MCP_PATH:
+            return _peer_refused(request, "binding_mismatch")
+        if _mcp_transport_refusal(request, forwarded) is not None:
+            return _peer_refused(request, "malformed")
+        # Every peer POST is read and inspected; one without a JSON-RPC body is malformed.
+        if request.method == "POST":
+            if _declared_too_large(request, _MAX_BODY_BYTES):
+                return _too_large(request, None, None)
+            try:
+                body = await request.read()
+            except web.HTTPRequestEntityTooLarge:
+                return _too_large(request, None, None)
+            if len(body) > _MAX_BODY_BYTES:
+                return _too_large(request, None, None)
+            try:
+                calls = _tool_calls(body, inspect_mcp=True).calls
+            except (ValueError, RecursionError):
+                return _peer_refused(request, "malformed")
+    try:
+        workload = await asyncio.to_thread(
+            peer.verifier.verify_workload,
+            [(proof.WORKLOAD_HEADER, token)],
+            "upload" if spool is not None else "mcp",
+            spool.sha256 if spool is not None else None,
+        )
+    except ProofRefused as exc:
+        status = 503 if exc.code == "authority_unavailable" else REFUSAL_STATUS
+        return _peer_refused(request, exc.code, status)
+    # A direct agent token reaches the server only through this proxy's own
+    # exchange; presented here without a caller token it is no peer call.
+    if (
+        workload.act is None
+        or workload.sub not in peer.callers
+        or workload.act.sub not in peer.admits
+    ):
+        return _peer_refused(request, "binding_mismatch")
+    if any(_is_gated(config, call.name) for call in calls):
+        return _peer_refused(request, "peer_gated_tool")
+    logger.info(
+        "caller=peer outcome=admitted method=%s path=%r%s",
+        request.method,
+        request.path,
+        f" route={route.path!r}" if route is not None else "",
+    )
+    forwarded.add(proof.WORKLOAD_HEADER, token)
+    data: object
+    if spool is not None:
+        forwarded.popall("Content-Length", None)
+        forwarded["Content-Length"] = str(spool.size)
+        data = spool.chunks()
+    elif body is not None:
+        data = body
+    else:
+        data = None
+    return await _relay(request, forwarded, data, route=route, counted=None, agent=None)
+
+
+async def _relay(
+    request: web.Request,
+    forwarded: CIMultiDict[str],
+    data: object,
+    *,
+    route: RouteConfig | None,
+    counted: _CountedBody | None,
+    agent: str | None,
+) -> web.StreamResponse:
+    """Forward an admitted request to the server on loopback and stream its answer back."""
+
     config = request.app[_CONFIG]
     target = URL.build(
         scheme="http",
@@ -890,7 +1541,6 @@ async def _handle(request: web.Request, handler: Handler) -> web.StreamResponse:
         query_string=request.rel_url.raw_query_string,
         encoded=True,
     )
-    forwarded = _forwardable(request.headers)
     # ADR 0229. Only here, after every admission check: a refused request
     # has already been answered, so the declared Host vouches only for callers
     # the proxy verified.
@@ -899,17 +1549,6 @@ async def _handle(request: web.Request, handler: Handler) -> web.StreamResponse:
         forwarded["Host"] = (
             f"[{host}]:{config.upstream_port}" if ":" in host else f"{host}:{config.upstream_port}"
         )
-    # ADR 0178 decision 5. The token stays stripped. The connector sees the
-    # verified claims as headers only this proxy can set.
-    for name, value in _identity_headers(decision, route=route is not None, attested=attested):
-        forwarded.add(name, value)
-    data: object
-    if buffered:
-        data = body
-    elif counted is not None:
-        data = counted.chunks()
-    else:
-        data = request.content if request.body_exists else None
     try:
         answer = await request.app[_UPSTREAM].request(
             request.method,
@@ -919,16 +1558,16 @@ async def _handle(request: web.Request, handler: Handler) -> web.StreamResponse:
             allow_redirects=False,
         )
     except _BodyTooLarge:
-        return _too_large(request, decision.agent, route)
+        return _too_large(request, agent, route)
     except ClientError:
         if counted is not None and counted.exceeded:
-            return _too_large(request, decision.agent, route)
+            return _too_large(request, agent, route)
         return web.Response(status=502, text="the connector server is unreachable\n")
     if counted is not None and counted.exceeded:
         # The server answered before the body ran past the limit. What it
         # answered was about a truncated body, so the caller never sees it.
         answer.release()
-        return _too_large(request, decision.agent, route)
+        return _too_large(request, agent, route)
     try:
         response = web.StreamResponse(
             status=answer.status, reason=answer.reason, headers=_forwardable(answer.headers)
@@ -960,8 +1599,21 @@ def make_app(config: ProxyConfig, *, clock: Callable[[], float] = time.time) -> 
         yield
         await session.close()
 
+    async def proof_client(app: web.Application) -> AsyncIterator[None]:
+        if config.proof is None:
+            yield
+            return
+        session = ClientSession(
+            connector=TCPConnector(ssl=config.proof.ssl_context(), limit=0),
+            timeout=ClientTimeout(total=5, sock_connect=3),
+        )
+        app[_PROOF_CLIENT] = session
+        yield
+        await session.close()
+
     app = web.Application(middlewares=[_handle], handler_args=_HANDLER_ARGS)
     app[_CONFIG] = config
     app[_CLOCK] = clock
     app.cleanup_ctx.append(upstream)
+    app.cleanup_ctx.append(proof_client)
     return app

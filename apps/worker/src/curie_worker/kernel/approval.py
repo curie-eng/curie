@@ -21,13 +21,16 @@ from channel_protocol import (
     OutboundMessage,
 )
 from channel_protocol.reply import (
+    PLAIN_REPLY_WIRE_VERSION,
     REPLY_WIRE_VERSION,
+    PlainNotice,
     ReplyAck,
     ReplyPost,
     ReplyTarget,
     ReplyUpdate,
     SettledOutcome,
 )
+from curie_internal.approver_ticket import displayed_source_revision
 from curie_internal.identity_approval import ApprovalCreationIdentityV1
 from curie_telemetry import agent_metric_label
 from curie_telemetry.redact import redact_text
@@ -173,10 +176,10 @@ def _parse_approval_targets(
     because JSONB may be written out of band: the retired ``channel`` key, a
     non-Slack resolver, an unknown target field, a half-configured transport,
     or duplicate targets must not produce a durable approval with ambiguous
-    authority. The operator-owned route keys ``approvers``,
-    ``approver_ticket`` and ``separation`` (ADR-0271 decision 1) are accepted
-    but never interpreted here: card targets come only from ``resolution`` and
-    ``notification``, and every other unknown route key is refused.
+    authority. The API evaluates ``approvers``, ``approver_ticket``,
+    ``source_ticket_signer`` (ADR 0297), ``separation``, and
+    ``proof_required_tools``. The worker derives card targets
+    from ``resolution`` and ``notification`` and refuses unknown route keys.
 
     ADR-0168 decision 3: a Slack notification names its identity in
     ``adapter``, or none for the default, and has no endpoint; any other kind
@@ -191,8 +194,10 @@ def _parse_approval_targets(
         "approvers",
         "expires_in_seconds",
         "approver_ticket",
+        "source_ticket_signer",
         "separation",
         "remind_every_s",
+        "proof_required_tools",
     }:
         return None
 
@@ -275,7 +280,8 @@ def _parse_approval_targets(
 
 
 def _approval_card_message(
-    approval_id: str, summary: str, *, approver_emails: list[str]
+    approval_id: str, summary: str, *, approver_emails: list[str],
+    granted_arguments: object = None,
 ) -> OutboundMessage:
     """The approval card as a channel-neutral message (#246, ADR-0010/0020).
 
@@ -298,6 +304,10 @@ def _approval_card_message(
             prompt=summary,
             confirm=Action(label="Approve", value=approval_id),
             cancel=Action(label="Reject", value=approval_id),
+            # ADR 0297: display only. The revision a flagged preparation names,
+            # read from the stored arguments; the API judges every
+            # acknowledgement against its own creation snapshot.
+            source_revision=displayed_source_revision(granted_arguments),
             # An approval decision may carry a reason (#1053). This says
             # only that, semantically; each adapter decides how to
             # collect it (ADR-0020: the interaction is the port, the
@@ -1250,6 +1260,9 @@ async def _pause_for_approval(
     # the notice and never starts with the marker, so the notice stays the
     # single marker-leading, trailing block the CLI expects.
     notice_summary = " ".join(display_summary.split())
+    verified_user: str | None = None
+    notice_before = ""
+    notice_after = ""
     if card_in_thread:
         notice = constants._IN_THREAD_APPROVAL_NOTICE
     elif slack_dm_pause_is_plain(
@@ -1265,9 +1278,12 @@ async def _pause_for_approval(
         # recipient on the creation receipt
         # (CreatedApproval.delivery.recipient). It is display, not authority
         # (ADR 0271 decision 8). Chosen here, before the card is posted.
-        notice = constants._SLACK_DM_APPROVAL_NOTICE.replace(
-            "{what}", _pause_notice_what(display_summary)
-        ).replace("{who}", _slack_dm_approver_words(created))
+        who = _slack_dm_approver_words(created)
+        notice_before, notice_after = constants._SLACK_DM_APPROVAL_NOTICE.split("{who}")
+        notice_before = notice_before.replace("{what}", _pause_notice_what(display_summary))
+        if who != "an approver":
+            verified_user = who[2:-1]
+        notice = notice_before + who + notice_after
     elif is_publication:
         notice = (
             f"Awaiting approval ({created.id}): {notice_summary}\n"
@@ -1286,7 +1302,24 @@ async def _pause_for_approval(
     # run. Cancellation still propagates.
     persisted_ref = self._target_for(qevent).reply_ref
     try:
-        await self._reply_for(qevent, route, delivery._join_reply_blocks(base, inference, notice))
+        safe_notice = None
+        if (
+            handle.kind == "slack"
+            and route.adapter != CLUSTER_MESSAGE_ADAPTER
+            and not card_in_thread
+        ):
+            safe_notice = (
+                PlainNotice(before=notice_before, after=notice_after, user_id=verified_user)
+                if verified_user
+                else PlainNotice(before=notice)
+            )
+        await self._reply_for(
+            qevent,
+            route,
+            delivery._join_reply_blocks(base, inference, notice),
+            plain_text=safe_notice is not None,
+            plain_notice=safe_notice,
+        )
     except Exception as exc:  # noqa: BLE001 - the approval is already durable
         logger.warning("pending notice delivery failed for approval %s: %s", created.id, exc)
     else:
@@ -1346,7 +1379,16 @@ async def _pause_for_approval(
     # the card, exactly as before.
     try:
         card_message = _approval_card_message(
-            created.id, display_summary, approver_emails=card_approver_emails
+            created.id, display_summary, approver_emails=card_approver_emails,
+            # A V1 receipt (an ordinary row, which a source signer route
+            # creates) echoes no arguments, so the card reads the revision
+            # from the arguments this turn sent. Display only: the API judges
+            # an acknowledgement against its own creation snapshot.
+            granted_arguments=(
+                created.granted_arguments
+                if created.granted_arguments is not None
+                else outcome.approval_granted_arguments
+            ),
         )
         # The card's own target: a policy-routed card belongs to no
         # conversation (it posts top-level in a channel that never asked),
@@ -1433,7 +1475,12 @@ async def _pause_for_approval(
         try:
             await self._sink.emit(
                 ReplyPost(
-                    version=REPLY_WIRE_VERSION,
+                    version=(
+                        PLAIN_REPLY_WIRE_VERSION
+                        if notification_kind == "slack"
+                        else REPLY_WIRE_VERSION
+                    ),
+                    text_mode="plain" if notification_kind == "slack" else None,
                     event="reply.post",
                     target=ReplyTarget(
                         kind=notification_kind,
@@ -1526,7 +1573,7 @@ def _pause_notice_what(display_summary: str) -> str:
             if key.split()[-1:] and key.split()[-1].lower() in _ID_KEY_WORDS:
                 continue
             value = value.strip()
-            if value:
+            if value and not re.fullmatch(r'"\s*"', value):
                 fields.append((key.strip(), value))
         if not fields:
             return f" to {action}"
@@ -1634,7 +1681,10 @@ async def _deliver_approver_dm_card(
                     conversation_id=None,
                     reply_ref=None,
                 ),
-                message=_approval_card_message(created.id, summary, approver_emails=[]),
+                message=_approval_card_message(
+                    created.id, summary, approver_emails=[],
+                    granted_arguments=created.granted_arguments,
+                ),
                 requested_by=requested_by,
             ),
             route=TargetRoute(endpoint=None, adapter=card_adapter),

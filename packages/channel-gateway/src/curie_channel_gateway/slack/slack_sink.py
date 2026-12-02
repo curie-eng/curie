@@ -40,6 +40,7 @@ from aci_protocol.turn import DEFAULT_IDENTITY, slack_speaking_identity
 from channel_protocol import ConfirmIntent, OutboundMessage, ProgressCard, ProgressMilestone
 from channel_protocol.reply import (
     NavAffordance,
+    PlainNotice,
     ReplyAck,
     ReplyEvent,
     ReplyPost,
@@ -64,7 +65,9 @@ from ..reply_transport import redacted_endpoint
 from .approval_actions import parse_decision_time
 from .blocks import (
     _reply_from_message,
+    _slack_escaped,
     approval_card,
+    chunk,
     expired_approval_card,
     parse_reply,
     progress_card,
@@ -75,6 +78,41 @@ from .blocks import (
 )
 from .navigation import ReplyNavigation
 from .slack_text import split_answer, split_verbatim_answer, verbatim_rich_text
+
+
+def _plain_payload(text: str) -> tuple[str, list[dict[str, Any]]]:
+    escaped = _slack_escaped(text)
+    parts = split_verbatim_answer(text, max_bytes=500)
+    if len(parts) > 50:
+        raise ValueError("plain reply exceeds Slack block limit")
+    return escaped, [
+        {
+            "type": "section",
+            "text": {"type": "plain_text", "text": _slack_escaped(part.content), "emoji": False},
+        }
+        for part in parts
+    ]
+
+
+def _notice_blocks(notice: PlainNotice) -> list[dict[str, Any]]:
+    if notice.user_id is None:
+        return _plain_payload(notice.text())[1]
+    return [
+        {
+            "type": "rich_text",
+            "elements": [
+                {
+                    "type": "rich_text_section",
+                    "elements": [
+                        {"type": "text", "text": _slack_escaped(notice.before)},
+                        {"type": "user", "user_id": notice.user_id},
+                        {"type": "text", "text": _slack_escaped(notice.after)},
+                    ],
+                }
+            ],
+        }
+    ]
+
 
 logger = logging.getLogger(__name__)
 
@@ -583,6 +621,7 @@ class SlackReplyAdapter:
                 channel=target.address,
                 message=event.message,
                 requested_by=event.requested_by,
+                plain_text=event.text_mode == "plain",
                 thread_ts=_thread_ts(target.conversation_id),
                 endpoint=endpoint,
                 identity=identity,
@@ -806,11 +845,25 @@ class SlackReplyAdapter:
     ) -> str | None:
         """Ack only after sequential delivery; retries keep the same create keys."""
         target = event.target
+        notice = event.plain_notice
+        plain_text = event.text_mode == "plain" and notice is None
         verbatim = event.text_mode == "verbatim"
-        if verbatim:
+        if notice is not None:
+            source = event.text or ""
+            base = source[: -len(notice.text())]
+            if base.endswith("\n\n"):
+                base = base[:-2]
+            rendered, blocks = render(base, _nav_pack(event.nav)) if base else ("", None)
+            parts = split_answer(rendered)
+            structured = parse_reply(base) if base else None
+        elif verbatim or plain_text:
             rendered = event.text or ""
             blocks = None
-            parts = split_verbatim_answer(rendered)
+            parts = (
+                split_verbatim_answer(rendered, max_bytes=500)
+                if plain_text
+                else split_verbatim_answer(rendered)
+            )
             structured = None
         else:
             rendered, blocks = render(event.text or "", _nav_pack(event.nav))
@@ -854,7 +907,7 @@ class SlackReplyAdapter:
                     endpoint=endpoint,
                     identity=identity,
                     best_effort_unreachable=best_effort_unreachable,
-                    allow_block_fallback=not verbatim,
+                    allow_block_fallback=not (verbatim or plain_text or notice is not None),
                 )
                 return True
             if posted_any:
@@ -870,7 +923,7 @@ class SlackReplyAdapter:
                 identity=identity,
                 best_effort_unreachable=best_effort_unreachable,
                 client_msg_id=key,
-                allow_block_fallback=not verbatim,
+                allow_block_fallback=not (verbatim or plain_text or notice is not None),
             )
             if posted is None:
                 return False
@@ -881,11 +934,15 @@ class SlackReplyAdapter:
             return True
 
         def text_payload(text: str) -> tuple[str, list[dict[str, Any]] | None]:
+            if plain_text:
+                return _plain_payload(text)
             return (text, [verbatim_rich_text(text)]) if verbatim else (text, None)
 
         for index, part in enumerate(parts):
             payload = (part.text, blocks if len(parts) == 1 else None)
-            if verbatim:
+            if plain_text:
+                payload = _plain_payload(part.content)
+            elif verbatim:
                 # ADR 0250: an ordinary rich text section keeps every character
                 # and line break without drawing the answer as a code box.
                 payload = (part.content, [verbatim_rich_text(part.content)])
@@ -908,20 +965,37 @@ class SlackReplyAdapter:
                         _nav_pack(event.nav) if last else None,
                     ),
                 )
+            if notice is not None and index == len(parts) - 1:
+                body_text, body_blocks = payload
+                if body_blocks is None:
+                    body_blocks = [
+                        {"type": "section", "text": {"type": "mrkdwn", "text": piece}}
+                        for piece in chunk(body_text)
+                    ]
+                notice_blocks = _notice_blocks(notice)
+                if len(body_blocks) + len(notice_blocks) > 50:
+                    raise ValueError("approval reply exceeds Slack block limit")
+                notice_text = (
+                    _slack_escaped(notice.before)
+                    + (f"<@{notice.user_id}>" if notice.user_id else "")
+                    + _slack_escaped(notice.after)
+                )
+                fallback = f"{body_text}\n\n{notice_text}" if body_text else notice_text
+                payload = (fallback, [*body_blocks, *notice_blocks])
             key = event.delivery_id if index == 0 else create_key(index)
             try:
                 if not await send(payload, index=index, key=key, slot=True):
                     return ref  # The existing approval-resume best-effort exception.
                 continue
             except SlackApiError as exc:
-                if _slack_error_code(exc) != "msg_too_long":
+                if notice is not None or _slack_error_code(exc) != "msg_too_long":
                     raise
             # Slack documents msg_too_long for both chat.update and
             # chat.postMessage. Resend this part losslessly as smaller parts:
             # the first keeps the refused part's slot, the rest are keyed creates.
             smaller = (
                 split_verbatim_answer(part.content, max_bytes=_MSG_TOO_LONG_RESEND_BYTES)
-                if verbatim
+                if verbatim or plain_text
                 else split_answer(part.text, max_bytes=_MSG_TOO_LONG_RESEND_BYTES)
             )
             placeholder_update = index == 0 and target.reply_ref is not None
@@ -937,7 +1011,7 @@ class SlackReplyAdapter:
                 sub_slot = sub_index == 0
                 try:
                     delivered = await send(
-                        text_payload(sub.content if verbatim else sub.text),
+                        text_payload(sub.content if (verbatim or plain_text) else sub.text),
                         index=index,
                         key=sub_key,
                         slot=sub_slot,
@@ -1094,6 +1168,7 @@ class SlackReplyAdapter:
         channel: str,
         message: OutboundMessage,
         requested_by: str,
+        plain_text: bool = False,
         thread_ts: str | None = None,
         endpoint: str | None = None,
         identity: str = DEFAULT_IDENTITY,
@@ -1124,7 +1199,11 @@ class SlackReplyAdapter:
                 # note-dialog buttons (#1053). Reading it here rather than in the
                 # kernel keeps the widget decision below the seam.
                 allow_free_text=intent.allow_free_text,
+                # ADR 0297: the acknowledgement control for a flagged preparation.
+                source_revision=intent.source_revision,
             )
+        elif plain_text:
+            text, blocks = _plain_payload(message.text)
         else:
             # A plain post stays text-only. Links become URL buttons, which is
             # how a grant notice carries "Reconnect your Claude plan" (#5720).
@@ -1154,7 +1233,7 @@ class SlackReplyAdapter:
                 blocks=blocks,
                 thread_ts=thread_ts,
                 client_msg_id=client_msg_id,
-                allow_block_fallback=not dm_card,
+                allow_block_fallback=not (dm_card or plain_text),
             ),
             describe="chat_postMessage",
             operation="post",

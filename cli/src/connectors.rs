@@ -2103,6 +2103,118 @@ mod tests {
             OwningAgentPoolPlan::Clone { .. }
         ));
     }
+
+    #[test]
+    fn worker_reconciler_detection_checks_env_and_replicas() {
+        assert!(!worker_deployment_has_connector_reconciler(
+            &json!({"items": []})
+        ));
+        assert!(!worker_deployment_has_connector_reconciler(&json!({
+            "items": [{
+                "spec": {
+                    "replicas": 1,
+                    "template": {"spec": {"containers": [{"name": "worker", "env": [{"name": "CURIE_NAMESPACE", "value": "curie"}]}]}}
+                }
+            }]
+        })));
+        assert!(!worker_deployment_has_connector_reconciler(&json!({
+            "items": [{
+                "spec": {
+                    "replicas": 0,
+                    "template": {"spec": {"containers": [{"name": "worker", "env": [{"name": "CURIE_CONNECTOR_RECONCILE_INTERVAL_S", "value": "60"}]}]}}
+                }
+            }]
+        })));
+        assert!(!worker_deployment_has_connector_reconciler(&json!({
+            "items": [{
+                "spec": {
+                    "replicas": 1,
+                    "template": {"spec": {"containers": [{"name": "worker", "env": [{"name": "CURIE_CONNECTOR_RECONCILE_INTERVAL_S", "value": ""}]}]}}
+                }
+            }]
+        })));
+        assert!(worker_deployment_has_connector_reconciler(&json!({
+            "items": [{
+                "spec": {
+                    "replicas": 1,
+                    "template": {"spec": {"containers": [{"name": "worker", "env": [{"name": "CURIE_CONNECTOR_RECONCILE_INTERVAL_S", "value": "60"}]}]}}
+                }
+            }]
+        })));
+    }
+
+    #[test]
+    fn with_proxy_identities_preserves_secret_from_prune() {
+        let scope = SecretScope {
+            cluster_identity: "cluster-a".into(),
+            release: "curie".into(),
+            namespace: "curie".into(),
+        };
+        let proxy_id = crate::api::ConnectorProxyIdentitySpec {
+            connector: "billing".into(),
+            registration_id: "00000000-0000-0000-0000-000000000099".into(),
+            tenant_id: "00000000-0000-0000-0000-000000000001".into(),
+            audience: "urn:curie:connector:t:c".into(),
+            issuer: "urn:curie:installation:test".into(),
+            exchange_audience: "urn:curie:installation:test:connector-proof-exchange".into(),
+            secret_name: "curie-acme-bot-mcp-billing-proxy-identity".into(),
+            labels: BTreeMap::new(),
+            key_generation: 1,
+            registered_public_key: None,
+            peer_credential_secret_name: None,
+            registered_peer_credential_sha256: None,
+        };
+        let prepared = prepare(
+            &[],
+            &BTreeMap::new(),
+            "",
+            &[],
+            &scope,
+            "acme-bot",
+            &BTreeMap::new(),
+        )
+        .expect("prepare")
+        .with_proxy_identities(&[proxy_id.clone(), proxy_id]);
+        assert_eq!(
+            prepared.keep,
+            vec!["curie-acme-bot-mcp-billing-proxy-identity".to_string()]
+        );
+    }
+
+    #[test]
+    fn with_proxy_identities_preserves_peer_credential_secret_from_prune() {
+        let scope = SecretScope {
+            cluster_identity: "cluster-a".into(),
+            release: "curie".into(),
+            namespace: "curie".into(),
+        };
+        let proxy_id = crate::api::ConnectorProxyIdentitySpec {
+            connector: "billing".into(),
+            secret_name: "curie-acme-bot-mcp-billing-proxy-identity".into(),
+            key_generation: 1,
+            peer_credential_secret_name: Some("curie-acme-bot-mcp-billing-peer-credential".into()),
+            registered_peer_credential_sha256: None,
+            ..Default::default()
+        };
+        let prepared = prepare(
+            &[],
+            &BTreeMap::new(),
+            "",
+            &[],
+            &scope,
+            "acme-bot",
+            &BTreeMap::new(),
+        )
+        .expect("prepare")
+        .with_proxy_identities(&[proxy_id.clone(), proxy_id]);
+        assert_eq!(
+            prepared.keep,
+            vec![
+                "curie-acme-bot-mcp-billing-proxy-identity".to_string(),
+                "curie-acme-bot-mcp-billing-peer-credential".to_string(),
+            ]
+        );
+    }
 }
 
 // --------------------------------------------------------------------------- #
@@ -2254,11 +2366,35 @@ pub struct PreparedConnectorSync {
     /// Private: nothing outside this module may take ownership of a value.
     secret_values: BTreeMap<String, String>,
     secret_sources: BTreeMap<String, String>,
+    proxy_identities: Vec<crate::api::ConnectorProxyIdentitySpec>,
     target: SecretScope,
     bound_target: Option<ClusterTarget>,
 }
 
 impl PreparedConnectorSync {
+    /// Attach proof-required connector proxy identities rendered by the API (ADR 0297).
+    ///
+    /// Preserves each active `<obj>-proxy-identity` Secret from CLI pruning and
+    /// records the required identities so [`sync`] refuses the deploy up front
+    /// before `kubectl apply` if neither the Secret nor the in-cluster
+    /// reconciler is available to provision it.
+    pub fn with_proxy_identities(
+        mut self,
+        proxy_identities: &[crate::api::ConnectorProxyIdentitySpec],
+    ) -> Self {
+        for proxy_id in proxy_identities {
+            let reconciled = std::iter::once(&proxy_id.secret_name)
+                .chain(proxy_id.peer_credential_secret_name.as_ref());
+            for name in reconciled {
+                if !self.keep.contains(name) {
+                    self.keep.push(name.clone());
+                }
+            }
+        }
+        self.proxy_identities = proxy_identities.to_vec();
+        self
+    }
+
     pub fn bind_target(mut self, target: ClusterTarget) -> Result<Self> {
         if self.target != target.scope {
             anyhow::bail!("prepared connector scope does not match captured Kubernetes target");
@@ -2401,6 +2537,7 @@ pub fn prepare(
         secret_keys,
         secret_values,
         secret_sources,
+        proxy_identities: Vec::new(),
         target: target.clone(),
         bound_target: None,
     })
@@ -2613,6 +2750,42 @@ fn mark_cli_managed(object: &mut Value) {
     }
 }
 
+/// The deployed agent could not be recorded for runner admission. [`sync`]
+/// fails on this where it only warns about a pool it could not clone:
+/// admission refuses every sandbox of an agent it has no record of.
+#[derive(Debug)]
+struct AdmissionRegistrationError(String);
+
+impl std::fmt::Display for AdmissionRegistrationError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for AdmissionRegistrationError {}
+
+/// Record `agent`, and the Secret keys in `refs`, for runner admission.
+async fn register_owning_agent(
+    target: &ClusterTarget,
+    namespace: &str,
+    prefix: &str,
+    agent: &str,
+    refs: &BTreeSet<String>,
+) -> Result<()> {
+    let args =
+        crate::ops::runner_templates::admission_registration_args(namespace, prefix, agent, refs);
+    let failure = match run(&target.args(&args), None).await {
+        Ok((true, ..)) => return Ok(()),
+        Ok((false, _, err)) => err.trim().to_string(),
+        Err(error) => format!("{error:#}"),
+    };
+    Err(AdmissionRegistrationError(format!(
+        "registering the owning-agent sandbox pool for admission failed ({}): {failure}",
+        crate::ops::runner_templates::admission_registration_hint(namespace),
+    ))
+    .into())
+}
+
 /// Clone the generic SandboxTemplate and SandboxWarmPool for one agent.
 ///
 /// Names follow `agent_warm_pool_name`: `{prefix}-agent-{agent}-runner` and
@@ -2620,7 +2793,9 @@ fn mark_cli_managed(object: &mut Value) {
 /// `curietech.ai/agent` is what connector ingress selects. A per-agent
 /// template the Helm release already renders is left alone, along with its
 /// pool. A missing generic template is an error the caller logs; connector
-/// objects already applied stay applied.
+/// objects already applied stay applied. The agent is registered for runner
+/// admission before the clone is applied, and a registration that fails is an
+/// [`AdmissionRegistrationError`] the caller must not log and continue past.
 async fn ensure_owning_agent_pool(
     target: &ClusterTarget,
     namespace: &str,
@@ -2702,6 +2877,18 @@ async fn ensure_owning_agent_pool(
         }
     };
     let document = as_list_document(&[template, pool])?;
+    // Registered before the apply, so admission never meets a pool whose
+    // agent it has no record of. A template this agent already runs keeps the
+    // keys it reads approved until the clone has replaced it.
+    let live = listed
+        .get("items")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .find(|item| object_name_of(item) == Some(template_name.as_str()))
+        .map(crate::ops::runner_templates::template_secret_references)
+        .unwrap_or_default();
+    register_owning_agent(target, namespace, &prefix, agent, &live).await?;
     let (ok, _out, err) = run(&target.args(&apply_args(namespace)), Some(&document)).await?;
     if !ok {
         anyhow::bail!(
@@ -2709,10 +2896,133 @@ async fn ensure_owning_agent_pool(
             err.trim()
         );
     }
+    // The clone reads only the Secret keys the chart template reads, so once
+    // it is live the registration approves the agent label and no further key.
+    if !live.is_empty() {
+        register_owning_agent(target, namespace, &prefix, agent, &BTreeSet::new()).await?;
+    }
     crate::ui::ui().note(&format!(
         "connectors: cloned sandbox pool {pool_name} for {agent}"
     ));
     Ok(())
+}
+
+fn worker_reconciler_deployment_args(namespace: &str, release: &str) -> Vec<String> {
+    vec![
+        "kubectl".into(),
+        "-n".into(),
+        namespace.into(),
+        "get".into(),
+        "deployment".into(),
+        "-l".into(),
+        format!("app.kubernetes.io/instance={release},app.kubernetes.io/component=worker"),
+        "-o".into(),
+        "json".into(),
+    ]
+}
+
+fn worker_deployment_has_connector_reconciler(list: &Value) -> bool {
+    let Some(items) = list.get("items").and_then(Value::as_array) else {
+        return false;
+    };
+    items.iter().any(|dep| {
+        let replicas = dep
+            .pointer("/spec/replicas")
+            .and_then(Value::as_i64)
+            .unwrap_or(1);
+        if replicas <= 0 {
+            return false;
+        }
+        dep.pointer("/spec/template/spec/containers")
+            .and_then(Value::as_array)
+            .is_some_and(|containers| {
+                containers.iter().any(|container| {
+                    container
+                        .get("env")
+                        .and_then(Value::as_array)
+                        .is_some_and(|env| {
+                            env.iter().any(|entry| {
+                                entry.get("name").and_then(Value::as_str)
+                                    == Some("CURIE_CONNECTOR_RECONCILE_INTERVAL_S")
+                                    && entry
+                                        .get("value")
+                                        .and_then(Value::as_str)
+                                        .is_some_and(|v| !v.trim().is_empty())
+                            })
+                        })
+                })
+            })
+    })
+}
+
+/// Verify every proof-required connector either already has its proxy identity
+/// Secret provisioned and registered or runs on a release with
+/// `worker.connectorReconciler.enabled=true` to provision it in-cluster.
+///
+/// Refuses up front before `kubectl apply` so a proof-required Deployment never
+/// hangs silently in `ContainerCreating` waiting for a Secret nothing creates.
+pub async fn verify_proxy_identities_ready(
+    target: &ClusterTarget,
+    proxy_identities: &[crate::api::ConnectorProxyIdentitySpec],
+) -> Result<()> {
+    if proxy_identities.is_empty() {
+        return Ok(());
+    }
+    let namespace = &target.scope.namespace;
+    let release = &target.scope.release;
+    let mut missing = Vec::new();
+    for proxy_id in proxy_identities {
+        let secret_keys = inspect_secret_keys(target, namespace, &proxy_id.secret_name).await?;
+        let provisioned =
+            proxy_id.registered_public_key.is_some() && secret_keys.contains("identity.json");
+        if !provisioned {
+            missing.push(format!(
+                "{} (Secret {})",
+                proxy_id.connector, proxy_id.secret_name
+            ));
+        }
+        // ADR 0297 hosted peer calls: the peer credential Secret is mounted
+        // required, so a deploy without it leaves the pod unable to start.
+        if let Some(peer_secret) = &proxy_id.peer_credential_secret_name {
+            let peer_keys = inspect_secret_keys(target, namespace, peer_secret).await?;
+            if proxy_id.registered_peer_credential_sha256.is_none()
+                || !peer_keys.contains("credential")
+            {
+                missing.push(format!("{} (Secret {peer_secret})", proxy_id.connector));
+            }
+        }
+    }
+    if missing.is_empty() {
+        return Ok(());
+    }
+
+    let (ok, out, err) = run(
+        &target.args(&worker_reconciler_deployment_args(namespace, release)),
+        None,
+    )
+    .await?;
+    if ok {
+        if let Ok(list) = serde_json::from_str::<Value>(&out) {
+            if worker_deployment_has_connector_reconciler(&list) {
+                return Ok(());
+            }
+        }
+    }
+    let probe_note = if !ok && !err.trim().is_empty() {
+        format!(" (could not inspect worker Deployment: {})", err.trim())
+    } else {
+        String::new()
+    };
+    Err(crate::exit::usage(format!(
+        "refusing to deploy proof-required connector(s) [{}]: proxy identity or peer credential \
+         Secret(s) are not provisioned in namespace {namespace} and worker.connectorReconciler.enabled is not \
+         enabled on release {release}{probe_note}. Enable the in-cluster reconciler with \
+         `helm upgrade ... --set worker.connectorReconciler.enabled=true` so the worker \
+         generates each connector's Ed25519 keypair locally and registers only its public key, \
+         or pre-create each Secret with `identity.json` and register its `proxy_public_key` \
+         before deploying.",
+        missing.join(", ")
+    )))
 }
 
 /// Apply a prepared connector plan, and prune what it no longer declares.
@@ -2732,10 +3042,12 @@ pub async fn sync(prepared: PreparedConnectorSync) -> Result<ConnectorSync> {
         secret_keys,
         secret_values,
         secret_sources,
+        proxy_identities,
         target,
         bound_target,
     } = prepared;
     let bound_target = bound_target.context("connector sync has no captured Kubernetes target")?;
+    verify_proxy_identities_ready(&bound_target, &proxy_identities).await?;
 
     if let Some(name) = secret_name.as_deref() {
         ui.note(&write_intent_line(name, &secret_keys, &target));
@@ -2770,11 +3082,16 @@ pub async fn sync(prepared: PreparedConnectorSync) -> Result<ConnectorSync> {
     // Hosted connectors are only reachable from pods labeled for this agent.
     // Clone the chart's generic sandbox onto that label unless the Helm release
     // already renders this agent's template; `ensure_owning_agent_pool` checks.
-    // A failure here is logged: the connector objects above are already applied.
+    // A pool that cannot be cloned is logged: the connector objects above are
+    // already applied. An agent that cannot be registered for runner admission
+    // fails the deploy, since every sandbox it asks for would be refused.
     if !workloads.is_empty() {
         if let Err(error) =
             ensure_owning_agent_pool(&bound_target, &namespace, &target.release, &agent_name).await
         {
+            if error.is::<AdmissionRegistrationError>() {
+                return Err(error);
+            }
             ui.warn(&format!(
                 "connectors: skipped the owning-agent sandbox pool for {agent_name}: {error:#}"
             ));
@@ -2839,6 +3156,7 @@ pub async fn sync_deployed_version(
         &deployed.agent_name,
         secret_overrides,
     )?
+    .with_proxy_identities(&rendered.proxy_identities)
     .bind_target(target)?;
     let synced = sync(prepared).await?;
     report_connector_sync(&synced);

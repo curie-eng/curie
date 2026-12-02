@@ -265,6 +265,9 @@ class ApprovalContinuityV1(ApprovalWireModel):
     canonical: codec.ContextCanonicalV1 | None
     principal: codec.ContextPrincipalV1 | None
     status: Literal["pending", "approved", "rejected", "expired"]
+    decision_actor: Literal["operator", "oidc"] | None = Field(
+        default=None, exclude_if=lambda value: value is None,
+    )
     actor_scope: ApprovalActorScopeV1 | None
     actor_receiver_id: codec.CanonicalUUID | None
     actor_receiver_generation: codec.Generation | None
@@ -289,6 +292,11 @@ class ApprovalContinuityV1(ApprovalWireModel):
             raise ValueError("invalid_approval_association")
         actor_names = tuple(name for name in type(self).model_fields if name.startswith("actor_"))
         if self.status in {"pending", "expired"}:
+            if self.decision_actor is not None or any(
+                getattr(self, name) is not None for name in actor_names
+            ):
+                raise ValueError("invalid_approval_actor")
+        elif self.decision_actor is not None:
             if any(getattr(self, name) is not None for name in actor_names):
                 raise ValueError("invalid_approval_actor")
         else:

@@ -96,6 +96,7 @@ from curie_channel_gateway.slack.approval_actions import (
     NOTE_MODAL_CALLBACK_ID,
     REJECT_ACTION_ID,
     REJECT_NOTE_ACTION_ID,
+    SOURCE_ACK_ACTION_ID,
     ApprovalResolveClient,
     build_resolver,
     decline_unowned_envelope,
@@ -1264,8 +1265,12 @@ def process_action(
     # turn. Bolt runs every matching listener, so this catch-all sees the
     # click too and must yield to the dedicated approval listener.
     action_id = str(actions[0].get("action_id", ""))
-    if is_approval_action(action_id) or action_id == CONNECT_ACCOUNT_ACTION_ID:
+    if (
+        is_approval_action(action_id)
+        or action_id in (CONNECT_ACCOUNT_ACTION_ID, SOURCE_ACK_ACTION_ID)
+    ):
         # URL buttons open a browser; confirming one must not replay a turn.
+        # Toggling a card's source acknowledgement (ADR 0297) resolves nothing.
         return None
     command = action_command(actions[0])
     if not command:

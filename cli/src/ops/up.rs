@@ -6303,6 +6303,11 @@ async fn run_prepared_up(
     // created (#2856). Empty/absent history is a fresh install and is left
     // alone; the Detect gVisor retry still uninstalls an unrecorded abort.
     discard_failed_gvisor_install_if_never_deployed(&cl, &opts.common, true, invocation).await?;
+    // Helm installs the target admission policy and resumes the worker in one
+    // step, so deployed runner templates are made admissible ahead of it.
+    if existing.is_some() {
+        super::runner_templates::prepare(&opts.common).await?;
+    }
     for cmd in &cmds {
         let outcome = match run_install_with_observers(
             &cl,
@@ -6423,6 +6428,13 @@ async fn run_prepared_up(
         }
     }
 
+    // Straight after Helm, ahead of every other post-install step: a deployed
+    // template stays out of line with the applied chart until this runs.
+    if existing.is_some() {
+        super::runner_templates::reconcile(&opts.common).await?;
+        super::runner_templates::verify(&opts.common).await?;
+    }
+
     // #707 stamp ownership only on namespaces this run actually created. A
     // candidate that did not exist before the install may still not exist
     // after it -- `agent-sandbox-system` under
@@ -6444,11 +6456,6 @@ async fn run_prepared_up(
         for cmd in ownership_label_commands(&common, &opts.common.namespace, false) {
             run_step(&cl, &label, "installed", &cmd).await?;
         }
-    }
-
-    if existing.is_some() {
-        super::runner_templates::reconcile(&opts.common).await?;
-        super::runner_templates::verify(&opts.common).await?;
     }
 
     let step = cl.step("waiting for exact target workload convergence");

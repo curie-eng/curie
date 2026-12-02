@@ -43,6 +43,56 @@
 {{- $allowedImages = append $allowedImages (printf "'%s'" $source.ref) }}
 {{- end }}
 {{- $imageList := printf "[%s]" (join ", " ($allowedImages | uniq)) }}
+{{- /* Derive the pairs from the same runner templates Helm installs, including
+       operator-provided env entries and each per-agent connector Secret. */}}
+{{- $secretKeys := dict }}
+{{- $runnerLabelSets := list }}
+{{- $volumeSources := list }}
+{{- $projectionSources := list }}
+{{- $ephemeralVolumes := list }}
+{{- $claimLabel := "curietech.ai/sandbox-claim" }}
+{{- $agentLabel := "curietech.ai/agent" }}
+{{- /* The CLI clones the generic template for a deployed agent, outside the
+       release. The operator records each such agent as an annotation on the
+       release Namespace: the key names the agent and the value lists the
+       Secret name/key pairs its template reads, one per line. The worker has
+       no write on Namespaces, and admission reads the annotation from the
+       request's own namespace, so no parameter object is involved. */}}
+{{- $registration := printf "%s.runner-admission.curietech.ai/" $fullname }}
+{{- $connectorSecrets := .Values.agentSandbox.connectorSecrets | default dict }}
+{{- range include "curie.chartSandboxTemplates" . | fromJsonArray }}
+  {{- $context := merge . (dict "root" $ "secrets" (index $connectorSecrets .agent | default dict)) }}
+  {{- $template := include "curie.sandboxTemplateObject" $context | fromYaml }}
+  {{- $runnerLabelSets = append $runnerLabelSets (omit $template.spec.podTemplate.metadata.labels $claimLabel) }}
+  {{- $podSpec := $template.spec.podTemplate.spec }}
+  {{- range $volume := $podSpec.volumes }}
+    {{- $volumeSources = concat $volumeSources (keys (omit $volume "name")) }}
+    {{- with $volume.projected }}
+      {{- range .sources }}
+        {{- $projectionSources = concat $projectionSources (keys .) }}
+      {{- end }}
+    {{- end }}
+    {{- if hasKey $volume "ephemeral" }}
+      {{- $claimSpec := $volume.ephemeral.volumeClaimTemplate.spec }}
+      {{- $ephemeralVolumes = append $ephemeralVolumes (dict "name" $volume.name "storage" $claimSpec.resources.requests.storage "storageClassName" ($claimSpec.storageClassName | default "")) }}
+    {{- end }}
+  {{- end }}
+  {{- range concat $podSpec.containers ($podSpec.initContainers | default list) }}
+    {{- range .env }}
+      {{- with get (.valueFrom | default dict) "secretKeyRef" }}
+        {{- $_ := set $secretKeys .name (append (get $secretKeys .name | default list) .key | uniq) }}
+      {{- end }}
+    {{- end }}
+  {{- end }}
+{{- end }}
+{{- /* Match the keys written by claim_tokens.py and the TLS files supplied
+       by tool_daemon.py. Whole-Secret reads cannot enforce key custody. */}}
+{{- $claimEnvKeys := list "CURIE_RUNNER_TOKEN" "CURIE_HISTORY_TOKEN" "CURIE_MEMORY_TOKEN" "CURIE_STATE_TOKEN" "CURIE_PROGRESS_TOKEN" "CURIE_ISSUE_READ_TOKEN" "CURIE_CONNECTOR_CALLER_TOKEN" "CURIE_CONNECTOR_ROUTE_TOKENS" "CLAUDE_CODE_OAUTH_TOKEN" | toJson }}
+{{- $claimFileKeys := list "ca.pem" "cert.pem" "key.pem" | toJson }}
+{{- $pairAllowed := "((%[1]s in variables.chartRunnerSecretKeys && %[2]s in variables.chartRunnerSecretKeys[%[1]s]) || (variables.claimTokenSecret != '' && %[1]s == variables.claimTokenSecret && %[2]s in %[3]s))" }}
+{{- $envKeyAllowed := printf $pairAllowed "r.name" "r.key" $claimEnvKeys }}
+{{- $volumeKeyAllowed := printf $pairAllowed "v.secret.secretName" "i.key" $claimFileKeys }}
+{{- $projectedKeyAllowed := printf $pairAllowed "s.secret.name" "i.key" $claimFileKeys }}
 {{- $pod := "object.spec.podTemplate.spec" }}
 apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingAdmissionPolicy
@@ -58,11 +108,67 @@ spec:
       - apiGroups: ["extensions.agents.x-k8s.io"]
         apiVersions: ["v1beta1"]
         operations: ["CREATE", "UPDATE"]
-        resources: ["sandboxtemplates", "sandboxwarmpools"]
+        resources: ["sandboxtemplates", "sandboxwarmpools", "sandboxclaims"]
+      - apiGroups: ["agents.x-k8s.io"]
+        apiVersions: ["v1beta1"]
+        operations: ["UPDATE"]
+        resources: ["sandboxes"]
   matchConditions:
     - name: worker-service-account
       expression: {{ printf "request.userInfo.username == 'system:serviceaccount:%s:%s'" .Release.Namespace $workerSA | quote }}
+  variables:
+    - name: chartRunnerSecretKeys
+      expression: {{ $secretKeys | toJson | quote }}
+    - name: templateClaim
+      expression: >-
+        has(object.metadata.labels) &&
+        '{{ $claimLabel }}' in object.metadata.labels &&
+        object.metadata.name == object.metadata.labels['{{ $claimLabel }}'] + '-resources'
+        ? object.metadata.labels['{{ $claimLabel }}'] : ''
+    - name: claimTokenSecret
+      expression: "variables.templateClaim == '' ? '' : variables.templateClaim + '-tokens'"
+    - name: chartRunnerLabelSets
+      expression: {{ $runnerLabelSets | uniq | toJson | quote }}
+    - name: deployedAgentKey
+      expression: >-
+        has(object.spec.podTemplate.metadata) &&
+        has(object.spec.podTemplate.metadata.labels) &&
+        '{{ $agentLabel }}' in object.spec.podTemplate.metadata.labels
+        ? '{{ $registration }}' + object.spec.podTemplate.metadata.labels['{{ $agentLabel }}'] : ''
+    - name: registeredAgent
+      expression: "variables.deployedAgentKey != '' && has(namespaceObject.metadata.annotations) && variables.deployedAgentKey in namespaceObject.metadata.annotations"
+    - name: chartRunnerVolumeSources
+      expression: {{ $volumeSources | uniq | sortAlpha | toJson | quote }}
+    - name: chartRunnerProjectionSources
+      expression: {{ $projectionSources | uniq | sortAlpha | toJson | quote }}
+    - name: chartRunnerEphemeralVolumes
+      expression: {{ $ephemeralVolumes | uniq | toJson | quote }}
   validations:
+    {{- /* set_sandbox_mode sends only spec.operatingMode. Kubernetes owns the
+           update bookkeeping on metadata. */}}
+    - expression: >-
+        request.resource.resource != 'sandboxes' ||
+        (object.spec.all(k, k == 'operatingMode' || (k in oldObject.spec && object.spec[k] == oldObject.spec[k])) &&
+        oldObject.spec.all(k, k == 'operatingMode' || k in object.spec) &&
+        object.metadata.all(k, k in ['generation', 'resourceVersion', 'managedFields'] ||
+        (k in oldObject.metadata && object.metadata[k] == oldObject.metadata[k])) &&
+        oldObject.metadata.all(k, k in ['generation', 'resourceVersion', 'managedFields'] || k in object.metadata))
+      message: worker Sandbox updates may change only operatingMode
+    {{- /* create_claim adds a capacity-accounting label through additionalPodMetadata.
+           Any other metadata here could override a template's trusted pod metadata. */}}
+    - expression: >-
+        request.resource.resource != 'sandboxclaims' ||
+        !has(object.spec.additionalPodMetadata) ||
+        (!has(object.spec.additionalPodMetadata.annotations) &&
+        (!has(object.spec.additionalPodMetadata.labels) ||
+        object.spec.additionalPodMetadata.labels.all(k,
+        k == 'sandbox.users.io/curie-admission-claim' &&
+        object.spec.additionalPodMetadata.labels[k] == object.metadata.name)))
+      message: worker claims may add only their own admission claim label to runner pods
+    - expression: >-
+        !(request.resource.resource in ['sandboxtemplates', 'sandboxclaims']) ||
+        !has(object.spec.volumeClaimTemplates) || size(object.spec.volumeClaimTemplates) == 0
+      message: worker runner templates and claims must not define standalone volume claim templates
     - expression: >-
         (request.resource.resource != 'sandboxtemplates' ||
         (object.metadata.name.endsWith('-resources') &&
@@ -138,6 +244,70 @@ spec:
     {{- $hostSafe := "(!has(c.securityContext) || ((!has(c.securityContext.privileged) || !c.securityContext.privileged) && (!has(c.securityContext.capabilities) || !has(c.securityContext.capabilities.add) || size(c.securityContext.capabilities.add) == 0))) && (!has(c.ports) || c.ports.all(p, !has(p.hostPort) || p.hostPort == 0))" }}
     - expression: {{ printf "request.resource.resource != 'sandboxtemplates' || (%[1]s.containers.all(c, %[2]s) && (!has(%[1]s.initContainers) || %[1]s.initContainers.all(c, %[2]s)))" $pod $hostSafe | quote }}
       message: runner templates must not run privileged, add capabilities, or bind a host port
+    {{- $registeredKeyAllowed := printf "(variables.registeredAgent && r.name != %s && !r.name.endsWith('-tokens') && r.name + '/' + r.key in namespaceObject.metadata.annotations[variables.deployedAgentKey].split('\\n'))" (include "curie.secretName" . | toJson) }}
+    {{- $envSafe := printf "!has(c.env) || c.env.all(e, !has(e.valueFrom) || !has(e.valueFrom.secretKeyRef) || [e.valueFrom.secretKeyRef].all(r, has(r.name) && has(r.key) && (%s || %s)))" $envKeyAllowed $registeredKeyAllowed }}
+    - expression: {{ printf "request.resource.resource != 'sandboxtemplates' || (%[1]s.containers.all(c, %[2]s) && (!has(%[1]s.initContainers) || %[1]s.initContainers.all(c, %[2]s)))" $pod $envSafe | quote }}
+      message: runner templates must use approved Secret names and keys in env
+    {{- $envFromSafe := "!has(c.envFrom) || c.envFrom.all(e, !has(e.secretRef))" }}
+    - expression: {{ printf "request.resource.resource != 'sandboxtemplates' || (%[1]s.containers.all(c, %[2]s) && (!has(%[1]s.initContainers) || %[1]s.initContainers.all(c, %[2]s)))" $pod $envFromSafe | quote }}
+      message: runner templates must not import whole Secrets with envFrom
+    - expression: >-
+        request.resource.resource != 'sandboxtemplates' ||
+        !has({{ $pod }}.volumes) ||
+        {{ $pod }}.volumes.all(v, !has(v.secret) ||
+        (has(v.secret.secretName) && has(v.secret.items) && size(v.secret.items) > 0 &&
+        v.secret.items.all(i, {{ $volumeKeyAllowed }})))
+      message: runner templates must select approved Secret keys in Secret volumes
+    - expression: >-
+        request.resource.resource != 'sandboxtemplates' ||
+        !has({{ $pod }}.volumes) ||
+        {{ $pod }}.volumes.all(v, !has(v.projected) || !has(v.projected.sources) ||
+        v.projected.sources.all(s, !has(s.secret) ||
+        (has(s.secret.name) && has(s.secret.items) && size(s.secret.items) > 0 &&
+        s.secret.items.all(i, {{ $projectedKeyAllowed }}))))
+      message: runner templates must select approved Secret keys in projected volumes
+    - expression: >-
+        request.resource.resource != 'sandboxtemplates' ||
+        !has({{ $pod }}.volumes) ||
+        {{ $pod }}.volumes.all(v, size(v) == 2 && has(v.name) &&
+        (v.all(k, k == 'name' || k in variables.chartRunnerVolumeSources) ||
+        (has(v.secret) && v.name == 'curie-docker-tls' && variables.claimTokenSecret != '' &&
+        has(v.secret.secretName) && v.secret.secretName == variables.claimTokenSecret)) &&
+        (!has(v.ephemeral) ||
+        (size(v.ephemeral) == 1 && has(v.ephemeral.volumeClaimTemplate) &&
+        size(v.ephemeral.volumeClaimTemplate) == 1 && has(v.ephemeral.volumeClaimTemplate.spec) &&
+        [v.ephemeral.volumeClaimTemplate.spec].all(pvc,
+        pvc.all(k, k in ['accessModes', 'resources', 'storageClassName']) &&
+        pvc.accessModes == ['ReadWriteOnce'] &&
+        variables.chartRunnerEphemeralVolumes.exists(scratch,
+        v.name == scratch.name &&
+        pvc.resources == {'requests': {'storage': scratch.storage}} &&
+        (scratch.storageClassName == '' ? !has(pvc.storageClassName) :
+        has(pvc.storageClassName) && pvc.storageClassName == scratch.storageClassName))))) &&
+        (!has(v.projected) || (has(v.projected.sources) && v.projected.sources.all(s,
+        size(s) == 1 && s.all(k, k in variables.chartRunnerProjectionSources)))))
+      message: runner templates must use chart-rendered volume and projection sources or the claim TLS volume
+    {{- $meta := "object.spec.podTemplate.metadata" }}
+    {{- $labels := printf "%s.labels" $meta }}
+    - expression: >-
+        request.resource.resource != 'sandboxtemplates' ||
+        (has({{ $meta }}) && has({{ $labels }}) &&
+        (!has(object.metadata.labels) || !('{{ $claimLabel }}' in object.metadata.labels) || variables.templateClaim != '') &&
+        (variables.templateClaim == ''
+        ? !('{{ $claimLabel }}' in {{ $labels }})
+        : '{{ $claimLabel }}' in {{ $labels }} && {{ $labels }}['{{ $claimLabel }}'] == variables.templateClaim) &&
+        variables.chartRunnerLabelSets.exists(labels,
+        labels.all(k, k in {{ $labels }} && {{ $labels }}[k] == labels[k]) &&
+        (size({{ $labels }}) == size(labels) + (variables.templateClaim == '' ? 0 : 1) ||
+        (variables.registeredAgent && !('{{ $agentLabel }}' in labels) &&
+        size({{ $labels }}) == size(labels) + (variables.templateClaim == '' ? 1 : 2)))))
+      message: runner templates must keep the chart runner sandbox selector labels
+    {{- if .Values.security.networkPolicy.enabled }}
+    - expression: >-
+        request.resource.resource != 'sandboxtemplates' ||
+        (has(object.spec.networkPolicyManagement) && object.spec.networkPolicyManagement == 'Unmanaged')
+      message: runner templates must use Unmanaged network policy management when Rail 1 is enabled
+    {{- end }}
 ---
 apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingAdmissionPolicyBinding
@@ -216,12 +386,28 @@ spec:
     - name: worker-service-account
       expression: {{ printf "request.userInfo.username == 'system:serviceaccount:%s:%s'" .Release.Namespace $workerSA | quote }}
   validations:
+    {{- if .Values.worker.connectorReconciler.enabled }}
+    - expression: >-
+        has(object.metadata.labels) &&
+        (!has(object.type) || object.type == 'Opaque') &&
+        (('curietech.ai/sandbox-claim' in object.metadata.labels &&
+          object.metadata.name.endsWith('-tokens')) ||
+         ('curie.dev/connector-owner' in object.metadata.labels &&
+          'app.kubernetes.io/component' in object.metadata.labels &&
+          object.metadata.labels['app.kubernetes.io/component'] == 'mcp-connector' &&
+          'app.kubernetes.io/part-of' in object.metadata.labels &&
+          object.metadata.labels['app.kubernetes.io/part-of'] == '{{ .Release.Name }}' &&
+          (object.metadata.name.endsWith('-proxy-identity') ||
+           object.metadata.name.endsWith('-peer-credential'))))
+      message: the worker may create only Opaque per-claim -tokens Secrets or connector reconciler -proxy-identity and -peer-credential Secrets
+    {{- else }}
     - expression: >-
         has(object.metadata.labels) &&
         'curietech.ai/sandbox-claim' in object.metadata.labels &&
         object.metadata.name.endsWith('-tokens') &&
         (!has(object.type) || object.type == 'Opaque')
       message: the worker may create only Opaque per-claim -tokens Secrets labelled curietech.ai/sandbox-claim
+    {{- end }}
 ---
 apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingAdmissionPolicyBinding

@@ -19,13 +19,46 @@ from urllib.parse import quote
 from aiohttp import web
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
-from . import caller, network
-from .server import ProxyConfig, RouteConfig, _ValkeyGrantStore, make_app
+from . import caller, network, proof
+from .server import (
+    GRANT_STORE_PASSWORD_ENV,
+    PROOF_IDENTITY_FILE_ENV,
+    ProxyConfig,
+    RouteConfig,
+    _ValkeyGrantStore,
+    make_app,
+    peer_from_lists,
+)
 
 CONFIG_ENV = "CURIE_CONNECTOR_SERVE_CONFIG"
 PASSWORD_ENV = "CURIE_CONNECTOR_GRANT_STORE_PASSWORD"
 Port = Annotated[int, Field(ge=1, le=65535)]
 Name = Annotated[str, Field(pattern=r"^[a-z][a-z0-9_-]{0,62}$")]
+
+
+# ADR 0297 run 2b: with proof configured, the host starts as root, runs the
+# implementation as the image's unprivileged user, and keeps the proxy on a
+# distinct user, so the proxy identity it loaded never becomes readable by
+# the implementation.
+IMPLEMENTATION_UID = 65532
+IMPLEMENTATION_GID = 65532
+PROXY_UID = 65531
+PROXY_GID = 65531
+UPLOAD_PROOF_REQUIRED_ENV = "CURIE_CONNECTOR_UPLOAD_PROOF_REQUIRED"
+_IDENTITY_PROBE = (
+    "import sys\n"
+    "try:\n"
+    "    open(sys.argv[1], 'rb').close()\n"
+    "except PermissionError:\n"
+    "    raise SystemExit(0)\n"
+    "except OSError:\n"
+    "    raise SystemExit(4)\n"
+    "raise SystemExit(3)\n"
+)
+
+
+class ProofIsolationError(RuntimeError):
+    """Static hosting cannot keep the proxy identity away from the implementation."""
 
 
 class _Model(BaseModel):
@@ -105,11 +138,49 @@ class Upload(_Model):
     upstream_port: Port = 8001
     path: str
     max_body_bytes: Annotated[int, Field(ge=1, le=256 * 1024 * 1024)]
+    proof_required: bool = False
 
     @field_validator("path")
     @classmethod
     def canonical_path(cls, value: str) -> str:
         return Route.canonical_path(value)
+
+
+class ProofConfig(_Model):
+    issuer: str
+    audience: str
+    jwks_origin: str
+    exchange_url: str
+    ca_file: str
+    proxy_identity_file: str
+
+    @field_validator("issuer")
+    @classmethod
+    def valid_issuer(cls, value: str) -> str:
+        return proof._parse_issuer(value)
+
+    @field_validator("audience")
+    @classmethod
+    def valid_audience(cls, value: str) -> str:
+        proof._parse_connector_audience(value)
+        return value
+
+    @field_validator("jwks_origin")
+    @classmethod
+    def valid_origin(cls, value: str) -> str:
+        return proof._validate_https_url(value, origin_only=True).rstrip("/")
+
+    @field_validator("exchange_url")
+    @classmethod
+    def valid_exchange_url(cls, value: str) -> str:
+        return proof._validate_https_url(value)
+
+    @field_validator("ca_file", "proxy_identity_file")
+    @classmethod
+    def absolute_file(cls, value: str) -> str:
+        if not Path(value).is_absolute():
+            raise ValueError("proof files must use absolute mounted paths")
+        return value
 
 
 class GrantStore(_Model):
@@ -151,6 +222,13 @@ class HostConfig(_Model):
     routes: list[Route] = Field(default_factory=list)
     grant_store: GrantStore
     upload: Upload | None = None
+    proof_required: bool = False
+    proof: ProofConfig | None = None
+    # ADR 0297 hosted peer calls: connector URNs admitted to call this one as a
+    # peer, and the agent URNs a peer token's originating agent must be. Both
+    # listeners admit peers; the upload listener only with upload proof.
+    peer_callers: list[str] = Field(default_factory=list)
+    peer_admits: list[str] = Field(default_factory=list)
 
     @field_validator("version", mode="before")
     @classmethod
@@ -186,6 +264,16 @@ class HostConfig(_Model):
             raise ValueError("public listeners must use distinct ports outside task loopback")
         if len(set(paths)) != len(paths):
             raise ValueError("route and upload paths must be distinct")
+        if self.upload is not None and self.upload.proof_required and not self.proof_required:
+            raise ValueError("upload.proof_required requires proof_required=true")
+        if self.proof_required and self.proof is None:
+            raise ValueError("proof configuration is required when proof_required is true")
+        if not self.proof_required and self.proof is not None:
+            raise ValueError("proof configuration requires proof_required=true")
+        if (self.peer_callers or self.peer_admits) and not self.proof_required:
+            raise ValueError("peer_callers and peer_admits require proof_required=true")
+        if bool(self.peer_callers) != bool(self.peer_admits):
+            raise ValueError("peer_callers and peer_admits are configured together")
         return self
 
     def grant_spender(self, env: Mapping[str, str]) -> _ValkeyGrantStore:
@@ -203,6 +291,27 @@ class HostConfig(_Model):
 
     def proxy_configs(self, env: Mapping[str, str]) -> tuple[ProxyConfig, ProxyConfig | None]:
         keys = tuple(caller.public_key(text) for text in self.public_keys)
+        proof_config = (
+            proof.load_proof_config(
+                issuer=self.proof.issuer,
+                audience=self.proof.audience,
+                exchange_url=self.proof.exchange_url,
+                ca_file=self.proof.ca_file,
+                identity_file=self.proof.proxy_identity_file,
+            )
+            if self.proof_required and self.proof is not None
+            else None
+        )
+        peer = (
+            peer_from_lists(
+                proof_config,
+                callers=self.peer_callers,
+                admits=self.peer_admits,
+                jwks_origin=self.proof.jwks_origin if self.proof is not None else None,
+            )
+            if proof_config is not None and self.peer_callers
+            else None
+        )
         main = ProxyConfig(
             listen_port=self.listener.port,
             upstream_port=self.implementation.port,
@@ -214,6 +323,8 @@ class HostConfig(_Model):
             routes=tuple(route.proxy_route() for route in self.routes),
             grant_store=self.grant_spender(env),
             upload_path=self.upload.path if self.upload is not None else None,
+            proof=proof_config,
+            peer=peer,
         )
         upload = None
         if self.upload is not None:
@@ -228,6 +339,8 @@ class HostConfig(_Model):
                     RouteConfig(self.upload.path, frozenset({"POST"}), self.upload.max_body_bytes),
                 ),
                 upload_only=True,
+                proof=proof_config if self.upload.proof_required else None,
+                peer=peer if self.upload.proof_required else None,
             )
         return main, upload
 
@@ -254,13 +367,99 @@ def load_config(env: Mapping[str, str]) -> HostConfig:
         ) from None
 
 
+def _implementation_env(env: Mapping[str, str], config: HostConfig | None = None) -> dict[str, str]:
+    proxy_secrets = {PASSWORD_ENV, GRANT_STORE_PASSWORD_ENV, PROOF_IDENTITY_FILE_ENV}
+    filtered = {name: value for name, value in env.items() if name not in proxy_secrets}
+    if config is not None and config.proof_required and config.proof is not None:
+        filtered.update(
+            {
+                "CURIE_CONNECTOR_PROOF_REQUIRED": "true",
+                "CURIE_CONNECTOR_PROOF_ISSUER": config.proof.issuer,
+                "CURIE_CONNECTOR_PROOF_AUDIENCE": config.proof.audience,
+                "CURIE_CONNECTOR_PROOF_JWKS_ORIGIN": config.proof.jwks_origin,
+                "CURIE_CONNECTOR_PROOF_CA_FILE": config.proof.ca_file,
+            }
+        )
+        if config.upload is not None and config.upload.proof_required:
+            filtered[UPLOAD_PROOF_REQUIRED_ENV] = "true"
+    return filtered
+
+
+class _ProofIsolation:
+    """Run the implementation as a user that cannot read the proxy identity.
+
+    The host must start as root. Before the implementation starts, a probe
+    process running as the implementation's user must be refused the identity
+    file. The implementation then runs with every user and group ID set to
+    ``IMPLEMENTATION_UID``, and the proxy drops to effective and saved
+    ``PROXY_UID`` with no supplementary groups and no capabilities. The proxy
+    keeps the implementation's ID as its real ID only so it can forward
+    SIGTERM to the implementation's process group; a process can read
+    another's memory or environment only when all of that process's user IDs
+    match its own, so the implementation still cannot inspect the proxy.
+    """
+
+    def __init__(self, identity_file: str) -> None:
+        self._identity_file = identity_file
+
+    @staticmethod
+    def require_root() -> None:
+        # Checked before anything reads the root-owned identity file, so a
+        # host started without root gets this message, not a file error.
+        if os.geteuid() != 0:
+            raise ProofIsolationError(
+                "proof_required static hosting must start as root to run the "
+                "implementation under a separate user"
+            )
+
+    async def require_unreadable(self) -> None:
+        probe = await asyncio.create_subprocess_exec(
+            sys.executable,
+            "-I",
+            "-c",
+            _IDENTITY_PROBE,
+            self._identity_file,
+            **self.child_credentials(),
+        )
+        if await probe.wait() != 0:
+            raise ProofIsolationError(
+                "the proxy identity file must not be readable by the implementation "
+                f"user {IMPLEMENTATION_UID}; mount it owned by root with mode 0400"
+            )
+
+    @staticmethod
+    def child_credentials() -> dict[str, Any]:
+        return {"user": IMPLEMENTATION_UID, "group": IMPLEMENTATION_GID, "extra_groups": []}
+
+    @staticmethod
+    def drop_proxy_privileges() -> None:
+        os.setgroups([])
+        os.setresgid(IMPLEMENTATION_GID, PROXY_GID, PROXY_GID)
+        os.setresuid(IMPLEMENTATION_UID, PROXY_UID, PROXY_UID)
+        if (
+            os.getresuid() != (IMPLEMENTATION_UID, PROXY_UID, PROXY_UID)
+            or os.getresgid() != (IMPLEMENTATION_GID, PROXY_GID, PROXY_GID)
+            or os.getgroups()
+        ):
+            raise ProofIsolationError("the proxy could not drop its privileges")
+
+
 async def serve(config: HostConfig, env: Mapping[str, str]) -> int:
+    if config.proof_required and config.proof is not None:
+        _ProofIsolation.require_root()
     main, upload = config.proxy_configs(env)
     listeners = [(config.listener, main)]
     if config.upload is not None and upload is not None:
         listeners.append((config.upload.listener, upload))
     contexts = [listener.tls.context() if listener.tls else None for listener, _ in listeners]
     await asyncio.to_thread(config.grant_spender(env).require_scoped_acl)
+    isolation = (
+        _ProofIsolation(config.proof.proxy_identity_file)
+        if config.proof_required and config.proof is not None
+        else None
+    )
+    if isolation is not None:
+        await isolation.require_unreadable()
     stopped = asyncio.Event()
     stop_signal = signal.SIGTERM
 
@@ -273,8 +472,18 @@ async def serve(config: HostConfig, env: Mapping[str, str]) -> int:
     for sig in (signal.SIGTERM, signal.SIGINT):
         loop.add_signal_handler(sig, stop_requested, sig)
     child = await asyncio.create_subprocess_exec(
-        *config.implementation.command, start_new_session=True
+        *config.implementation.command,
+        env=_implementation_env(env, config),
+        start_new_session=True,
+        **(isolation.child_credentials() if isolation is not None else {}),
     )
+    if isolation is not None:
+        try:
+            isolation.drop_proxy_privileges()
+        except BaseException:
+            os.killpg(child.pid, signal.SIGKILL)
+            await child.wait()
+            raise
     runners: list[web.AppRunner] = []
     child_exit = asyncio.create_task(child.wait())
     stop = asyncio.create_task(stopped.wait())
@@ -351,6 +560,9 @@ def main() -> int:
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s %(message)s")
     try:
         return asyncio.run(serve(load_config(os.environ), os.environ))
+    except ProofIsolationError as exc:
+        print(f"connector host startup refused: {exc}", file=sys.stderr)
+        return 2
     except (OSError, ValueError):
         print(
             "connector host startup failed; check configuration and mounted TLS files",
