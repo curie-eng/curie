@@ -2191,9 +2191,7 @@ mod tests {
             connector: "billing".into(),
             secret_name: "curie-acme-bot-mcp-billing-proxy-identity".into(),
             key_generation: 1,
-            peer_credential_secret_name: Some(
-                "curie-acme-bot-mcp-billing-peer-credential".into(),
-            ),
+            peer_credential_secret_name: Some("curie-acme-bot-mcp-billing-peer-credential".into()),
             ..Default::default()
         };
         let prepared = prepare(
