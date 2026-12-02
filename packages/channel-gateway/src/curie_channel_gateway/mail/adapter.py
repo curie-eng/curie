@@ -1568,6 +1568,7 @@ class MailApprovalResolution:
         actor_channel: str | None,
         note: str | None = None,
         evidence: Mapping[str, object] | None = None,
+        source_revision_sha256: str | None = None,
     ) -> HttpResult | None:
         url = (
             f"{self._adapter.config.api_base_url.rstrip('/')}/approvals/"
@@ -1576,6 +1577,10 @@ class MailApprovalResolution:
         body: dict[str, Any] = {"decision": decision}
         if note:
             body["note"] = note
+        # Email answers carry no source acknowledgement today, so a request a
+        # connector flagged as transcribed is refused until answered elsewhere.
+        if source_revision_sha256 is not None:
+            body["source_revision_sha256"] = source_revision_sha256
         correlation = str((evidence or {}).get("correlation", ""))
         headers = {
             ADAPTER_PRINCIPAL_HEADER: self._adapter.credentials.adapter_principal,
