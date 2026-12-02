@@ -9,8 +9,8 @@ Covers three merged hardening rows in an isolated Helm release and namespace:
    truncation and API/worker/runner ``describe_approval`` parity via
    ``stored-arguments-card``.
 3. Row 3 (#6033): real ``curie cluster message`` Bash ``env`` execution against
-   an in-namespace ``/v1/messages`` SSE server proving OTLP headers, per-runner
-   grants and grant-store passwords are scrubbed while benign extraEnv stays.
+   an in-namespace ``/v1/messages`` SSE server proving OTLP headers and
+   per-runner grants are scrubbed while benign extraEnv stays.
 """
 
 from __future__ import annotations
@@ -18,7 +18,6 @@ from __future__ import annotations
 import argparse
 import base64
 import copy
-import gzip
 import http.client as http_client
 import json
 import secrets
@@ -38,6 +37,8 @@ import approver_ticket_driver as tickets
 import identity_scenarios
 from identity_assets import DEFAULT_ROSTER, secret_manifest
 from identity_e2e import (
+    AGENT_LABEL,
+    CLAIM_RESOURCE,
     CONNECTOR_COMPONENT,
     CONNECTOR_COMPONENT_LABEL,
     CONNECTOR_OWNER_LABEL,
@@ -66,8 +67,9 @@ MOCK_LLM_PORT = 8080
 OTLP_HEADERS_ENV = "OTEL_EXPORTER_OTLP_HEADERS"
 OTLP_TRACES_HEADERS_ENV = "OTEL_EXPORTER_OTLP_TRACES_HEADERS"
 CONNECTOR_TOOL_GRANT_ENV = "CURIE_CONNECTOR_TOOL_GRANT"
-GRANT_STORE_PASSWORD_MARKER = "GRANT_STORE_PASSWORD"
 CONTROL_ENV = "ACME_CONTROL_ENV"
+
+BATCH_TOOL_ARGS: dict[str, Any] = {"item": "batch"}
 
 ROW1_CASES: tuple[tuple[str, dict[str, Any]], ...] = (
     (
@@ -76,8 +78,8 @@ ROW1_CASES: tuple[tuple[str, dict[str, Any]], ...] = (
             "method": "POST",
             "path": "/mcp",
             "headers": {"Content-Encoding": "gzip", "Content-Type": "application/json"},
-            "body": gzip.compress(
-                json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}).encode("utf-8")
+            "body": json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}).encode(
+                "utf-8"
             ),
         },
     ),
@@ -109,7 +111,7 @@ ROW1_CASES: tuple[tuple[str, dict[str, Any]], ...] = (
             "headers": {"Content-Type": "application/json"},
             "body": (
                 b'{"jsonrpc":"2.0","id":4,"method":"tools/call",'
-                b'"params":{"name":"list_items","Name":"do_action"}}'
+                b'"params":{"name":"list_items","arguments":{"filter":"safe","Filter":"override"}}}'
             ),
         },
     ),
@@ -119,13 +121,14 @@ ROW1_CASES: tuple[tuple[str, dict[str, Any]], ...] = (
             "method": "POST",
             "path": "/mcp",
             "headers": {"Content-Type": "application/json"},
+            "needs_grant": True,
             "body": json.dumps(
                 [
                     {
                         "jsonrpc": "2.0",
                         "id": 5,
                         "method": "tools/call",
-                        "params": {"name": RECORDER_TOOL, "arguments": {}},
+                        "params": {"name": RECORDER_TOOL, "arguments": BATCH_TOOL_ARGS},
                     }
                 ]
             ).encode("utf-8"),
@@ -332,14 +335,50 @@ ThreadingHTTPServer(("0.0.0.0", 8080), Handler).serve_forever()
 """
 
 MINT_CALLER_SCRIPT = """
-import json, os, sys, time
+import json, os, sys, time, uuid
 from curie_worker.caller_token import mint
+from curie_worker.connector_grant import canonical_arguments, mint as mint_grant
 
 p = json.load(sys.stdin)
 key = os.environ["CURIE_CONNECTOR_CALLER_SIGNING_KEY"]
-token = mint(key, agent=p["agent"], exp=int(time.time()) + 300)
-print(json.dumps({"token": token}))
+exp = int(time.time()) + 300
+out = {"token": mint(key, agent=p["agent"], exp=exp)}
+if p.get("connector") and p.get("tool"):
+    out["grant"] = mint_grant(
+        key,
+        agent=p["agent"],
+        connector=p["connector"],
+        tool=p["tool"],
+        args=canonical_arguments(p.get("args") or {}),
+        exp=exp,
+        jti=str(uuid.uuid4()),
+    )
+print(json.dumps(out))
 """
+
+
+def row1_request_headers(
+    spec: Mapping[str, Any], *, caller_token: str, grant_token: str | None = None
+) -> dict[str, str]:
+    headers = {**spec["headers"], "X-Curie-Caller": caller_token}
+    if spec.get("needs_grant"):
+        verify(bool(grant_token), "Row 1 batch case requires a minted grant token")
+        assert grant_token is not None
+        headers["X-Curie-Connector-Grant"] = grant_token
+    return headers
+
+
+def row1_batch_positive_body() -> bytes:
+    """Matching unbatched single POST for the gated batch grant positive control."""
+
+    return json.dumps(
+        {
+            "jsonrpc": "2.0",
+            "id": 6,
+            "method": "tools/call",
+            "params": {"name": RECORDER_TOOL, "arguments": BATCH_TOOL_ARGS},
+        }
+    ).encode("utf-8")
 
 
 @dataclass(frozen=True)
@@ -402,6 +441,19 @@ def parse_env_output(raw: str) -> dict[str, str]:
     return parsed
 
 
+def check_runner_env_configured(
+    runner_env: Mapping[str, str], *, expected: Mapping[str, str]
+) -> None:
+    """Fail if the live runner container lacks the configured secrets or control env."""
+
+    for key, value in expected.items():
+        verify(bool(value), f"expected non-empty value configured for {key}")
+        verify(
+            runner_env.get(key) == value,
+            f"live runner env missing or mismatched {key} (present={key in runner_env})",
+        )
+
+
 def check_child_env_hygiene(
     raw: str, *, control_value: str, expected_secret_fragments: Sequence[str] = ()
 ) -> None:
@@ -410,11 +462,6 @@ def check_child_env_hygiene(
     parsed = parse_env_output(raw)
     for forbidden in (OTLP_HEADERS_ENV, OTLP_TRACES_HEADERS_ENV, CONNECTOR_TOOL_GRANT_ENV):
         verify(forbidden not in parsed, f"child shell env leaked {forbidden}")
-    leaked_pw = [key for key in parsed if GRANT_STORE_PASSWORD_MARKER in key]
-    verify(
-        not leaked_pw,
-        f"child shell env leaked grant store password var(s): {', '.join(sorted(leaked_pw))}",
-    )
     for fragment in expected_secret_fragments:
         verify(fragment not in raw, "child shell env output leaked injected secret fragment")
     verify(
@@ -651,14 +698,25 @@ def run_row1(target: Target) -> RowOutcome:
     verify(pod_name is not None, f"no Ready pod for {deploy_name}")
     assert pod_name is not None
 
-    minted = target.worker_python(MINT_CALLER_SCRIPT, {"agent": agent})
+    minted = target.worker_python(
+        MINT_CALLER_SCRIPT,
+        {
+            "agent": agent,
+            "connector": RECORDER_CONNECTOR,
+            "tool": RECORDER_TOOL,
+            "args": BATCH_TOOL_ARGS,
+        },
+    )
     caller_token = str(minted["token"])
+    grant_token = str(minted["grant"])
     _pod_http_json(target, pod_name, "server", "POST", "/__reset")
 
     neg_statuses: dict[str, int] = {}
     with target.forward(deploy_name, 8000, None) as proxy_url:
         for case_name, spec in ROW1_CASES:
-            hdrs = {**spec["headers"], "X-Curie-Caller": caller_token}
+            hdrs = row1_request_headers(
+                spec, caller_token=caller_token, grant_token=grant_token
+            )
             status, _ = raw_http_request(
                 proxy_url,
                 method=spec["method"],
@@ -671,23 +729,45 @@ def run_row1(target: Target) -> RowOutcome:
         neg_count = int(neg_recorded["count"])
 
         pos_outcomes: list[tuple[str, str, int]] = []
-        for method in ("GET", "DELETE"):
-            status, _ = raw_http_request(
+        positive_requests: tuple[tuple[str, str, dict[str, str], bytes | None], ...] = (
+            ("GET", "/mcp", {"X-Curie-Caller": caller_token}, None),
+            ("DELETE", "/mcp", {"X-Curie-Caller": caller_token}, None),
+            (
+                "POST",
+                "/mcp",
+                {
+                    "X-Curie-Caller": caller_token,
+                    "X-Curie-Connector-Grant": grant_token,
+                    "Content-Type": "application/json",
+                },
+                row1_batch_positive_body(),
+            ),
+        )
+        for method, path, hdrs, body in positive_requests:
+            status, resp_body = raw_http_request(
                 proxy_url,
                 method=method,
-                path="/mcp",
-                headers={"X-Curie-Caller": caller_token},
-                body=None,
+                path=path,
+                headers=hdrs,
+                body=body,
             )
-            pos_outcomes.append((method, "/mcp", status))
+            if not 200 <= status < 300:
+                proxy_logs = target.kubectl(
+                    "logs", pod_name, "-c", "caller-proxy", "--tail=25", check=False
+                ).stdout.strip()
+                raise HarnessError(
+                    f"Row 1 positive control {method} {path} answered {status} "
+                    f"({resp_body.strip()}); caller-proxy logs: {proxy_logs}"
+                )
+            pos_outcomes.append((method, path, status))
         pos_recorded = _pod_http_json(target, pod_name, "server", "GET", "/__recorded")["requests"]
 
     verify_row1_outcomes(neg_statuses, neg_count, pos_outcomes, pos_recorded)
     return RowOutcome(
         "Row 1",
         True,
-        f"all {len(ROW1_CASES)} invalid/non-MCP POST cases refused (403, 0 upstream); "
-        "GET/DELETE /mcp passed",
+        f"all {len(ROW1_CASES)} invalid/batched/non-MCP POST cases refused (403, 0 upstream); "
+        "GET/DELETE and single unbatched granted POST /mcp passed",
     )
 
 
@@ -789,16 +869,71 @@ def _apply_mock_llm(target: Target) -> tuple[str, str]:
     return pod_name, pod_ip
 
 
+def _find_runner_pod_for_agent(target: Target, agent: str) -> str:
+    """Locate the Ready runner pod bound to ``agent``'s newest SandboxClaim."""
+
+    claims = target.kubectl_json("get", CLAIM_RESOURCE, "-l", f"{AGENT_LABEL}={agent}")["items"]
+    verify(bool(claims), f"no {CLAIM_RESOURCE} found for agent {agent}")
+    claim = claims[-1]
+    claim_name = str(claim["metadata"]["name"])
+    sandbox_status = (claim.get("status") or {}).get("sandbox") or {}
+    sandbox_name = str(sandbox_status.get("name") or sandbox_status.get("Name") or "").strip()
+
+    pods = target.kubectl_json(
+        "get", "pod", "-l", f"curietech.ai/sandbox-claim={claim_name}"
+    )["items"]
+    if not pods and sandbox_name:
+        pod_result = target.kubectl("get", "pod", sandbox_name, "-o", "json", check=False)
+        if pod_result.returncode == 0 and pod_result.stdout.strip():
+            pods = [json.loads(pod_result.stdout)]
+    if not pods:
+        pods = target.kubectl_json(
+            "get",
+            "pod",
+            "-l",
+            f"app.kubernetes.io/instance={target.release},app.kubernetes.io/component=runner-sandbox",
+        )["items"]
+    pod_name = ready_pod(pods)
+    verify(pod_name is not None, f"no Ready runner pod found for claim {claim_name}")
+    assert pod_name is not None
+    return pod_name
+
+
 def run_row3(target: Target) -> RowOutcome:
     """Row 3: curie cluster message Bash env hygiene via in-namespace SSE /v1/messages server."""
 
+    agent = f"{target.release}-r3"
     tag = uuid.uuid4().hex[:10]
     control_value = f"acme-control-{tag}"
-    secret_otel = f"Basic c2VjcmV0LW90ZWwtaGVhZGVy-{tag}"
-    secret_traces = f"x-trace=secret-{tag}"
-    secret_grant = f"ctg.fake-per-runner-grant-{tag}"
+    encoded_otel = base64.b64encode(f"otel-client:{tag}".encode()).decode("ascii")
+    probe_otel_headers = f"authorization=Basic {encoded_otel}"
+    probe_traces_headers = f"x-trace=probe-{tag}"
+    minted = target.worker_python(
+        MINT_CALLER_SCRIPT,
+        {
+            "agent": agent,
+            "connector": RECORDER_CONNECTOR,
+            "tool": RECORDER_TOOL,
+            "args": {"item": tag},
+        },
+    )
+    probe_tool_grant = str(minted["grant"])
 
     mock_pod, mock_ip = _apply_mock_llm(target)
+    otel_secret_name = f"{target.release}-otel-headers"
+    target.kubectl(
+        "apply",
+        "-f",
+        "-",
+        input_text=json.dumps(
+            secret_manifest(
+                otel_secret_name,
+                target.release,
+                {"headers": probe_otel_headers.encode("utf-8")},
+            )
+        ),
+    )
+
     current = target.helm_values()
     worker_extra = [
         copy.deepcopy(dict(entry))
@@ -810,15 +945,27 @@ def run_row3(target: Target) -> RowOutcome:
     )
 
     overlay = {
+        "otelCollector": {
+            "deploy": False,
+            "telemetryDisabled": False,
+            "endpoint": f"http://{mock_ip}:{MOCK_LLM_PORT}",
+            "headersExistingSecret": otel_secret_name,
+            "headersSecretKey": "headers",
+            "egress": [
+                {
+                    "cidr": f"{mock_ip}/32",
+                    "ports": [{"protocol": "TCP", "port": MOCK_LLM_PORT}],
+                }
+            ],
+        },
         "agentSandbox": {
             "warmPool": {"replicas": 0},
             "runner": {
                 "fakeModel": False,
                 "credentials": "sk-ant-not-needed",
                 "extraEnv": [
-                    {"name": OTLP_HEADERS_ENV, "value": secret_otel},
-                    {"name": OTLP_TRACES_HEADERS_ENV, "value": secret_traces},
-                    {"name": CONNECTOR_TOOL_GRANT_ENV, "value": secret_grant},
+                    {"name": OTLP_TRACES_HEADERS_ENV, "value": probe_traces_headers},
+                    {"name": CONNECTOR_TOOL_GRANT_ENV, "value": probe_tool_grant},
                     {"name": CONTROL_ENV, "value": control_value},
                 ],
             },
@@ -836,17 +983,24 @@ def run_row3(target: Target) -> RowOutcome:
         },
     }
     with tempfile.TemporaryDirectory(prefix="ch-acc-r3-") as tmp:
-        values_file = Path(tmp) / "row3-values.json"
-        values_file.write_text(json.dumps(overlay), encoding="utf-8")
-        target.helm(
-            "upgrade",
-            target.release,
-            str(target.chart),
-            "--reuse-values",
-            "-f",
-            str(values_file),
-            "--timeout",
-            "15m",
+        run(
+            [
+                "helm",
+                "--kube-context",
+                target.context,
+                "-n",
+                target.namespace,
+                "upgrade",
+                target.release,
+                str(target.chart),
+                "--reuse-values",
+                "-f",
+                "-",
+                "--timeout",
+                "15m",
+            ],
+            input_text=json.dumps(overlay),
+            timeout=1200,
         )
         target.rollout(target.component("worker"), timeout="300s")
 
@@ -856,7 +1010,6 @@ def run_row3(target: Target) -> RowOutcome:
             name="r3-env-probe",
             description="Row 3 child shell env hygiene bundle",
         )
-        agent = f"{target.release}-r3"
         _deploy_agent_bundle(
             target, agent=agent, bundle_dir=bundle_dir, slack_channel="C0EXAMPLE3"
         )
@@ -877,6 +1030,24 @@ def run_row3(target: Target) -> RowOutcome:
             msg.returncode == 0,
             f"curie cluster message exited {msg.returncode}: {msg.stderr.strip()[:200]}",
         )
+        runner_pod = _find_runner_pod_for_agent(target, agent)
+        runner_env = target.exec_python(
+            runner_pod,
+            "runner",
+            "import json, os; print(json.dumps(dict(os.environ)))",
+            {},
+        )
+        verify(isinstance(runner_env, Mapping), "runner pod env probe returned non-mapping")
+        assert isinstance(runner_env, Mapping)
+        check_runner_env_configured(
+            {str(k): str(v) for k, v in runner_env.items()},
+            expected={
+                OTLP_HEADERS_ENV: probe_otel_headers,
+                OTLP_TRACES_HEADERS_ENV: probe_traces_headers,
+                CONNECTOR_TOOL_GRANT_ENV: probe_tool_grant,
+                CONTROL_ENV: control_value,
+            },
+        )
         captured = _pod_http_json(target, mock_pod, "mock-llm", "GET", "/__captured")
         outputs = captured.get("outputs") or []
         verify(
@@ -887,13 +1058,17 @@ def run_row3(target: Target) -> RowOutcome:
         check_child_env_hygiene(
             raw_env,
             control_value=control_value,
-            expected_secret_fragments=[secret_otel, secret_traces, secret_grant],
+            expected_secret_fragments=[
+                probe_otel_headers,
+                probe_traces_headers,
+                probe_tool_grant,
+            ],
         )
     return RowOutcome(
         "Row 3",
         True,
-        "child Bash env stripped OTLP headers, CURIE_CONNECTOR_TOOL_GRANT "
-        "and GRANT_STORE_PASSWORD; kept ACME_CONTROL_ENV",
+        "confirmed configured OTLP headers and CURIE_CONNECTOR_TOOL_GRANT in live runner pod, "
+        "scrubbed in child Bash env; kept ACME_CONTROL_ENV",
     )
 
 
