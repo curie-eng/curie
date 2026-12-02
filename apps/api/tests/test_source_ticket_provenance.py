@@ -34,6 +34,8 @@ from approval_answer_support import synthetic_provider as synthetic_provider
 from approver_ticket_support import (
     CONNECTOR,
     KEY_ID,
+    LIVE,
+    OTHER_ROUTE,
     ROUTE,
     TOOL,
     agent_state,
@@ -554,7 +556,13 @@ def test_the_ack_check_needs_a_boolean_flag_and_a_nonempty_string_revision(
     row = created(case)
     for statement in (
         "UPDATE curie.approvals SET status = 'approved', "
-        'proof_source_ack = \'{"source_revision": ""}\'::jsonb WHERE id = :id',
+        'proof_source_ack = \'{"source_revision": ""}\'::jsonb, '
+        "source_provenance = jsonb_set(source_provenance, '{source_revision}', '\"\"') "
+        "WHERE id = :id",
+        "UPDATE curie.approvals SET status = 'approved', "
+        "proof_source_ack = '{\"source_revision\": 123}'::jsonb, "
+        "source_provenance = jsonb_set(source_provenance, '{source_revision}', '123') "
+        "WHERE id = :id",
         "UPDATE curie.approvals SET status = 'approved', "
         "source_provenance = jsonb_set(source_provenance, '{ai_transcribed}', '\"false\"') "
         "WHERE id = :id",
@@ -638,6 +646,8 @@ def test_the_downgrade_refuses_while_source_provenance_exists(
 ) -> None:
     case = selection_case
     register_source(case)
+    with pytest.raises(RuntimeError, match="0 approval.*1 agent"):
+        _downgrade_0201()
     row = created(case)
     with pytest.raises(RuntimeError, match="refusing to downgrade below revision 0201"):
         _downgrade_0201()
@@ -677,3 +687,57 @@ def test_a_spent_source_ticket_cannot_create_a_second_approval(
     second["approval"]["granted_arguments"] = first["approval"]["granted_arguments"]
     exactly(create(case.client, second), 409, "approval_ticket_replayed")
     assert rows(second["approval"]["dedupe_key"]) == []
+
+
+def test_an_unlisted_operator_on_a_proof_route_learns_nothing_about_the_revision(
+    selection_case: SimpleNamespace,
+) -> None:
+    """The listed owner judges the acknowledgement only after the listed actor."""
+    case = selection_case
+    response = write_routes(
+        case.client,
+        case.scope["agent"],
+        source_routes(case, proof_required_tools=[LIVE]),
+        expected=case.scope["config_version"],
+    )
+    assert response.status_code == 200, response.text
+    case.scope["config_version"] = response.json()[CONFIG_VERSION]
+    row = created(case)
+    assert row["proof_request"] is not None
+    for body in (
+        {"decision": "approved"},
+        {"decision": "approved", "source_revision": "doc-other"},
+    ):
+        refused = case.client.post(
+            f"/approvals/{row['id']}/resolve", json=body, headers=operator_headers()
+        )
+        assert refused.status_code == 403, refused.text
+        assert refused.json() == {"detail": "identity_policy"}
+    still_pending(row["id"])
+
+
+def test_the_route_lock_refuses_any_creation_while_a_route_holds_both_registrations(
+    selection_case: SimpleNamespace,
+) -> None:
+    """The database backstop, below the API's own strict route read."""
+    case = selection_case
+    register_source(case)
+    row = created(case)
+    sql_rows(
+        "UPDATE curie.agents SET approval_routes = jsonb_set(approval_routes, "
+        "ARRAY[:route, 'approver_ticket'], CAST(:ticket AS jsonb)) WHERE id = :id",
+        {
+            "id": case.scope["agent"],
+            "route": ROUTE,
+            "ticket": json.dumps(registration(case.key, case.scope["role_version"])),
+        },
+    )
+    with pytest.raises(IntegrityError, match="approver_ticket_state_invalid"):
+        sql_rows(
+            "INSERT INTO curie.approvals SELECT (jsonb_populate_record(NULL::curie.approvals, "
+            "to_jsonb(a) || jsonb_build_object('id', gen_random_uuid(), 'dedupe_key', "
+            "'synthetic-both-' || gen_random_uuid(), 'route', CAST(:other AS text), "
+            "'granted_tool', 'mcp__other__read', 'source_provenance', NULL, "
+            "'granted_arguments', '{}'::jsonb))).* FROM curie.approvals a WHERE a.id = :id",
+            {"id": row["id"], "other": OTHER_ROUTE},
+        )

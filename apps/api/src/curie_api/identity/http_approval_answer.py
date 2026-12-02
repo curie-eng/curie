@@ -1347,16 +1347,7 @@ async def _decide(
                 .execution_options(populate_existing=True)
             )).scalar_one_or_none()
             locked = _pending(locked, snapshot)
-            # ADR 0297: judged again on the locked row the CAS commits.
-            source_ack = _source_ack(
-                locked, answer.decision, answer.source_revision, answer.source_revision_sha256,
-            )
-            locked.status = ApprovalStatus(answer.decision)
-            locked.proof_source_ack = source_ack
-            locked.next_remind_at = None
-            locked.resolved_by = principal.subject
-            locked.resolution_note = answer.note
-            locked.resolved_at = datetime.now(UTC).replace(tzinfo=None)
+            sealed_actor: DecisionIdentity | None = None
             if locked.proof_request is not None:
                 facts = current_facts["approver"]
                 identity = resolved_identity(facts)
@@ -1378,6 +1369,19 @@ async def _decide(
                     sealed_actor = DecisionIdentity(
                         kind="slack", issuer=identity.issuer, subject=identity.subject,
                     )
+            # ADR 0297: judged on the locked row the CAS commits, and only once
+            # every eligibility check above has admitted the actor, so a caller
+            # who may not answer learns nothing about the row's revision.
+            source_ack = _source_ack(
+                locked, answer.decision, answer.source_revision, answer.source_revision_sha256,
+            )
+            locked.status = ApprovalStatus(answer.decision)
+            locked.proof_source_ack = source_ack
+            locked.next_remind_at = None
+            locked.resolved_by = principal.subject
+            locked.resolution_note = answer.note
+            locked.resolved_at = datetime.now(UTC).replace(tzinfo=None)
+            if sealed_actor is not None:
                 locked.proof_approver = sealed_actor.model_dump(mode="json")
             await writer.flush()
             await writer.refresh(locked)
