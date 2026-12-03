@@ -57,15 +57,21 @@ class BundleStore:
     env names line up; a second backend is a drop-in ``BundleReader``.
     """
 
-    def __init__(self, config: WorkerConfig) -> None:
+    def __init__(self, config: WorkerConfig, *, client: S3Client | None = None) -> None:
         self._bucket = config.bundle_bucket
         # The one shared path-style construction (#501), also used by the API's
         # write path, so reader and writer cannot drift on addressing/creds.
-        self._client: S3Client = build_s3_client(
-            endpoint_url=config.s3_endpoint_url,
-            access_key=config.s3_access_key,
-            secret_key=config.s3_secret_key,
-            region=config.s3_region,
+        # Callers wiring multiple subsystems in one worker process pass a shared
+        # client so botocore's service model and connection pool are allocated once.
+        self._client: S3Client = (
+            client
+            if client is not None
+            else build_s3_client(
+                endpoint_url=config.s3_endpoint_url,
+                access_key=config.s3_access_key,
+                secret_key=config.s3_secret_key,
+                region=config.s3_region,
+            )
         )
 
     def get(self, key: str) -> bytes:

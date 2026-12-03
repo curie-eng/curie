@@ -170,6 +170,11 @@ CONNECTOR_SECRET_KEYS_ENV = BootEnv.env_key("connector_secret_keys")
 # under REAP_GRACE_MARGIN_SECONDS (30 s); a stalled call fails the claim instead.
 _CLAIM_PREPARATION_TIMEOUT_S = 5.0
 
+# Short TTL for read-only RuntimeClass podFixed overhead lookups. RuntimeClass
+# objects are cluster-level config that rarely changes, while admission checks
+# run on every claim; errors are never cached so recovery is immediate.
+_RUNTIME_CLASS_OVERHEAD_TTL_S = 60.0
+
 
 def _conditions_ready(status: dict[str, Any]) -> bool:
     for cond in status.get("conditions") or []:
@@ -863,6 +868,8 @@ class KubernetesSandboxClient:
         self._node_api = k8s_client.NodeV1Api(api_client)
         self._namespace = namespace
         self._tool_probe_sandboxes: dict[str, str] = {}
+        self._runtime_class_cache: dict[str, tuple[float, dict[str, str]]] = {}
+        self._runtime_class_cache_lock = threading.Lock()
 
     def inspect_tool_probe(self, pool: str, *, deadline: float) -> ProbeSelection:
         template = self._pool_template_name(pool, request_timeout_seconds=_claim_timeout(deadline))
@@ -1248,6 +1255,39 @@ class KubernetesSandboxClient:
         spec: dict[str, Any] = obj.get("spec") or {}
         return spec
 
+    def _runtime_class_overhead(
+        self, runtime_class: str, *, request_timeout_seconds: float
+    ) -> dict[str, str]:
+        """Read-only RuntimeClass podFixed overhead with a short TTL cache.
+
+        Cache attributes are lazily initialized via ``__dict__.setdefault`` so
+        test harnesses constructed with ``__new__`` work identically. Only
+        successful lookups are cached; errors always retry on the next call.
+        """
+        cache: dict[str, tuple[float, dict[str, str]]] = self.__dict__.setdefault(
+            "_runtime_class_cache", {}
+        )
+        lock: threading.Lock = self.__dict__.setdefault(
+            "_runtime_class_cache_lock", threading.Lock()
+        )
+        now = time.monotonic()
+        with lock:
+            entry = cache.get(runtime_class)
+            if entry is not None and entry[0] > now:
+                return dict(entry[1])
+        runtime = _transient_read(
+            "runtimeclasses",
+            runtime_class,
+            lambda: self._node_api.read_runtime_class(
+                runtime_class, _request_timeout=request_timeout_seconds
+            ),
+        )
+        overhead = getattr(runtime, "overhead", None)
+        pod_fixed = dict(getattr(overhead, "pod_fixed", None) or {})
+        with lock:
+            cache[runtime_class] = (time.monotonic() + _RUNTIME_CLASS_OVERHEAD_TTL_S, pod_fixed)
+        return dict(pod_fixed)
+
     def _capacity_pod_spec(
         self,
         spec: dict[str, Any],
@@ -1259,18 +1299,10 @@ class KubernetesSandboxClient:
         runtime_class = pod.get("runtimeClassName")
         if runtime_class and not pod.get("overhead"):
             if runtime_class not in runtime_class_overheads:
-                runtime = _transient_read(
-                    "runtimeclasses",
-                    runtime_class,
-                    lambda: self._node_api.read_runtime_class(
-                        runtime_class, _request_timeout=request_timeout_seconds
-                    ),
+                runtime_class_overheads[runtime_class] = self._runtime_class_overhead(
+                    runtime_class, request_timeout_seconds=request_timeout_seconds
                 )
-                overhead = getattr(runtime, "overhead", None)
-                runtime_class_overheads[runtime_class] = (
-                    getattr(overhead, "pod_fixed", None) or {}
-                )
-            pod["overhead"] = runtime_class_overheads[runtime_class]
+            pod["overhead"] = dict(runtime_class_overheads[runtime_class])
         return pod
 
     def _claim_pod_spec(

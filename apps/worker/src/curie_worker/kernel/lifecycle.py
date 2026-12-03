@@ -995,25 +995,32 @@ async def _process_event(
                 return
             agent_id = resolved.agent_id
             agent_name = getattr(resolved, "agent_name", None)
-            reader = getattr(self._binding, "runner_resources_for", None)
-            runner_resources = await reader(agent_id) if reader is not None else None
-            # Memory writes (#1461) are read apart from resolution for the
-            # same schema reason as runner_resources; boot_env reads them
-            # off the resolved deployment. hasattr: binding doubles may not
-            # carry the method. A failed read (a DB error, or a schema from
-            # before migration 0068) never fails the turn: it runs with
-            # memory writes off and a warning, the safe direction.
-            memory_writes = False
-            if hasattr(self._binding, "memory_writes_for"):
-                try:
-                    memory_writes = await self._binding.memory_writes_for(agent_id)
-                except Exception as exc:  # noqa: BLE001 - degrade to off
-                    logger.warning(
-                        "memory writes read failed agent=%s error_class=%s;"
-                        " running with memory writes off",
-                        agent_id,
-                        type(exc).__name__,
-                    )
+            # Combine runner_resources and memory_writes into one DB roundtrip
+            # when the binding supports it; fall back to the separate methods
+            # for lightweight test doubles.
+            combined_settings = getattr(self._binding, "agent_turn_settings_for", None)
+            if combined_settings is not None:
+                runner_resources, memory_writes = await combined_settings(agent_id)
+            else:
+                reader = getattr(self._binding, "runner_resources_for", None)
+                runner_resources = await reader(agent_id) if reader is not None else None
+                # Memory writes (#1461) are read apart from resolution for the
+                # same schema reason as runner_resources; boot_env reads them
+                # off the resolved deployment. hasattr: binding doubles may not
+                # carry the method. A failed read (a DB error, or a schema from
+                # before migration 0068) never fails the turn: it runs with
+                # memory writes off and a warning, the safe direction.
+                memory_writes = False
+                if hasattr(self._binding, "memory_writes_for"):
+                    try:
+                        memory_writes = await self._binding.memory_writes_for(agent_id)
+                    except Exception as exc:  # noqa: BLE001 - degrade to off
+                        logger.warning(
+                            "memory writes read failed agent=%s error_class=%s;"
+                            " running with memory writes off",
+                            agent_id,
+                            type(exc).__name__,
+                        )
             if memory_writes:
                 resolved = resolved.model_copy(update={"memory_writes": True})
             # The scoped key, not the bare conversation id: this mints the
@@ -1137,19 +1144,34 @@ async def _process_event(
             # operational kill switch, while a missing deployment id simply
             # leaves this turn on the generic claim path.
             workspace_deployment_id = getattr(resolved, "deployment_id", None)
-            # One-shot post-approval allowance (#430, ADR-0035): when THIS turn is the
-            # resume of a genuinely-approved permission-gate approval, deliver a single
-            # gated-tool grant so the approved action completes once; the gate re-arms
-            # on the next claim. Server-side and tool-name-scoped; never minted by the
-            # sandbox. getattr: binding doubles may not carry the method, like the
-            # approval_routes probe below. See docs/interfaces/approval/INTERFACE.md.
-            grant_fn = None if selected else getattr(self._binding, "approval_grant_tool", None)
-            # @spec WORKER-TOOL-ACCESS-4: never a grant for a restricted turn.
-            grant_tool = (
-                await grant_fn(qevent.event_id, resolved.agent_id)
-                if grant_fn is not None and qevent.tool_access is None
+            # One-shot post-approval allowance (#430, ADR-0035), Decision A2
+            # marker (#544), and ADR-0076 Stone 3 terminal decision (#889).
+            # When the binding supports approval_resume_facts and this is not a
+            # selected HTTP resume, fetch all four fields in one DB roundtrip
+            # instead of four sequential SELECTs against the same row.
+            resume_facts_fn = (
+                None if selected else getattr(self._binding, "approval_resume_facts", None)
+            )
+            resume_facts = (
+                await resume_facts_fn(qevent.event_id, resolved.agent_id)
+                if resume_facts_fn is not None
                 else None
             )
+            if resume_facts_fn is not None:
+                # @spec WORKER-TOOL-ACCESS-4: never a grant for a restricted turn.
+                grant_tool = (
+                    resume_facts.grant_tool
+                    if resume_facts is not None and qevent.tool_access is None
+                    else None
+                )
+            else:
+                grant_fn = None if selected else getattr(self._binding, "approval_grant_tool", None)
+                # @spec WORKER-TOOL-ACCESS-4: never a grant for a restricted turn.
+                grant_tool = (
+                    await grant_fn(qevent.event_id, resolved.agent_id)
+                    if grant_fn is not None and qevent.tool_access is None
+                    else None
+                )
             grant_arguments: dict[str, Any] | None = None
             if checked_grant is not None and checked_grant.granted_tool is not None:
                 grant_tool = checked_grant.granted_tool
@@ -1163,9 +1185,14 @@ async def _process_event(
                     grant_arguments = json.loads(exact)
             elif grant_tool:
                 boot_env[GRANT_TOOL_ENV] = grant_tool
-                grant_arguments = await self._binding.approval_grant_arguments(
-                    qevent.event_id, resolved.agent_id
-                )
+                if resume_facts_fn is not None:
+                    grant_arguments = (
+                        resume_facts.grant_arguments if resume_facts is not None else None
+                    )
+                else:
+                    grant_arguments = await self._binding.approval_grant_arguments(
+                        qevent.event_id, resolved.agent_id
+                    )
                 if grant_arguments is not None:
                     boot_env[GRANT_ARGUMENTS_ENV] = json.dumps(
                         grant_arguments, sort_keys=True, separators=(",", ":")
@@ -1263,14 +1290,17 @@ async def _process_event(
             # that do not carry the method, like the grant.
             # A selected HTTP resume names the checked snapshot's own gate kind
             # rather than rereading the row. @spec HTTP-APPROVAL-CONTINUITY-12.
-            resumed_kind_fn = (
-                None if selected else getattr(self._binding, "approval_resumed_kind", None)
-            )
-            resumed_kind = (
-                await resumed_kind_fn(qevent.event_id, resolved.agent_id)
-                if resumed_kind_fn is not None
-                else None if checked_grant is None else checked_grant.gate_kind
-            )
+            if resume_facts_fn is not None:
+                resumed_kind = resume_facts.resumed_kind if resume_facts is not None else None
+            else:
+                resumed_kind_fn = (
+                    None if selected else getattr(self._binding, "approval_resumed_kind", None)
+                )
+                resumed_kind = (
+                    await resumed_kind_fn(qevent.event_id, resolved.agent_id)
+                    if resumed_kind_fn is not None
+                    else None if checked_grant is None else checked_grant.gate_kind
+                )
             if resumed_kind:
                 boot_env[RESUMED_KIND_ENV] = resumed_kind
             # ADR-0076 Stone 3 (#889, epic #512): the resolved terminal
@@ -1280,12 +1310,15 @@ async def _process_event(
             # (contrast resumed_kind), closing the "did an approval get
             # requested" gap ADR-0038 named open. getattr-tolerant of
             # binding doubles that do not carry the method, like the two above.
-            decision_fn = getattr(self._binding, "approval_decision", None)
-            decision = (
-                await decision_fn(qevent.event_id, resolved.agent_id)
-                if decision_fn is not None
-                else None
-            )
+            if resume_facts_fn is not None:
+                decision = resume_facts.decision if resume_facts is not None else None
+            else:
+                decision_fn = getattr(self._binding, "approval_decision", None)
+                decision = (
+                    await decision_fn(qevent.event_id, resolved.agent_id)
+                    if decision_fn is not None
+                    else None
+                )
             if decision:
                 boot_env[DECISION_ENV] = decision
             # Resolve the agent's packs once here (a pure parse, no I/O) and

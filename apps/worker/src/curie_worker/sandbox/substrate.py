@@ -2794,12 +2794,13 @@ class SandboxSubstrate:
         last_unschedulable: str | None = None
         last_pod_name = claim_name
         sleeps = _poll_sleeps(self._config)
-        polled = False
+        poll_count = 0
+        saw_claim = False
         while True:
             remaining = deadline - time.monotonic()
-            if remaining <= 0 or (polled and remaining < _MIN_POLL_BUDGET_S):
+            if remaining <= 0 or (poll_count > 0 and remaining < _MIN_POLL_BUDGET_S):
                 break
-            polled = True
+            poll_count += 1
             try:
                 claim = self._k8s.get_claim(
                     claim_name,
@@ -2812,6 +2813,7 @@ class SandboxSubstrate:
                 logger.info("transient read of claim %s: %s", claim_name, exc)
                 claim = None
             if claim is not None:
+                saw_claim = True
                 last_pod_name = claim.sandbox_name or claim_name
                 last_quota_rejection = claim.quota_rejection
                 if claim.quota_rejection is not None:
@@ -2828,9 +2830,15 @@ class SandboxSubstrate:
                     last_ready_condition = (claim.ready_reason, claim.ready_message)
                 if claim.ready and claim.sandbox_name:
                     return claim.sandbox_name
-                if claim.quota_rejection is None:
-                    # The latest read wins: a pod placed after an early
-                    # Unschedulable is a slow start, not missing capacity.
+                if (
+                    claim.quota_rejection is None
+                    and poll_count >= 3
+                    and (poll_count - 3) % 4 == 0
+                ):
+                    # Skip the first two fast warm-bind ticks and sample every
+                    # fourth poll thereafter to cut apiserver Pod reads during
+                    # normal warm/cold binds. A final probe on timeout ensures
+                    # the latest pod state always decides UnschedulableClaimError.
                     # Cold-path pods carry the claim's name until the claim
                     # reports its sandbox (#3169).
                     last_unschedulable = self._k8s.pod_unschedulable(
@@ -2846,6 +2854,17 @@ class SandboxSubstrate:
             time.sleep(max(0.0, min(next(sleeps), deadline - time.monotonic())))
         if last_quota_rejection is not None:
             raise CapacityExhaustedError(last_quota_rejection)
+        if saw_claim:
+            # The latest read wins: a pod placed after an early Unschedulable
+            # is a slow start, not missing capacity. Reading once right at
+            # timeout also catches short-timeout claims that only polled once.
+            last_unschedulable = self._k8s.pod_unschedulable(
+                last_pod_name,
+                request_timeout_seconds=min(
+                    _CONTROL_REQUEST_TIMEOUT_S,
+                    max(_GONE_READ_TIMEOUT_S, deadline - time.monotonic()),
+                ),
+            )
         condition_detail = "no Ready condition was observed"
         if last_ready_condition is not None:
             reason, message = last_ready_condition
