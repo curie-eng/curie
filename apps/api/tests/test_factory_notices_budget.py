@@ -347,7 +347,7 @@ def test_progress_notes_stay_off_running_and_other_terminal_comments(
     ],
 )
 def test_unknown_budget_detail_does_not_guess_an_sdk_price_difference(detail: str | None) -> None:
-    body = result_section("budget_exceeded", pr_url=None, detail=detail, run_cost_usd=Decimal("0"))
+    body = result_section("budget_exceeded", pr_url=None, detail=detail, run_cost_usd=Decimal("0"), workspace_recovery_enabled=False, work_item_id=uuid.UUID("00000000-0000-0000-0000-000000000001"))
 
     assert "cannot identify which limit" in body
     assert "SDK" not in body
@@ -358,7 +358,7 @@ def test_output_token_budget_keeps_its_sentence_with_recorded_cost() -> None:
     detail = "output token budget exceeded (max_output_tokens_per_run=64000)"
     body = result_section(
         "budget_exceeded", pr_url=None, detail=detail, run_cost_usd=Decimal("1.33")
-    )
+    , workspace_recovery_enabled=False, work_item_id=uuid.UUID("00000000-0000-0000-0000-000000000001"))
 
     assert body.splitlines()[0] == (
         "Could not complete: the run reached its output token limit per run "
@@ -385,7 +385,7 @@ def test_usd_comparison_preserves_decimal_precision_and_usage_rounding(
         pr_url=None,
         detail=f"USD budget exceeded (max_usd_per_day={cap})",
         run_cost_usd=Decimal(cost),
-    )
+     workspace_recovery_enabled=False, work_item_id=uuid.UUID("00000000-0000-0000-0000-000000000001"))
 
     assert f"cap (max_usd_per_day={cap})" in body
     assert f"Curie's recorded estimate for this run is {expected_total}." in body
