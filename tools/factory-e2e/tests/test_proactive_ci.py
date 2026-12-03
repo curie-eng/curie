@@ -167,6 +167,16 @@ def test_scripted_smoke_refuses_unproved_source(tmp_path, candidate, part, field
     assert observed["reason"] == reason
 
 
+def test_scripted_smoke_rejects_a_rerun_of_the_scheduled_wrapper(tmp_path, candidate):
+    recording = copy.deepcopy(RECORDING)
+    recording["wrapper"]["run_attempt"] = 2
+    recording["dispatch"]["wrapper_attempt"] = 2
+    recording["child"]["display_title"] = "Fixture UI CI (wrapper 801 attempt 2)"
+    status, observed = run_phase(tmp_path, candidate, "smoke", recording)
+    assert status == 1
+    assert observed["reason"] == "wrapper_rerun_ineligible"
+
+
 def test_scripted_smoke_rejects_a_same_head_failure_from_another_child(tmp_path, candidate):
     recording = copy.deepcopy(RECORDING)
     check = recording["checks"][0]

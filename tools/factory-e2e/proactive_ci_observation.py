@@ -119,7 +119,10 @@ def run_attempt(
         raise Unverified("run_pending")
     if run.get("conclusion") != conclusion:
         raise Unverified("unexpected_run_conclusion")
-    return positive_id(run.get("run_attempt"))
+    attempt = positive_id(run.get("run_attempt"))
+    if event == "schedule" and attempt != 1:
+        raise Unverified("wrapper_rerun_ineligible")
+    return attempt
 
 
 def child_identity(receipt: dict[str, Any], target: FixtureTarget, wrapper_attempt: int) -> int:

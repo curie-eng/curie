@@ -1945,9 +1945,9 @@ The config is a JSON object. A live config uses these fields.
 The fixture sources live in `fixtures/proactive-ci`. Install the two workflow
 templates under `.github/workflows` in a dedicated fixture. Bind the child job
 as a required check and open a bounded cron window with the fixture's
-`SCHEDULE_UNTIL` variable, an expiry in Unix seconds. Select a completed
-scheduled wrapper on the fixture seed commit. The wrapper artifact identifies
-the exact child. The child job and assertion artifacts identify the failure.
+`SCHEDULE_UNTIL` variable, an expiry in Unix seconds. Select the completed
+first attempt of a scheduled wrapper on the fixture seed commit. The wrapper
+artifact identifies the exact child. The child job and assertion artifacts identify the failure.
 The installed candidate reads those facts as its App. A manual wrapper
 dispatch supports rehearsal and is refused by the scheduled smoke.
 
