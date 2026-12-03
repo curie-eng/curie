@@ -219,6 +219,54 @@ def test_check_stored_bundle_for_deploy_fetches_and_extracts_once(
     with pytest.raises(deploy.BundleTooLarge):
         asyncio.run(deploy.check_stored_bundle_for_deploy(store, version, {}, tight))
 
+    # Intake checks preserve refusal order: SealingKeyCustody before retired result,
+    # and retired result before unbound approval routes.
+    bad_custody_ref = f"bundles/{uuid.uuid4()}/{uuid.uuid4()}.tar.gz"
+    retired_ref = f"bundles/{uuid.uuid4()}/{uuid.uuid4()}.tar.gz"
+    digest = "sha256:" + "ab" * 32
+    bad_custody_archive = _make_bundle_bytes(
+        connectors_yaml=(
+            "connectors:\n"
+            "  k8s:\n"
+            f"    image: ghcr.io/example/k8s@{digest}\n"
+            "    secrets: [SNAPSHOT_SEALING_KEY]\n"
+        ),
+        approval_policy={"gates": [{"gate": "shell", "route": "ops"}]},
+        extra_files={"workflow/result.json": b"{}"},
+    )
+    retired_archive = _make_bundle_bytes(
+        approval_policy={"gates": [{"gate": "shell", "route": "ops"}]},
+        extra_files={"workflow/result.json": b"{}"},
+    )
+    intake_store = _CountingObjectStore(
+        {bad_custody_ref: bad_custody_archive, retired_ref: retired_archive}
+    )
+    bad_custody_ver = AgentVersion(
+        id=uuid.uuid4(),
+        agent_id=uuid.uuid4(),
+        version_label="v2",
+        created_by="test",
+        bundle_ref=bad_custody_ref,
+    )
+    with pytest.raises(deploy.SealingKeyCustody):
+        asyncio.run(deploy.check_stored_bundle_for_deploy(intake_store, bad_custody_ver, {}))
+    assert intake_store.get_calls == [bad_custody_ref]
+
+    retired_ver = AgentVersion(
+        id=uuid.uuid4(),
+        agent_id=uuid.uuid4(),
+        version_label="v3",
+        created_by="test",
+        bundle_ref=retired_ref,
+    )
+    with pytest.raises(deploy.BundleInvalid) as exc_info:
+        asyncio.run(deploy.check_stored_bundle_for_deploy(intake_store, retired_ver, {}))
+    assert any(
+        err.get("code") == bundles.RETIRED_RESULT_DECLARATION_CODE
+        for err in exc_info.value.errors
+    )
+    assert intake_store.get_calls == [bad_custody_ref, retired_ref]
+
 
 def test_validate_archive_for_gitflow_extracts_once(monkeypatch: pytest.MonkeyPatch) -> None:
     archive = _make_bundle_bytes(
