@@ -612,6 +612,7 @@ jobs:
         uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
         with:
           python-version: "3.13"
+          enable-cache: true
       - name: Back off before retrying Install uv
         if: steps.install_uv.outcome == 'failure'
         run: |
@@ -622,6 +623,7 @@ jobs:
         uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
         with:
           python-version: "3.13"
+          enable-cache: true
       - name: Sync workspace
         run: uv sync
 
@@ -1185,6 +1187,13 @@ jobs:
           # job is not coupled to the runner image.
           python3 -c "import yaml" 2>/dev/null || pip install --quiet pyyaml
 
+      - name: Cargo cache
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: cli
+          shared-key: curie-cli-release
+          cache-on-failure: true
+
       # Retained values must reach Helm with their scalar TYPES intact (#2741).
       # The CLI re-serialized the values it reads back from a release, and its
       # YAML 1.2 emitter left `off`, `on`, `yes` and `no` unquoted -- words that
@@ -1333,5 +1342,11 @@ jobs:
         uses: azure/setup-helm@2f5e7bc67f1f9972ab16657bb795f36d8f04de0e # v5.1.0
         with:
           version: v3.17.3
+      - name: Cargo cache
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: cli
+          shared-key: curie-cli-release
+          cache-on-failure: true
       - name: Concurrent automatic threads stay isolated
         run: bash charts/curie/ci/automatic-thread-isolation.sh
