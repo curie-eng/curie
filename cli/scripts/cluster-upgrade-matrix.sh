@@ -53,6 +53,13 @@ REV_089=""
 SENTINEL_ID="acme-2590"
 FAIL_AT_HOOK=""
 INTERRUPT_AFTER_HOOK=""
+# How long migration-crash watches for a Running schema-migrate Job before it
+# refuses a no-op retry (#5895). Overridable so focused checks can drive the
+# not-observed refusal without waiting the full CI window.
+MIGRATION_CRASH_WATCH_SECONDS="${CURIE_MIGRATION_CRASH_WATCH_SECONDS:-240}"
+# How long the by-name interruption polls for the Job's NotFound confirmation
+# before it refuses the retry (#5895). Also overridable for focused checks.
+MIGRATION_CRASH_GONE_SECONDS="${CURIE_MIGRATION_CRASH_GONE_SECONDS:-30}"
 KUBECTL_CONTEXT_ARGS=()
 HELM_CONTEXT_ARGS=()
 APPLY_KILL_PID=""
@@ -448,7 +455,7 @@ run_self_test() {
         failed=1
     fi
     local fn inval_ok=1
-    for fn in load_tag_images untag_kind_siblings ensure_kind retag_candidate_versions; do
+    for fn in load_tag_images untag_kind_siblings ensure_kind retag_candidate_versions load_candidate_kind_images; do
         if ! awk "/^${fn}\\(\\)/,/^}/" "$script_path" | grep -q 'EXCLUSIVE_KIND_TAG=""'; then
             log "self-test: $fn must invalidate EXCLUSIVE_KIND_TAG"
             inval_ok=0
@@ -524,17 +531,52 @@ run_self_test() {
         failed=1
     fi
     if awk '/^run_migration_crash\(\)/,/^}/' "$script_path" | awk '
-        /interrupt_schema_migrate$/ { interrupt=NR }
-        /SECONDS \+ 120/ { if (interrupt) bound=NR }
+        /migration_crash_interrupt_once "\$pid"/ { interrupt=NR }
+        /capture_hook_startup_evidence/ { if (interrupt && !refused) evidence=NR }
+        /not observed running/ { if (evidence) refused=NR }
+        /SECONDS \+ 120/ { if (refused) bound=NR }
         /terminate_tree "\$pid"/ { if (bound) kill=NR }
         /recover_killed_upgrade_ownership/ { if (kill) owner=NR }
         /recover_helm_lock/ { if (owner) lock=NR }
         /migration-crash-retry/ { if (lock) retry=NR }
-        END { exit retry ? 0 : 1 }
+        /migration_crash_retry_receipt/ { if (retry) receipt=NR }
+        END { exit receipt ? 0 : 1 }
     '; then
-        log "migration-crash bounds the interrupted upgrade wait"
+        log "migration-crash bounds the interrupted upgrade wait and requires the retry receipt"
     else
-        log "self-test: migration-crash must wait at most 120s for the interrupted upgrade, then terminate it and recover ownership and the helm lock before retrying"
+        log "self-test: migration-crash must watch only a Running schema-migrate Job via migration_crash_interrupt_once, retain startup evidence when none is observed, wait at most 120s for the interrupted upgrade, terminate it and recover ownership and the helm lock before retrying, and require the retry receipt"
+        failed=1
+    fi
+    if awk '/^interrupt_observed_schema_migrate\(\)/,/^}/' "$script_path" | awk '
+        /delete job "\$job"/ { named=1 }
+        /--ignore-not-found/ { bad=1 }
+        /schema_migrate_job_gone "\$job"/ { gone=1 }
+        /MIGRATION_CRASH_GONE_SECONDS/ { poll=1 }
+        END { exit (named && gone && poll && !bad) ? 0 : 1 }
+    '; then
+        log "migration-crash interrupts the observed Job by name and confirms deletion"
+    else
+        log "self-test: migration-crash must delete the observed Job by name without --ignore-not-found and confirm it is gone before retrying"
+        failed=1
+    fi
+    if awk '/^run_migration_crash\(\)/,/^}/' "$script_path" \
+        | grep -Eq 'kubectl_ns delete|schema_migrate_busy'; then
+        log "self-test: migration-crash must interrupt only through the by-name helper, not its own delete or a loose busy gate"
+        failed=1
+    else
+        log "migration-crash holds no delete path of its own"
+    fi
+    if awk '/^load_candidate_kind_images\(\)/,/^}/' "$script_path" | grep -q 'pull-image.sh'; then
+        log "self-test: candidate loading must not fall back to a registry pull"
+        failed=1
+    else
+        log "candidate loading refuses the registry fallback"
+    fi
+    if awk '/^prepare_candidate_images\(\)/,/^}/' "$script_path" \
+        | grep -q 'retag_candidate_versions "\$src" "0.10.0" required'; then
+        log "candidate staging requires the candidate source image"
+    else
+        log "self-test: prepare_candidate_images must retag the candidate source with required so a missing candidate is refused"
         failed=1
     fi
     if awk '/^run_apply_kill_takeover\(\)/,/^}/' "$script_path" | awk '
@@ -1117,6 +1159,854 @@ EOF
         unset CURIE_SETTLE_STATE CURIE_SETTLE_LOG CURIE_SETTLE_KIND_CLUSTER
         rm -rf "$probe"
     fi
+    # Focused migration-crash regressions (#5895). Everything below stubs the
+    # Docker, kind, Helm and Kubernetes boundaries and EXECUTES the staging,
+    # observation, interruption, evidence and receipt paths against fixtures;
+    # the source-pattern checks above only anchor the shape.
+    if ! declare -F migration_crash_interrupt_once >/dev/null 2>&1; then
+        log "self-test: migration-crash focused helpers are missing"
+        failed=1
+    else
+        local crash_probe crash_bin crash_state crash_saved_path crash_saved_kube
+        local crash_saved_ns crash_saved_cluster crash_saved_bin crash_saved_assets
+        local crash_saved_chart crash_saved_excl crash_saved_watch crash_saved_gone
+        crash_probe="$(mktemp -d)"
+        crash_bin="$crash_probe/bin"
+        crash_state="$crash_probe/state"
+        mkdir -p "$crash_bin" "$crash_state/images" "$crash_state/assets"
+        cat >"$crash_bin/kubectl" <<'EOF'
+#!/bin/bash
+state="$CURIE_CRASH_STATE"
+printf '%s\n' "$*" >>"$CURIE_CRASH_LOG"
+while [[ "$#" -gt 0 ]]; do
+    case "$1" in
+        --kubeconfig|--context|-n) shift 2 ;;
+        *) break ;;
+    esac
+done
+cmd="$1"
+shift
+case "$cmd" in
+    get)
+        res="" out="" label="" name=""
+        while [[ "$#" -gt 0 ]]; do
+            case "$1" in
+                -o) out="$2"; shift 2 ;;
+                -l) label="$2"; shift 2 ;;
+                -*) shift ;;
+                *) if [[ -z "$res" ]]; then res="$1"; else name="$1"; fi; shift ;;
+            esac
+        done
+        case "$res" in
+            job)
+                if [[ -f "$state/lookup-fail" ]]; then
+                    echo "error: exec plugin: invalid configuration: executable \"curie-oidc-login\" not found" >&2
+                    exit 1
+                fi
+                python3 -c '
+import json, sys
+doc = json.load(open(sys.argv[1]))
+for item in doc.get("items") or []:
+    if item.get("kind") == "Job" and (item.get("metadata") or {}).get("name") == sys.argv[2]:
+        print("job/" + sys.argv[2])
+        raise SystemExit(0)
+print("Error from server (NotFound): jobs.batch \"%s\" not found" % sys.argv[2], file=sys.stderr)
+raise SystemExit(1)
+' "$state/jobs-pods.json" "$name"
+                exit $?
+                ;;
+            jobs,pods)
+                if [[ "$out" == json ]]; then
+                    cat "$state/jobs-pods.json"
+                elif [[ "$out" == name ]]; then
+                    python3 -c '
+import json, sys
+try:
+    doc = json.load(open(sys.argv[1]))
+except Exception:
+    raise SystemExit(0)
+for item in doc.get("items") or []:
+    name = (item.get("metadata") or {}).get("name")
+    if name:
+        kind = item.get("kind") or ("Pod" if "containers" in (item.get("spec") or {}) else "Job")
+        print(kind.lower() + "/" + name)
+' "$state/jobs-pods.json"
+                else
+                    cat "$state/jobs-pods-wide.txt"
+                fi
+                ;;
+            pods)
+                if [[ "$label" == *app.kubernetes.io/component=api* ]]; then
+                    cat "$state/api-pods.json"
+                elif [[ "$label" == *app.kubernetes.io/component=worker* ]]; then
+                    cat "$state/worker-pods.json"
+                elif [[ "$out" == json ]]; then
+                    cat "$state/pods.json"
+                else
+                    cat "$state/pods-wide.txt"
+                fi
+                ;;
+            namespace)
+                if [[ -f "$state/ns-gone" ]]; then
+                    echo 'Error from server (NotFound): namespaces "acme-2590" not found' >&2
+                    exit 1
+                fi
+                echo Active
+                ;;
+            events)
+                cat "$state/events.txt"
+                ;;
+            *) exit 0 ;;
+        esac
+        ;;
+    delete)
+        if [[ -f "$state/delete-fail" ]]; then
+            echo "deletion refused by stub" >&2
+            exit 1
+        fi
+        target=""
+        case "$1" in
+            job) target="$2" ;;
+            job/*) target="${1#job/}" ;;
+        esac
+        if [[ -n "$target" ]]; then
+            printf 'delete job/%s\n' "$target" >>"$CURIE_CRASH_DELETED"
+            python3 -c '
+import json, sys
+doc = json.load(open(sys.argv[1]))
+keep = []
+for item in doc.get("items") or []:
+    meta = item.get("metadata") or {}
+    labels = meta.get("labels") or {}
+    if item.get("kind") == "Job" and meta.get("name") == sys.argv[2]:
+        continue
+    if labels.get("job-name") == sys.argv[2]:
+        continue
+    keep.append(item)
+doc["items"] = keep
+open(sys.argv[1], "w").write(json.dumps(doc))
+' "$state/jobs-pods.json" "$target"
+            exit $?
+        fi
+        case "$1" in
+            namespace)
+                printf 'delete namespace\n' >>"$CURIE_CRASH_DELETED"
+                touch "$state/ns-gone"
+                ;;
+            *)
+                printf 'delete %s\n' "$1" >>"$CURIE_CRASH_DELETED"
+                ;;
+        esac
+        ;;
+    create)
+        if [[ "$1" == namespace ]]; then rm -f "$state/ns-gone"; fi
+        ;;
+    describe)
+        cat "$state/describe-pods.txt"
+        ;;
+    rollout)
+        echo "deployment successfully rolled out"
+        ;;
+    exec)
+        case "$*" in
+            *upgrade_matrix_sentinel*) cat "$state/sentinel.txt" ;;
+            *github_review_feedback*) printf '1\n' ;;
+            *alembic_version*) printf '1\n' ;;
+            *alembic.ini*) cat "$state/alembic-current.txt" ;;
+            *) exit 0 ;;
+        esac
+        ;;
+    *) exit 0 ;;
+esac
+exit 0
+EOF
+        cat >"$crash_bin/helm" <<'EOF'
+#!/bin/bash
+printf '%s\n' "$*" >>"$CURIE_CRASH_LOG"
+while [[ "$#" -gt 0 ]]; do
+    case "$1" in
+        --kubeconfig|--kube-context|-n) shift 2 ;;
+        *) break ;;
+    esac
+done
+case "$1" in
+    status) printf '{"info":{"status":"deployed"},"version":5}\n' ;;
+    history) printf '[]\n' ;;
+    *) exit 0 ;;
+esac
+EOF
+        cat >"$crash_bin/docker" <<'EOF'
+#!/bin/bash
+state="$CURIE_CRASH_STATE"
+printf '%s\n' "$*" >>"$CURIE_CRASH_LOG"
+mangle() { printf '%s' "$1" | tr '/:@' '___'; }
+cmd="$1"
+shift
+case "$cmd" in
+    image)
+        case "$1" in
+            inspect)
+                if [[ -f "$state/images/$(mangle "${!#}")" ]]; then
+                    exit 0
+                fi
+                exit 1
+                ;;
+            save)
+                printf 'save %s\n' "$*" >>"$CURIE_CRASH_SAVES"
+                printf 'tarbytes\n'
+                ;;
+        esac
+        ;;
+    tag)
+        : >"$state/images/$(mangle "$2")"
+        ;;
+    version)
+        printf 'linux/arm64\n'
+        ;;
+    pull)
+        printf 'pull %s\n' "$*" >>"$CURIE_CRASH_PULLS"
+        echo 'failed to pull: sandbox has no registry egress' >&2
+        exit 1
+        ;;
+    exec)
+        while [[ "$1" == -* ]]; do shift; done
+        shift
+        case "$1" in
+            containerd)
+                printf '[plugins]\n  [plugins."io.containerd.grpc.v1.cri"]\n    [plugins."io.containerd.grpc.v1.cri".containerd]\n      snapshotter = "overlayfs"\n'
+                ;;
+            ctr)
+                if [[ "$*" == *" images list"* ]]; then
+                    cat "$state/ctr-list.txt"
+                elif [[ "$*" == *" images import"* ]]; then
+                    cat >/dev/null
+                fi
+                ;;
+        esac
+        ;;
+esac
+exit 0
+EOF
+        cat >"$crash_bin/kind" <<'EOF'
+#!/bin/bash
+printf '%s\n' "$*" >>"$CURIE_CRASH_LOG"
+if [[ "$1 $2" == "get nodes" ]]; then
+    printf 'crash-node\n'
+fi
+exit 0
+EOF
+        cat >"$crash_bin/curie" <<'EOF'
+#!/bin/bash
+printf '%s\n' "$*" >>"$CURIE_CRASH_INVOKES"
+cat "$CURIE_CRASH_STATE/upgrade.json"
+EOF
+        chmod +x "$crash_bin/kubectl" "$crash_bin/helm" "$crash_bin/docker" \
+            "$crash_bin/kind" "$crash_bin/curie"
+        export CURIE_CRASH_STATE="$crash_state" \
+            CURIE_CRASH_LOG="$crash_probe/stub.log" \
+            CURIE_CRASH_PULLS="$crash_state/pulls.log" \
+            CURIE_CRASH_SAVES="$crash_state/saves.log" \
+            CURIE_CRASH_DELETED="$crash_state/deleted.log" \
+            CURIE_CRASH_INVOKES="$crash_state/invokes.log"
+        python3 - "$crash_state" "$(fullname)-schema-migrate" \
+            "$(image_for curie-api 0.10.0)" "$(image_for curie-worker 0.10.0)" \
+            "$TARGET_HEAD" >"$crash_state/fixtures.done" <<'PY'
+import json, pathlib, sys
+state = pathlib.Path(sys.argv[1])
+migrate = sys.argv[2]
+api_image = sys.argv[3]
+worker_image = sys.argv[4]
+digest = "sha256:" + "c" * 64
+mismatch = "sha256:" + "d" * 64
+
+def job(active=None, failed=False):
+    status = {}
+    if active is not None:
+        status["active"] = active
+    if failed:
+        status["conditions"] = [{"type": "Failed", "status": "True"}]
+    return {"apiVersion": "batch/v1", "kind": "Job",
+            "metadata": {"name": migrate,
+                         "labels": {"app.kubernetes.io/component": "schema-migrate"}},
+            "status": status}
+
+def pod(phase, waiting=None, terminated=None, name=migrate + "-abc",
+        component="schema-migrate", image=api_image, image_id=None,
+        job_name=None, deleting=False):
+    if image_id is None:
+        repo, _, _ = image.rpartition(":")
+        image_id = repo + "@" + digest
+    container_state = {}
+    if waiting:
+        container_state["waiting"] = {"reason": waiting}
+    elif terminated is not None:
+        container_state["terminated"] = {"exitCode": terminated}
+    else:
+        container_state["running"] = {"startedAt": "2026-01-01T00:00:00Z"}
+    labels = {"app.kubernetes.io/component": component}
+    if job_name:
+        labels["job-name"] = job_name
+    meta = {"name": name, "labels": labels}
+    if deleting:
+        meta["deletionTimestamp"] = "2026-01-01T00:01:00Z"
+    return {"apiVersion": "v1", "kind": "Pod",
+            "metadata": meta,
+            "spec": {"containers": [{"name": "main", "image": image}]},
+            "status": {"phase": phase,
+                       "containerStatuses": [{"name": "main", "image": image,
+                                              "imageID": image_id,
+                                              "state": container_state}]}}
+
+def write(name, items):
+    (state / name).write_text(json.dumps({"apiVersion": "v1", "kind": "List",
+                                          "items": items}))
+
+running = pod("Running", job_name=migrate)
+write("pods-running.json", [running])
+write("pods-created.json", [])
+write("pods-pending.json",
+      [pod("Pending", waiting="ContainerCreating", job_name=migrate)])
+write("pods-failed.json", [pod("Failed", terminated=1, job_name=migrate)])
+drain = pod("Pending", waiting="ImagePullBackOff", name=migrate + "-drain-abc",
+            component="worker-upgrade-drain", image=worker_image,
+            image_id="ghcr.io/curie-eng/curie-worker@" + "e" * 64)
+write("pods-pullbackoff.json", [drain])
+write("jobs-pods-full.json", [job(active=1), running])
+write("jobs-pods-created.json", [job(active=1)])
+write("jobs-pods-failed.json", [job(failed=True),
+                                pod("Failed", terminated=1, job_name=migrate)])
+api_repo, _, _ = api_image.rpartition(":")
+worker_repo, _, _ = worker_image.rpartition(":")
+write("api-pods-match.json",
+      [pod("Running", name="t2590-curie-api-xyz", component="api",
+           image_id=api_repo + "@" + digest)])
+write("api-pods-mismatch.json",
+      [pod("Running", name="t2590-curie-api-xyz", component="api",
+           image_id=api_repo + "@" + mismatch)])
+# kind load names imported digests import-<UTC date>@<digest> (#3352): an
+# import-alias imageID carrying the candidate digest is a match.
+alias_repo = "import-2026_12_03_00_00_00"
+write("api-pods-alias.json",
+      [pod("Running", name="t2590-curie-api-xyz", component="api",
+           image_id="docker-pullable://" + alias_repo + "@" + digest)])
+write("api-pods-multi.json",
+      [pod("Running", name="t2590-curie-api-xyz", component="api",
+           image_id=api_repo + "@" + digest),
+       pod("Running", name="t2590-curie-api-abc", component="api",
+           image_id="docker-pullable://" + alias_repo + "@" + digest)])
+write("api-pods-empty.json", [])
+# Convergence drops a non-deleting terminal pod (left_terminal, #4496), so
+# the receipt must too: a leftover Succeeded pod with the previous digest
+# must not fail a converged rollout, a terminal pod still being deleted
+# counts like a serving pod, and a terminal-only list has nothing to verify.
+write("api-pods-withterminal.json",
+      [pod("Running", name="t2590-curie-api-xyz", component="api",
+           image_id=api_repo + "@" + digest),
+       pod("Succeeded", terminated=0, name="t2590-curie-api-evicted",
+           component="api", image_id=api_repo + "@" + mismatch),
+       pod("Failed", terminated=1, name="t2590-curie-api-terminating",
+           component="api", image_id=api_repo + "@" + digest, deleting=True)])
+write("api-pods-terminalonly.json",
+      [pod("Succeeded", terminated=0, name="t2590-curie-api-done",
+           component="api", image_id=api_repo + "@" + digest)])
+write("api-pods-terminating-mismatch.json",
+      [pod("Running", name="t2590-curie-api-xyz", component="api",
+           image_id=api_repo + "@" + digest),
+       pod("Failed", terminated=1, name="t2590-curie-api-terminating",
+           component="api", image_id=api_repo + "@" + mismatch, deleting=True)])
+write("worker-pods-match.json",
+      [pod("Running", name="t2590-curie-worker-xyz", component="worker",
+           image=worker_image, image_id=worker_repo + "@" + digest)])
+(state / "pods.json").write_text((state / "pods-running.json").read_text())
+(state / "jobs-pods.json").write_text((state / "jobs-pods-full.json").read_text())
+(state / "api-pods.json").write_text((state / "api-pods-match.json").read_text())
+(state / "worker-pods.json").write_text((state / "worker-pods-match.json").read_text())
+(state / "sentinel.txt").write_text("pre-upgrade\n")
+(state / "alembic-current.txt").write_text(sys.argv[5] + "\n")
+(state / "events.txt").write_text(
+    "Failed pull of ghcr.io/curie-eng/curie-worker:0.10.0: back-off pulling image\n")
+(state / "describe-pods.txt").write_text(
+    "Name: " + migrate + "-drain-abc\nReason: ImagePullBackOff\nMessage: Back-off pulling image\n")
+(state / "pods-wide.txt").write_text(
+    "NAME READY STATUS RESTARTS AGE\n" + migrate + "-drain-abc 0/1 ImagePullBackOff 0 12s\n")
+(state / "jobs-pods-wide.txt").write_text(
+    "NAME STATUS AGE\n" + migrate + " Running 3s\n")
+(state / "ctr-list.txt").write_text(
+    api_image + " manifest.list " + digest + " 123 linux/arm64\n"
+    + worker_image + " manifest.list " + digest + " 123 linux/arm64\n")
+(state / "upgrade-success.json").write_text(
+    json.dumps({"status": "succeeded", "phase": "converge",
+                "convergence": {"images": True}}) + "\n")
+(state / "upgrade-false.json").write_text(
+    json.dumps({"status": "succeeded", "phase": "converge",
+                "convergence": {"images": False}}) + "\n")
+(state / "upgrade-missing.json").write_text(
+    json.dumps({"status": "succeeded", "phase": "converge"}) + "\n")
+(state / "upgrade.json").write_text((state / "upgrade-success.json").read_text())
+PY
+        rm -f "$crash_state/fixtures.done"
+        crash_marker() {
+            printf '%s' "$1" | tr '/:@' '___'
+        }
+        local crash_img
+        for crash_img in "${IMAGES[@]}"; do
+            : >"$crash_state/images/$(crash_marker "${crash_img}:upgrade-candidate")"
+            : >"$crash_state/images/$(crash_marker "ghcr.io/curie-eng/${crash_img}:0.8.8")"
+            : >"$crash_state/images/$(crash_marker "ghcr.io/curie-eng/${crash_img}:0.10.0")"
+        done
+        touch "$crash_state/chart.tgz" "$crash_state/assets/curie-0.8.8.tgz"
+        crash_saved_path="$PATH"
+        crash_saved_kube="$KUBECONFIG_FILE"
+        crash_saved_ns="$NAMESPACE"
+        crash_saved_cluster="$KIND_CLUSTER"
+        crash_saved_bin="$BIN"
+        crash_saved_assets="$ASSET_DIR"
+        crash_saved_chart="$CHART_0100"
+        crash_saved_excl="$EXCLUSIVE_KIND_TAG"
+        crash_saved_watch="$MIGRATION_CRASH_WATCH_SECONDS"
+        crash_saved_gone="$MIGRATION_CRASH_GONE_SECONDS"
+        export PATH="$crash_bin:$PATH"
+        KUBECONFIG_FILE="$crash_probe/kubeconfig"
+        NAMESPACE="acme-2590"
+        KIND_CLUSTER="crash-kind"
+        BIN="$crash_bin/curie"
+        ASSET_DIR="$crash_state/assets"
+        CHART_0100="$crash_state/chart.tgz"
+        MIGRATION_CRASH_WATCH_SECONDS=5
+        MIGRATION_CRASH_GONE_SECONDS=1
+        crash_reset() {
+            : >"$CURIE_CRASH_PULLS"
+            : >"$CURIE_CRASH_SAVES"
+            : >"$CURIE_CRASH_DELETED"
+            : >"$CURIE_CRASH_INVOKES"
+            : >"$CURIE_CRASH_LOG"
+            rm -f "$crash_state/ns-gone" "$crash_state/delete-fail" "$crash_state/lookup-fail"
+            EXCLUSIVE_KIND_TAG=""
+            cp "$crash_state/upgrade-success.json" "$crash_state/upgrade.json"
+        }
+        # Staging: prepare_candidate_images executes against local markers and
+        # must import every candidate without a single registry pull.
+        crash_reset
+        local crash_rc=0 crash_img
+        ( prepare_candidate_images \
+            && [[ "$EXCLUSIVE_KIND_TAG" == "0.10.0" ]] ) \
+            >"$crash_probe/prepare.out" 2>"$crash_probe/prepare.err" || crash_rc=$?
+        local crash_stage_ok=1
+        if (( crash_rc != 0 )); then
+            log "self-test: prepare_candidate_images refused a fully local staging"
+            crash_stage_ok=0
+        fi
+        for crash_img in "${IMAGES[@]}"; do
+            if ! grep -q "ghcr.io/curie-eng/${crash_img}:0.10.0" "$CURIE_CRASH_SAVES"; then
+                log "self-test: staging never imported candidate ${crash_img}:0.10.0"
+                crash_stage_ok=0
+            fi
+        done
+        if [[ -s "$CURIE_CRASH_PULLS" ]]; then
+            log "self-test: staging pulled from a registry although every image was local"
+            crash_stage_ok=0
+        fi
+        if [[ "$EXCLUSIVE_KIND_TAG" != "${crash_saved_excl:-}" ]]; then
+            log "self-test: staging leaked the exclusive kind tag out of its subshell"
+            crash_stage_ok=0
+        fi
+        if (( crash_stage_ok )); then
+            log "candidate staging imported every candidate without a registry pull"
+        else
+            failed=1
+        fi
+        # Staging refusal: a candidate that is not local must stop staging
+        # before anything can fall back to a registry pull (#5895).
+        crash_reset
+        rm -f "$crash_state/images/$(crash_marker 'curie-ui:upgrade-candidate')"
+        crash_rc=0
+        ( prepare_candidate_images ) >"$crash_probe/prepare-missing.out" 2>"$crash_probe/prepare-missing.err" || crash_rc=$?
+        if (( crash_rc == 0 )) \
+            || ! grep -q 'required source image curie-ui:upgrade-candidate is not local' "$crash_probe/prepare-missing.err" \
+            || [[ -s "$CURIE_CRASH_PULLS" ]]; then
+            log "self-test: a missing candidate source must be refused without a registry pull"
+            failed=1
+        else
+            log "missing candidate source refused staging without a registry pull"
+        fi
+        : >"$crash_state/images/$(crash_marker 'curie-ui:upgrade-candidate')"
+        # Candidate loading has no registry fallback for any tag.
+        crash_reset
+        crash_rc=0
+        ( load_candidate_kind_images "9.9.9" ) >"$crash_probe/load-missing.out" 2>"$crash_probe/load-missing.err" || crash_rc=$?
+        if (( crash_rc == 0 )) \
+            || ! grep -q 'are not local' "$crash_probe/load-missing.err" \
+            || [[ -s "$CURIE_CRASH_PULLS" ]]; then
+            log "self-test: candidate loading must refuse a tag with no local image instead of pulling"
+            failed=1
+        else
+            log "candidate loading refused a missing local tag without a pull"
+        fi
+        # Consumers' pull policy: candidate upgrades serve with pullPolicy=Never
+        # and no repository/tag/digest pin, so the node's candidate identity is
+        # the only one the hooks and serving pods can resolve.
+        local crash_sets
+        crash_sets="$(image_sets "Never")"
+        if grep -q '^api.image.pullPolicy=Never$' <<<"$crash_sets" \
+            && grep -q '^worker.image.pullPolicy=Never$' <<<"$crash_sets" \
+            && ! grep -Eq '\.image\.(repository|tag|digest)=' <<<"$crash_sets"; then
+            log "candidate overlay pins pullPolicy=Never and no image reference"
+        else
+            log "self-test: candidate overlay must set pullPolicy=Never without pinning image references"
+            failed=1
+        fi
+        # Observation: only a Running pod proves the migration started.
+        local crash_case crash_got
+        for crash_case in running created pending failed; do
+            cp "$crash_state/pods-$crash_case.json" "$crash_state/pods.json"
+            crash_got="$(schema_migrate_running_jobs || true)"
+            if [[ "$crash_case" == running ]]; then
+                if [[ "$crash_got" != "$(fullname)-schema-migrate" ]]; then
+                    log "self-test: a Running schema-migrate pod must report its Job"
+                    failed=1
+                fi
+            elif [[ -n "$crash_got" ]]; then
+                log "self-test: a $crash_case schema-migrate pod must not count as running"
+                failed=1
+            fi
+        done
+        cp "$crash_state/pods-running.json" "$crash_state/pods.json"
+        if [[ -z "$(schema_migrate_running_jobs || true)" ]]; then
+            log "self-test: the running observation regressed"
+            failed=1
+        else
+            log "only a Running schema-migrate pod counts as observed"
+        fi
+        # Interruption: by name, confirmed gone, exactly once.
+        crash_reset
+        cp "$crash_state/jobs-pods-full.json" "$crash_state/jobs-pods.json"
+        if ( interrupt_observed_schema_migrate "$(fullname)-schema-migrate" ) \
+            && schema_migrate_job_gone "$(fullname)-schema-migrate" \
+            && [[ "$(wc -l <"$CURIE_CRASH_DELETED")" -eq 1 ]] \
+            && grep -q "delete job/$(fullname)-schema-migrate" "$CURIE_CRASH_DELETED"; then
+            log "observed Job deleted once by name and confirmed gone"
+        else
+            log "self-test: the by-name interruption or its confirmation is wrong"
+            failed=1
+        fi
+        crash_reset
+        cp "$crash_state/jobs-pods-full.json" "$crash_state/jobs-pods.json"
+        touch "$crash_state/delete-fail"
+        crash_rc=0
+        ( interrupt_observed_schema_migrate "$(fullname)-schema-migrate" ) \
+            >"$crash_probe/interrupt-fail.out" 2>"$crash_probe/interrupt-fail.err" || crash_rc=$?
+        if (( crash_rc == 0 )) \
+            || ! grep -q 'interrupted nothing' "$crash_probe/interrupt-fail.err" \
+            || schema_migrate_job_gone "$(fullname)-schema-migrate"; then
+            log "self-test: a failed deletion must refuse to claim an interruption"
+            failed=1
+        else
+            log "failed Job deletion refused the interruption claim"
+        fi
+        # A confirmation lookup that fails any other way proves nothing and
+        # must not authorize the interruption either — including the tricky
+        # case: a non-NotFound client error whose text contains "not found"
+        # (exec plugin: executable ... not found) (#5895).
+        crash_reset
+        cp "$crash_state/jobs-pods-full.json" "$crash_state/jobs-pods.json"
+        touch "$crash_state/lookup-fail"
+        crash_rc=0
+        ( interrupt_observed_schema_migrate "$(fullname)-schema-migrate" ) \
+            >"$crash_probe/lookup-fail.out" 2>"$crash_probe/lookup-fail.err" || crash_rc=$?
+        if (( crash_rc == 0 )) \
+            || ! grep -q 'could not be confirmed deleted' "$crash_probe/lookup-fail.err" \
+            || schema_migrate_job_gone "$(fullname)-schema-migrate"; then
+            log "self-test: a failed confirmation lookup must not authorize the interruption"
+            failed=1
+        else
+            log "a failed confirmation lookup refused the interruption claim"
+        fi
+        # Full scenario: one interruption of a Running Job, retry receipt with
+        # serving image identity, sentinel preserved.
+        crash_reset
+        cp "$crash_state/jobs-pods-full.json" "$crash_state/jobs-pods.json"
+        cp "$crash_state/pods-running.json" "$crash_state/pods.json"
+        cp "$crash_state/api-pods-match.json" "$crash_state/api-pods.json"
+        cp "$crash_state/worker-pods-match.json" "$crash_state/worker-pods.json"
+        local crash_ev="$crash_probe/ev-happy"
+        rm -rf "$crash_ev"
+        mkdir -p "$crash_ev"
+        EVIDENCE_DIR="$crash_ev"
+        crash_rc=0
+        ( run_migration_crash ) >"$crash_probe/happy.out" 2>"$crash_probe/happy.err" || crash_rc=$?
+        if (( crash_rc == 0 )) \
+            && [[ "$(grep -c '^delete job/' "$CURIE_CRASH_DELETED" || true)" -eq 1 ]] \
+            && [[ "$(wc -l <"$CURIE_CRASH_INVOKES")" -eq 2 ]] \
+            && [[ -f "$crash_ev/migration-crash-observed.txt" ]] \
+            && [[ -f "$crash_ev/migration-crash-retry.json" ]] \
+            && ! [[ -e "$crash_ev/migration-crash-startup-summary.txt" ]] \
+            && grep -q 'candidate image identity' "$crash_probe/happy.err"; then
+            log "migration-crash interrupts one running Job and takes the retry receipt"
+        else
+            log "self-test: migration-crash must interrupt exactly one running Job once, retry twice, and take the receipt"
+            failed=1
+        fi
+        # A created (never running) Job is not crash proof: no interruption,
+        # no retry, startup evidence retained.
+        crash_reset
+        cp "$crash_state/jobs-pods-created.json" "$crash_state/jobs-pods.json"
+        cp "$crash_state/pods-created.json" "$crash_state/pods.json"
+        crash_ev="$crash_probe/ev-created"
+        rm -rf "$crash_ev"
+        mkdir -p "$crash_ev"
+        EVIDENCE_DIR="$crash_ev"
+        crash_rc=0
+        ( run_migration_crash ) >"$crash_probe/created.out" 2>"$crash_probe/created.err" || crash_rc=$?
+        if (( crash_rc != 0 )) \
+            && grep -q 'not observed running' "$crash_probe/created.err" \
+            && ! grep -q '^delete job/' "$CURIE_CRASH_DELETED" \
+            && [[ "$(wc -l <"$CURIE_CRASH_INVOKES")" -eq 1 ]] \
+            && [[ -f "$crash_ev/migration-crash-startup-summary.txt" ]] \
+            && [[ -s "$crash_ev/migration-crash-startup-events.txt" ]] \
+            && [[ -s "$crash_ev/migration-crash-startup-pods.json" ]] \
+            && [[ -s "$crash_ev/migration-crash-startup-describe.txt" ]]; then
+            log "a never-running Job was refused as crash proof with startup evidence retained"
+        else
+            log "self-test: a created Job must be refused as crash proof, without interruption or retry, and retain startup evidence"
+            failed=1
+        fi
+        # A pre-upgrade hook in ImagePullBackOff is retained evidence of an
+        # image-pull startup failure, not a crashed migration, and no retry
+        # runs (#5895).
+        crash_reset
+        cp "$crash_state/pods-pullbackoff.json" "$crash_state/pods.json"
+        crash_ev="$crash_probe/ev-pullbackoff"
+        rm -rf "$crash_ev"
+        mkdir -p "$crash_ev"
+        EVIDENCE_DIR="$crash_ev"
+        crash_rc=0
+        ( run_migration_crash ) >"$crash_probe/pullbackoff.out" 2>"$crash_probe/pullbackoff.err" || crash_rc=$?
+        if (( crash_rc != 0 )) \
+            && grep -q 'not observed running' "$crash_probe/pullbackoff.err" \
+            && ! grep -q 'interrupted' "$crash_probe/pullbackoff.err" \
+            && grep -q 'ImagePullBackOff' "$crash_ev/migration-crash-startup-summary.txt" \
+            && grep -q 'image-pull-failure: yes' "$crash_ev/migration-crash-startup-summary.txt" \
+            && grep -q 'identified as image pull: yes' "$crash_ev/migration-crash-startup-summary.txt" \
+            && grep -q 'pulling image' "$crash_ev/migration-crash-startup-events.txt" \
+            && ! grep -q '^delete job/' "$CURIE_CRASH_DELETED" \
+            && [[ "$(wc -l <"$CURIE_CRASH_INVOKES")" -eq 1 ]]; then
+            log "an ImagePullBackOff hook was reported as an image-pull startup failure"
+        else
+            log "self-test: an ImagePullBackOff hook must be retained as startup evidence without interruption or retry"
+            failed=1
+        fi
+        # Control: a migration pod that ran and failed must not be misreported
+        # as an image-pull startup failure (#5895).
+        crash_reset
+        cp "$crash_state/pods-failed.json" "$crash_state/pods.json"
+        crash_ev="$crash_probe/ev-migration-failed"
+        rm -rf "$crash_ev"
+        mkdir -p "$crash_ev"
+        EVIDENCE_DIR="$crash_ev"
+        crash_rc=0
+        ( run_migration_crash ) >"$crash_probe/migfailed.out" 2>"$crash_probe/migfailed.err" || crash_rc=$?
+        if (( crash_rc != 0 )) \
+            && grep -q 'image-pull-failure: no' "$crash_ev/migration-crash-startup-summary.txt" \
+            && grep -q 'identified as image pull: no' "$crash_ev/migration-crash-startup-summary.txt" \
+            && ! grep -q '^delete job/' "$CURIE_CRASH_DELETED" \
+            && [[ "$(wc -l <"$CURIE_CRASH_INVOKES")" -eq 1 ]]; then
+            log "a failed migration pod was not misreported as an image pull"
+        else
+            log "self-test: a failed migration pod must be distinguished from an image-pull startup failure"
+            failed=1
+        fi
+        # A deletion that fails on the observed Job must refuse the retry: a
+        # no-op interruption proves nothing (#5895).
+        crash_reset
+        cp "$crash_state/jobs-pods-full.json" "$crash_state/jobs-pods.json"
+        cp "$crash_state/pods-running.json" "$crash_state/pods.json"
+        touch "$crash_state/delete-fail"
+        crash_ev="$crash_probe/ev-delete-fail"
+        rm -rf "$crash_ev"
+        mkdir -p "$crash_ev"
+        EVIDENCE_DIR="$crash_ev"
+        crash_rc=0
+        ( run_migration_crash ) >"$crash_probe/deletefail.out" 2>"$crash_probe/deletefail.err" || crash_rc=$?
+        if (( crash_rc != 0 )) \
+            && grep -q 'interrupted nothing' "$crash_probe/deletefail.err" \
+            && [[ "$(grep -c '^delete job/' "$CURIE_CRASH_DELETED" || true)" -eq 0 ]] \
+            && ! [[ -e "$crash_ev/migration-crash-retry.json" ]] \
+            && ! [[ -e "$crash_ev/migration-crash-startup-summary.txt" ]]; then
+            log "a failed interruption refused the retry without a startup-failure claim"
+        else
+            log "self-test: a failed interruption must die before any retry and claim no startup failure"
+            failed=1
+        fi
+        # The refused interruption dies while the first upgrade subshell may
+        # still be running; let it finish so it cannot write into the next
+        # case's evidence directory.
+        sleep 5
+        # An unconfirmed deletion (the lookup fails with a non-NotFound error
+        # whose text contains "not found") must die before the retry exactly
+        # like a failed delete (#5895).
+        crash_reset
+        cp "$crash_state/jobs-pods-full.json" "$crash_state/jobs-pods.json"
+        cp "$crash_state/pods-running.json" "$crash_state/pods.json"
+        touch "$crash_state/lookup-fail"
+        crash_ev="$crash_probe/ev-lookup-fail"
+        rm -rf "$crash_ev"
+        mkdir -p "$crash_ev"
+        EVIDENCE_DIR="$crash_ev"
+        crash_rc=0
+        ( run_migration_crash ) >"$crash_probe/lookupfail.out" 2>"$crash_probe/lookupfail.err" || crash_rc=$?
+        if (( crash_rc != 0 )) \
+            && grep -q 'could not be confirmed deleted' "$crash_probe/lookupfail.err" \
+            && [[ "$(grep -c '^delete job/' "$CURIE_CRASH_DELETED" || true)" -eq 1 ]] \
+            && ! [[ -e "$crash_ev/migration-crash-retry.json" ]] \
+            && ! [[ -e "$crash_ev/migration-crash-startup-summary.txt" ]]; then
+            log "an unconfirmed deletion refused the retry"
+        else
+            log "self-test: an unconfirmed deletion must die before any retry"
+            failed=1
+        fi
+        # Same orphan caveat as the failed-deletion case above.
+        sleep 5
+        # Retry receipt: convergence.images false must fail the retry.
+        crash_reset
+        cp "$crash_state/upgrade-false.json" "$crash_state/upgrade.json"
+        cp "$crash_state/jobs-pods-full.json" "$crash_state/jobs-pods.json"
+        cp "$crash_state/pods-running.json" "$crash_state/pods.json"
+        crash_ev="$crash_probe/ev-convergence-false"
+        rm -rf "$crash_ev"
+        mkdir -p "$crash_ev"
+        EVIDENCE_DIR="$crash_ev"
+        crash_rc=0
+        ( run_migration_crash ) >"$crash_probe/conf-false.out" 2>"$crash_probe/conf-false.err" || crash_rc=$?
+        if (( crash_rc != 0 )) \
+            && grep -q "convergence.images 'false'" "$crash_probe/conf-false.err"; then
+            log "the retry refused convergence.images false"
+        else
+            log "self-test: the retry must refuse a receipt without image identity convergence"
+            failed=1
+        fi
+        # Retry receipt: a missing convergence field is not a receipt either.
+        crash_reset
+        cp "$crash_state/upgrade-missing.json" "$crash_state/upgrade.json"
+        cp "$crash_state/jobs-pods-full.json" "$crash_state/jobs-pods.json"
+        cp "$crash_state/pods-running.json" "$crash_state/pods.json"
+        crash_ev="$crash_probe/ev-convergence-missing"
+        rm -rf "$crash_ev"
+        mkdir -p "$crash_ev"
+        EVIDENCE_DIR="$crash_ev"
+        crash_rc=0
+        ( run_migration_crash ) >"$crash_probe/conf-missing.out" 2>"$crash_probe/conf-missing.err" || crash_rc=$?
+        if (( crash_rc != 0 )) \
+            && grep -q "convergence.images ''" "$crash_probe/conf-missing.err"; then
+            log "the retry refused a missing convergence.images field"
+        else
+            log "self-test: the retry must refuse a missing convergence.images field"
+            failed=1
+        fi
+        # Retry receipt: convergence true is not enough — the serving api pods
+        # must carry the candidate's manifest digest (#5895).
+        crash_reset
+        cp "$crash_state/jobs-pods-full.json" "$crash_state/jobs-pods.json"
+        cp "$crash_state/pods-running.json" "$crash_state/pods.json"
+        cp "$crash_state/api-pods-mismatch.json" "$crash_state/api-pods.json"
+        crash_ev="$crash_probe/ev-identity-mismatch"
+        rm -rf "$crash_ev"
+        mkdir -p "$crash_ev"
+        EVIDENCE_DIR="$crash_ev"
+        crash_rc=0
+        ( run_migration_crash ) >"$crash_probe/identity.out" 2>"$crash_probe/identity.err" || crash_rc=$?
+        if (( crash_rc != 0 )) \
+            && grep -q 'do not run the candidate image identity' "$crash_probe/identity.err"; then
+            log "the retry refused serving pods that do not match the candidate identity"
+        else
+            log "self-test: the retry must refuse serving pods without the candidate image identity"
+            failed=1
+        fi
+        # Retry receipt: no serving pods means no identity to verify.
+        crash_reset
+        cp "$crash_state/jobs-pods-full.json" "$crash_state/jobs-pods.json"
+        cp "$crash_state/pods-running.json" "$crash_state/pods.json"
+        cp "$crash_state/api-pods-empty.json" "$crash_state/api-pods.json"
+        crash_ev="$crash_probe/ev-identity-empty"
+        rm -rf "$crash_ev"
+        mkdir -p "$crash_ev"
+        EVIDENCE_DIR="$crash_ev"
+        crash_rc=0
+        ( run_migration_crash ) >"$crash_probe/identity-empty.out" 2>"$crash_probe/identity-empty.err" || crash_rc=$?
+        if (( crash_rc != 0 )) \
+            && grep -q 'no serving api pods' "$crash_probe/identity-empty.err"; then
+            log "the retry refused a receipt without serving pods"
+        else
+            log "self-test: the retry must refuse a receipt when no serving pods exist"
+            failed=1
+        fi
+        # Receipt positives: an import-alias imageID carrying the candidate
+        # digest matches (kind load names imports import-<date>@digest), and
+        # every one of multiple serving pods must match (#5895).
+        crash_ev="$crash_probe/ev-receipt-direct"
+        rm -rf "$crash_ev"
+        mkdir -p "$crash_ev"
+        EVIDENCE_DIR="$crash_ev"
+        cp "$crash_state/upgrade-success.json" "$crash_ev/last-upgrade.json"
+        cp "$crash_state/worker-pods-match.json" "$crash_state/worker-pods.json"
+        cp "$crash_state/api-pods-alias.json" "$crash_state/api-pods.json"
+        local crash_alias_rc=0
+        ( migration_crash_retry_receipt "0.10.0" ) \
+            >"$crash_probe/receipt-alias.out" 2>"$crash_probe/receipt-alias.err" || crash_alias_rc=$?
+        cp "$crash_state/api-pods-multi.json" "$crash_state/api-pods.json"
+        local crash_multi_rc=0
+        ( migration_crash_retry_receipt "0.10.0" ) \
+            >"$crash_probe/receipt-multi.out" 2>"$crash_probe/receipt-multi.err" || crash_multi_rc=$?
+        if (( crash_alias_rc == 0 )) \
+            && grep -q 'candidate image identity' "$crash_probe/receipt-alias.err" \
+            && (( crash_multi_rc == 0 )) \
+            && grep -q 'candidate image identity' "$crash_probe/receipt-multi.err"; then
+            log "the receipt accepts import aliases and multiple matching serving pods"
+        else
+            log "self-test: the receipt must accept an import alias with the candidate digest and match every serving pod"
+            failed=1
+        fi
+        # Convergence excludes non-deleting terminal pods (left_terminal,
+        # #4496); the receipt must too. A leftover Succeeded pod carrying the
+        # previous digest must not fail a converged rollout, a terminal pod
+        # still being deleted counts (so its digest must match), and a
+        # terminal-only list leaves nothing verified (#5895).
+        cp "$crash_state/api-pods-withterminal.json" "$crash_state/api-pods.json"
+        local crash_terminal_rc=0
+        ( migration_crash_retry_receipt "0.10.0" ) \
+            >"$crash_probe/receipt-terminal.out" 2>"$crash_probe/receipt-terminal.err" || crash_terminal_rc=$?
+        cp "$crash_state/api-pods-terminating-mismatch.json" "$crash_state/api-pods.json"
+        local crash_terminating_rc=0
+        ( migration_crash_retry_receipt "0.10.0" ) \
+            >"$crash_probe/receipt-terminating.out" 2>"$crash_probe/receipt-terminating.err" || crash_terminating_rc=$?
+        cp "$crash_state/api-pods-terminalonly.json" "$crash_state/api-pods.json"
+        local crash_onlyterminal_rc=0
+        ( migration_crash_retry_receipt "0.10.0" ) \
+            >"$crash_probe/receipt-onlyterminal.out" 2>"$crash_probe/receipt-onlyterminal.err" || crash_onlyterminal_rc=$?
+        if (( crash_terminal_rc == 0 )) \
+            && grep -q 'candidate image identity' "$crash_probe/receipt-terminal.err" \
+            && (( crash_terminating_rc != 0 )) \
+            && grep -q 'do not run the candidate image identity' "$crash_probe/receipt-terminating.err" \
+            && (( crash_onlyterminal_rc != 0 )) \
+            && grep -q 'no serving api pods' "$crash_probe/receipt-onlyterminal.err"; then
+            log "the receipt excludes terminal pods like convergence and refuses a terminal-only list"
+        else
+            log "self-test: the receipt must exclude non-deleting terminal pods like convergence, still check a terminating pod's digest, and refuse a list with no serving pods"
+            failed=1
+        fi
+        PATH="$crash_saved_path"
+        KUBECONFIG_FILE="$crash_saved_kube"
+        NAMESPACE="$crash_saved_ns"
+        KIND_CLUSTER="$crash_saved_cluster"
+        BIN="$crash_saved_bin"
+        ASSET_DIR="$crash_saved_assets"
+        CHART_0100="$crash_saved_chart"
+        EXCLUSIVE_KIND_TAG="$crash_saved_excl"
+        MIGRATION_CRASH_WATCH_SECONDS="$crash_saved_watch"
+        MIGRATION_CRASH_GONE_SECONDS="$crash_saved_gone"
+        unset CURIE_CRASH_STATE CURIE_CRASH_LOG CURIE_CRASH_PULLS CURIE_CRASH_SAVES \
+            CURIE_CRASH_DELETED CURIE_CRASH_INVOKES
+        rm -rf "$crash_probe"
+    fi
     local fixture_context="kind-acme-upgrade-matrix"
     current="helm --kube-context $fixture_context rollback t2590 3 -n acme-2590"
     takeover=$(printf '%s\n' \
@@ -1575,11 +2465,52 @@ load_tag_images() {
     done
 }
 
+# The local ref for an image:tag, full or short name. No registry fallback:
+# CI candidates are never published, so a missing ref must be refused.
+local_candidate_reference() {
+    local img="$1" tag="$2" ref
+    ref="$(image_for "$img" "$tag")"
+    if docker image inspect "$ref" >/dev/null 2>&1; then
+        printf '%s\n' "$ref"
+        return 0
+    fi
+    if docker image inspect "${img}:${tag}" >/dev/null 2>&1; then
+        printf '%s\n' "${img}:${tag}"
+        return 0
+    fi
+    return 1
+}
+
+# Candidate tags (0.10.0, 0.10.1) only. Unlike load_tag_images, a candidate
+# that is not local is a hard refusal (#5895): the matrix would otherwise let
+# kubelet pull an unpublished GHCR digest and the hook pod would sit in
+# ImagePullBackOff, as the s01 run showed.
+load_candidate_kind_images() {
+    local tag="$1" img ref missing=() refs=()
+    EXCLUSIVE_KIND_TAG=""
+    for img in "${IMAGES[@]}"; do
+        if ref="$(local_candidate_reference "$img" "$tag")"; then
+            refs+=("$ref")
+        else
+            missing+=("$img")
+        fi
+    done
+    if (( ${#missing[@]} )); then
+        die "candidate image(s) ${missing[*]}:$tag are not local; refusing a registry pull because CI candidates are unpublished"
+    fi
+    for ref in "${refs[@]}"; do
+        log "kind load $ref"
+        load_kind_images "$ref" || return $?
+    done
+}
+
 prepare_candidate_images() {
     local src="${CANDIDATE_TAG:-upgrade-candidate}"
-    retag_candidate_versions "$src" "0.10.0"
+    # required: a missing candidate source must stop staging here, before any
+    # load can fall back to a registry pull of the published image (#5895).
+    retag_candidate_versions "$src" "0.10.0" required
     load_tag_images "0.8.8"
-    load_tag_images "0.10.0"
+    load_candidate_kind_images "0.10.0"
     retag_candidate_versions "0.10.0" "0.10.1" required
     # Do not load 0.10.0 and 0.10.1 together: they are the same digest in CI,
     # and converge refuses a tagged alias with more than one name.
@@ -1611,7 +2542,7 @@ untag_kind_siblings() {
 }
 
 exclusive_kind_tag() {
-    local keep="$1" node img ref
+    local keep="$1" node img ref missing=()
     if [[ -n "$keep" && "$EXCLUSIVE_KIND_TAG" == "$keep" ]]; then
         log "kind node already holds exclusive app tag $keep"
         return 0
@@ -1628,14 +2559,33 @@ exclusive_kind_tag() {
         elif docker image inspect "${img}:${keep}" >/dev/null 2>&1; then
             ref="${img}:${keep}"
         else
+            missing+=("$img")
             continue
         fi
         log "kind load $ref"
         load_kind_images "$ref"
     done
+    if (( ${#missing[@]} )); then
+        # Candidates serve with pullPolicy=Never, so a ref that is not on the
+        # node makes kubelet pull an unpublished GHCR digest and the hook pod
+        # sits in ImagePullBackOff instead of starting (#5895).
+        die "exclusive kind tag $keep is missing local image(s): ${missing[*]}; refusing an upgrade that would pull them from a registry"
+    fi
     untag_kind_siblings "$keep"
     EXCLUSIVE_KIND_TAG="$keep"
     log "kind node $node holds exclusive app tag $keep"
+}
+
+# The containerd manifest digest a loaded image holds on the kind node, the
+# same identity kubelet reports as a pod's imageID (docker-pullable://repo@digest).
+kind_image_digest() {
+    local ref="$1" node digest
+    node="$(kind_node)"
+    [[ -n "$node" ]] || return 1
+    digest="$(docker exec "$node" ctr --namespace=k8s.io images list 2>/dev/null \
+        | awk -v ref="$ref" '$1 == ref {print $3; exit}')"
+    [[ "$digest" == sha256:* ]] || return 1
+    printf '%s\n' "$digest"
 }
 
 image_sets() {
@@ -2345,9 +3295,195 @@ schema_migrate_busy() {
         -o name 2>/dev/null | grep -q .
 }
 
-interrupt_schema_migrate() {
-    kubectl_ns delete jobs,pods -l "app.kubernetes.io/component=schema-migrate" \
-        --wait=false --ignore-not-found >/dev/null 2>&1 || true
+# Names of schema-migrate Jobs whose pod is in Running phase (#5895). A
+# created or pending Job proves nothing was interrupted, so it is not crash
+# proof and must not be deleted as if it were.
+schema_migrate_running_jobs() {
+    kubectl_ns get pods -l "app.kubernetes.io/component=schema-migrate" \
+        -o json 2>/dev/null | python3 -c '
+import json, sys
+try:
+    doc = json.load(sys.stdin)
+except Exception:
+    raise SystemExit(0)
+names = []
+for item in doc.get("items") or []:
+    if (item.get("status") or {}).get("phase") != "Running":
+        continue
+    meta = item.get("metadata") or {}
+    name = (meta.get("labels") or {}).get("job-name")
+    if not name:
+        for owner in meta.get("ownerReferences") or []:
+            if owner.get("kind") == "Job":
+                name = owner.get("name")
+                break
+    if name:
+        names.append(name)
+for name in dict.fromkeys(names):
+    print(name)
+'
+}
+
+# True only when an explicit Kubernetes NotFound response for the named Job
+# confirms it is gone: `Error from server (NotFound): jobs.batch "<job>" not
+# found`. A successful lookup means it is still present, and any other
+# failure — connection, authorization, exec-plugin, server error, even one
+# whose text merely contains "not found" — proves nothing and may not
+# authorize the crash retry (#5895).
+schema_migrate_job_gone() {
+    local job="$1" out rc=0
+    out="$(kubectl_ns get job "$job" -o name 2>&1)" || rc=$?
+    (( rc != 0 )) || return 1
+    [[ "$out" == *"(NotFound)"* && "$out" == *"$job"* ]]
+}
+
+# Delete the observed Job BY NAME and confirm it is gone (#5895). A failed or
+# no-op deletion proves nothing was interrupted, so the retry must not run.
+# Deletion is asynchronous, and only an explicit NotFound confirms it; poll
+# within a bounded window, and refuse on anything unconfirmed.
+interrupt_observed_schema_migrate() {
+    local job="$1" deadline out
+    kubectl_ns delete job "$job" --wait=false >/dev/null 2>&1 \
+        || die "deleting schema-migrate Job $job failed; refusing a retry that interrupted nothing"
+    deadline=$((SECONDS + MIGRATION_CRASH_GONE_SECONDS))
+    out=""
+    while (( SECONDS < deadline )); do
+        if schema_migrate_job_gone "$job"; then
+            log "schema-migrate Job $job deleted once (confirmed NotFound)"
+            return 0
+        fi
+        out="$(kubectl_ns get job "$job" -o name 2>&1)" || true
+        sleep 0.2
+    done
+    die "schema-migrate Job $job could not be confirmed deleted (last lookup: $(printf '%s' "$out" | head -c 200)); refusing a retry that interrupted nothing"
+}
+
+# Watch the first upgrade until exactly one Running schema-migrate Job is
+# observed and deleted, then return 0 once. Returns nonzero when none is
+# observed: the upgrade finished, failed, or never reached the migration hook.
+migration_crash_interrupt_once() {
+    local pid="$1" deadline jobs job
+    deadline=$((SECONDS + MIGRATION_CRASH_WATCH_SECONDS))
+    while (( SECONDS < deadline )); do
+        jobs="$(schema_migrate_running_jobs || true)"
+        if [[ -n "$jobs" ]]; then
+            job="$(printf '%s\n' "$jobs" | head -1)"
+            kubectl_ns get jobs,pods -l "app.kubernetes.io/component=schema-migrate" \
+                -o wide >"$EVIDENCE_DIR/migration-crash-observed.txt" 2>&1 || true
+            log "observed schema-migrate Job $job running; deleting it once"
+            interrupt_observed_schema_migrate "$job"
+            return 0
+        fi
+        if ! kill -0 "$pid" 2>/dev/null; then
+            return 1
+        fi
+        sleep 0.2
+    done
+    return 1
+}
+
+# Retain pod status and events when no schema-migrate Job is observed running
+# (#5895): a pre-upgrade hook that never starts is an image-pull problem, not
+# a crashed migration, and the retained evidence must say which. It never
+# claims an interruption; none was observed.
+capture_hook_startup_evidence() {
+    kubectl_ns get pods -o json >"$EVIDENCE_DIR/migration-crash-startup-pods.json" 2>&1 || true
+    kubectl_ns get pods -o wide >"$EVIDENCE_DIR/migration-crash-startup-pods.txt" 2>&1 || true
+    kubectl_ns get events >"$EVIDENCE_DIR/migration-crash-startup-events.txt" 2>&1 || true
+    kubectl_ns describe pods >"$EVIDENCE_DIR/migration-crash-startup-describe.txt" 2>&1 || true
+    python3 - "$EVIDENCE_DIR/migration-crash-startup-pods.json" \
+        >"$EVIDENCE_DIR/migration-crash-startup-summary.txt" 2>&1 <<'PY' || true
+import json, sys
+print("hook startup evidence: no schema-migrate Job was observed running;"
+      " nothing was interrupted and no retry was run")
+try:
+    doc = json.load(open(sys.argv[1]))
+except Exception as exc:
+    print("pod list unreadable:", exc)
+    raise SystemExit(0)
+items = doc.get("items") or []
+pull = False
+if not items:
+    print("no pods present")
+for item in items:
+    meta = item.get("metadata") or {}
+    status = item.get("status") or {}
+    reasons = []
+    for st in status.get("containerStatuses") or []:
+        state = st.get("state") or {}
+        waiting = state.get("waiting") or {}
+        if waiting.get("reason"):
+            reasons.append(waiting["reason"])
+        terminated = state.get("terminated") or {}
+        if terminated.get("exitCode") is not None:
+            reasons.append("exit=%s" % terminated.get("exitCode"))
+    is_pull = any(r in ("ImagePullBackOff", "ErrImagePull") for r in reasons)
+    pull = pull or is_pull
+    print("pod %s phase=%s reasons=%s image-pull-failure: %s"
+          % (meta.get("name") or "?", status.get("phase") or "?",
+             ",".join(reasons) or "none", "yes" if is_pull else "no"))
+print("startup failure identified as image pull: %s" % ("yes" if pull else "no"))
+PY
+}
+
+# Serving api/worker pods must carry the loaded candidate's manifest digest
+# (#5895): convergence.images true alone does not prove the node serves the
+# candidate rather than a registry-pulled published image. The DIGEST is the
+# identity: `ctr import --digests` (kind load) names each imported digest
+# import-<UTC date>@<digest>, so a pod's imageID repository can be an import
+# alias while the digest is the candidate's (the CLI binds them the same way,
+# #3352). kubelet's docker-pullable:// prefix is stripped before matching.
+# Terminal pods are excluded the same way convergence counts replicas
+# (cli/src/ops/convergence.rs left_terminal, #4496): a Succeeded/Failed pod
+# with no deletionTimestamp is a leftover object the rollout no longer serves,
+# so its imageID proves nothing either way — but a terminal pod still being
+# deleted counts, and a list left with no serving pods refuses the receipt.
+assert_serving_candidate_identity() {
+    local version="$1" img digest ref got ids bad=0
+    for img in api worker; do
+        ref="$(image_for "curie-$img" "$version")"
+        digest="$(kind_image_digest "$ref")" \
+            || die "candidate image curie-$img:$version has no kind manifest digest; image identity cannot be verified"
+        ids="$(kubectl_ns get pods -l "app.kubernetes.io/component=$img" -o json 2>/dev/null \
+            | python3 -c '
+import json, sys
+try:
+    doc = json.load(sys.stdin)
+except Exception:
+    raise SystemExit("serving pod list unreadable")
+def left_terminal(item):
+    status = item.get("status") or {}
+    meta = item.get("metadata") or {}
+    if status.get("phase") not in ("Succeeded", "Failed"):
+        return False
+    return meta.get("deletionTimestamp") is None
+ids = [st.get("imageID") or "" for item in doc.get("items") or []
+       if not left_terminal(item)
+       for st in (item.get("status") or {}).get("containerStatuses") or []]
+if not ids:
+    raise SystemExit(0)
+print("\n".join(ids))
+')" || die "serving $img pods could not be read for image identity"
+        [[ -n "$ids" ]] || die "no serving $img pods found for image identity"
+        while IFS= read -r got; do
+            got="${got#docker-pullable://}"
+            [[ "$got" == *"@${digest}" ]] && continue
+            log "serving $img pod imageID '$got' does not carry candidate digest ${digest} ($ref)"
+            bad=1
+        done <<<"$ids"
+    done
+    (( bad == 0 )) || die "serving api/worker pods do not run the candidate image identity for $version"
+    log "serving api/worker pods run the candidate image identity for $version"
+}
+
+# The crash retry's receipt (#5895): the upgrade must report image identity
+# convergence AND the serving pods must carry the candidate digests.
+migration_crash_retry_receipt() {
+    local version="$1" got
+    got="$(json_field "$EVIDENCE_DIR/last-upgrade.json" "convergence.images")"
+    [[ "$got" == "true" ]] \
+        || die "migration-crash retry reported convergence.images '$got'; refusing an unverified image identity"
+    assert_serving_candidate_identity "$version"
 }
 
 run_migration_crash() {
@@ -2359,22 +3495,8 @@ run_migration_crash() {
         cluster_upgrade "0.10.0" "$CHART_0100" --forward-only
     ) >"$EVIDENCE_DIR/migration-crash-upgrade.log" 2>&1 &
     pid=$!
-    local deadline=$((SECONDS + 240)) seen=0
-    while (( SECONDS < deadline )); do
-        if schema_migrate_busy; then
-            seen=1
-            kubectl_ns get jobs,pods -l "app.kubernetes.io/component=schema-migrate" \
-                -o wide >"$EVIDENCE_DIR/migration-crash-observed.txt" 2>&1 || true
-            log "observed schema-migrate Job/pod; deleting it once"
-            interrupt_schema_migrate
-            break
-        fi
-        if ! kill -0 "$pid" 2>/dev/null; then
-            break
-        fi
-        sleep 0.2
-    done
-    if (( seen != 1 )); then
+    if ! migration_crash_interrupt_once "$pid"; then
+        capture_hook_startup_evidence
         kubectl_ns get jobs,pods -o wide >"$EVIDENCE_DIR/migration-crash-timeout.txt" 2>&1 || true
         die "schema-migrate Job was not observed running; refusing a no-op retry as crash proof"
     fi
@@ -2410,6 +3532,7 @@ run_migration_crash() {
     [[ "$status" -eq 0 ]] || die "migration-crash retry exited $status"
     assert_upgrade_status "succeeded"
     wait_rollout
+    migration_crash_retry_receipt "0.10.0"
     assert_sentinel
     assert_review_feedback_table
     assert_alembic "$TARGET_HEAD"
