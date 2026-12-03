@@ -1936,7 +1936,7 @@ The config is a JSON object. A live config uses these fields.
 | Field | Contents |
 |---|---|
 | `mode` | `live` for the dedicated fixture. |
-| `fixture` | Repository path and numeric ID, target `ref` and `head_sha`, `wrapper_workflow_id`, `child_workflow_id`, exact `cron`, `wrapper_run_id`, expected `job`, and original Vitest `assertion` name. |
+| `fixture` | Path and numeric ID of a public repository owned by the fixture administrator's user account, target `ref` and `head_sha`, `wrapper_workflow_id`, `child_workflow_id`, exact `cron`, `wrapper_run_id`, expected `job`, and original Vitest `assertion` name. |
 | `github` | `app_dir` as accepted by the factory harness, engineer `engineer_token_ref` file and numeric `engineer_id`, and the fixture owner's authenticated `admin_login`. |
 | `install` | Explicit Kubernetes `context`, unused test `namespace`, unique `priority_classes` for platform and sandbox in that order, `docker_context`, `builder`, unused loopback `registry_port`, and candidate `curie` executable. |
 | `ledger` | Path to the existing private session reservation database. |
@@ -1958,3 +1958,6 @@ candidate with release-owned PriorityClasses and verifies its running image dige
 revision labels. Cleanup verifies the PriorityClasses are absent. Downstream
 product cases report pending until their paths exist. A pending verification
 or an unverified cleanup exits nonzero.
+
+The output relay charges the full request reservation when usage is missing,
+including when the upstream returns an error without usage.

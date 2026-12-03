@@ -15,7 +15,6 @@ from typing import Any
 from urllib.parse import quote
 
 import factory_e2e as fe
-import proactive_ci_observation as observation
 from proactive_ci_observation import FixtureTarget, Unverified, read_object, write_observation
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -26,6 +25,15 @@ _REGISTRY_OWNER = "curie.dev/candidate-observation"
 
 class Candidate(fe.Preflight):
     docker_context: str
+
+    def delete_namespaces(self) -> dict[str, Any]:
+        crds = json.loads(self.kubectl("get", "crd", "-l", fe.OWNER_LABEL, "-o", "json"))
+        self.created_crds = [
+            row["metadata"]["name"]
+            for row in crds["items"]
+            if (row["metadata"].get("annotations") or {}).get(fe.RUN_ANNOTATION) == self.run_id
+        ]
+        return super().delete_namespaces()
 
     def _buildx(self, argv: list[str], name: str) -> None:
         argv = [
@@ -257,6 +265,14 @@ def _observe(
     candidate: Candidate,
     target: FixtureTarget,
 ) -> tuple[dict[str, Any], list[str]]:
+    source = subprocess.check_output(
+        [
+            "git", "show", f"{candidate.candidate}:tools/factory-e2e/proactive_ci_observation.py",
+        ],
+        cwd=ROOT,
+        text=True,
+        stderr=subprocess.DEVNULL,
+    )
     command = [
         "kubectl",
         "--context",
@@ -271,7 +287,7 @@ def _observe(
         "--",
         "python",
         "-c",
-        Path(observation.__file__).read_text(),
+        source,
     ]
     completed = subprocess.run(
         command,
@@ -308,7 +324,6 @@ def live_smoke(
         "registry": registry,
         "context": candidate.config.kube_context,
         "priority_classes": priorities,
-        "crds": [],
     }
     prior = read_object(journal_path) if journal_path.exists() else {}
     if prior and prior.get("cleanup_verified") is not True:
@@ -366,8 +381,6 @@ def live_smoke(
             lambda: _delete_priorities(candidate, priorities),
         )
         candidate.create_namespace()
-        journal["install_started"] = True
-        write_observation(journal_path, journal)
         candidate.install(egress_cidrs=(), extra_values=_priority_values)
         result, command = _observe(candidate, target)
         report = {
@@ -399,8 +412,6 @@ def live_smoke(
                 journal_path.exists()
                 and read_object(journal_path).get("run_id") == candidate.run_id
             ):
-                journal["crds"] = candidate.created_crds
-                journal["install_recorded"] = True
                 journal["cleanup_verified"] = all(step["ok"] for step in cleanup)
                 write_observation(journal_path, journal)
             shutil.rmtree(candidate.workdir)
@@ -422,7 +433,7 @@ def _admin(method: str, path: str) -> Any:
     return json.loads(completed.stdout) if completed.stdout else None
 
 
-def clean_fixture(config: dict[str, Any], sha: str, evidence: Path) -> dict[str, Any]:
+def _restore_fixture(config: dict[str, Any]) -> None:
     manifest = read_object(Path(config["fixture_cleanup_manifest"]))
     fixture = config["fixture"]
     path = fixture["repository"]
@@ -458,18 +469,25 @@ def clean_fixture(config: dict[str, Any], sha: str, evidence: Path) -> dict[str,
     if _admin("GET", variable) is not None:
         raise Unverified("fixture_window_restore_unverified")
     for workflow in (fixture["wrapper_workflow_id"], fixture["child_workflow_id"]):
-        listing = _admin("GET", f"{repo}/actions/workflows/{int(workflow)}/runs?per_page=100")
-        runs = listing.get("workflow_runs") if isinstance(listing, dict) else None
-        if not isinstance(runs, list) or listing.get("total_count") != len(runs):
-            raise Unverified("fixture_runs_unresolved")
-        if any(row.get("status") != "completed" for row in runs):
-            raise Unverified("fixture_runs_pending")
+        for state in ("requested", "waiting", "pending", "queued", "in_progress"):
+            listing = _admin(
+                "GET", f"{repo}/actions/workflows/{int(workflow)}/runs?status={state}&per_page=1"
+            )
+            count = listing.get("total_count") if isinstance(listing, dict) else None
+            if type(count) is not int or count < 0:
+                raise Unverified("fixture_runs_unresolved")
+            if count:
+                raise Unverified("fixture_runs_pending")
+            if listing.get("workflow_runs") != []:
+                raise Unverified("fixture_runs_unresolved")
     branch = quote(manifest["default_branch"], safe="")
     branch_head = _admin("GET", f"{repo}/git/ref/heads/{branch}")
     if not branch_head or branch_head.get("object", {}).get("sha") != manifest["seed_head"]:
         raise Unverified("fixture_baseline_head_changed")
 
-    candidate = _candidate(config, FixtureTarget(**fixture), sha, evidence)
+
+def _clean_candidate(config: dict[str, Any], sha: str, evidence: Path) -> None:
+    candidate = _candidate(config, FixtureTarget(**config["fixture"]), sha, evidence)
     journal_path = evidence / "candidate-resources.json"
     try:
         if journal_path.exists():
@@ -482,20 +500,24 @@ def clean_fixture(config: dict[str, Any], sha: str, evidence: Path) -> dict[str,
             ):
                 raise Unverified("candidate_cleanup_target_mismatch")
             candidate.run_id = journal["run_id"]
-            if not journal.get("cleanup_verified"):
-                candidate.created_crds = journal["crds"]
-                try:
-                    candidate.delete_namespaces()
-                finally:
-                    _delete_priorities(candidate, journal["priority_classes"])
-            else:
-                _delete_priorities(candidate, journal["priority_classes"])
-            for reference in journal.get("image_refs", ()):
+            references = journal.get("image_refs", [])
+            for reference in references:
                 if not reference.startswith(f"localhost:{config['install']['registry_port']}/"):
                     raise Unverified("candidate_image_ownership_unverified")
-                _remove_image(config, reference)
-            _delete_registry(config, journal["registry"], candidate.run_id)
-            if journal.get("install_started") and not journal.get("install_recorded"):
+            candidate.teardown.push(
+                "registry", lambda: _delete_registry(config, journal["registry"], candidate.run_id)
+            )
+            for reference in references:
+                candidate.teardown.push(
+                    "candidate image", lambda ref=reference: _remove_image(config, ref)
+                )
+            candidate.teardown.push(
+                "priority classes",
+                lambda: _delete_priorities(candidate, journal["priority_classes"]),
+            )
+            if not journal.get("cleanup_verified"):
+                candidate.teardown.push("delete namespaces", candidate.delete_namespaces)
+            if not all(step["ok"] for step in candidate.teardown.run()):
                 raise Unverified("candidate_cluster_cleanup_unverified")
         if _priority_objects(candidate, _priority_names(config)):
             raise Unverified("candidate_priority_classes_remain")
@@ -514,6 +536,13 @@ def clean_fixture(config: dict[str, Any], sha: str, evidence: Path) -> dict[str,
     if journal_path.exists():
         journal["cleanup_verified"] = True
         write_observation(journal_path, journal)
+
+
+def clean_fixture(config: dict[str, Any], sha: str, evidence: Path) -> dict[str, Any]:
+    try:
+        _restore_fixture(config)
+    finally:
+        _clean_candidate(config, sha, evidence)
     return {
         "status": "pass",
         "actor_role": "fixture_administrator",

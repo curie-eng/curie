@@ -18,7 +18,7 @@ jobs:
       EVENT: ${{ github.event_name }}
       CRON: ${{ github.event.schedule }}
       WINDOW_END: ${{ vars.SCHEDULE_UNTIL }}
-      TARGET: ${{ github.event.repository.default_branch }}
+      TARGET: ${{ github.event_name == 'schedule' && github.ref_name || github.event.repository.default_branch }}
       WRAPPER_ID: ${{ github.run_id }}
       WRAPPER_ATTEMPT: ${{ github.run_attempt }}
       REPOSITORY_ID: ${{ github.repository_id }}

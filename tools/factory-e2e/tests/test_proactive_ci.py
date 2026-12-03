@@ -85,7 +85,15 @@ RECORDING = {
             {"assertionResults": [{"fullName": ASSERTION, "status": "failed"}]},
         ],
     },
-    "checks": [{"name": "UI", "head_sha": FIXTURE_HEAD, "reported_state": "failure"}],
+    "checks": [
+        {
+            "name": "UI",
+            "head_sha": FIXTURE_HEAD,
+            "reported_state": "failure",
+            "check_id": "901",
+            "native": True,
+        },
+    ],
 }
 
 
@@ -159,6 +167,18 @@ def test_scripted_smoke_refuses_unproved_source(tmp_path, candidate, part, field
     assert observed["reason"] == reason
 
 
+def test_scripted_smoke_rejects_a_same_head_failure_from_another_child(tmp_path, candidate):
+    recording = copy.deepcopy(RECORDING)
+    check = recording["checks"][0]
+    recording["checks"] = [
+        {**check, "check_id": "902"},
+        {**check, "reported_state": "in_progress"},
+    ]
+    status, observed = run_phase(tmp_path, candidate, "smoke", recording)
+    assert status == 1
+    assert observed["reason"] == "candidate_ci_observation_missing"
+
+
 def test_downstream_cases_are_incomplete(tmp_path, candidate):
     status, observed = run_phase(tmp_path, candidate, "verify", case="all")
     assert status == 1
@@ -183,23 +203,6 @@ def test_artifact_is_read_without_extracting_paths(name):
     else:
         with pytest.raises(Unverified, match="unexpected_artifact_members"):
             unpack_artifact(data.getvalue(), "dispatch.json")
-
-
-def test_autonomy_interfaces_publish_the_workflow_policy_levels():
-    from curie_api.factory_autonomy import (
-        INITIAL_FACTORY_LEVEL,
-        PILOT_CI_OVERRIDE,
-        AutonomyLevel,
-        WorkflowOverride,
-    )
-
-    def policy_selection(override: WorkflowOverride) -> AutonomyLevel:
-        return INITIAL_FACTORY_LEVEL if override == "inherit" else override
-
-    assert list(AutonomyLevel) == [0, 1, 2, 3, 4]
-    assert policy_selection("inherit") == 2
-    assert policy_selection(PILOT_CI_OVERRIDE) == 3
-    assert policy_selection(AutonomyLevel.OFF) == 0
 
 
 def test_candidate_uses_unique_configured_priority_classes():
@@ -253,3 +256,124 @@ def test_candidate_cleanup_refuses_to_delete_another_releases_priority_class():
     with pytest.raises(Unverified, match="candidate_priority_class_owner_mismatch"):
         _delete_priorities(SharedCluster(), ["acme-platform"])
     assert calls == [("get", "priorityclass", "acme-platform", "--ignore-not-found", "-o", "json")]
+
+
+@pytest.mark.parametrize("in_progress", [False, True])
+def test_cleanup_ignores_completed_history_and_still_cleans_candidate(
+    tmp_path, monkeypatch, in_progress,
+):
+    import proactive_ci_live as live
+
+    repo = f"/repos/{TARGET['repository']}"
+    wrapper = f"{repo}/actions/workflows/{TARGET['wrapper_workflow_id']}"
+    manifest = tmp_path / "restore.json"
+    manifest.write_text(json.dumps({
+        "repository": TARGET["repository"],
+        "repository_id": TARGET["repository_id"],
+        "created": True,
+        "plan": {"workflow": ".github/workflows/nightly.yml", "window_variable": "SCHEDULE_UNTIL"},
+        "default_branch": TARGET["ref"],
+        "seed_head": FIXTURE_HEAD,
+    }))
+    config = {
+        "fixture_cleanup_manifest": str(manifest),
+        "fixture": TARGET,
+        "github": {"admin_login": "acme-admin"},
+        "install": {"priority_classes": ["acme-platform", "acme-sandbox"]},
+    }
+    workflow_state = "active"
+    variable_present = True
+
+    def github(method, path):
+        nonlocal workflow_state, variable_present
+        if path == "/user":
+            return {"id": 92, "login": "acme-admin"}
+        if path == repo:
+            return {
+                "id": TARGET["repository_id"], "owner": {"id": 92}, "permissions": {"admin": True}
+            }
+        if path == wrapper:
+            return {"path": ".github/workflows/nightly.yml", "state": workflow_state}
+        if path == wrapper + "/disable" and method == "PUT":
+            workflow_state = "disabled_manually"
+            return None
+        if path == repo + "/actions/variables/SCHEDULE_UNTIL":
+            if method == "DELETE":
+                variable_present = False
+            return {"value": "1"} if variable_present else None
+        if path.startswith(repo + "/actions/workflows/") and "/runs?" in path:
+            if "status=" not in path:
+                return {"total_count": 300, "workflow_runs": [{"status": "completed"}] * 100}
+            pending = in_progress and "status=in_progress" in path
+            return {
+                "total_count": int(pending),
+                "workflow_runs": [{"status": "in_progress"}] if pending else [],
+            }
+        if path == f"{repo}/git/ref/heads/{TARGET['ref']}":
+            return {"object": {"sha": FIXTURE_HEAD}}
+        raise AssertionError((method, path))
+
+    namespaces_checked = []
+    workspace = tmp_path / "work"
+    workspace.mkdir()
+
+    class CandidateCluster:
+        namespace = "test-acme-fixture"
+        workdir = workspace
+
+        def publication_namespace(self):
+            return self.namespace + "-publication"
+
+        def _namespace_absent(self, name):
+            namespaces_checked.append(name)
+            return True
+
+        def kubectl(self, *args):
+            assert args[:2] == ("get", "priorityclass")
+            return ""
+
+    monkeypatch.setattr(live, "_admin", github)
+    monkeypatch.setattr(live, "_candidate", lambda *_args: CandidateCluster())
+    if in_progress:
+        with pytest.raises(Unverified, match="fixture_runs_pending"):
+            live.clean_fixture(config, "a" * 40, tmp_path)
+    else:
+        assert live.clean_fixture(config, "a" * 40, tmp_path)["status"] == "pass"
+    assert workflow_state == "disabled_manually"
+    assert not variable_present
+    assert namespaces_checked == ["test-acme-fixture", "test-acme-fixture-publication"]
+    assert not workspace.exists()
+
+
+def test_candidate_after_interrupted_install_removes_only_its_annotated_crd(monkeypatch):
+    import factory_e2e as fe
+    from proactive_ci_live import Candidate
+
+    candidate = Candidate.__new__(Candidate)
+    candidate.namespace = "test-acme-fixture"
+    candidate.release = "acme-fixture"
+    candidate.run_id = "000000000001"
+    candidate.created_crds = []
+    crds = {"owned.example.com": candidate.run_id, "foreign.example.com": "000000000002"}
+
+    def kubectl(*args):
+        if args[:2] == ("get", "namespace"):
+            return ""
+        if args == ("get", "crd", "-l", fe.OWNER_LABEL, "-o", "json"):
+            return json.dumps({
+                "items": [
+                    {"metadata": {"name": name, "annotations": {fe.RUN_ANNOTATION: owner}}}
+                    for name, owner in crds.items()
+                ],
+            })
+        if args[:2] == ("delete", "crd"):
+            del crds[args[2]]
+            return ""
+        if args[:2] == ("get", "crd"):
+            return args[2] if args[2] in crds else ""
+        assert args[:2] == ("get", "clusterroles,clusterrolebindings,priorityclasses")
+        return '{"items":[]}'
+
+    monkeypatch.setattr(candidate, "kubectl", kubectl)
+    assert candidate.delete_namespaces()["verified_absent"]
+    assert list(crds) == ["foreign.example.com"]

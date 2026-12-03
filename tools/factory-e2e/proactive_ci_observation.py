@@ -185,6 +185,7 @@ def judge_fixture(
         or job.get("conclusion") != "failure"
     ):
         raise Unverified("required_job_identity_mismatch")
+    job_id = positive_id(job.get("id"))
     steps = {
         row.get("name"): row.get("conclusion")
         for row in job.get("steps", [])
@@ -209,6 +210,8 @@ def judge_fixture(
     if not any(
         check.get("head_sha") == target.head_sha
         and check.get("name") == target.job
+        and check.get("native") is True
+        and check.get("check_id") == str(job_id)
         and check.get("reported_state") == "failure"
         for check in checks
     ):
@@ -223,7 +226,7 @@ def judge_fixture(
         "fixture_head_sha": target.head_sha,
         "child_id": child_id,
         "child_attempt": child_attempt,
-        "job_id": positive_id(job.get("id")),
+        "job_id": job_id,
         "assertion": target.assertion,
         "original_assertion": "failed",
     }
