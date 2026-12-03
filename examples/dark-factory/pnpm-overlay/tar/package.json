@@ -4,6 +4,6 @@
   "private": true,
   "description": "Patched copy swapped into pnpm 9.15.9 node-gyp tree by examples/dark-factory/runner.Dockerfile",
   "dependencies": {
-    "tar": "7.5.24"
+    "tar": "8.0.2"
   }
 }
