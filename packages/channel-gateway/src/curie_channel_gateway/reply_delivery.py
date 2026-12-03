@@ -148,6 +148,8 @@ class ReplyDeliveryStore:
                 CREATE TABLE IF NOT EXISTS gateway_reply_nonces (
                     nonce TEXT PRIMARY KEY, expires_at INTEGER NOT NULL
                 );
+                CREATE INDEX IF NOT EXISTS idx_gateway_reply_nonces_expires_at
+                    ON gateway_reply_nonces (expires_at);
                 CREATE TABLE IF NOT EXISTS gateway_reply_deliveries (
                     request_key TEXT PRIMARY KEY, content_hash TEXT NOT NULL,
                     status INTEGER, body BLOB, unreachable INTEGER NOT NULL DEFAULT 0

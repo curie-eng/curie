@@ -9,12 +9,13 @@ import sys
 from collections.abc import Mapping
 from copy import copy
 from datetime import UTC, datetime
+from functools import lru_cache
 from typing import IO, Any
 
 from opentelemetry import trace
 from opentelemetry.sdk._logs import LoggerProvider, LoggingHandler
 
-from .redact import RedactingLogFilter, redact_text
+from .redact import RedactingLogFilter, held_secrets_version, redact_text
 
 _MAX_OTLP_BODY_LENGTH = 4096
 _MAX_OTLP_ATTRIBUTE_LENGTH = 256
@@ -23,10 +24,17 @@ _STANDARD_RECORD_KEYS = frozenset(
     logging.LogRecord("", logging.INFO, "", 0, "", (), None).__dict__
 )
 _SAFE_EXTRA_KEYS = frozenset({"exception.type"})
+_EXCEPTION_FORMATTER = logging.Formatter()
 
 
 def _bounded(text: str, limit: int) -> str:
     return text if len(text) <= limit else f"{text[:limit]}[TRUNCATED]"
+
+
+@lru_cache(maxsize=512)
+def _redacted_otlp_pathname(pathname: str, held_version: int) -> str:
+    del held_version
+    return _bounded(redact_text(pathname), _MAX_OTLP_PATH_LENGTH)
 
 
 class _JsonFormatter(logging.Formatter):
@@ -36,17 +44,41 @@ class _JsonFormatter(logging.Formatter):
 
     def format(self, record: logging.LogRecord) -> str:
         span_context = trace.get_current_span().get_span_context()
+        version = held_secrets_version()
+        raw_state = getattr(record, "_curie_redacted", None)
+        state = (
+            raw_state
+            if isinstance(raw_state, tuple) and len(raw_state) == 6 and raw_state[0] == version
+            else None
+        )
+        if (
+            state is not None
+            and state[1] is record.msg
+            and state[2] is record.args
+            and isinstance(state[3], str)
+        ):
+            message = state[3]
+        else:
+            message = redact_text(record.getMessage())
         payload: dict[str, Any] = {
             "timestamp": datetime.fromtimestamp(record.created, UTC).isoformat(),
             "service.name": self._service_name,
             "severity": record.levelname,
             "logger": record.name,
-            "message": redact_text(record.getMessage()),
+            "message": message,
             "trace_id": f"{span_context.trace_id:032x}" if span_context.is_valid else None,
             "span_id": f"{span_context.span_id:016x}" if span_context.is_valid else None,
         }
         if record.exc_info is not None:
-            payload["exception"] = redact_text(self.formatException(record.exc_info))
+            if (
+                state is not None
+                and state[4] is record.exc_info
+                and isinstance(state[5], str)
+                and record.exc_text is state[5]
+            ):
+                payload["exception"] = state[5]
+            else:
+                payload["exception"] = redact_text(self.formatException(record.exc_info))
             exception_type = record.exc_info[0]
             if exception_type is not None:
                 # The same class-name token the OTLP path exports, so a stderr
@@ -67,6 +99,8 @@ def _otlp_body(record: logging.LogRecord) -> str:
 
     template = str(record.msg)
     args = record.args
+    if args == () or args == {}:
+        return _bounded(redact_text(template), _MAX_OTLP_BODY_LENGTH)
     positional = args if isinstance(args, tuple) else (args,)
     index = 0
 
@@ -99,8 +133,8 @@ def _otlp_safe_record(record: logging.LogRecord) -> logging.LogRecord:
     safe_record = copy(record)
     safe_record.msg = _otlp_body(record)
     safe_record.args = ()
-    safe_record.pathname = _bounded(
-        redact_text(record.pathname), _MAX_OTLP_PATH_LENGTH
+    safe_record.pathname = _redacted_otlp_pathname(
+        record.pathname, held_secrets_version()
     )
     exception_type = record.exc_info[0] if record.exc_info is not None else None
     safe_record.exc_info = None
@@ -148,7 +182,7 @@ def _redacted_diagnostic_record(record: logging.LogRecord) -> logging.LogRecord:
     safe_record.msg = redact_text(record.getMessage())
     safe_record.args = ()
     if record.exc_info is not None:
-        traceback = logging.Formatter().formatException(record.exc_info)
+        traceback = _EXCEPTION_FORMATTER.formatException(record.exc_info)
         safe_record.exc_text = redact_text(traceback)
         safe_record.exc_info = None
     elif record.exc_text is not None:
@@ -181,24 +215,27 @@ class _RedactingRootHandlerProxy(logging.Handler):
         # Test runners and embedders replace root capture handlers between
         # lifecycles. Resolving them here avoids retaining a closed or stale
         # handler and emitting the same record through multiple generations.
+        # Collect eligible non-Curie delegates first so production emits with no
+        # external root capture handlers skip cloning and redacting altogether.
+        owner_handlers = self._owner.handlers
+        delegates = [
+            delegate
+            for delegate in tuple(logging.getLogger().handlers)
+            if delegate is not self
+            and not getattr(delegate, "_curie_dynamic_propagation", False)
+            and getattr(delegate, "_curie_json_service", None) is None
+            and not getattr(delegate, "_curie_otel_handler", False)
+            and delegate not in owner_handlers
+            and record.levelno >= delegate.level
+        ]
+        if not delegates:
+            return
         safe_record = _redacted_diagnostic_record(record)
-        for delegate in tuple(logging.getLogger().handlers):
-            if delegate is self or getattr(delegate, "_curie_dynamic_propagation", False):
-                continue
-            # The library backstop is a root handler. Copying a service record
-            # onto the Curie JSON or OTEL handler would emit the same line twice.
-            # Unmarked root handlers, including pytest capture, still get a copy.
-            if getattr(delegate, "_curie_json_service", None) is not None or getattr(
-                delegate, "_curie_otel_handler", False
-            ):
-                continue
-            # pytest and embedders may temporarily attach the same capture
-            # handler to the named logger and root. Logger.callHandlers already
-            # invoked the direct copy, so mirroring it again would duplicate.
-            if delegate in self._owner.handlers:
-                continue
-            if safe_record.levelno >= delegate.level:
-                delegate.handle(copy(safe_record))
+        if len(delegates) == 1:
+            delegates[0].handle(safe_record)
+            return
+        for delegate in delegates:
+            delegate.handle(copy(safe_record))
 
 
 def configure_service_logging(

@@ -1,12 +1,19 @@
 """Environment configuration for the Discord adapter."""
 
 import json
+import time
 from pathlib import Path
 
-from pydantic import Field, TypeAdapter
+from pydantic import Field, PrivateAttr, TypeAdapter
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from .ingress import DiscordBinding
+
+_BINDINGS_ADAPTER: TypeAdapter[list[DiscordBinding]] = TypeAdapter(list[DiscordBinding])
+# Guard against coarse filesystem mtime granularity (for example 4ms Linux ticks)
+# so an in-place rewrite with the same byte length within the same tick is never
+# served from cache.
+_STAT_CACHE_SETTLE_NS = 50_000_000
 
 
 class DiscordConfig(BaseSettings):
@@ -40,6 +47,9 @@ class DiscordConfig(BaseSettings):
         validation_alias="CURIE_DISCORD_PLACEHOLDER_TEXT",
     )
 
+    _bindings_cache_key: tuple[Path, int, int, int] | None = PrivateAttr(default=None)
+    _bindings_cache_value: tuple[DiscordBinding, ...] = PrivateAttr(default=())
+
     def load_bindings(self) -> list[DiscordBinding]:
         """Read the mounted binding map on every ingress selection.
 
@@ -49,5 +59,17 @@ class DiscordConfig(BaseSettings):
 
         if self.bindings_path is None:
             return list(self.bindings)
+        stat = self.bindings_path.stat()
+        cache_key = (self.bindings_path, stat.st_ino, stat.st_mtime_ns, stat.st_size)
+        settled = time.time_ns() - stat.st_mtime_ns >= _STAT_CACHE_SETTLE_NS
+        if settled and self._bindings_cache_key == cache_key:
+            return list(self._bindings_cache_value)
         raw = json.loads(self.bindings_path.read_text())
-        return TypeAdapter(list[DiscordBinding]).validate_python(raw)
+        parsed = _BINDINGS_ADAPTER.validate_python(raw)
+        if settled:
+            self._bindings_cache_key = cache_key
+            self._bindings_cache_value = tuple(parsed)
+        else:
+            self._bindings_cache_key = None
+            self._bindings_cache_value = ()
+        return parsed

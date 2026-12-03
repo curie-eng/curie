@@ -92,8 +92,10 @@ class DiscordAdapter(discord.Client):
             require_mention = False
             thread = channel
         else:
+            if self.user not in message.mentions:
+                return
             binding = self._binding_for_parent(str(channel.id))
-            if binding is None or self.user not in message.mentions:
+            if binding is None:
                 return
             require_mention = True
             thread = None
@@ -231,7 +233,7 @@ class DiscordAdapter(discord.Client):
 
     async def edit_message(self, channel_id: str, message_id: str, text: str) -> None:
         channel = await self._channel(channel_id)
-        message = await channel.fetch_message(int(message_id))
+        message = channel.get_partial_message(int(message_id))
         await message.edit(content=text, allowed_mentions=discord.AllowedMentions.none())
 
     async def post_message(self, channel_id: str, text: str) -> str:
@@ -241,7 +243,7 @@ class DiscordAdapter(discord.Client):
 
     async def delete_message(self, channel_id: str, message_id: str) -> None:
         channel = await self._channel(channel_id)
-        message = await channel.fetch_message(int(message_id))
+        message = channel.get_partial_message(int(message_id))
         await message.delete()
 
 

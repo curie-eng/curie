@@ -91,6 +91,9 @@ class RequestReplayStore:
         self._db.execute("""CREATE TABLE IF NOT EXISTS requests (
             caller TEXT NOT NULL, nonce TEXT NOT NULL, expires_at INTEGER NOT NULL,
             PRIMARY KEY (caller, nonce))""")
+        self._db.execute(
+            "CREATE INDEX IF NOT EXISTS idx_requests_expires_at ON requests (expires_at)"
+        )
 
     def close(self) -> None:
         self._db.close()
