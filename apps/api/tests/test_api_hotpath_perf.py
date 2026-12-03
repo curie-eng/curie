@@ -393,7 +393,7 @@ def test_route_template_index_matches_linear_scan_for_every_api_route() -> None:
 
     # Dynamically added routes trigger index refresh.
     @app.get("/dynamic-test-route")
-    async def _dynamic() -> dict[str, str]:
+    def _dynamic() -> dict[str, str]:
         return {"ok": "yes"}
 
     dyn_scope: dict[str, Any] = {"type": "http", "method": "GET", "path": "/dynamic-test-route"}
