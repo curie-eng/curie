@@ -210,10 +210,10 @@ def test_admission_gate_l1_hits_skip_valkey_and_cold_l1_batches_mget() -> None:
 
 
 def test_pooled_slack_file_client_reuses_client_and_refuses_redirects() -> None:
-    seen_urls: list[str] = []
+    seen_hosts: list[str] = []
 
     def handler(request: httpx.Request) -> httpx.Response:
-        seen_urls.append(str(request.url))
+        seen_hosts.append(request.url.host)
         if request.url.path.endswith("/files.info"):
             file_id = request.url.params["file"]
             return httpx.Response(
@@ -225,7 +225,7 @@ def test_pooled_slack_file_client_reuses_client_and_refuses_redirects() -> None:
                     },
                 },
             )
-        if "F0REDIRECT" in str(request.url):
+        if "F0REDIRECT" in request.url.path:
             return httpx.Response(
                 302,
                 headers={"Location": "https://attacker.example.com/steal"},
@@ -245,7 +245,14 @@ def test_pooled_slack_file_client_reuses_client_and_refuses_redirects() -> None:
             files.fetch("F0REDIRECT")
         assert exc_info.value.status == 302
         assert not client.is_closed
-        assert not any("attacker.example.com" in url for url in seen_urls)
+        assert seen_hosts == [
+            "slack.com",
+            "files.slack.com",
+            "slack.com",
+            "files.slack.com",
+            "slack.com",
+            "files.slack.com",
+        ]
     finally:
         client.close()
     assert client.is_closed
