@@ -24,7 +24,7 @@ RUN set -eu; \
       cargo build --locked --release --target "$t"; \
     cp "target/$t/release/curie-docker-authz" /curie-docker-authz
 
-FROM docker:29.9.0-dind@sha256:0b6d18a4a222e71c88be6034926b4f6cde2fc33c2218643d03ccfddc65995470
+FROM docker:29.9.3-dind@sha256:7bf70dcb85c822e3fa6f2d332143e474b99147b9d7b39102b0cfe8b04a7dd61b
 COPY --from=build /curie-docker-authz /usr/local/bin/curie-docker-authz
 COPY daemon.json /etc/docker/daemon.json
 COPY --chmod=0755 entrypoint.sh /usr/local/bin/curie-docker-daemon-entrypoint

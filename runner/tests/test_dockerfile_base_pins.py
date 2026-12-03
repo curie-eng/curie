@@ -71,7 +71,7 @@ def test_pin_parser_accepts_version_plus_digest() -> None:
     assert (
         _pin_error(
             "python:3.13.15-slim@sha256:"
-            "9d2e5553305c7c7b0097999bb17187c69b921ccd6bc9d40e4bb5ebe652c00285"
+            "168d3a5d10f2152f8e8d77b6843ac82c22a846cfefeef7afdf9aa630404e82a7"
         )
         is None
     )
@@ -86,7 +86,7 @@ def test_pin_parser_rejects_version_without_digest() -> None:
 
 
 def test_pin_parser_rejects_digest_on_floating_minor() -> None:
-    digest = "sha256:9d2e5553305c7c7b0097999bb17187c69b921ccd6bc9d40e4bb5ebe652c00285"
+    digest = "sha256:168d3a5d10f2152f8e8d77b6843ac82c22a846cfefeef7afdf9aa630404e82a7"
     assert _pin_error(f"python:3.13-slim@{digest}") == "tag is not a full x.y.z version"
 
 

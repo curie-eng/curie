@@ -195,6 +195,7 @@ tools/identity-e2e/tests/test_answer_authority_scenario.py
 tools/identity-e2e/tests/test_approver_dm_scenario.py
 tools/identity-e2e/tests/test_approver_ticket_scenario.py
 tools/identity-e2e/tests/test_connector_hardening_acceptance.py
+tools/identity-e2e/tests/test_connector_workload.py
 tools/identity-e2e/tests/test_evidence_privacy.py
 tools/identity-e2e/tests/test_evidence_privacy_emission.py
 tools/identity-e2e/tests/test_grant_attestation_checks.py
