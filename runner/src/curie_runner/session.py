@@ -1798,15 +1798,18 @@ class SessionRunner:
                             return
                         self._turn_ready = True
                         async for line in self._drive_turn(event, state, tracker, gen):
-                            frame = parse_ndjson_line(line)
-                            if isinstance(frame, SideEffectFlag):
-                                self._side_effect_emitted = True
-                            if isinstance(frame, Final):
-                                # The terminal decision is authoritative once the
-                                # Final reaches the consumer, even if it closes
-                                # without requesting the generator's next item.
-                                metric_outcome = self._metric_outcome(tracker)
-                                terminal_for_log = True
+                            # Only side_effect_flag and final frames update runner
+                            # state here; text_delta/tool_note/error skip re-parsing.
+                            if '"type":"side_effect_flag"' in line or '"type":"final"' in line:
+                                frame = parse_ndjson_line(line)
+                                if isinstance(frame, SideEffectFlag):
+                                    self._side_effect_emitted = True
+                                elif isinstance(frame, Final):
+                                    # The terminal decision is authoritative once the
+                                    # Final reaches the consumer, even if it closes
+                                    # without requesting the generator's next item.
+                                    metric_outcome = self._metric_outcome(tracker)
+                                    terminal_for_log = True
                             yield line
                         metric_outcome = self._metric_outcome(tracker)
                     except Exception as exc:  # noqa: BLE001 - the ACI stream must

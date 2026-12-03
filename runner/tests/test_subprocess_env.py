@@ -352,3 +352,71 @@ def test_turn_memory_token_never_reaches_env_hooks_or_bash() -> None:
     assert session.bash_env, "bash never ran"
     assert token not in session.bash_env
     assert token not in "\n".join(f"{k}={v}" for k, v in os.environ.items())
+
+
+def test_subprocess_env_constants_and_helpers_match_canonical_sources() -> None:
+    from curie_runner import sdk_auth, subprocess_env
+    from curie_telemetry.redact import held_secret_literals
+
+    assert subprocess_env._API_KEY_ENV == sdk_auth.API_KEY_ENV
+    assert subprocess_env._AUTH_TOKEN_ENV == sdk_auth.AUTH_TOKEN_ENV
+    assert subprocess_env._OAUTH_TOKEN_ENV == sdk_auth.OAUTH_TOKEN_ENV
+
+    samples = [
+        "",
+        "abc",
+        "acme-token",
+        ">>>>held-secret-value",
+        "sk-ant-PLACEHOLDER-value-12345",
+    ]
+    assert subprocess_env._held_secret_literals(samples) == held_secret_literals(samples)
+
+    # Fast path (no CURIE_* keys beyond CURIE_SHELL_PYTHON) matches full filtering.
+    clean_source = {
+        "PATH": "/usr/bin",
+        "CURIE_SHELL_PYTHON": sys.executable,
+        "ANTHROPIC_API_KEY": "sk-ant-PLACEHOLDER",
+        "OTEL_EXPORTER_OTLP_HEADERS": "authorization=secret",
+        "ACME_COPY": "sk-ant-PLACEHOLDER",
+        "ACME_KEEP": "public-value",
+    }
+    assert subprocess_env.shell_and_hook_env(clean_source) == {
+        "PATH": "/usr/bin",
+        "CURIE_SHELL_PYTHON": sys.executable,
+        "ACME_KEEP": "public-value",
+    }
+
+
+def test_lazy_runner_init_exports_all_and_keeps_lightweight_submodules_isolated() -> None:
+    script = """
+import sys
+import curie_runner.shell_launcher
+import curie_runner.workspace_snapshot
+
+forbidden = ("claude_agent_sdk", "aiohttp", "pydantic", "opentelemetry", "sqlalchemy")
+loaded = [name for name in forbidden if name in sys.modules]
+assert not loaded, f"unexpected heavy imports: {loaded}"
+
+import curie_runner
+
+assert curie_runner.__version__ == "0.0.0"
+assert set(curie_runner.__all__) == set(curie_runner._LAZY_EXPORTS)
+directory = dir(curie_runner)
+for name in curie_runner.__all__:
+    assert name in directory, name
+    assert getattr(curie_runner, name) is not None
+try:
+    getattr(curie_runner, "_nonexistent_curie_runner_symbol")
+except AttributeError:
+    pass
+else:
+    raise AssertionError("expected AttributeError for unknown attribute")
+"""
+    result = subprocess.run(
+        [sys.executable, "-I", "-c", script],
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr

@@ -888,3 +888,68 @@ def test_absent_envelope_and_acknowledgment_digest_rule() -> None:
     ):
         with pytest.raises(ValidationError):
             MemoryRulesAcknowledgmentV1.model_validate({"envelope_version": 1, **ids, **bad})
+
+
+def test_importing_memory_rules_does_not_load_sqlalchemy() -> None:
+    import asyncio
+    import subprocess
+    import sys
+    from uuid import uuid4
+
+    from curie_internal.memory_rules import select_memory_rules, settle_lineage_candidates
+
+    script = """
+import sys
+from curie_internal.memory_rules import selected_from_rules, validate_rule_text
+
+selection = selected_from_rules([(1, validate_rule_text("  use uv run  "))])
+assert selection.count == 1
+assert "sqlalchemy" not in sys.modules
+assert "sqlalchemy.ext.asyncio" not in sys.modules
+"""
+    result = subprocess.run(
+        [sys.executable, "-I", "-c", script],
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+
+    class _FakeResult:
+        def __init__(self, rows: list[Any]) -> None:
+            self._rows = rows
+
+        def all(self) -> list[Any]:
+            return self._rows
+
+        def mappings(self) -> _FakeResult:
+            return self
+
+    class _FakeSession:
+        def __init__(self) -> None:
+            self.statements: list[str] = []
+
+        async def execute(self, statement: Any, params: Any) -> _FakeResult:
+            self.statements.append(str(statement))
+            return _FakeResult([])
+
+    session = _FakeSession()
+    selection = asyncio.run(
+        select_memory_rules(
+            cast(Any, session),
+            agent_id=uuid4(),
+            scope_kind="agent",
+            scope_key=AGENT_SCOPE_KEY,
+        )
+    )
+    assert isinstance(selection, AbsentMemoryRules)
+    settled = asyncio.run(
+        settle_lineage_candidates(
+            cast(Any, session),
+            lineage_id=uuid4(),
+            terminal_state="closed",
+        )
+    )
+    assert settled == 0
+    assert len(session.statements) == 2
