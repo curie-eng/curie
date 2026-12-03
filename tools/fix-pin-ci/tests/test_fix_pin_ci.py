@@ -1769,7 +1769,11 @@ def test_the_fix_pin_job_is_required_and_carries_the_whole_gate() -> None:
         lambda step: "uv run alembic upgrade head" in _string(step, "run"),
         "shared database migration",
     )
-    assert sync_index < probe_index
+    assert probe_index < sync_index < migration_index
+    assert CARGO_NEEDED_GUARD in _pull_request_condition(steps[sync_index]), (
+        "a body with no live selector never reaches the verifier, so it "
+        "must not pay for workspace sync either"
+    )
     assert helm_index < stack_index < migration_index < gate_index
     for index in (stack_index, migration_index):
         assert STACK_NEEDED_GUARD in _pull_request_condition(steps[index]), (

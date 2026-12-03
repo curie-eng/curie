@@ -50,6 +50,7 @@ jobs:
         uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
         with:
           python-version: "3.13"
+          enable-cache: true
       - name: Back off before retrying Install uv
         if: steps.install_uv.outcome == 'failure'
         run: |
@@ -60,6 +61,7 @@ jobs:
         uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
         with:
           python-version: "3.13"
+          enable-cache: true
       - name: Test reconciliation decisions and Kubernetes transport
         run: uv run pytest -q examples/tests/test_adapter_credentials_sync.py examples/tests/test_adapter_credentials_transport.py
 
@@ -243,6 +245,7 @@ jobs:
         uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
         with:
           python-version: "3.13"
+          enable-cache: true
       - name: Back off before retrying Install uv
         if: steps.install_uv.outcome == 'failure'
         run: |
@@ -253,6 +256,7 @@ jobs:
         uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
         with:
           python-version: "3.13"
+          enable-cache: true
       - name: Sync workspace
         run: uv sync
       # The job-level gate above already skips the shards when `changes` did
@@ -381,6 +385,13 @@ jobs:
       # `s` lists every skipped test with its reason, so a suite that silently
       # skipped is visible in the log. It shares the one `-r` token with `R`
       # because pytest keeps only the last `-r` option.
+      - name: Cargo cache (restore-only for CLI-backed pytest tests)
+        if: steps.python-runtime.outputs.pytest == 'true' && steps.python-runtime.outputs.active == 'true'
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: cli
+          shared-key: rust-test
+          save-if: false
       - name: Pytest
         id: pytest
         if: steps.python-runtime.outputs.pytest == 'true' && steps.python-runtime.outputs.active == 'true'
@@ -533,6 +544,7 @@ jobs:
         uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
         with:
           python-version: "3.13"
+          enable-cache: true
       - name: Back off before retrying Install uv
         if: steps.install_uv.outcome == 'failure'
         run: |
@@ -543,6 +555,7 @@ jobs:
         uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
         with:
           python-version: "3.13"
+          enable-cache: true
       - name: Sync workspace
         run: uv sync
       - name: Install Helm
@@ -657,6 +670,7 @@ jobs:
         uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
         with:
           python-version: "3.13"
+          enable-cache: true
       - name: Back off before retrying Install uv
         if: steps.install_uv.outcome == 'failure'
         run: |
@@ -667,6 +681,7 @@ jobs:
         uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
         with:
           python-version: "3.13"
+          enable-cache: true
       - name: Sync workspace
         run: uv sync
       - name: Install Helm
@@ -758,6 +773,7 @@ jobs:
         uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
         with:
           python-version: "3.13"
+          enable-cache: true
       - name: Back off before retrying Install uv
         if: steps.install_uv.outcome == 'failure'
         run: |
@@ -768,6 +784,7 @@ jobs:
         uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
         with:
           python-version: "3.13"
+          enable-cache: true
       # Fail fast if uv.lock has drifted from the pyproject.toml files (a
       # dependency edit committed without re-locking). --check resolves and
       # compares without writing, so it never mutates the checkout.
@@ -891,10 +908,6 @@ jobs:
     permissions:
       contents: read
     steps:
-      - uses: actions/checkout@v7
-        with:
-          fetch-depth: 0
-          persist-credentials: false
       # always() above keeps this job reporting the required check whatever the
       # static job did, so require its success explicitly; a failed, skipped or
       # cancelled static job must not pass the required check.
@@ -1174,6 +1187,7 @@ jobs:
         uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
         with:
           python-version: "3.13"
+          enable-cache: true
       - name: Back off before retrying Install uv
         if: steps.install_uv.outcome == 'failure'
         run: |
@@ -1184,6 +1198,7 @@ jobs:
         uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
         with:
           python-version: "3.13"
+          enable-cache: true
       - name: Schema window gate
         working-directory: ${{ github.workspace }}
         run: uv run python scripts/check-schema-window.py
@@ -1345,6 +1360,7 @@ jobs:
         uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
         with:
           python-version: "3.13"
+          enable-cache: true
       - name: Back off before retrying Install uv
         if: steps.install_uv.outcome == 'failure'
         run: |
@@ -1355,6 +1371,7 @@ jobs:
         uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
         with:
           python-version: "3.13"
+          enable-cache: true
       - name: Install Helm for CLI consumer render tests
         id: install_helm_for_cli_consumer_render_tests
         continue-on-error: true
@@ -1998,9 +2015,10 @@ jobs:
           set -euo pipefail
           out="$RUNNER_TEMP/ci-images"
           mkdir -p "$out"
-          for name in api dispatcher worker ui runner mail-adapter worker-local; do
-            docker save "curie-ci/$name:candidate" | zstd -T0 -3 -q -o "$out/$name.tar.zst"
-          done
+          printf '%s\n' api dispatcher worker ui runner mail-adapter worker-local \
+            | xargs -P 4 -I{} bash -euo pipefail -c \
+                'docker save "curie-ci/$1:candidate" | zstd -T2 -3 -q -o "$2/$1.tar.zst"' \
+                _ {} "$out"
           ls -la "$out"
       - name: Upload the api image
         uses: actions/upload-artifact@v7
@@ -2669,6 +2687,7 @@ jobs:
         uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
         with:
           python-version: "3.13"
+          enable-cache: true
       - name: "Toolchain: Back off before retrying Install uv"
         if: ${{ !cancelled() && needs.changes.outputs.images == 'true' && steps.install_uv.outcome == 'failure' }}
         run: |
@@ -2679,6 +2698,7 @@ jobs:
         uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
         with:
           python-version: "3.13"
+          enable-cache: true
       - name: "Toolchain: Sync workspace"
         if: ${{ !cancelled() && needs.changes.outputs.images == 'true' }}
         run: uv sync
@@ -3371,19 +3391,19 @@ jobs:
       - name: Load images into the kind cluster
         run: |
           set -euo pipefail
-          for img in \
+          kind load docker-image \
             curie-api:local \
             curie-worker:local \
             curie-ui:local \
-            curie-runner:latest; do
-            kind load docker-image "$img" --name curie-e2e
-          done
+            curie-runner:latest \
+            --name curie-e2e
       - name: Install uv for publication proof
         id: install_uv_for_publication_proof
         continue-on-error: true
         uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
         with:
           python-version: "3.13"
+          enable-cache: true
       - name: Back off before retrying Install uv for publication proof
         if: steps.install_uv_for_publication_proof.outcome == 'failure'
         run: |
@@ -3394,6 +3414,7 @@ jobs:
         uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
         with:
           python-version: "3.13"
+          enable-cache: true
       - name: Prove publication Job adoption and failure reporting
         env:
           CURIE_PUBLICATION_KUBE_CONTEXT: kind-curie-e2e
@@ -3590,6 +3611,7 @@ jobs:
         uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
         with:
           python-version: "3.13"
+          enable-cache: true
       - name: Back off before retrying Install uv
         if: steps.install_uv.outcome == 'failure'
         run: |
@@ -3600,6 +3622,7 @@ jobs:
         uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
         with:
           python-version: "3.13"
+          enable-cache: true
       - name: Pull Docker Hub images through the mirror
         run: bash cli/scripts/configure-docker-hub-mirror.sh
       - name: Download the curie binary built by the Rust job
@@ -3781,6 +3804,7 @@ jobs:
         uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
         with:
           python-version: "3.13"
+          enable-cache: true
       - name: Back off before retrying Install uv
         if: steps.install_uv.outcome == 'failure'
         run: |
@@ -3791,6 +3815,7 @@ jobs:
         uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
         with:
           python-version: "3.13"
+          enable-cache: true
       - name: Install Helm
         id: install_helm
         continue-on-error: true
@@ -3916,6 +3941,7 @@ jobs:
         uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
         with:
           python-version: "3.13"
+          enable-cache: true
       - name: Back off before retrying Install uv
         if: steps.install_uv.outcome == 'failure'
         run: |
@@ -3926,6 +3952,7 @@ jobs:
         uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
         with:
           python-version: "3.13"
+          enable-cache: true
       - name: Install Helm
         id: install_helm
         continue-on-error: true
@@ -4145,6 +4172,7 @@ jobs:
         uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
         with:
           python-version: "3.13"
+          enable-cache: true
       - name: Back off before retrying Install uv for the connector readiness render
         if: steps.install_uv_for_the_connector_readiness_render.outcome == 'failure'
         run: |
@@ -4155,6 +4183,7 @@ jobs:
         uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
         with:
           python-version: "3.13"
+          enable-cache: true
       # Connector readiness (#3338) takes the job-owned context explicitly.
       # The namespace is this run's id so a retry does not reuse a leftover.
       - name: Connector that never listens stays not-Ready until it binds
@@ -4482,13 +4511,12 @@ jobs:
       - name: Load images into the kind cluster
         run: |
           set -euo pipefail
-          for img in \
+          kind load docker-image \
             curie-api:local \
             curie-worker:local \
             curie-ui:local \
-            curie-runner:latest; do
-            kind load docker-image "$img" --name curie-e2e
-          done
+            curie-runner:latest \
+            --name curie-e2e
       # The pod-reachable host for the reply stub: the kind Docker network
       # gateway. Every node container sits on this bridge, so a pod egressing
       # through its node reaches the host here; the stub binds 0.0.0.0 and answers
@@ -4719,13 +4747,12 @@ jobs:
       - name: Load images into the kind cluster
         run: |
           set -euo pipefail
-          for img in \
+          kind load docker-image \
             curie-api:local \
             curie-worker:local \
             curie-ui:local \
-            curie-runner:latest; do
-            kind load docker-image "$img" --name curie-e2e
-          done
+            curie-runner:latest \
+            --name curie-e2e
       # The pod-reachable host for the reply stub: the kind Docker network
       # gateway. Every node container sits on this bridge, so a pod egressing
       # through its node reaches the host here; the stub binds 0.0.0.0 and answers
@@ -4858,6 +4885,7 @@ jobs:
         uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
         with:
           python-version: "3.13"
+          enable-cache: true
       - name: Back off before retrying Install uv
         if: steps.install_uv.outcome == 'failure'
         run: |
@@ -4868,6 +4896,7 @@ jobs:
         uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
         with:
           python-version: "3.13"
+          enable-cache: true
       - name: Sync workspace
         run: uv sync
       - name: Install Rust toolchain
@@ -6078,6 +6107,7 @@ jobs:
         uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
         with:
           python-version: "3.13"
+          enable-cache: true
       - name: Back off before retrying Install uv
         if: steps.install_uv.outcome == 'failure'
         run: |
@@ -6088,5 +6118,6 @@ jobs:
         uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
         with:
           python-version: "3.13"
+          enable-cache: true
       - run: uv sync --frozen
       - run: uv run pytest -q examples/tests/test_turn_canary.py examples/tests/test_turn_canary_monitor.py
