@@ -30,6 +30,12 @@ from urllib.parse import parse_qs, urlsplit
 
 import yaml
 
+_YAML_LOADER = getattr(yaml, "CSafeLoader", yaml.SafeLoader)
+
+
+def _yaml_load(text: str) -> Any:
+    return yaml.load(text, Loader=_YAML_LOADER)
+
 REPO_ROOT = Path(__file__).resolve().parents[3]
 HELPER = REPO_ROOT / "tools" / "e2e-ci-selection" / "assert_upgrade_matrix_budget.py"
 WORKFLOW = REPO_ROOT / ".github" / "workflows" / "ci.yaml"
@@ -589,7 +595,7 @@ def test_jobs_api_still_fails_when_matrix_run_timestamps_never_arrive(tmp_path: 
 
 
 def test_e2e_required_runs_the_wall_clock_helper() -> None:
-    workflow = yaml.safe_load(WORKFLOW.read_text())
+    workflow = _yaml_load(WORKFLOW.read_text())
     images = workflow["jobs"]["ci-images"]
     matrix = workflow["jobs"]["e2e-cluster-upgrade-matrix"]
     assert images["name"] == IMAGES_JOB

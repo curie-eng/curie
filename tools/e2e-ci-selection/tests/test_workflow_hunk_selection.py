@@ -9,9 +9,21 @@ import subprocess
 import sys
 from pathlib import Path
 from types import ModuleType
+from typing import Any
 
 import pytest
 import yaml
+
+_YAML_LOADER = getattr(yaml, "CSafeLoader", yaml.SafeLoader)
+_YAML_DUMPER = getattr(yaml, "CSafeDumper", yaml.SafeDumper)
+
+
+def _yaml_load(text: str) -> Any:
+    return yaml.load(text, Loader=_YAML_LOADER)
+
+
+def _yaml_dump(data: Any, **kwargs: Any) -> str:
+    return str(yaml.dump(data, Dumper=_YAML_DUMPER, **kwargs))
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 SELECTOR = REPO_ROOT / "tools" / "e2e-ci-selection" / "select_tiers.py"
@@ -52,8 +64,8 @@ def _workflow(jobs: tuple[str, ...] = JOBS) -> str:
     # Selection reads the candidate chart job even when the changed hunk is
     # elsewhere. Keep its real steps in these otherwise minimal workflows.
     chart_job = "e2e-cluster-chart-regressions"
-    chart = yaml.safe_load((REPO_ROOT / WORKFLOW_PATH).read_text())["jobs"][chart_job]
-    chart_text = yaml.safe_dump({chart_job: chart}, sort_keys=False)
+    chart = _yaml_load((REPO_ROOT / WORKFLOW_PATH).read_text())["jobs"][chart_job]
+    chart_text = _yaml_dump({chart_job: chart}, sort_keys=False)
     return "name: Example CI\njobs:\n" + "".join(
         "  " + line for line in chart_text.splitlines(keepends=True)
     ) + "".join(
@@ -430,7 +442,7 @@ def test_merge_group_payload_selects_pr_tiers_and_full_pytest(
         "base_sha": base, "head_sha": head, "base_ref": f"refs/heads/{train}",
         "head_ref": f"refs/heads/gh-readonly-queue/{train}/pr-1-{head}",
     }}
-    workflow = yaml.safe_load((REPO_ROOT / WORKFLOW_PATH).read_text())
+    workflow = _yaml_load((REPO_ROOT / WORKFLOW_PATH).read_text())
     script = next(step["run"] for step in workflow["jobs"]["changes"]["steps"]
                   if step.get("id") == "filter")
     selections = []
@@ -502,7 +514,7 @@ def test_queue_subselectors_use_the_same_paths_as_pr(
     _git(repo, "add", ".")
     _git(repo, "commit", "-qm", "change")
     head = _git(repo, "rev-parse", "HEAD")
-    jobs = yaml.safe_load((REPO_ROOT / WORKFLOW_PATH).read_text())["jobs"]
+    jobs = _yaml_load((REPO_ROOT / WORKFLOW_PATH).read_text())["jobs"]
     step_id = "select" if job_id == "rust-select" else "scope"
     step = next(step for step in jobs[job_id]["steps"] if step.get("id") == step_id)
     selections = []
