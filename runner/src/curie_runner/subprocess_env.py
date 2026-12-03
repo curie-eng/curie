@@ -18,7 +18,6 @@ from __future__ import annotations
 
 import base64
 import ctypes
-import json
 import os
 import re
 import subprocess
@@ -27,17 +26,13 @@ import tempfile
 from collections.abc import Collection, Mapping, MutableMapping
 from pathlib import Path
 
-# Keep this module stdlib-only so curie_bash.sh (-m curie_runner.shell_launcher)
+# Keep module import stdlib-only so curie_bash.sh (-m curie_runner.shell_launcher)
 # and workspace_snapshot avoid importing pydantic or OpenTelemetry on cold start.
-# Parity with sdk_auth, aci_protocol.BootEnv, curie_internal.connector_endpoints,
-# and curie_telemetry.redact is pinned in test_subprocess_env.py.
-_CREDENTIALS_ENV = "CURIE_CREDENTIALS"
+# BootEnv and connector-endpoint env names are imported lazily from their single
+# declarations when needed; SDK credential names below are allowlisted non-boot vars.
 _OAUTH_TOKEN_ENV = "CLAUDE_CODE_OAUTH_TOKEN"
 _API_KEY_ENV = "ANTHROPIC_API_KEY"
 _AUTH_TOKEN_ENV = "ANTHROPIC_AUTH_TOKEN"
-_MODEL_ENV_KEY_ENV = "CURIE_MODEL_ENV_KEY"
-_UPLOAD_TOKENS_FILE_ENV = "CURIE_CONNECTOR_UPLOAD_TOKENS_FILE"
-_CURIE_ENV_PREFIX = "CURIE_"
 
 # Names the Claude CLI parent reads. Hooks never receive them. The isolated
 # shell launcher removes them before Bash runs any user code. Its executable
@@ -114,40 +109,20 @@ def _held_secret_literals(values: Collection[str]) -> tuple[str, ...]:
     return tuple(sorted(literals, key=lambda item: (-len(item), item)))
 
 
-def _parse_model_env_keys(raw: str) -> tuple[str, ...]:
-    """Pure-stdlib equivalent of ``sdk_auth.parse_env_keys``."""
-
-    try:
-        decoded: object = json.loads(raw)
-    except ValueError:
-        decoded = raw
-    if isinstance(decoded, str):
-        names = [decoded]
-    elif isinstance(decoded, list):
-        if not all(isinstance(item, str) for item in decoded):
-            raise ValueError("invalid model env key list")
-        names = [item for item in decoded if isinstance(item, str)]
-    else:
-        raise ValueError("invalid model env key")
-    keys = tuple(name.strip() for name in names if name.strip())
-    if not keys:
-        raise ValueError("empty model env key")
-    for key in keys:
-        if key.startswith(_CURIE_ENV_PREFIX) and key != _CREDENTIALS_ENV:
-            raise ValueError("reserved model env key")
-    return keys
+def _has_curie_keys(source: Mapping[str, str]) -> bool:
+    return any(key.startswith("CURIE_") and key != "CURIE_SHELL_PYTHON" for key in source)
 
 
 def model_credential_names(source: Mapping[str, str]) -> frozenset[str]:
     """Model credentials, including the installation's declared targets."""
 
-    names = set(CLI_PARENT_MODEL_KEYS) | {_CREDENTIALS_ENV}
-    raw = source.get(_MODEL_ENV_KEY_ENV, "").strip()
-    if raw:
-        try:
-            names.update(_parse_model_env_keys(raw))
-        except ValueError:
-            pass
+    from .sdk_auth import CREDENTIALS_ENV, InvalidEnvKeyError, resolve_credential_env_keys
+
+    names = set(CLI_PARENT_MODEL_KEYS) | {CREDENTIALS_ENV}
+    try:
+        names.update(resolve_credential_env_keys(dict(source)))
+    except (InvalidEnvKeyError, ValueError):
+        pass
     return frozenset(names)
 
 
@@ -161,17 +136,36 @@ def platform_credential_names(source: Mapping[str, str]) -> frozenset[str]:
     """
 
     names = set(model_credential_names(source)) | {"CURIE_CONNECTOR_TOOL_GRANT"}
-    names.update(
-        key
-        for key in source
-        if key.startswith("CURIE_")
-        and _PLATFORM_TOKEN_NAME.search(key)
-        and key != _UPLOAD_TOKENS_FILE_ENV
-    )
+    token_candidates = [
+        key for key in source if key.startswith("CURIE_") and _PLATFORM_TOKEN_NAME.search(key)
+    ]
+    if token_candidates:
+        from curie_internal.connector_endpoints import UPLOAD_TOKENS_FILE_ENV
+
+        names.update(key for key in token_candidates if key != UPLOAD_TOKENS_FILE_ENV)
     names.update(
         key for key in source
         if key.startswith("OTEL_EXPORTER_OTLP_") and key.endswith("_HEADERS")
     )
+    return frozenset(names)
+
+
+def _denied_for_shell(
+    source: Mapping[str, str],
+    extra: Mapping[str, str] | None,
+) -> frozenset[str]:
+    if _has_curie_keys(source) or (extra is not None and _has_curie_keys(extra)):
+        denied = platform_credential_names(source)
+        if extra:
+            denied = denied | platform_credential_names({**source, **extra})
+        return denied
+    names = set(CLI_PARENT_MODEL_KEYS) | {"CURIE_CONNECTOR_TOOL_GRANT"}
+    for mapping in (source, extra) if extra else (source,):
+        names.update(
+            key
+            for key in mapping
+            if key.startswith("OTEL_EXPORTER_OTLP_") and key.endswith("_HEADERS")
+        )
     return frozenset(names)
 
 
@@ -189,9 +183,7 @@ def shell_and_hook_env(
     # Union both maps. An override in ``extra`` must not hide a credential
     # name that ``source`` already declared (a bundle MCP env block can set
     # CURIE_MODEL_ENV_KEY to empty or to a different name).
-    denied = platform_credential_names(source)
-    if extra:
-        denied = denied | platform_credential_names({**source, **extra})
+    denied = _denied_for_shell(source, extra)
     denied_values = [value for key, value in source.items() if key in denied and value]
     held = _held_secret_literals(denied_values) if denied_values else ()
     child = {

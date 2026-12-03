@@ -355,19 +355,12 @@ def test_turn_memory_token_never_reaches_env_hooks_or_bash() -> None:
 
 
 def test_subprocess_env_constants_and_helpers_match_canonical_sources() -> None:
-    from aci_protocol import BootEnv
-    from curie_internal.connector_endpoints import UPLOAD_TOKENS_FILE_ENV
     from curie_runner import sdk_auth, subprocess_env
     from curie_telemetry.redact import held_secret_literals
 
-    assert subprocess_env._CREDENTIALS_ENV == sdk_auth.CREDENTIALS_ENV
-    assert subprocess_env._CREDENTIALS_ENV == BootEnv.env_key("credentials_ref")
-    assert subprocess_env._MODEL_ENV_KEY_ENV == sdk_auth.MODEL_ENV_KEY_ENV
-    assert subprocess_env._MODEL_ENV_KEY_ENV == BootEnv.env_key("model_env_key")
     assert subprocess_env._API_KEY_ENV == sdk_auth.API_KEY_ENV
     assert subprocess_env._AUTH_TOKEN_ENV == sdk_auth.AUTH_TOKEN_ENV
     assert subprocess_env._OAUTH_TOKEN_ENV == sdk_auth.OAUTH_TOKEN_ENV
-    assert subprocess_env._UPLOAD_TOKENS_FILE_ENV == UPLOAD_TOKENS_FILE_ENV
 
     samples = [
         "",
@@ -378,19 +371,20 @@ def test_subprocess_env_constants_and_helpers_match_canonical_sources() -> None:
     ]
     assert subprocess_env._held_secret_literals(samples) == held_secret_literals(samples)
 
-    for raw in (
-        "ACME_PROVIDER_KEY",
-        '["ACME_KEY_A", "ACME_KEY_B"]',
-        '["", " ACME_KEY_A "]',
-        "CURIE_CREDENTIALS",
-    ):
-        assert subprocess_env._parse_model_env_keys(raw) == sdk_auth.parse_env_keys(raw)
-
-    for bad in ("", "   ", "[]", "[123]", '{"k": "v"}', "CURIE_RUNNER_TOKEN"):
-        with pytest.raises(ValueError):
-            subprocess_env._parse_model_env_keys(bad)
-        with pytest.raises(sdk_auth.InvalidEnvKeyError):
-            sdk_auth.parse_env_keys(bad)
+    # Fast path (no CURIE_* keys beyond CURIE_SHELL_PYTHON) matches full filtering.
+    clean_source = {
+        "PATH": "/usr/bin",
+        "CURIE_SHELL_PYTHON": sys.executable,
+        "ANTHROPIC_API_KEY": "sk-ant-PLACEHOLDER",
+        "OTEL_EXPORTER_OTLP_HEADERS": "authorization=secret",
+        "ACME_COPY": "sk-ant-PLACEHOLDER",
+        "ACME_KEEP": "public-value",
+    }
+    assert subprocess_env.shell_and_hook_env(clean_source) == {
+        "PATH": "/usr/bin",
+        "CURIE_SHELL_PYTHON": sys.executable,
+        "ACME_KEEP": "public-value",
+    }
 
 
 def test_lazy_runner_init_exports_all_and_keeps_lightweight_submodules_isolated() -> None:
