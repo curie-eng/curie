@@ -25,9 +25,13 @@ _REGISTRY_OWNER = "curie.dev/candidate-observation"
 
 
 class Candidate(fe.Preflight):
+    docker_context: str
+
     def _buildx(self, argv: list[str], name: str) -> None:
         argv = [
-            *argv[:-1],
+            argv[0],
+            f"--context={self.docker_context}",
+            *argv[1:-1],
             "--label",
             f"org.opencontainers.image.revision={self.candidate}",
             argv[-1],
@@ -119,7 +123,7 @@ def _candidate(
         factory = fe.load_config(settings, context=install["context"])
     except fe.ConfigError:
         raise Unverified("candidate_install_configuration_invalid") from None
-    return Candidate(
+    candidate = Candidate(
         factory,
         repo_root=ROOT,
         candidate=sha,
@@ -128,6 +132,8 @@ def _candidate(
         admission_timeout=60,
         candidate_images="build",
     )
+    candidate.docker_context = install["docker_context"]
+    return candidate
 
 
 def _checks(candidate: Candidate, config: dict[str, Any], target: FixtureTarget) -> dict[str, Any]:
@@ -331,7 +337,6 @@ def live_smoke(
             f"{_REGISTRY_OWNER}={candidate.run_id}",
             "registry:2.8.3",
         )
-        os.environ["DOCKER_CONTEXT"] = config["install"]["docker_context"]
         os.environ["BUILDX_BUILDER"] = config["install"]["builder"]
         candidate.check_build_tools()
         candidate.build_candidate_images()
