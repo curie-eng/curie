@@ -1,0 +1,53 @@
+name: Scheduled fixture CI
+on:
+  schedule:
+    - cron: '7,22,37,52 * * * *'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  dispatch:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      actions: write
+      contents: read
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      EVENT: ${{ github.event_name }}
+      CRON: ${{ github.event.schedule }}
+      WINDOW_END: ${{ vars.SCHEDULE_UNTIL }}
+      TARGET: ${{ github.event.repository.default_branch }}
+      WRAPPER_ID: ${{ github.run_id }}
+      WRAPPER_ATTEMPT: ${{ github.run_attempt }}
+      REPOSITORY_ID: ${{ github.repository_id }}
+    steps:
+      - name: Dispatch and record the exact child
+        id: dispatch
+        run: |
+          set -euo pipefail
+          if [[ "$EVENT" == schedule ]]; then
+            if [[ ! "$WINDOW_END" =~ ^[0-9]+$ ]] || (( $(date +%s) >= WINDOW_END )); then
+              echo 'dispatched=false' >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+          fi
+          child=$(gh api --method POST "repos/$GH_REPO/actions/workflows/ui.yml/dispatches" \
+            -f "ref=$TARGET" -f "inputs[wrapper_id]=$WRAPPER_ID" \
+            -f "inputs[wrapper_attempt]=$WRAPPER_ATTEMPT" -F return_run_details=true \
+            --jq '.workflow_run_id')
+          [[ "$child" =~ ^[1-9][0-9]*$ ]]
+          jq -n --arg event "$EVENT" --arg cron "$CRON" --arg ref "$TARGET" \
+            --argjson repo "$REPOSITORY_ID" --argjson wrapper "$WRAPPER_ID" \
+            --argjson attempt "$WRAPPER_ATTEMPT" --argjson child "$child" \
+            '{repository_id:$repo, wrapper_id:$wrapper, wrapper_attempt:$attempt,
+              event:$event, cron:$cron, target_ref:$ref, child_id:$child}' > dispatch.json
+          echo 'dispatched=true' >> "$GITHUB_OUTPUT"
+      - if: steps.dispatch.outputs.dispatched == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: dispatch-${{ github.run_attempt }}
+          path: dispatch.json
+          if-no-files-found: error
+          retention-days: 2

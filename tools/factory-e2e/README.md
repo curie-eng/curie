@@ -1918,3 +1918,42 @@ request body is logged and stored as `outcome_summary`.
 `python3 tools/factory-e2e/one_ticket_live.py check-clean <file>` reloads the
 same identities and prints `clean`, or exits 1 naming only the roles it found;
 an unreadable input exits 2. It needs only the standard library.
+
+## Scheduled CI acceptance
+
+Run from the candidate checkout. The candidate argument must match its full
+commit SHA. Use a separate private evidence directory for each candidate run.
+
+```sh
+python3 tools/factory-e2e/proactive_ci.py preflight --config CONFIG --candidate SHA --evidence-dir DIR
+python3 tools/factory-e2e/proactive_ci.py smoke --config CONFIG --candidate SHA --evidence-dir DIR
+python3 tools/factory-e2e/proactive_ci.py verify --case all --config CONFIG --candidate SHA --evidence-dir DIR
+python3 tools/factory-e2e/proactive_ci.py cleanup --config CONFIG --candidate SHA --evidence-dir DIR
+```
+
+The config is a JSON object. A live config uses these fields.
+
+| Field | Contents |
+|---|---|
+| `mode` | `live` for the dedicated fixture. |
+| `fixture` | Repository path and numeric ID, target `ref` and `head_sha`, `wrapper_workflow_id`, `child_workflow_id`, exact `cron`, `wrapper_run_id`, expected `job`, and original Vitest `assertion` name. |
+| `github` | `app_dir` as accepted by the factory harness, engineer `engineer_token_ref` file and numeric `engineer_id`, and the fixture owner's authenticated `admin_login`. |
+| `install` | Explicit Kubernetes `context`, unused test `namespace`, `priority_classes` for platform and sandbox, `docker_context`, `builder`, unused loopback `registry_port`, and candidate `curie` executable. |
+| `ledger` | Path to the existing private session reservation database. |
+| `fixture_cleanup_manifest` | Private ownership and restore record registered before creating the fixture. |
+
+The fixture sources live in `fixtures/proactive-ci`. Install the two workflow
+templates under `.github/workflows` in a dedicated fixture. Bind the child job
+as a required check and open a bounded cron window with the fixture's
+`SCHEDULE_UNTIL` variable, an expiry in Unix seconds. Select a completed
+scheduled wrapper on the fixture seed commit. The wrapper artifact identifies
+the exact child. The child job and assertion artifacts identify the failure.
+The installed candidate reads those facts as its App. A manual wrapper
+dispatch supports rehearsal and is refused by the scheduled smoke.
+
+Scripted mode supplies `fixture` and a local `recording` matching the
+synthetic GitHub response shapes in the tests. Its smoke executes the same
+evidence judgments with recorded responses. The live smoke installs the
+candidate and verifies its running image digests and revision labels. Downstream
+product cases report pending until their paths exist. A pending verification
+or an unverified cleanup exits nonzero.
