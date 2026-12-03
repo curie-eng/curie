@@ -62,11 +62,19 @@ connector scenario:
 kubectl --context kind-identity-e2e -n kube-system scale deploy coredns --replicas=1
 ```
 
-With two replicas, a sandbox's dual-stack lookup (the A and AAAA queries sent
-together from one socket) can lose one reply to a UDP conntrack race, so about
-one lookup in three stalls for 3 to 9 seconds or fails. The runner's connector
-dial then times out before the connector answers, and `[fake:connector-call]`
-reports `failed TimeoutError`. With one replica every lookup returns at once.
+With two replicas, a dual-stack lookup (the A and AAAA queries sent together
+from one socket) from any pod a NetworkPolicy selects can lose one reply.
+kindnet enforces NetworkPolicy by queueing those pods' packets to a userspace
+verdict between DNAT and conntrack confirm, so the two queries can reach
+different replicas and one answer is dropped. About one lookup in four fails
+after 6 to 12 seconds and half stall. Both ends of a hosted connector call are
+selected: the runner's connector dial times out and `[fake:connector-call]`
+reports `failed TimeoutError`, or the caller proxy cannot resolve the API's
+exchange host and answers 503 `authority_unavailable`, which the agent sees as
+`failed MCPError`. Pods no policy selects, and CNIs that enforce policy in the
+kernel, are not affected. With one replica every lookup returns at once.
+`tools/identity-e2e/connector_workload.py` makes this change itself when it
+finds kindnet.
 
 ## Run it
 

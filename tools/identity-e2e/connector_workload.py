@@ -8,7 +8,9 @@ connector name and fixture image, drives real agent tool calls through
 ``curie cluster message``, exercises direct missing/expired/wrong-audience
 refusals and signer-unavailable ``503 authority_unavailable`` semantics, checks
 immutable UUID preservation across ``helm upgrade``, and removes the release and
-namespace on exit.
+namespace on exit. On a kind context it first scales CoreDNS to one replica,
+because kindnet's NetworkPolicy enforcement loses DNS answers for policy
+selected pods when two replicas serve them (see ``Scenario.pin_kind_coredns``).
 
 Run 2b adds a static connector host (``curie_connector_proxy.hosting``) for the
 first agent's connector, with a proof-required upload listener and a TLS Valkey
@@ -520,6 +522,53 @@ class Scenario:
             check=False,
         )
         return proc.returncode == 0 and bool(proc.stdout.strip())
+
+    def pin_kind_coredns(self, *, timeout_s: float = 120.0) -> None:
+        """On kind, run CoreDNS as one replica before anything resolves a Service name.
+
+        kind's CNI, kindnet, enforces NetworkPolicy by queueing each packet of
+        a policy-selected pod to a userspace verdict between DNAT and conntrack
+        confirm. glibc sends a lookup's A and AAAA queries together from one
+        socket. With two CoreDNS replicas those two queries can be translated
+        to different replicas and one answer is lost, so lookups from the
+        hosted connector pod and the runner sandbox, both policy selected,
+        stall or fail. The caller proxy then cannot reach the exchange and
+        answers 503 ``authority_unavailable``, and the runner's dial to the
+        proxy times out. One replica gives both queries the same translation.
+        Other CNIs enforce policy in the kernel and are left alone.
+        """
+        kindnet = subprocess.run(
+            ["kubectl", "--context", self.context, "-n", "kube-system"]
+            + ["get", "daemonset", "kindnet", "--ignore-not-found", "-o", "name"],
+            capture_output=True,
+            timeout=30,
+            check=False,
+        )
+        if kindnet.returncode != 0 or not kindnet.stdout.strip():
+            return
+        coredns = json.loads(
+            self.cluster("-n", "kube-system", "get", "deployment", "coredns", "-o", "json")
+        )
+        if int(coredns["spec"].get("replicas", 1)) <= 1:
+            return
+        self.cluster("-n", "kube-system", "scale", "deployment", "coredns", "--replicas=1")
+        deadline = time.monotonic() + timeout_s
+        while True:
+            pods = json.loads(
+                self.cluster(
+                    "-n", "kube-system", "get", "pods", "-l", "k8s-app=kube-dns", "-o", "json"
+                )
+            )["items"]
+            statuses = pods[0].get("status", {}).get("containerStatuses") if pods else None
+            if len(pods) == 1 and statuses and all(c.get("ready") for c in statuses):
+                break
+            if time.monotonic() >= deadline:
+                raise RuntimeError(f"CoreDNS did not settle at one ready pod within {timeout_s}s")
+            time.sleep(2)
+        print(
+            "Scaled kind CoreDNS to one replica so policy-selected pods resolve reliably",
+            flush=True,
+        )
 
     def wait_platform(self) -> None:
         self.kube("rollout", "status", f"deployment/{API_SERVICE}", "--timeout=240s", timeout=250)
@@ -1501,6 +1550,7 @@ def main() -> None:
     args = parser.parse_args()
     signal.signal(signal.SIGTERM, _stop)
     scenario = Scenario(args.context, curie_bin=args.curie_bin)
+    scenario.pin_kind_coredns()
     deploy_controller = not scenario.has_sandbox_controller()
     signing_key, verify_key = _generate_caller_keypair()
     with TemporaryDirectory(prefix="connector-workload-") as tmp:
