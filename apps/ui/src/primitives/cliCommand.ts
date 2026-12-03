@@ -18,10 +18,7 @@ import { commandManifest as manifest } from "../generated/commandManifest";
 interface ManifestArg {
   readonly id: string;
   readonly long?: string;
-  readonly short?: string;
   readonly positional: boolean;
-  readonly required: boolean;
-  readonly possible_values?: readonly string[];
 }
 
 interface ManifestNode {

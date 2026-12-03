@@ -8,9 +8,11 @@ import { ConsoleSessionGate } from "./state/session";
 import { WiredProvider } from "./state/wired";
 
 // retry off so error / notFound / noBundle states surface on the first response
-// (deterministic, matching the pre-react-query hooks); no refetch-on-focus.
+// (deterministic, matching the pre-react-query hooks); no refetch-on-focus;
+// 15s staleTime so tab switches reuse fresh cached responses without redundant
+// network churn.
 const queryClient = new QueryClient({
-  defaultOptions: { queries: { retry: false, refetchOnWindowFocus: false } },
+  defaultOptions: { queries: { retry: false, refetchOnWindowFocus: false, staleTime: 15_000 } },
 });
 
 createRoot(document.getElementById("root")!).render(

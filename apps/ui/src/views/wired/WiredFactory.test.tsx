@@ -587,4 +587,29 @@ describe("WiredFactory (#4102)", () => {
     await waitFor(() => expect(vi.mocked(getWorkItem).mock.calls.length).toBeGreaterThan(detailCalls));
     await waitFor(() => expect(getWorkItemUsage.mock.calls.length).toBeGreaterThan(usageCalls));
   });
+
+  it.each(["published", "failed", "expired"] as const)(
+    "stops 15 second detail and usage polling when item state is terminal (%s)",
+    async (terminalState) => {
+      vi.useFakeTimers({ shouldAdvanceTime: true });
+      const terminalItem = outcome({ id: `wi-${terminalState}`, state: terminalState });
+      vi.mocked(listWorkItems).mockResolvedValue(list([terminalItem]));
+      vi.mocked(getWorkItem).mockResolvedValue(terminalItem);
+      renderView();
+
+      fireEvent.click((await screen.findAllByTestId("factory-card"))[0]);
+      await screen.findByTestId("factory-detail");
+      await waitFor(() => expect(getWorkItemUsage).toHaveBeenCalled());
+
+      const detailCalls = vi.mocked(getWorkItem).mock.calls.length;
+      const usageCalls = getWorkItemUsage.mock.calls.length;
+
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(30_000);
+      });
+
+      expect(vi.mocked(getWorkItem).mock.calls.length).toBe(detailCalls);
+      expect(getWorkItemUsage.mock.calls.length).toBe(usageCalls);
+    },
+  );
 });

@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useMemo, useState } from "react";
 import { C } from "../../tokens";
 import { Button, Card, SectionTitle, Chip, CliHint, Dot, Modal, Notice, cliCommand } from "../../primitives";
 import { useStore } from "../../state/store";
@@ -14,9 +14,15 @@ export interface Row {
 // Flatten versions x their deployments: one row per deployment, plus a row for
 // any version that was never deployed. Newest activity first.
 export function buildRows(versions: VersionOut[], deployments: DeploymentOut[]): Row[] {
+  const byVersion = new Map<string, DeploymentOut[]>();
+  for (const dep of deployments) {
+    const list = byVersion.get(dep.version_id);
+    if (list) list.push(dep);
+    else byVersion.set(dep.version_id, [dep]);
+  }
   const rows: Row[] = versions.flatMap((version): Row[] => {
-    const deps = deployments.filter((d) => d.version_id === version.id);
-    if (deps.length === 0) return [{ version, deployment: null }];
+    const deps = byVersion.get(version.id);
+    if (!deps || deps.length === 0) return [{ version, deployment: null }];
     return deps.map((deployment) => ({ version, deployment }));
   });
   return rows.sort((a, b) => {
@@ -50,6 +56,13 @@ function VersionsTable({ agentId }: { agentId: string }) {
   const [target, setTarget] = useState<RollbackTarget | null>(null);
   const [rolling, setRolling] = useState(false);
   const [rollbackError, setRollbackError] = useState<string | null>(null);
+
+  // Scope to the selected environment first, then join with versions. Memoized
+  // so modal/UI state updates do not re-filter and re-sort the version table.
+  const rows = useMemo(() => {
+    const scopedDeployments = deployments.filter((d) => d.environment === state.env);
+    return buildRows(versions, scopedDeployments);
+  }, [versions, deployments, state.env]);
 
   const confirmRollback = async () => {
     if (!target || rolling) return;
@@ -95,12 +108,10 @@ function VersionsTable({ agentId }: { agentId: string }) {
     );
   }
 
-  // Scope to the selected environment first, then join with versions. Rollback
-  // eligibility (previously-deployed, non-active) composes on top: a row shows
-  // only if its deployment is in state.env, and gets a Roll back button if
-  // eligible. The rollback column keeps the 6-col grid from the rollback work.
-  const scopedDeployments = deployments.filter((d) => d.environment === state.env);
-  const rows = buildRows(versions, scopedDeployments);
+  // Rollback eligibility (previously-deployed, non-active) composes on top of
+  // the environment-scoped rows: a row shows only if its deployment is in
+  // state.env, and gets a Roll back button if eligible. The rollback column
+  // keeps the 6-col grid from the rollback work.
   const grid = "1.1fr 0.9fr 1fr 1.3fr 1fr 0.8fr";
   return (
     <Card>
