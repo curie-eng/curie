@@ -8,9 +8,10 @@ connector name and fixture image, drives real agent tool calls through
 ``curie cluster message``, exercises direct missing/expired/wrong-audience
 refusals and signer-unavailable ``503 authority_unavailable`` semantics, checks
 immutable UUID preservation across ``helm upgrade``, and removes the release and
-namespace on exit. On a kind context it first scales CoreDNS to one replica,
-because kindnet's NetworkPolicy enforcement loses DNS answers for policy
-selected pods when two replicas serve them (see ``Scenario.pin_kind_coredns``).
+namespace on exit. On a verified kind context it first scales CoreDNS to one replica, and
+restores the original count on exit, because kindnet's NetworkPolicy
+enforcement loses DNS answers for policy selected pods when two replicas serve
+them (see ``Scenario.kind_coredns_pinned``).
 
 Run 2b adds a static connector host (``curie_connector_proxy.hosting``) for the
 first agent's connector, with a proof-required upload listener and a TLS Valkey
@@ -523,8 +524,78 @@ class Scenario:
         )
         return proc.returncode == 0 and bool(proc.stdout.strip())
 
-    def pin_kind_coredns(self, *, timeout_s: float = 120.0) -> None:
-        """On kind, run CoreDNS as one replica before anything resolves a Service name.
+    def kind_cluster_name(self) -> str:
+        """The kind cluster this context reaches, proved by its nodes and kubeconfig.
+
+        kind's kubelets carry ``kind://<provider>/<cluster>/<node>`` as their
+        provider ID and kind names the kubeconfig cluster ``kind-<cluster>``.
+        Both must agree, so a context that is merely named like kind, or a
+        cluster that only happens to run kindnet, is refused.
+        """
+        nodes = json.loads(self.cluster("get", "nodes", "-o", "json"))["items"]
+        names: set[str | None] = set()
+        for node in nodes:
+            provider_id = str(node.get("spec", {}).get("providerID", ""))
+            parts = provider_id.removeprefix("kind://").split("/")
+            if not provider_id.startswith("kind://") or len(parts) != 3 or not parts[1]:
+                names.add(None)
+            else:
+                names.add(parts[1])
+        kubeconfig = json.loads(
+            run("kubectl", "config", "view", "--minify", "--context", self.context, "-o", "json")
+        )
+        contexts = kubeconfig.get("contexts") or [{}]
+        cluster = str(contexts[0].get("context", {}).get("cluster", ""))
+        if not nodes or None in names or len(names) != 1:
+            raise RuntimeError(
+                f"context {self.context} runs kindnet but its nodes do not all carry a "
+                "kind:// provider ID for one cluster; refusing to change kube-system/coredns"
+            )
+        name = str(next(iter(names)))
+        if cluster != f"kind-{name}":
+            raise RuntimeError(
+                f"context {self.context} points at kubeconfig cluster {cluster!r}, not "
+                f"'kind-{name}' as its nodes report; refusing to change kube-system/coredns"
+            )
+        return name
+
+    def coredns_status(self) -> tuple[int, int, int, int]:
+        """CoreDNS spec, ready and available replicas, and its pod count."""
+        deployment = json.loads(
+            self.cluster("-n", "kube-system", "get", "deployment", "coredns", "-o", "json")
+        )
+        pods = json.loads(
+            self.cluster("-n", "kube-system", "get", "pods", "-l", "k8s-app=kube-dns", "-o", "json")
+        )["items"]
+        status = deployment.get("status", {})
+        return (
+            int(deployment["spec"].get("replicas", 1)),
+            int(status.get("readyReplicas", 0)),
+            int(status.get("availableReplicas", 0)),
+            len(pods),
+        )
+
+    def scale_coredns(self, replicas: int, *, timeout_s: float) -> None:
+        """Scale CoreDNS and wait until spec, ready, available and pods all equal ``replicas``."""
+        self.cluster(
+            "-n", "kube-system", "scale", "deployment", "coredns", f"--replicas={replicas}"
+        )
+        deadline = time.monotonic() + timeout_s
+        while True:
+            observed = self.coredns_status()
+            if observed == (replicas, replicas, replicas, replicas):
+                return
+            if time.monotonic() >= deadline:
+                spec, ready, available, pods = observed
+                raise RuntimeError(
+                    f"CoreDNS did not settle at {replicas} replica(s) within {timeout_s}s "
+                    f"(spec={spec} ready={ready} available={available} pods={pods})"
+                )
+            time.sleep(2)
+
+    @contextmanager
+    def kind_coredns_pinned(self, *, timeout_s: float = 120.0) -> Iterator[None]:
+        """On kind, run CoreDNS as one replica for the scenario, then restore it.
 
         kind's CNI, kindnet, enforces NetworkPolicy by queueing each packet of
         a policy-selected pod to a userspace verdict between DNAT and conntrack
@@ -535,7 +606,10 @@ class Scenario:
         stall or fail. The caller proxy then cannot reach the exchange and
         answers 503 ``authority_unavailable``, and the runner's dial to the
         proxy times out. One replica gives both queries the same translation.
-        Other CNIs enforce policy in the kernel and are left alone.
+        Clusters without kindnet enforce policy in the kernel and are left
+        alone. The scenario never creates the cluster, so the original replica
+        count is restored and verified on every exit, including a failure or
+        an interrupt.
         """
         kindnet = subprocess.run(
             ["kubectl", "--context", self.context, "-n", "kube-system"]
@@ -544,31 +618,30 @@ class Scenario:
             timeout=30,
             check=False,
         )
-        if kindnet.returncode != 0 or not kindnet.stdout.strip():
+        if kindnet.returncode != 0:
+            raise RuntimeError(
+                f"could not read kube-system/daemonset kindnet on {self.context}: "
+                + kindnet.stderr.decode(errors="replace").strip()
+            )
+        if not kindnet.stdout.strip():
+            yield
             return
-        coredns = json.loads(
-            self.cluster("-n", "kube-system", "get", "deployment", "coredns", "-o", "json")
-        )
-        if int(coredns["spec"].get("replicas", 1)) <= 1:
+        original = self.coredns_status()[0]
+        if original <= 1:
+            yield
             return
-        self.cluster("-n", "kube-system", "scale", "deployment", "coredns", "--replicas=1")
-        deadline = time.monotonic() + timeout_s
-        while True:
-            pods = json.loads(
-                self.cluster(
-                    "-n", "kube-system", "get", "pods", "-l", "k8s-app=kube-dns", "-o", "json"
-                )
-            )["items"]
-            statuses = pods[0].get("status", {}).get("containerStatuses") if pods else None
-            if len(pods) == 1 and statuses and all(c.get("ready") for c in statuses):
-                break
-            if time.monotonic() >= deadline:
-                raise RuntimeError(f"CoreDNS did not settle at one ready pod within {timeout_s}s")
-            time.sleep(2)
-        print(
-            "Scaled kind CoreDNS to one replica so policy-selected pods resolve reliably",
-            flush=True,
-        )
+        self.kind_cluster_name()
+        try:
+            self.scale_coredns(1, timeout_s=timeout_s)
+            print(
+                f"Scaled kind CoreDNS from {original} to one replica so policy-selected "
+                "pods resolve reliably",
+                flush=True,
+            )
+            yield
+        finally:
+            self.scale_coredns(original, timeout_s=timeout_s)
+            print(f"Restored kind CoreDNS to {original} replicas", flush=True)
 
     def wait_platform(self) -> None:
         self.kube("rollout", "status", f"deployment/{API_SERVICE}", "--timeout=240s", timeout=250)
@@ -1550,31 +1623,31 @@ def main() -> None:
     args = parser.parse_args()
     signal.signal(signal.SIGTERM, _stop)
     scenario = Scenario(args.context, curie_bin=args.curie_bin)
-    scenario.pin_kind_coredns()
-    deploy_controller = not scenario.has_sandbox_controller()
-    signing_key, verify_key = _generate_caller_keypair()
-    with TemporaryDirectory(prefix="connector-workload-") as tmp:
-        values = Path(tmp) / "values.json"
-        values.write_text(
-            json.dumps(
-                _settings(
-                    api_image=args.api_image,
-                    worker_image=args.worker_image,
-                    runner_image=args.runner_image,
-                    signing_key=signing_key,
-                    verify_key=verify_key,
-                    deploy_controller=deploy_controller,
-                )
-            ),
-            encoding="utf-8",
-        )
-        scenario.execute(
-            values,
-            fixture_image=args.fixture_image,
-            valkey_image=args.valkey_image,
-            verify_key=verify_key,
-            skip_upgrade=args.skip_upgrade,
-        )
+    with scenario.kind_coredns_pinned():
+        deploy_controller = not scenario.has_sandbox_controller()
+        signing_key, verify_key = _generate_caller_keypair()
+        with TemporaryDirectory(prefix="connector-workload-") as tmp:
+            values = Path(tmp) / "values.json"
+            values.write_text(
+                json.dumps(
+                    _settings(
+                        api_image=args.api_image,
+                        worker_image=args.worker_image,
+                        runner_image=args.runner_image,
+                        signing_key=signing_key,
+                        verify_key=verify_key,
+                        deploy_controller=deploy_controller,
+                    )
+                ),
+                encoding="utf-8",
+            )
+            scenario.execute(
+                values,
+                fixture_image=args.fixture_image,
+                valkey_image=args.valkey_image,
+                verify_key=verify_key,
+                skip_upgrade=args.skip_upgrade,
+            )
 
 
 if __name__ == "__main__":

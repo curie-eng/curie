@@ -74,7 +74,9 @@ exchange host and answers 503 `authority_unavailable`, which the agent sees as
 `failed MCPError`. Pods no policy selects, and CNIs that enforce policy in the
 kernel, are not affected. With one replica every lookup returns at once.
 `tools/identity-e2e/connector_workload.py` makes this change itself when it
-finds kindnet.
+finds kindnet on a context its nodes' `kind://` provider IDs and its
+`kind-<cluster>` kubeconfig name prove is kind, and restores the original
+replica count on exit.
 
 ## Run it
 
