@@ -486,6 +486,21 @@ def _scan(root: Path) -> tuple[dict[str, str], dict[str, str]]:
     return producers, literals
 
 
+@dataclass(frozen=True)
+class WireScan:
+    """Observed stream producers and wire key literals from one repository scan."""
+
+    producers: dict[str, str]
+    key_literals: dict[str, str]
+
+
+def scan_wire_sites(root: Path) -> WireScan:
+    """Scan production sources once and return both producer and key literal maps."""
+
+    producers, literals = _scan(root)
+    return WireScan(producers=producers, key_literals=literals)
+
+
 def scan_producers(root: Path) -> set[str]:
     """Return every Python, embedded Lua and Rust stream writer occurrence."""
 
@@ -498,11 +513,14 @@ def scan_key_literals(root: Path) -> set[str]:
     return set(_scan(root)[1])
 
 
-def validate_inventory(root: Path) -> list[str]:
+def validate_inventory(root: Path, *, scan: WireScan | None = None) -> list[str]:
     """Reject undeclared, removed, changed or unclassified wire occurrences."""
 
     inventory = json.loads(_DATA.read_text(encoding="utf-8"))
-    producers, literals = _scan(root)
+    if scan is None:
+        producers, literals = _scan(root)
+    else:
+        producers, literals = scan.producers, scan.key_literals
     errors: list[str] = []
     for name, observed in (("producers", producers), ("key_literals", literals)):
         declared = inventory[name]

@@ -15,13 +15,15 @@ from typing import Any, cast
 import pytest
 import yaml
 
+_YAML_LOADER = getattr(yaml, "CSafeLoader", yaml.SafeLoader)
+
 REPO_ROOT = Path(__file__).resolve().parents[3]
 WORKFLOW_PATH = REPO_ROOT / ".github" / "workflows" / "gitleaks.yaml"
 GITLEAKS_CONFIG_PATH = REPO_ROOT / ".gitleaks.toml"
 
 
 def _workflow() -> dict[str, Any]:
-    document = yaml.safe_load(WORKFLOW_PATH.read_text(encoding="utf-8"))
+    document = yaml.load(WORKFLOW_PATH.read_text(encoding="utf-8"), Loader=_YAML_LOADER)
     assert isinstance(document, dict)
     return document
 
