@@ -1,16 +1,92 @@
 """Exercise the real Messages relay with an offline recording upstream."""
 
 import json
+import sqlite3
 from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from threading import Event, Thread
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
 import pytest
-from proactive_ci_budget import BudgetRefusal, RelayRoute, Reservation, SessionBudget, relay_server
+from proactive_ci_budget import (
+    BudgetRefusal,
+    RelayRoute,
+    Reservation,
+    SessionBudget,
+    relay_server,
+    reserve_session,
+)
+
+_TABLE = """CREATE TABLE reservation (
+    slot INTEGER PRIMARY KEY CHECK(slot BETWEEN 1 AND 3),
+    purpose TEXT NOT NULL,
+    candidate TEXT NOT NULL,
+    reserved_utc TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    token_limit INTEGER NOT NULL CHECK(token_limit BETWEEN 1 AND 8192)
+);"""
+_UPDATE_GUARD = """CREATE TRIGGER reject_changes BEFORE UPDATE ON reservation
+BEGIN SELECT RAISE(ABORT, 'append only'); END;"""
+_DELETE_GUARD = """CREATE TRIGGER reject_removals BEFORE DELETE ON reservation
+BEGIN SELECT RAISE(ABORT, 'append only'); END;"""
+
+
+def test_oversized_reservation_is_refused_before_opening_the_ledger(tmp_path):
+    absent = tmp_path / "unused.sqlite3"
+    with pytest.raises(BudgetRefusal, match="invalid_session_reservation"):
+        reserve_session(absent, "a" * 40, "fixture rehearsal", 8193)
+    assert not absent.exists()
+
+
+@pytest.mark.parametrize(
+    ("table", "guards"),
+    [
+        ("", ""),
+        (
+            _TABLE.replace("reserved_utc TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,", ""),
+            _UPDATE_GUARD + _DELETE_GUARD,
+        ),
+        (_TABLE, _UPDATE_GUARD),
+        (_TABLE, _DELETE_GUARD),
+        (_TABLE, _UPDATE_GUARD.replace("BEGIN", "WHEN 0 BEGIN") + _DELETE_GUARD),
+    ],
+    ids=(
+        "missing-table",
+        "missing-column",
+        "missing-delete-guard",
+        "missing-update-guard",
+        "inert-guard",
+    ),
+)
+def test_invalid_ledger_is_refused_before_a_slot_is_written(tmp_path, table, guards):
+    ledger = tmp_path / "fixture.sqlite3"
+    with closing(sqlite3.connect(ledger)) as db:
+        db.executescript(table + guards)
+        before = list(db.iterdump())
+        with pytest.raises(BudgetRefusal, match="invalid_session_ledger_schema"):
+            reserve_session(ledger, "a" * 40, "fixture rehearsal", 8192)
+        assert list(db.iterdump()) == before
+
+
+def test_valid_ledger_appends_and_keeps_the_existing_reservation(tmp_path):
+    ledger = tmp_path / "fixture.sqlite3"
+    with closing(sqlite3.connect(ledger)) as db:
+        db.executescript(_TABLE + _UPDATE_GUARD + _DELETE_GUARD)
+        first = reserve_session(ledger, "a" * 40, "first fixture rehearsal", 8192)
+        second = reserve_session(ledger, "b" * 40, "second fixture rehearsal", 8)
+        assert (first.slot, second.slot) == (1, 2)
+        assert db.execute(
+            "SELECT slot, purpose, candidate, token_limit FROM reservation ORDER BY slot"
+        ).fetchall() == [
+            (1, "first fixture rehearsal", "a" * 40, 8192),
+            (2, "second fixture rehearsal", "b" * 40, 8),
+        ]
+        with pytest.raises(sqlite3.IntegrityError, match="append only"):
+            db.execute("UPDATE reservation SET token_limit=1 WHERE slot=1")
+        with pytest.raises(sqlite3.IntegrityError, match="append only"):
+            db.execute("DELETE FROM reservation WHERE slot=1")
 
 
 @contextmanager
@@ -74,15 +150,17 @@ def message(output):
 
 def test_second_generation_is_clamped_before_the_upstream_can_start():
     budget = SessionBudget(10)
-    with relay(budget, lambda label, maximum: message(6 if label == "first" else maximum)) as live:
+    with relay(budget, lambda label, maximum: message(2 if label == "first" else maximum)) as live:
         base, seen = live
-        assert invoke(base, 8, "first")[0] == 200
+        assert invoke(base, 6, "first")[0] == 200
         assert invoke(base, 8, "next")[0] == 200
         status, body = invoke(base, 8, "third")
         assert status == 429
         assert json.loads(body)["error"]["message"] == "output_budget_exhausted"
-        assert seen == [("first", 8), ("next", 4)]
-    assert budget.finish()["observed_output_tokens"] == 10
+        assert seen == [("first", 6), ("next", 4)]
+    result = budget.finish()
+    assert result["observed_output_tokens"] == 6
+    assert result["charged_output_allowance"] == 10
 
 
 def test_parallel_calls_cannot_reserve_the_same_output():
@@ -123,9 +201,10 @@ def test_retry_uses_remaining_output_after_stream_receipt(complete):
     with relay(budget, send) as (base, seen):
         assert invoke(base, 7, "first", stream=True)[0] == 200
         assert invoke(base, 9, "retry")[0] == 200
-        assert seen == [("first", 7), ("retry", 8 if complete else 3)]
+        assert seen == [("first", 7), ("retry", 3)]
     result = budget.finish()
     assert result["remaining_output_allowance"] == 0
+    assert result["charged_output_allowance"] == 10
     assert result["charged_unknown_output"] == (0 if complete else 7)
 
 
@@ -171,6 +250,7 @@ def test_native_runner_route_clamps_the_next_model_request(tmp_path, monkeypatch
         "HOME": str(home),
         "CLAUDE_CONFIG_DIR": str(home / "config"),
         "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",
+        "CLAUDE_CODE_MAX_OUTPUT_TOKENS": "6",
         "HTTP_PROXY": "http://127.0.0.1:1",
         "HTTPS_PROXY": "http://127.0.0.1:1",
         "NO_PROXY": "127.0.0.1,localhost",
@@ -178,7 +258,7 @@ def test_native_runner_route_clamps_the_next_model_request(tmp_path, monkeypatch
         monkeypatch.setenv(name, value)
 
     def reply(label, maximum):
-        output = 6 if len(seen) == 1 else maximum
+        output = 2 if len(seen) == 1 else maximum
         assert output <= maximum
         events = [
             {
@@ -255,8 +335,10 @@ def test_native_runner_route_clamps_the_next_model_request(tmp_path, monkeypatch
             env=resolve_sdk_env(boot),
         )
         anyio.run(two_turns, options)
-        assert [ceiling for _, ceiling in seen] == [10, 4]
-    assert budget.finish()["observed_output_tokens"] == 10
+        assert [ceiling for _, ceiling in seen] == [6, 4]
+    result = budget.finish()
+    assert result["observed_output_tokens"] == 6
+    assert result["charged_output_allowance"] == 10
 
 
 @pytest.mark.parametrize("models", [[], ["fixture-*"], ["fixture-model-high"], ["one", "two"]])

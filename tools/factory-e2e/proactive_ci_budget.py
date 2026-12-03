@@ -20,6 +20,21 @@ from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_ope
 
 _MAX_REQUEST = 8 * 1024 * 1024
 _MAX_RESPONSE = 16 * 1024 * 1024
+_MAX_TOKEN_LIMIT = 8192
+
+_RESERVATION_COLUMNS = {
+    "slot": ("INTEGER", 0, None, 1, 0),
+    "purpose": ("TEXT", 1, None, 0, 0),
+    "candidate": ("TEXT", 1, None, 0, 0),
+    "reserved_utc": ("TEXT", 1, "CURRENT_TIMESTAMP", 0, 0),
+    "token_limit": ("INTEGER", 1, None, 0, 0),
+}
+_APPEND_ONLY_TRIGGER = re.compile(
+    r'CREATE\s+TRIGGER\s+(?:\w+|"[^"]+"|`[^`]+`|\[[^\]]+\])\s+'
+    r'BEFORE\s+(UPDATE|DELETE)\s+ON\s+(?:reservation|"reservation")\s+'
+    r"BEGIN\s+SELECT\s+RAISE\s*\(\s*ABORT\s*,\s*'(?:[^']|'')*'\s*\)\s*;\s*END\s*;?",
+    re.IGNORECASE,
+)
 
 
 class BudgetRefusal(Exception):
@@ -59,14 +74,43 @@ class Reservation:
         return SessionBudget(self.token_limit, directory)
 
 
+def _validate_ledger_schema(db: sqlite3.Connection) -> None:
+    table = db.execute(
+        "SELECT 1 FROM main.sqlite_schema WHERE type = 'table' AND name = 'reservation'"
+    ).fetchone()
+    columns = {
+        column[1]: tuple(column[2:])
+        for column in db.execute("PRAGMA main.table_xinfo(reservation)")
+    }
+    if table is None or columns != _RESERVATION_COLUMNS:
+        raise BudgetRefusal("invalid_session_ledger_schema")
+
+    events = set()
+    for (definition,) in db.execute(
+        "SELECT sql FROM main.sqlite_schema WHERE type = 'trigger' AND tbl_name = 'reservation'"
+    ):
+        guard = _APPEND_ONLY_TRIGGER.fullmatch(definition)
+        if guard is None:
+            raise BudgetRefusal("invalid_session_ledger_schema")
+        events.add(guard[1].upper())
+    if events != {"UPDATE", "DELETE"}:
+        raise BudgetRefusal("invalid_session_ledger_schema")
+
+
 def reserve_session(ledger: Path, candidate: str, purpose: str, limit: int) -> Reservation:
-    if not re.fullmatch(r"[0-9a-f]{40}", candidate) or not purpose.strip() or not count(limit):
+    if (
+        not re.fullmatch(r"[0-9a-f]{40}", candidate)
+        or not purpose.strip()
+        or not count(limit)
+        or limit > _MAX_TOKEN_LIMIT
+    ):
         raise BudgetRefusal("invalid_session_reservation")
     try:
         db = sqlite3.connect(ledger.resolve().as_uri() + "?mode=rw", uri=True)
         try:
             with db:
                 db.execute("BEGIN IMMEDIATE")
+                _validate_ledger_schema(db)
                 (slot,) = db.execute(
                     """INSERT INTO reservation(slot, purpose, candidate, token_limit)
                        SELECT COALESCE(MAX(slot), 0) + 1, ?, ?, ? FROM reservation
@@ -89,9 +133,12 @@ class CallAllowance:
 
 
 class SessionBudget:
+    """Keep each request's full reservation charged through the session."""
+
     def __init__(self, limit: int, evidence: Path | None = None) -> None:
         if not count(limit):
             raise BudgetRefusal("invalid_token_limit")
+        self._limit = limit
         self.remaining = limit
         self.evidence = evidence
         self._lock = Lock()
@@ -127,7 +174,6 @@ class SessionBudget:
             if output_tokens > call.maximum:
                 self._overrun = self._closed = True
                 raise BudgetRefusal("upstream_output_limit_exceeded")
-            self.remaining += call.maximum - output_tokens
 
     def finish(self) -> dict[str, Any]:
         with self._lock:
@@ -135,6 +181,7 @@ class SessionBudget:
             summary = {
                 "generation_requests": self._calls,
                 "observed_output_tokens": self._observed,
+                "charged_output_allowance": self._limit - self.remaining,
                 "charged_unknown_output": self._uncertain + self._pending,
                 "remaining_output_allowance": self.remaining,
                 "overrun": self._overrun,

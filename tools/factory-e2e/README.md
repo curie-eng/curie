@@ -1959,5 +1959,5 @@ revision labels. Cleanup verifies the PriorityClasses are absent. Downstream
 product cases report pending until their paths exist. A pending verification
 or an unverified cleanup exits nonzero.
 
-The output relay charges the full request reservation when usage is missing,
-including when the upstream returns an error without usage.
+The output relay charges each request's full reservation before sending it.
+Reported usage is recorded for evidence and never replenishes the allowance.
