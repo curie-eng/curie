@@ -17,25 +17,37 @@ RUN apt-get update \
     && apt-get install -y --no-install-recommends build-essential cmake pkg-config \
     && rm -rf /var/lib/apt/lists/*
 RUN npm install -g --ignore-scripts pnpm@9.15.9
-# pnpm 9.15.9 is the last 9.x release and still bundles node-gyp's dependency
-# tree with tar 6.2.1 and cross-spawn 7.0.6, both flagged Critical with fixes
-# only in later releases. Keep pnpm on the major the repositories pin and swap
-# those two packages for patched releases in place (tar 7 keeps the CommonJS
-# extract/create API node-gyp calls). The build fails if either old copy
-# survives or the replacements stop loading.
+# pnpm 9.15.9 is the last 9.x release. Its dist/node_modules directory is the
+# dependency tree of the node-gyp it runs, and carries tar 6.2.1 and
+# cross-spawn 7.0.6, both flagged Critical with fixes only in later releases.
+# Keep pnpm on the major the repositories pin and swap those two on-disk
+# packages for patched releases, installed with `npm ci` from the committed
+# lockfiles under pnpm-overlay/ so every transitive version and its integrity
+# hash is fixed (tar 7 keeps the CommonJS extract/create API node-gyp calls).
+# Each patched package carries its own dependencies in a nested node_modules.
+# The build fails if any tar or cross-spawn under pnpm is not the patched
+# release, or the replacements stop loading and running.
+#
+# Known residue: pnpm's own dist/pnpm.cjs bundle inlines tar 6.2.1 (through
+# its yarn archive helper) and cross-spawn 7.0.6 as source, so no package
+# manifest names them and a scanner cannot see them. They cannot be replaced
+# without editing the bundle; only a pnpm 11 or newer layer removes them. The
+# cross-spawn advisory is limited to Windows cmd.exe batch files.
+COPY pnpm-overlay /tmp/pnpm-overlay
 RUN set -eu; \
     deps=/usr/local/lib/node_modules/pnpm/dist/node_modules; \
-    overlay="$(mktemp -d)"; \
-    npm install --prefix "${overlay}" --ignore-scripts --no-audit --no-fund tar@7.5.24 cross-spawn@7.1.0; \
-    rm -rf "${deps}/tar" "${deps}/cross-spawn"; \
-    mv "${overlay}/node_modules/cross-spawn" "${deps}/cross-spawn"; \
-    mv "${overlay}/node_modules/tar" "${deps}/tar"; \
-    mkdir "${deps}/tar/node_modules"; \
-    for dep in @isaacs chownr minipass minizlib yallist; do \
-        mv "${overlay}/node_modules/${dep}" "${deps}/tar/node_modules/${dep}"; \
+    for pkg in tar cross-spawn; do \
+        npm ci --prefix "/tmp/pnpm-overlay/${pkg}" --ignore-scripts --omit=dev --no-audit --no-fund; \
+        modules="/tmp/pnpm-overlay/${pkg}/node_modules"; \
+        rm -rf "${deps}/${pkg}"; \
+        mv "${modules}/${pkg}" "${deps}/${pkg}"; \
+        mkdir "${deps}/${pkg}/node_modules"; \
+        for dep in "${modules}"/*; do \
+            mv "${dep}" "${deps}/${pkg}/node_modules/"; \
+        done; \
     done; \
-    rm -rf "${overlay}"; \
-    node -e 'const d=process.argv[1];const t=require(d+"/tar");const c=require(d+"/cross-spawn");if(typeof t.extract!=="function"||typeof t.create!=="function"||typeof c.sync!=="function")process.exit(1);if(require(d+"/tar/package.json").version!=="7.5.24"||require(d+"/cross-spawn/package.json").version!=="7.1.0")process.exit(1)' "${deps}"; \
+    rm -rf /tmp/pnpm-overlay; \
+    node -e 'const fs=require("fs"),cp=require("path"),root=process.argv[1],want={tar:"7.5.24","cross-spawn":"7.1.0"};let seen={};const walk=d=>{for(const e of fs.readdirSync(d,{withFileTypes:true})){const f=cp.join(d,e.name);if(e.isDirectory()&&!e.isSymbolicLink())walk(f);else if(e.name==="package.json"){let j;try{j=JSON.parse(fs.readFileSync(f))}catch{continue}if(want[j.name]){seen[j.name]=(seen[j.name]||0)+1;if(j.version!==want[j.name]){console.error("unpatched",j.name,j.version,f);process.exit(1)}}}}};walk(root);if(!seen.tar||!seen["cross-spawn"]){console.error("overlay missing",seen);process.exit(1)}const d=root+"/dist/node_modules";const t=require(d+"/tar"),c=require(d+"/cross-spawn");if(typeof t.extract!=="function"||typeof t.create!=="function")process.exit(1);const r=c.sync(process.execPath,["-p","40+2"],{encoding:"utf8"});if(r.status!==0||r.stdout.trim()!=="42")process.exit(1)' /usr/local/lib/node_modules/pnpm; \
     node "${deps}/node-gyp/bin/node-gyp.js" --version; \
     pnpm --version
 ENV RUSTUP_HOME=/usr/local/rustup

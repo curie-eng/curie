@@ -1,2 +1,6 @@
-# runner.Dockerfile copies only from other images, so nothing else here is build input.
+# runner.Dockerfile copies from other images and from the committed pnpm-overlay lockfiles; nothing else here is build input.
 *
+!pnpm-overlay
+!pnpm-overlay/*
+!pnpm-overlay/*/package.json
+!pnpm-overlay/*/package-lock.json

@@ -19,6 +19,9 @@ FROM ghcr.io/curie-eng/curie-worker:${BASE_TAG}
 # Pinned; the client negotiates down to the host daemon's API version. A
 # release built with a Go toolchain carrying no fixable Critical advisories.
 USER 0
+# The SHA-256 values below are Docker's published docker-<version>.tgz.sha256
+# for each architecture, and were confirmed against the downloaded bytes; they
+# belong to this version, so change them together with DOCKER_CLI_VERSION.
 ARG DOCKER_CLI_VERSION=29.10.1
 # TARGETARCH is set automatically by buildx per target platform (amd64/arm64).
 # Docker publishes the static CLI tarball under x86_64/ and aarch64/ dirs, so map
@@ -26,13 +29,14 @@ ARG DOCKER_CLI_VERSION=29.10.1
 ARG TARGETARCH
 RUN set -eux; \
     case "${TARGETARCH}" in \
-      amd64) DOCKER_ARCH=x86_64 ;; \
-      arm64) DOCKER_ARCH=aarch64 ;; \
+      amd64) DOCKER_ARCH=x86_64; DOCKER_SHA256=061642059fa7f2ed9b2f04a327a951cff4249585cf04b2661c2a6539197c9962 ;; \
+      arm64) DOCKER_ARCH=aarch64; DOCKER_SHA256=a38c8a9ef6d17bce07499bfd3a3688542274769dc3b4f75c06ea2705fe65053e ;; \
       *) echo "unsupported TARGETARCH: ${TARGETARCH}" >&2; exit 1 ;; \
     esac; \
     apt-get update; \
     apt-get install -y --no-install-recommends curl ca-certificates; \
     curl -fsSL "https://download.docker.com/linux/static/stable/${DOCKER_ARCH}/docker-${DOCKER_CLI_VERSION}.tgz" -o /tmp/docker.tgz; \
+    echo "${DOCKER_SHA256}  /tmp/docker.tgz" | sha256sum -c -; \
     tar -xzf /tmp/docker.tgz -C /tmp; \
     install -m 0755 /tmp/docker/docker /usr/local/bin/docker; \
     rm -rf /tmp/docker.tgz /tmp/docker; \
