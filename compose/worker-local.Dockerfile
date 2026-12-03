@@ -16,9 +16,10 @@ FROM ghcr.io/curie-eng/curie-worker:${BASE_TAG}
 # Install only the static docker client binary from the official release tarball
 # (the tarball also carries dockerd/containerd, which we deliberately do not
 # install -- the daemon is the host's, reached through /var/run/docker.sock).
-# Pinned; a client this age negotiates down to the host daemon's API version.
+# Pinned; the client negotiates down to the host daemon's API version. A
+# release built with a Go toolchain carrying no fixable Critical advisories.
 USER 0
-ARG DOCKER_CLI_VERSION=27.5.1
+ARG DOCKER_CLI_VERSION=29.10.1
 # TARGETARCH is set automatically by buildx per target platform (amd64/arm64).
 # Docker publishes the static CLI tarball under x86_64/ and aarch64/ dirs, so map
 # the Go-style arch name to the download arch instead of hardcoding x86_64.

@@ -17,6 +17,27 @@ RUN apt-get update \
     && apt-get install -y --no-install-recommends build-essential cmake pkg-config \
     && rm -rf /var/lib/apt/lists/*
 RUN npm install -g --ignore-scripts pnpm@9.15.9
+# pnpm 9.15.9 is the last 9.x release and still bundles node-gyp's dependency
+# tree with tar 6.2.1 and cross-spawn 7.0.6, both flagged Critical with fixes
+# only in later releases. Keep pnpm on the major the repositories pin and swap
+# those two packages for patched releases in place (tar 7 keeps the CommonJS
+# extract/create API node-gyp calls). The build fails if either old copy
+# survives or the replacements stop loading.
+RUN set -eu; \
+    deps=/usr/local/lib/node_modules/pnpm/dist/node_modules; \
+    overlay="$(mktemp -d)"; \
+    npm install --prefix "${overlay}" --ignore-scripts --no-audit --no-fund tar@7.5.24 cross-spawn@7.1.0; \
+    rm -rf "${deps}/tar" "${deps}/cross-spawn"; \
+    mv "${overlay}/node_modules/cross-spawn" "${deps}/cross-spawn"; \
+    mv "${overlay}/node_modules/tar" "${deps}/tar"; \
+    mkdir "${deps}/tar/node_modules"; \
+    for dep in @isaacs chownr minipass minizlib yallist; do \
+        mv "${overlay}/node_modules/${dep}" "${deps}/tar/node_modules/${dep}"; \
+    done; \
+    rm -rf "${overlay}"; \
+    node -e 'const d=process.argv[1];const t=require(d+"/tar");const c=require(d+"/cross-spawn");if(typeof t.extract!=="function"||typeof t.create!=="function"||typeof c.sync!=="function")process.exit(1);if(require(d+"/tar/package.json").version!=="7.5.24"||require(d+"/cross-spawn/package.json").version!=="7.1.0")process.exit(1)' "${deps}"; \
+    node "${deps}/node-gyp/bin/node-gyp.js" --version; \
+    pnpm --version
 ENV RUSTUP_HOME=/usr/local/rustup
 ENV CARGO_HOME=${HOME}/.cargo
 ENV UV_CACHE_DIR=${HOME}/.cache/uv
@@ -34,14 +55,16 @@ RUN set -eu; \
     echo "${sha256}  /tmp/cargo-nextest.tar.gz" | sha256sum -c -; \
     tar -xzf /tmp/cargo-nextest.tar.gz -C /usr/local/cargo/bin cargo-nextest; \
     rm /tmp/cargo-nextest.tar.gz
-# Official Helm archives, the same v3.16.4 pin as the CLI chart-consumer CI.
+# Official Helm archives. The newest 3.x release whose Go toolchain and
+# dependencies carry no fixable Critical advisories (3.16.4, the pin the CLI
+# chart-consumer CI uses, was built with Go 1.22.7 and grpc 1.65.0).
 # Checksums are the published .sha256sum values, verified against the bytes.
 RUN set -eu; \
-    version=3.16.4; \
+    version=3.22.1; \
     arch="$(dpkg --print-architecture)"; \
     case "${arch}" in \
-        amd64) sha256=fc307327959aa38ed8f9f7e66d45492bb022a66c3e5da6063958254b9767d179 ;; \
-        arm64) sha256=d3f8f15b3d9ec8c8678fbf3280c3e5902efabe5912e2f9fcf29107efbc8ead69 ;; \
+        amd64) sha256=896cf63684a42a723d61c980369d6e588330927deb13676ca0d85006dd6da0ea ;; \
+        arm64) sha256=4c29e286b279d170fa048ddfc3e4e83dcd069ca9c52102766ba672d7149e694d ;; \
         *) echo "unsupported helm architecture: ${arch}" >&2; exit 1 ;; \
     esac; \
     curl -fsSL "https://get.helm.sh/helm-v${version}-linux-${arch}.tar.gz" -o /tmp/helm.tar.gz; \
