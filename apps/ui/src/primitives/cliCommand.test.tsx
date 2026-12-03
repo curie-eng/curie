@@ -59,6 +59,36 @@ describe("cliCommand", () => {
     expect(names).toContain("skill");
   });
 
+  it("strips unused CLI prose and default metadata from the browser manifest", () => {
+    const strippedKeys = new Set([
+      "about",
+      "help",
+      "default_values",
+      "possible_values",
+      "short",
+      "global",
+      "required",
+    ]);
+    const walk = (node: Record<string, unknown>) => {
+      for (const key of Object.keys(node)) {
+        expect(strippedKeys.has(key), `unexpected command key ${key}`).toBe(false);
+      }
+      if (Array.isArray(node.args)) {
+        for (const arg of node.args as Record<string, unknown>[]) {
+          for (const key of Object.keys(arg)) {
+            expect(strippedKeys.has(key), `unexpected arg key ${key}`).toBe(false);
+          }
+          expect(typeof arg.id).toBe("string");
+          expect(typeof arg.positional).toBe("boolean");
+        }
+      }
+      if (Array.isArray(node.subcommands)) {
+        for (const sub of node.subcommands as Record<string, unknown>[]) walk(sub);
+      }
+    };
+    walk(commandManifest as unknown as Record<string, unknown>);
+  });
+
   it("feeds CliHint a resolved command that is copied verbatim", () => {
     const command = cliCommand("local.message", { text: "hi", channel: "C1" });
     render(

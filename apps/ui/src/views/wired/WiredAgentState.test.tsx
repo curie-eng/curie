@@ -2,9 +2,11 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import { render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { StoreProvider } from "../../state/store";
+import { ConsoleSessionGate } from "../../state/session";
 import { WiredAgentState } from "./WiredAgentState";
 import {
   ApiError,
+  getConsoleSession,
   listStateNamespaces,
   listStateEntries,
   type StateNamespace,
@@ -16,6 +18,7 @@ vi.mock("../../api/client", async (importOriginal) => {
   const actual = await importOriginal<typeof import("../../api/client")>();
   return {
     ...actual,
+    getConsoleSession: vi.fn(),
     listStateNamespaces: vi.fn(),
     listStateEntries: vi.fn(),
   };
@@ -134,5 +137,44 @@ describe("WiredAgentState under console-session auth (#1047)", () => {
     expect(screen.getByText("dedupe")).toBeInTheDocument();
     expect(screen.queryByText(STATE_401)).not.toBeInTheDocument();
     expect(screen.queryAllByTestId("state-entry")).toHaveLength(0);
+  });
+
+  it("skips guaranteed-401 probes on subsequent agent visits in the same console session", async () => {
+    vi.mocked(getConsoleSession).mockResolvedValue({
+      subject: "operator@example.com",
+      expires_at: "2026-07-24T12:00:00+00:00",
+      kind: "operator",
+      principal: null,
+    });
+    vi.mocked(listStateNamespaces).mockRejectedValue(new ApiError(401, STATE_401));
+
+    const { rerender } = render(
+      <StoreProvider>
+        <ConsoleSessionGate>
+          <WiredAgentState agentId="a1" />
+        </ConsoleSessionGate>
+      </StoreProvider>,
+    );
+
+    expect(await screen.findByTestId("state-unavailable")).toBeInTheDocument();
+    expect(listStateNamespaces).toHaveBeenCalledTimes(1);
+
+    // Switching to another agent in the same console session must not re-fire a
+    // guaranteed-401 request, while still rendering the honest unavailable notice.
+    rerender(
+      <StoreProvider>
+        <ConsoleSessionGate>
+          <WiredAgentState agentId="a2" />
+        </ConsoleSessionGate>
+      </StoreProvider>,
+    );
+    expect(screen.getByTestId("state-unavailable")).toBeInTheDocument();
+    expect(listStateNamespaces).toHaveBeenCalledTimes(1);
+
+    // Explicit Refresh still probes the server and clears the refusal if it succeeds.
+    vi.mocked(listStateNamespaces).mockResolvedValueOnce(NAMESPACES);
+    await userEvent.click(screen.getByRole("button", { name: "Refresh" }));
+    expect(await screen.findByText("approvals")).toBeInTheDocument();
+    expect(listStateNamespaces).toHaveBeenCalledTimes(2);
   });
 });
