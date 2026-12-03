@@ -60,7 +60,10 @@ def relay(budget, send):
             self.wfile.write(response)
 
     with serving(ThreadingHTTPServer(("127.0.0.1", 0), Upstream)) as upstream:
-        route = RelayRoute(upstream, "fixture-model", "fixture-credential", {})
+        route = RelayRoute.from_config(
+            {"base_url": upstream, "allowed_models": ["fixture-model"]},
+            "fixture-credential",
+        )
         with serving(relay_server(("127.0.0.1", 0), route, budget)) as base:
             yield base, seen
 
@@ -254,3 +257,23 @@ def test_native_runner_route_clamps_the_next_model_request(tmp_path, monkeypatch
         anyio.run(two_turns, options)
         assert [ceiling for _, ceiling in seen] == [10, 4]
     assert budget.finish()["observed_output_tokens"] == 10
+
+
+@pytest.mark.parametrize("models", [[], ["fixture-*"], ["fixture-model-high"], ["one", "two"]])
+def test_relay_requires_one_exact_model_from_config(models):
+    with pytest.raises(BudgetRefusal, match="invalid_model_allowlist"):
+        RelayRoute.from_config(
+            {"base_url": "http://127.0.0.1:1", "allowed_models": models},
+            "fixture-credential",
+        )
+
+
+def test_relay_refuses_a_different_model_before_upstream():
+    budget = SessionBudget(10)
+    with relay(budget, lambda _label, maximum: message(maximum)) as (base, seen):
+        status, body = invoke(base, 3, "model override", model="other-model")
+        assert status == 400
+        assert json.loads(body)["error"]["message"] == "model_not_allowed"
+        assert seen == []
+        assert invoke(base, 3, "accepted")[0] == 200
+        assert seen == [("accepted", 3)]

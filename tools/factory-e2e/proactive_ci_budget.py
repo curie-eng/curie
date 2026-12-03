@@ -196,6 +196,32 @@ class RelayRoute:
     upstream_headers: Mapping[str, str] = field(repr=False)
     forward_headers: tuple[str, ...] = ()
 
+    @classmethod
+    def from_config(cls, config: Mapping[str, Any], access_token: str) -> RelayRoute:
+        models = config.get("allowed_models")
+        if (
+            not isinstance(models, list)
+            or len(models) != 1
+            or not isinstance(models[0], str)
+            or not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9._-]*", models[0])
+            or models[0].endswith("-high")
+        ):
+            raise BudgetRefusal("invalid_model_allowlist")
+        try:
+            upstream_headers = {
+                name: Path(reference).read_text().strip()
+                for name, reference in config.get("upstream_header_refs", {}).items()
+            }
+            return cls(
+                config["base_url"],
+                models[0],
+                access_token,
+                upstream_headers,
+                tuple(config.get("forward_headers", ())),
+            )
+        except (AttributeError, KeyError, OSError, TypeError, ValueError):
+            raise BudgetRefusal("invalid_model_route") from None
+
     def __post_init__(self) -> None:
         url = urlsplit(self.base_url)
         if (

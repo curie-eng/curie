@@ -1938,7 +1938,7 @@ The config is a JSON object. A live config uses these fields.
 | `mode` | `live` for the dedicated fixture. |
 | `fixture` | Repository path and numeric ID, target `ref` and `head_sha`, `wrapper_workflow_id`, `child_workflow_id`, exact `cron`, `wrapper_run_id`, expected `job`, and original Vitest `assertion` name. |
 | `github` | `app_dir` as accepted by the factory harness, engineer `engineer_token_ref` file and numeric `engineer_id`, and the fixture owner's authenticated `admin_login`. |
-| `install` | Explicit Kubernetes `context`, unused test `namespace`, `priority_classes` for platform and sandbox, `docker_context`, `builder`, unused loopback `registry_port`, and candidate `curie` executable. |
+| `install` | Explicit Kubernetes `context`, unused test `namespace`, unique `priority_classes` for platform and sandbox in that order, `docker_context`, `builder`, unused loopback `registry_port`, and candidate `curie` executable. |
 | `ledger` | Path to the existing private session reservation database. |
 | `fixture_cleanup_manifest` | Private ownership and restore record registered before creating the fixture. |
 
@@ -1954,6 +1954,7 @@ dispatch supports rehearsal and is refused by the scheduled smoke.
 Scripted mode supplies `fixture` and a local `recording` matching the
 synthetic GitHub response shapes in the tests. Its smoke executes the same
 evidence judgments with recorded responses. The live smoke installs the
-candidate and verifies its running image digests and revision labels. Downstream
+candidate with release-owned PriorityClasses and verifies its running image digests and
+revision labels. Cleanup verifies the PriorityClasses are absent. Downstream
 product cases report pending until their paths exist. A pending verification
 or an unverified cleanup exits nonzero.

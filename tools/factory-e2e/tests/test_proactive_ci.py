@@ -200,3 +200,56 @@ def test_autonomy_interfaces_publish_the_workflow_policy_levels():
     assert policy_selection("inherit") == 2
     assert policy_selection(PILOT_CI_OVERRIDE) == 3
     assert policy_selection(AutonomyLevel.OFF) == 0
+
+
+def test_candidate_uses_unique_configured_priority_classes():
+    from proactive_ci_live import _priority_names, _priority_values
+
+    names = _priority_names({"install": {"priority_classes": ["acme-platform", "acme-sandbox"]}})
+    values = {
+        "priorityClasses": {
+            kind: {"create": False, "name": name}
+            for kind, name in zip(("platform", "sandbox"), names, strict=True)
+        }
+    }
+    applied = _priority_values(values)
+    assert applied["priorityClasses"] == {
+        "platform": {"create": True, "name": "acme-platform"},
+        "sandbox": {"create": True, "name": "acme-sandbox"},
+    }
+
+
+@pytest.mark.parametrize("reserved", ["curie-platform", "curie-sandbox"])
+def test_candidate_refuses_shared_priority_class_names(reserved):
+    from proactive_ci_live import _priority_names
+
+    with pytest.raises(Unverified, match="invalid_candidate_priority_classes"):
+        _priority_names({"install": {"priority_classes": ["acme-fixture", reserved]}})
+
+
+def test_candidate_cleanup_refuses_to_delete_another_releases_priority_class():
+    from proactive_ci_live import _delete_priorities
+
+    calls = []
+
+    class SharedCluster:
+        namespace = "test-acme-fixture"
+        release = "acme-fixture"
+
+        def kubectl(self, *args):
+            calls.append(args)
+            return json.dumps(
+                {
+                    "metadata": {
+                        "name": args[2],
+                        "annotations": {
+                            "meta.helm.sh/release-name": "acme-shared",
+                            "meta.helm.sh/release-namespace": "acme-shared",
+                        },
+                    }
+                }
+            )
+
+    with pytest.raises(Unverified, match="candidate_priority_class_owner_mismatch"):
+        _delete_priorities(SharedCluster(), ["acme-platform"])
+    assert calls == [("get", "priorityclass", "acme-platform", "--ignore-not-found", "-o", "json")]

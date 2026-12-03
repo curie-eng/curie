@@ -35,6 +35,64 @@ class Candidate(fe.Preflight):
         super()._buildx(argv, name)
 
 
+def _priority_names(config: dict[str, Any]) -> list[str]:
+    names = config["install"]["priority_classes"]
+    if (
+        not isinstance(names, list)
+        or len(names) != 2
+        or any(
+            not isinstance(name, str) or not re.fullmatch(r"[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?", name)
+            for name in names
+        )
+        or names[0] == names[1]
+        or set(names) & {"curie-platform", "curie-sandbox"}
+    ):
+        raise Unverified("invalid_candidate_priority_classes")
+    return names
+
+
+def _priority_values(values: dict[str, Any]) -> dict[str, Any]:
+    for key in ("platform", "sandbox"):
+        values["priorityClasses"][key]["create"] = True
+    return values
+
+
+def _priority_objects(candidate: Candidate, names: list[str]) -> list[dict[str, Any]]:
+    rows = []
+    for name in names:
+        output = candidate.kubectl(
+            "get",
+            "priorityclass",
+            name,
+            "--ignore-not-found",
+            "-o",
+            "json",
+        )
+        if output.strip():
+            rows.append(json.loads(output)["metadata"])
+    return rows
+
+
+def _delete_priorities(candidate: Candidate, names: list[str]) -> dict[str, Any]:
+    for metadata in _priority_objects(candidate, names):
+        helm = metadata.get("annotations") or {}
+        if (
+            helm.get("meta.helm.sh/release-name") != candidate.release
+            or helm.get("meta.helm.sh/release-namespace") != candidate.namespace
+        ):
+            raise Unverified("candidate_priority_class_owner_mismatch")
+        candidate.kubectl(
+            "delete",
+            "priorityclass",
+            metadata["name"],
+            "--ignore-not-found",
+            "--wait=true",
+        )
+    if _priority_objects(candidate, names):
+        raise Unverified("candidate_priority_classes_remain")
+    return {"priority_classes_absent": True}
+
+
 def _candidate(
     config: dict[str, Any], target: FixtureTarget, sha: str, evidence: Path
 ) -> Candidate:
@@ -46,13 +104,7 @@ def _candidate(
     port = install["registry_port"]
     if type(port) is not int or not 1024 <= port <= 65535:
         raise Unverified("invalid_candidate_registry")
-    priorities = install["priority_classes"]
-    if (
-        not isinstance(priorities, list)
-        or len(priorities) != 2
-        or any(not re.fullmatch(r"[a-z0-9.-]+", name) for name in priorities)
-    ):
-        raise Unverified("invalid_candidate_priority_classes")
+    priorities = _priority_names(config)
     settings = {
         "CURIE_FACTORY_APP_DIR": github["app_dir"],
         "CURIE_FACTORY_REPO": target.repository,
@@ -113,28 +165,15 @@ def _checks(candidate: Candidate, config: dict[str, Any], target: FixtureTarget)
             db.execute("SELECT slot, purpose, candidate, token_limit FROM reservation LIMIT 0")
     except sqlite3.Error:
         raise Unverified("session_ledger_unavailable") from None
-    priority = subprocess.run(
-        [
-            "kubectl",
-            "--context",
-            candidate.config.kube_context,
-            "get",
-            "priorityclasses",
-            *config["install"]["priority_classes"],
-            "-o",
-            "name",
-        ],
-        capture_output=True,
-        text=True,
-        timeout=15,
-        check=False,
-    )
-    classes_ready = priority.returncode == 0 and len(priority.stdout.splitlines()) == 2
+    try:
+        classes_ready = not _priority_objects(candidate, _priority_names(config))
+    except fe.PreflightFailed:
+        raise Unverified("candidate_priority_class_read_unavailable") from None
     return {
         "app_identity": "pass",
         "engineer_identity": "pass",
         "session_ledger": "pass",
-        "priority_classes": "pass" if classes_ready else "missing",
+        "priority_classes": "pass" if classes_ready else "already_exists",
     }
 
 
@@ -255,12 +294,14 @@ def live_smoke(
     candidate = _candidate(config, target, sha, evidence)
     registry = candidate.namespace + "-registry"
     journal_path = evidence / "candidate-resources.json"
+    priorities = _priority_names(config)
     journal = {
         "candidate": sha,
         "namespace": candidate.namespace,
         "run_id": candidate.run_id,
         "registry": registry,
         "context": candidate.config.kube_context,
+        "priority_classes": priorities,
         "crds": [],
     }
     prior = read_object(journal_path) if journal_path.exists() else {}
@@ -269,7 +310,7 @@ def live_smoke(
         raise Unverified("candidate_cleanup_required")
     try:
         if _checks(candidate, config, target)["priority_classes"] != "pass":
-            raise Unverified("configured_priority_classes_missing")
+            raise Unverified("candidate_priority_class_already_exists")
         if _docker(config, "ps", "-a", "--filter", f"name=^/{registry}$", "--format", "{{.ID}}"):
             raise Unverified("candidate_registry_already_exists")
         write_observation(journal_path, journal)
@@ -315,10 +356,14 @@ def live_smoke(
             )
             if revision != sha:
                 raise Unverified("candidate_image_revision_mismatch")
+        candidate.teardown.push(
+            "priority classes",
+            lambda: _delete_priorities(candidate, priorities),
+        )
         candidate.create_namespace()
         journal["install_started"] = True
         write_observation(journal_path, journal)
-        candidate.install(egress_cidrs=())
+        candidate.install(egress_cidrs=(), extra_values=_priority_values)
         result, command = _observe(candidate, target)
         report = {
             **result,
@@ -428,12 +473,18 @@ def clean_fixture(config: dict[str, Any], sha: str, evidence: Path) -> dict[str,
                 journal.get("namespace") != candidate.namespace
                 or journal.get("context") != candidate.config.kube_context
                 or journal.get("registry") != candidate.namespace + "-registry"
+                or journal.get("priority_classes") != _priority_names(config)
             ):
                 raise Unverified("candidate_cleanup_target_mismatch")
             candidate.run_id = journal["run_id"]
             if not journal.get("cleanup_verified"):
                 candidate.created_crds = journal["crds"]
-                candidate.delete_namespaces()
+                try:
+                    candidate.delete_namespaces()
+                finally:
+                    _delete_priorities(candidate, journal["priority_classes"])
+            else:
+                _delete_priorities(candidate, journal["priority_classes"])
             for reference in journal.get("image_refs", ()):
                 if not reference.startswith(f"localhost:{config['install']['registry_port']}/"):
                     raise Unverified("candidate_image_ownership_unverified")
@@ -441,6 +492,8 @@ def clean_fixture(config: dict[str, Any], sha: str, evidence: Path) -> dict[str,
             _delete_registry(config, journal["registry"], candidate.run_id)
             if journal.get("install_started") and not journal.get("install_recorded"):
                 raise Unverified("candidate_cluster_cleanup_unverified")
+        if _priority_objects(candidate, _priority_names(config)):
+            raise Unverified("candidate_priority_classes_remain")
         if not all(
             candidate._namespace_absent(ns)
             for ns in (
