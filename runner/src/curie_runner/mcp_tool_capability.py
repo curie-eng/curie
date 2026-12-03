@@ -27,6 +27,7 @@ misconfiguration.
 
 from __future__ import annotations
 
+import functools
 import json
 import logging
 import os
@@ -389,25 +390,60 @@ def _bundle_server_configs(
     return configs
 
 
+@functools.lru_cache(maxsize=8)
+def _build_hosted_ssl_context(
+    ca_file: str | None,
+    ca_stat: tuple[int, int, int] | None,
+    openssl_cafile: str | None,
+    openssl_capath: str | None,
+) -> ssl.SSLContext:
+    del ca_stat  # Cache key component: invalidates when the CA file changes on disk.
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    context.load_verify_locations(
+        cafile=openssl_cafile if openssl_cafile and Path(openssl_cafile).is_file() else None,
+        capath=openssl_capath if openssl_capath and Path(openssl_capath).is_dir() else None,
+    )
+    if ca_file:
+        context.load_verify_locations(cafile=ca_file)
+    return context
+
+
+def _hosted_ssl_context() -> ssl.SSLContext:
+    ca_file = os.environ.get(CA_FILE_ENV) or None
+    ca_stat: tuple[int, int, int] | None = None
+    paths = ssl.get_default_verify_paths()
+    if ca_file is not None:
+        if not Path(ca_file).is_absolute():
+            raise _ProbeConfigurationError("hosted connector CA file must be absolute")
+        try:
+            info = os.stat(ca_file)
+        except OSError:
+            # Do not cache a missing or unreadable CA file; let OpenSSL raise as before.
+            context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+            context.load_verify_locations(
+                cafile=paths.openssl_cafile if Path(paths.openssl_cafile).is_file() else None,
+                capath=paths.openssl_capath if Path(paths.openssl_capath).is_dir() else None,
+            )
+            context.load_verify_locations(cafile=ca_file)
+            return context
+        ca_stat = (info.st_mtime_ns, info.st_size, info.st_ino)
+    return _build_hosted_ssl_context(
+        ca_file,
+        ca_stat,
+        paths.openssl_cafile,
+        paths.openssl_capath,
+    )
+
+
 def _hosted_http_client(
     headers: dict[str, str] | None = None,
     timeout: httpx2.Timeout | None = None,
     auth: httpx2.Auth | None = None,
 ) -> httpx2.AsyncClient:
-    context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
-    paths = ssl.get_default_verify_paths()
-    context.load_verify_locations(
-        cafile=paths.openssl_cafile if Path(paths.openssl_cafile).is_file() else None,
-        capath=paths.openssl_capath if Path(paths.openssl_capath).is_dir() else None,
-    )
-    if ca_file := os.environ.get(CA_FILE_ENV):
-        if not Path(ca_file).is_absolute():
-            raise _ProbeConfigurationError("hosted connector CA file must be absolute")
-        context.load_verify_locations(cafile=ca_file)
     return httpx2.AsyncClient(
         headers=headers,
         auth=auth,
-        verify=context,
+        verify=_hosted_ssl_context(),
         trust_env=False,
         timeout=timeout or httpx2.Timeout(MCP_DEFAULT_TIMEOUT, read=MCP_DEFAULT_SSE_READ_TIMEOUT),
     )

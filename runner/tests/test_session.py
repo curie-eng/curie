@@ -3314,3 +3314,50 @@ def test_status_retains_abandoned_side_effect_until_the_next_turn() -> None:
             assert (await (await client.get("/v1/status")).json())["side_effect_emitted"] is False
 
     anyio.run(go)
+
+
+def test_run_turn_skips_ndjson_reparse_for_text_deltas_and_preserves_state(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    parsed_types: list[str] = []
+    real_parse = session_module.parse_ndjson_line
+
+    def spying_parse(line: str) -> object:
+        frame = real_parse(line)
+        parsed_types.append(frame.type)
+        return frame
+
+    monkeypatch.setattr(session_module, "parse_ndjson_line", spying_parse)
+    script = [
+        AssistantMessage(
+            content=[
+                TextBlock(text='mentioning "type":"final" inside delta text'),
+                ToolUseBlock(id="tu1", name="Bash", input={"command": "echo ok"}),
+            ],
+            model="m",
+        ),
+        UserMessage(content=[ToolResultBlock(tool_use_id="tu1", content="ok")]),
+        AssistantMessage(content=[TextBlock(text="all done")], model="m"),
+        ResultMessage(
+            subtype="success",
+            duration_ms=1,
+            duration_api_ms=1,
+            is_error=False,
+            num_turns=2,
+            session_id="s",
+            result="all done",
+        ),
+    ]
+    runner, _fake = _runner(lambda: script)
+    events = _drain(runner, Event(type="message", text="go", user="U", ts="1"))
+    assert any(event.type == "text_delta" for event in events)
+    assert any(event.type == "tool_note" for event in events)
+    assert any(event.type == "side_effect_flag" for event in events)
+    assert events[-1].type == "final"
+    assert events[-1].status is SessionStatus.DONE
+    assert runner.side_effect_emitted is True
+    assert "text_delta" not in parsed_types
+    assert "tool_note" not in parsed_types
+    assert parsed_types == [
+        event.type for event in events if event.type in ("side_effect_flag", "final")
+    ]

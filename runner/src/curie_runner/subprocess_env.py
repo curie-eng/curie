@@ -16,26 +16,28 @@ Declared connector secrets are not platform credentials. ADR-0009 remote
 
 from __future__ import annotations
 
+import base64
 import ctypes
+import json
 import os
 import re
 import subprocess
 import sys
 import tempfile
-from collections.abc import Mapping, MutableMapping
+from collections.abc import Collection, Mapping, MutableMapping
 from pathlib import Path
 
-from curie_internal.connector_endpoints import UPLOAD_TOKENS_FILE_ENV
-from curie_telemetry.redact import held_secret_literals
-
-from .sdk_auth import (
-    API_KEY_ENV,
-    AUTH_TOKEN_ENV,
-    CREDENTIALS_ENV,
-    OAUTH_TOKEN_ENV,
-    InvalidEnvKeyError,
-    resolve_credential_env_keys,
-)
+# Keep this module stdlib-only so curie_bash.sh (-m curie_runner.shell_launcher)
+# and workspace_snapshot avoid importing pydantic or OpenTelemetry on cold start.
+# Parity with sdk_auth, aci_protocol.BootEnv, curie_internal.connector_endpoints,
+# and curie_telemetry.redact is pinned in test_subprocess_env.py.
+_CREDENTIALS_ENV = "CURIE_CREDENTIALS"
+_OAUTH_TOKEN_ENV = "CLAUDE_CODE_OAUTH_TOKEN"
+_API_KEY_ENV = "ANTHROPIC_API_KEY"
+_AUTH_TOKEN_ENV = "ANTHROPIC_AUTH_TOKEN"
+_MODEL_ENV_KEY_ENV = "CURIE_MODEL_ENV_KEY"
+_UPLOAD_TOKENS_FILE_ENV = "CURIE_CONNECTOR_UPLOAD_TOKENS_FILE"
+_CURIE_ENV_PREFIX = "CURIE_"
 
 # Names the Claude CLI parent reads. Hooks never receive them. The isolated
 # shell launcher removes them before Bash runs any user code. Its executable
@@ -86,9 +88,9 @@ def sdk_shell_env() -> dict[str, str]:
 
 CLI_PARENT_MODEL_KEYS = frozenset(
     {
-        API_KEY_ENV,
-        AUTH_TOKEN_ENV,
-        OAUTH_TOKEN_ENV,
+        _API_KEY_ENV,
+        _AUTH_TOKEN_ENV,
+        _OAUTH_TOKEN_ENV,
         "ANTHROPIC_FOUNDRY_API_KEY",
         "ANTHROPIC_CUSTOM_HEADERS",
     }
@@ -98,14 +100,54 @@ CLI_PARENT_MODEL_KEYS = frozenset(
 _PLATFORM_TOKEN_NAME = re.compile(r"(?:^|_)TOKENS?(?:_|[0-9]|$)")
 
 
+def _held_secret_literals(values: Collection[str]) -> tuple[str, ...]:
+    """Pure-stdlib equivalent of ``curie_telemetry.redact.held_secret_literals``."""
+
+    literals = {value for value in values if value}
+    for value in tuple(literals):
+        raw = value.encode()
+        for encoded in (
+            base64.standard_b64encode(raw).decode(),
+            base64.urlsafe_b64encode(raw).decode(),
+        ):
+            literals.update(form for form in (encoded, encoded.rstrip("=")) if len(form) >= 8)
+    return tuple(sorted(literals, key=lambda item: (-len(item), item)))
+
+
+def _parse_model_env_keys(raw: str) -> tuple[str, ...]:
+    """Pure-stdlib equivalent of ``sdk_auth.parse_env_keys``."""
+
+    try:
+        decoded: object = json.loads(raw)
+    except ValueError:
+        decoded = raw
+    if isinstance(decoded, str):
+        names = [decoded]
+    elif isinstance(decoded, list):
+        if not all(isinstance(item, str) for item in decoded):
+            raise ValueError("invalid model env key list")
+        names = [item for item in decoded if isinstance(item, str)]
+    else:
+        raise ValueError("invalid model env key")
+    keys = tuple(name.strip() for name in names if name.strip())
+    if not keys:
+        raise ValueError("empty model env key")
+    for key in keys:
+        if key.startswith(_CURIE_ENV_PREFIX) and key != _CREDENTIALS_ENV:
+            raise ValueError("reserved model env key")
+    return keys
+
+
 def model_credential_names(source: Mapping[str, str]) -> frozenset[str]:
     """Model credentials, including the installation's declared targets."""
 
-    names = set(CLI_PARENT_MODEL_KEYS) | {CREDENTIALS_ENV}
-    try:
-        names.update(resolve_credential_env_keys(dict(source)))
-    except (InvalidEnvKeyError, ValueError):
-        pass
+    names = set(CLI_PARENT_MODEL_KEYS) | {_CREDENTIALS_ENV}
+    raw = source.get(_MODEL_ENV_KEY_ENV, "").strip()
+    if raw:
+        try:
+            names.update(_parse_model_env_keys(raw))
+        except ValueError:
+            pass
     return frozenset(names)
 
 
@@ -124,7 +166,7 @@ def platform_credential_names(source: Mapping[str, str]) -> frozenset[str]:
         for key in source
         if key.startswith("CURIE_")
         and _PLATFORM_TOKEN_NAME.search(key)
-        and key != UPLOAD_TOKENS_FILE_ENV
+        and key != _UPLOAD_TOKENS_FILE_ENV
     )
     names.update(
         key for key in source
@@ -150,7 +192,8 @@ def shell_and_hook_env(
     denied = platform_credential_names(source)
     if extra:
         denied = denied | platform_credential_names({**source, **extra})
-    held = held_secret_literals([value for key, value in source.items() if key in denied and value])
+    denied_values = [value for key, value in source.items() if key in denied and value]
+    held = _held_secret_literals(denied_values) if denied_values else ()
     child = {
         key: value for key, value in source.items()
         if key not in denied and not any(secret in value for secret in held)
@@ -211,7 +254,11 @@ def proc_dumpable_library(source: Mapping[str, str]) -> str:
     return str(library)
 
 
-def cli_parent_env(source: Mapping[str, str]) -> dict[str, str]:
+def cli_parent_env(
+    source: Mapping[str, str],
+    *,
+    shell_env: Mapping[str, str] | None = None,
+) -> dict[str, str]:
     """Env to install for the moment the CLI is spawned.
 
     Same as the shell env, plus model SDK variables that were already set, plus
@@ -232,5 +279,5 @@ def cli_parent_env(source: Mapping[str, str]) -> dict[str, str]:
     existing = source.get("LD_PRELOAD", "")
     kept = [entry for entry in existing.split(":") if entry and entry != library]
     parent["LD_PRELOAD"] = ":".join([library, *kept])
-    parent.update(sdk_shell_env())
+    parent.update(sdk_shell_env() if shell_env is None else shell_env)
     return parent
