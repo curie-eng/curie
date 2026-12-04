@@ -781,6 +781,36 @@ describe("WorkItemDecisionCard (ADR 0299)", () => {
     );
   });
 
+  it("names the factory default's actor for an inherited level, apart from the workflow setting's", async () => {
+    const inherited = policy();
+    inherited.default = { level: 4, updated_by: { id: "7702", login: "defaulter" }, updated_at: "2026-12-03T09:00:00Z" };
+    inherited.workflows[0] = {
+      ...inherited.workflows[0],
+      override: "inherit",
+      effective: { level: 4, source: "default" },
+      updated_by: { id: "6601", login: "octocat" },
+    };
+    vi.mocked(getFactoryAutonomy).mockResolvedValue(inherited);
+    const card = await openDecision(RESOLVED_ALWAYS);
+
+    const readback = await within(card).findByTestId("work-item-decision-readback");
+    expect(readback).toHaveTextContent(
+      "Workflow level now: Autonomous (inherited from the factory default), factory default changed by defaulter; workflow setting changed by octocat",
+    );
+    expect(readback).not.toHaveTextContent("), changed by octocat");
+  });
+
+  it("names the workflow's actor for an explicit level even when the default has its own", async () => {
+    const explicit = policy();
+    explicit.default = { level: 2, updated_by: { id: "7702", login: "defaulter" }, updated_at: "2026-12-03T09:00:00Z" };
+    vi.mocked(getFactoryAutonomy).mockResolvedValue(explicit);
+    const card = await openDecision(RESOLVED_ALWAYS);
+
+    const readback = await within(card).findByTestId("work-item-decision-readback");
+    expect(readback).toHaveTextContent("Workflow level now: Autonomous (explicit), changed by octocat");
+    expect(readback).not.toHaveTextContent("defaulter");
+  });
+
   it("shows no decision card when the work item has none", async () => {
     vi.mocked(listWorkItems).mockResolvedValue({ items: [outcome()], limit: 50, truncated: false });
     vi.mocked(getWorkItem).mockResolvedValue(outcome({ decision: null }));

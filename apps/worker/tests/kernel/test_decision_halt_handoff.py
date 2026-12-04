@@ -109,6 +109,61 @@ def test_a_pending_decision_is_not_reprompted_when_the_status_is_unconfirmed(
     asyncio.run(exercise())
 
 
+def _no_decision_api_view() -> dict[str, Any]:
+    """An older API replica: it has no decision rows, so the asking request
+    reads as running with no question round posted."""
+
+    return {**VECTOR["request_view"], "questions_posted": False}
+
+
+def test_a_pending_decision_is_not_reprompted_when_an_older_api_reads_no_round(
+    make_harness,
+) -> None:
+    """The runner heard ``decision_pending``; a view saying ``questions_posted``
+    false cannot turn that into a request to publish, and the worker does not
+    even read it.
+
+    Red with the decision folded into the question signal: the older view
+    answers false and the continuation prompt asks the model to publish.
+    """
+
+    async def exercise() -> None:
+        items = _ApiRequestView(_no_decision_api_view())
+        opened, items, _ = await _run_execute(
+            make_harness,
+            [_stopped_then_ended("A person must decide."), [_done("continued")]],
+            work_items=items,
+        )
+
+        assert opened == [ISSUE_PROMPT]
+        assert items.views == []
+        [finish] = items.finishes
+        assert finish["detail"] == "A person must decide."
+
+    asyncio.run(exercise())
+
+
+def test_a_failed_scope_call_is_reprompted_when_an_older_api_reads_no_round(
+    make_harness,
+) -> None:
+    """Liveness: a failed scope call carries no decision signal, so the same
+    older view still re-prompts the unpublished turn as before."""
+
+    async def exercise() -> None:
+        items = _ApiRequestView(_no_decision_api_view())
+        opened, items, _ = await _run_execute(
+            make_harness,
+            [_stopped_then_ended("Refused.", failed=True), [_done("I could not finish.")]],
+            work_items=items,
+        )
+
+        assert len(opened) == 2
+        assert "publish_changes" in opened[1]
+        assert [view.questions_posted for view in items.views] == [False]
+
+    asyncio.run(exercise())
+
+
 def test_a_scope_that_proceeded_keeps_the_continuation_on_an_unconfirmed_read(
     make_harness,
 ) -> None:
