@@ -817,3 +817,69 @@ def test_a_webhook_reply_deferred_by_github_is_applied_by_the_webhook_mode_drain
     assert _receipts(case.view) == [("github", str(comment["id"]), "allowed_once")]
     cursors = _rows("SELECT etags FROM curie.factory_poll_cursors")
     assert not any(key in row["etags"] for row in cursors), cursors
+
+
+def _refuse_next(stack: Stack, method: str, suffix: str) -> None:
+    """The first ``method`` request to a path ending ``suffix`` answers 502."""
+
+    handle = stack.hub.handle
+    refused: list[str] = []
+
+    def refusing(request: httpx.Request) -> httpx.Response:
+        if request.method == method and request.url.path.endswith(suffix) and not refused:
+            refused.append(request.url.path)
+            stack.hub.writes.append((request.method, request.url.path, request.content))
+            return httpx.Response(502, json={"message": "Server Error"})
+        return handle(request)
+
+    stack.hub.handle = refusing  # type: ignore[method-assign]
+
+
+def _tick(stack: Stack) -> int:
+    async def deliver() -> int:
+        return await fdg.deliver_owed_decisions(
+            stack.site.sessions, get_settings(), stack.site.http
+        )
+
+    return stack.site.call(deliver)
+
+
+def test_a_decision_comment_github_refused_at_the_stop_is_posted_by_the_webhook_mode_tick(
+    stack: Stack,
+) -> None:
+    _refuse_next(stack, "POST", "/comments")
+    case = _stopped(stack, 8901)
+
+    assert _decision_comments(stack.site, case.job, case.view) == []
+    assert _decision(case.view)["github_comment_state"] == "pending"
+
+    assert _tick(stack) == 1
+
+    (comment,) = _decision_comments(stack.site, case.job, case.view)
+    assert fdg.decision_marker(case.view.id) in comment["body"]
+    assert _decision(case.view)["github_comment_state"] == "posted"
+    writes = len(stack.hub.writes)
+    assert _tick(stack) == 0
+    assert len(stack.hub.writes) == writes
+
+
+def test_a_resolution_whose_comment_edit_github_refused_is_refreshed_by_the_webhook_mode_tick(
+    stack: Stack,
+) -> None:
+    case = _stopped(stack, 8902)
+    (outstanding,) = _decision_comments(stack.site, case.job, case.view)
+    _refuse_next(stack, "PATCH", f"/comments/{outstanding['id']}")
+
+    _github(stack, case, _once(case.view), WRITER)
+
+    _resolved(stack, case, "allowed_once")
+    assert _decision(case.view)["github_comment_state"] == "pending"
+    (comment,) = _decision_comments(stack.site, case.job, case.view)
+    assert comment["body"] == outstanding["body"]
+    assert "is resolved: allowed once" not in comment["body"]
+
+    assert _tick(stack) == 1
+
+    (comment,) = _decision_comments(stack.site, case.job, case.view)
+    assert "is resolved: allowed once" in comment["body"]
+    assert _decision(case.view)["github_comment_state"] == "posted"
