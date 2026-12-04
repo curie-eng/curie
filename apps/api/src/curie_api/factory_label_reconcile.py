@@ -216,6 +216,7 @@ async def drain_webhook_answer_retries(
                     token=static_token(token),
                 ),
                 installation_id=installation_id,
+                client=client,
             )
         except Unavailable as exc:
             logger.info("factory answer retries for %s deferred: %s unavailable", repo, exc)

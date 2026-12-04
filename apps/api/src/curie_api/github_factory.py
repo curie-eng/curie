@@ -31,7 +31,13 @@ from curie_api.workitems.lifecycle import (
     same_repository,
 )
 
-from . import factory_intake_notices, factory_questions, factory_rediscovery, workitem_dispatch
+from . import (
+    factory_decision_github,
+    factory_intake_notices,
+    factory_questions,
+    factory_rediscovery,
+    workitem_dispatch,
+)
 from .config import Settings, get_settings
 from .factory_admission import (
     LABEL_REFUSAL_MARKER,
@@ -135,6 +141,8 @@ IGNORED = {
     "installation_mismatch",
     "not_outstanding",
     "not_after_question",
+    # Decision replies (ADR 0299): a reply that changed nothing.
+    *factory_decision_github.REFUSALS,
 }
 
 
@@ -1267,9 +1275,30 @@ async def handle_factory_delivery(
             mention=intake.mention,
             app_slug=await factory_app_slug(registry),
         )
-        await lock_issue(session, notice_issue(notice, registry))
         answered: WebhookResult | None = None
-        if notice.event == "issue_comment":
+        if notice.event == "issue_comment" and notice.comment_id is not None:
+            # A decision reply is decided first (ADR 0299), before the issue
+            # lock: its read back from GitHub and its authority check hold no
+            # lock. Any other comment goes on unchanged.
+            replying = notice
+            try:
+                answered = await factory_decision_github.admit_decision_reply(
+                    async_sessionmaker(session.bind, expire_on_commit=False),
+                    settings,
+                    client,
+                    issue=notice_issue(notice, registry),
+                    comment_id=notice.comment_id,
+                    claimed_body=notice.comment_body,
+                    claimed_author_id=notice.sender_id or None,
+                    tracker=lambda: _tracker(replying, registry=registry, client=client),
+                )
+            except FeedbackUnavailable:
+                # Settled with the retryable audit below, in this transaction.
+                await record_answer_retry(session, replying, registry)
+                raise
+        if answered is None:
+            await lock_issue(session, notice_issue(notice, registry))
+        if answered is None and notice.event == "issue_comment":
             # A comment is an answer first (#5787 decision 4); only a comment
             # that is not one goes on to today's mention or comment rules.
             commented = notice

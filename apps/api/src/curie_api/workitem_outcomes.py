@@ -36,6 +36,15 @@ from curie_api.forges.errors import ForgeError
 from curie_api.forges.hosts import issue_url as tracker_issue_url
 from curie_api.forges.ports import CodeHost
 from curie_api.forges.types import RepositoryRef, RollupState
+from curie_api.schemas.factory_decisions import (
+    FactoryDecisionActorOut,
+    FactoryDecisionEffectiveOut,
+    FactoryDecisionLevelOut,
+    FactoryDecisionOutcomeOut,
+    FactoryDecisionRepositoryOut,
+    FactoryDecisionWorkflowOut,
+    WorkItemDecisionOut,
+)
 from curie_api.schemas.workitems import (
     ResourceGateOut,
     WorkItemCiObservationOut,
@@ -54,8 +63,10 @@ from curie_api.schemas.workitems import (
     WorkItemTrackerOut,
 )
 
-from . import memory_rules_admission
+from . import factory_decisions, memory_rules_admission
 from .config import Settings
+from .factory_autonomy import AutonomyLevel
+from .factory_autonomy_levels import LEVELS
 from .factory_notices import start_failed_sentence
 from .factory_retry_policy import RetrySafety, condition_text
 from .models import (
@@ -885,7 +896,60 @@ async def load_outcome(
     if item is None or (agent_id is not None and item.agent_id != agent_id):
         return None
     ((view, lineage),) = await _views(session, [item], settings)
+    found = await factory_decisions.decision_view(session, item.id)
+    view.decision = None if found is None else decision_out(found)
     return view, item, lineage
+
+
+def _level_out(level: AutonomyLevel) -> FactoryDecisionLevelOut:
+    described = LEVELS[level]
+    return FactoryDecisionLevelOut(
+        level=int(level), name=described.name, permits=described.description
+    )
+
+
+def decision_out(view: factory_decisions.DecisionView) -> WorkItemDecisionOut:
+    """The console's view of one decision: an allowlist that never carries the
+    evidence, the approved paths or the patch digest."""
+
+    required = view.required_level
+    repository = view.workflow.repository
+    outcome = None
+    if view.choice is not None and view.actor is not None and view.resolved_at is not None:
+        assert view.surface is not None
+        outcome = FactoryDecisionOutcomeOut(
+            choice=view.choice,
+            actor=FactoryDecisionActorOut(id=view.actor.id, login=view.actor.login),
+            surface=view.surface,
+            resolved_at=view.resolved_at,
+            policy_version=view.policy_version,
+        )
+    return WorkItemDecisionOut(
+        id=view.id,
+        reference=view.reference,
+        question_version=view.question_version,
+        state=view.state,
+        category=view.category,
+        required_level="unknown" if required == "unknown" else int(required),
+        offered=list(view.offered),
+        effective=FactoryDecisionEffectiveOut(
+            level=int(view.effective.level),
+            name=LEVELS[view.effective.level].name,
+            source=view.effective.source,
+            policy_version=view.effective.version,
+        ),
+        proposed=None if required == "unknown" else _level_out(required),
+        workflow=FactoryDecisionWorkflowOut(
+            repository=FactoryDecisionRepositoryOut(
+                kind=repository.kind,
+                host=repository.host,
+                project_id=repository.project_id,
+                path=repository.path,
+            ),
+            workflow_id=view.workflow.workflow_id,
+        ),
+        outcome=outcome,
+    )
 
 
 async def observe_ci(

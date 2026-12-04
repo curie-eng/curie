@@ -24,6 +24,7 @@ from sqlalchemy.orm import aliased
 from sqlalchemy.sql.elements import ColumnElement
 
 from .. import (
+    factory_decisions,
     factory_questions,
     factory_retry_policy,
     factory_steering_execution,
@@ -3487,9 +3488,12 @@ async def admit_automatic_successor(
 
     Every origin refuses a cancelled WorkItem, a pending relabel, a closed
     pull request lineage, a request its publication still owns, a Curie
-    budget refusal, a spent allowance and a request whose ask was refused
+    budget refusal, a spent allowance, a request whose ask was refused
     for the question round cap (ADR 0286 decision 8), whatever its cause,
-    so owner loss cannot outrun the cap. Owner loss keeps its teardown based
+    so owner loss cannot outrun the cap, and a request that asked a factory
+    decision (ADR 0299): that decision's answer creates the one
+    continuation, whether it lands before or after this request's teardown,
+    so no automatic successor runs beside it. Owner loss keeps its teardown based
     exception: it needs no safety fact and adds no delay. An
     ordinary failure needs the worker's proved ``no_effects``, a policy
     disposition that allows a successor, and no queued newer revision. A
@@ -3521,6 +3525,7 @@ async def admit_automatic_successor(
         )
         is not None
         or await factory_questions.rounds_exhausted_for(session, work_item.id, predecessor.id)
+        or await factory_decisions.request_asked_decision(session, predecessor.id)
     ):
         return False
     if (

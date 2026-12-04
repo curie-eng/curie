@@ -361,7 +361,11 @@ export type WorkItemCi = Schemas["WorkItemCiOut"];
 
 export type WorkItemRequest = Schemas["WorkItemRequestOut"];
 
-export type WorkItemOutcome = Schemas["WorkItemOutcomeOut"];
+// The detail read carries the factory decision the work item waits on, else its
+// latest resolved one (ADR 0299); null on the list read.
+export type WorkItemOutcome = Omit<Schemas["WorkItemOutcomeOut"], "decision"> & {
+  decision?: WorkItemDecision | null;
+};
 
 export type WorkItemsList = Schemas["WorkItemOutcomeList"];
 
@@ -387,6 +391,99 @@ export async function getWorkItem(id: string): Promise<WorkItemOutcome> {
 export async function getWorkItemUsage(id: string): Promise<WorkItemUsage> {
   const resp = await request(`/work-items/${encodeURIComponent(id)}/usage`);
   return jsonOrThrow<WorkItemUsage>(resp);
+}
+
+// ---- Factory work-item decisions (ADR 0299) ----
+//
+// A governed factory repair above its workflow's autonomy level stops and asks.
+// "once" allows this work item's proposed repair only; "always" sets the
+// workflow's own level to the level the repair needs, offered only when that
+// level is known. The answer names the decision, the version and the level the
+// person saw, so an offer refreshed in the meantime is answered `stale` with the
+// current one. `request_key` names one submission: resending it returns the
+// recorded result. The evidence a decision records never reaches the console.
+
+export type WorkItemDecisionChoice = "once" | "always";
+
+export interface WorkItemDecisionLevel {
+  level: number;
+  name: string;
+  permits: string;
+}
+
+export interface WorkItemDecision {
+  id: string;
+  reference: string;
+  question_version: number;
+  state: "outstanding" | "allowed_once" | "always_allowed";
+  category: string;
+  required_level: number | "unknown";
+  offered: WorkItemDecisionChoice[];
+  effective: { level: number; name: string; source: "default" | "override"; policy_version: number };
+  proposed: WorkItemDecisionLevel | null;
+  workflow: {
+    repository: { kind: string; host: string; project_id: string; path: string };
+    workflow_id: number;
+  };
+  outcome: {
+    choice: WorkItemDecisionChoice;
+    actor: { id: string; login: string };
+    surface: "github" | "slack" | "console";
+    resolved_at: string;
+    policy_version: number | null;
+  } | null;
+}
+
+export interface WorkItemDecisionAnswer {
+  decision_id: string;
+  question_version: number;
+  choice: WorkItemDecisionChoice;
+  displayed_level: number | "unknown";
+  request_key: string;
+}
+
+export interface WorkItemDecisionApplied {
+  result: "allowed_once" | "always_allowed";
+  decision: WorkItemDecision;
+}
+
+/**
+ * A coded refusal of the decision route: `link_required`, `link_ambiguous`,
+ * `not_eligible`, `authority_unavailable`, `already_decided` and `stale` (both
+ * with the decision as it now stands), `closed`, `choice_not_offered`, ...
+ */
+export class WorkItemDecisionRefusal extends ApiError {
+  code: string;
+  decision: WorkItemDecision | null;
+  constructor(status: number, code: string, message: string, decision: WorkItemDecision | null) {
+    super(status, message);
+    this.name = "WorkItemDecisionRefusal";
+    this.code = code;
+    this.decision = decision;
+  }
+}
+
+export async function decideWorkItem(
+  agentId: string,
+  workItemId: string,
+  answer: WorkItemDecisionAnswer,
+): Promise<WorkItemDecisionApplied> {
+  const resp = await request(
+    `/agents/${encodeURIComponent(agentId)}/work-items/${encodeURIComponent(workItemId)}/decision`,
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(answer),
+    },
+  );
+  if (resp.ok) return (await resp.json()) as WorkItemDecisionApplied;
+  const body = await resp.json().catch(() => null);
+  const detail = detailOf(body);
+  if (detail && typeof detail.code === "string" && typeof detail.message === "string") {
+    const decision = detail.decision && typeof detail.decision === "object" ? (detail.decision as WorkItemDecision) : null;
+    throw new WorkItemDecisionRefusal(resp.status, detail.code, detail.message, decision);
+  }
+  throw new ApiError(resp.status, describeError(body) || resp.statusText || `HTTP ${resp.status}`);
 }
 
 // The open /config endpoint (no credential required) carries the configurable

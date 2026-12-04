@@ -371,14 +371,17 @@ async def _linked_code_host(
     registry: ForgeRegistry,
     client: httpx.AsyncClient,
     principal_id: uuid.UUID,
-    run: _Run,
+    repository: RepositoryRef,
+    installation_id: int | None,
 ) -> tuple[CodeHost, _Link] | FactorySlackSteerOut:
-    code_host = _code_host(registry, client, run.repository, run.installation_id)
+    """The code host of ``repository`` and the principal's sole active link on it."""
+
+    code_host = _code_host(registry, client, repository, installation_id)
     if isinstance(code_host, FactorySlackSteerOut):
         return code_host
     if not supports(code_host.capabilities, Operation.ACCOUNT_LOGIN):
         return _refused("code_host_identity_unsupported")
-    links = await _links(session, principal_id, run.repository)
+    links = await _links(session, principal_id, repository)
     if not links:
         return _refused("code_host_identity_missing")
     if len(links) != 1:
@@ -590,7 +593,9 @@ async def _authorize(
         if run.public_channel and not repository_allowed(settings, run.repository):
             return RefusedSteering(reason="repository_mismatch")
         registry = forges_registry(settings)
-        linked = await _linked_code_host(reader, registry, client, principal_id, run)
+        linked = await _linked_code_host(
+            reader, registry, client, principal_id, run.repository, run.installation_id
+        )
         if isinstance(linked, FactorySlackSteerOut):
             return RefusedSteering(reason=linked.outcome)
         code_host, link = linked
@@ -1114,6 +1119,12 @@ async def steer(
         content_sha256=ledger.digest(receipt.body),
         evidence_json=evidence.model_dump_json(),
     )
+    # A decision reply (ADR 0299) is answered before, and instead of, steering.
+    from .factory_decision_slack import decide
+
+    decided = await decide(session, receipt, source, settings=settings, client=client)
+    if decided is not None:
+        return decided
     authority = await _authorize(session, source, settings=settings, client=client)
     if isinstance(authority, RefusedSteering):
         return _ordinary_answer(authority)

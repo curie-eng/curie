@@ -161,6 +161,15 @@ _HEADLINES: Final = {
     "pull_request_branch_mismatch": "This factory run's pull request moved to another branch.",
     "objective_too_large": "This message is too long to queue as a revision.",
     "admission_refused": "This message was refused as a revision.",
+    # A decision reply (ADR 0299); ``render_decision_reply`` names the reference.
+    "decision_applied": "The decision was recorded. The run continues.",
+    "decision_already_decided": "This decision was already decided. Nothing changed.",
+    "decision_stale": "This decision is out of date, so nothing changed.",
+    "decision_not_eligible": "You cannot make this decision for this run. Nothing changed.",
+    "decision_unavailable": (
+        "This decision could not be checked right now. It is still waiting; reply again later."
+    ),
+    "decision_not_found": "No such decision is waiting in this run's thread. Nothing changed.",
 }
 _FALLBACK_HEADLINE: Final = "This message was refused as a revision."
 # Every refusal can follow an earlier attempt of the same delivery whose
@@ -252,6 +261,9 @@ class SteeringReply:
     # and leaves the placeholder alone, because the progress lane renders the
     # run's card into it (or posts the card first when there is none).
     progress_card: bool = False
+    # A decision reply's answer (ADR 0299): its text names only the decision
+    # reference, so a public thread shows it as it is.
+    decision: bool = False
 
     @property
     def admitted(self) -> bool:
@@ -321,6 +333,61 @@ def render_reply(
         lines.append(_EARLIER_ATTEMPTS)
     lines.append(_detail(outcome, reason))
     return "\n".join(lines)
+
+
+# A decision reply's outcomes (ADR 0299). The API answers them before, and
+# instead of, steering; the text names only the decision reference, which is
+# public-safe, so the same text serves a public thread.
+DECISION_OUTCOMES: Final = frozenset(
+    {
+        "decision_applied",
+        "decision_already_decided",
+        "decision_stale",
+        "decision_not_eligible",
+        "decision_unavailable",
+        "decision_not_found",
+    }
+)
+_DECISION_CLOSED: Final = frozenset({"not_governed", "work_item_cancelled"})
+
+
+def render_decision_reply(
+    outcome: str,
+    *,
+    reference: str | None,
+    current: str | None = None,
+    reason: str | None = None,
+) -> str:
+    """The plain reply to one decision answer; it always names the outcome code."""
+
+    ref = _plain(reference) if reference else "this decision"
+    if outcome == "decision_applied":
+        headline = (
+            f"Decision {ref} recorded: always allowed for this workflow. The run continues."
+            if reason == "always"
+            else f"Decision {ref} recorded: allowed once. The run continues."
+        )
+    elif outcome == "decision_already_decided":
+        headline = f"Decision {ref} was already decided. Nothing changed."
+    elif outcome == "decision_stale":
+        latest = f" The current decision is {_plain(current)}." if current else ""
+        headline = f"Decision {ref} is out of date, so nothing changed.{latest} Reply to that one."
+    elif outcome == "decision_not_eligible" and reason == "choice_not_offered":
+        headline = f"That choice is not offered for decision {ref}. Nothing changed."
+    elif outcome == "decision_not_eligible" and reason in _DECISION_CLOSED:
+        headline = f"Decision {ref} can no longer be answered. Nothing changed."
+    elif outcome == "decision_not_eligible":
+        headline = f"You cannot decide {ref} for this run. Nothing changed."
+    elif outcome == "decision_unavailable":
+        headline = (
+            f"Decision {ref} could not be checked right now. "
+            "It is still waiting; reply again later."
+        )
+    elif outcome == "decision_not_found":
+        headline = f"No decision {ref} is waiting in this run's thread. Nothing changed."
+    else:
+        headline = _HEADLINES.get(outcome, _FALLBACK_HEADLINE)
+    return "\n".join([headline, _detail(outcome, reason)])
 
 
 def render_kickoff_reply(outcome: str, *, reason: str | None = None) -> str:
@@ -540,6 +607,10 @@ class FactorySteeringClient:
                 return
             status = "received"
             body = "Received."
+        elif answer.decision:
+            # A decision answer's text names only its reference: public-safe.
+            status = answer.outcome
+            body = answer.text
         else:
             status = answer.outcome if answer.outcome in _HEADLINES else "admission_refused"
             body = f"{_HEADLINES[status]}\nOutcome: {status}"
@@ -636,6 +707,23 @@ class FactorySteeringClient:
             pending_text=UNCONFIRMED_TEXT,
         )
         outcome, reason, request_id, replayed = _decision(body, UNCONFIRMED_TEXT)
+        if outcome != NOT_MAPPED and (
+            outcome in DECISION_OUTCOMES or body.get("decision_reference") is not None
+        ):
+            # A decision reply: the API answered it instead of steering.
+            logger.info("factory decision reply %s outcome=%s", qevent.event_id, outcome)
+            try:
+                reference = _optional_text(body, "decision_reference")
+                current = _optional_text(body, "current_decision_reference")
+            except SteeringUnavailable as exc:
+                raise SteeringUnavailable(str(exc), pending_text=UNCONFIRMED_TEXT) from exc
+            return SteeringReply(
+                outcome=outcome,
+                text=render_decision_reply(
+                    outcome, reference=reference, current=current, reason=reason
+                ),
+                decision=True,
+            )
         url = None
         if outcome == ADMITTED and not public:
             url = _optional_text(body, "pull_request_url")
@@ -984,12 +1072,14 @@ __all__ = [
     "KICKOFF_UNCONFIGURED",
     "KICKOFF_UNCONFIRMED_TEXT",
     "FactorySteeringClient",
+    "DECISION_OUTCOMES",
     "MappedRoot",
     "STEER_PATH",
     "SteeringReply",
     "SteeringUnavailable",
     "UNCONFIRMED_TEXT",
     "UNCONFIGURED",
+    "render_decision_reply",
     "render_kickoff_reply",
     "render_reply",
 ]

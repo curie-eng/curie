@@ -14,6 +14,7 @@ from pydantic import (
 )
 
 from curie_api.factory_retry_policy import RetrySafety
+from curie_api.schemas.factory_decisions import WorkItemDecisionOut
 
 
 class IssueReadContextMint(BaseModel):
@@ -424,6 +425,9 @@ class WorkItemOutcomeOut(BaseModel):
     # by owner loss and ordinary failures together, and the limit.
     automatic_retries_used: int
     automatic_retry_limit: int
+    # The factory decision this work item waits on, else its latest resolved
+    # one (ADR 0299). Null on the list route and when it never asked one.
+    decision: WorkItemDecisionOut | None = None
 
 
 class WorkItemOutcomeList(BaseModel):
@@ -460,6 +464,13 @@ FactorySlackSteerOutcome = Literal[
     "authority_changed",
     "objective_too_large",
     "admission_refused",
+    # A decision reply in the run's thread (ADR 0299); it never steers.
+    "decision_applied",
+    "decision_already_decided",
+    "decision_stale",
+    "decision_not_eligible",
+    "decision_unavailable",
+    "decision_not_found",
 ]
 
 
@@ -490,6 +501,12 @@ class FactorySlackSteerOut(BaseModel):
     replayed: bool = False
     pull_request_url: str | None = Field(default=None, exclude_if=lambda value: value is None)
     reason: str | None = None
+    # A decision reply's reference as the person typed it, and for
+    # ``decision_stale`` the reference of the current offer.
+    decision_reference: str | None = Field(default=None, exclude_if=lambda value: value is None)
+    current_decision_reference: str | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
 
 
 class FactorySlackVoiceOut(BaseModel):
