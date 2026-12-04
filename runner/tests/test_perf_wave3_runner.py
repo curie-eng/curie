@@ -9,6 +9,8 @@ Covers:
 from __future__ import annotations
 
 import json
+import math
+import types
 import uuid
 from collections.abc import AsyncIterator
 from pathlib import Path
@@ -26,6 +28,7 @@ from curie_internal.connector_endpoints import (
 )
 from curie_runner import __main__ as boot
 from curie_runner import connectors as connectors_mod
+from curie_runner import memory_rules_context as mrc_module
 from curie_runner import otel as otel_mod
 from curie_runner.completion_contract import (
     CONTRACT_IMPLEMENTATION,
@@ -600,6 +603,124 @@ def test_initialize_session_waits_for_requester_and_rules_gates_concurrently(
         try:
             assert requester_entered.is_set()
             assert rules_entered.is_set()
+        finally:
+            await runner.close()
+
+    anyio.run(go)
+
+
+class _SimulatedDeadlines:
+    """A manual clock for ``anyio.move_on_after``: a deadline fires only when the
+    test advances time past it, so the test runs no real sleeps."""
+
+    def __init__(self) -> None:
+        self.now = 0.0
+        self._scopes: list[tuple[float, anyio.CancelScope]] = []
+
+    def move_on_after(self, delay: float | None) -> anyio.CancelScope:
+        scope = anyio.CancelScope()
+        if delay is not None and delay != math.inf:
+            self._scopes.append((self.now + delay, scope))
+        return scope
+
+    async def advance(self, seconds: float) -> None:
+        self.now += seconds
+        for deadline, scope in self._scopes:
+            if deadline <= self.now:
+                scope.cancel()
+        await anyio.wait_all_tasks_blocked()
+
+
+def test_rules_deadline_runs_from_the_requester_outcome_not_the_start_of_the_wait(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A slow requester leg must not eat the rules envelope's delivery window.
+
+    The worker delivers the requester envelope, then the rules one. On a simulated
+    clock the requester outcome arrives at t=100 s and the rules envelope at
+    t=200 s: past the 120 s deadline when counted from the start of the wait, but
+    100 s inside it when counted from the requester outcome.
+    """
+
+    clock = _SimulatedDeadlines()
+    monkeypatch.setattr(
+        mrc_module,
+        "anyio",
+        types.SimpleNamespace(Event=anyio.Event, move_on_after=clock.move_on_after),
+    )
+    bundle = _minimal_bundle(tmp_path)
+    env = {
+        "CURIE_PLUGIN_DIR": str(bundle),
+        "CURIE_SESSION_ID": "sess-slow-requester",
+        "CURIE_SANDBOX_ID": "sbx-slow-requester",
+        "CURIE_BUDGET": json.dumps({"max_output_tokens_per_run": 1000, "max_usd_per_day": 10.0}),
+        "CURIE_ISSUE_READ_URL": "https://api.example.com/issue-read",
+        "CURIE_ISSUE_READ_TOKEN": "placeholder-issue-token",
+    }
+    for key, value in env.items():
+        monkeypatch.setenv(key, value)
+
+    binding = ExecutionBinding(
+        tenant_id="0b6f6a52-2d4e-4f0a-9a43-3f1d8f6c1a01",
+        work_item_id="5d0e3c9b-8a7f-4b62-9e15-6c2a7b9d4e02",
+        execution_request_id="9a1c2e4f-6b8d-4e0a-8c3f-1d5e7a9b2c03",
+        execution_fence=1,
+    )
+
+    async def fake_bind(*_args: Any, **_kwargs: Any) -> BoundContract:
+        return BoundContract(
+            contract=CompletionContract(kind=CONTRACT_IMPLEMENTATION, execution=binding)
+        )
+
+    monkeypatch.setattr(boot, "bind_completion_contract", fake_bind)
+
+    release_requester = anyio.Event()
+
+    async def slow_requester_wait(
+        self: RequesterContextGate, _deadline_s: float = 120.0
+    ) -> RequesterNoneSelected:
+        await release_requester.wait()
+        self._decide(RequesterNoneSelected("none"))
+        return RequesterNoneSelected("none")
+
+    monkeypatch.setattr(RequesterContextGate, "wait", slow_requester_wait)
+
+    runner = boot.build_runner(RunnerConfig.from_env(env), fake_model=True)
+    rules_gate = attached_rules_gate(runner)
+    assert rules_gate is not None
+    envelope = json.dumps(
+        {
+            "envelope_version": 1,
+            "tenant_id": binding.tenant_id,
+            "work_item_id": binding.work_item_id,
+            "execution_request_id": binding.execution_request_id,
+            "execution_fence": 1,
+            "selection": {"kind": "absent", "reason": "no_rules"},
+        }
+    ).encode()
+
+    async def go() -> None:
+        async with anyio.create_task_group() as tg:
+            tg.cancel_scope.deadline = anyio.current_time() + 10
+            tg.start_soon(runner.start)
+            await anyio.wait_all_tasks_blocked()
+            await clock.advance(100)  # the requester leg is slow
+            release_requester.set()
+            await anyio.wait_all_tasks_blocked()
+            await clock.advance(100)  # t=200: 100 s after the requester outcome
+            status, _body = await rules_gate.deliver(envelope)
+            assert status == 200
+        try:
+            assert rules_gate.outcome == RulesNoneSelected("no_rules")
+            lines = [
+                line
+                async for line in runner.run_turn(
+                    Event(type="message", text="go", user="U0EXAMPLE1", ts="1")
+                )
+            ]
+            final = parse_ndjson("".join(lines))[-1]
+            assert final.type == "final"
+            assert "missing_envelope" not in final.text
         finally:
             await runner.close()
 
