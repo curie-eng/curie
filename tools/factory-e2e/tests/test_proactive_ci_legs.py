@@ -1124,6 +1124,84 @@ def test_leg2_drive_with_a_wired_store_goes_on_to_read_the_repository(monkeypatc
     assert engine.disposed
 
 
+def test_leg2_drive_reports_structured_intake_reasons_only():
+    import logging
+
+    async def capture():
+        logger = logging.getLogger("test.scheduled.intake")
+        logger.setLevel(logging.WARNING)
+        async with proactive_ci_admission._intake_reasons(logger.name) as seen:
+            logger.info("idle", extra={"reason": "scheduled_workflow_not_enrolled"})
+            logger.info("idle again", extra={"reason": "scheduled_workflow_not_enrolled"})
+            logger.info("free text naming octo-person")
+            logger.info("odd", extra={"reason": "Not A Reason Code"})
+            try:
+                raise RuntimeError("provider text")
+            except RuntimeError:
+                logger.exception("failed")
+        return logger, seen
+
+    logger, seen = asyncio.run(capture())
+    assert seen.reasons == ["scheduled_workflow_not_enrolled", "exception:RuntimeError"]
+    assert seen not in logger.handlers
+    assert logger.level == logging.WARNING
+
+
+class _EnrollingCandidate:
+    def __init__(self, *, status: int, workflows: list) -> None:
+        self.evidence = {"agent_id": "agent"}
+        self.api_key = "key"
+        self.status = status
+        self.workflows = workflows
+        self.calls: list[tuple[str, str, object]] = []
+
+    def api(self, method, path, *, headers, body=None):
+        assert headers == {"X-API-Key": "key"}
+        self.calls.append((method, path, body))
+        if method == "POST":
+            return self.status, {}
+        return 200, {"workflows": self.workflows}
+
+
+def test_leg2_enrolls_the_wrapper_workflow_and_reads_it_back():
+    target = FixtureTarget(**load(DISPATCH)["target"])
+    row = {"workflow_id": target.wrapper_workflow_id, "effective": {"level": 3}}
+    candidate = _EnrollingCandidate(status=201, workflows=[{"workflow_id": 1}, row])
+    assert proactive_ci_live._enroll(candidate, target) == row
+    method, path, body = candidate.calls[0]
+    assert (method, path) == ("POST", "/agents/agent/factory-autonomy/workflows")
+    assert body["workflow_id"] == target.wrapper_workflow_id
+    assert body["repository"]["project_id"] == str(target.repository_id)
+
+
+@pytest.mark.parametrize(
+    ("status", "listed", "reason"),
+    [(409, True, "candidate_enrollment_http_409"), (201, False, "candidate_enrollment_unread")],
+)
+def test_leg2_enrollment_refuses_a_refused_or_unread_enrollment(status, listed, reason):
+    target = FixtureTarget(**load(DISPATCH)["target"])
+    workflows = [{"workflow_id": target.wrapper_workflow_id}] if listed else []
+    candidate = _EnrollingCandidate(status=status, workflows=workflows)
+    with pytest.raises(Unverified, match=f"^{reason}$"):
+        proactive_ci_live._enroll(candidate, target)
+
+
+def test_leg2_release_binds_the_fixture_and_names_it_the_only_source():
+    target = FixtureTarget(**load(DISPATCH)["target"])
+    release = {
+        "priorityClasses": {"platform": {}, "sandbox": {}},
+        "factory": {"intake": "poll"},
+    }
+    values = proactive_ci_live._scheduled_values(target)(release)
+    assert values["factory"]["intake"] == "webhook"
+    (binding,) = values["factory"]["bindings"]
+    (repo,) = binding["repos"]
+    assert (repo["projectId"], repo["path"]) == (str(target.repository_id), target.repository)
+    (env,) = values["api"]["extraEnv"]
+    (source,) = json.loads(env["value"])
+    assert source["repository_id"] == target.repository_id
+
+
 class _FixtureBranches:
     """`Candidate.github` over fixture branches: main existed before the leg;
     the leg saw a factory branch and someone else's branch appear."""
