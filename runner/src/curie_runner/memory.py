@@ -30,17 +30,95 @@ or other scheme is reserved for a future loader and rejected loudly today.
 
 from __future__ import annotations
 
+import asyncio
+import contextlib
 import json
 import logging
-from collections.abc import Mapping, Sequence
+import weakref
+from collections.abc import AsyncIterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
-from typing import Any, Protocol, runtime_checkable
+from typing import Any, Protocol, Self, runtime_checkable
 
 import aiohttp
 from aci_protocol import BootEnv
 
 logger = logging.getLogger(__name__)
+
+_LOOP_SESSIONS: weakref.WeakKeyDictionary[
+    asyncio.AbstractEventLoop,
+    tuple[set[weakref.ref[aiohttp.ClientSession]], AsyncIterator[None]],
+] = weakref.WeakKeyDictionary()
+
+
+async def _loop_session_cleanup(
+    sessions: set[weakref.ref[aiohttp.ClientSession]],
+) -> AsyncIterator[None]:
+    """Close loop-scoped sessions cleanly during ``shutdown_asyncgens``."""
+    try:
+        yield
+    finally:
+        for ref in list(sessions):
+            session = ref()
+            if session is not None and not session.closed:
+                await session.close()
+        sessions.clear()
+
+
+async def _register_loop_session(
+    loop: asyncio.AbstractEventLoop, session: aiohttp.ClientSession
+) -> None:
+    entry = _LOOP_SESSIONS.get(loop)
+    if entry is None:
+        sessions: set[weakref.ref[aiohttp.ClientSession]] = set()
+        gen = _loop_session_cleanup(sessions)
+        _LOOP_SESSIONS[loop] = (sessions, gen)
+        await anext(gen)
+    else:
+        sessions, _ = entry
+    ref = weakref.ref(session, sessions.discard)
+    sessions.add(ref)
+
+
+class _SharedClientSession:
+    """Lazily reuse one ``aiohttp.ClientSession`` per running event loop.
+
+    Reuses keep-alive TCP/TLS connections across requests while falling back to
+    a fresh session if the running event loop changes (e.g. across tests).
+    Sessions are closed explicitly via ``aclose()`` or automatically during
+    event-loop shutdown so no sockets or ``ResourceWarning``s leak.
+    """
+
+    def __init__(self, timeout: aiohttp.ClientTimeout) -> None:
+        self._timeout = timeout
+        self._session: aiohttp.ClientSession | None = None
+        self._loop: asyncio.AbstractEventLoop | None = None
+
+    async def get(self) -> aiohttp.ClientSession:
+        loop = asyncio.get_running_loop()
+        if self._session is None or self._session.closed or self._loop is not loop:
+            session = aiohttp.ClientSession(timeout=self._timeout)
+            self._session = session
+            self._loop = loop
+            await _register_loop_session(loop, session)
+        return self._session
+
+    async def aclose(self) -> None:
+        session, self._session, self._loop = self._session, None, None
+        if session is not None and not session.closed:
+            await session.close()
+
+    def __del__(self) -> None:
+        session = self._session
+        loop = self._loop
+        if (
+            session is not None
+            and not session.closed
+            and loop is not None
+            and loop.is_running()
+        ):
+            with contextlib.suppress(RuntimeError):
+                loop.call_soon_threadsafe(loop.create_task, session.close())
 
 # The single log-shaped key inside the agent's memory namespace. The whole
 # namespace is reserved for memory; one append-only log key keeps load a single
@@ -180,6 +258,17 @@ class StateApiMemoryStore:
         # Normalize to no trailing slash so key URLs compose cleanly.
         self._base = namespace_url.rstrip("/")
         self._token = token
+        self._http = _SharedClientSession(aiohttp.ClientTimeout(total=15))
+
+    async def aclose(self) -> None:
+        """Close the underlying HTTP session if open."""
+        await self._http.aclose()
+
+    async def __aenter__(self) -> Self:
+        return self
+
+    async def __aexit__(self, *_exc: object) -> None:
+        await self.aclose()
 
     @property
     def _log_url(self) -> str:
@@ -189,18 +278,15 @@ class StateApiMemoryStore:
         return {"X-API-Key": self._token} if self._token else {}
 
     async def load(self) -> list[MemoryRecord]:
-        timeout = aiohttp.ClientTimeout(total=15)
-        async with aiohttp.ClientSession(timeout=timeout) as session:
-            async with session.get(self._log_url, headers=self._headers()) as resp:
-                if resp.status == 404:
-                    # No memory written yet -- a fresh agent, not an error.
-                    return []
-                if resp.status != 200:
-                    body = await resp.text()
-                    raise MemoryError(
-                        f"memory load failed: {resp.status} {body[:200]}"
-                    )
-                payload = await resp.json()
+        session = await self._http.get()
+        async with session.get(self._log_url, headers=self._headers()) as resp:
+            if resp.status == 404:
+                # No memory written yet -- a fresh agent, not an error.
+                return []
+            if resp.status != 200:
+                body = await resp.text()
+                raise MemoryError(f"memory load failed: {resp.status} {body[:200]}")
+            payload = await resp.json()
         value = payload.get("value")
         if not isinstance(value, list):
             raise MemoryError("memory log is not a JSON array")
@@ -211,18 +297,13 @@ class StateApiMemoryStore:
         return records
 
     async def append(self, record: MemoryRecord) -> None:
-        timeout = aiohttp.ClientTimeout(total=15)
         body = json.dumps({"item": record.to_dict()})
         headers = {**self._headers(), "Content-Type": "application/json"}
-        async with aiohttp.ClientSession(timeout=timeout) as session:
-            async with session.post(
-                f"{self._log_url}/append", data=body, headers=headers
-            ) as resp:
-                if resp.status not in (200, 201):
-                    text = await resp.text()
-                    raise MemoryError(
-                        f"memory append failed: {resp.status} {text[:200]}"
-                    )
+        session = await self._http.get()
+        async with session.post(f"{self._log_url}/append", data=body, headers=headers) as resp:
+            if resp.status not in (200, 201):
+                text = await resp.text()
+                raise MemoryError(f"memory append failed: {resp.status} {text[:200]}")
 
     async def replace(self, records: Sequence[MemoryRecord]) -> None:
         """Overwrite the log key with ``records`` via a blind PUT (#248).
@@ -233,19 +314,14 @@ class StateApiMemoryStore:
         before any turn appends, so there is no concurrent writer to race, and
         we want the compaction to land rather than 409 on a stale version.
         """
-        timeout = aiohttp.ClientTimeout(total=15)
         value = [record.to_dict() for record in records]
         body = json.dumps({"value": value})
         headers = {**self._headers(), "Content-Type": "application/json"}
-        async with aiohttp.ClientSession(timeout=timeout) as session:
-            async with session.put(
-                self._log_url, data=body, headers=headers
-            ) as resp:
-                if resp.status not in (200, 201):
-                    text = await resp.text()
-                    raise MemoryError(
-                        f"memory replace failed: {resp.status} {text[:200]}"
-                    )
+        session = await self._http.get()
+        async with session.put(self._log_url, data=body, headers=headers) as resp:
+            if resp.status not in (200, 201):
+                text = await resp.text()
+                raise MemoryError(f"memory replace failed: {resp.status} {text[:200]}")
 
 
 def resolve_memory(memory_ref: str | None, env: Mapping[str, str]) -> MemoryStore:

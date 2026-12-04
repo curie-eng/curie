@@ -34,7 +34,7 @@ from __future__ import annotations
 import json
 import logging
 from collections.abc import Awaitable, Callable, Mapping
-from typing import Any
+from typing import Any, Self
 from urllib.parse import quote
 
 import aiohttp
@@ -42,6 +42,7 @@ from aci_protocol import BootEnv
 from claude_agent_sdk import create_sdk_mcp_server, tool
 from claude_agent_sdk.types import McpSdkServerConfig
 
+from .memory import _SharedClientSession
 from .tool_names import STATE_SERVER_NAME, STATE_TOOL_SHORT_NAMES
 
 logger = logging.getLogger(__name__)
@@ -103,6 +104,17 @@ class StateApiClient:
         # Normalize to no trailing slash so key URLs compose cleanly.
         self._base = base_url.rstrip("/")
         self._token = token
+        self._http = _SharedClientSession(self._timeout())
+
+    async def aclose(self) -> None:
+        """Close the underlying HTTP session if open."""
+        await self._http.aclose()
+
+    async def __aenter__(self) -> Self:
+        return self
+
+    async def __aexit__(self, *_exc: object) -> None:
+        await self.aclose()
 
     def _key_url(self, namespace: str, key: str) -> str:
         # Percent-encode both path segments (#851). An unescaped '#' or '?' in a
@@ -130,15 +142,13 @@ class StateApiClient:
 
     async def get(self, namespace: str, key: str) -> dict[str, Any] | None:
         """The stored entry ``{value, version}``, or None when it does not exist."""
-        async with aiohttp.ClientSession(timeout=self._timeout()) as session:
-            async with session.get(
-                self._key_url(namespace, key), headers=self._headers()
-            ) as resp:
-                if resp.status == 404:
-                    return None
-                if resp.status != 200:
-                    raise StateError(await self._fail(resp, "get"))
-                payload = await resp.json()
+        session = await self._http.get()
+        async with session.get(self._key_url(namespace, key), headers=self._headers()) as resp:
+            if resp.status == 404:
+                return None
+            if resp.status != 200:
+                raise StateError(await self._fail(resp, "get"))
+            payload = await resp.json()
         return {"value": payload.get("value"), "version": payload.get("version")}
 
     async def set(
@@ -148,39 +158,37 @@ class StateApiClient:
         body: dict[str, Any] = {"value": value}
         if expected_version is not None:
             body["expected_version"] = expected_version
-        async with aiohttp.ClientSession(timeout=self._timeout()) as session:
-            async with session.put(
-                self._key_url(namespace, key),
-                data=json.dumps(body),
-                headers=self._headers(json_body=True),
-            ) as resp:
-                if resp.status not in (200, 201):
-                    raise StateError(await self._fail(resp, "set"))
-                payload = await resp.json()
+        session = await self._http.get()
+        async with session.put(
+            self._key_url(namespace, key),
+            data=json.dumps(body),
+            headers=self._headers(json_body=True),
+        ) as resp:
+            if resp.status not in (200, 201):
+                raise StateError(await self._fail(resp, "set"))
+            payload = await resp.json()
         return {"value": payload.get("value"), "version": payload.get("version")}
 
     async def append(self, namespace: str, key: str, item: Any) -> dict[str, Any]:
         """Append ``item`` to a JSON-array entry (creating it as ``[item]``)."""
-        async with aiohttp.ClientSession(timeout=self._timeout()) as session:
-            async with session.post(
-                f"{self._key_url(namespace, key)}/append",
-                data=json.dumps({"item": item}),
-                headers=self._headers(json_body=True),
-            ) as resp:
-                if resp.status not in (200, 201):
-                    raise StateError(await self._fail(resp, "append"))
-                payload = await resp.json()
+        session = await self._http.get()
+        async with session.post(
+            f"{self._key_url(namespace, key)}/append",
+            data=json.dumps({"item": item}),
+            headers=self._headers(json_body=True),
+        ) as resp:
+            if resp.status not in (200, 201):
+                raise StateError(await self._fail(resp, "append"))
+            payload = await resp.json()
         return {"value": payload.get("value"), "version": payload.get("version")}
 
     async def list(self, namespace: str) -> list[dict[str, Any]]:
         """Every entry in ``namespace`` as ``{key, value, version}``, key-sorted."""
-        async with aiohttp.ClientSession(timeout=self._timeout()) as session:
-            async with session.get(
-                self._namespace_url(namespace), headers=self._headers()
-            ) as resp:
-                if resp.status != 200:
-                    raise StateError(await self._fail(resp, "list"))
-                payload = await resp.json()
+        session = await self._http.get()
+        async with session.get(self._namespace_url(namespace), headers=self._headers()) as resp:
+            if resp.status != 200:
+                raise StateError(await self._fail(resp, "list"))
+            payload = await resp.json()
         entries = payload if isinstance(payload, list) else []
         return [
             {"key": e.get("key"), "value": e.get("value"), "version": e.get("version")}
@@ -190,12 +198,10 @@ class StateApiClient:
 
     async def delete(self, namespace: str, key: str) -> None:
         """Delete ``key`` (idempotent: a missing key is still a success)."""
-        async with aiohttp.ClientSession(timeout=self._timeout()) as session:
-            async with session.delete(
-                self._key_url(namespace, key), headers=self._headers()
-            ) as resp:
-                if resp.status not in (200, 204):
-                    raise StateError(await self._fail(resp, "delete"))
+        session = await self._http.get()
+        async with session.delete(self._key_url(namespace, key), headers=self._headers()) as resp:
+            if resp.status not in (200, 204):
+                raise StateError(await self._fail(resp, "delete"))
 
     @staticmethod
     async def _fail(resp: aiohttp.ClientResponse, op: str) -> str:
