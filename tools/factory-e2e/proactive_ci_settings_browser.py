@@ -8,10 +8,12 @@ workflow. The program prints one JSON object
 of observations on standard output and exits 0 when every step completed,
 1 otherwise.
 
-Chromium only keeps the console's ``__Host-`` session cookie on a secure
-origin, and ``http://localhost`` is one. The program therefore relays a local
-port to the console address and browses ``http://localhost:<port>``, so the
-console origin the API checks is the one the browser sends.
+Chromium only keeps the console's ``__Host-`` session cookie when it arrives
+over HTTPS; headless Chromium drops it even on ``http://localhost``. The
+program therefore terminates TLS on a local relay with a throwaway
+self-signed certificate, forwards plain HTTP to the console address, and
+browses ``https://localhost:<port>``. The API compares the Origin's host and
+port with the Host it receives, not the scheme, so the check still holds.
 
 Steps, each read back from the rendered panel:
 
@@ -31,7 +33,10 @@ import asyncio
 import contextlib
 import json
 import os
+import ssl
+import subprocess
 import sys
+import tempfile
 from typing import Any
 
 PANEL = "[data-testid=factory-autonomy-panel]"
@@ -50,7 +55,20 @@ async def _pipe(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> N
             writer.close()
 
 
-async def _relay(host: str, port: int) -> asyncio.Server:
+def _tls_context(directory: str) -> ssl.SSLContext:
+    key, cert = f"{directory}/key.pem", f"{directory}/cert.pem"
+    subprocess.run(
+        ["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1"]
+        + ["-subj", "/CN=localhost", "-keyout", key, "-out", cert],
+        check=True,
+        capture_output=True,
+    )
+    context = ssl.create_default_context(ssl.Purpose.CLIENT_AUTH)
+    context.load_cert_chain(cert, key)
+    return context
+
+
+async def _relay(host: str, port: int, tls: ssl.SSLContext) -> asyncio.Server:
     async def handle(client_r: asyncio.StreamReader, client_w: asyncio.StreamWriter) -> None:
         try:
             upstream_r, upstream_w = await asyncio.open_connection(host, port)
@@ -59,7 +77,7 @@ async def _relay(host: str, port: int) -> asyncio.Server:
             return
         await asyncio.gather(_pipe(client_r, upstream_w), _pipe(upstream_r, client_w))
 
-    return await asyncio.start_server(handle, "127.0.0.1", 0)
+    return await asyncio.start_server(handle, "127.0.0.1", 0, ssl=tls)
 
 
 async def _sign_in(page: Any, base: str, code: str) -> None:
@@ -123,9 +141,10 @@ async def drive(request: dict[str, Any]) -> dict[str, Any]:
     from playwright.async_api import async_playwright
 
     host, port = request["console"].rsplit(":", 1)
-    relay = await _relay(host, int(port))
+    certificates = tempfile.TemporaryDirectory()
+    relay = await _relay(host, int(port), _tls_context(certificates.name))
     local = relay.sockets[0].getsockname()[1]
-    base = f"http://localhost:{local}"
+    base = f"https://localhost:{local}"
     agent = request["agent_name"]
     workflow = int(request["workflow_id"])
     observed: dict[str, Any] = {"steps": []}
@@ -166,7 +185,9 @@ async def drive(request: dict[str, Any]) -> dict[str, Any]:
         async with async_playwright() as playwright:
             browser = await playwright.chromium.launch()
             try:
-                first = watch(await (await browser.new_context()).new_page())
+                first = watch(
+                    await (await browser.new_context(ignore_https_errors=True)).new_page()
+                )
                 await _sign_in(first, base, request["code_a"])
                 await _open_panel(first, agent)
                 step("seeded", await _read(first, workflow))
@@ -182,7 +203,9 @@ async def drive(request: dict[str, Any]) -> dict[str, Any]:
                 await _reload(first, agent)
                 step("stale_form_loaded", await _read(first, workflow))
 
-                second = watch(await (await browser.new_context()).new_page())
+                second = watch(
+                    await (await browser.new_context(ignore_https_errors=True)).new_page()
+                )
                 await _sign_in(second, base, request["code_b"])
                 await _open_panel(second, agent)
                 await second.get_by_test_id("factory-autonomy-default-select").select_option("3")
@@ -209,6 +232,7 @@ async def drive(request: dict[str, Any]) -> dict[str, Any]:
         observed["refused_requests"] = refusals[-20:]
     finally:
         relay.close()
+        certificates.cleanup()
     return observed
 
 
