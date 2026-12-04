@@ -99,13 +99,13 @@ worker, Postgres, RustFS/S3, Langfuse, and GitHub.
   (`Tracker.read_ticket`; a GitHub issue with an App installation token
   freshly minted only for the recorded installation) and returns it as
   markdown with its link. It stores nothing.
-  The same capability authorizes exactly three sibling routes (ADR 0277,
-  #5586; #5785; ADR 0287, #5796; narrowed by #5803), each repeating the issue
-  check before and after any tracker call.
+  The same capability authorizes exactly four sibling routes (ADR 0277,
+  #5586; #5785; ADR 0287, #5796; narrowed by #5803; ADR 0299, #6065), each
+  repeating the issue check before and after any tracker call.
   `POST /work-items/completion-contract` answers the execution's completion
   contract (`read_completion_contract`) with exactly `completion_contract`,
-  `execution` and `rule_proposal`, and stores nothing: an implementation
-  request gets its ADR 0278 execution binding, and a publication recovery
+  `execution`, `rule_proposal` and `scope_check`, and stores nothing: an
+  implementation request gets its ADR 0278 execution binding, and a publication recovery
   request `publication_recovery` with no binding. A capability that does not
   name its WorkItem's issue, a cancelled WorkItem and a request that can no
   longer run are 409 `invalid_context`.
@@ -122,7 +122,13 @@ worker, Postgres, RustFS/S3, Langfuse, and GitHub.
   and the stored request; the body is exactly `rule` and `reason`, read after
   the capability, and no refusal or log line echoes it. The completion
   contract's `rule_proposal` answers the same eligibility, and its 409
-  refusals carry `rule_proposal: false`. Every terminal
+  refusals carry `rule_proposal: false`. `POST /work-items/scope` (ADR 0299)
+  classifies the execution's proposed patch against its admitted base and the
+  workflow's effective autonomy level, answering `proceed` or one outstanding
+  work-item decision (`factory_decisions.propose_scope`); a request whose
+  WorkItem was not admitted by a scheduled source is 409 `not_governed` and
+  never consults the policy, and `scope_check` is true only for a governed
+  request. Every terminal
   lineage write (the `crud/lineages.py` writers and the worker's
   `PostgresPublicationStore.mark_lineage_terminal`) settles that lineage's
   candidates in its own transaction through the one shared
