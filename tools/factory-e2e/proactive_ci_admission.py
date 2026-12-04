@@ -477,9 +477,6 @@ async def drive(
     sources = intake.sources_for(settings, target.repository_id)
     if len(sources) != 1 or not _source_matches(sources[0], target):
         raise Refused("scheduled_source_mismatch")
-    if intake.policy_settings(settings) is None:
-        # Never supply a policy: an unwired store is the product's answer.
-        raise Refused("scheduled_policy_unwired")
     repo = normalize_repo_full_name(target.repository)
     # The credentials, origin and repository read `_poll_repository` uses.
     registry = forges_registry(settings)
@@ -507,6 +504,9 @@ async def drive(
     sessionmaker = create_sessionmaker(engine)
     passes_run = 0
     try:
+        if intake.policy_settings(sessionmaker) is None:
+            # Never supply a policy: an unwired store is the product's answer.
+            raise Refused("scheduled_policy_unwired")
         async with httpx.AsyncClient(
             timeout=settings.github_app_timeout_seconds, verify=code_host_verify(settings)
         ) as client:

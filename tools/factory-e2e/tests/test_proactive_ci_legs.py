@@ -994,3 +994,99 @@ def test_write_scope_leg2_labels_each_tracking_issue_before_closing_it(monkeypat
         assert f'"{GENUINE_TRIGGER}"' in text
         assert f"original event `schedule`, original cron `{target.cron}`" in text
         assert "substituted" not in text
+
+
+# --- the in-candidate drive's preconditions ------------------------------------------------
+
+
+class _Engine:
+    disposed = False
+
+    async def dispose(self):
+        self.disposed = True
+
+
+def _drive_stubs(monkeypatch, *, cron, policy):
+    """Stub the candidate's settings, credentials and database so `drive` runs
+    up to its first GitHub read; the scheduled intake module stays real except
+    for `policy_settings`, whose argument is recorded."""
+
+    import curie_api.code_host_trust as trust
+    import curie_api.config as config
+    import curie_api.db as db
+    import curie_api.forges.github.tracker as tracker
+    import curie_api.forges.hosts as hosts
+    import curie_api.forges.registry as registry
+    from curie_api import factory_scheduled_intake as intake
+    from curie_api.config import ScheduledSourceSetting
+    from curie_api.github_review_events import FeedbackUnavailable
+
+    target = proactive_ci_admission.AdmissionTarget(**load(DISPATCH)["target"])
+    source = ScheduledSourceSetting(
+        repository=target.repository,
+        repository_id=target.repository_id,
+        wrapper_workflow_id=target.wrapper_workflow_id,
+        cron=cron,
+        target_ref=target.ref,
+        child_workflow_id=target.child_workflow_id,
+        job=target.job,
+        test_step=target.test_step,
+    )
+    settings = type(
+        "S", (), {"factory_scheduled_sources": (source,), "github_app_timeout_seconds": 5}
+    )()
+    engine, sessionmaker, seen = _Engine(), object(), []
+
+    def unreadable(*_args, **_kwargs):
+        raise FeedbackUnavailable("stubbed")
+
+    monkeypatch.setattr(config, "get_settings", lambda: settings)
+    monkeypatch.setattr(registry, "forges_registry", lambda _settings: object())
+    monkeypatch.setattr(
+        hosts,
+        "factory_credentials",
+        lambda _registry: type("C", (), {"fresh_installation_token": lambda *_: (1, "t")})(),
+    )
+    monkeypatch.setattr(
+        hosts,
+        "factory_tracker",
+        lambda _registry: type(
+            "T", (), {"config": type("K", (), {"api_url": "https://api.github.com"})()}
+        )(),
+    )
+    monkeypatch.setattr(trust, "code_host_verify", lambda _settings: True)
+    monkeypatch.setattr(db, "create_engine", lambda: engine)
+    monkeypatch.setattr(db, "create_sessionmaker", lambda _engine: sessionmaker)
+    monkeypatch.setattr(tracker, "read_repository", unreadable)
+    monkeypatch.setattr(intake, "policy_settings", lambda arg: seen.append(arg) or policy)
+    return target, engine, sessionmaker, seen
+
+
+def test_leg2_drive_refuses_a_source_other_than_the_target(monkeypatch):
+    target, _engine, _sessionmaker, seen = _drive_stubs(
+        monkeypatch, cron="15 6 * * *", policy=object()
+    )
+    with pytest.raises(proactive_ci_admission.Refused, match="scheduled_source_mismatch"):
+        asyncio.run(proactive_ci_admission.drive(target, 1))
+    assert seen == []
+
+
+def test_leg2_drive_never_supplies_a_policy_when_the_store_is_unwired(monkeypatch):
+    target, engine, sessionmaker, seen = _drive_stubs(
+        monkeypatch, cron=load(DISPATCH)["target"]["cron"], policy=None
+    )
+    with pytest.raises(proactive_ci_admission.Refused, match="scheduled_policy_unwired"):
+        asyncio.run(proactive_ci_admission.drive(target, 1))
+    # The production store is asked with the candidate's own sessionmaker.
+    assert seen == [sessionmaker]
+    assert engine.disposed
+
+
+def test_leg2_drive_with_a_wired_store_goes_on_to_read_the_repository(monkeypatch):
+    target, engine, sessionmaker, seen = _drive_stubs(
+        monkeypatch, cron=load(DISPATCH)["target"]["cron"], policy=object()
+    )
+    with pytest.raises(proactive_ci_admission.Refused, match="candidate_repository_unavailable"):
+        asyncio.run(proactive_ci_admission.drive(target, 1))
+    assert seen == [sessionmaker]
+    assert engine.disposed
