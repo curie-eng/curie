@@ -280,6 +280,7 @@ def test_failed_relay_load_leaves_rehearsal_ledger_untouched(tmp_path, monkeypat
         child_workflow_id=712,
         cron="7,22,37,52 * * * *",
         job="UI",
+        test_step="Unit tests (vitest)",
         assertion="one hundred centimeters is one meter",
         wrapper_run_id=801,
     )
