@@ -1090,3 +1090,39 @@ def test_leg2_drive_with_a_wired_store_goes_on_to_read_the_repository(monkeypatc
         asyncio.run(proactive_ci_admission.drive(target, 1))
     assert seen == [sessionmaker]
     assert engine.disposed
+
+
+class _FixtureBranches:
+    """`Candidate.github` over fixture branches: main existed before the leg;
+    the leg saw a factory branch and someone else's branch appear."""
+
+    def __init__(self, repository: str) -> None:
+        self.repo = f"/repos/{repository}"
+        self.names = ["main", "curie/item-1", "someone-else"]
+        self.calls: list[tuple[str, str]] = []
+
+    def github(self, method, path, *, token, body=None):
+        assert token == "app-token"
+        self.calls.append((method, path))
+        if method == "GET" and path.startswith(self.repo + "/branches?"):
+            return 200, [{"name": name} for name in self.names]
+        if method == "DELETE" and path.startswith(self.repo + "/git/refs/heads/"):
+            self.names.remove(path[len(self.repo + "/git/refs/heads/") :])
+            return 204, None
+        raise AssertionError((method, path))
+
+
+def test_write_scope_leg2_deletes_only_new_factory_branches_on_the_fixture(monkeypatch):
+    target = FixtureTarget(**load(DISPATCH)["target"])
+    monkeypatch.setattr(proactive_ci_live, "_app_token", lambda _candidate, _target: "app-token")
+    fixture = _FixtureBranches(target.repository)
+    outcome: dict = {}
+    result = proactive_ci_live._delete_new_branches(fixture, target, {"main"}, outcome)
+    assert result == {
+        "deleted_branches": ["curie/item-1"],
+        "new_branches": ["curie/item-1", "someone-else"],
+    }
+    assert outcome["deleted_branches"] == ["curie/item-1"]
+    deletes = [path for method, path in fixture.calls if method == "DELETE"]
+    assert deletes == [f"{fixture.repo}/git/refs/heads/curie/item-1"]
+    assert fixture.names == ["main", "someone-else"]

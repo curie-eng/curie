@@ -1945,6 +1945,7 @@ The config is a JSON object. A live config uses these fields.
 | `nightly` | The real nightly for leg 1: `repository` path and numeric `repository_id`, `wrapper_workflow_id`, `child_workflow_id`, the configured `cron`, `target_ref`, `job`, `test_step`, `workflow_path` (`.github/workflows/nightly-kind.yaml`) and `lookback_hours`. |
 | `token_ref` | File holding a GitHub token for the read-only leg 1 reads and for recording. It is never printed or written. |
 | `admission_passes` | Optional bound (1 to 20, default 3) on the scheduled poll passes leg 2 runs inside the candidate. |
+| `genuine_wrapper_run_id` | Optional genuine schedule-event run of the fixture wrapper. After leg 2, the unpatched production scheduled step runs once more and its result is reported apart, as `genuine_admission`; it never decides leg 2. |
 
 The fixture sources live in `fixtures/proactive-ci`. Install the two workflow
 templates under `.github/workflows` in a dedicated fixture: `nightly.yml`
@@ -2042,8 +2043,9 @@ and neither a production code path:
    wrapper run whose child has a real red Vitest assertion. The live leg
    installs the candidate with `FACTORY_SCHEDULED_SOURCES` naming the fixture
    as its one source, the default service model auth mode and no model key,
-   binds the factory agent to the fixture, and runs
-   `proactive_ci_admission.py` in the API pod. That program holds the poll
+   webhook intake (so no timer poll pass runs), binds the factory agent to the
+   fixture, scales the workers to zero (an admitted WorkItem waits and pushes
+   no branch), and runs `proactive_ci_admission.py` in the API pod. That program holds the poll
    pass lock, replaces the scheduled-run wiring in its own process with one
    that names the run, and calls the production `poll_scheduled`. Exactly two
    observed fields are substituted, the event (to `schedule`) and the fired
@@ -2055,8 +2057,9 @@ and neither a production code path:
    as intake writes them) and a WorkItem. Every tracking issue the run opened
    on the fixture, and only there, first gets one comment from the App naming
    the trigger it was admitted with and the original event and cron, and is
-   then closed before the namespace is deleted; the leg 2 report records the
-   comment ids.
+   then closed before the namespace is deleted, and any `curie/` branch that
+   appeared on the fixture during the leg is deleted; the leg 2 report records
+   the comment ids, closed issues and deleted branches.
    Leg 2 refuses unless `fixture_cleanup_manifest` records creating that same
    fixture. It stops with `scheduled_policy_unwired` while the candidate wires
    no policy store; the harness never supplies one.
