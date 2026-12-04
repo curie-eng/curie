@@ -694,10 +694,10 @@ def test_fresh_claim_failed_steer_is_not_reported_as_a_finish_race(
 
             await h.kernel.process_event(_qevent("first", thread="thread-fresh-route"))
 
-            # A new runner has no active turn, so its first steer probe is an
-            # expected 409 before start_turn. That expected bootstrap probe is
-            # not the existing-live-route finish race operators need to count.
-            assert len(h.runner.steer_headers) == 1
+            # A newly claimed runner has no active turn, so the kernel skips the
+            # guaranteed-409 steer probe and goes straight to start_turn. Neither
+            # a steer request nor a finish race is recorded on a fresh claim.
+            assert len(h.runner.steer_headers) == 0
             assert h.runner.opened == ["first"]
             route_outcomes = [
                 point.attributes["outcome"] for point in _metrics(probe, "curie.thread.route")

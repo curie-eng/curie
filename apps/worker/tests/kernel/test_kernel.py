@@ -849,8 +849,11 @@ def test_announcement_survives_a_startup_failure_after_attach(
                 # answers 500, which the runner client raises as RunnerError.
                 h.runner.event_fail_times = 1
             else:
-                # The claim attaches the workspace, then the first steer probe
-                # raises a transient RunnerError before any turn opens.
+                # Attempt 1 attaches the workspace and fails start_turn so the
+                # retry adopts the attached route as retained; attempt 2's
+                # steer probe on that retained route then raises a transient
+                # RunnerError before attempt 3 succeeds.
+                h.runner.event_fail_times = 1
                 real_steer = h.kernel._runner.steer
                 steer_calls = {"n": 0}
 
@@ -864,18 +867,17 @@ def test_announcement_survives_a_startup_failure_after_attach(
 
             await h.kernel.process_event(qevent(_REPO_MESSAGE, thread="tStartRetry"))
 
-            # Each attempt selects; only the first claims, and the retry adopts
+            # Each attempt selects; only the first claims, and retries adopt
             # the route that claim attached.
+            expected_attempts = 2 if failing_call == "start_turn" else 3
             assert [s["repo_full_name"] for s in probe.selections] == [
                 "acme-corp/acme-bot",
-                "acme-corp/acme-bot",
-            ]
+            ] * expected_attempts
             assert len(probe.claims) == 1
-            expected_opened = (
-                [_REPO_MESSAGE, _REPO_MESSAGE] if failing_call == "start_turn" else [_REPO_MESSAGE]
-            )
+            if failing_call == "steer":
+                assert steer_calls["n"] == 2
             # The model input is the message verbatim on every opened turn.
-            assert h.runner.opened == expected_opened
+            assert h.runner.opened == [_REPO_MESSAGE, _REPO_MESSAGE]
             assert h.sink.last_text == f"done\n\n{_ANNOUNCEMENT}"
 
     asyncio.run(go())
@@ -3076,13 +3078,29 @@ def test_streamer_adopts_its_own_minted_ref(make_harness) -> None:
 def test_a_person_still_steers_a_live_session(make_harness) -> None:
     """The guard is scoped to jobs and leaves the conversational path alone."""
 
+    class _Hold:
+        def __init__(self) -> None:
+            self.entered = asyncio.Event()
+            self.release = asyncio.Event()
+
+        async def wait(self) -> None:
+            self.entered.set()
+            await self.release.wait()
+
     async def go() -> None:
         async with make_harness() as h:
-            h.runner.turn_active = True
+            hold = _Hold()
+            h.runner.hold = hold
+            h.runner.default_script = []
+            h.runner.tail = [Final(text="done", status=DONE)]
+            first = asyncio.create_task(h.kernel.process_event(qevent("first")))
+            await hold.entered.wait()
 
             await h.kernel.process_event(qevent("actually, make it shorter"))
 
             assert h.runner.steers == ["actually, make it shorter"]
+            hold.release.set()
+            await first
 
     asyncio.run(go())
 

@@ -703,7 +703,8 @@ class EvalStreamConsumer(StreamConsumer):
         except Exception:
             logger.exception("could not fetch bundle %s", item.bundle_ref)
             return None
-        files = _extract_eval_files(
+        files = await asyncio.to_thread(
+            _extract_eval_files,
             data,
             item.suite,
             max_uncompressed_bytes=self._config.bundle_max_uncompressed_bytes,

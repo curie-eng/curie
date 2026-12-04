@@ -347,13 +347,27 @@ class AffinityStore:
         """``(claim_name, agent, credential)`` for reports that have not landed."""
 
         found: list[tuple[str, str, str]] = []
+        seen: set[str] = set()
         prefix = f"{self._prefix}:claim-cred:"
-        for key in self._redis.scan_iter(match=f"{prefix}*"):
-            name = key.decode() if isinstance(key, bytes) else str(key)
-            claim_name = name.removeprefix(prefix)
-            pair = self.claim_credential(claim_name)
-            if pair is not None:
-                found.append((claim_name, pair[0], pair[1]))
+        cursor = 0
+        while True:
+            cursor, keys = self._redis.scan(cursor=cursor, match=f"{prefix}*")
+            if keys:
+                key_texts = [key.decode() if isinstance(key, bytes) else str(key) for key in keys]
+                pipeline = self._redis.pipeline(transaction=False)
+                for key_text in key_texts:
+                    pipeline.get(key_text)
+                for key_text, raw in zip(key_texts, pipeline.execute(), strict=True):
+                    claim_name = key_text.removeprefix(prefix)
+                    if claim_name in seen or raw is None:
+                        continue
+                    seen.add(claim_name)
+                    text = raw.decode() if isinstance(raw, bytes) else str(raw)
+                    agent, separator, credential = text.partition("\n")
+                    if separator and agent and credential:
+                        found.append((claim_name, agent, credential))
+            if cursor == 0:
+                break
         return found
 
     def get(self, thread_key: str) -> RouteRecord | None:
@@ -541,38 +555,56 @@ class AffinityStore:
         """
 
         route_prefix = f"{self._prefix}:route:"
+        match = f"{route_prefix}{EXECUTOR_THREAD_KEY_PREFIX}*"
         routes: dict[str, RouteRecord] = {}
-        for key in self._redis.scan_iter(
-            match=f"{route_prefix}{EXECUTOR_THREAD_KEY_PREFIX}*", count=scan_count
-        ):
-            key_text = key.decode("utf-8") if isinstance(key, bytes) else str(key)
-            raw = self._redis.get(key)
-            if raw is None:
-                continue
-            text = raw.decode("utf-8") if isinstance(raw, bytes) else str(raw)
-            try:
-                record = RouteRecord.from_json(text)
-            except (ValueError, TypeError, KeyError):
-                continue
-            routes[key_text[len(route_prefix) :]] = record
+        cursor = 0
+        while True:
+            cursor, keys = self._redis.scan(cursor=cursor, match=match, count=scan_count)
+            if keys:
+                key_texts = [
+                    key.decode("utf-8") if isinstance(key, bytes) else str(key) for key in keys
+                ]
+                pipeline = self._redis.pipeline(transaction=False)
+                for key_text in key_texts:
+                    pipeline.get(key_text)
+                for key_text, raw in zip(key_texts, pipeline.execute(), strict=True):
+                    if raw is None:
+                        continue
+                    text = raw.decode("utf-8") if isinstance(raw, bytes) else str(raw)
+                    try:
+                        record = RouteRecord.from_json(text)
+                    except (ValueError, TypeError, KeyError):
+                        continue
+                    routes[key_text[len(route_prefix) :]] = record
+            if cursor == 0:
+                break
         return routes
 
     def route_inventory(self, thread_keys_scan_count: int = 500) -> dict[RouteState, set[str]]:
         """Authoritative unexpired route claims grouped by persisted state."""
 
         inventory: dict[RouteState, set[str]] = {state: set() for state in RouteState}
-        for key in self._redis.scan_iter(
-            match=f"{self._prefix}:route:*", count=thread_keys_scan_count
-        ):
-            raw = self._redis.get(key)
-            if raw is None:
-                continue
-            text = raw.decode("utf-8") if isinstance(raw, bytes) else str(raw)
-            try:
-                record = RouteRecord.from_json(text)
-            except (ValueError, TypeError, KeyError):
-                continue
-            inventory[record.state].add(record.handle.claim_name)
+        match = f"{self._prefix}:route:*"
+        cursor = 0
+        while True:
+            cursor, keys = self._redis.scan(
+                cursor=cursor, match=match, count=thread_keys_scan_count
+            )
+            if keys:
+                pipeline = self._redis.pipeline(transaction=False)
+                for key in keys:
+                    pipeline.get(key)
+                for raw in pipeline.execute():
+                    if raw is None:
+                        continue
+                    text = raw.decode("utf-8") if isinstance(raw, bytes) else str(raw)
+                    try:
+                        record = RouteRecord.from_json(text)
+                    except (ValueError, TypeError, KeyError):
+                        continue
+                    inventory[record.state].add(record.handle.claim_name)
+            if cursor == 0:
+                break
         return inventory
 
     def mark_suspended(
