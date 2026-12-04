@@ -7,11 +7,11 @@ from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from pathlib import Path
 from threading import Event, Thread
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
+import proactive_ci_budget
 import pytest
 from proactive_ci_budget import (
     BudgetRefusal,
@@ -21,7 +21,8 @@ from proactive_ci_budget import (
     relay_server,
     reserve_session,
 )
-from proactive_ci_relay_live import Rehearsal, probe_model, running_relay
+from proactive_ci_observation import Unverified
+from proactive_ci_relay_live import Rehearsal, probe_model, relay_source, running_relay
 
 _TABLE = """CREATE TABLE reservation (
     slot INTEGER PRIMARY KEY CHECK(slot BETWEEN 1 AND 3),
@@ -126,7 +127,7 @@ def invoke(url: str, maximum: int, label: str, **extra):
 
 
 @contextmanager
-def upstream_server(send):
+def upstream_server(send, *, owned_by="anthropic"):
     seen = []
 
     class Upstream(BaseHTTPRequestHandler):
@@ -136,7 +137,10 @@ def upstream_server(send):
                 return
             self.send_response(200)
             self.end_headers()
-            self.wfile.write(b'{"data":[{"id":"fixture-model"}]}')
+            model = {"id": "fixture-model"}
+            if owned_by is not None:
+                model["owned_by"] = owned_by
+            self.wfile.write(json.dumps({"data": [model]}).encode())
 
         def do_POST(self):
             request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
@@ -243,7 +247,28 @@ def test_definitive_usage_allows_more_calls_in_the_same_reserved_slot(tmp_path):
         assert db.execute("SELECT slot, token_limit FROM reservation").fetchall() == [(1, 10)]
 
 
-def test_live_relay_process_requires_streaming_and_retains_hidden_attempts(tmp_path):
+@pytest.mark.parametrize("owned_by", ("another-provider", None))
+def test_model_probe_refuses_a_matching_id_without_anthropic_ownership(owned_by):
+    with upstream_server(None, owned_by=owned_by) as (upstream, seen):
+        route = RelayRoute(
+            upstream, "fixture-model", "fixture-credential", {"X-Api-Key": "upstream-fixture"},
+        )
+        with pytest.raises(Unverified, match="live_route_authentication_unverified"):
+            probe_model(route)
+        assert seen == []
+
+
+@pytest.mark.parametrize("contents", (None, "", "def broken("))
+def test_rehearsal_refuses_unusable_driver_source(tmp_path, monkeypatch, contents):
+    source = tmp_path / "proactive_ci_budget.py"
+    if contents is not None:
+        source.write_text(contents)
+    monkeypatch.setattr(proactive_ci_budget, "__file__", str(source))
+    with pytest.raises(Unverified, match="live_relay_source_unavailable"):
+        relay_source()
+
+
+def test_live_relay_process_refuses_non_streaming_before_forwarding(tmp_path):
     def reply(_label, _maximum):
         return "text/event-stream", (
             b'data: {"type":"content_block_start","content_block":{"type":"tool_use"}}\n\n'
@@ -254,27 +279,30 @@ def test_live_relay_process_requires_streaming_and_retains_hidden_attempts(tmp_p
     ledger = tmp_path / "fixture.sqlite3"
     with closing(sqlite3.connect(ledger)) as db:
         db.executescript(_TABLE + _UPDATE_GUARD + _DELETE_GUARD)
-    budget_source = Path(__file__).resolve().parents[1] / "proactive_ci_budget.py"
     with upstream_server(reply) as (upstream, seen):
         route = RelayRoute(
             upstream, "fixture-model", "fixture-credential", {"X-Api-Key": "upstream-fixture"},
-            max_attempts=3, max_tokens=3, stream_only=True,
+            max_tokens=3, stream_only=True,
         )
         probe_model(route)
-        config = Rehearsal(route, token_limit=10, slot=1, issue_number=9)
-        reservation = reserve_session(ledger, "a" * 40, "fixture repair", 10, expected_slot=1)
-        with running_relay([sys.executable, str(budget_source)], config, reservation, tmp_path,
+        config = Rehearsal(route, token_limit=4, slot=1, issue_number=9)
+        reservation = reserve_session(ledger, "a" * 40, "fixture repair", 4, expected_slot=1)
+        with running_relay([sys.executable, "-c", relay_source()], config, reservation, tmp_path,
                            host="127.0.0.1", port=0) as (port, summary):
             base = f"http://127.0.0.1:{port}"
-            assert invoke(base, 6, "non-streaming")[0] == 400
-            assert invoke(base, 6, "first", stream=True)[0] == 200
-            assert invoke(base, 6, "second", stream=True)[0] == 200
+            for stream in ({}, {"stream": False}):
+                status, response = invoke(base, 6, "non-streaming", **stream)
+                assert status == 400
+                assert json.loads(response)["error"]["message"] == "stream_required"
+                assert seen == []
+            for label in ("first", "second", "third", "fourth"):
+                assert invoke(base, 6, label, stream=True)[0] == 200
             assert invoke(base, 6, "too late", stream=True)[0] == 429
-            assert seen == [("first", 3), ("second", 1)]
-    assert summary["observed_output_tokens"] == 2
-    assert summary["observed_tool_uses"] == 2
-    assert summary["charged_unknown_output"] == 8
-    assert summary["charged_output_allowance"] == 10
+            assert seen == [("first", 3), ("second", 3), ("third", 2), ("fourth", 1)]
+    assert summary["observed_output_tokens"] == 4
+    assert summary["observed_tool_uses"] == 4
+    assert summary["charged_unknown_output"] == 0
+    assert summary["charged_output_allowance"] == 4
     assert json.loads((tmp_path / "sessions/1/termination.json").read_text()) == summary
 
 

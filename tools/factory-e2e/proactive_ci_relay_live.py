@@ -14,6 +14,7 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
 
+import proactive_ci_budget
 from proactive_ci_budget import BudgetRefusal, RelayRoute, Reservation
 from proactive_ci_observation import Unverified, read_object, write_observation
 
@@ -38,12 +39,19 @@ with tempfile.TemporaryDirectory() as home:
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect())
     with opener.open(request, timeout=20) as response:
         models = json.load(response)["data"]
-sys.exit(0 if any(item.get("id") == route["model"] for item in models) else 1)
+sys.exit(0 if any(
+    isinstance(item, dict)
+    and item.get("id") == route["model"]
+    and item.get("owned_by") == "anthropic"
+    for item in models
+) else 1)
 """
 
 
 @dataclass(frozen=True)
 class Rehearsal:
+    """Use a streaming upstream that retries only before any output."""
+
     route: RelayRoute
     token_limit: int
     slot: int
@@ -65,7 +73,6 @@ class Rehearsal:
                 or type(issue) is not int
                 or issue < 1
                 or route_config.get("stream_only") is not True
-                or type(route_config.get("max_attempts")) is not int
                 or type(route_config.get("max_tokens")) is not int
             ):
                 raise Unverified("invalid_live_relay_limits")
@@ -73,7 +80,7 @@ class Rehearsal:
             if (
                 not re.fullmatch(r"claude-[a-z0-9]+(?:-[a-z0-9]+)*", route.model)
                 or route.model.endswith("-high")
-                or not 1 <= route.max_tokens * route.max_attempts <= token_limit
+                or not 1 <= route.max_tokens <= token_limit
                 or not route.upstream_headers
             ):
                 raise Unverified("invalid_live_relay_route")
@@ -87,13 +94,26 @@ class Rehearsal:
                 "model": route.model,
                 "base_url": route.base_url,
                 "max_tokens": route.max_tokens,
-                "max_attempts": route.max_attempts,
                 "token_limit": token_limit,
             }:
                 raise Unverified("live_slot_authorization_mismatch")
         except (AttributeError, KeyError, OSError, TypeError, ValueError, BudgetRefusal):
             raise Unverified("live_relay_configuration_unavailable") from None
         return cls(route, token_limit, slot, issue)
+
+
+def relay_source() -> str:
+    path = proactive_ci_budget.__file__
+    if path is None:
+        raise Unverified("live_relay_source_unavailable")
+    try:
+        source = Path(path).read_text(encoding="utf-8")
+        compile(source, path, "exec")
+    except (OSError, SyntaxError, ValueError):
+        raise Unverified("live_relay_source_unavailable") from None
+    if not source.strip():
+        raise Unverified("live_relay_source_unavailable")
+    return source
 
 
 def probe_model(route: RelayRoute, python: Sequence[str] = (sys.executable,)) -> None:

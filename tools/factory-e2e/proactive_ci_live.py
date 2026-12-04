@@ -19,7 +19,7 @@ from urllib.parse import quote
 import factory_e2e as fe
 from proactive_ci_budget import BudgetRefusal, reserve_session
 from proactive_ci_observation import FixtureTarget, Unverified, read_object, write_observation
-from proactive_ci_relay_live import Rehearsal, probe_model, running_relay
+from proactive_ci_relay_live import Rehearsal, probe_model, relay_source, running_relay
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -629,6 +629,7 @@ def live_repair(
     config: dict[str, Any], target: FixtureTarget, sha: str, evidence: Path
 ) -> dict[str, Any]:
     rehearsal = Rehearsal.from_config(config, sha)
+    source = relay_source()
 
     def repair(candidate: Candidate) -> dict[str, Any]:
         pod_ip = _relay_pod(candidate)
@@ -657,12 +658,6 @@ def live_repair(
             raise Unverified("rehearsal_publication_policy_unverified")
         request_id, item_id = _admit_repair(candidate, target, rehearsal)
         candidate.evidence["repair"] = {"request_id": request_id, "work_item_id": item_id}
-        source = subprocess.check_output(
-            ["git", "show", f"{sha}:tools/factory-e2e/proactive_ci_budget.py"],
-            cwd=ROOT,
-            text=True,
-            stderr=subprocess.DEVNULL,
-        )
         relay_python = [
             "kubectl",
             "--context",

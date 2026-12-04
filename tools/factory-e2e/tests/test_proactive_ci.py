@@ -207,7 +207,17 @@ def test_wrong_curie_candidate_is_refused(tmp_path):
 
 def test_live_rehearsal_refuses_another_candidates_authorization(tmp_path, candidate):
     approval = tmp_path / "approval.json"
-    approval.write_text(json.dumps({"candidate": "0" * 40}))
+    approval.write_text(json.dumps({
+        "candidate": "0" * 40,
+        "repository_id": TARGET["repository_id"],
+        "namespace": "test-acme-fixture",
+        "issue_number": 9,
+        "slot": 1,
+        "model": "claude-fixture",
+        "base_url": "https://example.com",
+        "max_tokens": 4,
+        "token_limit": 10,
+    }))
     key = tmp_path / "relay-key"
     key.write_text("fixture-key")
     status, observed = run_phase(
@@ -220,7 +230,7 @@ def test_live_rehearsal_refuses_another_candidates_authorization(tmp_path, candi
                     "base_url": "https://example.com",
                     "allowed_models": ["claude-fixture"],
                     "upstream_header_refs": {"X-Api-Key": str(key)},
-                    "max_attempts": 2, "max_tokens": 4, "stream_only": True,
+                    "max_tokens": 4, "stream_only": True,
                 },
                 "authorization_ref": str(approval),
             },

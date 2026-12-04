@@ -139,12 +139,11 @@ def reserve_session(
 @dataclass
 class CallAllowance:
     maximum: int
-    reserved: int
     settled: bool = False
 
 
 class SessionBudget:
-    """Charge before generation and replenish only proven unused output."""
+    """Reserve one generation per forwarded request and refund proven unused output."""
 
     def __init__(self, limit: int, evidence: Path | None = None) -> None:
         if not count(limit):
@@ -161,32 +160,29 @@ class SessionBudget:
         self._closed = False
         self._overrun = False
 
-    def charge(self, requested: int, *, max_attempts: int = 1) -> CallAllowance:
-        if not count(requested) or not count(max_attempts):
+    def charge(self, requested: int) -> CallAllowance:
+        if not count(requested):
             raise BudgetRefusal("invalid_max_tokens")
         with self._lock:
-            if self._closed or self.remaining < max_attempts:
+            if self._closed or self.remaining == 0:
                 raise BudgetRefusal("output_budget_exhausted")
-            allowed = min(requested, self.remaining // max_attempts)
-            reserved = allowed * max_attempts
-            self.remaining -= reserved
+            allowed = min(requested, self.remaining)
+            self.remaining -= allowed
             self._calls += 1
-            self._pending += reserved
-            return CallAllowance(allowed, reserved)
+            self._pending += allowed
+            return CallAllowance(allowed)
 
     def settle(self, call: CallAllowance, output_tokens: int | None, *, tool_uses: int = 0) -> None:
         with self._lock:
             if call.settled:
                 raise BudgetRefusal("duplicate_settlement")
             call.settled = True
-            self._pending -= call.reserved
+            self._pending -= call.maximum
             if type(output_tokens) is not int or output_tokens < 0:
-                self._uncertain += call.reserved
+                self._uncertain += call.maximum
                 return
             self._observed += output_tokens
             self._tool_uses += tool_uses
-            # A final response's usage covers that generation, not earlier hidden attempts.
-            self._uncertain += call.reserved - call.maximum
             if output_tokens > call.maximum:
                 self._overrun = self._closed = True
                 raise BudgetRefusal("upstream_output_limit_exceeded")
@@ -265,7 +261,6 @@ class RelayRoute:
     access_token: str = field(repr=False)
     upstream_headers: Mapping[str, str] = field(repr=False)
     forward_headers: tuple[str, ...] = ()
-    max_attempts: int = 1
     max_tokens: int = _MAX_TOKEN_LIMIT
     stream_only: bool = False
 
@@ -291,7 +286,6 @@ class RelayRoute:
                 access_token,
                 upstream_headers,
                 tuple(config.get("forward_headers", ())),
-                config.get("max_attempts", 1),
                 config.get("max_tokens", _MAX_TOKEN_LIMIT),
                 config.get("stream_only", False),
             )
@@ -309,7 +303,6 @@ class RelayRoute:
             or url.fragment
             or not self.model
             or not self.access_token
-            or not count(self.max_attempts)
             or not count(self.max_tokens)
             or self.max_tokens > _MAX_TOKEN_LIMIT
             or type(self.stream_only) is not bool
@@ -388,9 +381,7 @@ def relay_server(
                 requested = payload.get("max_tokens")
                 if not count(requested):
                     raise BudgetRefusal("invalid_max_tokens")
-                call = budget.charge(
-                    min(requested, route.max_tokens), max_attempts=route.max_attempts
-                )
+                call = budget.charge(min(requested, route.max_tokens))
             except BudgetRefusal as error:
                 self.reject(429, str(error))
                 return
