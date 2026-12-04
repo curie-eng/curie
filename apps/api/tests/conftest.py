@@ -209,7 +209,14 @@ def _disposable_db() -> Any:
     try:
         # Inside the try so a failed migration still drops the run's database.
         command.upgrade(alembic_config(), "head")
-        yield run_db
+        truncate_session = _TruncateSession(os.environ["DATABASE_URL"])
+        global _ACTIVE_TRUNCATE_SESSION
+        _ACTIVE_TRUNCATE_SESSION = truncate_session
+        try:
+            yield run_db
+        finally:
+            _ACTIVE_TRUNCATE_SESSION = None
+            truncate_session.close()
     finally:
         asyncio.run(_drop(base, run_db))
         os.environ.pop("DATABASE_URL", None)
@@ -286,18 +293,15 @@ class _TruncateSession:
             self._runner.close()
 
 
-@pytest.fixture(scope="session")
-def _truncate_session(_disposable_db: Any) -> Iterator[_TruncateSession]:
-    session = _TruncateSession(get_settings().database_url)
-    try:
-        yield session
-    finally:
-        session.close()
+_ACTIVE_TRUNCATE_SESSION: _TruncateSession | None = None
 
 
 @pytest.fixture
-def clean_db(migrated: None, _truncate_session: _TruncateSession) -> None:
-    _truncate_session.truncate()
+def clean_db(migrated: None) -> None:
+    if _ACTIVE_TRUNCATE_SESSION is not None:
+        _ACTIVE_TRUNCATE_SESSION.truncate()
+        return
+    asyncio.run(_truncate())
 
 
 @pytest.fixture
