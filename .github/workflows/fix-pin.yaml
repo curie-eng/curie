@@ -68,6 +68,7 @@ jobs:
           python3 tools/fix-pin-ci/check.py
           --event "$GITHUB_EVENT_PATH"
           --needs-curie
+          --with-stack-tier
       # Retry eligibility (#1106): this step's whole job is to ACQUIRE a
       # third-party tool, so it may be wrapped. The verification below is this
       # repository's own gate and is deliberately not.
@@ -117,6 +118,9 @@ jobs:
         uses: azure/setup-helm@2f5e7bc67f1f9972ab16657bb795f36d8f04de0e # v5
         with:
           version: v3.16.4
+      - name: Pull Docker Hub images through the mirror
+        if: ${{ github.event_name != 'merge_group' && (steps.fix-pin-curie.outputs.needs_stack == 'true' || steps.fix-pin-curie.outputs.needs_kind == 'true') }}
+        run: bash cli/scripts/configure-docker-hub-mirror.sh
       # The kind runtime pins build four candidate images (api, worker, ui,
       # runner) and the scripted driver requires 30 GB free. Remove only the
       # preinstalled .NET, Haskell and Android trees, which are unused here.
@@ -170,13 +174,16 @@ jobs:
                 sha256sum --check --strict
               )
           done
-      # Use the same migration, authenticated read and worker readiness gate
-      # as the Python job before executing any pinned integration selector.
+      # Boot only the service tier the selected pin needs (core, storage, or
+      # full). Non-stack pins (pure Rust, Helm render, and unit Python tests)
+      # skip container startup altogether.
       - name: Start dev stack
         if: ${{ github.event_name != 'merge_group' && (steps.fix-pin-curie.outputs.needs_stack == 'true') }}
-        run: python3 scripts/wait-for-langfuse.py --start --timeout-seconds 480
+        env:
+          STACK_TIER: ${{ steps.fix-pin-curie.outputs.stack_tier }}
+        run: python3 scripts/wait-for-langfuse.py --start --tier "$STACK_TIER" --timeout-seconds 480
       - name: Wait for Langfuse to serve
-        if: ${{ github.event_name != 'merge_group' && (steps.fix-pin-curie.outputs.needs_stack == 'true') }}
+        if: ${{ github.event_name != 'merge_group' && (steps.fix-pin-curie.outputs.needs_stack == 'true' && steps.fix-pin-curie.outputs.stack_tier == 'full') }}
         run: python3 scripts/wait-for-langfuse.py
       # A pinned worker binding test dials the shared default database and
       # assumes the curie schema exists, exactly as it does under the Python
@@ -189,6 +196,7 @@ jobs:
         if: github.event_name != 'merge_group'
         env:
           CARGO_TARGET_DIR: ${{ github.workspace }}/cli/target
+          CURIE_CI_STACK_TIER: ${{ steps.fix-pin-curie.outputs.stack_tier }}
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: >-
           python3 tools/fix-pin-ci/check.py
