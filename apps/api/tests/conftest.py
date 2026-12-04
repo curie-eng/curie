@@ -36,7 +36,9 @@ from curie_test_support.valkey import connect_or_skip
 from fastapi.testclient import TestClient
 from sqlalchemy import make_url
 from sqlalchemy.engine import URL
-from sqlalchemy.ext.asyncio import create_async_engine
+from sqlalchemy.exc import DBAPIError
+from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine
+from sqlalchemy.pool import NullPool
 from sqlalchemy.sql import text
 
 # Test modules import shared helpers from this directory; see _migration_support.
@@ -91,6 +93,15 @@ os.environ.setdefault("MEMORY_RULE_SETTLEMENT_INTERVAL_S", "86400")
 # connections from the TestClient's loop, which a test driving the same app
 # from its own loop then receives (#1331). Its tests call reconcile_once.
 os.environ.setdefault("CURIE_DEPLOY_NOTICE_RECONCILER_ENABLED", "false")
+# The expiry sweeper, dead-letter watcher, UI evidence reconciler and DB pool
+# watch are idle background loops whose dedicated tests override their intervals
+# or invoke their pass functions directly. Turning them off by default avoids
+# starting and cancelling extra tasks (and eager Valkey/pool-watch startup work)
+# on every function-scoped TestClient(create_app()) lifespan.
+os.environ.setdefault("APPROVAL_SWEEP_INTERVAL_S", "0")
+os.environ.setdefault("DEAD_LETTER_WATCH_INTERVAL_S", "0")
+os.environ.setdefault("UI_EVIDENCE_RECONCILE_INTERVAL_S", "0")
+os.environ.setdefault("DB_POOL_WATCH_INTERVAL_SECONDS", "0")
 # The suite's create_app() is one process with no pod template to compare, which
 # the personal rollout hold (#5377) treats as held. Its tests turn it back on.
 os.environ.setdefault("CURIE_PERSONAL_ROLLOUT_HOLD", "false")
@@ -210,30 +221,83 @@ def migrated(_disposable_db: Any) -> None:
     """The disposable DB is created and migrated by _disposable_db."""
 
 
-async def _truncate() -> None:
-    engine = create_async_engine(get_settings().database_url)
+_TRUNCATE_SQL = text(
+    "TRUNCATE curie.execution_requests, curie.work_items, "
+    "curie.deploy_notice_outbox, "
+    "curie.approvals, curie.deployments, "
+    "curie.agent_versions, curie.agents, "
+    "curie.console_sessions, curie.github_review_deliveries, "
+    "curie.factory_poll_cursors, curie.tenant_identity_providers, "
+    "curie.factory_facts_requests, "
+    "curie.personal_claude_enrollments, "
+    "curie.personal_claude_custody CASCADE"
+)
+
+
+async def _truncate_once(url: str) -> None:
+    engine = create_async_engine(url, poolclass=NullPool)
     try:
         async with engine.begin() as conn:
-            await conn.execute(
-                text(
-                    "TRUNCATE curie.execution_requests, curie.work_items, "
-                    "curie.deploy_notice_outbox, "
-                    "curie.approvals, curie.deployments, "
-                    "curie.agent_versions, curie.agents, "
-                    "curie.console_sessions, curie.github_review_deliveries, "
-                    "curie.factory_poll_cursors, curie.tenant_identity_providers, "
-                    "curie.factory_facts_requests, "
-                    "curie.personal_claude_enrollments, "
-                    "curie.personal_claude_custody CASCADE"
-                )
-            )
+            await conn.execute(_TRUNCATE_SQL)
     finally:
         await engine.dispose()
 
 
+async def _truncate() -> None:
+    await _truncate_once(get_settings().database_url)
+
+
+class _TruncateSession:
+    """Worker-scoped event loop and single-connection engine for clean_db.
+
+    Reuses one asyncpg connection across tests in the worker instead of opening
+    and tearing down a fresh SQLAlchemy engine and TCP connection on every test.
+    Falls back to a disposable NullPool engine if a test temporarily changes
+    DATABASE_URL away from the worker's disposable database.
+    """
+
+    def __init__(self, url: str) -> None:
+        self._url = url
+        self._runner = asyncio.Runner()
+        self._engine: AsyncEngine = create_async_engine(
+            url, pool_size=1, max_overflow=0
+        )
+
+    async def _run_truncate(self) -> None:
+        try:
+            async with self._engine.begin() as conn:
+                await conn.execute(_TRUNCATE_SQL)
+        except (DBAPIError, asyncpg.PostgresConnectionError, OSError):
+            await self._engine.dispose()
+            async with self._engine.begin() as conn:
+                await conn.execute(_TRUNCATE_SQL)
+
+    def truncate(self) -> None:
+        current_url = get_settings().database_url
+        if current_url != self._url:
+            self._runner.run(_truncate_once(current_url))
+            return
+        self._runner.run(self._run_truncate())
+
+    def close(self) -> None:
+        try:
+            self._runner.run(self._engine.dispose())
+        finally:
+            self._runner.close()
+
+
+@pytest.fixture(scope="session")
+def _truncate_session(_disposable_db: Any) -> Iterator[_TruncateSession]:
+    session = _TruncateSession(get_settings().database_url)
+    try:
+        yield session
+    finally:
+        session.close()
+
+
 @pytest.fixture
-def clean_db(migrated: None) -> None:
-    asyncio.run(_truncate())
+def clean_db(migrated: None, _truncate_session: _TruncateSession) -> None:
+    _truncate_session.truncate()
 
 
 @pytest.fixture
