@@ -375,7 +375,9 @@ async def publish_decision(
     """Bring the decision's one marked comment up to date; call after commit.
 
     ``posted``: written and recorded; ``current``: already up to date;
-    ``busy``: another sender holds this decision, a later pass retries;
+    ``busy``: another sender holds this decision, or it was answered or
+    refreshed while the comment was written, so it stays owed and a later
+    pass retries;
     ``deferred``: the tracker failed, the decision stays owed; ``gone``: no such
     decision or WorkItem. Never raises for a provider failure.
     """
@@ -400,7 +402,7 @@ async def publish_decision(
             result = await comments.upsert_marked(
                 ReplyTarget.on_issue(work_item.tracker_issue), decision_marker(view.id), body
             )
-            await factory_decisions.mark_github_posted(
+            marked = await factory_decisions.mark_github_posted(
                 session,
                 view.id,
                 result.comment.id,
@@ -409,6 +411,8 @@ async def publish_decision(
                 question_version=view.question_version,
             )
             await session.commit()
+            if not marked:
+                return "busy"
         except (ForgeError, GitHubAppError, httpx.HTTPError, TimeoutError, ValueError) as exc:
             await session.rollback()
             logger.info(

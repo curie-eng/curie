@@ -43,7 +43,7 @@ from datetime import datetime
 from typing import Final, Literal, Protocol, cast
 
 import httpx
-from sqlalchemy import Text, exists, func, select, update
+from sqlalchemy import Text, delete, exists, func, select, update
 from sqlalchemy import cast as sql_cast
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -71,6 +71,7 @@ from .factory_autonomy_store import compare_and_set_in
 from .factory_scope import UnparseablePatch, admits, changed_paths
 from .forges.authority import may_start_with
 from .forges.errors import ForgeError
+from .forges.github.tracker import GitHubTracker
 from .forges.registry import ForgeRegistry, forges_registry
 from .forges.trackers import binding_for_scope, issue_link, reply_route, tracker_for_work_item
 from .forges.types import Actor, RepositoryRef, TrackerIssueRef
@@ -103,6 +104,7 @@ __all__ = [
     "continuation_request_id",
     "decision_authority",
     "decision_view",
+    "delete_for_cancellation",
     "decisions_needing_github",
     "decisions_owing_github",
     "governed_work_items",
@@ -438,6 +440,24 @@ async def has_outstanding_decision(session: AsyncSession, work_item_id: uuid.UUI
     )
 
 
+async def delete_for_cancellation(session: AsyncSession, work_item_id: uuid.UUID) -> None:
+    """Delete the WorkItem's outstanding decision in its cancellation transaction.
+
+    Cancellation is sticky (ADR 0161): after it no reply is an answer, so the
+    question goes, its receipts with it (``ON DELETE CASCADE``), and a pending
+    Slack post of it renders as no longer open. Resolved decisions are
+    history and stay. A readmission asks afresh rather than reviving the
+    cancelled question. The caller holds the WorkItem lock.
+    """
+
+    await session.execute(
+        delete(FactoryWorkItemDecision).where(
+            FactoryWorkItemDecision.work_item_id == work_item_id,
+            FactoryWorkItemDecision.state == OUTSTANDING,
+        )
+    )
+
+
 _REFERENCE = re.compile(r"D-([0-9a-f]{8})v([0-9]{1,9})")
 
 
@@ -634,6 +654,9 @@ async def decision_authority(
         tracker = tracker_for_work_item(
             registry, client, item.issue, item.repository, item.installation_id
         )
+        # A renamed repository's reused name must not answer for the bound one.
+        if isinstance(tracker, GitHubTracker) and not await tracker.repository_is_bound():
+            return False
         return await may_start_with(binding.start_authority, item.issue, actor, tracker=tracker)
     except (ForgeError, GitHubAppError, httpx.HTTPError) as exc:
         raise AuthorityUnavailable(type(exc).__name__) from exc
@@ -665,7 +688,11 @@ def _covers(
 ) -> bool:
     if row.state != ALLOWED_ONCE or row.base_sha != base_sha:
         return False
-    if row.paths_known:
+    if row.required_level is None:
+        # Approved at an unknown level: only the exact bytes the approver read are covered.
+        if digest != row.patch_sha256:
+            return False
+    elif row.paths_known:
         if paths is None or not set(paths) <= set(row.approved_paths):
             return False
     elif digest != row.patch_sha256:
@@ -717,8 +744,9 @@ async def authorized_by_decision(
     """Whether an "allow once" of this work item authorizes ``patch`` at ``base_sha``.
 
     The cover rule: same base commit, every changed path among the approved
-    ones (identical patch bytes when the approved patch could not be parsed;
-    an unparseable new patch is otherwise never covered), and, when the
+    ones (identical patch bytes when the approved patch could not be parsed
+    or was approved at an unknown level; an unparseable new patch is
+    otherwise never covered), and, when the
     caller has the classification, the same category with a required level
     known and no higher than the approved one, or both unknown.
     """

@@ -54,6 +54,7 @@ from curie_api.forges.registry import forges_registry
 from curie_api.forges.types import Actor, RepositoryRef, TrackerIssueRef
 from curie_api.github_app import _RESOLVERS
 from curie_api.routers.factory_decisions import governed_items
+from curie_api.workitems import lifecycle
 from fastapi.testclient import TestClient
 from forge_fakes.github import (
     INSTALLATION_ID,
@@ -692,6 +693,52 @@ def test_refusal_wrong_decision_or_work_item_is_404(stack: Stack) -> None:
     _refused(stack, case, elsewhere, 404, "not_found", before)
     assert stack.seen == []
     _applies(stack, case)
+
+
+def _cancel(case: Case) -> None:
+    (row,) = pe.rows(
+        "SELECT version FROM curie.work_items WHERE id = :id", {"id": case.work_item_id}
+    )
+
+    async def go(sessions: async_sessionmaker[AsyncSession]) -> Any:
+        async with sessions() as session:
+            result = await lifecycle.request_cancellation(
+                session,
+                work_item_id=case.work_item_id,
+                expected_work_item_version=row["version"],
+            )
+            await session.commit()
+            return result
+
+    assert isinstance(_run(go), lifecycle.WorkItemOutcome)
+
+
+def test_refusal_cancelled_work_item_has_no_decision_to_answer(stack: Stack) -> None:
+    _link(stack, stack.owner)
+    case = _case(stack)
+    assert _work_item(stack, case)["decision"]["state"] == "outstanding"
+    _cancel(case)
+    assert _work_item(stack, case)["decision"] is None
+    response = _decide(stack, case)
+    assert response.status_code == 404, response.text
+    assert response.json()["detail"]["code"] == "not_found"
+    left = pe.rows(
+        "SELECT id FROM curie.factory_work_item_decisions WHERE work_item_id = :id",
+        {"id": case.work_item_id},
+    )
+    assert left == []
+    assert stack.seen == []
+
+
+def test_a_cancelled_work_item_keeps_its_answered_decision(stack: Stack) -> None:
+    """Liveness: only the open question ends; an answer already given is history."""
+
+    _link(stack, stack.owner)
+    case = _case(stack)
+    _applies(stack, case)
+    _cancel(case)
+    decision = _work_item(stack, case)["decision"]
+    assert (decision["id"], decision["state"]) == (str(case.decision.id), "allowed_once")
 
 
 @pytest.mark.parametrize(

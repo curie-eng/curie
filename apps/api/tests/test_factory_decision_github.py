@@ -51,7 +51,14 @@ import factory_run_support as tr
 from curie_api import factory_decision_github as fdg
 from curie_api import factory_decisions as fd
 from curie_api.config import get_settings
-from curie_api.factory_autonomy import AutonomyLevel, BoundWorkflow, ScopeClassification
+from curie_api.factory_autonomy import (
+    AllowedOnce,
+    AutonomyLevel,
+    BoundWorkflow,
+    Decision,
+    DecisionReceipt,
+    ScopeClassification,
+)
 from curie_api.factory_autonomy_levels import LEVELS
 from curie_api.factory_autonomy_store import PostgresPolicySettings, enroll_workflow_in
 from curie_api.factory_poll_intake import poll_once
@@ -617,6 +624,42 @@ def test_overlapping_initial_delivery_and_poll_post_once(site: Site) -> None:
     assert overlapped == [True]
     (posted,) = _decision_comments(site, job, view)
     assert _decision(view)["github_comment_id"] == str(posted["id"])
+
+
+def test_a_resolution_during_the_post_leaves_the_comment_owed(site: Site) -> None:
+    job = _scheduled(site, 7006)
+    view = _propose(site, job, SHARED)
+
+    async def resolve_meanwhile() -> None:
+        # The comment is being created from the outstanding view when the
+        # decision is answered elsewhere: the body sent is already out of date.
+        applied = await fd.apply_decision(
+            site.sessions,
+            Decision(
+                work_item_id=view.work_item_id,
+                question_id=view.id,
+                question_version=view.question_version,
+                choice="once",
+                displayed_level=view.required_level,
+                actor=Actor(str(WRITER["id"]), WRITER["login"]),
+                receipt=DecisionReceipt(surface="console", source_id="answered-meanwhile"),
+            ),
+            governed=site.governed,
+        )
+        assert isinstance(applied.result, AllowedOnce)
+
+    site.faults.during_create = resolve_meanwhile
+
+    assert _publish(site, view) == "busy"
+    row = _decision(view)
+    assert (row["state"], row["github_comment_state"]) == ("allowed_once", "pending")
+
+    # Liveness: the next pass edits the same comment to the resolution and records it.
+    assert _publish(site, view) == "posted"
+    (comment,) = _decision_comments(site, job, view)
+    row = _decision(view)
+    assert (row["github_comment_state"], row["github_comment_id"]) == ("posted", str(comment["id"]))
+    assert _publish(site, view) == "current"
 
 
 # Replies: applied --------------------------------------------------------------------
