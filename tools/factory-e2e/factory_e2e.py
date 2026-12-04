@@ -3155,7 +3155,11 @@ class Preflight:
         self.worker_token = base64.b64decode(data["internalWorkerToken"]).decode()
         self.step("api reachable")
 
-    def bind_agent(self, *, github_token: bool = True) -> None:
+    def bind_agent(self, *, github_token: bool = True, bundle: bool = True) -> None:
+        """Bind the factory agent to the fixture repository and, unless
+        ``bundle`` is False, deploy the default bundle onto it. A case that
+        starts no execution needs only the binding."""
+
         status, body = self.api(
             "POST",
             "/agents",
@@ -3182,7 +3186,8 @@ class Preflight:
                 f"setting the agent execution deadline failed (HTTP {status}): {patched}"
             )
         self.step("factory agent execution deadline set", seconds=EXECUTION_BOUND_SECONDS)
-        self.deploy_bundle(github_token=github_token)
+        if bundle:
+            self.deploy_bundle(github_token=github_token)
 
     def _write_kubeconfig(self) -> Path:
         result = subprocess.run(

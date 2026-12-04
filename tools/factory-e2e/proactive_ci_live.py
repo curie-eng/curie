@@ -968,8 +968,10 @@ def live_substituted_admission(
             lambda: _close_tracking_issues(candidate, target, since, known, trigger, issue_outcome),
         )
         candidate.port_forward()
-        candidate.bind_agent()
-        # No execution starts: an admitted WorkItem waits, and no branch is pushed.
+        # Scheduled intake reads only the agent's GitHub binding. No execution
+        # starts (an admitted WorkItem waits, and no branch is pushed), so no
+        # bundle is deployed.
+        candidate.bind_agent(github_token=False, bundle=False)
         _workers(candidate, 0)
         branches_before = _fixture_branches(candidate, target)
         candidate.teardown.push(

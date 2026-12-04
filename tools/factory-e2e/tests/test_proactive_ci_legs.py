@@ -764,6 +764,38 @@ def test_write_scope_leg_2_refuses_a_fixture_the_manifest_does_not_own(
         )
 
 
+class _BindingPreflight:
+    """Just enough of a Preflight for ``bind_agent``: the API answers, and a
+    bundle deploy is recorded instead of run."""
+
+    def __init__(self) -> None:
+        self.config = dataclasses.make_dataclass("Config", ["repo"])("acme-corp/acme-fixture")
+        self.api_key = "key"
+        self.evidence: dict = {}
+        self.deployed: list[bool] = []
+
+    def api(self, method, _path, **_kwargs):
+        return (201, {"id": "agent"}) if method == "POST" else (200, {})
+
+    def step(self, *_args, **_kwargs) -> None:
+        pass
+
+    def deploy_bundle(self, *, github_token: bool = True) -> None:
+        self.deployed.append(github_token)
+
+
+@pytest.mark.parametrize(("bundle", "deployed"), [(False, []), (True, [False])])
+def test_leg2_binding_deploys_no_bundle(bundle, deployed):
+    # Scheduled intake reads only the GitHub binding, so leg 2 binds with
+    # bundle=False and never builds the bundle's runner layer.
+    import factory_e2e
+
+    preflight = _BindingPreflight()
+    factory_e2e.Preflight.bind_agent(preflight, github_token=False, bundle=bundle)
+    assert preflight.evidence["agent_id"] == "agent"
+    assert preflight.deployed == deployed
+
+
 # --- trimming and anonymization -----------------------------------------------------------
 
 
