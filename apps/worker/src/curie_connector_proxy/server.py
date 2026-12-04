@@ -1118,18 +1118,24 @@ def _declared_too_large(request: web.Request, limit: int) -> bool:
     return length is not None and length > limit
 
 
-def _decide_route(request: web.Request) -> caller.Decision:
+def _decide_route(request: web.Request, *, require_attachment: bool) -> caller.Decision:
     config = request.app[_CONFIG]
     tokens = request.headers.getall(caller.HEADER, [])
     if len(tokens) > 1:
         return caller.Decision(agent=None, refusal=caller.INVALID)
-    decide = caller.decide_upload if config.upload_only else caller.decide_route
-    return decide(
-        config.public_keys,
-        tokens[0] if tokens else None,
-        connector=config.connector,
-        admits=config.admits,
-        now=int(request.app[_CLOCK]()),
+    token = tokens[0] if tokens else None
+    now = int(request.app[_CLOCK]())
+    if config.upload_only:
+        return caller.decide_upload(
+            config.public_keys,
+            token,
+            connector=config.connector,
+            admits=config.admits,
+            now=now,
+            require_attachment=require_attachment,
+        )
+    return caller.decide_route(
+        config.public_keys, token, connector=config.connector, admits=config.admits, now=now
     )
 
 
@@ -1213,7 +1219,8 @@ async def _decide_and_forward(
         for name, value in request.headers.items()
         if _canonical_header_name(name) == _REQUIRE_ATTACHMENT_HEADER
     ]
-    if attachment_headers and (
+    require_attachment = bool(attachment_headers)
+    if require_attachment and (
         attachment_headers != ["1"]
         or not config.upload_only
         or config.proof is None
@@ -1242,8 +1249,10 @@ async def _decide_and_forward(
         decision = caller.Decision(agent=None, refusal=caller.INVALID)
     elif route is None and _shadows_route(request):
         decision = caller.Decision(agent=None, refusal=caller.INVALID)
+    elif route is not None:
+        decision = _decide_route(request, require_attachment=require_attachment)
     else:
-        decision = _decide_route(request) if route is not None else _decide(request)
+        decision = _decide(request)
     refusal = decision.refusal
     forwarded = _forwardable(request.headers)
     grant_reason: str | None = None
@@ -1332,7 +1341,7 @@ async def _decide_and_forward(
                 caller_token=raw_tokens[0],
                 now=now,
                 body_sha256=spool.sha256 if spool is not None else None,
-                require_attachment=bool(attachment_headers),
+                require_attachment=require_attachment,
             )
         except proof.ProofExchangeError as exc:
             logger.info(

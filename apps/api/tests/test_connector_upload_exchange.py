@@ -254,6 +254,13 @@ def test_exchange_signs_an_upload_token_bound_to_the_spooled_body(
             valkey.hset(watches, claim_name, json.dumps(watch))
             valkey.set(lease_key, owner, ex=60)
             valkey.set(route, json.dumps({"state": "live", "claim_name": claim_name}), ex=60)
+            for wrong_scope in (
+                {**request, "caller_token": ccu},
+                {**request, "scope": "upload"},
+            ):
+                refused = client.post(_EXCHANGE_URL, json=wrong_scope, headers=headers)
+                assert refused.status_code == 403, refused.text
+                assert refused.json() == {"detail": "binding_mismatch"}
             verified = client.post(_EXCHANGE_URL, json=request, headers=headers)
             assert verified.status_code == 200, verified.text
             workload = [("X-Curie-Workload", verified.json()["workload_token"])]

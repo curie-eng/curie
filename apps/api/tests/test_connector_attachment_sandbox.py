@@ -104,7 +104,7 @@ scratch = Path(os.environ["HOME"]) / "output.txt"
 scratch.write_bytes(b"generated scratch data")
 endpoint = json.loads(os.environ["CURIE_CONNECTOR_UPLOAD_ENDPOINTS"])["billing"]
 token_file = Path(os.environ["CURIE_CONNECTOR_UPLOAD_TOKENS_FILE"])
-credential = json.loads(token_file.read_text())["billing"]
+credentials = json.loads(token_file.read_text())
 statuses = []
 for payload, require_attachment in (
     (original, True),
@@ -112,7 +112,8 @@ for payload, require_attachment in (
     (original + b" changed", True),
     (scratch.read_bytes(), False),
 ):
-    headers = {"X-Curie-Caller": credential}
+    token_key = "attachment_upload:billing" if require_attachment else "billing"
+    headers = {"X-Curie-Caller": credentials[token_key]}
     if require_attachment:
         headers["X-Curie-Require-Attachment"] = "1"
     request = urllib.request.Request(endpoint, data=payload, headers=headers)

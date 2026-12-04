@@ -2,7 +2,9 @@
 
 Date: 2026-12-04
 
-Status: Draft
+Status: Accepted
+
+Approved by Brian Connolly (maintainer) on 2026-12-04.
 
 ## Context
 
@@ -17,13 +19,13 @@ needs a writable local cache.
 
 ## Decision
 
-1. Give the static sandbox's existing upload credential a signed claim name.
-   The API resolves that name against the worker's active delivery lease and
-   current sandbox route. Neither the request body nor a caller header can
-   select a thread or event.
-2. A client requests verified provenance with the single header
-   `X-Curie-Require-Attachment: 1` on a proof required upload listener. The body
-   is the file's raw bytes. The proxy hashes the spooled body using the existing
+1. Give the static sandbox a separate upload credential with a signed claim
+   name for attachment verification. The API resolves the claim name against
+   the worker's active delivery lease and current sandbox route. Neither the
+   request body nor a caller header can select a thread or event.
+2. A client requests verified provenance by sending the attachment credential
+   as `X-Curie-Caller` and adding `X-Curie-Require-Attachment: 1` on a proof
+   required upload listener. The body is the file's raw bytes. The proxy hashes the spooled body using the existing
    upload limit and exchanges the verified caller credential and digest with the
    API. It forwards the same spooled bytes on success.
 3. The API matches the digest in the agent's attachment records for the live
@@ -47,7 +49,9 @@ recorded for the active turn. An identical copy also verifies. The proof does
 not attest a filesystem path, a person's identity, or approval of an effect.
 Connectors that depend on provenance require the new scope before classifying
 an upload as inbound. Ordinary uploads continue to support output files,
-multipart bodies and the existing workload scope.
+multipart bodies and the existing workload scope. Their credentials retain
+exactly `agent`, `connector` and `exp` so older API and proxy versions can still
+verify them. An attachment credential is refused by those older versions.
 
 This implementation applies to the static sandbox's proof required upload
 listener. Older attachments outside the current event or the active steer's
@@ -66,10 +70,11 @@ event and lazy references without a bound digest cannot produce this proof.
 
 ## Realizing code
 
-`apps/worker/src/curie_worker/sandbox/static.py` stages the claim bound
-credential. `apps/worker/src/curie_connector_proxy/server.py` binds the request
-to the bytes it forwards.
-`apps/api/src/curie_api/connector_attachment_uploads.py` checks live turn
-authority and the stored digest before the proof exchange signs.
+`apps/worker/src/curie_worker/connector_uploads.py` mints both credentials and
+`apps/worker/src/curie_worker/sandbox/static.py` stages them.
+`apps/worker/src/curie_connector_proxy/server.py` binds the request to the bytes
+it forwards. `apps/api/src/curie_api/routers/connector_proofs.py` enforces the
+credential scope and calls `apps/api/src/curie_api/connector_attachment_uploads.py`
+to check live turn authority and the stored digest before signing.
 `packages/connector-auth/src/curie_connector_auth/_wire.py` enforces the signed
 scope at the receiver.

@@ -322,15 +322,22 @@ def verify_caller_token(
 
 
 def verify_upload_token(
-    public_keys: Sequence[str], token: str, *, connector: str, now: int
+    public_keys: Sequence[str],
+    token: str,
+    *,
+    connector: str,
+    now: int,
+    require_attachment: bool = False,
 ) -> VerifiedCallerToken:
     """Verify a worker-minted ``ccu`` upload capability bound to ``connector``.
 
-    An upload credential staged for a sandbox includes its claim name.
+    Attachment upload credentials carry the sandbox claim name.
     """
     parsed = _verified_payload(public_keys, token, expected_prefix="ccu")
     if frozenset(parsed) not in (_UPLOAD_CLAIMS, _UPLOAD_CLAIMS | {"claim"}):
         raise ProofRefused("malformed")
+    if ("claim" in parsed) != require_attachment:
+        raise ProofRefused("binding_mismatch")
     agent = parsed["agent"]
     named = parsed["connector"]
     exp = parsed["exp"]

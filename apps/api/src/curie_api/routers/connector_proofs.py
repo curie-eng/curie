@@ -219,6 +219,7 @@ async def exchange_workload_proof(
                 data.caller_token,
                 connector=registration.connector,
                 now=proxy.now,
+                require_attachment=scope == "attachment_upload",
             )
         else:
             verified_caller = verify_caller_token(

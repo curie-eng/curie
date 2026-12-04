@@ -51,11 +51,13 @@ def test_only_this_agents_declared_upload_gets_a_one_hour_token(tmp_path: Path) 
         SEED, claim="test-claim", bundle=_bundle(tmp_path), endpoints=_binding()
     )
     after = int(time.time())
-    assert set(tokens) == {"reviewer"}
     token = tokens["reviewer"]
     payload = json.loads(base64.urlsafe_b64decode(token.split(".")[1] + "=="))
-    assert set(payload) == {"agent", "connector", "exp", "claim"}
-    assert payload["claim"] == "test-claim"
+    assert set(payload) == {"agent", "connector", "exp"}
+    assert set(tokens) == {"reviewer", "attachment_upload:reviewer"}
+    attachment = tokens["attachment_upload:reviewer"]
+    attachment_payload = json.loads(base64.urlsafe_b64decode(attachment.split(".")[1] + "=="))
+    assert attachment_payload == {**payload, "claim": "test-claim"}
     assert before + 3600 <= payload["exp"] <= after + 3600
     assert caller.decide_upload(
         KEYS, token, connector="reviewer", admits=frozenset({"acme-dev"}), now=after
@@ -118,6 +120,8 @@ def test_absent_deploy_file_allows_declared_hosted_connectors(tmp_path: Path) ->
     ) == {
         "reviewer",
         "private",
+        "attachment_upload:reviewer",
+        "attachment_upload:private",
     }
 
 
@@ -125,7 +129,7 @@ def test_other_authenticated_agent_receives_its_own_allowed_connector(tmp_path: 
     tokens = mint_claim_upload_tokens(
         SEED, claim="test-claim", bundle=_bundle(tmp_path), endpoints=_binding(agent="acme-prod")
     )
-    assert set(tokens) == {"private"}
+    assert set(tokens) == {"private", "attachment_upload:private"}
     assert caller.decide_upload(
         KEYS,
         tokens["private"],

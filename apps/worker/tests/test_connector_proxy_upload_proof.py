@@ -200,9 +200,13 @@ async def _upload_proxy(
             yield proxy, harness
 
 
-def _ccu() -> str:
+def _ccu(*, claim: str | None = None) -> str:
     return caller_token.mint_upload(
-        _CALLER_SEED, agent="acme-dev", connector="reviewer", exp=int(time.time()) + 120
+        _CALLER_SEED,
+        agent="acme-dev",
+        connector="reviewer",
+        exp=int(time.time()) + 120,
+        claim=claim,
     )
 
 
@@ -311,7 +315,13 @@ def test_attachment_upload_forwards_only_the_verified_bytes(tmp_path: Path) -> N
         ):
             url = proxy.make_url(_UPLOAD_PATH)
             caller_headers = {caller.HEADER: _ccu()}
-            required = {**caller_headers, header: "1"}
+            attachment_headers = {caller.HEADER: _ccu(claim="test-claim")}
+            required = {**attachment_headers, header: "1"}
+            for wrong_scope in ({**caller_headers, header: "1"}, attachment_headers):
+                async with client.post(url, headers=wrong_scope, data=original) as response:
+                    assert response.status == 403, await response.text()
+            assert not harness.exchange_seen
+            assert not harness.upstream_seen
             inbound.write_bytes(original + b" changed")
             for file in (generated, inbound):
                 async with client.post(url, headers=required, data=file.read_bytes()) as response:
