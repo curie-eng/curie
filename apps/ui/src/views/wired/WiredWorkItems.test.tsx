@@ -6,6 +6,7 @@ import type { PropsWithChildren } from "react";
 import { StoreProvider } from "../../state/store";
 import { WiredProvider } from "../../state/wired";
 import { WiredWorkItems } from "./WiredWorkItems";
+import { WorkItemDecisionCard } from "./WorkItemDecisionCard";
 import {
   ApiError,
   WorkItemDecisionRefusal,
@@ -697,6 +698,73 @@ describe("WorkItemDecisionCard (ADR 0299)", () => {
       "Already decided. Always allowed by octocat on console",
     );
     expect(within(card).queryByRole("button", { name: "Allow once" })).toBeNull();
+  });
+
+  describe("local copy versus the reloaded decision", () => {
+    const ALLOWED_ONCE = decision({
+      state: "allowed_once",
+      outcome: {
+        choice: "once",
+        actor: { id: "6601", login: "octocat" },
+        surface: "github",
+        resolved_at: "2026-12-04T10:00:00Z",
+        policy_version: null,
+      },
+    });
+
+    function renderCard(loaded: WorkItemDecision) {
+      const Wrapper = wrapper();
+      const ui = (d: WorkItemDecision) => (
+        <Wrapper>
+          <WorkItemDecisionCard agentId="ag-1" workItemId="wi-1" decision={d} onChanged={() => {}} />
+        </Wrapper>
+      );
+      const view = render(ui(loaded));
+      return { rerender: (d: WorkItemDecision) => view.rerender(ui(d)) };
+    }
+
+    it("a reload resolved at the same version beats a local refreshed offer", async () => {
+      const refreshed = decision({ question_version: 2, reference: "D-0a1b2c3dv2" });
+      vi.mocked(decideWorkItem).mockRejectedValueOnce(
+        new WorkItemDecisionRefusal(409, "stale", "The decision changed.", refreshed),
+      );
+      const view = renderCard(decision());
+      await userEvent.click(screen.getByRole("button", { name: "Allow once" }));
+      expect(await screen.findByTestId("work-item-decision-reference")).toHaveTextContent("D-0a1b2c3dv2");
+
+      view.rerender({ ...ALLOWED_ONCE, question_version: 2, reference: "D-0a1b2c3dv2" });
+
+      expect(screen.queryByRole("button", { name: "Allow once" })).toBeNull();
+      expect(screen.queryByRole("button", { name: "Always allow" })).toBeNull();
+      expect(screen.getByTestId("work-item-decision-outcome")).toHaveTextContent("Allowed once by octocat on github");
+    });
+
+    it("a local applied answer still shows until the reload lands", async () => {
+      vi.mocked(decideWorkItem).mockResolvedValueOnce({ result: "allowed_once", decision: ALLOWED_ONCE });
+      const view = renderCard(decision());
+      await userEvent.click(screen.getByRole("button", { name: "Allow once" }));
+      expect(await screen.findByTestId("work-item-decision-outcome")).toBeInTheDocument();
+
+      view.rerender(decision());
+
+      expect(screen.getByTestId("work-item-decision-outcome")).toBeInTheDocument();
+      expect(screen.queryByRole("button", { name: "Allow once" })).toBeNull();
+    });
+
+    it("a local refreshed offer at a higher version still beats a loaded older one", async () => {
+      const refreshed = decision({ question_version: 2, reference: "D-0a1b2c3dv2" });
+      vi.mocked(decideWorkItem).mockRejectedValueOnce(
+        new WorkItemDecisionRefusal(409, "stale", "The decision changed.", refreshed),
+      );
+      const view = renderCard(decision());
+      await userEvent.click(screen.getByRole("button", { name: "Allow once" }));
+      expect(await screen.findByTestId("work-item-decision-reference")).toHaveTextContent("D-0a1b2c3dv2");
+
+      view.rerender(decision());
+
+      expect(screen.getByTestId("work-item-decision-reference")).toHaveTextContent("D-0a1b2c3dv2");
+      expect(screen.getByRole("button", { name: "Allow once" })).toBeInTheDocument();
+    });
   });
 
   it("renders a resolved decision's outcome and readback without actions", async () => {

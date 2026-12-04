@@ -711,6 +711,22 @@ class GitHubTracker:
             return False
         return permission.get("permission") in ("write", "admin")
 
+    async def repository_is_bound(self) -> bool:
+        """Whether the stored repository path still names the bound repository.
+
+        A renamed repository's old name can be reused by another repository,
+        so a path read alone could ask about the wrong one; the answer must
+        carry this tracker's immutable id and its name. Any failure to read
+        raises the tracker's own errors.
+
+        https://docs.github.com/en/rest/repos/repos#get-a-repository
+        """
+
+        value = await self._get(self._repo_path)
+        return repository_identity_matches(
+            value, repository_id=self.repository_id, repo_full_name=self.repo_full_name
+        )
+
     async def read_ticket(self, issue: TrackerIssueRef) -> str:
         content = await self.read_issue_content(self._number(issue))
         parts = [f"# {content.title}", content.body]

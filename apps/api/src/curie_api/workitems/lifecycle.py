@@ -2683,6 +2683,8 @@ async def request_cancellation(
     # deleted, so no comment is an answer; the sweep above cancelled any
     # queued answer follow-up. The lifetime round count stays.
     await factory_questions.delete_for_cancellation(session, work_item_id)
+    # Its outstanding work-item decision ends with it too (ADR 0299).
+    await factory_decisions.delete_for_cancellation(session, work_item_id)
 
     active = await lock_active_request(session, work_item_id)
     if active is not None and active.status == "waiting":

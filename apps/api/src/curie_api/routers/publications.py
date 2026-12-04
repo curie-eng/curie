@@ -40,7 +40,13 @@ from curie_api.schemas.publications import (
 )
 from curie_api.schemas.workspaces import RepositoryCredentialOut
 
-from .. import factory_ci, factory_progress, memory_rules_context, requester_instruction_context
+from .. import (
+    factory_ci,
+    factory_decisions,
+    factory_progress,
+    memory_rules_context,
+    requester_instruction_context,
+)
 from ..auth import (
     require_api_key,
     require_internal_worker_token,
@@ -109,6 +115,24 @@ from ..workspace_policy import credential_mode, repository_allowed
 from .publication_precheck import precheck_error
 
 logger = logging.getLogger(__name__)
+
+
+async def _decision_outstanding(session: AsyncSession, request_id: uuid.UUID) -> bool:
+    """Whether a work-item decision (ADR 0299) fences this request's publication.
+
+    The request that asked a decision never publishes, whatever its answer:
+    the answer's continuation request does. Any request of a WorkItem whose
+    decision is still outstanding waits for that answer too.
+    """
+
+    if await factory_decisions.request_asked_decision(session, request_id):
+        return True
+    work_item_id = await session.scalar(
+        select(ExecutionRequest.work_item_id).where(ExecutionRequest.id == request_id)
+    )
+    return work_item_id is not None and await factory_decisions.has_outstanding_decision(
+        session, work_item_id
+    )
 
 
 async def _closing_reference(
@@ -681,6 +705,14 @@ async def create_publication(
             await session.commit()
             raise crud_errors.PublicationLineageConflict(
                 refusal, "Maintenance publication authority changed."
+            )
+        # A policy stop whose answer the runner never received must not publish.
+        if data.work_item_request_id is not None and await _decision_outstanding(
+            session, data.work_item_request_id
+        ):
+            raise crud_errors.PublicationLineageConflict(
+                "publication.decision_outstanding",
+                "A factory decision fences this request, so only its continuation may publish.",
             )
         if patch:
             return

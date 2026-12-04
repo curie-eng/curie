@@ -52,10 +52,12 @@ from curie_api.factory_autonomy_store import (
     enroll_workflow_in,
 )
 from curie_api.forges.errors import Unavailable
+from curie_api.forges.github.tracker import GitHubTracker
 from curie_api.forges.memory import InMemoryTracker
 from curie_api.forges.registry import forges_registry
 from curie_api.forges.types import Actor, RepositoryRef, TrackerIssueRef
 from curie_api.workitem_dispatch import DispatchConflict
+from curie_api.workitems import lifecycle
 from forge_fakes.github import REPO, REPO_ID, factory_env, github_repository_binding
 from forge_fakes.github_comments import _rows
 from sqlalchemy import text
@@ -602,6 +604,39 @@ def test_an_unparseable_patch_is_covered_only_by_identical_bytes(
     assert isinstance(asked, fd.DecisionPending) and asked.view.id != view.id
 
 
+def test_an_unknown_level_approval_covers_only_its_own_patch(
+    factory_db: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Allow once at an unknown level reviewed bytes, not a scope: another
+    parseable patch to the same file, though its paths and classification
+    match, asks again, and the identical bytes stay covered."""
+
+    case = _case()
+    first = _diff("services/api/handler.py")
+    second = first.replace(b"+new\n", b"+other\n")
+    assert first != second and fd._paths(first) == fd._paths(second)
+    view = _pending(case, UNKNOWN, patch=first)
+    assert _row(view)["paths_known"] is True
+    applied = _apply(case, _decision(view, "once", level="unknown"))
+    assert isinstance(applied.result, AllowedOnce)
+
+    async def go() -> list[bool]:
+        async with case.sessions() as session:
+            return [
+                await fd.authorized_by_decision(
+                    session, case.job.work_item_id, BASE, patch, classification=scope
+                )
+                for patch in (first, second)
+                for scope in (None, UNKNOWN)
+            ]
+
+    assert case.call(go) == [True, True, False, False]
+    continuation = fd.continuation_request_id(view.id)
+    assert isinstance(_propose(case, UNKNOWN, first, request_id=continuation), fd.Proceed)
+    asked = _propose(case, UNKNOWN, second, request_id=continuation)
+    assert isinstance(asked, fd.DecisionPending) and asked.view.id != view.id
+
+
 # Always allow --------------------------------------------------------------------
 
 
@@ -1102,6 +1137,71 @@ def test_a_stale_view_cannot_mark_the_comment_posted(factory_db: None) -> None:
     assert case.call(state) == "posted"
 
 
+def _cancel(case: _Case) -> None:
+    (row,) = _rows(
+        "SELECT version FROM curie.work_items WHERE id = :id", {"id": case.job.work_item_id}
+    )
+
+    async def go() -> Any:
+        async with case.sessions() as session:
+            result = await lifecycle.request_cancellation(
+                session,
+                work_item_id=case.job.work_item_id,
+                expected_work_item_version=row["version"],
+            )
+            await session.commit()
+            return result
+
+    assert isinstance(case.call(go), lifecycle.WorkItemOutcome)
+
+
+def test_cancellation_ends_the_outstanding_decision_and_keeps_resolved_ones(
+    factory_db: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Cancellation is sticky (ADR 0161): the open question goes with its
+    receipts, so no later reply answers it and a readmission asks afresh;
+    an answered decision is history and stays."""
+
+    case = _case()
+    answered = _pending(case, SHARED)
+    assert isinstance(_apply(case, _decision(answered, "once")).result, AllowedOnce)
+    continuation = fd.continuation_request_id(answered.id)
+    wider = _diff("services/web/app.py")
+    open_view = _pending(case, SHARED, patch=wider, request_id=continuation)
+    assert open_view.id != answered.id
+    # A stale reply left a receipt on the open question.
+    stale = _apply(case, _decision(open_view, "once", version=open_view.question_version + 1))
+    assert isinstance(stale.result, DecisionStale)
+    receipts = "SELECT count(*) AS n FROM curie.factory_work_item_decision_receipts"
+    assert _rows(receipts) == [{"n": 2}]
+
+    _cancel(case)
+
+    assert [(row["id"], row["state"]) for row in _decisions(case)] == [
+        (answered.id, "allowed_once")
+    ]
+    assert _rows(receipts) == [{"n": 1}]
+
+    async def answer() -> BaseException | None:
+        try:
+            await fd.apply_decision(
+                case.sessions, _decision(open_view, "once"), governed=case.governed
+            )
+        except BaseException as exc:  # noqa: BLE001
+            return exc
+        return None
+
+    assert isinstance(case.call(answer), fd.DecisionNotFound)
+    # A readmission clears the cancellation; its first scope check asks anew.
+    tr._exec(
+        "UPDATE curie.work_items SET cancelled_at = NULL WHERE id = :id",
+        {"id": case.job.work_item_id},
+    )
+    readmitted = _pending(case, SHARED, patch=wider, request_id=uuid.uuid4())
+    assert readmitted.id not in {answered.id, open_view.id}
+    assert readmitted.question_version == 1
+
+
 # Authority ------------------------------------------------------------------------
 
 
@@ -1137,6 +1237,68 @@ def test_decision_authority_is_the_bindings_start_authority(
     monkeypatch.setattr(fd, "tracker_for_work_item", unavailable)
     with pytest.raises(fd.AuthorityUnavailable):
         decide(item, ADA)
+
+
+def test_decision_authority_refuses_a_reused_repository_name(
+    factory_db: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The write check asks the stored path only once that path still names the
+    bound repository: a repository renamed away and its old name reused by
+    another one in the installation answers for nobody.
+
+    GitHub REST, answered in its shapes:
+    ``GET /repos/{owner}/{repo}`` returns the repository with its immutable
+    ``id`` and ``full_name``
+    (https://docs.github.com/en/rest/repos/repos#get-a-repository), and
+    ``GET /repos/{owner}/{repo}/collaborators/{username}/permission`` returns
+    ``permission`` and ``user``
+    (https://docs.github.com/en/rest/collaborators/collaborators#get-repository-permissions-for-a-user).
+    """
+
+    case = _case()
+    answered_id = {"id": REPO_ID}
+    seen: list[str] = []
+
+    def github(request: httpx.Request) -> httpx.Response:
+        seen.append(request.url.path)
+        if request.url.path == f"/repos/{REPO}":
+            return httpx.Response(200, json={"id": answered_id["id"], "full_name": REPO})
+        if request.url.path == f"/repos/{REPO}/collaborators/{ADA.login}/permission":
+            user = {"id": int(ADA.id), "login": ADA.login}
+            return httpx.Response(200, json={"permission": "write", "user": user})
+        return httpx.Response(404, json={"message": "Not Found"})
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(github))
+
+    async def token() -> str:
+        return "ghs_example"
+
+    tracker = GitHubTracker(
+        client,
+        api="https://api.github.com",
+        html_base="https://github.com",
+        repo_full_name=REPO,
+        repository_id=REPO_ID,
+        token=token,
+        label="factory",
+        mention="curie",
+        app_id="51",
+        own_login=token,
+    )
+    monkeypatch.setattr(fd, "tracker_for_work_item", lambda *args, **kwargs: tracker)
+    registry = forges_registry(get_settings())
+
+    def decide() -> bool:
+        return bool(case.call(fd.decision_authority, registry, client, case.item, ADA))
+
+    # The bound repository still answers its stored name: the writer decides.
+    assert decide() is True
+    assert seen == [f"/repos/{REPO}", f"/repos/{REPO}/collaborators/{ADA.login}/permission"]
+    # The name now belongs to another repository: no permission is read there.
+    seen.clear()
+    answered_id["id"] = REPO_ID + 1
+    assert decide() is False
+    assert seen == [f"/repos/{REPO}"]
 
 
 # The reply grammar --------------------------------------------------------------

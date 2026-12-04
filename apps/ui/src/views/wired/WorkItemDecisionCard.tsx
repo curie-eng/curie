@@ -134,12 +134,22 @@ export function WorkItemDecisionCard({
   onChanged: () => void;
 }) {
   // A stale or applied answer carries the decision as it now stands; it is
-  // shown until the work item is read again.
+  // shown until the work item is read again. The reloaded decision wins unless
+  // the local copy is strictly newer: a higher question version, or the same
+  // version resolved locally while the reload still shows it outstanding. A
+  // reload that resolved the same version (another surface answered) always wins.
   const [current, setCurrent] = useState<WorkItemDecision | null>(null);
   const [confirming, setConfirming] = useState(false);
   const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState<Notice | null>(null);
-  const decision = current && current.id === loaded.id && current.question_version >= loaded.question_version ? current : loaded;
+  const localIsNewer =
+    current !== null &&
+    current.id === loaded.id &&
+    (current.question_version > loaded.question_version ||
+      (current.question_version === loaded.question_version &&
+        current.state !== "outstanding" &&
+        loaded.state === "outstanding"));
+  const decision = localIsNewer ? current : loaded;
   const outstanding = decision.state === "outstanding";
   const proposed = decision.proposed;
   const offersAlways = decision.offered.includes("always") && proposed !== null;
