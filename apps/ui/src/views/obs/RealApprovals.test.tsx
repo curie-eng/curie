@@ -2,7 +2,6 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import { render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { StoreProvider } from "../../state/store";
 import { ConsoleSessionGate } from "../../state/session";
 import { RealApprovals } from "./RealApprovals";
 import {
@@ -76,11 +75,9 @@ function approval(overrides: Partial<ApprovalOut> = {}): ApprovalOut {
 function renderView() {
   return render(
     <QueryClientProvider client={queryClient}>
-      <StoreProvider>
-        <ConsoleSessionGate>
-          <RealApprovals />
-        </ConsoleSessionGate>
-      </StoreProvider>
+      <ConsoleSessionGate>
+        <RealApprovals />
+      </ConsoleSessionGate>
     </QueryClientProvider>,
   );
 }

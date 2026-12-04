@@ -155,11 +155,9 @@ describe("WiredAgentState under console-session auth (#1047)", () => {
 
     const { rerender } = render(
       <QueryClientProvider client={queryClient}>
-        <StoreProvider>
-          <ConsoleSessionGate>
-            <WiredAgentState agentId="a1" />
-          </ConsoleSessionGate>
-        </StoreProvider>
+        <ConsoleSessionGate>
+          <WiredAgentState agentId="a1" />
+        </ConsoleSessionGate>
       </QueryClientProvider>,
     );
 
@@ -170,11 +168,9 @@ describe("WiredAgentState under console-session auth (#1047)", () => {
     // guaranteed-401 request, while still rendering the honest unavailable notice.
     rerender(
       <QueryClientProvider client={queryClient}>
-        <StoreProvider>
-          <ConsoleSessionGate>
-            <WiredAgentState agentId="a2" />
-          </ConsoleSessionGate>
-        </StoreProvider>
+        <ConsoleSessionGate>
+          <WiredAgentState agentId="a2" />
+        </ConsoleSessionGate>
       </QueryClientProvider>,
     );
     expect(screen.getByTestId("state-unavailable")).toBeInTheDocument();

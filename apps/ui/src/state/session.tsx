@@ -1,5 +1,5 @@
 import { useQueryClient } from "@tanstack/react-query";
-import { createContext, Fragment, useContext, useEffect, useRef, useState, type ReactNode } from "react";
+import { createContext, useContext, useEffect, useRef, useState, type ReactNode } from "react";
 import { C } from "../tokens";
 import { Button, Card, Notice } from "../primitives";
 import {
@@ -11,12 +11,15 @@ import {
   type ConsoleSession,
 } from "../api/client";
 import { ConsoleGateFrame, LoginScreen } from "../components/LoginScreen";
+import { StoreProvider } from "./store";
 
 // The global console sign-in gate (#1047, ADR-0083). The console authenticates
 // only with the HttpOnly session cookie, so nothing behind this gate mounts
 // (and no protected request is sent) until GET /console/session confirms a
-// live, subject-bound session. Mounted in main.tsx inside StoreProvider (the
-// login screen's CLI hints toast through it) and outside WiredProvider.
+// live, subject-bound session. Mounted in main.tsx outside WiredProvider. The
+// gate owns the client store: the login screen and each signed-in identity get
+// their own StoreProvider, so nothing one identity put in the store (a logs
+// prefill, a toast from a late write) reaches the next.
 //
 // 401 policy: a 401 from a protected call does NOT sign the operator out by
 // itself, because some routes refuse a live session by design (the state
@@ -27,6 +30,9 @@ import { ConsoleGateFrame, LoginScreen } from "../components/LoginScreen";
 
 // The least time between focus-triggered session re-probes.
 const FOCUS_RECHECK_MS = 15_000;
+// One return to the tab fires visibilitychange and focus together; events this
+// close after the last return count as that same return.
+const RETURN_PAIR_MS = 1_000;
 
 const EXPIRED_NOTICE = "Your console session expired or was revoked. Mint a new login code and sign in again.";
 const PRINCIPAL_EXPIRED_NOTICE = "Your session expired. Sign in again.";
@@ -114,6 +120,8 @@ export function ConsoleSessionGate({ children }: { children: ReactNode }) {
     let live = true;
     // A focus or visibility return the throttle deferred, run when the window ends.
     let trailing: ReturnType<typeof setTimeout> | null = null;
+    // When the last return was seen, or null once the tab was hidden since.
+    let lastReturnAt: number | null = null;
     const recheck = () => {
       if (reprobe.current) return;
       // This probe starts after any deferred return, so it answers that return too.
@@ -155,8 +163,15 @@ export function ConsoleSessionGate({ children }: { children: ReactNode }) {
     // return inside the window is deferred to the window's end, never dropped,
     // so a swap made just before it still surfaces without another event.
     const onReturn = () => {
-      if (document.visibilityState === "hidden") return;
-      const wait = lastProbeAt.current + FOCUS_RECHECK_MS - Date.now();
+      if (document.visibilityState === "hidden") {
+        // Leaving the tab ends the return, so the next event is a new one.
+        lastReturnAt = null;
+        return;
+      }
+      const now = Date.now();
+      if (lastReturnAt !== null && now - lastReturnAt < RETURN_PAIR_MS) return;
+      lastReturnAt = now;
+      const wait = lastProbeAt.current + FOCUS_RECHECK_MS - now;
       if (wait <= 0 && !reprobe.current) {
         recheck();
         return;
@@ -197,13 +212,15 @@ export function ConsoleSessionGate({ children }: { children: ReactNode }) {
       );
     case "signedOut":
       return (
-        <LoginScreen
-          notice={state.notice}
-          onSignedIn={(session) => {
-            queryClient.clear();
-            setState({ kind: "signedIn", session });
-          }}
-        />
+        <StoreProvider>
+          <LoginScreen
+            notice={state.notice}
+            onSignedIn={(session) => {
+              queryClient.clear();
+              setState({ kind: "signedIn", session });
+            }}
+          />
+        </StoreProvider>
       );
     case "unavailable":
       return (
@@ -228,7 +245,10 @@ export function ConsoleSessionGate({ children }: { children: ReactNode }) {
       return (
         <SignOutCtx.Provider value={signOut}>
           <Ctx.Provider value={state.session}>
-            <Fragment key={identityOf(state.session)}>{children}</Fragment>
+            {/* Keyed by identity: a new identity remounts the console on a fresh
+                store, and a late dispatch from the old one lands in the
+                discarded store. */}
+            <StoreProvider key={identityOf(state.session)}>{children}</StoreProvider>
           </Ctx.Provider>
         </SignOutCtx.Provider>
       );

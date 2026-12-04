@@ -106,11 +106,9 @@ function Console() {
 function renderGate() {
   return render(
     <QueryClientProvider client={queryClient}>
-      <StoreProvider>
-        <ConsoleSessionGate>
-          <Console />
-        </ConsoleSessionGate>
-      </StoreProvider>
+      <ConsoleSessionGate>
+        <Console />
+      </ConsoleSessionGate>
     </QueryClientProvider>,
   );
 }
@@ -331,11 +329,9 @@ describe("ConsoleSessionGate: principal session", () => {
     routes["GET /api/console/session"] = principalSession;
     render(
       <QueryClientProvider client={queryClient}>
-        <StoreProvider>
-          <ConsoleSessionGate>
-            <PrincipalProbe />
-          </ConsoleSessionGate>
-        </StoreProvider>
+        <ConsoleSessionGate>
+          <PrincipalProbe />
+        </ConsoleSessionGate>
       </QueryClientProvider>,
     );
     expect(await screen.findByTestId("whoami")).toHaveTextContent(`principal:${PRINCIPAL_ID}`);
@@ -346,11 +342,9 @@ describe("ConsoleSessionGate: principal session", () => {
     routes["GET /api/console/session"] = principalSession;
     render(
       <QueryClientProvider client={queryClient}>
-        <StoreProvider>
-          <ConsoleSessionGate>
-            <Console />
-          </ConsoleSessionGate>
-        </StoreProvider>
+        <ConsoleSessionGate>
+          <Console />
+        </ConsoleSessionGate>
       </QueryClientProvider>,
     );
     expect(await screen.findByTestId("whoami")).toBeInTheDocument();
@@ -368,11 +362,9 @@ describe("ConsoleSessionGate: principal session", () => {
     routes["POST /api/console/logout"] = () => json(500, { detail: "boom" });
     render(
       <QueryClientProvider client={queryClient}>
-        <StoreProvider>
-          <ConsoleSessionGate>
-            <PrincipalProbe />
-          </ConsoleSessionGate>
-        </StoreProvider>
+        <ConsoleSessionGate>
+          <PrincipalProbe />
+        </ConsoleSessionGate>
       </QueryClientProvider>,
     );
     expect(await screen.findByTestId("whoami")).toBeInTheDocument();
@@ -410,13 +402,11 @@ describe("ConsoleSessionGate: query cache across sessions", () => {
     routes["GET /api/agents"] = () => json(200, [{ id: "a1", name: "operator-only-agent" }]);
     render(
       <QueryClientProvider client={queryClient}>
-        <StoreProvider>
-          <ConsoleSessionGate>
-            <WiredProvider>
-              <AgentNames />
-            </WiredProvider>
-          </ConsoleSessionGate>
-        </StoreProvider>
+        <ConsoleSessionGate>
+          <WiredProvider>
+            <AgentNames />
+          </WiredProvider>
+        </ConsoleSessionGate>
       </QueryClientProvider>,
     );
     await waitFor(() => expect(screen.getByTestId("agent-names")).toHaveTextContent("operator-only-agent"));
@@ -442,13 +432,11 @@ describe("ConsoleSessionGate: query cache across sessions", () => {
     routes["GET /api/agents"] = () => json(200, [{ id: "a1", name: "operator-only-agent" }]);
     render(
       <QueryClientProvider client={queryClient}>
-        <StoreProvider>
-          <ConsoleSessionGate>
-            <WiredProvider>
-              <AgentNames />
-            </WiredProvider>
-          </ConsoleSessionGate>
-        </StoreProvider>
+        <ConsoleSessionGate>
+          <WiredProvider>
+            <AgentNames />
+          </WiredProvider>
+        </ConsoleSessionGate>
       </QueryClientProvider>,
     );
     await waitFor(() => expect(screen.getByTestId("agent-names")).toHaveTextContent("operator-only-agent"));
@@ -470,13 +458,11 @@ describe("ConsoleSessionGate: query cache across sessions", () => {
       routes["GET /api/agents"] = () => json(200, [{ id: "a1", name: "operator-only-agent" }]);
       return render(
         <QueryClientProvider client={queryClient}>
-          <StoreProvider>
-            <ConsoleSessionGate>
-              <WiredProvider>
-                <AgentNames />
-              </WiredProvider>
-            </ConsoleSessionGate>
-          </StoreProvider>
+          <ConsoleSessionGate>
+            <WiredProvider>
+              <AgentNames />
+            </WiredProvider>
+          </ConsoleSessionGate>
         </QueryClientProvider>,
       );
     }
@@ -534,6 +520,56 @@ describe("ConsoleSessionGate: query cache across sessions", () => {
       }
       await waitFor(() => expect(sessionProbes()).toBe(2));
       await waitFor(() => expect(screen.getByTestId("agent-names")).not.toHaveTextContent("operator-only-agent"));
+    });
+
+    it("probes once for one return that fires visibilitychange and focus together, and still defers a separate return", async () => {
+      mountOperatorTab();
+      await waitFor(() => expect(screen.getByTestId("agent-names")).toHaveTextContent("operator-only-agent"));
+      expect(sessionProbes()).toBe(1);
+      const settle = () =>
+        act(async () => {
+          await new Promise<void>((r) => queueMicrotask(r));
+        });
+      const returnToTab = (...events: ("visibilitychange" | "focus")[]) =>
+        act(() => {
+          for (const e of events) {
+            if (e === "focus") window.dispatchEvent(new Event("focus"));
+            else document.dispatchEvent(new Event("visibilitychange"));
+          }
+        });
+
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+      try {
+        // One return after 20 s idle: the browser fires both events at once.
+        now += 20_000;
+        returnToTab("visibilitychange", "focus");
+        expect(sessionProbes()).toBe(2);
+        await settle();
+        now += 16_000;
+        act(() => {
+          vi.advanceTimersByTime(16_000);
+        });
+        await settle();
+        expect(sessionProbes()).toBe(2); // the paired focus left no trailing probe
+
+        // A later return outside the window probes at once.
+        returnToTab("focus");
+        expect(sessionProbes()).toBe(3);
+        await settle();
+
+        // A separate return 5 s into that window is deferred to its end, not dropped.
+        now += 5_000;
+        returnToTab("visibilitychange");
+        expect(sessionProbes()).toBe(3);
+        now += 10_000;
+        act(() => {
+          vi.advanceTimersByTime(10_000);
+        });
+        expect(sessionProbes()).toBe(4);
+        await settle();
+      } finally {
+        vi.useRealTimers();
+      }
     });
 
     it("keeps the cache when focus finds the same identity, and throttles to one probe per 15 s", async () => {
