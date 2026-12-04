@@ -8,8 +8,7 @@ import secrets
 import select
 import subprocess
 import sys
-import tempfile
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass
 from pathlib import Path
@@ -20,7 +19,9 @@ from proactive_ci_observation import Unverified, read_object, write_observation
 
 _PROBE = """
 import json
+import os
 import sys
+import tempfile
 import urllib.request
 class NoRedirect(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, *args):
@@ -30,9 +31,13 @@ request = urllib.request.Request(
     route["base_url"].rstrip("/") + "/v1/models",
     headers=route["upstream_headers"],
 )
-opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect())
-with opener.open(request, timeout=20) as response:
-    models = json.load(response)["data"]
+with tempfile.TemporaryDirectory() as home:
+    os.environ.clear()
+    os.environ["HOME"] = home
+    os.chdir(home)
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect())
+    with opener.open(request, timeout=20) as response:
+        models = json.load(response)["data"]
 sys.exit(0 if any(item.get("id") == route["model"] for item in models) else 1)
 """
 
@@ -86,24 +91,21 @@ class Rehearsal:
                 "token_limit": token_limit,
             }:
                 raise Unverified("live_slot_authorization_mismatch")
-        except (KeyError, OSError, TypeError, ValueError, BudgetRefusal):
+        except (AttributeError, KeyError, OSError, TypeError, ValueError, BudgetRefusal):
             raise Unverified("live_relay_configuration_unavailable") from None
         return cls(route, token_limit, slot, issue)
 
 
-def probe_model(route: RelayRoute) -> None:
-    with tempfile.TemporaryDirectory() as home:
-        result = subprocess.run(
-            [sys.executable, "-I", "-c", _PROBE],
-            input=json.dumps(asdict(route)),
-            env={"HOME": home},
-            cwd=home,
-            text=True,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            timeout=25,
-            check=False,
-        )
+def probe_model(route: RelayRoute, python: Sequence[str] = (sys.executable,)) -> None:
+    result = subprocess.run(
+        [*python, "-I", "-c", _PROBE],
+        input=json.dumps(asdict(route)),
+        text=True,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        timeout=25,
+        check=False,
+    )
     if result.returncode:
         raise Unverified("live_route_authentication_unverified")
 

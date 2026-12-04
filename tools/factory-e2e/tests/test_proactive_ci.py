@@ -205,13 +205,13 @@ def test_wrong_curie_candidate_is_refused(tmp_path):
     assert observed["reason"] == "candidate_head_mismatch"
 
 
-def test_live_repair_refuses_another_candidates_authorization(tmp_path, candidate):
+def test_live_rehearsal_refuses_another_candidates_authorization(tmp_path, candidate):
     approval = tmp_path / "approval.json"
     approval.write_text(json.dumps({"candidate": "0" * 40}))
     key = tmp_path / "relay-key"
     key.write_text("fixture-key")
     status, observed = run_phase(
-        tmp_path, candidate, "verify", case="repair", overrides={
+        tmp_path, candidate, "verify", case="relay-rehearsal", overrides={
             "mode": "live",
             "install": {"namespace": "test-acme-fixture"},
             "repair": {
@@ -229,6 +229,56 @@ def test_live_repair_refuses_another_candidates_authorization(tmp_path, candidat
     assert status == 1
     assert observed["reason"] == "live_slot_authorization_mismatch"
     assert not (tmp_path / "evidence" / "sessions").exists()
+
+
+def test_relay_config_does_not_dispatch_scheduled_repair_acceptance(tmp_path, candidate):
+    status, observed = run_phase(
+        tmp_path, candidate, "verify", case="repair", overrides={"mode": "live", "repair": {}},
+    )
+    assert status == 1
+    assert observed["status"] == "pending"
+    assert observed["cases"][0]["case"] == "repair"
+
+
+@pytest.mark.parametrize("successor", [False, True])
+def test_rehearsal_holds_worker_and_checks_publication_and_retry_history(monkeypatch, successor):
+    from proactive_ci_live import _run_repair_turn
+
+    events = []
+
+    class Candidate:
+        release = "acme-fixture"
+        namespace = "test-acme-fixture"
+
+        def kubectl(self, *args):
+            if args[2] == "scale":
+                events.append(args[-1])
+            return ""
+
+        def work_item_detail(self, item_id):
+            assert item_id == "item"
+            events.append("read")
+            active = "--replicas=0" not in events
+            requests = [{"sequence": 1, "status": "running", "retry_of_request_id": None}]
+            if successor and not active:
+                requests.append({"sequence": 2, "status": "waiting", "retry_of_request_id": "old"})
+            return {
+                "id": item_id,
+                "state": "awaiting_approval",
+                "pr": None,
+                "publication": {"approval_status": "pending"},
+                "requests": requests,
+            }
+
+    if successor:
+        with pytest.raises(Unverified, match="rehearsal_request_history_unverified"):
+            _run_repair_turn(Candidate(), "item")
+    else:
+        assert _run_repair_turn(Candidate(), "item") == {
+            "request_status": "running",
+            "publication_approval_pending": True,
+        }
+    assert events == ["--replicas=1", "read", "--replicas=0", "read"]
 
 
 @pytest.mark.parametrize("name", ("dispatch.json", "../dispatch.json"))

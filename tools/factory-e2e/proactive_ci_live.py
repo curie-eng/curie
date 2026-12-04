@@ -564,8 +564,8 @@ def _admit_repair(
             "code_host_installation_id": int(candidate.config.installation_id),
             "objective": (
                 f"https://github.com/{target.repository}/issues/{issue}\n"
-                "Apply the smallest repair for the fixture issue, run its verification, "
-                "and report the result. Leave publication for a separate operator decision."
+                "Apply the smallest repair for the fixture issue and run its verification. "
+                "Request publication approval for the verified change through the platform."
             ),
             "requester": f"github:{actor['id']}:{actor['login']}",
             "request_id": request_id,
@@ -582,6 +582,47 @@ def _admit_repair(
     ):
         raise Unverified("fixture_repair_not_waiting")
     return request_id, item["id"]
+
+
+def _run_repair_turn(candidate: Candidate, item_id: str) -> dict[str, Any]:
+    def observe() -> dict[str, Any] | None:
+        item = candidate.work_item_detail(item_id)
+        if item is None:
+            return None
+        requests = item.get("requests")
+        if (
+            item.get("id") != item_id
+            or not isinstance(requests, list)
+            or len(requests) != 1
+            or not isinstance(requests[0], dict)
+            or requests[0].get("sequence") != 1
+            or "retry_of_request_id" not in requests[0]
+            or requests[0]["retry_of_request_id"] is not None
+        ):
+            raise Unverified("rehearsal_request_history_unverified")
+        status = requests[0]["status"]
+        publication = item.get("publication")
+        pending = (
+            status == "running"
+            and item.get("state") == "awaiting_approval"
+            and isinstance(publication, dict)
+            and publication.get("approval_status") == "pending"
+            and "pr" in item
+            and item["pr"] is None
+        )
+        if pending or status in {"completed", "failed", "expired", "cancelled"} or item.get("pr"):
+            return {"request_status": status, "publication_approval_pending": pending}
+        return None
+
+    try:
+        _workers(candidate, 1)
+        fe._wait("fixture publication approval or terminal request", 600, observe, 2)
+    finally:
+        _workers(candidate, 0)
+    result = observe()
+    if result is None:
+        raise Unverified("rehearsal_outcome_unverified_after_worker_hold")
+    return result
 
 
 def live_repair(
@@ -622,7 +663,7 @@ def live_repair(
             text=True,
             stderr=subprocess.DEVNULL,
         )
-        command = [
+        relay_python = [
             "kubectl",
             "--context",
             candidate.config.kube_context,
@@ -633,11 +674,9 @@ def live_repair(
             _RELAY_POD,
             "--",
             "python",
-            "-c",
-            source,
         ]
 
-        probe_model(rehearsal.route)
+        probe_model(rehearsal.route, relay_python)
         try:
             reservation = reserve_session(
                 Path(config["ledger"]),
@@ -646,39 +685,41 @@ def live_repair(
                 rehearsal.token_limit,
                 expected_slot=rehearsal.slot,
             )
-            with running_relay(
-                command, rehearsal, reservation, evidence, host="0.0.0.0", port=_RELAY_PORT
-            ) as (_, usage):
-                _workers(candidate, 1)
-
-                def completed() -> dict[str, Any] | None:
-                    request = candidate.execution_request(request_id)
-                    if request:
-                        candidate.evidence["repair"]["request_status"] = request.get("status")
-                    if request and request.get("status") in {
-                        "completed",
-                        "failed",
-                        "expired",
-                        "cancelled",
-                    }:
-                        return request
-                    return None
-
-                request = fe._wait("fixture repair request", 300, completed, 2)
         except BudgetRefusal as error:
             raise Unverified(str(error)) from None
+        try:
+            with running_relay(
+                [*relay_python, "-c", source],
+                rehearsal,
+                reservation,
+                evidence,
+                host="0.0.0.0",
+                port=_RELAY_PORT,
+            ) as (_, usage):
+                try:
+                    turn = _run_repair_turn(candidate, item_id)
+                except Unverified as error:
+                    turn = {"reason": str(error)}
+                except fe.PreflightFailed:
+                    turn = {"reason": "rehearsal_worker_or_outcome_unverified"}
+        except BudgetRefusal as error:
+            raise Unverified(str(error)) from None
+        finally:
+            candidate.kubectl(
+                "-n", candidate.namespace, "delete", "pod", _RELAY_POD, "--timeout=120s"
+            )
         report = {
             "status": "fail",
             "scope": "live_repair_rehearsal",
             "actor_role": "factory_app",
             "work_item_id": item_id,
             "execution_request_id": request_id,
-            "request_status": request["status"],
             "slot": reservation.slot,
             "relay_usage": usage,
+            **turn,
         }
         if (
-            request["status"] == "completed"
+            turn.get("publication_approval_pending") is True
             and usage.get("overrun") is False
             and usage.get("in_flight_output_allowance") == 0
             and type(usage.get("charged_output_allowance")) is int
@@ -689,8 +730,8 @@ def live_repair(
             and usage["observed_tool_uses"] >= 2
         ):
             report["status"] = "pass"
-        else:
-            report["reason"] = "fixture_repair_or_usage_unverified"
+        elif "reason" not in report:
+            report["reason"] = "fixture_publication_or_usage_unverified"
         return report
 
     return _run_candidate(config, target, sha, evidence, repair)
