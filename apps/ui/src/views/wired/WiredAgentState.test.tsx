@@ -1,6 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { StoreProvider } from "../../state/store";
 import { ConsoleSessionGate } from "../../state/session";
 import { WiredAgentState } from "./WiredAgentState";
@@ -12,6 +13,8 @@ import {
   type StateNamespace,
   type StateEntry,
 } from "../../api/client";
+
+const queryClient = new QueryClient();
 
 // Mock only the state data-layer calls; keep everything else real.
 vi.mock("../../api/client", async (importOriginal) => {
@@ -36,9 +39,11 @@ const ENTRIES: StateEntry[] = [
 
 function renderPanel() {
   return render(
-    <StoreProvider>
-      <WiredAgentState agentId="a1" />
-    </StoreProvider>,
+    <QueryClientProvider client={queryClient}>
+      <StoreProvider>
+        <WiredAgentState agentId="a1" />
+      </StoreProvider>
+    </QueryClientProvider>,
   );
 }
 
@@ -149,11 +154,11 @@ describe("WiredAgentState under console-session auth (#1047)", () => {
     vi.mocked(listStateNamespaces).mockRejectedValue(new ApiError(401, STATE_401));
 
     const { rerender } = render(
-      <StoreProvider>
+      <QueryClientProvider client={queryClient}>
         <ConsoleSessionGate>
           <WiredAgentState agentId="a1" />
         </ConsoleSessionGate>
-      </StoreProvider>,
+      </QueryClientProvider>,
     );
 
     expect(await screen.findByTestId("state-unavailable")).toBeInTheDocument();
@@ -162,11 +167,11 @@ describe("WiredAgentState under console-session auth (#1047)", () => {
     // Switching to another agent in the same console session must not re-fire a
     // guaranteed-401 request, while still rendering the honest unavailable notice.
     rerender(
-      <StoreProvider>
+      <QueryClientProvider client={queryClient}>
         <ConsoleSessionGate>
           <WiredAgentState agentId="a2" />
         </ConsoleSessionGate>
-      </StoreProvider>,
+      </QueryClientProvider>,
     );
     expect(screen.getByTestId("state-unavailable")).toBeInTheDocument();
     expect(listStateNamespaces).toHaveBeenCalledTimes(1);

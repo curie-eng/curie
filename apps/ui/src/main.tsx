@@ -3,7 +3,6 @@ import { createRoot } from "react-dom/client";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import "./styles.css";
 import { App } from "./App";
-import { StoreProvider } from "./state/store";
 import { ConsoleSessionGate } from "./state/session";
 import { WiredProvider } from "./state/wired";
 
@@ -18,15 +17,14 @@ const queryClient = new QueryClient({
 createRoot(document.getElementById("root")!).render(
   <StrictMode>
     <QueryClientProvider client={queryClient}>
-      <StoreProvider>
-        {/* Inside StoreProvider (the login screen toasts), outside WiredProvider
-            (which fetches on mount and must not run before sign-in). */}
-        <ConsoleSessionGate>
-          <WiredProvider>
-            <App />
-          </WiredProvider>
-        </ConsoleSessionGate>
-      </StoreProvider>
+      {/* The gate provides the client store, one per signed-in identity, and
+          sits outside WiredProvider (which fetches on mount and must not run
+          before sign-in). */}
+      <ConsoleSessionGate>
+        <WiredProvider>
+          <App />
+        </WiredProvider>
+      </ConsoleSessionGate>
     </QueryClientProvider>
   </StrictMode>,
 );
