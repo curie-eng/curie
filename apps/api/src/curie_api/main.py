@@ -49,6 +49,7 @@ from .db import (
 )
 from .db_pool_watch import PoolWatch
 from .evalqueue import EvalQueue
+from .expected_principal import ExpectedPrincipalMiddleware
 from .forges.registry import forges_registry
 from .github_app import credentials_for, log_credential_path
 from .github_checks import GitHubStatusReporter
@@ -1006,6 +1007,9 @@ def create_app(
 
     # @spec IDENTITY-WRITER-LIFETIME-V1-8. Telemetry stays outside preparation.
     app.add_middleware(IdentityFenceMiddleware)
+    # Outside the fence, inside telemetry: a console write whose cookie names
+    # another identity than the page expects is refused before anything runs.
+    app.add_middleware(ExpectedPrincipalMiddleware)
 
     app.add_middleware(HttpTelemetryMiddleware, application=app)
 

@@ -4,7 +4,7 @@ import { Button, CliHint, cliCommand } from "../../primitives";
 import { SkillEditor } from "../SkillEditor";
 import { useStore } from "../../state/store";
 import { useWired } from "../../state/wired";
-import { createAgent, createVersion, uploadBundle, BundleValidationError, SLACK_ADDRESS_RE } from "../../api/client";
+import { createAgent, createVersion, getExpectedPrincipal, uploadBundle, BundleValidationError, SLACK_ADDRESS_RE } from "../../api/client";
 import { buildBundleZip } from "../../api/bundle";
 
 // The classic create-agent modal: template picker + skill.md editor + Deploy.
@@ -62,6 +62,7 @@ export function NewAgentModal() {
   const deploy = async () => {
     if (state.deploying) return;
     if (channelValue === "") return;
+    const expectedPrincipal = getExpectedPrincipal();
     dispatch({ type: "deployStart" });
     try {
       // Store the trimmed ID: a copied ID with surrounding spaces would silently
@@ -72,10 +73,10 @@ export function NewAgentModal() {
         name,
         channel: { kind: "slack", address: channelValue },
         ...(modelValue !== "" ? { model: modelValue } : {}),
-      });
-      const version = await createVersion(agent.id, { version_label: "v0.1.0", created_by: "ui" });
+      }, expectedPrincipal);
+      const version = await createVersion(agent.id, { version_label: "v0.1.0", created_by: "ui" }, expectedPrincipal);
       const archive = await buildBundleZip({ agentName: name, versionLabel: version.version_label, skillMd: skill });
-      await uploadBundle(agent.id, version.id, archive);
+      await uploadBundle(agent.id, version.id, archive, expectedPrincipal);
       // Backend-driven success: record the real next step, refresh the real agent
       // list, and fire confetti without the fixture level/success-panel machinery.
       wired.markDeployed({ name, channel: channelValue });
