@@ -87,12 +87,19 @@ function traceMsg(t: RawTrace): string {
   return String(t["id"] ?? "trace");
 }
 
-function LiveOverview({ agents }: { agents: AgentOut[] }) {
+function LiveOverview({
+  agents,
+  summary,
+  traces,
+  deps,
+}: {
+  agents: AgentOut[];
+  summary: ReturnType<typeof useMetricsSummary>;
+  traces: ReturnType<typeof useTraces>;
+  deps: ReturnType<typeof useAllDeployments>;
+}) {
   const { state, dispatch } = useStore();
-  const { justDeployed, wired } = useWired();
-  const summary = useMetricsSummary(true, { environment: state.env });
-  const traces = useTraces(true);
-  const deps = useAllDeployments(wired);
+  const { justDeployed } = useWired();
   // Agents visible in the selected environment: hide only those deployed
   // exclusively to the other env (undeployed agents stay visible). Fall back to
   // the full list until deployments load so the count does not flash to zero.
@@ -229,7 +236,17 @@ function PrincipalSessionNotice() {
 }
 
 export function WiredOverview() {
-  const { agents, loading, error } = useWired();
+  const { state } = useStore();
+  const { agents, loading, error, wired } = useWired();
+  // Start Overview telemetry and deployment queries in parallel with GET /agents
+  // once session auth has mounted the wired shell. None of these three requests
+  // depend on the /agents payload; once /agents settles to an empty workspace or
+  // error, keep them disabled during Onboarding.
+  const overviewDataEnabled = wired && (loading || agents.length > 0);
+  const summary = useMetricsSummary(overviewDataEnabled, { environment: state.env });
+  const traces = useTraces(overviewDataEnabled);
+  const deps = useAllDeployments(overviewDataEnabled);
+
   const body = loading ? (
     <Notice>Loading your workspace…</Notice>
   ) : error ? (
@@ -237,7 +254,7 @@ export function WiredOverview() {
   ) : agents.length === 0 ? (
     <Onboarding />
   ) : (
-    <LiveOverview agents={agents} />
+    <LiveOverview agents={agents} summary={summary} traces={traces} deps={deps} />
   );
   return (
     <div>
