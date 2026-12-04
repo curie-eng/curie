@@ -90,7 +90,7 @@ def judge_settings(
     refused = steps["stale_save_refused"]
     _require(refused["conflict"] is not None, "settings_ui_conflict_missing")
     _require(refused["default"] == SECOND_DEFAULT, "settings_ui_conflict_current_default")
-    _require(refused["workflow_select"] == "inherit", "settings_ui_conflict_kept_stale_value")
+    _require(refused["workflow_select"] == "inherit", "settings_ui_conflict_select_not_current")
     _require(_has(refused["workflow_effective"], "Trusted", "inherited"), "settings_ui_conflict")
 
     row = _workflow(final, workflow_id)

@@ -347,7 +347,7 @@ def _browser_failed(settings):
         (_stale_write_applied, "settings_api_stale_write_applied"),
         (_fourth_write, "settings_api_version"),
         (_no_conflict, "settings_ui_conflict_missing"),
-        (_stale_value_kept, "settings_ui_conflict_kept_stale_value"),
+        (_stale_value_kept, "settings_ui_conflict_select_not_current"),
         (_override_lost_on_reload, "settings_ui_override"),
         (_inherit_not_restored, "settings_ui_inherit"),
         (_wrong_default_actor, "settings_api_default_actor"),
