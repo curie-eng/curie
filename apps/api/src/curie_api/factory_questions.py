@@ -49,6 +49,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import aliased
 
 from . import completion_contract as runtime
+from . import factory_decisions
 from .config import Settings, get_settings
 from .factory_comment_text import publishable_model_text
 from .forges.errors import ForgeError
@@ -561,18 +562,20 @@ async def question_ending(
     ``questions_asked`` when this request's round is posted (``outstanding``,
     or ``answered`` because an answer came before it settled);
     ``question_rounds_exhausted`` when its ask was refused because its
-    WorkItem's rounds are spent. The caller holds the WorkItem lock.
+    WorkItem's rounds are spent. A request that asked a factory decision
+    (ADR 0299, outstanding or resolved since) also earns ``questions_asked``:
+    it settles exactly like a posted round, and its decision, not a plain
+    comment, continues the work. The caller holds the WorkItem lock.
     """
 
     row = await _round_row(session, work_item_id)
-    if row is None:
-        return None
-    if row.asking_request_id != request_id:
-        return None
-    if row.state in (OUTSTANDING, ANSWERED):
+    if row is not None and row.asking_request_id == request_id:
+        if row.state in (OUTSTANDING, ANSWERED):
+            return QUESTIONS_ASKED
+        if row.state == EXHAUSTED:
+            return QUESTION_ROUNDS_EXHAUSTED
+    if await factory_decisions.request_asked_decision(session, request_id):
         return QUESTIONS_ASKED
-    if row.state == EXHAUSTED:
-        return QUESTION_ROUNDS_EXHAUSTED
     return None
 
 
@@ -583,7 +586,9 @@ async def round_posted(
 
     The same rule as ``question_ending`` returning ``questions_asked``, for a
     reader that holds no WorkItem lock and must not wait on an ask that is
-    writing to the tracker (the internal request view, #5785).
+    writing to the tracker (the internal request view, #5785). A request that
+    asked a factory decision (ADR 0299) reads as posted too, so the worker
+    never re-prompts it.
     """
 
     row = (
@@ -594,7 +599,9 @@ async def round_posted(
             )
         )
     ).first()
-    return row is not None and row.state in (OUTSTANDING, ANSWERED)
+    if row is not None and row.state in (OUTSTANDING, ANSWERED):
+        return True
+    return await factory_decisions.request_asked_decision(session, request_id)
 
 
 async def rounds_exhausted_for(
@@ -622,9 +629,14 @@ async def settle_round(
        pending request, round count and fence are unchanged. Nothing here
        cancels or rewrites that request; the queued revision promotion starts
        it once this one is terminal.
-    2. Otherwise a ``questions_asked`` ending makes the row ``outstanding``.
+    2. Otherwise a ``questions_asked`` ending that this row's own posted
+       round earned (the request is its asker and the round is
+       ``outstanding`` or ``answered``) makes the row ``outstanding``.
     3. Otherwise any terminal outcome makes it ``cleared``, a ``posting`` row
-       included (its round never counted).
+       included (its round never counted). A ``questions_asked`` ending a
+       factory decision earned (ADR 0299) lands here: the request that
+       answered this round, or whose own round never posted, asked a
+       decision instead, and that never reopens a question round.
 
     A cancelled WorkItem's row was deleted with the cancellation.
     """
@@ -643,7 +655,12 @@ async def settle_round(
         if pending_status is not None and pending_status not in _TERMINAL_STATUSES:
             state = ANSWERED
     if state is None:
-        asked = request.status == "completed" and request.terminal_cause == QUESTIONS_ASKED
+        own_round = row.asking_request_id == request.id and row.state in (OUTSTANDING, ANSWERED)
+        asked = (
+            own_round
+            and request.status == "completed"
+            and request.terminal_cause == QUESTIONS_ASKED
+        )
         state = OUTSTANDING if asked and row.rounds_used >= 1 else CLEARED
     if state == row.state:
         return
@@ -1125,6 +1142,10 @@ async def _decide(session: AsyncSession, work_item: WorkItem, facts: AnswerFacts
         # is caught here too.
         raise AnswerNotAdmitted(QUESTION_POSTING)
     if row is None or row.state not in (OUTSTANDING, ANSWERED):
+        return AnswerOutcome(NOT_OUTSTANDING, None, False)
+    if await factory_decisions.has_outstanding_decision(session, work_item.id):
+        # ADR 0299: while a factory decision waits, only its reply forms
+        # continue the work; a plain comment never does.
         return AnswerOutcome(NOT_OUTSTANDING, None, False)
     if not _after_fence(facts.created_at, facts.comment_id, row.answer_after, row.comment_id):
         return AnswerOutcome(NOT_AFTER_QUESTION, None, False)

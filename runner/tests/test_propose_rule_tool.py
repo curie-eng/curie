@@ -164,6 +164,7 @@ def bound(monkeypatch: pytest.MonkeyPatch) -> list[BoundContract]:
         *,
         fake_model: bool = False,
         on_questions_posted: Callable[[], None] | None = None,
+        on_decision_pending: Callable[[], None] | None = None,
     ) -> BoundContract:
         # The contract call's retry waits are injected, never slept.
         result = await completion_contract.bind_completion_contract(
@@ -171,6 +172,7 @@ def bound(monkeypatch: pytest.MonkeyPatch) -> list[BoundContract]:
             fake_model=fake_model,
             delay=_no_delay,
             on_questions_posted=on_questions_posted,
+            on_decision_pending=on_decision_pending,
         )
         recorded.append(result)
         return result

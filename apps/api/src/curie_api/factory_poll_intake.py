@@ -60,6 +60,7 @@ from curie_api.factory_label_reconcile import (
 )
 
 from . import (
+    factory_decision_github,
     factory_intake_notices,
     factory_notices,
     factory_questions,
@@ -512,6 +513,15 @@ async def _poll_traffic(
     # answer in the same pass refuses that answer as such (``ticket_closed``,
     # ``trigger_label_absent``), as when the answer is read first (#5787
     # criterion 4), instead of the cancellation deleting its round unseen.
+    # Every decision comment of this repository still owed is delivered first
+    # (ADR 0299); a failure leaves it owed for the next pass.
+    await factory_decision_github.reconcile_decisions(
+        sessionmaker,
+        settings,
+        client,
+        repository_ref(settings, path=repo, project_id=repository_id),
+        tracker=tracker,
+    )
     answering = (
         await _answering_issue_numbers(sessionmaker, tracker) if serves and feedback else set()
     )
@@ -880,6 +890,56 @@ def _answer_notice(
     )
 
 
+async def _admit_decision(
+    sessionmaker: async_sessionmaker[AsyncSession],
+    settings: Settings,
+    client: httpx.AsyncClient,
+    tracker: GitHubTracker,
+    comment: dict[str, Any],
+    *,
+    repository_id: int,
+    defer: bool = True,
+) -> bool:
+    """Offer one listed or re-read issue comment to the decision reply intake
+    (ADR 0299). True when it was decided as a decision reply, False when it is
+    not one. A reply that cannot be decided yet is kept under an
+    ``answer-retry:`` key when ``defer`` (the listing), and raises
+    `FeedbackUnavailable` otherwise (the retry, which keeps its key)."""
+
+    comment_id = comment.get("id")
+    number = trailing_id(comment.get("issue_url"))
+    if type(comment_id) is not int or comment_id <= 0 or number is None:
+        return False
+    claimed = human_actor({"user": comment.get("user")})
+    try:
+        result = await factory_decision_github.admit_decision_reply(
+            sessionmaker,
+            settings,
+            client,
+            issue=tracker.issue(number),
+            comment_id=comment_id,
+            claimed_body=comment.get("body"),
+            claimed_author_id=None if claimed is None else claimed[0],
+            tracker=tracker,
+        )
+    except (ForgeError, FeedbackUnavailable):
+        if not defer:
+            raise
+        async with sessionmaker() as session:
+            await github_factory.add_answer_retry(
+                session,
+                kind=tracker.kind,
+                host=tracker.host,
+                scope_id=str(repository_id),
+                scope_path=tracker.repo_full_name,
+                comment_id=comment_id,
+            )
+            await session.commit()
+        logger.info("factory decision reply deferred comment=%s", comment_id)
+        return True
+    return result is not None
+
+
 async def _admit_answer(
     sessionmaker: async_sessionmaker[AsyncSession],
     settings: Settings,
@@ -927,6 +987,7 @@ async def retry_answers(
     *,
     installation_id: int,
     comment_ids: Iterable[int],
+    client: httpx.AsyncClient | None = None,
 ) -> dict[int, RetryResult]:
     """Read each deferred answer comment again and offer it to the answer
     intake (#5787); the one retry rule of the poll pass and of the webhook
@@ -936,6 +997,9 @@ async def retry_answers(
     ``settled``: gone, or not an answer (its round ended, or its body is now a
     facts request), so the key goes and a listing may still apply the mention
     or facts rules to it; ``deferred``: still undecidable, the key stays.
+
+    A decision reply (ADR 0299) shares the key and is decided first; it needs
+    ``client`` for its authority check, so without one it stays ``deferred``.
     """
 
     results: dict[int, RetryResult] = {}
@@ -947,6 +1011,24 @@ async def retry_answers(
             ):
                 results[comment_id] = "settled"
                 continue
+            number = trailing_id(value.get("issue_url"))
+            if number is not None and await factory_decision_github.is_decision_reply(
+                sessionmaker, tracker.issue(number), value.get("body")
+            ):
+                if client is None:
+                    results[comment_id] = "deferred"
+                    continue
+                if await _admit_decision(
+                    sessionmaker,
+                    settings,
+                    client,
+                    tracker,
+                    value,
+                    repository_id=tracker.repository_id,
+                    defer=False,
+                ):
+                    results[comment_id] = "handled"
+                    continue
             notice = _answer_notice(value, tracker, installation_id=installation_id, mention=False)
             handled = notice is not None and await _admit_answer(
                 sessionmaker, settings, tracker, notice, value
@@ -968,6 +1050,7 @@ async def drain_answer_retries(
     *,
     installation_id: int,
     serves: bool = True,
+    client: httpx.AsyncClient | None = None,
 ) -> set[int]:
     """Retry the ``answer-retry:`` keys of ``tracker``'s scope (#5787) and
     return the comment ids decided as answers.
@@ -994,6 +1077,7 @@ async def drain_answer_retries(
             tracker,
             installation_id=installation_id,
             comment_ids=[comment_id for comment_id in keys.values() if comment_id is not None],
+            client=client,
         )
         if serves
         else {}
@@ -1094,7 +1178,12 @@ async def _admit_mentions(
             cursor.etags.pop(key, None)
     # A comment decided as an answer here is not decided again by the listing.
     retried |= await drain_answer_retries(
-        sessionmaker, settings, tracker, installation_id=installation_id, serves=serves
+        sessionmaker,
+        settings,
+        tracker,
+        installation_id=installation_id,
+        serves=serves,
+        client=client,
     )
     since = since_param(cursor.comments_since, now)
     listed, etag = await tracker.issue_comments_since(since, cursor.etags.get("issue-comments"))
@@ -1104,6 +1193,7 @@ async def _admit_mentions(
         return
     factory_issues = await _issue_numbers(sessionmaker, tracker) if serves else set()
     answering = await _answering_issue_numbers(sessionmaker, tracker) if serves else set()
+    deciding = await factory_decision_github.decision_issue_numbers(sessionmaker, tracker)
     owned_pulls = set(
         await open_pulls(
             sessionmaker, repository_ref(settings, path=repo, project_id=repository_id)
@@ -1122,6 +1212,14 @@ async def _admit_mentions(
             and is_voice_body(body, tracker.mention, app_slug)
         ):
             continue
+        if answer_on in deciding and answer_on not in owned_pulls:
+            # A decision reply is decided whatever the question round and the
+            # trigger label (ADR 0299); any other comment goes on unchanged.
+            decided = await _admit_decision(
+                sessionmaker, settings, client, tracker, comment, repository_id=repository_id
+            )
+            if decided:
+                continue
         if (
             isinstance(body, str)
             and REQUEST_MARKER in body

@@ -77,3 +77,8 @@ QUESTION_TOOL: Final = "ask_questions"
 # revision run proposes one standing rule for its repository from the reviewer
 # feedback it is revising. Mounted only when the completion contract offers it.
 PROPOSE_RULE_TOOL: Final = "propose_rule"
+
+# The factory policy stop on the ``curie`` server (ADR 0299): a run whose work
+# item an autonomy policy governs proposes its repair scope before publishing.
+# Mounted only when the completion contract answers ``scope_check`` true.
+SCOPE_TOOL: Final = "propose_repair_scope"

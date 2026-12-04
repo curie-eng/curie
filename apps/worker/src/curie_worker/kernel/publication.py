@@ -177,8 +177,10 @@ async def _continuation_refused(self: Kernel, run: WorkItemRun, asked: bool) -> 
 
     The request status when it is readable and not running, or
     ``questions_asked`` when the API recorded this request's question round as
-    posted (ADR 0286 decision 2, #5785). ``asked`` is an ``ask_questions`` call
-    whose result was not an error; when the API cannot confirm its round either
+    posted (ADR 0286 decision 2, #5785) or a factory decision this request
+    asked (ADR 0299). ``asked`` is an ``ask_questions`` call whose result was
+    not an error, or a ``propose_repair_scope`` call that answered
+    ``decision_pending``; when the API cannot confirm its round either
     way (the read failed, or an older API omits the field) the turn is not
     re-prompted either, since the round may be posted. A refused or failed ask,
     or any other unreadable request, is re-prompted, as before.

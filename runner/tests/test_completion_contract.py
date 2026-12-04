@@ -508,11 +508,12 @@ def test_sibling_urls_replace_only_the_last_segment() -> None:
     assert urls.completion_contract == base + "completion-contract"
     assert urls.questions == base + "questions"
     assert urls.rule_proposal == base + "rule-proposal"
+    assert urls.scope == base + "scope"
 
 
 def test_the_sibling_routes_are_exactly_the_surviving_set() -> None:
     urls = sibling_urls("https://api.example/work-items/issue-read")
-    assert set(vars(urls)) == {"completion_contract", "questions", "rule_proposal"}
+    assert set(vars(urls)) == {"completion_contract", "questions", "rule_proposal", "scope"}
 
 
 @pytest.mark.parametrize(
