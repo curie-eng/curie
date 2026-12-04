@@ -9,8 +9,10 @@ now build once in a separate job before the shards start.
 Always writes the seconds to the job summary. An overrun emits a warning;
 untrustworthy measurements still fail. A completed shard can omit its
 matrix-run step timestamps for a few seconds after the job finishes
-(run 36726083300, attempt 1). The jobs API is fetched again for that miss.
-A durable miss still fails.
+(run 36726083300, attempt 1). The jobs API is fetched again for that miss, and
+for transient API failures (HTTP 5xx, 429, network errors), with doubling
+backoff. A durable miss or an exhausted retry budget still fails and names the
+last failure.
 """
 
 from __future__ import annotations
@@ -46,6 +48,10 @@ JOBS_PAGE_SIZE = 30
 
 class BudgetError(Exception):
     """The jobs payload cannot support a budget decision."""
+
+
+class TransientFetchError(BudgetError):
+    """The jobs API failed in a way worth retrying (5xx, 429, network)."""
 
 
 @dataclass(frozen=True)
@@ -251,9 +257,12 @@ def fetch_json(url: str, token: str) -> tuple[Any, Mapping[str, str]]:
             body = response.read()
             headers = {str(key): str(value) for key, value in response.headers.items()}
     except urllib.error.HTTPError as exc:
+        # 4xx other than 429 is a real misconfiguration and stays fatal.
+        if exc.code == 429 or 500 <= exc.code <= 599:
+            raise TransientFetchError(f"jobs API returned HTTP {exc.code}") from exc
         raise BudgetError(f"jobs API returned HTTP {exc.code}") from exc
-    except urllib.error.URLError as exc:
-        raise BudgetError("jobs API request failed") from exc
+    except (urllib.error.URLError, TimeoutError, OSError) as exc:
+        raise TransientFetchError(f"jobs API request failed ({exc})") from exc
     try:
         payload = json.loads(body.decode("utf-8"))
     except json.JSONDecodeError as exc:
@@ -353,10 +362,15 @@ def load_measured_rows(
                 _ = row.shard_plus_images_seconds
         except BudgetError as exc:
             last_error = exc
-            retryable = str(exc).startswith("missing matrix-run step timestamps")
-            if jobs_json is not None or not retryable or attempt + 1 >= fetches:
+            retryable = isinstance(exc, TransientFetchError) or str(exc).startswith(
+                "missing matrix-run step timestamps"
+            )
+            if jobs_json is not None or not retryable:
                 raise
-            time.sleep(interval_seconds)
+            if attempt + 1 >= fetches:
+                raise BudgetError(f"{exc} (last failure after {fetches} attempts)") from exc
+            # Doubling backoff: the defaults span about two and a half minutes.
+            time.sleep(interval_seconds * (2**attempt))
             continue
         return rows
     if last_error is None:
@@ -369,8 +383,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--jobs-json", type=Path)
     parser.add_argument("--summary", type=Path)
     parser.add_argument("--api-url", default=os.environ.get("GITHUB_API_URL", DEFAULT_API_URL))
-    parser.add_argument("--fetch-attempts", type=int, default=4)
-    parser.add_argument("--fetch-interval-seconds", type=float, default=3)
+    parser.add_argument("--fetch-attempts", type=int, default=6)
+    parser.add_argument("--fetch-interval-seconds", type=float, default=5)
     args = parser.parse_args(argv)
     if args.fetch_attempts < 1:
         print("fetch-attempts must be at least 1", file=sys.stderr)
