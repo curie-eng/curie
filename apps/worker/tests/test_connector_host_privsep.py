@@ -9,6 +9,7 @@ proxy dropped to ``PROXY_UID``) is proved on a cluster by
 from __future__ import annotations
 
 import asyncio
+import errno
 import json
 import os
 import sys
@@ -16,7 +17,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from curie_connector_proxy import hosting
+from curie_connector_proxy import hosting, network
 
 from apps.worker.tests.test_connector_proxy_proof import (
     _AUDIENCE,
@@ -84,8 +85,11 @@ def test_proof_hosting_started_unprivileged_refuses_before_the_implementation_ru
 
 @pytest.mark.skipif(os.geteuid() == 0, reason="covers the unprivileged start")
 def test_hosting_without_proof_still_starts_unprivileged(
-    tmp_path: Path, no_acl_probe: None
+    tmp_path: Path, no_acl_probe: None, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    # This test starts no listener, so the runner's own interface addresses
+    # (which vary, e.g. a scoped link-local IPv6 address) must not decide it.
+    monkeypatch.setattr(network, "non_loopback_addresses", lambda: ())
     marker = tmp_path / "implementation-ran"
     config = hosting.HostConfig.model_validate(_document(tmp_path, marker, proof=False))
 
@@ -97,6 +101,51 @@ def test_hosting_without_proof_still_starts_unprivileged(
     with pytest.raises(ValueError, match="did not start its loopback listeners"):
         asyncio.run(run())
     assert marker.exists()
+
+
+@pytest.mark.parametrize("code", [errno.EADDRNOTAVAIL, errno.ENETUNREACH, errno.EHOSTUNREACH])
+def test_isolation_check_fails_closed_on_an_inconclusive_probe(
+    code: int, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # A connect that never reached the listener (EADDRNOTAVAIL also means
+    # ephemeral port exhaustion) proves nothing, so isolation must be refused.
+    monkeypatch.setattr(network, "non_loopback_addresses", lambda: ("10.0.0.1",))
+
+    async def connection(host: str, port: int, **kwargs: Any) -> Any:
+        raise OSError(code, "injected")
+
+    monkeypatch.setattr(asyncio, "open_connection", connection)
+    with pytest.raises(ValueError, match="could not be verified"):
+        asyncio.run(network.require_loopback_only((8000,)))
+
+
+def test_isolation_check_passes_only_when_every_address_refuses(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(network, "non_loopback_addresses", lambda: ("10.0.0.1",))
+
+    async def refused(host: str, port: int, **kwargs: Any) -> Any:
+        raise ConnectionRefusedError(errno.ECONNREFUSED, "refused")
+
+    monkeypatch.setattr(asyncio, "open_connection", refused)
+    asyncio.run(network.require_loopback_only((8000,)))
+
+
+def test_reachable_treats_only_unusable_address_errors_as_not_ready(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def failing(code: int) -> Any:
+        async def connection(host: str, port: int, **kwargs: Any) -> Any:
+            raise OSError(code, "injected")
+
+        return connection
+
+    for code in (errno.EADDRNOTAVAIL, errno.ENETUNREACH, errno.EHOSTUNREACH):
+        monkeypatch.setattr(asyncio, "open_connection", failing(code))
+        assert asyncio.run(network.reachable("127.0.0.1", 8000)) is False
+    monkeypatch.setattr(asyncio, "open_connection", failing(errno.EACCES))
+    with pytest.raises(OSError):
+        asyncio.run(network.reachable("127.0.0.1", 8000))
 
 
 def _isolation_as_current_user(
