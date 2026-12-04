@@ -891,12 +891,8 @@ class RunnerClient:
                 description = body["publication_body"]
                 if not isinstance(title, str) or not title.strip() or len(title) > 256:
                     raise TypeError("publication_title is not a bounded non-empty string")
-                if (
-                    not isinstance(description, str)
-                    or not description.strip()
-                    or len(description) > 65_536
-                ):
-                    raise TypeError("publication_body is not a bounded non-empty string")
+                if not isinstance(description, str) or len(description) > 65_536:
+                    raise TypeError("publication_body is not a bounded string")
                 return RunnerWorkspaceSnapshot(
                     repo_full_name=str(body["repo_full_name"]),
                     base_sha=str(body["base_sha"]),
