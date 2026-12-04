@@ -131,8 +131,21 @@ class ScheduledAdmission:
     failing_test: FailingTest  # assertion = check-run annotation title
     work_item_key: str  # never includes cron or wrapper run
 
+    def __post_init__(self) -> None:
+        if self.wrapper.attempt != 1:
+            raise ValueError(
+                "ScheduledAdmission: a wrapper rerun is the exclusion "
+                f"'wrapper_rerun', not an admission (attempt {self.wrapper.attempt})"
+            )
+
 
 class ResolveScheduledRun(Protocol):
+    """Resolve one scheduled wrapper run.
+
+    Never returns an empty tuple: when nothing can be admitted it returns
+    ``ScheduledExclusion(reason="unresolved")`` instead.
+    """
+
     async def __call__(
         self, source: ScheduledSource, wrapper_run_id: int
     ) -> tuple[ScheduledAdmission, ...] | ScheduledExclusion: ...
@@ -159,11 +172,19 @@ class Decision:
 class AllowedOnce:
     decision: Decision
 
+    def __post_init__(self) -> None:
+        if self.decision.choice != "once":
+            raise ValueError(f"AllowedOnce needs choice 'once', got {self.decision.choice!r}")
+
 
 @dataclass(frozen=True)
 class AlwaysAllowed:
     decision: Decision
     policy_version: int
+
+    def __post_init__(self) -> None:
+        if self.decision.choice != "always":
+            raise ValueError(f"AlwaysAllowed needs choice 'always', got {self.decision.choice!r}")
 
 
 @dataclass(frozen=True)
@@ -207,6 +228,13 @@ class Verification:
     attempt: int
     original_assertion: Literal["passed", "failed", "unverified"]
     full_nightly: FullNightly | None
+
+    def __post_init__(self) -> None:
+        if self.full_nightly is not None and self.full_nightly.head_sha != self.head_sha:
+            raise ValueError(
+                "Verification: full_nightly.head_sha must equal head_sha "
+                f"({self.full_nightly.head_sha!r} != {self.head_sha!r})"
+            )
 
 
 @dataclass(frozen=True)

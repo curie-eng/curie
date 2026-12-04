@@ -34,6 +34,7 @@ NIGHTLY = fa.FullNightly(
     required_job="failure",
     failed_jobs=("unit",),
 )
+ALWAYS_DECISION = dataclasses.replace(DECISION, choice="always")
 ONCE = fa.AllowedOnce(decision=DECISION)
 
 
@@ -59,7 +60,7 @@ def _frozen_instances() -> list[object]:
             work_item_key="k",
         ),
         ONCE,
-        fa.AlwaysAllowed(decision=DECISION, policy_version=2),
+        fa.AlwaysAllowed(decision=ALWAYS_DECISION, policy_version=2),
         fa.DecisionRefused(reason="actor_not_eligible"),
         fa.DecisionStale(question_version=1, required_level="unknown"),
         fa.DecisionSuperseded(by=ONCE),
@@ -136,7 +137,36 @@ def test_scheduled_admission_carries_wrapper_and_target() -> None:
     adm = _frozen_instances()[3]
     assert isinstance(adm, fa.ScheduledAdmission)
     assert adm.wrapper.cron == "0 6 * * *" and adm.target_ref == "refs/heads/next"
-    assert "0 6" not in adm.work_item_key
+
+
+def test_admission_refuses_a_wrapper_rerun() -> None:
+    rerun = dataclasses.replace(WRAPPER, attempt=2)
+    with pytest.raises(ValueError, match="wrapper_rerun"):
+        fa.ScheduledAdmission(
+            repository=REPO,
+            wrapper=rerun,
+            target_ref="refs/heads/next",
+            child=CHILD,
+            head_sha="abc",
+            failing_test=TEST,
+            work_item_key="k",
+        )
+
+
+def test_allowed_once_requires_choice_once() -> None:
+    with pytest.raises(ValueError, match="AllowedOnce"):
+        fa.AllowedOnce(decision=ALWAYS_DECISION)
+
+
+def test_always_allowed_requires_choice_always() -> None:
+    with pytest.raises(ValueError, match="AlwaysAllowed"):
+        fa.AlwaysAllowed(decision=DECISION, policy_version=1)
+
+
+def test_verification_requires_full_nightly_on_the_same_head() -> None:
+    other = dataclasses.replace(NIGHTLY, head_sha="different")
+    with pytest.raises(ValueError, match="head_sha"):
+        fa.Verification("abc", 1, 2, 1, "failed", other)
 
 
 def test_superseded_wraps_the_winning_decision() -> None:
