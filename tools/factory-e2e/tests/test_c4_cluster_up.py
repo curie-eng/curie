@@ -19,7 +19,7 @@ from typing import Any
 
 import pytest
 import yaml
-from kind_install import supplied_api_image
+from kind_install import supplied_api_image, supplied_candidate_cli
 
 ROOT = Path(__file__).resolve().parents[3]
 KIND_NODE_IMAGE = (
@@ -113,6 +113,7 @@ def _environment(directory: Path) -> dict[str, str]:
         "KIND_REAL",
         "SSL_CERT_FILE",
         "SSL_CERT_DIR",
+        "CARGO_BUILD_JOBS",
     }
     env = {name: value for name, value in os.environ.items() if name in transport}
     original_home = Path.home()
@@ -137,7 +138,6 @@ def _environment(directory: Path) -> dict[str, str]:
             "KUBECONFIG": str(directory / "kubeconfig"),
             "TMPDIR": str(directory / "tmp"),
             "CURIE_BUILD_CHANNEL": "dev",
-            "CARGO_BUILD_JOBS": "2",
             "NO_COLOR": "1",
             "TERM": "dumb",
         }
@@ -171,7 +171,15 @@ class Candidate:
 
 @pytest.fixture(scope="module")
 def source_candidate(request: pytest.FixtureRequest) -> Candidate:
-    for tool in ("docker", "kind", "kubectl", "helm", "cargo", "python3"):
+    try:
+        prebuilt_cli = supplied_candidate_cli()
+        supplied = supplied_api_image()
+    except RuntimeError as error:
+        raise InfrastructureError(str(error)) from None
+    required_tools = ("docker", "kind", "kubectl", "helm", "python3") + (
+        () if prebuilt_cli is not None else ("cargo",)
+    )
+    for tool in required_tools:
         if shutil.which(tool) is None:
             raise InfrastructureError(f"#4625 runtime prerequisite missing: {tool}")
     shared = ROOT / ".projects"
@@ -204,81 +212,88 @@ def source_candidate(request: pytest.FixtureRequest) -> Candidate:
     request.addfinalizer(cleanup)
     env = _environment(directory)
     _command(["docker", "info", "--format", "{{.ServerVersion}}"], env=env, cwd=ROOT)
-    source = directory / "source"
-    excluded = shutil.ignore_patterns(
-        ".git",
-        ".projects",
-        ".worktrees",
-        ".venv",
-        "venv",
-        "node_modules",
-        "target",
-        "dist",
-        "__pycache__",
-        ".pytest_cache",
-        ".mypy_cache",
-        ".ruff_cache",
-        ".coverage*",
-        "htmlcov",
-        "test-results",
-        "playwright-report",
-        ".env*",
-        ".ssh",
-        ".aws",
-        ".curie",
-        ".claude",
-        ".claude.json*",
-        ".agents",
-        ".codex",
-        ".t3",
-        ".cache",
-        ".config",
-        ".local",
-        ".mcp.json",
-        ".netrc",
-        "*.pem",
-        "*.key",
-        "*.p12",
-        "*.pfx",
-    )
-
-    def snapshot_ignore(parent: str, names: list[str]) -> set[str]:
-        return excluded(parent, names) | {
-            name for name in names if (Path(parent) / name).is_symlink()
-        }
-
-    shutil.copytree(ROOT, source, ignore=snapshot_ignore)
     source_hash = hashlib.sha256()
-    for path in sorted(source.rglob("*")):
+    if prebuilt_cli is None or supplied is None:
+        source = directory / "source"
+        excluded = shutil.ignore_patterns(
+            ".git",
+            ".projects",
+            ".worktrees",
+            ".venv",
+            "venv",
+            "node_modules",
+            "target",
+            "dist",
+            "__pycache__",
+            ".pytest_cache",
+            ".mypy_cache",
+            ".ruff_cache",
+            ".coverage*",
+            "htmlcov",
+            "test-results",
+            "playwright-report",
+            ".env*",
+            ".ssh",
+            ".aws",
+            ".curie",
+            ".claude",
+            ".claude.json*",
+            ".agents",
+            ".codex",
+            ".t3",
+            ".cache",
+            ".config",
+            ".local",
+            ".mcp.json",
+            ".netrc",
+            "*.pem",
+            "*.key",
+            "*.p12",
+            "*.pfx",
+        )
+
+        def snapshot_ignore(parent: str, names: list[str]) -> set[str]:
+            return excluded(parent, names) | {
+                name for name in names if (Path(parent) / name).is_symlink()
+            }
+
+        shutil.copytree(ROOT, source, ignore=snapshot_ignore)
+        hash_root = source
+    else:
+        source = ROOT
+        hash_root = source / "charts/curie"
+    for path in sorted(hash_root.rglob("*")):
         if path.is_file():
             source_hash.update(path.relative_to(source).as_posix().encode() + b"\0")
             source_hash.update(bytes.fromhex(_sha256(path)))
-    target = Path(os.environ.get("CARGO_TARGET_DIR", str(shared / "4625-cargo-target")))
-    if not target.is_absolute():
-        target = ROOT / target
-    if not target.resolve().is_relative_to(ROOT):
-        target = shared / "4625-cargo-target"
-    if not target.resolve().is_relative_to(ROOT):
-        raise InfrastructureError("Cargo target must stay inside the candidate checkout")
-    env["CARGO_TARGET_DIR"] = str(target)
-    _command(
-        [
-            "cargo",
-            "build",
-            "--locked",
-            "--manifest-path",
-            str(source / "cli/Cargo.toml"),
-            "--bin",
-            "curie",
-        ],
-        env=env,
-        cwd=source,
-        timeout=1800,
-    )
-    binary = directory / "curie"
-    shutil.copy2(target / "debug/curie", binary)
+    if prebuilt_cli is not None:
+        binary = prebuilt_cli
+    else:
+        target = Path(os.environ.get("CARGO_TARGET_DIR", str(shared / "4625-cargo-target")))
+        if not target.is_absolute():
+            target = ROOT / target
+        if not target.resolve().is_relative_to(ROOT):
+            target = shared / "4625-cargo-target"
+        if not target.resolve().is_relative_to(ROOT):
+            raise InfrastructureError("Cargo target must stay inside the candidate checkout")
+        env["CARGO_TARGET_DIR"] = str(target)
+        _command(
+            [
+                "cargo",
+                "build",
+                "--locked",
+                "--manifest-path",
+                str(source / "cli/Cargo.toml"),
+                "--bin",
+                "curie",
+            ],
+            env=env,
+            cwd=source,
+            timeout=1800,
+        )
+        binary = directory / "curie"
+        shutil.copy2(target / "debug/curie", binary)
     _command([str(binary), "--version"], env=env, cwd=source)
-    supplied = supplied_api_image()
     if supplied:
         image = supplied
     else:
