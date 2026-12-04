@@ -121,13 +121,17 @@ export function setExpectedPrincipal(identity: string | null): void {
   expectedPrincipal = identity;
 }
 
+export function getExpectedPrincipal(): string | null {
+  return expectedPrincipal;
+}
+
 // Subjects are free-form and fetch refuses a non-Latin-1 header value, so the
 // identity travels percent-encoded; the API decodes it before comparing.
-function withExpectedPrincipal(init: RequestInit): RequestInit {
+function withExpectedPrincipal(init: RequestInit, identity = expectedPrincipal): RequestInit {
   const method = (init.method ?? "GET").toUpperCase();
-  if (expectedPrincipal === null || method === "GET" || method === "HEAD") return init;
+  if (identity === null || method === "GET" || method === "HEAD") return init;
   const headers = new Headers(init.headers);
-  headers.set(EXPECTED_PRINCIPAL_HEADER, encodeURIComponent(expectedPrincipal));
+  headers.set(EXPECTED_PRINCIPAL_HEADER, encodeURIComponent(identity));
   return { ...init, headers };
 }
 
@@ -150,8 +154,8 @@ function notifyUnauthorized(): void {
 // only credential, and a 401 or an expected-principal 409 notifies the listeners
 // above. It never throws on a status and reads only a clone of a 409 body;
 // callers keep their own error mapping.
-async function request(path: string, init: RequestInit = {}): Promise<Response> {
-  const resp = await fetch(url(path), { ...withExpectedPrincipal(init), credentials: "same-origin" });
+async function request(path: string, init: RequestInit = {}, identity?: string | null): Promise<Response> {
+  const resp = await fetch(url(path), { ...withExpectedPrincipal(init, identity), credentials: "same-origin" });
   if (resp.status === 401) {
     notifyUnauthorized();
   } else if (await isExpectedPrincipalRefusal(resp)) {
@@ -189,24 +193,25 @@ function describeError(body: unknown): string | null {
 }
 
 // `model` is optional (#254); omit it for the platform default.
-export async function createAgent(input: AgentCreate): Promise<AgentOut> {
+export async function createAgent(input: AgentCreate, identity?: string | null): Promise<AgentOut> {
   const resp = await request("/agents", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(input),
-  });
+  }, identity);
   return jsonOrThrow<AgentOut>(resp);
 }
 
 export async function createVersion(
   agentId: string,
   input: VersionCreate,
+  identity?: string | null,
 ): Promise<VersionOut> {
   const resp = await request(`/agents/${agentId}/versions`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(input),
-  });
+  }, identity);
   return jsonOrThrow<VersionOut>(resp);
 }
 
@@ -219,13 +224,14 @@ export async function uploadBundle(
   agentId: string,
   versionId: string,
   archive: Blob,
+  identity?: string | null,
 ): Promise<BundleOut> {
   const form = new FormData();
   form.append("file", archive, "bundle.zip");
   const resp = await request(`/agents/${agentId}/versions/${versionId}/bundle`, {
     method: "PUT",
     body: form,
-  });
+  }, identity);
   if (resp.ok) return (await resp.json()) as BundleOut;
   const body = await resp.json().catch(() => null);
   const issues = extractIssues(body);
@@ -696,12 +702,12 @@ export type DeploymentCreate = Schemas["DeploymentCreate"];
 // Activate a version by creating a deployment for it (status defaults to active
 // server-side). This is the third step of the redeploy sequence, after POST
 // version + PUT bundle.
-export async function createDeployment(input: DeploymentCreate): Promise<DeploymentOut> {
+export async function createDeployment(input: DeploymentCreate, identity?: string | null): Promise<DeploymentOut> {
   const resp = await request("/deployments", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(input),
-  });
+  }, identity);
   return jsonOrThrow<DeploymentOut>(resp);
 }
 
