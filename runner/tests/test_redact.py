@@ -1584,3 +1584,33 @@ def test_http_reply_scrubs_base64_of_a_held_secret(
     assert unrelated in raw
     assert unrelated in assistant
     assert frames[-1]["status"] == "done"
+
+
+def test_scrub_with_breaks_empty_breaks_matches_text_without_second_rule_pass(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    held = "acme-held-secret-value"
+    redactor = OutboundRedactor(frozenset({held}))
+    samples = [
+        "plain output with no secrets",
+        f"contains {held} and {FAKE_API_KEY} together",
+        f"only pattern {FAKE_GITHUB_PAT}",
+    ]
+    for sample in samples:
+        expected = redactor._text(sample)
+        assert redactor._scrub_with_breaks(sample, [], "x") == expected
+
+    # Empty breaks must return immediately after _text() without scanning REDACTION_RULES again.
+    monkeypatch.setattr(redact_module, "REDACTION_RULES", ())
+    assert redactor._scrub_with_breaks(samples[1], [], "x") == redactor._text(samples[1])
+
+
+def test_final_from_stream_full_and_suffix_redaction() -> None:
+    held = "acme-split-secret-0123"
+    redactor = OutboundRedactor(frozenset({held}))
+    redactor.push(json.dumps({"type": "text_delta", "text": "prefix " + held[:10]}) + "\n")
+    redactor.push(json.dumps({"type": "text_delta", "text": held[10:] + " tail"}) + "\n")
+    full_final = redactor._final_from_stream(f"prefix {held} tail")
+    assert full_final == "prefix [REDACTED:held_secret] tail"
+    suffix_final = redactor._final_from_stream(held[10:] + " tail")
+    assert suffix_final == "[REDACTED:held_secret] tail"

@@ -30,24 +30,42 @@ import {
 interface Async<T> {
   data: T | null;
   loading: boolean;
+  refreshing: boolean;
   error: string | null;
 }
+
+const EMPTY_VERSIONS: VersionOut[] = [];
+const EMPTY_DEPLOYMENTS: DeploymentOut[] = [];
 
 // Shared mapping from a react-query result to the legacy Async<T> shape.
 // `gate` is the hook's enable predicate: loading must read false whenever the
 // hook is gated off, matching the pre-react-query hooks (which seeded
 // `loading: enabled` / `loading: !!id` and never flipped it on while disabled).
-// react-query keeps status "pending" for a disabled query, so we AND it with
-// the gate rather than surfacing isPending directly. Errors keep the exact
-// `String(e)` stringification the old catch handlers used, and data defaults to
-// null (never undefined).
+// Distinguish initial load (`loading`, when no cached data is present yet) from
+// background refreshes (`refreshing`, when cached data is already shown) so
+// stale refetches do not tear down mounted views with a "Loading…" flash.
+// Errors keep the exact `String(e)` stringification the old catch handlers
+// used, and data defaults to null (never undefined).
+function queryLoadingState(
+  gate: boolean,
+  query: { data: unknown; isPending: boolean; isFetching: boolean },
+): { loading: boolean; refreshing: boolean } {
+  const hasData = query.data !== undefined;
+  return {
+    loading: gate && (query.isPending || (query.isFetching && !hasData)),
+    refreshing: gate && hasData && query.isFetching,
+  };
+}
+
 function asyncFrom<T>(
   gate: boolean,
   query: { data: T | undefined; error: unknown; isPending: boolean; isFetching: boolean },
 ): Async<T> {
+  const { loading, refreshing } = queryLoadingState(gate, query);
   return {
     data: query.data ?? null,
-    loading: gate && (query.isPending || query.isFetching),
+    loading,
+    refreshing,
     error: query.error ? String(query.error) : null,
   };
 }
@@ -157,9 +175,11 @@ export function useTrace(traceId: string | null): TraceAsync {
       }
     },
   });
+  const { loading, refreshing } = queryLoadingState(gate, query);
   return {
     data: query.data?.data ?? null,
-    loading: gate && (query.isPending || query.isFetching),
+    loading,
+    refreshing,
     error: query.error ? String(query.error) : null,
     notFound: query.data?.notFound ?? false,
   };
@@ -174,6 +194,7 @@ export interface AgentVersionsData {
   // active deployment's version, else the most recently created version.
   activeVersionId: string | null;
   loading: boolean;
+  refreshing: boolean;
   error: string | null;
   reload: () => void;
 }
@@ -200,8 +221,8 @@ export function useAgentVersions(agentId: string | null): AgentVersionsData {
   const gate = !!agentId;
   // Keep the two-call Promise.all semantics in a single query so both lists
   // resolve together; reload() maps to refetch(), which re-runs the pair while
-  // the previously fetched lists stay visible (loading flips true via isFetching
-  // during the refetch, as it did when the old reloadKey re-ran the effect).
+  // the previously fetched lists stay visible (`refreshing` flips true without
+  // tearing down the table via `loading`).
   const query = useQuery({
     queryKey: ["agentVersions", agentId],
     enabled: gate,
@@ -210,14 +231,16 @@ export function useAgentVersions(agentId: string | null): AgentVersionsData {
       return { versions, deployments };
     },
   });
-  const versions = query.data?.versions ?? [];
-  const deployments = query.data?.deployments ?? [];
+  const versions = query.data?.versions ?? EMPTY_VERSIONS;
+  const deployments = query.data?.deployments ?? EMPTY_DEPLOYMENTS;
   const activeVersionId = pickActiveVersion(versions, deployments);
+  const { loading, refreshing } = queryLoadingState(gate, query);
   return {
     versions,
     deployments,
     activeVersionId,
-    loading: gate && (query.isPending || query.isFetching),
+    loading,
+    refreshing,
     error: query.error ? String(query.error) : null,
     reload: () => {
       void query.refetch();
@@ -228,6 +251,7 @@ export function useAgentVersions(agentId: string | null): AgentVersionsData {
 export interface VersionFilesData {
   files: BundleFile[] | null;
   loading: boolean;
+  refreshing: boolean;
   error: string | null;
   // True on a 404: the version has no bundle stored yet (honest empty state).
   noBundle: boolean;
@@ -251,9 +275,11 @@ export function useVersionFiles(agentId: string | null, versionId: string | null
       }
     },
   });
+  const { loading, refreshing } = queryLoadingState(gate, query);
   return {
     files: query.data?.files ?? null,
-    loading: gate && (query.isPending || query.isFetching),
+    loading,
+    refreshing,
     error: query.error ? String(query.error) : null,
     noBundle: query.data?.noBundle ?? false,
   };

@@ -12,13 +12,45 @@
 //! Python models. Grading semantics mirror the platform's `Grader.grade`. This is
 //! the CLI-local seed of the K1 eval machinery, not a replacement for it.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path;
+use std::sync::{Mutex, OnceLock};
 
 use anyhow::{anyhow, bail, Context, Result};
 use curie_aci_protocol::{OutboundEvent, SessionStatus};
-use regex::RegexBuilder;
+use regex::{Regex, RegexBuilder};
 use serde::{Deserialize, Serialize};
+
+/// Cap on the process-wide compiled regex cache so pathological dynamic inputs
+/// cannot grow memory without bound.
+const MAX_CACHED_REGEXES: usize = 256;
+
+type RegexCache = Mutex<HashMap<(String, bool), Option<Regex>>>;
+
+/// Return a cached compiled `Regex` for `(pattern, case_sensitive)`, compiling
+/// and storing it on first use. `Regex` is internally `Arc`-backed so cloning
+/// on a cache hit is a cheap atomic refcount increment.
+fn compiled_regex(pattern: &str, case_sensitive: bool) -> Option<Regex> {
+    static CACHE: OnceLock<RegexCache> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    let key = (pattern.to_string(), case_sensitive);
+    if let Ok(guard) = cache.lock() {
+        if let Some(hit) = guard.get(&key) {
+            return hit.clone();
+        }
+    }
+    let compiled = RegexBuilder::new(pattern)
+        .case_insensitive(!case_sensitive)
+        .build()
+        .ok();
+    if let Ok(mut guard) = cache.lock() {
+        if guard.len() >= MAX_CACHED_REGEXES {
+            guard.clear();
+        }
+        guard.insert(key, compiled.clone());
+    }
+    compiled
+}
 
 /// How a case's expected value is compared against the agent's answer.
 // `Serialize` is derived alongside `Deserialize` so the spec scaffold path
@@ -93,21 +125,20 @@ impl Grader {
             return trajectory.contains(&self.expected.as_str());
         }
         if self.kind == GraderKind::Regex {
-            return match RegexBuilder::new(&self.expected)
-                .case_insensitive(!self.case_sensitive)
-                .build()
-            {
-                Ok(re) => re.is_match(output),
-                Err(_) => false,
-            };
+            return compiled_regex(&self.expected, self.case_sensitive)
+                .is_some_and(|re| re.is_match(output));
         }
         // Exact and Contains fold both sides unless case_sensitive, then differ
-        // only in the comparison; fold once here rather than per arm.
-        let (actual, expected) = if self.case_sensitive {
-            (output.to_string(), self.expected.clone())
-        } else {
-            (output.to_lowercase(), self.expected.to_lowercase())
-        };
+        // only in the comparison; avoid allocating when already case-sensitive.
+        if self.case_sensitive {
+            return if self.kind == GraderKind::Exact {
+                output.trim() == self.expected.trim()
+            } else {
+                output.contains(&self.expected)
+            };
+        }
+        let actual = output.to_lowercase();
+        let expected = self.expected.to_lowercase();
         if self.kind == GraderKind::Exact {
             actual.trim() == expected.trim()
         } else {
@@ -1380,5 +1411,28 @@ mod tests {
         let selected = select_cases(selector_suite(), &ids(&["escalates"])).expect("the id exists");
         validate_suite(&selected.name, &selected.cases).expect("a narrowed suite is valid");
         assert_eq!(selected.cases.len(), 1);
+    }
+
+    #[test]
+    fn regex_grader_cache_handles_case_sensitivity_invalid_patterns_and_mutation() {
+        let mut g = grader(GraderKind::Regex, r"hello\s+\d+", false);
+        assert!(g.grade("HELLO 42", &[]));
+        assert!(g.grade("hello   99", &[]));
+        assert!(!g.grade("world", &[]));
+
+        // Switching case sensitivity uses a distinct cache key.
+        g.case_sensitive = true;
+        assert!(!g.grade("HELLO 42", &[]));
+        assert!(g.grade("hello 42", &[]));
+
+        // Mutating the pattern never returns a stale cached regex.
+        g.expected = r"^exact-\d+$".into();
+        assert!(g.grade("exact-7", &[]));
+        assert!(!g.grade("hello 42", &[]));
+
+        // Invalid regex returns false without panicking, including on repeat calls.
+        let invalid = grader(GraderKind::Regex, "[unclosed", false);
+        assert!(!invalid.grade("[unclosed", &[]));
+        assert!(!invalid.grade("[unclosed", &[]));
     }
 }

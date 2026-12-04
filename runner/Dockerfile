@@ -65,6 +65,22 @@ RUN python3 -m venv /app/.venv \
 RUN python3 runner/export_dependency_pins.py < uv.lock > /tmp/runner-dependency-pins.txt \
     && /app/.venv/bin/pip install --no-cache-dir --require-hashes --no-deps -r /tmp/runner-dependency-pins.txt
 
+# Same-uid peers cannot read a locked process environ. exec clears that lock.
+# Compiled ahead of the package and runner source copies so Python-only edits
+# reuse this cached layer instead of reinstalling gcc on every build.
+COPY runner/src/curie_runner/proc_dumpable.c /tmp/proc_dumpable.c
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends gcc libc6-dev \
+    && mkdir -p /usr/local/lib/curie \
+    && gcc -shared -fPIC -O2 \
+        -o /usr/local/lib/curie/libproc_dumpable.so \
+        /tmp/proc_dumpable.c \
+    && rm -f /tmp/proc_dumpable.c \
+    && apt-get purge -y gcc libc6-dev \
+    && apt-get autoremove -y \
+    && rm -rf /var/lib/apt/lists/*
+ENV CURIE_PROC_DUMPABLE_PRELOAD=/usr/local/lib/curie/libproc_dumpable.so
+
 COPY packages/aci-protocol ./packages/aci-protocol
 COPY packages/curie-internal ./packages/curie-internal
 COPY packages/plugin-format ./packages/plugin-format
@@ -78,18 +94,6 @@ RUN /app/.venv/bin/pip install --no-cache-dir --no-deps \
         ./packages/telemetry \
         ./packages/telemetry-schema \
     && /app/.venv/bin/pip install --no-cache-dir --no-deps ./runner
-
-# Same-uid peers cannot read a locked process environ. exec clears that lock.
-RUN apt-get update \
-    && apt-get install -y --no-install-recommends gcc libc6-dev \
-    && mkdir -p /usr/local/lib/curie \
-    && gcc -shared -fPIC -O2 \
-        -o /usr/local/lib/curie/libproc_dumpable.so \
-        runner/src/curie_runner/proc_dumpable.c \
-    && apt-get purge -y gcc libc6-dev \
-    && apt-get autoremove -y \
-    && rm -rf /var/lib/apt/lists/*
-ENV CURIE_PROC_DUMPABLE_PRELOAD=/usr/local/lib/curie/libproc_dumpable.so
 
 # Run as a non-root user. The claude-agent-sdk spawns
 # `claude --dangerously-skip-permissions` (permission_mode=bypassPermissions),

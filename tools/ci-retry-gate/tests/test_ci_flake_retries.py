@@ -23,6 +23,9 @@ from pathlib import Path
 import pytest
 import yaml
 
+_YAML_LOADER = getattr(yaml, "CSafeLoader", yaml.SafeLoader)
+_YAML_DUMPER = getattr(yaml, "CSafeDumper", yaml.SafeDumper)
+
 REPO_ROOT = Path(__file__).resolve().parents[3]
 WORKFLOWS = REPO_ROOT / ".github" / "workflows"
 SCOPED = ("ci.yaml", "helm-ci.yaml")
@@ -88,7 +91,7 @@ def test_gate_refuses_to_ignore_a_required_artifact(
         for step in job.get("steps", []):
             if step.get("name") == name:
                 step["continue-on-error"] = True
-    (tmp_path / "ci.yaml").write_text(yaml.safe_dump(document))
+    (tmp_path / "ci.yaml").write_text(yaml.dump(document, Dumper=_YAML_DUMPER))
     monkeypatch.setitem(globals(), "WORKFLOWS", tmp_path)
     with pytest.raises(AssertionError, match=name):
         test_only_diagnostic_upload_failures_are_nonfatal()
@@ -213,7 +216,7 @@ def test_kind_nodes_pull_docker_hub_through_the_mirror(tmp_path: Path) -> None:
     )
     assert result.returncode == 0, result.stdout + result.stderr
     (created,) = json.loads(state.read_text())["configs"]
-    document = yaml.safe_load(created)
+    document = yaml.load(created, Loader=_YAML_LOADER)
     assert document["nodes"] == [{"role": "control-plane"}]
     patch = tomllib.loads("\n".join(document["containerdConfigPatches"]))
     registry = patch["plugins"]["io.containerd.grpc.v1.cri"]["registry"]
@@ -258,7 +261,7 @@ def test_kind_setup_refuses_a_corrupt_manifest_before_creating_a_cluster(tmp_pat
 
 
 def _load(name: str) -> dict:
-    return yaml.safe_load((WORKFLOWS / name).read_text())
+    return yaml.load((WORKFLOWS / name).read_text(), Loader=_YAML_LOADER)
 
 
 def _jobs(name: str):

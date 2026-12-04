@@ -818,12 +818,13 @@ class ClaudeAgentSession:
                 self._options.env.pop(key, None)
         # SDK options override inherited env at spawn. Pin authority last in
         # both maps so options cannot select an unsanitized shell/interpreter.
-        self._options.env.update(sdk_shell_env())
+        shell_env = sdk_shell_env()
+        self._options.env.update(shell_env)
         # The env restore runs inside the diagnostics window, so the finish
         # record is written only after the process env is the snapshot again.
         with sdk_initialize_diagnostics(self._stderr_tail, _SDK_VERSION):
             try:
-                parent = cli_parent_env(snapshot)
+                parent = cli_parent_env(snapshot, shell_env=shell_env)
                 self._options.env["LD_PRELOAD"] = parent["LD_PRELOAD"]
                 os.environ.clear()
                 os.environ.update(parent)
@@ -853,13 +854,14 @@ class ClaudeAgentSession:
             {**snapshot, **options_env}
         )
         # Pin authority before the env is built, as the service path does.
-        options_env.update(sdk_shell_env())
+        shell_env = sdk_shell_env()
+        options_env.update(shell_env)
         config = PersonalConfigDirs.create()
         self._personal_config = config
         try:
             with sdk_initialize_diagnostics(self._stderr_tail, _SDK_VERSION):
                 try:
-                    parent = cli_parent_env(snapshot)
+                    parent = cli_parent_env(snapshot, shell_env=shell_env)
                     options_env["LD_PRELOAD"] = parent["LD_PRELOAD"]
                     os.environ.clear()
                     os.environ.update(

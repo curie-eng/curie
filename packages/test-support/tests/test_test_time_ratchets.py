@@ -1155,3 +1155,76 @@ def test_budget_train_authority_uses_merge_base_instead_of_advanced_tip(
     targets = budget_targets(tmp_path, [nodeid])
     assert targets == {nodeid}
     assert "exceeds" in (budget_failure(nodeid, 40.01, targets) or "")
+
+
+def test_xdist_controller_computes_duration_budget_scopes_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    before = "def test_unchanged(): pass\n\ndef test_changed():\n    return 1\n"
+    after = before.replace("return 1", "return 2")
+    file = duration_history(tmp_path, monkeypatch, before, after)
+    source(
+        tmp_path,
+        BASELINE,
+        json.dumps({"sleeps": {}, "fixtures": [], "durations": []}),
+    )
+    source(
+        tmp_path,
+        "conftest.py",
+        """import pytest
+@pytest.hookimpl(wrapper=True, trylast=True)
+def pytest_runtest_makereport(item, call):
+    report = yield
+    if report.when == "call":
+        report.duration = 40.01
+    return report
+""",
+    )
+    git(tmp_path, "add", BASELINE, "conftest.py")
+    git(tmp_path, "commit", "-qm", "Add xdist duration budget fixture")
+    # Wrap git to count invocations across controller and xdist workers.
+    real_git = subprocess.run(
+        ["which", "git"], capture_output=True, text=True, check=True
+    ).stdout.strip()
+    git_log = tmp_path / "git-calls.log"
+    wrapper_dir = tmp_path / "bin"
+    wrapper_dir.mkdir()
+    git_wrapper = wrapper_dir / "git"
+    git_wrapper.write_text(
+        f'#!/bin/sh\nprintf "%s\\n" "$*" >> "{git_log}"\nexec "{real_git}" "$@"\n'
+    )
+    git_wrapper.chmod(0o755)
+    env = {
+        key: value
+        for key, value in os.environ.items()
+        if key not in {"PYTEST_ADDOPTS", "PYTEST_PLUGINS"}
+    }
+    env["PATH"] = f"{wrapper_dir}:{env['PATH']}"
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "pytest",
+            "-q",
+            "-n",
+            "2",
+            "-p",
+            "curie_test_support.duration_budget",
+            "--test-duration-budget",
+            "--test-time-baseline",
+            str(tmp_path / BASELINE),
+        ],
+        cwd=tmp_path,
+        env=env,
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode == 1, result.stdout + result.stderr
+    assert f"FAILED {file}::test_changed" in result.stdout
+    assert "1 failed, 1 passed" in result.stdout
+    diff_calls = [
+        line for line in git_log.read_text().splitlines() if "diff --no-renames" in line
+    ]
+    assert len(diff_calls) == 1, (
+        f"expected 1 controller git diff across 2 workers, got {diff_calls}"
+    )

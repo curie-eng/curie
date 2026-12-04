@@ -98,6 +98,20 @@ _CALLER_OPERATIONS = {
 }
 UNKNOWN_USER_EMAIL_CODE = "user_email.unknown"
 
+_REPLY_EVENT_ADAPTER: TypeAdapter[ReplyEvent] = TypeAdapter(ReplyEvent)
+_USER_GROUP_MEMBERSHIP_ADAPTER: TypeAdapter[UserGroupMembership] = TypeAdapter(UserGroupMembership)
+_PROVIDER_PAGE_ADAPTER: TypeAdapter[ProviderPage] = TypeAdapter(ProviderPage)
+_OPTIONAL_CHANNEL_MESSAGE_ADAPTER: TypeAdapter[ChannelMessage | None] = TypeAdapter(
+    ChannelMessage | None
+)
+_OPTIONAL_CANVAS_FILE_ADAPTER: TypeAdapter[CanvasFile | None] = TypeAdapter(CanvasFile | None)
+_BOOL_ADAPTER: TypeAdapter[bool] = TypeAdapter(bool)
+_CANVAS_PAGE_ADAPTER: TypeAdapter[CanvasPage] = TypeAdapter(CanvasPage)
+_CANVAS_DOCUMENT_ADAPTER: TypeAdapter[CanvasDocument] = TypeAdapter(CanvasDocument)
+_PARAMS_ADAPTER: TypeAdapter[dict[str, Any]] = TypeAdapter(dict[str, Any])
+_OPTIONAL_STR_ADAPTER: TypeAdapter[str | None] = TypeAdapter(str | None)
+_NONE_ADAPTER: TypeAdapter[None] = TypeAdapter(type(None))
+
 
 class GatewayError(RuntimeError):
     """A sanitized transport failure; request and provider data never appear."""
@@ -301,7 +315,7 @@ def gateway_application(
             return web.json_response({"error": "reply_unavailable"}, status=503)
         body = await request.read()
         try:
-            event: ReplyEvent = TypeAdapter(ReplyEvent).validate_json(body)
+            event: ReplyEvent = _REPLY_EVENT_ADAPTER.validate_json(body)
             if event.target.kind != "slack":
                 raise InvalidReplyTargetError("invalid_reply_target")
             route = GatewayReplyRoute(
@@ -355,7 +369,7 @@ def gateway_application(
                     if operation == "fresh_members"
                     else source.members(params.group_id)
                 )
-                membership_body = TypeAdapter(UserGroupMembership).dump_json(result)
+                membership_body = _USER_GROUP_MEMBERSHIP_ADAPTER.dump_json(result)
                 if len(membership_body) > MAX_RESULT_BYTES:
                     return web.json_response({"error": "response_size_exceeded"}, status=413)
                 return web.Response(body=membership_body, content_type="application/json")
@@ -387,24 +401,26 @@ def gateway_application(
                     result = await ports.channel.thread(identity=identity, **arguments)
                 else:
                     result = await ports.channel.message(identity=identity, **arguments)
-                adapter = TypeAdapter(
-                    ProviderPage if operation != "message" else ChannelMessage | None
+                adapter = (
+                    _PROVIDER_PAGE_ADAPTER
+                    if operation != "message"
+                    else _OPTIONAL_CHANNEL_MESSAGE_ADAPTER
                 )
             elif operation in {"locate", "is_member", "list", "document", "replace_cell"}:
                 if ports.canvas is None:
                     raise GatewayError
                 if operation == "locate":
                     result = await ports.canvas.locate(identity=identity, **arguments)
-                    adapter = TypeAdapter(CanvasFile | None)
+                    adapter = _OPTIONAL_CANVAS_FILE_ADAPTER
                 elif operation == "is_member":
                     result = await ports.canvas.is_member(identity=identity, **arguments)
-                    adapter = TypeAdapter(bool)
+                    adapter = _BOOL_ADAPTER
                 elif operation == "list":
                     result = await ports.canvas.list(identity=identity, **arguments)
-                    adapter = TypeAdapter(CanvasPage)
+                    adapter = _CANVAS_PAGE_ADAPTER
                 elif operation == "document":
                     result = await ports.canvas.document(identity=identity, **arguments)
-                    adapter = TypeAdapter(CanvasDocument)
+                    adapter = _CANVAS_DOCUMENT_ADAPTER
                 else:
                     await ports.canvas.replace_cell(identity=identity, **arguments)
                     return web.json_response(None)
@@ -532,7 +548,7 @@ class GatewayClient:
         self, identity: str, operation: str, params: Mapping[str, Any], result: TypeAdapter[T]
     ) -> T:
         url = f"{self.endpoint}/v1/gateway/{quote(identity, safe='')}/{operation}"
-        body_bytes = TypeAdapter(dict[str, Any]).dump_json(dict(params))
+        body_bytes = _PARAMS_ADAPTER.dump_json(dict(params))
         try:
             async with self.http.stream(
                 "POST",
@@ -578,7 +594,7 @@ class GatewayClient:
     async def _lookup_sender(self, author: str) -> None:
         try:
             identity: str | None = await self.call(
-                "default", "identity_of", {"author": author}, TypeAdapter(str | None)
+                "default", "identity_of", {"author": author}, _OPTIONAL_STR_ADAPTER
             )
             if identity is not None:
                 self._senders[author] = identity
@@ -602,7 +618,7 @@ class RemoteGroups:
     async def _members(self, group_id: str, operation: str) -> UserGroupMembership:
         try:
             answer = await self.client.call(
-                self.identity, operation, {"group_id": group_id}, TypeAdapter(UserGroupMembership)
+                self.identity, operation, {"group_id": group_id}, _USER_GROUP_MEMBERSHIP_ADAPTER
             )
             if answer.group != group_id or (
                 operation == "fresh_members" and answer.cache_age_s != 0
@@ -685,7 +701,7 @@ class RemoteChannelReader(RemoteIdentitySelection):
             identity,
             "history",
             dict(channel=channel, window=window, limit=limit, cursor=cursor, boundary=boundary),
-            TypeAdapter(ProviderPage),
+            _PROVIDER_PAGE_ADAPTER,
         )
 
     async def thread(
@@ -710,7 +726,7 @@ class RemoteChannelReader(RemoteIdentitySelection):
                 cursor=cursor,
                 boundary=boundary,
             ),
-            TypeAdapter(ProviderPage),
+            _PROVIDER_PAGE_ADAPTER,
         )
 
     async def message(
@@ -720,7 +736,7 @@ class RemoteChannelReader(RemoteIdentitySelection):
             identity,
             "message",
             dict(channel=channel, message_id=message_id),
-            TypeAdapter(ChannelMessage | None),
+            _OPTIONAL_CHANNEL_MESSAGE_ADAPTER,
         )
 
 
@@ -739,17 +755,17 @@ class RemoteCanvasReader(RemoteIdentitySelection):
 
     async def locate(self, *, identity: str, canvas_id: str) -> CanvasFile | None:
         return await self.call(
-            identity, "locate", dict(canvas_id=canvas_id), TypeAdapter(CanvasFile | None)
+            identity, "locate", dict(canvas_id=canvas_id), _OPTIONAL_CANVAS_FILE_ADAPTER
         )
 
     async def is_member(self, *, identity: str, channel: str) -> bool:
-        return await self.call(identity, "is_member", dict(channel=channel), TypeAdapter(bool))
+        return await self.call(identity, "is_member", dict(channel=channel), _BOOL_ADAPTER)
 
     async def list(self, *, identity: str, channel: str) -> CanvasPage:
-        return await self.call(identity, "list", dict(channel=channel), TypeAdapter(CanvasPage))
+        return await self.call(identity, "list", dict(channel=channel), _CANVAS_PAGE_ADAPTER)
 
     async def document(self, *, identity: str, file: CanvasFile) -> CanvasDocument:
-        return await self.call(identity, "document", dict(file=file), TypeAdapter(CanvasDocument))
+        return await self.call(identity, "document", dict(file=file), _CANVAS_DOCUMENT_ADAPTER)
 
     async def replace_cell(
         self, *, identity: str, canvas_id: str, section_id: str, text: str
@@ -758,7 +774,7 @@ class RemoteCanvasReader(RemoteIdentitySelection):
             identity,
             "replace_cell",
             dict(canvas_id=canvas_id, section_id=section_id, text=text),
-            TypeAdapter(type(None)),
+            _NONE_ADAPTER,
         )
 
 

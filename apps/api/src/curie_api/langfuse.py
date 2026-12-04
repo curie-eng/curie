@@ -7,6 +7,7 @@ observation list via parentObservationId linkage, the PT-4-proven pattern (see
 prototypes/observability/read_tree.py).
 """
 
+import asyncio
 import json
 from datetime import datetime
 from itertools import batched
@@ -45,6 +46,8 @@ _V2_TRACE_PARAMS = {
 }
 # Keep batches of trace IDs comfortably within HTTP request URL limits.
 _V2_TRACE_BATCH_SIZE = 25
+# Bound in-flight concurrent Langfuse read requests per operation.
+_MAX_CONCURRENT_REQUESTS = 5
 
 _V2_PAGE_BOUND = 50
 # Pages read for one trace's roots; a trace has few logical roots.
@@ -334,22 +337,58 @@ class LangfuseClient:
 
         Page size is clamped to Langfuse's hard cap of 100 (it 400s anything
         larger). Stops once `max_items` are gathered (if set) or pages run out.
+        Subsequent pages after page 1 are fetched concurrently with bounded
+        concurrency while preserving page order.
         """
 
-        items: list[dict[str, Any]] = []
-        for page in range(1, max_pages + 1):
-            body = await self._get(
-                path, {**params, "page": page, "limit": _MAX_PAGE_SIZE}
+        if max_pages < 1:
+            return []
+        first_body = await self._get(
+            path, {**params, "page": 1, "limit": _MAX_PAGE_SIZE}
+        )
+        first_meta = first_body.get("meta") or {}
+        total_pages = int(first_meta.get("totalPages", 1))
+        if require_complete and total_pages > max_pages:
+            raise LangfuseReadLimitExceeded("complete trace read exceeds page bound")
+        items: list[dict[str, Any]] = list(first_body.get("data", []))
+        if max_items is not None and len(items) >= max_items:
+            return items[:max_items]
+        target_end = min(total_pages, max_pages)
+        if target_end <= 1:
+            return items
+
+        sem = asyncio.Semaphore(_MAX_CONCURRENT_REQUESTS)
+
+        async def _fetch_page(page_num: int) -> dict[str, Any]:
+            async with sem:
+                return await self._get(
+                    path, {**params, "page": page_num, "limit": _MAX_PAGE_SIZE}
+                )
+
+        next_page = 2
+        while next_page <= target_end:
+            if max_items is not None:
+                remaining = max_items - len(items)
+                if remaining <= 0:
+                    return items[:max_items]
+                needed = (remaining + _MAX_PAGE_SIZE - 1) // _MAX_PAGE_SIZE
+                batch_end = min(target_end, next_page + needed - 1)
+            else:
+                batch_end = target_end
+            bodies = await asyncio.gather(
+                *(_fetch_page(p) for p in range(next_page, batch_end + 1))
             )
-            meta = body.get("meta") or {}
-            if require_complete and int(meta.get("totalPages", page)) > max_pages:
-                raise LangfuseReadLimitExceeded("complete trace read exceeds page bound")
-            items.extend(body.get("data", []))
-            if max_items is not None and len(items) >= max_items:
-                return items[:max_items]
-            meta = body.get("meta") or {}
-            if page >= int(meta.get("totalPages", page)):
-                break
+            for body in bodies:
+                meta = body.get("meta") or {}
+                if "totalPages" in meta:
+                    reported_total = int(meta["totalPages"])
+                    if require_complete and reported_total > max_pages:
+                        raise LangfuseReadLimitExceeded("complete trace read exceeds page bound")
+                    target_end = min(reported_total, max_pages)
+                items.extend(body.get("data", []))
+                if max_items is not None and len(items) >= max_items:
+                    return items[:max_items]
+            next_page = batch_end + 1
         return items
 
     async def _get_cursor_all(
@@ -399,9 +438,20 @@ class LangfuseClient:
         trace_ids = list(
             dict.fromkeys(row["traceId"] for row in activity if isinstance(row.get("traceId"), str))
         )[:limit]
-        traces: dict[str, dict[str, Any]] = {}
-        for batch in batched(trace_ids, _V2_TRACE_BATCH_SIZE, strict=False):
-            traces.update(await self._read_v4_trace_summaries(batch))
+        batches = list(batched(trace_ids, _V2_TRACE_BATCH_SIZE, strict=False))
+        if len(batches) <= 1:
+            traces = await self._read_v4_trace_summaries(batches[0]) if batches else {}
+        else:
+            sem = asyncio.Semaphore(_MAX_CONCURRENT_REQUESTS)
+
+            async def _fetch_batch(batch: tuple[str, ...]) -> dict[str, dict[str, Any]]:
+                async with sem:
+                    return await self._read_v4_trace_summaries(batch)
+
+            results = await asyncio.gather(*(_fetch_batch(batch) for batch in batches))
+            traces = {}
+            for chunk in results:
+                traces.update(chunk)
         return [traces[trace_id] for trace_id in trace_ids if trace_id in traces]
 
     async def _read_v4_trace_summaries(

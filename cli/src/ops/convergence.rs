@@ -176,22 +176,36 @@ fn hook_job_predates_revision(job: &Value, last_deployed: Option<OffsetDateTime>
     }
 }
 
+const DEFAULT_CONVERGENCE_TIMEOUT_SECS: u64 = 300;
+const CONVERGENCE_TIMEOUT_ENV: &str = "CURIE_CONVERGENCE_TIMEOUT_SECS";
+
+fn convergence_timeout_secs_from(raw: Option<&str>) -> u64 {
+    raw.and_then(|value| value.parse::<u64>().ok())
+        .filter(|secs| (1..=DEFAULT_CONVERGENCE_TIMEOUT_SECS).contains(secs))
+        .unwrap_or(DEFAULT_CONVERGENCE_TIMEOUT_SECS)
+}
+
+fn convergence_timeout_secs() -> u64 {
+    let raw = std::env::var(CONVERGENCE_TIMEOUT_ENV).ok();
+    convergence_timeout_secs_from(raw.as_deref())
+}
+
 #[derive(Clone, Copy)]
 struct Deadlines {
     observation: Instant,
-    convergence: Option<Instant>,
+    convergence: Option<(Instant, u64)>,
 }
 
 impl Deadlines {
-    fn outer(self) -> (Instant, &'static str) {
+    fn outer(self) -> (Instant, String) {
         match self.convergence {
-            Some(deadline) if deadline <= self.observation => (
+            Some((deadline, secs)) if deadline <= self.observation => (
                 deadline,
-                "post-Helm convergence timed out after 300 seconds",
+                format!("post-Helm convergence timed out after {secs} seconds"),
             ),
             _ => (
                 self.observation,
-                "convergence observation timed out after 30 seconds",
+                "convergence observation timed out after 30 seconds".to_owned(),
             ),
         }
     }
@@ -201,7 +215,7 @@ async fn capture(command: OpsCommand, description: &str, deadlines: Deadlines) -
     let inner = Instant::now() + Duration::from_secs(10);
     let (outer, message) = deadlines.outer();
     let (deadline, message) = if outer <= inner {
-        (outer, message.to_owned())
+        (outer, message)
     } else {
         (inner, format!("{description} timed out after 10 seconds"))
     };
@@ -1090,7 +1104,7 @@ async fn observe_pinned(
     opts: &CommonOpts,
     expected: Option<u64>,
     requested_manifest: Option<&str>,
-    convergence: Option<Instant>,
+    convergence: Option<(Instant, u64)>,
 ) -> Result<Observation> {
     let deadlines = Deadlines {
         observation: Instant::now() + Duration::from_secs(30),
@@ -1141,7 +1155,8 @@ pub(super) async fn installation_failure(
 /// replacement that lands after the initiating Helm command returns but before
 /// that first read is not detected here.
 pub(super) async fn wait(opts: &CommonOpts, invocation: UpInvocation) -> Result<()> {
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(300);
+    let timeout_secs = convergence_timeout_secs();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(timeout_secs);
     let mut last_issues: Vec<String> = Vec::new();
     let fix = match invocation {
         UpInvocation::ClusterUp => "run `curie cluster status` to inspect the failed rollout; correct the target configuration and rerun `curie cluster up`",
@@ -1149,7 +1164,8 @@ pub(super) async fn wait(opts: &CommonOpts, invocation: UpInvocation) -> Result<
     };
     let mut expected = None;
     loop {
-        let observation = observe_pinned(opts, expected, None, Some(deadline)).await;
+        let observation =
+            observe_pinned(opts, expected, None, Some((deadline, timeout_secs))).await;
         let result = match observation {
             Ok(result) => result,
             Err(error) if last_issues.is_empty() => return Err(error),
@@ -1198,11 +1214,18 @@ pub(super) async fn wait_for_observation(
     opts: &CommonOpts,
     requested_manifest: Option<&str>,
 ) -> Observation {
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(300);
+    let timeout_secs = convergence_timeout_secs();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(timeout_secs);
     let mut carried = Observation::default();
     let mut expected = None;
     loop {
-        let observed = observe_pinned(opts, expected, requested_manifest, Some(deadline)).await;
+        let observed = observe_pinned(
+            opts,
+            expected,
+            requested_manifest,
+            Some((deadline, timeout_secs)),
+        )
+        .await;
         let result = match observed {
             Ok(result) => result,
             Err(error) => {
@@ -1307,6 +1330,41 @@ mod timestamp_tests {
             &previous_second,
             deployed("2026-09-21T12:00:00.217175126Z")
         ));
+    }
+
+    #[test]
+    fn convergence_timeout_defaults_to_300_seconds_and_bounds_overrides() {
+        assert_eq!(DEFAULT_CONVERGENCE_TIMEOUT_SECS, 300);
+        assert_eq!(convergence_timeout_secs_from(None), 300);
+        assert_eq!(convergence_timeout_secs_from(Some("")), 300);
+        assert_eq!(convergence_timeout_secs_from(Some("0")), 300);
+        assert_eq!(convergence_timeout_secs_from(Some("301")), 300);
+        assert_eq!(convergence_timeout_secs_from(Some("-5")), 300);
+        assert_eq!(convergence_timeout_secs_from(Some("not-a-number")), 300);
+        assert_eq!(convergence_timeout_secs_from(Some("1")), 1);
+        assert_eq!(convergence_timeout_secs_from(Some("7")), 7);
+        assert_eq!(convergence_timeout_secs_from(Some("300")), 300);
+
+        let now = Instant::now();
+        let default_deadlines = Deadlines {
+            observation: now + Duration::from_secs(30),
+            convergence: Some((
+                now + Duration::from_secs(10),
+                DEFAULT_CONVERGENCE_TIMEOUT_SECS,
+            )),
+        };
+        assert_eq!(
+            default_deadlines.outer().1,
+            "post-Helm convergence timed out after 300 seconds"
+        );
+        let short_deadlines = Deadlines {
+            observation: now + Duration::from_secs(30),
+            convergence: Some((now + Duration::from_secs(7), 7)),
+        };
+        assert_eq!(
+            short_deadlines.outer().1,
+            "post-Helm convergence timed out after 7 seconds"
+        );
     }
 }
 

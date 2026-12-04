@@ -365,7 +365,9 @@ def _load_workflows() -> dict[str, dict[str, Any]]:
     assert paths, f"no workflow files found under {WORKFLOWS_DIR}"
     loaded: dict[str, dict[str, Any]] = {}
     for path in paths:
-        document = yaml.safe_load(path.read_text(encoding="utf-8"))
+        document = yaml.load(
+            path.read_text(encoding="utf-8"), Loader=getattr(yaml, "CSafeLoader", yaml.SafeLoader)
+        )
         assert isinstance(document, dict), f"{path.name} did not parse as a YAML mapping"
         # Note: the `on:` key parses as the boolean True under the YAML 1.1
         # loader pyyaml uses. Nothing here reads it, so that is harmless.

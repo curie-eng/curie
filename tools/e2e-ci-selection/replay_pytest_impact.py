@@ -406,13 +406,8 @@ class Estimator:
         self.overhead = 0.0
 
     def group_of(self, path: str) -> str:
-        conftest = self.conftest
-        group = (
-            conftest.SHARED_LIVE_STATE_GROUP if path in conftest.SHARED_LIVE_STATE_FILES else path
-        )
-        if path in conftest.PROTECTED_RUNNER_FILES:
-            group = conftest.PROTECTED_RUNNER_GROUP
-        return str(group)
+        group = self.conftest.group_for_path(path)
+        return str(group) if group is not None else path
 
     def groups(self, paths: Iterable[str]) -> dict[str, list[str]]:
         grouped: dict[str, list[str]] = {}

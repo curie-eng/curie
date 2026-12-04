@@ -19,14 +19,24 @@ class FileResponse:
     chunks: Iterator[bytes]
 
 
-def file_transport(
-    *, method: str, url: str, headers: Mapping[str, str], chunk_bytes: int
+def _send_file_request(
+    client: httpx.Client,
+    *,
+    method: str,
+    url: str,
+    headers: Mapping[str, str],
+    chunk_bytes: int,
+    close_client: bool,
 ) -> FileResponse:
-    client = httpx.Client(timeout=30.0, follow_redirects=False)
     try:
-        response = client.send(client.build_request(method, url, headers=headers), stream=True)
+        response = client.send(
+            client.build_request(method, url, headers=headers),
+            stream=True,
+            follow_redirects=False,
+        )
     except httpx.HTTPError:
-        client.close()
+        if close_client:
+            client.close()
         raise SlackFileError("provider file request failed", status=503) from None
 
     class ResponseChunks:
@@ -48,9 +58,48 @@ def file_transport(
 
         def close(self) -> None:
             response.close()
-            client.close()
+            if close_client:
+                client.close()
 
     return FileResponse(response.status_code, dict(response.headers), ResponseChunks())
+
+
+def build_file_http_client() -> httpx.Client:
+    """Create a pooled synchronous client configured for Slack file transfers."""
+
+    return httpx.Client(timeout=30.0, follow_redirects=False)
+
+
+def pooled_file_transport(client: httpx.Client) -> Callable[..., FileResponse]:
+    """Return a file transport reusing a caller-owned pooled ``httpx.Client``."""
+
+    def transport(
+        *, method: str, url: str, headers: Mapping[str, str], chunk_bytes: int
+    ) -> FileResponse:
+        return _send_file_request(
+            client,
+            method=method,
+            url=url,
+            headers=headers,
+            chunk_bytes=chunk_bytes,
+            close_client=False,
+        )
+
+    return transport
+
+
+def file_transport(
+    *, method: str, url: str, headers: Mapping[str, str], chunk_bytes: int
+) -> FileResponse:
+    client = httpx.Client(timeout=30.0, follow_redirects=False)
+    return _send_file_request(
+        client,
+        method=method,
+        url=url,
+        headers=headers,
+        chunk_bytes=chunk_bytes,
+        close_client=True,
+    )
 
 
 class SlackFileError(RuntimeError):
@@ -89,7 +138,8 @@ class SlackFileClient:
         self,
         *,
         token: str,
-        transport: Callable[..., FileResponse] = file_transport,
+        transport: Callable[..., FileResponse] | None = None,
+        client: httpx.Client | None = None,
         api_url: str = _SLACK_API_URL,
         read_chunk_bytes: int = 1024 * 1024,
     ) -> None:
@@ -98,7 +148,12 @@ class SlackFileClient:
         if read_chunk_bytes <= 0:
             raise ValueError("read_chunk_bytes must be positive")
         self._token = token
-        self._transport = transport
+        if transport is not None:
+            self._transport = transport
+        elif client is not None:
+            self._transport = pooled_file_transport(client)
+        else:
+            self._transport = file_transport
         self._api_url = api_url.rstrip("/")
         self._read_chunk_bytes = read_chunk_bytes
 

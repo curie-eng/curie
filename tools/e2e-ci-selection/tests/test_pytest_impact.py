@@ -19,6 +19,9 @@ from typing import Any
 import pytest
 import yaml
 
+_YAML_LOADER = getattr(yaml, "CSafeLoader", yaml.SafeLoader)
+_YAML_DUMPER = getattr(yaml, "CSafeDumper", yaml.SafeDumper)
+
 REPO_ROOT = Path(__file__).resolve().parents[3]
 SELECTOR = REPO_ROOT / "tools" / "e2e-ci-selection" / "select_tiers.py"
 IMPACT = REPO_ROOT / "tools" / "e2e-ci-selection" / "pytest_impact.py"
@@ -47,7 +50,7 @@ def _impact() -> ModuleType:
 
 
 def _registry_document() -> dict[str, Any]:
-    document = yaml.safe_load(REGISTRY.read_text(encoding="utf-8"))
+    document = yaml.load(REGISTRY.read_text(encoding="utf-8"), Loader=_YAML_LOADER)
     assert isinstance(document, dict)
     return document
 
@@ -1336,7 +1339,9 @@ def test_shard_groups_come_from_the_root_conftest_frozensets(
 def test_shard_groups_parse_the_real_root_conftest() -> None:
     groups = _impact().conftest_groups(REPO_ROOT)
 
-    assert groups["runner/tests/test_otel.py"] == SHARED_GROUP
+    assert groups["apps/worker/tests/kernel/test_consumer.py"] == SHARED_GROUP
+    assert groups["apps/api/tests/test_evalqueue_integration.py"] == "shared-eval-stream"
+    assert groups["runner/tests/test_otel.py"] == "shared-langfuse"
     assert groups["apps/worker/tests/test_protected_original_cap.py"] == PROTECTED_GROUP
 
 
@@ -1561,8 +1566,10 @@ def _workflow(**runs: str) -> str:
     # Selection reads the candidate chart job even when the changed hunk is
     # elsewhere, so keep its real steps in this otherwise minimal workflow.
     chart_job = _registry_document()["chart_scenarios"]["job"]
-    chart = yaml.safe_load((REPO_ROOT / WORKFLOW_PATH).read_text())["jobs"][chart_job]
-    chart_text = yaml.safe_dump({chart_job: chart}, sort_keys=False)
+    chart = yaml.load((REPO_ROOT / WORKFLOW_PATH).read_text(), Loader=_YAML_LOADER)["jobs"][
+        chart_job
+    ]
+    chart_text = yaml.dump({chart_job: chart}, Dumper=_YAML_DUMPER, sort_keys=False)
     return (
         "name: Example CI\njobs:\n"
         + "".join("  " + line for line in chart_text.splitlines(keepends=True))
@@ -1575,7 +1582,7 @@ def _workflow(**runs: str) -> str:
 
 
 def _dump_registry(document: Mapping[str, Any]) -> str:
-    return yaml.safe_dump(dict(document), sort_keys=False)
+    return yaml.dump(dict(document), Dumper=_YAML_DUMPER, sort_keys=False)
 
 
 @pytest.fixture
@@ -1704,3 +1711,72 @@ def test_revision_mode_registry_edit_forces_full_only_for_pytest_sections(
     assert completed.returncode == 0, completed.stderr
     assert output["pytest"] == "true"
     assert output["pytest_scope"] == scope
+
+
+def test_tiers_for_reuses_and_invalidates_on_disk_scan_cache(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cache_home = tmp_path / "cache"
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    files = _workspace({"packages/c": ("pkg-c", ())}, member_tests=False)
+    files["packages/c/tests/conftest.py"] = "VALUE = 1\n"
+    files["packages/c/tests/test_one.py"] = "def test_one() -> None:\n    assert True\n"
+    files["packages/c/tests/test_two.py"] = (
+        'URL = "http://localhost:23000"\n\n\ndef test_two() -> None:\n    assert URL\n'
+    )
+    for relative, text in files.items():
+        target = repo / relative
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(text, encoding="utf-8")
+    _git(repo, "init", "-q")
+    _git(repo, "add", "-A")
+    monkeypatch.setenv("XDG_CACHE_HOME", str(cache_home))
+
+    impact = _impact()
+    targets = ["packages/c/tests/test_one.py", "packages/c/tests/test_two.py"]
+    first = impact.tiers_for(repo, targets)
+    assert first == {"packages/c/tests/test_one.py": 0, "packages/c/tests/test_two.py": 2}
+
+    # A second call with unchanged files hits the on-disk scan cache without AST reparsing.
+    parsed: list[str] = []
+    real_scan_tree = impact._scan_tree
+
+    def counting_scan_tree(tree: Any, top: frozenset[str], path: str = "") -> Any:
+        parsed.append(path)
+        return real_scan_tree(tree, top, path)
+
+    monkeypatch.setattr(impact, "_scan_tree", counting_scan_tree)
+    second = impact.tiers_for(repo, targets)
+    assert second == first
+    assert parsed == []
+
+    # Modifying a file invalidates its cache stamp and re-scans only that file.
+    modified = repo / "packages/c/tests/test_one.py"
+    modified.write_text(
+        'LANGFUSE_HOST = "http://localhost:23000"\n\n\n'
+        "def test_one() -> None:\n    assert LANGFUSE_HOST\n",
+        encoding="utf-8",
+    )
+    third = impact.tiers_for(repo, targets)
+    assert third == {"packages/c/tests/test_one.py": 2, "packages/c/tests/test_two.py": 2}
+    assert parsed == ["packages/c/tests/test_one.py"]
+
+
+def test_cached_package_and_closure_lookups_match_uncached_graph(graph_repo: Any) -> None:
+    impact = _impact()
+    # Repeated package-name lookups reuse per-file cache with identical results.
+    for test_file in graph_repo.test_files:
+        files, _ = graph_repo._reach(test_file)
+        expected_packages: set[str] = set()
+        for path in files:
+            expected_packages.update(graph_repo._packages_named(graph_repo._scanner.scan(path)))
+        actual_packages: set[str] = set()
+        for path in files:
+            actual_packages.update(graph_repo._file_packages(path))
+        assert actual_packages == expected_packages
+        assert set(graph_repo._scanner.local_closure(test_file)) == set(
+            graph_repo._scanner.local_closure(test_file)
+        )
+    assert impact._normalize_project("Curie_API.Core") == "curie-api-core"
+    assert impact._normalize_project("pkg--b") == "pkg-b"

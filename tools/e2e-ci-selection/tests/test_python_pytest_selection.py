@@ -21,6 +21,12 @@ from typing import Any
 import pytest
 import yaml
 
+_YAML_LOADER = getattr(yaml, "CSafeLoader", yaml.SafeLoader)
+
+
+def _yaml_load(text: str) -> Any:
+    return yaml.load(text, Loader=_YAML_LOADER)
+
 REPO_ROOT = Path(__file__).resolve().parents[3]
 SELECTOR = REPO_ROOT / "tools" / "e2e-ci-selection" / "select_tiers.py"
 REGISTRY = REPO_ROOT / ".github" / "e2e-selection.yaml"
@@ -198,7 +204,7 @@ def _expected_tier(shard: int, plan: tuple[int, int, int]) -> str:
 
 @lru_cache(maxsize=1)
 def _parse_workflow(contents: str) -> Any:
-    return yaml.safe_load(contents)
+    return _yaml_load(contents)
 
 
 def _python_job(job_id: str = "python") -> dict[str, Any]:
@@ -648,12 +654,12 @@ def _assert_gate_placements(jobs: dict[str, Any]) -> None:
 
 
 def test_database_and_private_import_gates_have_one_owner() -> None:
-    _assert_gate_placements(yaml.safe_load(WORKFLOW.read_text())["jobs"])
+    _assert_gate_placements(_yaml_load(WORKFLOW.read_text())["jobs"])
 
 
 @pytest.mark.parametrize("mutation", ["missing-condition", "all-shards", "static-owner"])
 def test_gate_placement_guard_rejects_execution_outside_shard_one(mutation: str) -> None:
-    jobs = yaml.safe_load(WORKFLOW.read_text())["jobs"]
+    jobs = _yaml_load(WORKFLOW.read_text())["jobs"]
     _assert_gate_placements(jobs)
     steps = jobs["python-pytest"]["steps"]
     gate = next(step for step in steps if step.get("name") == "Released database upgrade gate")
@@ -1283,7 +1289,7 @@ def test_aggregate_rejects_dry_run_skipped_while_selected_or_run_while_deselecte
 
 
 def _admitted_agent_runtime_owner(runtime: str) -> tuple[dict[str, Any], dict[str, Any]]:
-    jobs = yaml.safe_load(WORKFLOW.read_text())["jobs"]
+    jobs = _yaml_load(WORKFLOW.read_text())["jobs"]
     owners = []
     for job_id, job in jobs.items():
         for step in job.get("steps", []):
@@ -1762,7 +1768,7 @@ def test_ci_policy_changes_routes_push_and_dispatch_through_push(
     assert ("--omit-kind" in command) == (event == "push")
     completed, output = _invoke_selector(tmp_path, push=True)
     assert completed.returncode == 0, completed.stderr
-    entries = yaml.safe_load(REGISTRY.read_text())["ci_policy_tests"]
+    entries = _yaml_load(REGISTRY.read_text())["ci_policy_tests"]
     assert _outputs(output)["ci_policy"] == "true"
     assert _outputs(output)["ci_policy_files"] == ",".join(sorted(entries))
 
@@ -1772,7 +1778,7 @@ def test_ci_policy_changes_routes_push_and_dispatch_through_push(
 def test_ci_policy_exclusions_collect_only_neighbors_on_every_shard(
     tmp_path: Path, shard: int, scope: str
 ) -> None:
-    entries = yaml.safe_load(REGISTRY.read_text())["ci_policy_tests"]
+    entries = _yaml_load(REGISTRY.read_text())["ci_policy_tests"]
     neighbors = ("tools/ci-retry-gate-other/tests/test_neighbor.py",)
     for path in (*entries, *neighbors):
         destination = tmp_path / path
@@ -3389,7 +3395,7 @@ def _pytest_step_exclusions(tmp_path: Path) -> tuple[list[str], list[str], list[
 
 def test_registry_pytest_impact_exclusions_match_the_pytest_step(tmp_path: Path) -> None:
     """An impact target the shard would ignore is still collected, so the lists agree."""
-    excluded = yaml.safe_load(REGISTRY.read_text())["pytest_impact"]["excluded"]
+    excluded = _yaml_load(REGISTRY.read_text())["pytest_impact"]["excluded"]
     assert isinstance(excluded, list), excluded
     assert len(excluded) == len(set(excluded)), excluded
     ignored, globs, deselected = _pytest_step_exclusions(tmp_path)

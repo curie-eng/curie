@@ -1,5 +1,6 @@
 """Langfuse read proxy powering the Runs view."""
 
+import asyncio
 import re
 from typing import Any
 
@@ -70,16 +71,34 @@ async def list_traces(
         raise HTTPException(status.HTTP_502_BAD_GATEWAY, "trace exceeds read limit") from exc
 
 
+async def _load_trace_and_observations(
+    lf: LangfuseDep, trace_id: str
+) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    obs_result, trace_result = await asyncio.gather(
+        _trace_observations(lf, trace_id),
+        _trace_or_not_ready(lf, trace_id),
+        return_exceptions=True,
+    )
+    if isinstance(obs_result, asyncio.CancelledError):
+        raise obs_result
+    if isinstance(trace_result, asyncio.CancelledError):
+        raise trace_result
+    if isinstance(obs_result, BaseException):
+        raise obs_result
+    if not obs_result:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, _TRACE_NOT_READY)
+    if isinstance(trace_result, BaseException):
+        raise trace_result
+    return trace_result, obs_result
+
+
 @router.get("/traces/{trace_id}", response_model=TraceTree)
 async def get_trace(trace_id: str, lf: LangfuseDep) -> TraceTree:
     if not _TRACE_ID_RE.match(trace_id):
         raise HTTPException(
             status.HTTP_400_BAD_REQUEST, "invalid trace id"
         )
-    observations = await _trace_observations(lf, trace_id)
-    if not observations:
-        raise HTTPException(status.HTTP_404_NOT_FOUND, _TRACE_NOT_READY)
-    trace = await _trace_or_not_ready(lf, trace_id)
+    trace, observations = await _load_trace_and_observations(lf, trace_id)
     return TraceTree(
         trace=trace,
         tree=build_tree(observations),
@@ -99,8 +118,5 @@ async def promote_trace_to_eval_case(trace_id: str, lf: LangfuseDep) -> EvalCase
     """
     if not _TRACE_ID_RE.match(trace_id):
         raise HTTPException(status.HTTP_400_BAD_REQUEST, "invalid trace id")
-    observations = await _trace_observations(lf, trace_id)
-    if not observations:
-        raise HTTPException(status.HTTP_404_NOT_FOUND, _TRACE_NOT_READY)
-    trace = await _trace_or_not_ready(lf, trace_id)
+    trace, observations = await _load_trace_and_observations(lf, trace_id)
     return trace_to_eval_case(trace_id, trace, observations)

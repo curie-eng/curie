@@ -7,6 +7,7 @@ import sys
 from pathlib import Path
 
 import anyio
+import pytest
 from curie_runner.mcp_tool_capability import probe_mcp_tool_capability
 from plugin_format.approval_policy import connector_tool_prefix
 
@@ -305,3 +306,52 @@ def test_no_mcp_servers_is_a_complete_empty_surface(tmp_path: Path) -> None:
     assert result.tool_count == 0
     assert result.observed_tools == frozenset()
     assert result.readonly_tools == frozenset()
+
+
+def test_hosted_http_client_caches_ssl_context_and_invalidates_on_ca_change(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import os
+    import ssl
+
+    from curie_internal.connector_endpoints import CA_FILE_ENV
+    from curie_runner import mcp_tool_capability as cap
+
+    cap._build_hosted_ssl_context.cache_clear()
+    monkeypatch.delenv(CA_FILE_ENV, raising=False)
+
+    first = cap._hosted_ssl_context()
+    second = cap._hosted_ssl_context()
+    assert first is second
+    assert isinstance(first, ssl.SSLContext)
+
+    # Relative CA paths must still fail closed.
+    monkeypatch.setenv(CA_FILE_ENV, "relative/ca.pem")
+    with pytest.raises(cap._ProbeConfigurationError, match="must be absolute"):
+        cap._hosted_ssl_context()
+
+    # Load a real PEM bundle from the system default CA file when present,
+    # or skip the file-invalidation leg if no system CA file exists.
+    default_cafile = ssl.get_default_verify_paths().openssl_cafile
+    if default_cafile and Path(default_cafile).is_file():
+        pem = Path(default_cafile).read_bytes()
+        ca_path = tmp_path / "connector-ca.pem"
+        ca_path.write_bytes(pem)
+        monkeypatch.setenv(CA_FILE_ENV, str(ca_path))
+
+        ctx_a = cap._hosted_ssl_context()
+        ctx_b = cap._hosted_ssl_context()
+        assert ctx_a is ctx_b
+        assert ctx_a is not first
+
+        # Updating the CA file on disk (new size/mtime) invalidates the cache.
+        ca_path.write_bytes(pem + b"\n")
+        st = ca_path.stat()
+        os.utime(ca_path, ns=(st.st_atime_ns, st.st_mtime_ns + 1_000_000))
+        ctx_c = cap._hosted_ssl_context()
+        assert ctx_c is not ctx_a
+
+    # Missing CA file raises without poisoning the cache.
+    monkeypatch.setenv(CA_FILE_ENV, str(tmp_path / "missing-ca.pem"))
+    with pytest.raises(FileNotFoundError):
+        cap._hosted_ssl_context()
