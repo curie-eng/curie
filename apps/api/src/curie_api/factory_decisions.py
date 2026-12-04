@@ -104,6 +104,7 @@ __all__ = [
     "decision_authority",
     "decision_view",
     "decisions_needing_github",
+    "decisions_owing_github",
     "governed_work_items",
     "has_outstanding_decision",
     "mark_github_posted",
@@ -491,26 +492,60 @@ async def decisions_needing_github(
     return [_view(row) for row in rows]
 
 
+async def decisions_owing_github(session: AsyncSession, *, limit: int) -> list[uuid.UUID]:
+    """Ids of the decisions whose GitHub comment is owed, oldest change first.
+
+    ``pending`` means owed for every reason: never posted, resolved since, or
+    refreshed since. Needs no repository, so webhook intake can ask it too.
+    """
+
+    return list(
+        (
+            await session.scalars(
+                select(FactoryWorkItemDecision.id)
+                .where(FactoryWorkItemDecision.github_comment_state == "pending")
+                .order_by(FactoryWorkItemDecision.updated_at, FactoryWorkItemDecision.id)
+                .limit(limit)
+            )
+        ).all()
+    )
+
+
 async def mark_github_posted(
-    session: AsyncSession, decision_id: uuid.UUID, comment_id: str, body_sha256: str
-) -> None:
+    session: AsyncSession,
+    decision_id: uuid.UUID,
+    comment_id: str,
+    body_sha256: str,
+    *,
+    state: str,
+    question_version: int,
+) -> bool:
     """Record the decision comment GitHub accepted and the digest of the body sent.
 
-    Runs in the caller's transaction and never commits.
+    ``state`` and ``question_version`` are those of the view the body was
+    rendered from. A resolution or refresh that committed since leaves the row
+    ``pending`` (it renders differently now) and this returns False; True when
+    the row was marked. Runs in the caller's transaction and never commits.
     """
 
     if not comment_id.strip():
         raise ValueError("a posted decision comment needs its comment id")
-    await session.execute(
+    marked = await session.scalar(
         update(FactoryWorkItemDecision)
-        .where(FactoryWorkItemDecision.id == decision_id)
+        .where(
+            FactoryWorkItemDecision.id == decision_id,
+            FactoryWorkItemDecision.state == state,
+            FactoryWorkItemDecision.question_version == question_version,
+        )
         .values(
             github_comment_state="posted",
             github_comment_id=comment_id,
             github_body_sha256=body_sha256,
             updated_at=func.clock_timestamp(),
         )
+        .returning(FactoryWorkItemDecision.id)
     )
+    return marked is not None
 
 
 # The reply grammar --------------------------------------------------------------
@@ -1033,6 +1068,8 @@ async def _apply(
             policy_version=policy_version,
             continuation_request_id=continuation,
             resolved_at=func.clock_timestamp(),
+            github_comment_state="pending",
+            github_body_sha256=None,
             updated_at=func.clock_timestamp(),
         )
     )
@@ -1099,6 +1136,8 @@ async def _refresh(
             effective_level=int(current.level),
             effective_source=current.source,
             offered_policy_version=current.version,
+            github_comment_state="pending",
+            github_body_sha256=None,
             updated_at=func.clock_timestamp(),
         )
     )

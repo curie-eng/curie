@@ -1063,12 +1063,43 @@ def test_github_reconciliation_reads_pending_and_posted_digests(
 
     async def post() -> None:
         async with case.sessions.begin() as session:
-            await fd.mark_github_posted(session, view.id, "77001", digest)
+            await fd.mark_github_posted(
+                session,
+                view.id,
+                "77001",
+                digest,
+                state=view.state,
+                question_version=view.question_version,
+            )
 
     case.call(post)
     (posted,) = case.call(needing, case.workflow.repository)
     assert (posted.github_comment_state, posted.github_comment_id) == ("posted", "77001")
     assert posted.github_body_sha256 == digest
+
+
+def test_a_stale_view_cannot_mark_the_comment_posted(factory_db: None) -> None:
+    case = _case()
+    view = _pending(case, SHARED)
+    digest = "c" * 64
+
+    async def mark(state: str, question_version: int) -> bool:
+        async with case.sessions.begin() as session:
+            return await fd.mark_github_posted(
+                session, view.id, "77002", digest, state=state, question_version=question_version
+            )
+
+    async def state() -> str:
+        async with case.sessions() as session:
+            current = await fd.decision_view(session, view.work_item_id)
+        assert current is not None
+        return current.github_comment_state
+
+    assert case.call(mark, view.state, view.question_version + 1) is False
+    assert case.call(mark, "allowed_once", view.question_version) is False
+    assert case.call(state) == "pending"
+    assert case.call(mark, view.state, view.question_version) is True
+    assert case.call(state) == "posted"
 
 
 # Authority ------------------------------------------------------------------------

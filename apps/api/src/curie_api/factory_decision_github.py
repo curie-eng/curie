@@ -97,6 +97,7 @@ __all__ = [
     "body_sha256",
     "decision_issue_numbers",
     "decision_marker",
+    "deliver_owed_decisions",
     "is_decision_reply",
     "publish_decision",
     "reconcile_decisions",
@@ -399,7 +400,14 @@ async def publish_decision(
             result = await comments.upsert_marked(
                 ReplyTarget.on_issue(work_item.tracker_issue), decision_marker(view.id), body
             )
-            await factory_decisions.mark_github_posted(session, view.id, result.comment.id, digest)
+            await factory_decisions.mark_github_posted(
+                session,
+                view.id,
+                result.comment.id,
+                digest,
+                state=view.state,
+                question_version=view.question_version,
+            )
             await session.commit()
         except (ForgeError, GitHubAppError, httpx.HTTPError, TimeoutError, ValueError) as exc:
             await session.rollback()
@@ -678,3 +686,26 @@ def _result(outcome: ApplyOutcome, comment_id: int, actor: Actor) -> WebhookResu
     if result.reason == "choice_not_offered":
         return _refuse(CHOICE_NOT_OFFERED, comment_id, actor.id)
     return _refuse(NOT_ELIGIBLE, comment_id, actor.id)
+
+
+async def deliver_owed_decisions(
+    sessionmaker: async_sessionmaker[AsyncSession],
+    settings: Settings,
+    client: httpx.AsyncClient,
+    *,
+    limit: int = 50,
+) -> int:
+    """Deliver the decision comments still owed; how many came back ``posted``.
+
+    In webhook intake nothing else re-reads a comment GitHub failed to take, so
+    the work item reconciler calls this every tick; the poll pass reconciles its
+    repositories itself. Each decision resolves its own WorkItem's tracker.
+    """
+
+    async with sessionmaker() as session:
+        owed = await factory_decisions.decisions_owing_github(session, limit=limit)
+    posted = 0
+    for decision_id in owed:
+        if await publish_decision(sessionmaker, settings, client, decision_id) == "posted":
+            posted += 1
+    return posted

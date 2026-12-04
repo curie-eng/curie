@@ -37,6 +37,7 @@ from curie_api.workitems import lifecycle
 from . import (
     factory_ci,
     factory_ci_recovery,
+    factory_decision_github,
     factory_label_reconcile,
     factory_notices,
     factory_provider_gate,
@@ -169,6 +170,7 @@ class WorkItemReconciler:
             ("readmit_pending", self._readmit_pending),
             ("redrive_steering", self._redrive_steering),
             ("drain_answer_retries", self._drain_answer_retries),
+            ("deliver_decision_comments", self._deliver_decision_comments),
             ("reconcile_missed_labels", self._reconcile_missed_labels),
             ("poll_trackers", self._poll_trackers),
             ("redispatch_lapsed_acquisitions", self._redispatch_lapsed_acquisitions),
@@ -661,6 +663,23 @@ class WorkItemReconciler:
             timeout=settings.github_app_timeout_seconds, verify=code_host_verify(settings)
         ) as client:
             await factory_label_reconcile.drain_webhook_answer_retries(
+                self._sessionmaker, settings, client
+            )
+
+    async def _deliver_decision_comments(self) -> None:
+        """Post the factory decision comments GitHub refused, on every tick.
+
+        Webhook mode has no other retry of a decision comment; poll mode's pass
+        reconciles its repositories itself.
+        """
+
+        settings = self._settings
+        if not settings.factory_enabled or settings.factory_intake == "poll":
+            return
+        async with httpx.AsyncClient(
+            timeout=settings.github_app_timeout_seconds, verify=code_host_verify(settings)
+        ) as client:
+            await factory_decision_github.deliver_owed_decisions(
                 self._sessionmaker, settings, client
             )
 
