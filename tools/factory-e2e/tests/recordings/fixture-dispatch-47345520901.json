@@ -114,13 +114,13 @@
       "status": 302,
       "url": "/actions/jobs/145084140941/logs",
       "headers": {
-        "location": "https://productionresultssa11.blob.core.windows.net/actions-results/0f6e12ec-7748-4fc2-91fa-0b6dc6861ee8/workflow-job-run-a4e6475b-cf3f-5d31-b6c9-0692baa5cc5c/logs/job/job-logs.txt?sv=recorded&sig=redacted"
+        "location": "https://recorded.blob.core.windows.net/actions-results/recorded/job-145084140941/logs/job/job-logs.txt?sv=recorded&sig=redacted"
       }
     },
     {
       "method": "GET",
       "status": 200,
-      "url": "https://productionresultssa11.blob.core.windows.net/actions-results/0f6e12ec-7748-4fc2-91fa-0b6dc6861ee8/workflow-job-run-a4e6475b-cf3f-5d31-b6c9-0692baa5cc5c/logs/job/job-logs.txt?sv=recorded&sig=redacted",
+      "url": "https://recorded.blob.core.windows.net/actions-results/recorded/job-145084140941/logs/job/job-logs.txt?sv=recorded&sig=redacted",
       "text": "\ufeff2026-12-04T13:37:16.2934271Z ##[group]Run set -euo pipefail\n2026-12-04T13:37:16.2935696Z \u001b[36;1mset -euo pipefail\u001b[0m\n2026-12-04T13:37:16.3849721Z shell: /usr/bin/bash -e {0}\n2026-12-04T13:37:16.3851256Z env:\n2026-12-04T13:37:16.3859855Z   GH_TOKEN: ***\n2026-12-04T13:37:16.3861039Z   GH_REPO: acme-corp/acme-fixture\n2026-12-04T13:37:16.3862540Z   EVENT_NAME: workflow_dispatch\n2026-12-04T13:37:16.3863566Z   SCHEDULE: \n2026-12-04T13:37:16.3864740Z   INPUT_REF: main\n2026-12-04T13:37:16.3865855Z   INPUT_NIGHTLY: true\n2026-12-04T13:37:16.3867125Z ##[endgroup]\n2026-12-04T13:37:16.4300406Z ##[group]Run set -euo pipefail\n2026-12-04T13:37:16.4301029Z \u001b[36;1mset -euo pipefail\u001b[0m\n2026-12-04T13:37:16.4353148Z shell: /usr/bin/bash -e {0}\n2026-12-04T13:37:16.4353887Z env:\n2026-12-04T13:37:16.4357879Z   GH_TOKEN: ***\n2026-12-04T13:37:16.4358460Z   GH_REPO: acme-corp/acme-fixture\n2026-12-04T13:37:16.4359117Z   TARGET_REF: main\n2026-12-04T13:37:16.4359564Z   NIGHTLY: true\n2026-12-04T13:37:16.4359998Z ##[endgroup]\n"
     },
     {
@@ -128,13 +128,13 @@
       "status": 302,
       "url": "/actions/jobs/145084237547/logs",
       "headers": {
-        "location": "https://productionresultssa11.blob.core.windows.net/actions-results/0f6e12ec-7748-4fc2-91fa-0b6dc6861ee8/workflow-job-run-bce84c8b-b0b3-52f7-b554-c2c0897add93/logs/job/job-logs.txt?sv=recorded&sig=redacted"
+        "location": "https://recorded.blob.core.windows.net/actions-results/recorded/job-145084237547/logs/job/job-logs.txt?sv=recorded&sig=redacted"
       }
     },
     {
       "method": "GET",
       "status": 200,
-      "url": "https://productionresultssa11.blob.core.windows.net/actions-results/0f6e12ec-7748-4fc2-91fa-0b6dc6861ee8/workflow-job-run-bce84c8b-b0b3-52f7-b554-c2c0897add93/logs/job/job-logs.txt?sv=recorded&sig=redacted",
+      "url": "https://recorded.blob.core.windows.net/actions-results/recorded/job-145084237547/logs/job/job-logs.txt?sv=recorded&sig=redacted",
       "text": "\ufeff2026-12-04T13:37:25.9314523Z ##[group]Run python3 - <<'PY'\n2026-12-04T13:37:25.9315213Z \u001b[36;1mpython3 - <<'PY'\u001b[0m\n2026-12-04T13:37:28.2416897Z shell: /usr/bin/bash -e {0}\n2026-12-04T13:37:28.2417718Z env:\n2026-12-04T13:37:28.2419750Z   GH_TOKEN: ***\n2026-12-04T13:37:28.2420093Z   GH_REPO: acme-corp/acme-fixture\n2026-12-04T13:37:28.2420462Z   CI_RUN_ID: 47345566295\n2026-12-04T13:37:28.2420743Z ##[endgroup]\n"
     },
     {

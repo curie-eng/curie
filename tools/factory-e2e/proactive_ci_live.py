@@ -1191,39 +1191,58 @@ def _restore_fixture(config: dict[str, Any]) -> None:
         raise Unverified("fixture_baseline_head_changed")
 
 
-def _clean_candidate(config: dict[str, Any], sha: str, evidence: Path) -> None:
-    candidate = _candidate(config, FixtureTarget(**config["fixture"]), sha, evidence)
-    journal_path = evidence / "candidate-resources.json"
+def _clean_journal(config: dict[str, Any], sha: str, directory: Path) -> None:
+    """Tear down what one candidate install's resource journal records."""
+
+    candidate = _candidate(config, FixtureTarget(**config["fixture"]), sha, directory)
+    journal_path = directory / "candidate-resources.json"
     try:
-        if journal_path.exists():
-            journal = read_object(journal_path)
-            if (
-                journal.get("namespace") != candidate.namespace
-                or journal.get("context") != candidate.config.kube_context
-                or journal.get("registry") != candidate.namespace + "-registry"
-                or journal.get("priority_classes") != _priority_names(config)
-            ):
-                raise Unverified("candidate_cleanup_target_mismatch")
-            candidate.run_id = journal["run_id"]
-            references = journal.get("image_refs", [])
-            for reference in references:
-                if not reference.startswith(f"localhost:{config['install']['registry_port']}/"):
-                    raise Unverified("candidate_image_ownership_unverified")
+        journal = read_object(journal_path)
+        if (
+            journal.get("namespace") != candidate.namespace
+            or journal.get("context") != candidate.config.kube_context
+            or journal.get("registry") != candidate.namespace + "-registry"
+            or journal.get("priority_classes") != _priority_names(config)
+        ):
+            raise Unverified("candidate_cleanup_target_mismatch")
+        candidate.run_id = journal["run_id"]
+        references = journal.get("image_refs", [])
+        for reference in references:
+            if not reference.startswith(f"localhost:{config['install']['registry_port']}/"):
+                raise Unverified("candidate_image_ownership_unverified")
+        candidate.teardown.push(
+            "registry", lambda: _delete_registry(config, journal["registry"], candidate.run_id)
+        )
+        for reference in references:
             candidate.teardown.push(
-                "registry", lambda: _delete_registry(config, journal["registry"], candidate.run_id)
+                "candidate image", lambda ref=reference: _remove_image(config, ref)
             )
-            for reference in references:
-                candidate.teardown.push(
-                    "candidate image", lambda ref=reference: _remove_image(config, ref)
-                )
-            candidate.teardown.push(
-                "priority classes",
-                lambda: _delete_priorities(candidate, journal["priority_classes"]),
-            )
-            if not journal.get("cleanup_verified"):
-                candidate.teardown.push("delete namespaces", candidate.delete_namespaces)
-            if not all(step["ok"] for step in candidate.teardown.run()):
-                raise Unverified("candidate_cluster_cleanup_unverified")
+        candidate.teardown.push(
+            "priority classes",
+            lambda: _delete_priorities(candidate, journal["priority_classes"]),
+        )
+        if not journal.get("cleanup_verified"):
+            candidate.teardown.push("delete namespaces", candidate.delete_namespaces)
+        if not all(step["ok"] for step in candidate.teardown.run()):
+            raise Unverified("candidate_cluster_cleanup_unverified")
+    except (fe.ConfigError, fe.PreflightFailed):
+        raise Unverified("candidate_cleanup_unverified") from None
+    finally:
+        shutil.rmtree(candidate.workdir)
+    journal["cleanup_verified"] = True
+    write_observation(journal_path, journal)
+
+
+def _clean_candidate(config: dict[str, Any], sha: str, evidence: Path) -> None:
+    """Recover every candidate install the evidence directory journals: the
+    root one (settings, smoke) and leg 2's own, then verify the cluster holds
+    none of the owned namespaces or PriorityClasses."""
+
+    for directory in (evidence, evidence / LEG_2_INSTALL):
+        if (directory / "candidate-resources.json").exists():
+            _clean_journal(config, sha, directory)
+    candidate = _candidate(config, FixtureTarget(**config["fixture"]), sha, evidence)
+    try:
         if _priority_objects(candidate, _priority_names(config)):
             raise Unverified("candidate_priority_classes_remain")
         if not all(
@@ -1238,9 +1257,6 @@ def _clean_candidate(config: dict[str, Any], sha: str, evidence: Path) -> None:
         raise Unverified("candidate_cleanup_unverified") from None
     finally:
         shutil.rmtree(candidate.workdir)
-    if journal_path.exists():
-        journal["cleanup_verified"] = True
-        write_observation(journal_path, journal)
 
 
 def clean_fixture(config: dict[str, Any], sha: str, evidence: Path) -> dict[str, Any]:
