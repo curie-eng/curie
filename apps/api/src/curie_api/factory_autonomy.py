@@ -82,12 +82,60 @@ class FailingTest:
 
 
 @dataclass(frozen=True)
+class WrapperRun:
+    workflow_id: int
+    run_id: int
+    attempt: int
+    cron: str  # schedule expression that fired, verbatim
+
+
+@dataclass(frozen=True)
+class ScheduledSource:
+    workflow: BoundWorkflow  # workflow_id is the scheduled wrapper
+    cron: str  # the only expression that may admit
+    target_ref: str
+    child_workflow_id: int
+    job: str
+    test_step: str
+
+
+type ExclusionReason = Literal[
+    "not_scheduled",
+    "wrapper_rerun",
+    "cron_not_selected",
+    "wrong_branch",
+    "no_child",
+    "job_not_failed",
+    "failed_before_tests",
+    "no_assertion",
+    "too_many_failures",
+    "already_fixed",
+    "unresolved",
+]
+
+
+@dataclass(frozen=True)
+class ScheduledExclusion:
+    repository: RepositoryRef
+    wrapper_run_id: int
+    reason: ExclusionReason
+
+
+@dataclass(frozen=True)
 class ScheduledAdmission:
     repository: RepositoryRef
+    wrapper: WrapperRun
+    target_ref: str
     child: ChildRun
     head_sha: str
-    failing_test: FailingTest
-    work_item_key: str
+    failing_test: FailingTest  # assertion = check-run annotation title
+    work_item_key: str  # never includes cron or wrapper run
+
+
+class ResolveScheduledRun(Protocol):
+    async def __call__(
+        self, source: ScheduledSource, wrapper_run_id: int
+    ) -> tuple[ScheduledAdmission, ...] | ScheduledExclusion: ...
 
 
 @dataclass(frozen=True)
@@ -108,12 +156,57 @@ class Decision:
 
 
 @dataclass(frozen=True)
+class AllowedOnce:
+    decision: Decision
+
+
+@dataclass(frozen=True)
+class AlwaysAllowed:
+    decision: Decision
+    policy_version: int
+
+
+@dataclass(frozen=True)
+class DecisionRefused:
+    reason: Literal["actor_not_eligible", "authority_unavailable", "choice_not_offered"]
+
+
+@dataclass(frozen=True)
+class DecisionStale:
+    question_version: int
+    required_level: AutonomyLevel | Literal["unknown"]
+
+
+@dataclass(frozen=True)
+class DecisionSuperseded:
+    by: AllowedOnce | AlwaysAllowed
+
+
+type DecisionResult = (
+    AllowedOnce | AlwaysAllowed | DecisionRefused | DecisionStale | DecisionSuperseded
+)
+
+
+@dataclass(frozen=True)
+class FullNightly:
+    workflow_id: int
+    run_id: int
+    attempt: int
+    head_sha: str
+    origin: Literal["factory_dispatch", "scheduled_wrapper"]
+    conclusion: Literal["success", "failure", "incomplete"]
+    required_job: Literal["success", "failure", "skipped", "missing"]
+    failed_jobs: tuple[str, ...]
+
+
+@dataclass(frozen=True)
 class Verification:
     head_sha: str
     run_id: int
     job_id: int
     attempt: int
     original_assertion: Literal["passed", "failed", "unverified"]
+    full_nightly: FullNightly | None
 
 
 @dataclass(frozen=True)
@@ -128,7 +221,7 @@ class AdmitScheduledWork(Protocol):
 
 
 class ApplyDecision(Protocol):
-    async def __call__(self, decision: Decision) -> bool: ...
+    async def __call__(self, decision: Decision) -> DecisionResult: ...
 
 
 class ObserveVerification(Protocol):
