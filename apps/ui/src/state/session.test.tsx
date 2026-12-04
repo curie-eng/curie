@@ -2,9 +2,16 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { act, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { useState } from "react";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { StoreProvider } from "./store";
+import { WiredProvider, useWired } from "./wired";
 import { ConsoleSessionGate, useConsoleSession, useConsoleSignOut } from "./session";
 import { getAgents } from "../api/client";
+
+// Mirrors main.tsx: the global 15s staleTime is what makes a stale cache hit visible.
+const queryClient = new QueryClient({
+  defaultOptions: { queries: { retry: false, refetchOnWindowFocus: false, staleTime: 15_000 } },
+});
 
 // The gate is exercised through the real client over a stubbed `fetch`, so the
 // probe, the login exchange, and the unauthorized notification all run their
@@ -62,6 +69,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  queryClient.clear();
   vi.unstubAllGlobals();
 });
 
@@ -97,11 +105,13 @@ function Console() {
 
 function renderGate() {
   return render(
-    <StoreProvider>
-      <ConsoleSessionGate>
-        <Console />
-      </ConsoleSessionGate>
-    </StoreProvider>,
+    <QueryClientProvider client={queryClient}>
+      <StoreProvider>
+        <ConsoleSessionGate>
+          <Console />
+        </ConsoleSessionGate>
+      </StoreProvider>
+    </QueryClientProvider>,
   );
 }
 
@@ -183,9 +193,11 @@ describe("ConsoleSessionGate: initial probe (#1047)", () => {
     try {
       expect(() =>
         render(
-          <StoreProvider>
-            <Console />
-          </StoreProvider>,
+          <QueryClientProvider client={queryClient}>
+            <StoreProvider>
+              <Console />
+            </StoreProvider>
+          </QueryClientProvider>,
         ),
       ).toThrow("useConsoleSession must be used within ConsoleSessionGate");
     } finally {
@@ -318,11 +330,13 @@ describe("ConsoleSessionGate: principal session", () => {
   it("renders the console for a principal session", async () => {
     routes["GET /api/console/session"] = principalSession;
     render(
-      <StoreProvider>
-        <ConsoleSessionGate>
-          <PrincipalProbe />
-        </ConsoleSessionGate>
-      </StoreProvider>,
+      <QueryClientProvider client={queryClient}>
+        <StoreProvider>
+          <ConsoleSessionGate>
+            <PrincipalProbe />
+          </ConsoleSessionGate>
+        </StoreProvider>
+      </QueryClientProvider>,
     );
     expect(await screen.findByTestId("whoami")).toHaveTextContent(`principal:${PRINCIPAL_ID}`);
     expect(screen.queryByTestId("console-login")).not.toBeInTheDocument();
@@ -331,11 +345,13 @@ describe("ConsoleSessionGate: principal session", () => {
   it("uses the principal expiry sentence after a mid-session 401", async () => {
     routes["GET /api/console/session"] = principalSession;
     render(
-      <StoreProvider>
-        <ConsoleSessionGate>
-          <Console />
-        </ConsoleSessionGate>
-      </StoreProvider>,
+      <QueryClientProvider client={queryClient}>
+        <StoreProvider>
+          <ConsoleSessionGate>
+            <Console />
+          </ConsoleSessionGate>
+        </StoreProvider>
+      </QueryClientProvider>,
     );
     expect(await screen.findByTestId("whoami")).toBeInTheDocument();
     routes["GET /api/agents"] = () => json(401, { detail: "missing or invalid API key" });
@@ -351,11 +367,13 @@ describe("ConsoleSessionGate: principal session", () => {
     routes["GET /api/console/session"] = principalSession;
     routes["POST /api/console/logout"] = () => json(500, { detail: "boom" });
     render(
-      <StoreProvider>
-        <ConsoleSessionGate>
-          <PrincipalProbe />
-        </ConsoleSessionGate>
-      </StoreProvider>,
+      <QueryClientProvider client={queryClient}>
+        <StoreProvider>
+          <ConsoleSessionGate>
+            <PrincipalProbe />
+          </ConsoleSessionGate>
+        </StoreProvider>
+      </QueryClientProvider>,
     );
     expect(await screen.findByTestId("whoami")).toBeInTheDocument();
     await userEvent.click(screen.getByRole("button", { name: "Sign out" }));
@@ -366,5 +384,52 @@ describe("ConsoleSessionGate: principal session", () => {
     await userEvent.click(screen.getByRole("button", { name: "Sign out" }));
     expect(await screen.findByTestId("console-login")).toBeInTheDocument();
     expect(screen.queryByTestId("console-login-notice")).not.toBeInTheDocument();
+  });
+});
+
+function AgentNames() {
+  const { agents } = useWired();
+  const signOut = useConsoleSignOut();
+  return (
+    <div data-testid="console-child">
+      <span data-testid="agent-names">{agents.map((a) => a.name).join(",")}</span>
+      <button type="button" onClick={() => void signOut?.()}>
+        Sign out
+      </button>
+    </div>
+  );
+}
+
+describe("ConsoleSessionGate: query cache across sessions", () => {
+  it("does not show session A's cached agent list to session B signing in right after sign-out", async () => {
+    routes["GET /api/console/session"] = signedInAs("U0SESSIONA");
+    routes["GET /api/config"] = () => json(200, { org_name: "Example" });
+    routes["GET /api/agents"] = () => json(200, [{ id: "a1", name: "operator-only-agent" }]);
+    render(
+      <QueryClientProvider client={queryClient}>
+        <StoreProvider>
+          <ConsoleSessionGate>
+            <WiredProvider>
+              <AgentNames />
+            </WiredProvider>
+          </ConsoleSessionGate>
+        </StoreProvider>
+      </QueryClientProvider>,
+    );
+    await waitFor(() => expect(screen.getByTestId("agent-names")).toHaveTextContent("operator-only-agent"));
+
+    routes["POST /api/console/logout"] = () => new Response(null, { status: 204 });
+    await userEvent.click(screen.getByRole("button", { name: "Sign out" }));
+    expect(await screen.findByTestId("console-login")).toBeInTheDocument();
+
+    // Session B has no agents; well inside the 15s staleTime window.
+    routes["GET /api/agents"] = () => json(200, []);
+    routes["POST /api/console/session"] = signedInAs("U0SESSIONB");
+    await userEvent.type(screen.getByLabelText("login code"), "one-time-example-code");
+    await userEvent.click(screen.getByTestId("console-login-submit"));
+
+    await waitFor(() => expect(screen.getByTestId("agent-names")).toBeInTheDocument());
+    await waitFor(() => expect(screen.getByTestId("agent-names")).toHaveTextContent(/^$/));
+    expect(screen.getByTestId("agent-names")).not.toHaveTextContent("operator-only-agent");
   });
 });

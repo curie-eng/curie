@@ -1,3 +1,4 @@
+import { useQueryClient } from "@tanstack/react-query";
 import { createContext, useContext, useEffect, useRef, useState, type ReactNode } from "react";
 import { C } from "../tokens";
 import { Button, Card, Notice } from "../primitives";
@@ -52,6 +53,7 @@ const SignOutCtx = createContext<(() => Promise<void>) | null>(null);
 
 export function ConsoleSessionGate({ children }: { children: ReactNode }) {
   const [state, setState] = useState<GateState>({ kind: "checking" });
+  const queryClient = useQueryClient();
   // Bumped by Retry to re-run the initial probe.
   const [attempt, setAttempt] = useState(0);
   // The in-flight mid-session re-probe, so concurrent 401s share one request.
@@ -65,7 +67,12 @@ export function ConsoleSessionGate({ children }: { children: ReactNode }) {
 
   const signOut = async () => {
     try {
-      if (await logoutConsoleSession()) setState({ kind: "signedOut", notice: null });
+      if (await logoutConsoleSession()) {
+        // Cached responses belong to the session that fetched them (the global
+        // staleTime would otherwise serve them to the next sign-in unrefetched).
+        queryClient.clear();
+        setState({ kind: "signedOut", notice: null });
+      }
     } catch {
       // A failed logout leaves the console up. The cookie is still live.
     }
@@ -103,6 +110,7 @@ export function ConsoleSessionGate({ children }: { children: ReactNode }) {
             if (live && isUnauthorized(e)) {
               const notice =
                 sessionRef.current?.kind === "principal" ? PRINCIPAL_EXPIRED_NOTICE : EXPIRED_NOTICE;
+              queryClient.clear();
               setState({ kind: "signedOut", notice });
             }
           },
@@ -115,7 +123,7 @@ export function ConsoleSessionGate({ children }: { children: ReactNode }) {
       live = false;
       unsubscribe();
     };
-  }, [signedIn]);
+  }, [signedIn, queryClient]);
 
   switch (state.kind) {
     case "checking":
@@ -125,7 +133,15 @@ export function ConsoleSessionGate({ children }: { children: ReactNode }) {
         </ConsoleGateFrame>
       );
     case "signedOut":
-      return <LoginScreen notice={state.notice} onSignedIn={(session) => setState({ kind: "signedIn", session })} />;
+      return (
+        <LoginScreen
+          notice={state.notice}
+          onSignedIn={(session) => {
+            queryClient.clear();
+            setState({ kind: "signedIn", session });
+          }}
+        />
+      );
     case "unavailable":
       return (
         <ConsoleGateFrame testId="console-session-unavailable">
