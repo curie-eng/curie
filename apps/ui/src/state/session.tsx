@@ -30,8 +30,8 @@ import { StoreProvider } from "./store";
 
 // The least time between focus-triggered session re-probes.
 const FOCUS_RECHECK_MS = 15_000;
-// One return to the tab fires visibilitychange and focus together; events this
-// close after the last return count as that same return.
+// One return to the tab fires visibilitychange and focus together; a focus this
+// soon after a visibilitychange to visible counts as that same return.
 const RETURN_PAIR_MS = 1_000;
 
 const EXPIRED_NOTICE = "Your console session expired or was revoked. Mint a new login code and sign in again.";
@@ -120,8 +120,9 @@ export function ConsoleSessionGate({ children }: { children: ReactNode }) {
     let live = true;
     // A focus or visibility return the throttle deferred, run when the window ends.
     let trailing: ReturnType<typeof setTimeout> | null = null;
-    // When the last return was seen, or null once the tab was hidden since.
-    let lastReturnAt: number | null = null;
+    // When a visibilitychange to visible was seen and no focus has paired with it
+    // yet, or null.
+    let visibleAt: number | null = null;
     const recheck = () => {
       if (reprobe.current) return;
       // This probe starts after any deferred return, so it answers that return too.
@@ -162,15 +163,22 @@ export function ConsoleSessionGate({ children }: { children: ReactNode }) {
     // Coming back to the tab re-probes it, at most once per FOCUS_RECHECK_MS. A
     // return inside the window is deferred to the window's end, never dropped,
     // so a swap made just before it still surfaces without another event.
-    const onReturn = () => {
+    const onReturn = (event: Event) => {
       if (document.visibilityState === "hidden") {
         // Leaving the tab ends the return, so the next event is a new one.
-        lastReturnAt = null;
+        visibleAt = null;
         return;
       }
       const now = Date.now();
-      if (lastReturnAt !== null && now - lastReturnAt < RETURN_PAIR_MS) return;
-      lastReturnAt = now;
+      if (event.type === "focus") {
+        // Only a focus right after a visibilitychange is the same return; any
+        // other second event is a separate return and is handled on its own.
+        const paired = visibleAt !== null && now - visibleAt < RETURN_PAIR_MS;
+        visibleAt = null;
+        if (paired) return;
+      } else {
+        visibleAt = now;
+      }
       const wait = lastProbeAt.current + FOCUS_RECHECK_MS - now;
       if (wait <= 0 && !reprobe.current) {
         recheck();

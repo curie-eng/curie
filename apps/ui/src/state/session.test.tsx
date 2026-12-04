@@ -572,6 +572,39 @@ describe("ConsoleSessionGate: query cache across sessions", () => {
       }
     });
 
+    it("schedules a trailing probe for a second focus 500 ms after the first while the document stays visible", async () => {
+      mountOperatorTab();
+      await waitFor(() => expect(screen.getByTestId("agent-names")).toHaveTextContent("operator-only-agent"));
+      expect(sessionProbes()).toBe(1);
+      const settle = () =>
+        act(async () => {
+          await new Promise<void>((r) => queueMicrotask(r));
+        });
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+      try {
+        now += 20_000;
+        act(() => {
+          window.dispatchEvent(new Event("focus"));
+        });
+        expect(sessionProbes()).toBe(2);
+        await settle();
+        // Another window changed the session; the user refocuses 500 ms later.
+        now += 500;
+        act(() => {
+          window.dispatchEvent(new Event("focus"));
+        });
+        expect(sessionProbes()).toBe(2);
+        now += 15_000;
+        act(() => {
+          vi.advanceTimersByTime(15_000);
+        });
+        expect(sessionProbes()).toBe(3);
+        await settle();
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
     it("keeps the cache when focus finds the same identity, and throttles to one probe per 15 s", async () => {
       mountOperatorTab();
       await waitFor(() => expect(screen.getByTestId("agent-names")).toHaveTextContent("operator-only-agent"));
