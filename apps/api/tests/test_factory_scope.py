@@ -431,6 +431,116 @@ def test_empty_patch_is_unknown(patch: bytes) -> None:
     )
 
 
+SERVICE_FILE = "apps/api/src/curie_api/approval_wording.py"
+GIT_HEADER = f"diff --git a/{SERVICE_FILE} b/{SERVICE_FILE}\n"
+INDEX_LINE = "index 3b18e51..a4c2f9d 100644\n"
+
+HEADER_WITHOUT_CHANGE = [
+    pytest.param(GIT_HEADER, id="header-only"),
+    pytest.param(GIT_HEADER + INDEX_LINE, id="header-and-index"),
+    pytest.param(GIT_HEADER + "similarity index 100%\n", id="header-and-similarity"),
+    pytest.param(GIT_HEADER + "old mode 100644\n", id="old-mode-without-new-mode"),
+    pytest.param(GIT_HEADER + f"rename from {SERVICE_FILE}\n", id="rename-from-without-rename-to"),
+    pytest.param(
+        modify("apps/api/src/a.py") + GIT_HEADER + INDEX_LINE, id="truncated-after-a-valid-section"
+    ),
+    pytest.param(
+        GIT_HEADER + INDEX_LINE + modify("apps/api/src/a.py"), id="headless-before-a-valid-section"
+    ),
+]
+
+
+@pytest.mark.parametrize("patch", HEADER_WITHOUT_CHANGE)
+def test_diff_header_without_a_change_is_unknown(patch: str) -> None:
+    # A truncated patch can end right after a header; with no hunk, mode,
+    # rename, copy, file marker or binary marker it proves no change, so it is
+    # never a modified entry and never dropped (dropping would let the other
+    # paths decide the result).
+    with pytest.raises(UnparseablePatch):
+        parse_patch(patch.encode())
+    result = _classify(patch.encode())
+    assert (result.category, result.required_level) == ("unknown", "unknown")
+    assert len(result.evidence) == 1
+    assert result.evidence[0].startswith("unknown: unparseable patch")
+
+
+EMPTY_NEW_FILE = """\
+diff --git a/apps/api/src/empty.py b/apps/api/src/empty.py
+new file mode 100644
+index 0000000..e69de29
+"""
+BINARY_FILES_CHANGED = """\
+diff --git a/apps/api/static/logo.png b/apps/api/static/logo.png
+index 1f2e3d4..5a6b7c8 100644
+Binary files a/apps/api/static/logo.png and b/apps/api/static/logo.png differ
+"""
+GIT_BINARY_CHANGED = """\
+diff --git a/apps/api/static/logo.png b/apps/api/static/logo.png
+index 1f2e3d4c5b..5a6b7c8d9e 100644
+GIT binary patch
+literal 12
+Tcmeaz>RU+$@jr*Kb0zB8
+
+literal 0
+HcmV?d00001
+
+"""
+
+
+@pytest.mark.parametrize(
+    ("patch", "expected", "category"),
+    [
+        pytest.param(
+            modify(SERVICE_FILE),
+            ChangedPath(SERVICE_FILE, "modified"),
+            "implementation",
+            id="one-hunk-modification",
+        ),
+        pytest.param(
+            GIT_HEADER + "old mode 100644\nnew mode 100755\n",
+            ChangedPath(SERVICE_FILE, "mode_changed"),
+            "service_structure",
+            id="pure-mode-change",
+        ),
+        pytest.param(
+            add("apps/api/src/new.py"),
+            ChangedPath("apps/api/src/new.py", "added"),
+            "service_structure",
+            id="new-file",
+        ),
+        pytest.param(
+            EMPTY_NEW_FILE,
+            ChangedPath("apps/api/src/empty.py", "added"),
+            "service_structure",
+            id="new-empty-file",
+        ),
+        pytest.param(
+            delete("apps/api/src/old.py"),
+            ChangedPath("apps/api/src/old.py", "deleted"),
+            "service_structure",
+            id="deleted-file",
+        ),
+        pytest.param(
+            BINARY_FILES_CHANGED,
+            ChangedPath("apps/api/static/logo.png", "modified"),
+            "implementation",
+            id="binary-files-differ",
+        ),
+        pytest.param(
+            GIT_BINARY_CHANGED,
+            ChangedPath("apps/api/static/logo.png", "modified"),
+            "implementation",
+            id="git-binary-patch",
+        ),
+    ],
+)
+def test_section_with_change_evidence_classifies_as_before(
+    patch: str, expected: ChangedPath, category: str
+) -> None:
+    assert parse_patch(patch.encode()) == (expected,)
+    assert _classify(patch.encode()).category == category
+
+
 # Classifier through the port
 
 
@@ -645,6 +755,39 @@ index 0f1e2d3..4c5b6a7 100644
     result = classify(repo_catalog, _bytes(ROUTER_PATCH, openapi))
     assert (result.category, result.required_level) == ("architecture", "unknown")
     assert "architecture: public API manifest changed: apps/api/openapi.json" in result.evidence
+
+
+MAIN_PATH = "apps/api/src/curie_api/main.py"
+MAIN_ROUTE_PATCH = f"""\
+diff --git a/{MAIN_PATH} b/{MAIN_PATH}
+index 4c1d2e3..9a8b7c6 100644
+--- a/{MAIN_PATH}
++++ b/{MAIN_PATH}
+@@ -798,4 +798,8 @@ def create_app() -> FastAPI:
+             raise HTTPException(status_code=503, detail=failure)
+         return {{"status": "ok"}}
+
++    @app.get("/version", tags=["health"])
++    async def version() -> dict[str, str]:
++        return {{"version": "dev"}}
++
+     app.include_router(config.router)
+"""
+
+
+def test_repo_route_added_to_main_without_regenerating_openapi_is_architecture(
+    repo_catalog: BoundaryCatalog,
+) -> None:
+    # main.py defines /health and /ready on the app itself, so a route added
+    # there is a public API change even when openapi.json is not regenerated.
+    assert (REPO_ROOT / MAIN_PATH).is_file()
+    assert parse_patch(_bytes(MAIN_ROUTE_PATCH)) == (ChangedPath(MAIN_PATH, "modified"),)
+    result = classify(repo_catalog, _bytes(MAIN_ROUTE_PATCH))
+    assert result == ScopeClassification(
+        category="architecture",
+        evidence=(f"architecture: public API source changed: {MAIN_PATH}",),
+        required_level="unknown",
+    )
 
 
 def test_repo_non_contract_edit_is_implementation(repo_catalog: BoundaryCatalog) -> None:

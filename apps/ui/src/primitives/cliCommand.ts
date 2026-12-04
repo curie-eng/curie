@@ -150,10 +150,12 @@ export function cliCommand<A extends ActionId>(
   return ["curie", ...path, ...positionals, ...flags].join(" ");
 }
 
-// Shell-quote a value only when it carries whitespace, so simple ids/flags stay
-// readable while a multi-word message is preserved as one token.
+// Shell-quote a value unless it is made only of characters no POSIX shell
+// treats specially. Anything else (whitespace, glob characters, `$`, backticks,
+// quotes, `<`, `;` and the empty string) becomes a single-quoted literal, with
+// an embedded single quote written as '\''.
 function quote(value: string): string {
-  return /\s/.test(value)
-    ? `"${value.replace(/\\/g, "\\\\").replace(/"/g, '\\"')}"`
-    : value;
+  return /^[A-Za-z0-9_./:=@%+,-]+$/.test(value)
+    ? value
+    : `'${value.replace(/'/g, `'\\''`)}'`;
 }

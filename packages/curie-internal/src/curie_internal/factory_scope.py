@@ -123,11 +123,15 @@ PUBLIC_API_MANIFESTS: tuple[str, ...] = (
     "cli/command-manifest.json",
 )
 
-# Source modules that define the public API, matched as directory prefixes;
-# see rule 3 in the module docstring. A route, request or response schema, or
-# CLI argument change edits one of these whether or not the change regenerates
-# the manifests above, so an edit here asks instead of reading as Guided.
+# Source paths that define the public API, matched segment-bounded: a
+# directory covers everything under it, a file only itself. See rule 3 in the
+# module docstring. A route, request or response schema, or CLI argument change
+# edits one of these whether or not the change regenerates the manifests above,
+# so an edit here asks instead of reading as Guided. ``main.py`` defines routes
+# directly on the app (``/health``, ``/ready``) and mounts every router.
+# A repository test checks that every API module defining a route is covered.
 PUBLIC_API_SOURCES: tuple[str, ...] = (
+    "apps/api/src/curie_api/main.py",
     "apps/api/src/curie_api/routers",
     "apps/api/src/curie_api/schemas",
     "cli/src/args",

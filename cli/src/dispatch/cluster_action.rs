@@ -1346,10 +1346,14 @@ pub(super) async fn run(action: ClusterAction, context: Option<String>) -> Resul
             // A dry run still reads the current policy, so it resolves the
             // connection exactly like a real call. `port_forward` must live
             // until the result is emitted.
+            // The retry carries the resolved target this call uses (the
+            // namespace and release were retargeted from curie.yaml before
+            // dispatch), so it cannot reach another installation.
             let connection = commands::factory_autonomy_connection_words(
+                target.as_ref().map(|target| target.context.as_str()),
                 conn.api_url.as_deref(),
-                Some(conn.namespace.as_str()).filter(|namespace| *namespace != "curie"),
-                Some(conn.release.as_str()).filter(|release| *release != "curie"),
+                Some(conn.namespace.as_str()),
+                Some(conn.release.as_str()),
             );
             let (api_url, api_key, port_forward) = commands::resolve_cluster_conn(
                 conn.api_url,

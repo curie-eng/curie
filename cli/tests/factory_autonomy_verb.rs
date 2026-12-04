@@ -213,6 +213,7 @@ fn invoke(tier: &str, base_url: &str, extra: &[&str]) -> Run {
         .args(&argv)
         .env_remove("CURIE_API_URL")
         .env_remove("CURIE_API_KEY")
+        .env_remove("CURIE_NAMESPACE")
         .env("KUBECONFIG", "/nonexistent/curie-test-kubeconfig")
         .output()
         .unwrap_or_else(|e| panic!("run curie {}: {e}", argv.join(" ")));
@@ -549,10 +550,11 @@ fn stale_write_exits_five_with_the_current_value_at_both_tiers() {
         assert_eq!(
             value["retry"],
             format!(
-                "curie {tier} factory-autonomy --agent {AGENT_ID} --api-url {} --repository-kind github \
+                "curie {tier} factory-autonomy --agent {AGENT_ID} --api-url {} {}--repository-kind github \
                  --repository-host github.com --repository-id 4242 --workflow-id 77 \
                  --override inherit --expected-version 7",
-                server.base_url
+                server.base_url,
+                default_target(tier)
             )
         );
         assert_eq!(stored.lock().unwrap().workflow, Some(serde_json::json!(4)));
@@ -563,9 +565,10 @@ fn stale_write_exits_five_with_the_current_value_at_both_tiers() {
             "Stale write refused: the policy is at version 7, not version 1 as sent",
             "Current value: factory default Guided (2)",
             &format!(
-                "curie {tier} factory-autonomy --agent {AGENT_ID} --api-url {} --default trusted \
+                "curie {tier} factory-autonomy --agent {AGENT_ID} --api-url {} {}--default trusted \
                  --expected-version 7",
-                human_server.base_url
+                human_server.base_url,
+                default_target(tier)
             ),
         ] {
             assert!(
@@ -574,6 +577,16 @@ fn stale_write_exits_five_with_the_current_value_at_both_tiers() {
                 human.output()
             );
         }
+    }
+}
+
+/// The namespace and release a cluster retry always carries, even when they
+/// equal the built-in defaults; the local tier has neither.
+fn default_target(tier: &str) -> &'static str {
+    if tier == "cluster" {
+        "--namespace curie --release curie "
+    } else {
+        ""
     }
 }
 
@@ -626,6 +639,31 @@ fn stale_retry_keeps_the_explicit_connection_selection_and_never_the_key() {
         )
     );
     assert!(!retry.contains("api-key"), "{retry}");
+
+    // Defaults are carried too: an ambient default is not the target.
+    let (server, _) = api(enrolled(7, serde_json::json!(4)));
+    let run = invoke(
+        "cluster",
+        &server.base_url,
+        &[
+            "--agent",
+            AGENT_ID,
+            "--default",
+            "3",
+            "--expected-version",
+            "1",
+            "--namespace",
+            "curie",
+            "--release",
+            "curie",
+            "--json",
+        ],
+    );
+    let retry = run.json()["retry"].as_str().unwrap().to_string();
+    assert!(
+        retry.contains("--namespace curie --release curie --default trusted"),
+        "{retry}"
+    );
 
     // Local: only --api-url, which this test always sets explicitly.
     let (server, _) = api(enrolled(7, serde_json::json!(4)));
@@ -830,6 +868,38 @@ fn conflicting_or_partial_flags_are_usage_errors() {
                 server.recorded().is_empty(),
                 "{tier} {argv:?}: refused before any request"
             );
+        }
+    }
+}
+
+#[test]
+fn workflow_id_is_limited_to_the_range_the_api_accepts() {
+    for tier in TIERS {
+        for (id, accepted) in [
+            ("9007199254740991", true),
+            ("9007199254740993", false),
+            ("0", false),
+        ] {
+            let (server, _) = api(State {
+                version: 1,
+                default: 2,
+                default_by: None,
+                workflow: None,
+            });
+            let mut argv = vec!["--agent", AGENT_ID];
+            argv.extend_from_slice(&WORKFLOW[..6]);
+            argv.extend_from_slice(&["--workflow-id", id]);
+            argv.extend_from_slice(&["--enroll", "--repository-path", "acme/app", "--dry-run"]);
+            let run = invoke(tier, &server.base_url, &argv);
+            if accepted {
+                assert_eq!(run.code, 0, "{tier} {id}: {}", run.output());
+            } else {
+                assert_eq!(run.code, 2, "{tier} {id}: {}", run.output());
+                assert!(
+                    server.recorded().is_empty(),
+                    "{tier} {id}: refused before any request"
+                );
+            }
         }
     }
 }

@@ -5,13 +5,10 @@ from typing import Annotated, Literal
 
 from pydantic import AfterValidator, BaseModel, ConfigDict, Field
 
+from ..factory_autonomy_levels import MAX_WORKFLOW_ID
+
 # `factory_autonomy_policies.version` is a Postgres integer.
 MAX_VERSION = 2_147_483_647
-# `factory_autonomy_workflows.workflow_id` is a bigint, but the console parses
-# JSON as JavaScript numbers, which carry integers exactly only up to
-# 2**53 - 1. A larger id would come back rounded and name another workflow, so
-# the API refuses it. GitHub workflow ids are far below this bound.
-MAX_WORKFLOW_ID = 9_007_199_254_740_991
 
 
 def _text(value: str) -> str:

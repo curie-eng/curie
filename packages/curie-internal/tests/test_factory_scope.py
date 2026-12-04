@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import re
 from collections.abc import Mapping
 from pathlib import Path
 
@@ -23,6 +24,7 @@ from curie_internal.factory_scope import (
     admits,
     classify_changes,
     combine,
+    is_public_api_source,
     load_catalog,
 )
 
@@ -272,6 +274,7 @@ def test_public_api_manifest_is_architecture(catalog: BoundaryCatalog, path: str
         ChangedPath("apps/api/src/curie_api/routers/agent_access.py", "modified"),
         ChangedPath("apps/api/src/curie_api/routers/brand_new.py", "added"),
         ChangedPath("apps/api/src/curie_api/schemas/agents.py", "modified"),
+        ChangedPath("apps/api/src/curie_api/main.py", "modified"),
         ChangedPath("cli/src/args/cluster.rs", "modified"),
     ],
 )
@@ -293,6 +296,9 @@ def test_public_api_source_without_manifest_is_architecture(
     [
         "apps/api/src/curie_api/routers_util.py",
         "apps/api/src/curie_api/schemas_cache.py",
+        "apps/api/src/curie_api/main.py.orig",
+        "apps/api/src/curie_api/main_helpers.py",
+        "apps/api/src/curie_api/routers_main.py",
         "cli/src/args_help.rs",
     ],
 )
@@ -633,6 +639,7 @@ def test_repo_two_services_non_contract_is_unknown(repo_catalog: BoundaryCatalog
     [
         "apps/api/src/curie_api/routers/agent_access.py",
         "apps/api/src/curie_api/schemas/agents.py",
+        "apps/api/src/curie_api/main.py",
         "cli/src/args/cluster.rs",
     ],
 )
@@ -640,10 +647,60 @@ def test_repo_public_api_source_without_manifest_is_architecture(
     repo_catalog: BoundaryCatalog, path: str
 ) -> None:
     assert (REPO_ROOT / path).is_file()
-    assert all((REPO_ROOT / root).is_dir() for root in PUBLIC_API_SOURCES)
+    assert all((REPO_ROOT / root).exists() for root in PUBLIC_API_SOURCES)
     scope = classify_changes(repo_catalog, _modified(path))
     assert (scope.category, scope.required) == (ARCHITECTURE, None)
     assert f"architecture: public API source changed: {path}" in scope.evidence
+
+
+API_PACKAGE = "apps/api/src/curie_api"
+# Anything that can add an HTTP or websocket route: a router, a route decorator
+# on any app or router object, or a direct registration call.
+ROUTE_DEFINITION = re.compile(
+    r"APIRouter\("
+    r"|^\s*@[A-Za-z_][\w.]*\.(?:get|post|put|delete|patch|head|options|trace"
+    r"|api_route|route|websocket|websocket_route)\("
+    r"|\.(?:add_api_route|add_api_websocket_route|add_route|add_websocket_route|mount)\(",
+    re.MULTILINE,
+)
+
+
+def _route_modules() -> list[str]:
+    root = REPO_ROOT / API_PACKAGE
+    return sorted(
+        path.relative_to(REPO_ROOT).as_posix()
+        for path in root.rglob("*.py")
+        if ROUTE_DEFINITION.search(path.read_text(encoding="utf-8"))
+    )
+
+
+def test_repo_every_route_module_is_a_public_api_source() -> None:
+    # A route module outside PUBLIC_API_SOURCES would let an endpoint added
+    # without regenerating openapi.json read as an ordinary edit.
+    modules = _route_modules()
+    # Liveness: the scan sees the app's own routes and the routers package.
+    assert f"{API_PACKAGE}/main.py" in modules
+    assert f"{API_PACKAGE}/routers/agent_access.py" in modules
+    assert len(modules) > 50
+    uncovered = [path for path in modules if not is_public_api_source(path)]
+    assert uncovered == []
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        "router = APIRouter(prefix='/x')\n",
+        "@app.get('/x')\nasync def x() -> None: ...\n",
+        "    @internal_router.post(\n        '/x'\n    )\n",
+        "@router.websocket('/x')\n",
+        "app.add_api_route('/x', handler)\n",
+    ],
+)
+def test_route_definition_scan_recognizes_route_shapes(source: str) -> None:
+    # The completeness check above can fail: each shape is recognized, and a
+    # module holding it outside the covered paths is not a public API source.
+    assert ROUTE_DEFINITION.search(source)
+    assert not is_public_api_source(f"{API_PACKAGE}/brand_new_routes.py")
 
 
 def test_repo_route_and_openapi_is_architecture(repo_catalog: BoundaryCatalog) -> None:

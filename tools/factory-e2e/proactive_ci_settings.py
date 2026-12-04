@@ -11,6 +11,7 @@ case from those observations; the scripted mode replays recorded ones.
 
 from __future__ import annotations
 
+import ipaddress
 import json
 import os
 import re
@@ -174,6 +175,40 @@ def settings_values(target: FixtureTarget) -> Any:
     return transform
 
 
+def console_path_allowed(browser_config: dict[str, Any]) -> bool:
+    """Whether the browser may reach the console at ``console_address``.
+
+    The relay's TLS ends next to the browser, so the hop from the browser host
+    to the console port-forward carries login codes and the session cookie as
+    plain HTTP. A loopback address keeps that hop on one host. Any other
+    address needs the operator to state, with ``console_network: "encrypted"``,
+    that the network between the two hosts encrypts it (a VPN, for example).
+    """
+
+    try:
+        loopback = ipaddress.ip_address(browser_config.get("console_address", "")).is_loopback
+    except ValueError:
+        loopback = browser_config.get("console_address") == "localhost"
+    return loopback or browser_config.get("console_network") == "encrypted"
+
+
+def browser_observations(stdout: str, returncode: int) -> dict[str, Any]:
+    """The browser program's last JSON line, refusing a launcher that failed."""
+
+    lines = [line for line in stdout.splitlines() if line.startswith("{")]
+    try:
+        observed = json.loads(lines[-1])
+    except (IndexError, ValueError):
+        raise Unverified("settings_browser_output_unavailable") from None
+    if not isinstance(observed, dict):
+        raise Unverified("settings_browser_output_unavailable")
+    # A launcher that printed passing observations and then failed (its own
+    # cleanup, say) has not shown a clean run.
+    if returncode != 0 and observed.get("status") == "pass":
+        raise Unverified(f"settings_browser_exit_{returncode}")
+    return observed
+
+
 def _api(candidate: Any, method: str, path: str, body: Any = None) -> tuple[int, Any]:
     return candidate.api(method, path, headers={"X-API-Key": candidate.api_key}, body=body)
 
@@ -238,6 +273,7 @@ def drive_settings(candidate: Any, config: dict[str, Any], target: FixtureTarget
         isinstance(argv, list) and argv and all(isinstance(part, str) for part in argv),
         "settings_browser_launcher_invalid",
     )
+    _require(console_path_allowed(browser_config), "settings_console_path_unencrypted")
     candidate.port_forward()
     status, agent = _api(
         candidate,
@@ -284,13 +320,9 @@ def drive_settings(candidate: Any, config: dict[str, Any], target: FixtureTarget
         text=True,
         timeout=1800,
     )
-    lines = [line for line in completed.stdout.splitlines() if line.startswith("{")]
-    try:
-        browser = json.loads(lines[-1])
-    except (IndexError, ValueError):
-        raise Unverified("settings_browser_output_unavailable") from None
-    candidate.evidence["settings_browser"] = browser
     candidate.evidence["settings_browser_stderr_tail"] = completed.stderr[-2000:]
+    browser = browser_observations(completed.stdout, completed.returncode)
+    candidate.evidence["settings_browser"] = browser
     final = _readback(candidate, agent_id)
     judgments = judge_settings(enrolled, browser, final, target.wrapper_workflow_id)
     return {

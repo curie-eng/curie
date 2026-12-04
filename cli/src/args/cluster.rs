@@ -163,7 +163,7 @@ pub(crate) struct FactoryAutonomyArgs {
     #[arg(
         long,
         value_name = "N",
-        value_parser = clap::value_parser!(i64).range(1..),
+        value_parser = clap::value_parser!(i64).range(1..=9_007_199_254_740_991),
         requires = "factory_autonomy_workflow"
     )]
     pub(crate) workflow_id: Option<i64>,

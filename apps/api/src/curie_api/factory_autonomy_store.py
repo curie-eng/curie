@@ -62,6 +62,7 @@ from .factory_autonomy import (
     WorkflowOverride,
     WorkflowSetting,
 )
+from .factory_autonomy_levels import MAX_WORKFLOW_ID
 from .forges.config import ForgesConfig
 from .forges.types import Actor, RepositoryRef
 from .models import Agent, FactoryAutonomyPolicy, FactoryAutonomyWorkflow
@@ -140,8 +141,9 @@ def _require_identity(workflow: BoundWorkflow) -> None:
     ):
         if not value.strip():
             raise ValueError(f"repository {name} must not be blank")
-    if isinstance(workflow.workflow_id, bool) or workflow.workflow_id <= 0:
-        raise ValueError("workflow_id must be a positive integer")
+    workflow_id = workflow.workflow_id
+    if isinstance(workflow_id, bool) or not 1 <= workflow_id <= MAX_WORKFLOW_ID:
+        raise ValueError(f"workflow_id must be an integer from 1 to {MAX_WORKFLOW_ID}")
 
 
 def _workflow_key(factory: uuid.UUID, workflow: BoundWorkflow) -> tuple[Any, ...]:

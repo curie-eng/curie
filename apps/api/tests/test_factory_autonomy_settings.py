@@ -326,6 +326,39 @@ def test_a_level_outside_zero_to_four_is_refused_and_writes_nothing(
     _run(body)
 
 
+@pytest.mark.parametrize("workflow_id", [0, 2**53, 2**63 - 1], ids=["zero", "2^53", "bigint"])
+def test_the_store_refuses_a_workflow_id_the_console_cannot_carry(
+    clean_db: None, workflow_id: int
+) -> None:
+    # The API bounds the wire; a direct caller of the store (the decision path
+    # in a later package) must meet the same bound, or a row could exist that
+    # no console can name.
+    async def body(
+        sessions: async_sessionmaker[AsyncSession], store: PostgresPolicySettings
+    ) -> None:
+        agent_id = await _agent(sessions)
+        workflow = BoundWorkflow(repository=REPOSITORY, workflow_id=workflow_id)
+        before = await _rows(sessions, agent_id)
+        with pytest.raises(ValueError):
+            await store.enroll_workflow(agent_id, workflow, ADA, FORGES)
+        assert await _rows(sessions, agent_id) == before
+
+    _run(body)
+
+
+def test_the_store_enrolls_the_largest_workflow_id_the_console_carries(clean_db: None) -> None:
+    async def body(
+        sessions: async_sessionmaker[AsyncSession], store: PostgresPolicySettings
+    ) -> None:
+        agent_id = await _agent(sessions)
+        workflow = BoundWorkflow(repository=REPOSITORY, workflow_id=2**53 - 1)
+        before = await _rows(sessions, agent_id)
+        await store.enroll_workflow(agent_id, workflow, ADA, FORGES)
+        assert await _rows(sessions, agent_id) != before
+
+    _run(body)
+
+
 def test_a_stale_version_conflicts_with_the_current_one_and_writes_nothing(
     clean_db: None,
 ) -> None:

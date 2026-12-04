@@ -1941,7 +1941,7 @@ The config is a JSON object. A live config uses these fields.
 | `install` | Explicit Kubernetes `context`, unused test `namespace`, unique `priority_classes` for platform and sandbox in that order, `docker_context`, `builder`, unused loopback `registry_port`, and candidate `curie` executable. |
 | `ledger` | Path to the existing private session reservation database. |
 | `fixture_cleanup_manifest` | Private ownership and restore record registered before creating the fixture. |
-| `browser` | For the `settings` case: `argv`, the command that runs `tools/factory-e2e/proactive_ci_settings_browser.py` with Python and Playwright's Chromium available and the `CURIE_SETTINGS_BROWSER_INPUT` variable passed through, and `console_address`, the local address the console port-forward listens on, reachable from wherever `argv` runs the browser. |
+| `browser` | For the `settings` case: `argv`, the command that runs `tools/factory-e2e/proactive_ci_settings_browser.py` with Python and Playwright's Chromium available and the `CURIE_SETTINGS_BROWSER_INPUT` variable passed through, `console_address`, the local address the console port-forward listens on, reachable from wherever `argv` runs the browser, and `console_network`. The browser's TLS ends on its own host, so the hop to `console_address` carries login codes and the session cookie unencrypted: a non-loopback address is refused unless `console_network` is `encrypted`, the operator's statement that the network between the two hosts encrypts that hop. |
 
 The fixture sources live in `fixtures/proactive-ci`. Install the two workflow
 templates under `.github/workflows` in a dedicated fixture. Bind the child job

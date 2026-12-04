@@ -1331,9 +1331,12 @@ pub async fn factory_autonomy(opts: FactoryAutonomyOpts) -> Result<FactoryAutono
     })
 }
 
-/// The connection flags a caller set, shell-quoted for a retry command. A flag
-/// still at its default is left out, and the API key is never included.
+/// The connection flags for a retry command, shell-quoted: every `Some` value
+/// is carried, in the order the verb resolves them. The caller passes the
+/// resolved target, so a value equal to a built-in default still rides along.
+/// The API key is never included.
 pub fn factory_autonomy_connection_words(
+    context: Option<&str>,
     api_url: Option<&str>,
     namespace: Option<&str>,
     release: Option<&str>,
@@ -1341,6 +1344,7 @@ pub fn factory_autonomy_connection_words(
     let quote = crate::ops::shell_quote;
     let mut words = Vec::new();
     for (flag, value) in [
+        ("--context", context),
         ("--api-url", api_url),
         ("--namespace", namespace),
         ("--release", release),
@@ -1639,18 +1643,33 @@ mod tests {
     }
 
     #[test]
-    fn retry_command_carries_only_the_connection_flags_that_were_set() {
+    fn retry_command_carries_every_connection_flag_it_is_given() {
         let change = FactoryAutonomyChange::Default { level: 3 };
         let bare = factory_autonomy_retry_command("local", "agent-1", &[], &change, 4);
         assert_eq!(
             bare,
             "curie local factory-autonomy --agent agent-1 --default trusted --expected-version 4"
         );
-        assert!(factory_autonomy_connection_words(None, None, None).is_empty());
-        let words = factory_autonomy_connection_words(Some("http://h:1"), Some("ns 1"), None);
-        assert_eq!(words, ["--api-url http://h:1", "--namespace 'ns 1'"]);
+        assert!(factory_autonomy_connection_words(None, None, None, None).is_empty());
+        let words = factory_autonomy_connection_words(
+            Some("kind-a"),
+            Some("http://h:1"),
+            Some("ns 1"),
+            Some("curie"),
+        );
+        assert_eq!(
+            words,
+            [
+                "--context kind-a",
+                "--api-url http://h:1",
+                "--namespace 'ns 1'",
+                "--release curie"
+            ]
+        );
         let kept = factory_autonomy_retry_command("cluster", "agent-1", &words, &change, 4);
-        assert!(kept.contains("--agent agent-1 --api-url http://h:1 --namespace 'ns 1' --default"));
+        assert!(kept.contains(
+            "--agent agent-1 --context kind-a --api-url http://h:1 --namespace 'ns 1' --release curie --default"
+        ));
     }
 
     #[test]

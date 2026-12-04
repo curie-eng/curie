@@ -44,6 +44,12 @@ LEVELS: tuple[LevelDescription, ...] = (
     ),
 )
 
+# Workflow ids travel through the console as JSON numbers, which a browser
+# reads exactly only up to 2**53 - 1. A larger id would come back rounded and
+# name another workflow, so neither the API nor the store accepts one. GitHub
+# workflow ids are far below this bound.
+MAX_WORKFLOW_ID = 9_007_199_254_740_991
+
 ALWAYS_ASK = (
     "Architectural and unknown scope always ask, even at Autonomous. "
     "There is no standing permission for unknown scope."

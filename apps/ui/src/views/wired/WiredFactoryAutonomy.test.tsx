@@ -340,6 +340,23 @@ describe("WiredFactoryAutonomy", () => {
     expect(hint("local", /--override 3/).getAttribute("aria-label")).toMatch(/--expected-version 3(?!\d)/);
   });
 
+  it("keeps a project id with glob characters as one literal argument in the hint", async () => {
+    current = policy({
+      workflows: [
+        workflow({
+          repository: { kind: "github", host: "github.com", project_id: "repo[1]", path: "acme/widgets" },
+        }),
+      ],
+    });
+    renderPanel();
+    await loaded();
+    await userEvent.selectOptions(screen.getByTestId("factory-autonomy-workflow-select-4242"), "3");
+    const label =
+      screen.getByLabelText(/^Copy command: curie cluster factory-autonomy .*--override 3/).getAttribute("aria-label") ?? "";
+    expect(label).toContain("--repository-id 'repo[1]' ");
+    expect(label).not.toContain("--repository-id repo[1]");
+  });
+
   it("changes the hinted version when a refresh brings a newer policy", async () => {
     const now = policy({
       version: 5,
@@ -366,7 +383,7 @@ describe("WiredFactoryAutonomy", () => {
     expect(empty).toHaveTextContent("No CI workflow is enrolled for this factory.");
     expect(
       within(empty).getByLabelText(
-        "Copy command: curie cluster factory-autonomy --agent a1 --enroll --workflow-id <workflow-id> --repository-kind <kind> --repository-host <host> --repository-id <project-id> --repository-path <owner/name>",
+        "Copy command: curie cluster factory-autonomy --agent a1 --enroll --workflow-id '<workflow-id>' --repository-kind '<kind>' --repository-host '<host>' --repository-id '<project-id>' --repository-path '<owner/name>'",
       ),
     ).toBeInTheDocument();
     expect(screen.queryByTestId(/factory-autonomy-workflow-select-/)).not.toBeInTheDocument();

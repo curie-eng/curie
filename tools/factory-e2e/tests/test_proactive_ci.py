@@ -10,6 +10,7 @@ import zipfile
 import pytest
 from proactive_ci import CASES, ROOT
 from proactive_ci_observation import Unverified, unpack_artifact
+from proactive_ci_settings import browser_observations, console_path_allowed
 
 # Synthetic identities in the shape of GitHub's workflow runs, workflow jobs,
 # and Vitest's JSON reporter. The manual fixture run confirmed these job fields:
@@ -699,3 +700,31 @@ def test_candidate_after_interrupted_install_removes_only_its_annotated_crd(monk
     monkeypatch.setattr(candidate, "kubectl", kubectl)
     assert candidate.delete_namespaces()["verified_absent"]
     assert list(crds) == ["foreign.example.com"]
+
+
+@pytest.mark.parametrize(
+    ("browser", "allowed"),
+    [
+        ({"console_address": "127.0.0.1"}, True),
+        ({"console_address": "::1"}, True),
+        ({"console_address": "localhost"}, True),
+        ({"console_address": "192.0.2.10"}, False),
+        ({"console_address": "192.0.2.10", "console_network": "plain"}, False),
+        ({"console_address": "192.0.2.10", "console_network": "encrypted"}, True),
+        ({}, False),
+    ],
+)
+def test_the_console_path_is_loopback_or_declared_encrypted(browser, allowed):
+    assert console_path_allowed(browser) is allowed
+
+
+def test_a_failed_launcher_cannot_pass_on_printed_observations():
+    passing = json.dumps({"status": "pass", "steps": []})
+    with pytest.raises(Unverified, match="settings_browser_exit_3"):
+        browser_observations("noise\n" + passing + "\n", 3)
+    assert browser_observations(passing, 0)["status"] == "pass"
+    # A failing run keeps its own observations, so the judge names its step.
+    failed = json.dumps({"status": "fail", "reason": "TimeoutError"})
+    assert browser_observations(failed, 1)["reason"] == "TimeoutError"
+    with pytest.raises(Unverified, match="settings_browser_output_unavailable"):
+        browser_observations("no json here", 0)

@@ -11,6 +11,13 @@ specific:
    the core's ``ChangedPath`` list from the file headers alone. It fails closed:
    content without a parsable file header, a truncated hunk, a combined diff or
    an ambiguous header is ``UnparseablePatch``, which classifies as unknown.
+   A ``diff --git`` section counts as a change only with evidence of one: at
+   least one hunk, an ``old mode``/``new mode`` pair, a ``rename``/``copy``
+   from and to pair, a new or deleted file marker, or a binary marker. A
+   section without it (a header alone, or a header and an ``index`` line, as a
+   truncated patch leaves) is ``UnparseablePatch`` too, never a ``modified``
+   entry and never dropped, since dropping it would let the remaining paths
+   decide the result.
    A rename or copy whose patch carries no regular file mode (100644 or
    100755) is marked ``special``: a pure rename has the same header shape for
    a regular file and a symlink, so its file type is not established and it
@@ -229,14 +236,33 @@ class _Section:
     mode_changed: bool = False
     special: bool = False
     regular_mode: bool = False
+    old_mode: bool = False
+    new_mode: bool = False
+    moved_from: bool = False
+    moved_to: bool = False
+    content: bool = False
+    file_marker: bool = False
 
     def saw_mode(self, mode: str) -> None:
         self.special = self.special or mode in _SPECIAL_MODES
         self.regular_mode = self.regular_mode or mode in _REGULAR_MODES
 
+    def has_change(self) -> bool:
+        """Whether the section carries evidence of a change, not only a header."""
+        return (
+            self.content
+            or self.file_marker
+            or (self.old_mode and self.new_mode)
+            or (self.moved_from and self.moved_to)
+        )
+
     def changes(self) -> list[ChangedPath]:
         if not self.old and not self.new:
             raise UnparseablePatch("diff header without file names")
+        if not self.has_change():
+            raise UnparseablePatch(
+                "diff header without a hunk, binary, mode, rename, copy or file marker"
+            )
         pairs: list[tuple[str, ChangeStatus]]
         special = self.special
         if self.kind in ("added", "deleted"):
@@ -268,19 +294,25 @@ def _git_section(lines: Sequence[str], index: int) -> tuple[list[ChangedPath], i
         mode = line.rsplit(" ", 1)[-1]
         if line.startswith(("old mode ", "new mode ")):
             section.mode_changed = True
+            section.old_mode = section.old_mode or line.startswith("old")
+            section.new_mode = section.new_mode or line.startswith("new")
             section.saw_mode(mode)
         elif line.startswith("new file mode "):
             section.kind = "added"
+            section.file_marker = True
             section.saw_mode(mode)
         elif line.startswith("deleted file mode "):
             section.kind = "deleted"
+            section.file_marker = True
             section.saw_mode(mode)
         elif line.startswith(("rename from ", "rename old ", "copy from ")):
             section.old.add(_plain_name(line.split(" ", 2)[2]))
             section.kind = "copied" if line.startswith("copy") else "renamed"
+            section.moved_from = True
         elif line.startswith(("rename to ", "rename new ", "copy to ")):
             section.new.add(_plain_name(line.split(" ", 2)[2]))
             section.kind = "copied" if line.startswith("copy") else "renamed"
+            section.moved_to = True
         elif line.startswith(("similarity index ", "dissimilarity index ")):
             pass
         elif line.startswith("index "):
@@ -303,14 +335,17 @@ def _git_section(lines: Sequence[str], index: int) -> tuple[list[ChangedPath], i
             index, hunks = _consume_hunks(lines, index + 2)
             if hunks == 0:
                 raise UnparseablePatch("file header without hunks")
+            section.content = True
             break
         elif line.startswith("@@ "):
             raise UnparseablePatch("hunk without '---'/'+++' header")
         elif line == "GIT binary patch":
             index = _consume_binary(lines, index + 1)
+            section.content = True
             break
         elif line.startswith("Binary files "):
             index += 1
+            section.content = True
             break
         else:
             break
@@ -335,6 +370,7 @@ def _traditional_section(lines: Sequence[str], index: int) -> tuple[list[Changed
     index, hunks = _consume_hunks(lines, index + 2)
     if hunks == 0:
         raise UnparseablePatch("file header without hunks")
+    section.content = True
     return section.changes(), index
 
 
