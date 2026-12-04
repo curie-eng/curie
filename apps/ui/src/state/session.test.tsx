@@ -462,4 +462,70 @@ describe("ConsoleSessionGate: query cache across sessions", () => {
 
     await waitFor(() => expect(screen.getByTestId("agent-names")).not.toHaveTextContent("operator-only-agent"));
   });
+
+  describe("re-probe on returning to the tab", () => {
+    function mountOperatorTab() {
+      routes["GET /api/console/session"] = signedInAs("U0OPERATOR");
+      routes["GET /api/config"] = () => json(200, { org_name: "Example" });
+      routes["GET /api/agents"] = () => json(200, [{ id: "a1", name: "operator-only-agent" }]);
+      return render(
+        <QueryClientProvider client={queryClient}>
+          <StoreProvider>
+            <ConsoleSessionGate>
+              <WiredProvider>
+                <AgentNames />
+              </WiredProvider>
+            </ConsoleSessionGate>
+          </StoreProvider>
+        </QueryClientProvider>,
+      );
+    }
+
+    let now = 1_000_000;
+    beforeEach(() => {
+      now = 1_000_000;
+      vi.spyOn(Date, "now").mockImplementation(() => now);
+    });
+    afterEach(() => {
+      vi.restoreAllMocks();
+    });
+
+    it("switches identity on focus when another tab swapped the shared session to a principal", async () => {
+      mountOperatorTab();
+      await waitFor(() => expect(screen.getByTestId("agent-names")).toHaveTextContent("operator-only-agent"));
+
+      // The swap produces no 401: GET /agents accepts the principal too.
+      routes["GET /api/console/session"] = principalSession;
+      routes["GET /api/agents"] = () => json(200, []);
+      now += 20_000;
+      act(() => {
+        window.dispatchEvent(new Event("focus"));
+      });
+
+      await waitFor(() => expect(screen.getByTestId("agent-names")).not.toHaveTextContent("operator-only-agent"));
+    });
+
+    it("keeps the cache when focus finds the same identity, and throttles to one probe per 15 s", async () => {
+      mountOperatorTab();
+      await waitFor(() => expect(screen.getByTestId("agent-names")).toHaveTextContent("operator-only-agent"));
+      const agentFetches = () => fetchMock.mock.calls.filter(([u]) => u === "/api/agents").length;
+      const before = agentFetches();
+      expect(sessionProbes()).toBe(1);
+
+      now += 5_000;
+      act(() => {
+        window.dispatchEvent(new Event("focus"));
+      });
+      expect(sessionProbes()).toBe(1); // inside the window
+
+      now += 20_000;
+      act(() => {
+        window.dispatchEvent(new Event("focus"));
+      });
+      await waitFor(() => expect(sessionProbes()).toBe(2));
+      await new Promise((r) => setTimeout(r, 50));
+      expect(screen.getByTestId("agent-names")).toHaveTextContent("operator-only-agent");
+      expect(agentFetches()).toBe(before);
+    });
+  });
 });

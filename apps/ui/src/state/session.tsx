@@ -25,6 +25,9 @@ import { ConsoleGateFrame, LoginScreen } from "../components/LoginScreen";
 // the login screen. A live probe, or one the rate limiter refused, keeps the
 // operator where they are and leaves the view to show its own error.
 
+// The least time between focus-triggered session re-probes.
+const FOCUS_RECHECK_MS = 15_000;
+
 const EXPIRED_NOTICE = "Your console session expired or was revoked. Mint a new login code and sign in again.";
 const PRINCIPAL_EXPIRED_NOTICE = "Your session expired. Sign in again.";
 
@@ -64,6 +67,7 @@ export function ConsoleSessionGate({ children }: { children: ReactNode }) {
   const [attempt, setAttempt] = useState(0);
   // The in-flight mid-session re-probe, so concurrent 401s share one request.
   const reprobe = useRef<Promise<void> | null>(null);
+  const lastProbeAt = useRef(0);
   // The session the re-probe is judging, kept after sign-out so a late 401
   // still knows whether the person or the operator was signed in.
   const sessionRef = useRef<ConsoleSession | null>(null);
@@ -107,8 +111,9 @@ export function ConsoleSessionGate({ children }: { children: ReactNode }) {
   useEffect(() => {
     if (!signedIn) return;
     let live = true;
-    const unsubscribe = onUnauthorized(() => {
+    const recheck = () => {
       if (reprobe.current) return;
+      lastProbeAt.current = Date.now();
       reprobe.current = getConsoleSession()
         .then(
           (probed) => {
@@ -134,10 +139,24 @@ export function ConsoleSessionGate({ children }: { children: ReactNode }) {
         .finally(() => {
           reprobe.current = null;
         });
-    });
+    };
+    const unsubscribe = onUnauthorized(recheck);
+    // The cookie is shared by every tab, and GET /agents accepts a principal as
+    // well as an operator, so a swapped session need not produce a 401 here.
+    // Coming back to the tab re-probes it, at most once per FOCUS_RECHECK_MS.
+    const onReturn = () => {
+      if (document.visibilityState === "hidden") return;
+      if (Date.now() - lastProbeAt.current < FOCUS_RECHECK_MS) return;
+      recheck();
+    };
+    lastProbeAt.current = Date.now();
+    window.addEventListener("focus", onReturn);
+    document.addEventListener("visibilitychange", onReturn);
     return () => {
       live = false;
       unsubscribe();
+      window.removeEventListener("focus", onReturn);
+      document.removeEventListener("visibilitychange", onReturn);
     };
   }, [signedIn, queryClient]);
 
