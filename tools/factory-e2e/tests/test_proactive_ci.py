@@ -222,7 +222,7 @@ def _readback(version, default, default_by, override, effective, workflow_by):
                     "project_id": "701",
                     "path": TARGET["repository"],
                 },
-                "workflow_id": TARGET["child_workflow_id"],
+                "workflow_id": TARGET["wrapper_workflow_id"],
                 "override": override,
                 "effective": effective,
                 "enrolled_at": "2026-12-04T00:00:00Z",

@@ -2,7 +2,7 @@
 
 The live case installs the candidate with no model provider, binds the
 fixture repository in the install's forges configuration, creates a factory
-agent and enrolls the fixture's child workflow as the pilot. A browser then
+agent and enrolls the fixture's scheduled wrapper workflow as the pilot. A browser then
 drives the deployed console panel (``proactive_ci_settings_browser.py``)
 through a caller-configured launcher, and the platform key reads the policy
 back from the API after the browser is done. ``judge_settings`` decides the
@@ -122,7 +122,7 @@ def judge_settings(
 def scripted_settings(recording: dict[str, Any], target: FixtureTarget) -> dict[str, Any]:
     settings = recording["settings"]
     judgments = judge_settings(
-        settings["enrolled"], settings["browser"], settings["final"], target.child_workflow_id
+        settings["enrolled"], settings["browser"], settings["final"], target.wrapper_workflow_id
     )
     return {"status": "pass", "scope": "scripted_settings_judgment", "judgments": judgments}
 
@@ -242,7 +242,7 @@ def drive_settings(candidate: Any, config: dict[str, Any], target: FixtureTarget
                 "project_id": str(target.repository_id),
                 "path": target.repository,
             },
-            "workflow_id": target.child_workflow_id,
+            "workflow_id": target.wrapper_workflow_id,
         },
     )
     _require(status == 201, f"settings_enrollment_http_{status}")
@@ -251,7 +251,7 @@ def drive_settings(candidate: Any, config: dict[str, Any], target: FixtureTarget
     request = {
         "console": console,
         "agent_name": AGENT_NAME,
-        "workflow_id": target.child_workflow_id,
+        "workflow_id": target.wrapper_workflow_id,
         "code_a": _login_code(candidate, SUBJECT_A),
         "code_b": _login_code(candidate, SUBJECT_B),
         "subject_b": SUBJECT_B,
@@ -269,8 +269,10 @@ def drive_settings(candidate: Any, config: dict[str, Any], target: FixtureTarget
         browser = json.loads(lines[-1])
     except (IndexError, ValueError):
         raise Unverified("settings_browser_output_unavailable") from None
+    candidate.evidence["settings_browser"] = browser
+    candidate.evidence["settings_browser_stderr_tail"] = completed.stderr[-2000:]
     final = _readback(candidate, agent_id)
-    judgments = judge_settings(enrolled, browser, final, target.child_workflow_id)
+    judgments = judge_settings(enrolled, browser, final, target.wrapper_workflow_id)
     return {
         "status": "pass",
         "scope": "deployed_console_settings",
