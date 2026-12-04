@@ -44,6 +44,7 @@ from ..forges.errors import Unavailable
 from ..forges.ports import CodeHost
 from ..forges.registry import ForgeRegistry
 from ..forges.trackers import code_host_for_repository, stored_repository
+from ..models import Principal
 from ..workitems import operator_retry
 
 router = APIRouter(
@@ -78,18 +79,42 @@ async def list_work_items(
     return WorkItemOutcomeList(items=items, limit=limit, truncated=truncated)
 
 
+async def _principal_tenant(session: SessionDep, actor: AdministrativeActor) -> uuid.UUID | None:
+    """The tenant of a principal-bound console session, else None."""
+
+    if actor.kind != "console_session" or actor.subject is None:
+        return None
+    if not actor.subject.startswith("principal:"):
+        return None
+    principal = await session.get(Principal, uuid.UUID(actor.subject.removeprefix("principal:")))
+    if principal is None:
+        # Authentication just read this principal; one deleted since is no
+        # longer authenticated, as `authenticate_administrator` answers.
+        raise HTTPException(
+            status.HTTP_401_UNAUTHORIZED,
+            "missing or invalid API key",
+            headers={"Cache-Control": "no-store"},
+        )
+    return principal.tenant_id
+
+
 @router.get("/{work_item_id}", response_model=WorkItemOutcomeOut)
 async def get_work_item(
     work_item_id: uuid.UUID,
     request: Request,
     session: SessionDep,
     response: Response,
+    actor: Annotated[AdministrativeActor, Depends(require_administrator)],
     agent_id: uuid.UUID | None = None,
 ) -> WorkItemOutcomeOut:
     response.headers["Cache-Control"] = "no-store"
     settings = get_settings()
     loaded = await workitem_outcomes.load_outcome(
-        session, work_item_id, agent_id=agent_id, settings=settings
+        session,
+        work_item_id,
+        agent_id=agent_id,
+        settings=settings,
+        principal_tenant_id=await _principal_tenant(session, actor),
     )
     if loaded is None:
         raise _not_found()
@@ -136,8 +161,9 @@ async def get_work_item_usage(
     """Token usage and estimated cost over every round of the work item (#3223)."""
 
     response.headers["Cache-Control"] = "no-store"
+    # The usage answer carries no decision, so no principal tenant applies.
     loaded = await workitem_outcomes.load_outcome(
-        session, work_item_id, agent_id=agent_id, settings=get_settings()
+        session, work_item_id, agent_id=agent_id, settings=get_settings(), principal_tenant_id=None
     )
     if loaded is None:
         raise _not_found()

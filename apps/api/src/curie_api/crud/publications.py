@@ -330,6 +330,15 @@ async def _refuse_fenced_work_item(
                 "publication.work_item_stale_owner",
                 "the publication has no active work item request",
             )
+        # A delayed approval resume after the asker ended has no request to
+        # fence, but the WorkItem's unanswered decision (ADR 0299) still holds
+        # every publication of it. The WorkItem row is held FOR SHARE here, so
+        # the answer that clears the decision commits before or after this read.
+        if await factory_decisions.has_outstanding_decision(session, work_item.id):
+            raise PublicationLineageConflict(
+                "publication.decision_outstanding",
+                "A factory decision fences this work item, so only its continuation may publish.",
+            )
         return None
     if active.status == "cancellation_requested":
         raise PublicationLineageConflict(

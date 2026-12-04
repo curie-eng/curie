@@ -70,6 +70,7 @@ from .factory_autonomy_levels import LEVELS
 from .factory_notices import start_failed_sentence
 from .factory_retry_policy import RetrySafety, condition_text
 from .models import (
+    Agent,
     Approval,
     ExecutionRequest,
     ExecutionRequestPhaseReport,
@@ -889,13 +890,27 @@ async def load_outcome(
     *,
     agent_id: uuid.UUID | None,
     settings: Settings,
+    principal_tenant_id: uuid.UUID | None,
 ) -> tuple[WorkItemOutcomeOut, WorkItem, ThreadPublicationLineage | None] | None:
-    """None when missing OR scoped to another agent, so both 404 identically."""
+    """None when missing OR scoped to another agent, so both 404 identically.
+
+    ``principal_tenant_id`` is the tenant of the principal-bound console
+    session reading, None for the platform key or a session bound to no
+    principal. A principal sees the decision (ADR 0299) only on an agent of
+    its own tenant, the rule the decision route applies; every other field is
+    unchanged.
+    """
 
     item = await session.get(WorkItem, work_item_id)
     if item is None or (agent_id is not None and item.agent_id != agent_id):
         return None
     ((view, lineage),) = await _views(session, [item], settings)
+    if principal_tenant_id is not None:
+        agent_tenant = await session.scalar(
+            select(Agent.tenant_id).where(Agent.id == item.agent_id)
+        )
+        if agent_tenant is None or agent_tenant != principal_tenant_id:
+            return view, item, lineage
     found = await factory_decisions.decision_view(session, item.id)
     view.decision = None if found is None else decision_out(found)
     return view, item, lineage

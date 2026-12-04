@@ -99,6 +99,8 @@ function sameWorkflow(decision: WorkItemDecision, policy: FactoryAutonomy) {
 }
 
 // After "always allow": the workflow's level as the autonomy policy reads it now.
+// An inherited level is the factory default's, so it names who changed the
+// default; the workflow row's own actor is named apart, as the workflow setting's.
 function WorkflowReadback({ agentId, decision }: { agentId: string; decision: WorkItemDecision }) {
   const query = useQuery({
     queryKey: ["factoryAutonomy", agentId],
@@ -112,8 +114,14 @@ function WorkflowReadback({ agentId, decision }: { agentId: string; decision: Wo
   else if (!policy || !workflow) text = "This workflow is no longer enrolled in the factory's autonomy policy.";
   else {
     const name = policy.levels.find((l) => l.level === workflow.effective.level)?.name ?? `Level ${workflow.effective.level}`;
-    const how = workflow.effective.source === "override" ? "explicit" : "inherited from the factory default";
-    text = `Workflow level now: ${name} (${how}), changed by ${workflow.updated_by.login}`;
+    if (workflow.effective.source === "override") {
+      text = `Workflow level now: ${name} (explicit), changed by ${workflow.updated_by.login}`;
+    } else {
+      const byDefault = policy.default.updated_by
+        ? `factory default changed by ${policy.default.updated_by.login}`
+        : "factory default never changed";
+      text = `Workflow level now: ${name} (inherited from the factory default), ${byDefault}; workflow setting changed by ${workflow.updated_by.login}`;
+    }
   }
   return (
     <div data-testid="work-item-decision-readback" style={META}>

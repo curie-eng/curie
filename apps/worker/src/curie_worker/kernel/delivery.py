@@ -73,6 +73,9 @@ class _StreamAccumulator:
     # Whether an ``ask_questions`` call completed without failing, read from
     # its closing side-effect frame (ADR 0286, #5785).
     questions_ask_succeeded: bool = False
+    # Whether a ``propose_repair_scope`` call answered ``decision_pending``,
+    # read from its closing side-effect frame (ADR 0299).
+    decision_pending: bool = False
     approval_summary: str | None = None
     approval_route: str | None = None
     approval_gate_kind: str | None = None

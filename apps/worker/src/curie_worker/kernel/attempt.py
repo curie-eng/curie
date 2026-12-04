@@ -1470,10 +1470,11 @@ async def _apply_frame(
             # opening frame carries ``failed`` None and says nothing yet.
             acc.questions_ask_succeeded = True
         elif _stopped_for_decision(frame):
-            # ADR 0299: a policy stop that recorded a decision ends the turn
-            # exactly as a posted question round does, so an unconfirmed
-            # request status never re-prompts it to publish.
-            acc.questions_ask_succeeded = True
+            # ADR 0299: a policy stop that recorded a decision ends the turn.
+            # It is its own signal, not a question round, so no request view
+            # (an older API reads no decision as ``questions_posted`` false)
+            # can re-prompt it to publish.
+            acc.decision_pending = True
         # Persist immediately so a crash before done still blocks auto-retry.
         # Unchanged by ADR-0117: this latches on the FIRST frame and the rule
         # reads presence, so a stream carrying one frame per call rather than
@@ -1607,6 +1608,7 @@ async def _finish(
             status=acc.status,
             tools_called=frozenset(acc.tools_called),
             questions_ask_succeeded=acc.questions_ask_succeeded,
+            decision_pending=acc.decision_pending,
             assistant_text=acc.rendered(),
             runner_ended=True,
             retry_condition=acc.retry_condition,
@@ -1628,6 +1630,7 @@ async def _finish(
             approval_display=acc.approval_display,
             tools_called=frozenset(acc.tools_called),
             questions_ask_succeeded=acc.questions_ask_succeeded,
+            decision_pending=acc.decision_pending,
             assistant_text=acc.rendered(),
             runner_ended=True,
             retry_condition=acc.retry_condition,

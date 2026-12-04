@@ -493,6 +493,30 @@ def test_work_item_detail_carries_the_outstanding_decision_without_evidence(
     assert [item["decision"] for item in listed.json()["items"]] == [None]
 
 
+def test_work_item_detail_hides_the_decision_from_a_principal_of_another_tenant(
+    stack: Stack,
+) -> None:
+    """The decision route refuses a principal whose tenant does not own the
+    agent, so the work item read does not show it the decision either; the
+    rest of the answer is unchanged."""
+
+    case = _case(stack)
+    stranger = enrollment.seed_owner(enrollment.seed_tenant(), issuer=stack.issuer)
+    path = f"/work-items/{case.work_item_id}"
+
+    foreign = stack.client.get(path, headers=stranger.headers())
+    assert foreign.status_code == 200, foreign.text
+    assert foreign.json()["decision"] is None
+
+    # Liveness: a principal of the agent's own tenant still reads it, as the
+    # platform key does, and nothing else in the answer differs.
+    own = stack.client.get(path, headers=stack.owner.headers())
+    assert own.status_code == 200, own.text
+    assert own.json()["decision"]["id"] == str(case.decision.id)
+    assert own.json()["decision"] == _work_item(stack, case)["decision"]
+    assert {**foreign.json(), "decision": None} == {**own.json(), "decision": None}
+
+
 def test_work_item_detail_without_a_decision_is_null_and_unknown_offers_once(
     stack: Stack,
 ) -> None:
