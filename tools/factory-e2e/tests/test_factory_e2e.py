@@ -2501,15 +2501,19 @@ def test_install_creates_the_crds_it_adds_already_labelled_before_helm(
 
     def kubectl(*args: str, check: bool = True) -> str:
         if args[0] == "label":
-            assert args[1:] == ("--local", "-f", str(manifest), fe.OWNER_LABEL, "-o", "yaml")
-            return "labelled-crd-yaml"
+            assert args[1:] == ("--local", "-f", str(manifest), fe.OWNER_LABEL, "-o", "json")
+            return json.dumps({"metadata": {"labels": dict([fe.OWNER_LABEL.split("=", 1)])}})
         if args[0] == "wait":
             order.append(f"wait {args[2]}")
         return ""
 
     def fake_run(argv: list[str], *, check: bool = True, input_text: str | None = None) -> str:
         if "create" in argv:
-            assert input_text == "labelled-crd-yaml"
+            assert input_text is not None
+            assert json.loads(input_text)["metadata"] == {
+                "labels": dict([fe.OWNER_LABEL.split("=", 1)]),
+                "annotations": {fe.RUN_ANNOTATION: preflight.run_id},
+            }
             order.append("create crd")
         if "install" in argv:
             order.append("helm install")
@@ -2618,7 +2622,7 @@ def _install_until_helm(
                 raise controller
             return controller
         if args[0] == "label":
-            return "labelled-crd-yaml"
+            return json.dumps({"metadata": {}})
         if "create" in args:
             order.append("create secret")
         return ""

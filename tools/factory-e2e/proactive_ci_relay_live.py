@@ -1,0 +1,185 @@
+"""Start the fixture's single reserved relay and collect its terminal receipt."""
+
+from __future__ import annotations
+
+import json
+import re
+import secrets
+import select
+import subprocess
+import sys
+from collections.abc import Iterator, Sequence
+from contextlib import contextmanager
+from dataclasses import asdict, dataclass
+from pathlib import Path
+from typing import Any
+
+import proactive_ci_budget
+from proactive_ci_budget import BudgetRefusal, RelayRoute, Reservation
+from proactive_ci_observation import Unverified, read_object, write_observation
+
+_PROBE = """
+import json
+import os
+import sys
+import tempfile
+import urllib.request
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *args):
+        return None
+route = json.load(sys.stdin)
+request = urllib.request.Request(
+    route["base_url"].rstrip("/") + "/v1/models",
+    headers=route["upstream_headers"],
+)
+with tempfile.TemporaryDirectory() as home:
+    os.environ.clear()
+    os.environ["HOME"] = home
+    os.chdir(home)
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect())
+    with opener.open(request, timeout=20) as response:
+        models = json.load(response)["data"]
+sys.exit(0 if any(
+    isinstance(item, dict)
+    and item.get("id") == route["model"]
+    and item.get("owned_by") == "anthropic"
+    for item in models
+) else 1)
+"""
+
+
+@dataclass(frozen=True)
+class Rehearsal:
+    """Use a streaming upstream that retries only before any output."""
+
+    route: RelayRoute
+    token_limit: int
+    slot: int
+    issue_number: int
+
+    @classmethod
+    def from_config(cls, config: dict[str, Any], sha: str) -> Rehearsal:
+        try:
+            spec = config["repair"]
+            token_limit = spec["token_limit"]
+            slot = spec["slot"]
+            issue = spec["issue_number"]
+            route_config = spec["route"]
+            if (
+                type(token_limit) is not int
+                or not 1 <= token_limit <= 8192
+                or type(slot) is not int
+                or slot < 1
+                or type(issue) is not int
+                or issue < 1
+                or route_config.get("stream_only") is not True
+                or type(route_config.get("max_tokens")) is not int
+            ):
+                raise Unverified("invalid_live_relay_limits")
+            route = RelayRoute.from_config(route_config, secrets.token_urlsafe(32))
+            if (
+                not re.fullmatch(r"claude-[a-z0-9]+(?:-[a-z0-9]+)*", route.model)
+                or route.model.endswith("-high")
+                or not 1 <= route.max_tokens <= token_limit
+                or not route.upstream_headers
+            ):
+                raise Unverified("invalid_live_relay_route")
+            approval = read_object(Path(spec["authorization_ref"]))
+            if approval != {
+                "candidate": sha,
+                "repository_id": config["fixture"]["repository_id"],
+                "namespace": config["install"]["namespace"],
+                "issue_number": issue,
+                "slot": slot,
+                "model": route.model,
+                "base_url": route.base_url,
+                "max_tokens": route.max_tokens,
+                "token_limit": token_limit,
+            }:
+                raise Unverified("live_slot_authorization_mismatch")
+        except (AttributeError, KeyError, OSError, TypeError, ValueError, BudgetRefusal):
+            raise Unverified("live_relay_configuration_unavailable") from None
+        return cls(route, token_limit, slot, issue)
+
+
+def relay_source() -> str:
+    path = proactive_ci_budget.__file__
+    if path is None:
+        raise Unverified("live_relay_source_unavailable")
+    try:
+        source = Path(path).read_text(encoding="utf-8")
+        compile(source, path, "exec")
+    except (OSError, SyntaxError, ValueError):
+        raise Unverified("live_relay_source_unavailable") from None
+    if not source.strip():
+        raise Unverified("live_relay_source_unavailable")
+    return source
+
+
+def probe_model(route: RelayRoute, python: Sequence[str] = (sys.executable,)) -> None:
+    result = subprocess.run(
+        [*python, "-I", "-c", _PROBE],
+        input=json.dumps(asdict(route)),
+        text=True,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        timeout=25,
+        check=False,
+    )
+    if result.returncode:
+        raise Unverified("live_route_authentication_unverified")
+
+
+@contextmanager
+def running_relay(
+    command: list[str],
+    rehearsal: Rehearsal,
+    reservation: Reservation,
+    evidence: Path,
+    *,
+    host: str,
+    port: int,
+) -> Iterator[tuple[int, dict[str, Any]]]:
+    if reservation.slot != rehearsal.slot or reservation.token_limit != rehearsal.token_limit:
+        raise Unverified("relay_reservation_mismatch")
+    directory = reservation.record_launch(evidence)
+    terminal: dict[str, Any] = {}
+    with subprocess.Popen(
+        command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL
+    ) as process:
+        assert process.stdin is not None and process.stdout is not None
+        try:
+            payload = {
+                "route": asdict(rehearsal.route),
+                "token_limit": reservation.token_limit,
+                "host": host,
+                "port": port,
+            }
+            process.stdin.write(json.dumps(payload).encode() + b"\n")
+            process.stdin.flush()
+            if not select.select([process.stdout], [], [], 30)[0]:
+                raise Unverified("live_relay_start_timeout")
+            ready = json.loads(process.stdout.readline())
+            if (
+                not isinstance(ready, dict)
+                or type(ready.get("port")) is not int
+                or not 1 <= ready["port"] <= 65535
+            ):
+                raise Unverified("live_relay_start_unverified")
+            if port and ready["port"] != port:
+                raise Unverified("live_relay_port_mismatch")
+            yield ready["port"], terminal
+        finally:
+            try:
+                stdout, _ = process.communicate(input=b"stop\n", timeout=75)
+                if process.returncode == 0:
+                    terminal.update(json.loads(stdout))
+            except (OSError, ValueError, subprocess.SubprocessError):
+                if process.poll() is None:
+                    process.kill()
+                process.communicate()
+            finally:
+                write_observation(
+                    directory / "termination.json",
+                    terminal or {"status": "usage_unverified"},
+                )

@@ -1,0 +1,14 @@
+{
+  "name": "scheduled-ci-fixture",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "lint": "node --check src/conversion.js && node --check shared/units.js",
+    "build": "vite build"
+  },
+  "devDependencies": {
+    "@playwright/test": "1.55.1",
+    "vite": "6.3.5",
+    "vitest": "3.2.4"
+  }
+}
