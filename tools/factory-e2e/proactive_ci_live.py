@@ -32,6 +32,7 @@ _RELAY_PORT = 8080
 # The body marker scheduled intake writes on every tracking issue it opens.
 _SCHEDULED_MARKER = "<!-- curie-scheduled-item:"
 ADMISSION_PASSES = 3
+LEG_2_INSTALL = "leg-2-install"
 _ISSUE_PAGES = 10
 
 
@@ -837,8 +838,11 @@ def _enroll(candidate: Candidate, target: FixtureTarget) -> dict[str, Any]:
     return enrolled[0]
 
 
-def harness_comment(target: FixtureTarget, trigger: dict[str, Any]) -> str:
-    """The note a leg 2 tracking issue gets before the harness closes it."""
+def harness_comment(
+    target: FixtureTarget, trigger: dict[str, Any], wrapper_run_id: int | None = None
+) -> str:
+    """The note a leg 2 tracking issue gets before the harness closes it.
+    ``wrapper_run_id`` names the run that admitted it, leg 2's by default."""
 
     basis = trigger.get("trigger")
     event = trigger.get("original_event")
@@ -855,8 +859,26 @@ def harness_comment(target: FixtureTarget, trigger: dict[str, Any]) -> str:
         scope = "not a production schedule admission"
     return (
         "The scheduled CI acceptance harness admitted this issue from fixture wrapper run "
-        f"{target.wrapper_run_id} {how}. It is test evidence on a dedicated fixture, "
-        f"{scope}, and the harness closes it now."
+        f"{wrapper_run_id or target.wrapper_run_id} {how}. It is test evidence on a "
+        f"dedicated fixture, {scope}, and the harness closes it now."
+    )
+
+
+def _genuine_fields(target: FixtureTarget) -> dict[str, Any]:
+    return {"trigger": GENUINE_TRIGGER, "original_event": "schedule", "original_cron": target.cron}
+
+
+def _opened_by_bot_since(issue: dict[str, Any], since: str) -> bool:
+    """Whether a bot (the candidate's App) opened ``issue`` at or after ``since``."""
+
+    user = issue.get("user")
+    created = issue.get("created_at")
+    return (
+        isinstance(user, dict)
+        and user.get("type") == "Bot"
+        and isinstance(created, str)
+        # Both are GitHub's fixed-width UTC form, so they order as strings.
+        and created >= since
     )
 
 
@@ -867,14 +889,17 @@ def _close_tracking_issues(
     known: list[int],
     trigger: dict[str, Any],
     outcome: dict[str, Any],
+    genuine: dict[int, int] | None = None,
 ) -> dict[str, Any]:
     """Label and close every scheduled tracking issue this run opened on the fixture.
 
     Only issues on the dedicated fixture whose body carries the scheduled item
-    marker are touched: those the candidate reported, and any opened or
-    updated since the leg started. Each open one first gets `harness_comment`
-    (``trigger`` is filled once the candidate answers); the comment ids land in
-    ``outcome``.
+    marker are touched: those the candidate reported, and any a bot opened
+    after the leg started (an admission the candidate never reported). Each
+    open one first gets `harness_comment` (``trigger`` is filled once the
+    candidate answers); an issue only the genuine pass reported (``genuine``
+    maps its number to that run) gets the genuine run's note. The comment ids
+    land in ``outcome``.
     """
 
     token = _app_token(candidate, target)
@@ -895,12 +920,19 @@ def _close_tracking_issues(
             and "pull_request" not in issue
             and type(issue.get("number")) is int
             and _SCHEDULED_MARKER in (issue.get("body") or "")
+            and _opened_by_bot_since(issue, since)
         )
         if len(listing) < 100:
             break
     else:
         raise Unverified("fixture_issue_listing_too_long")
     numbers.update(number for number in known if type(number) is int and number > 0)
+    genuine = {
+        number: run
+        for number, run in (genuine or {}).items()
+        if number not in known and type(number) is int and number > 0
+    }
+    numbers.update(genuine)
     closed: list[int] = []
     comments = outcome.setdefault("tracking_issue_comments", [])
     for number in sorted(numbers):
@@ -914,7 +946,13 @@ def _close_tracking_issues(
                 "POST",
                 f"{repo}/issues/{number}/comments",
                 token=token,
-                body={"body": harness_comment(target, trigger)},
+                body={
+                    "body": (
+                        harness_comment(target, _genuine_fields(target), genuine[number])
+                        if number in genuine
+                        else harness_comment(target, trigger)
+                    )
+                },
             )
             comment_id = comment.get("id") if isinstance(comment, dict) else None
             if status != 201 or type(comment_id) is not int:
@@ -992,6 +1030,9 @@ def live_substituted_admission(
     passes = config.get("admission_passes", ADMISSION_PASSES)
     if type(passes) is not int or not 1 <= passes <= 20:
         raise Unverified("admission_passes_invalid")
+    if config.get("genuine_wrapper_run_id") == target.wrapper_run_id:
+        # The genuine pass would read leg 2's own admission row.
+        raise Unverified("genuine_run_is_leg_2_run")
     outputs: dict[str, Any] = {}
     trigger: dict[str, Any] = {}
     issue_outcome: dict[str, Any] = {}
@@ -1002,10 +1043,13 @@ def live_substituted_admission(
         candidate.install(egress_cidrs=(), extra_values=_scheduled_values(target))
         since = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
         known: list[int] = []
+        genuine_issues: dict[int, int] = {}
         # Pushed after the namespace step, so it runs before the namespace goes.
         candidate.teardown.push(
             "close tracking issues",
-            lambda: _close_tracking_issues(candidate, target, since, known, trigger, issue_outcome),
+            lambda: _close_tracking_issues(
+                candidate, target, since, known, trigger, issue_outcome, genuine_issues
+            ),
         )
         candidate.port_forward()
         # Scheduled intake reads only the agent's GitHub binding. No execution
@@ -1056,11 +1100,16 @@ def live_substituted_admission(
             )
             for issue in bonus.get("issues") or ():
                 if isinstance(issue, dict) and type(issue.get("number")) is int:
-                    known.append(issue["number"])
+                    genuine_issues[issue["number"]] = genuine
             report["genuine_admission"] = bonus
         return report
 
-    report = _run_candidate(config, target, sha, evidence, work)
+    # Its own directory: the settings case installs a candidate too and would
+    # otherwise overwrite this install's evidence and resource journal.
+    install = evidence / LEG_2_INSTALL
+    install.mkdir(parents=True, exist_ok=True)
+    report = _run_candidate(config, target, sha, install, work)
+    report["install_evidence"] = LEG_2_INSTALL
     output = outputs.get("output")
     # A failure before the pod answered still reports the trigger fields (as None).
     report = {**leg_2_trigger_fields(target, output or {}), **report}

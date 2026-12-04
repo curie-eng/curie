@@ -131,7 +131,7 @@ def run_leg(
         report = {"status": "fail", "reason": str(error)}
     except (KeyError, TypeError, ValueError, OSError, subprocess.SubprocessError):
         report = {"status": "fail", "reason": "leg_input_or_environment_unavailable"}
-    report = {**report, "leg": key, "candidate_sha": candidate}
+    report = {**report, "leg": key, "candidate_sha": candidate, "mode": mode}
     if recording is not None:
         name = f"{stem}.recording.json"
         write_observation(evidence / name, recording)
@@ -140,8 +140,9 @@ def run_leg(
     return report
 
 
-def read_leg(leg: str, candidate: str, evidence: Path) -> dict[str, Any]:
-    """A leg another verify wrote for this same candidate, else a failed leg."""
+def read_leg(leg: str, candidate: str, evidence: Path, mode: str) -> dict[str, Any]:
+    """A leg another verify wrote for this same candidate in this same mode,
+    else a failed leg: a scripted replay never stands in for a live leg."""
 
     key, stem = LEGS[leg]
     path = evidence / f"{stem}.json"
@@ -153,6 +154,8 @@ def read_leg(leg: str, candidate: str, evidence: Path) -> dict[str, Any]:
         return {"leg": key, "status": "fail", "reason": "leg_evidence_unreadable"}
     if report.get("candidate_sha") != candidate:
         return {"leg": key, "status": "fail", "reason": "leg_evidence_other_candidate"}
+    if report.get("mode") != mode:
+        return {"leg": key, "status": "fail", "reason": "leg_evidence_other_mode"}
     return report
 
 
@@ -210,7 +213,7 @@ def verify(
         LEGS[leg][0]: (
             run_leg(leg, mode, candidate, config, evidence)
             if leg in ran
-            else read_leg(leg, candidate, evidence)
+            else read_leg(leg, candidate, evidence, mode)
         )
         for leg in LEG_CASES
     }
