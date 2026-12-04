@@ -1874,9 +1874,12 @@ jobs:
         run: pnpm build
       # The stackless E2E project (route-interception fixtures, testIgnore
       # integration) runs with no backend; the live-backend "integration" project
-      # only activates under PW_INTEGRATION=1, which CI does not set. Playwright's
-      # webServer builds and serves the preview for the run.
+      # only activates under PW_INTEGRATION=1, which CI does not set. Reuse the
+      # dist/ directory built above so Playwright's webServer and
+      # console-assets.spec.ts do not run two more identical Vite builds.
       - name: E2E (Playwright, stackless)
+        env:
+          CURIE_UI_PREBUILT: "1"
         run: pnpm exec playwright test
 
   compose:
@@ -3491,6 +3494,9 @@ jobs:
             --fake-model \
             --set security.gvisor.mode=off \
             --set dispatcher.deploy=false \
+            --set langfuse.deploy=false --set langfuse.host=langfuse.example.com \
+            --set clickhouse.deploy=false \
+            --set otelCollector.deploy=false --set otelCollector.telemetryDisabled=true \
             --set connectorCaller.signingKey="$CURIE_CALLER_SIGNING_KEY" \
             --set connectorCaller.verifyKey="$CURIE_CALLER_VERIFY_KEY" \
             --set api.image.repository=curie-api --set api.image.tag=local --set api.image.pullPolicy=Never \
@@ -3501,9 +3507,9 @@ jobs:
       # `cluster up` does not `helm --wait` (the argv stays a thin wrapper), so
       # wait for the rollouts the round trip depends on before driving it. The
       # controller-ready preflight already gated the agent-sandbox controller
-      # during install; these cover the app tier and the prewarm cache. Langfuse
-      # and ClickHouse are intentionally NOT waited on -- a fake-model turn does
-      # not need traces to have flushed, and they are the slowest pods to settle.
+      # during install; these cover the app tier and the prewarm cache. Langfuse,
+      # ClickHouse, and the OTel Collector are disabled above because a fake-model
+      # turn does not query trace stores.
       - name: Wait for the platform to become ready
         run: |
           set -euo pipefail
@@ -3713,36 +3719,46 @@ jobs:
       - name: Run the initial tracker binding regressions (shard 1/3)
         if: matrix.suite == 'initial-binding-1'
         env:
-          # The image loaded above is ci-images' build of this SHA; the fixture
-          # installs it instead of rebuilding apps/api/Dockerfile from PyPI.
+          # Reuse the candidate CLI from rust-build and API image from ci-images
+          # instead of rebuilding cargo and apps/api/Dockerfile in each leg.
+          CURIE_C4_CANDIDATE_CLI: ${{ github.workspace }}/cli/target/release/curie
+          CURIE_C4_CANDIDATE_IMAGES: curie-ci/{component}:candidate
           CURIE_E2E_CANDIDATE_API_IMAGE: curie-ci/api:candidate
         run: uv run pytest -q -n 0 --durations=0 tools/factory-e2e/tests/test_c4_initial_binding.py --case-shard 1/3
       - name: Run the initial tracker binding regressions (shard 2/3)
         if: matrix.suite == 'initial-binding-2'
         env:
-          # The image loaded above is ci-images' build of this SHA; the fixture
-          # installs it instead of rebuilding apps/api/Dockerfile from PyPI.
+          # Reuse the candidate CLI from rust-build and API image from ci-images
+          # instead of rebuilding cargo and apps/api/Dockerfile in each leg.
+          CURIE_C4_CANDIDATE_CLI: ${{ github.workspace }}/cli/target/release/curie
+          CURIE_C4_CANDIDATE_IMAGES: curie-ci/{component}:candidate
           CURIE_E2E_CANDIDATE_API_IMAGE: curie-ci/api:candidate
         run: uv run pytest -q -n 0 --durations=0 tools/factory-e2e/tests/test_c4_initial_binding.py --case-shard 2/3
       - name: Run the initial tracker binding regressions (shard 3/3)
         if: matrix.suite == 'initial-binding-3'
         env:
-          # The image loaded above is ci-images' build of this SHA; the fixture
-          # installs it instead of rebuilding apps/api/Dockerfile from PyPI.
+          # Reuse the candidate CLI from rust-build and API image from ci-images
+          # instead of rebuilding cargo and apps/api/Dockerfile in each leg.
+          CURIE_C4_CANDIDATE_CLI: ${{ github.workspace }}/cli/target/release/curie
+          CURIE_C4_CANDIDATE_IMAGES: curie-ci/{component}:candidate
           CURIE_E2E_CANDIDATE_API_IMAGE: curie-ci/api:candidate
         run: uv run pytest -q -n 0 --durations=0 tools/factory-e2e/tests/test_c4_initial_binding.py --case-shard 3/3
       - name: Run the static token rotation regression
         if: matrix.suite == 'static-token-rotation'
         env:
-          # The image loaded above is ci-images' build of this SHA; the fixture
-          # installs it instead of rebuilding apps/api/Dockerfile from PyPI.
+          # Reuse the candidate CLI from rust-build and API image from ci-images
+          # instead of rebuilding cargo and apps/api/Dockerfile in each leg.
+          CURIE_C4_CANDIDATE_CLI: ${{ github.workspace }}/cli/target/release/curie
+          CURIE_C4_CANDIDATE_IMAGES: curie-ci/{component}:candidate
           CURIE_E2E_CANDIDATE_API_IMAGE: curie-ci/api:candidate
         run: uv run pytest -q -n 0 tools/factory-e2e/tests/test_c4_static_token_rotation.py
       - name: Run the fresh cluster install regression
         if: matrix.suite == 'fresh-install'
         env:
-          # The image loaded above is ci-images' build of this SHA; the fixture
-          # installs it instead of rebuilding apps/api/Dockerfile from PyPI.
+          # Reuse the candidate CLI from rust-build and API image from ci-images
+          # instead of rebuilding cargo and apps/api/Dockerfile in each leg.
+          CURIE_C4_CANDIDATE_CLI: ${{ github.workspace }}/cli/target/release/curie
+          CURIE_C4_CANDIDATE_IMAGES: curie-ci/{component}:candidate
           CURIE_E2E_CANDIDATE_API_IMAGE: curie-ci/api:candidate
         run: uv run pytest -q -n 0 tools/factory-e2e/tests/test_c4_cluster_up.py::test_fresh_cluster_up_converges_without_rerun
       - name: Run the scripted learned rules scenario
@@ -4573,6 +4589,9 @@ jobs:
             --fake-model \
             --set security.gvisor.mode=off \
             --set dispatcher.deploy=false \
+            --set langfuse.deploy=false --set langfuse.host=langfuse.example.com \
+            --set clickhouse.deploy=false \
+            --set otelCollector.deploy=false --set otelCollector.telemetryDisabled=true \
             --set api.image.repository=curie-api --set api.image.tag=local --set api.image.pullPolicy=Never \
             --set worker.image.repository=curie-worker --set worker.image.tag=local --set worker.image.pullPolicy=Never \
             --set ui.image.repository=curie-ui --set ui.image.tag=local --set ui.image.pullPolicy=Never \
@@ -4581,9 +4600,9 @@ jobs:
       # `cluster up` does not `helm --wait` (the argv stays a thin wrapper), so
       # wait for the rollouts the round trip depends on before driving it. The
       # controller-ready preflight already gated the agent-sandbox controller
-      # during install; these cover the app tier and the prewarm cache. Langfuse
-      # and ClickHouse are intentionally NOT waited on -- a fake-model turn does
-      # not need traces to have flushed, and they are the slowest pods to settle.
+      # during install; these cover the app tier and the prewarm cache. Langfuse,
+      # ClickHouse, and the OTel Collector are disabled above because this
+      # fake-model recovery scenario does not query trace stores.
       - name: Wait for the platform to become ready
         run: |
           set -euo pipefail
@@ -4806,6 +4825,9 @@ jobs:
             --fake-model \
             --set security.gvisor.mode=off \
             --set dispatcher.deploy=false \
+            --set langfuse.deploy=false --set langfuse.host=langfuse.example.com \
+            --set clickhouse.deploy=false \
+            --set otelCollector.deploy=false --set otelCollector.telemetryDisabled=true \
             --set api.image.repository=curie-api --set api.image.tag=local --set api.image.pullPolicy=Never \
             --set worker.image.repository=curie-worker --set worker.image.tag=local --set worker.image.pullPolicy=Never \
             --set ui.image.repository=curie-ui --set ui.image.tag=local --set ui.image.pullPolicy=Never \
@@ -4814,9 +4836,9 @@ jobs:
       # `cluster up` does not `helm --wait` (the argv stays a thin wrapper), so
       # wait for the rollouts the round trip depends on before driving it. The
       # controller-ready preflight already gated the agent-sandbox controller
-      # during install; these cover the app tier and the prewarm cache. Langfuse
-      # and ClickHouse are intentionally NOT waited on -- a fake-model turn does
-      # not need traces to have flushed, and they are the slowest pods to settle.
+      # during install; these cover the app tier and the prewarm cache. Langfuse,
+      # ClickHouse, and the OTel Collector are disabled above because this
+      # fake-model restart scenario does not query trace stores.
       - name: Wait for the platform to become ready
         run: |
           set -euo pipefail
