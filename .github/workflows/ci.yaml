@@ -534,7 +534,6 @@ jobs:
     steps:
       - uses: actions/checkout@v7
         with:
-          fetch-depth: 0
           persist-credentials: false
       - name: Pull Docker Hub images through the mirror
         run: bash cli/scripts/configure-docker-hub-mirror.sh
@@ -599,6 +598,12 @@ jobs:
           version: v0.24.0
           node_image: kindest/node:v1.31.4@sha256:2cb39f7295fe7eafee0842b1052a599a4fb0f8bcf3f83d96c7f4864c357c6c30
           install_only: true
+      - name: Cargo cache (restore-only for CLI-backed pytest tests)
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: cli
+          shared-key: rust-test
+          save-if: false
       - name: Pytest
         if: >-
           ${{ needs.changes.outputs.pytest == 'true' &&
@@ -660,7 +665,6 @@ jobs:
     steps:
       - uses: actions/checkout@v7
         with:
-          fetch-depth: 0
           persist-credentials: false
       - name: Pull Docker Hub images through the mirror
         run: bash cli/scripts/configure-docker-hub-mirror.sh
@@ -725,6 +729,12 @@ jobs:
           version: v0.24.0
           node_image: kindest/node:v1.31.4@sha256:2cb39f7295fe7eafee0842b1052a599a4fb0f8bcf3f83d96c7f4864c357c6c30
           install_only: true
+      - name: Cargo cache (restore-only for CLI-backed pytest tests)
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: cli
+          shared-key: rust-test
+          save-if: false
       - name: Pytest
         env:
           PYTEST_SCOPE: ${{ needs.changes.outputs.pytest_scope }}
@@ -833,6 +843,13 @@ jobs:
       - {name: Test-time ratchets, run: uv run python -m curie_test_support.ratchets}
       - name: Ruff
         run: uv run ruff check .
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .mypy_cache
+          key: mypy-${{ runner.os }}-py3.13-${{ hashFiles('pyproject.toml', 'uv.lock') }}-${{ github.sha }}
+          restore-keys: |
+            mypy-${{ runner.os }}-py3.13-${{ hashFiles('pyproject.toml', 'uv.lock') }}-
+            mypy-${{ runner.os }}-py3.13-
       - name: Mypy
         run: uv run mypy
       # ADR-0062 (#844): the harness boundary is gated, not just documented. Two
@@ -4021,6 +4038,12 @@ jobs:
           set -euo pipefail
           sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup
           df -h /
+      - name: Cargo cache (restore-only for CLI candidate builds)
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: cli
+          shared-key: rust-test
+          save-if: false
       - name: Run the forge instance regressions
         env:
           CASE_SELECTOR: tools/factory-e2e/tests/test_c4_forge_instances.py::${{ matrix.test }}
@@ -4896,10 +4919,8 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p "$GITHUB_WORKSPACE/.projects/4628/tmp" \
-            "$GITHUB_WORKSPACE/.projects/4628/cargo-target" \
             "$GITHUB_WORKSPACE/.projects/4628/assets"
           echo "TMPDIR=$GITHUB_WORKSPACE/.projects/4628/tmp" >> "$GITHUB_ENV"
-          echo "CARGO_TARGET_DIR=$GITHUB_WORKSPACE/.projects/4628/cargo-target" >> "$GITHUB_ENV"
           echo "CURIE_C4_RELEASE_ASSETS=$GITHUB_WORKSPACE/.projects/4628/assets" >> "$GITHUB_ENV"
       - name: Install uv
         id: install_uv
@@ -4921,10 +4942,6 @@ jobs:
           enable-cache: true
       - name: Sync workspace
         run: uv sync
-      - name: Install Rust toolchain
-        run: |
-          rustup toolchain install stable --profile minimal
-          rustup default stable
       - name: Download and verify the exact public v0.12.5 factory upgrade assets
         run: |
           set -euo pipefail
@@ -5355,6 +5372,9 @@ jobs:
             exit 1
           fi
       - name: Upgrade the released factory through the supported CLI flow
+        env:
+          CURIE_C4_CANDIDATE_CLI: ${{ github.workspace }}/cli/target/release/curie
+          CURIE_C4_CANDIDATE_IMAGES: curie-ci/{component}:candidate
         run: uv run pytest tools/factory-e2e/tests/test_c4_upgrade_migration.py -q
       - name: Dump released upgrade diagnostics on failure
         if: failure()
