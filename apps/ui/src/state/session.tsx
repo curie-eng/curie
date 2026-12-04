@@ -1,5 +1,5 @@
 import { useQueryClient } from "@tanstack/react-query";
-import { createContext, useContext, useEffect, useRef, useState, type ReactNode } from "react";
+import { createContext, Fragment, useContext, useEffect, useRef, useState, type ReactNode } from "react";
 import { C } from "../tokens";
 import { Button, Card, Notice } from "../primitives";
 import {
@@ -41,6 +41,12 @@ type GateState =
   | { kind: "signedOut"; notice: string | null }
   | { kind: "unavailable"; message: string }
   | { kind: "signedIn"; session: ConsoleSession };
+
+// Who a session belongs to. Tabs share the cookie, so another tab can replace
+// the session this tab was rendered for.
+function identityOf(session: ConsoleSession): string {
+  return `${session.kind ?? "operator"}:${session.subject ?? ""}`;
+}
 
 function unavailableMessage(e: unknown): string {
   if (e instanceof ApiError && e.status === 429) return "Too many requests; wait a minute and retry.";
@@ -105,7 +111,17 @@ export function ConsoleSessionGate({ children }: { children: ReactNode }) {
       if (reprobe.current) return;
       reprobe.current = getConsoleSession()
         .then(
-          () => {},
+          (probed) => {
+            // A live probe for a different identity means another tab signed out
+            // and in underneath this one: drop what the old identity cached and
+            // adopt the new one rather than keep showing the old data.
+            const held = sessionRef.current;
+            if (live && held && acceptsSession(probed) && identityOf(probed) !== identityOf(held)) {
+              queryClient.clear();
+              sessionRef.current = probed;
+              setState({ kind: "signedIn", session: probed });
+            }
+          },
           (e: unknown) => {
             if (live && isUnauthorized(e)) {
               const notice =
@@ -164,7 +180,9 @@ export function ConsoleSessionGate({ children }: { children: ReactNode }) {
     case "signedIn":
       return (
         <SignOutCtx.Provider value={signOut}>
-          <Ctx.Provider value={state.session}>{children}</Ctx.Provider>
+          <Ctx.Provider value={state.session}>
+            <Fragment key={identityOf(state.session)}>{children}</Fragment>
+          </Ctx.Provider>
         </SignOutCtx.Provider>
       );
   }

@@ -392,6 +392,9 @@ function AgentNames() {
   const signOut = useConsoleSignOut();
   return (
     <div data-testid="console-child">
+      <button type="button" onClick={() => void getAgents().catch(() => undefined)}>
+        probe
+      </button>
       <span data-testid="agent-names">{agents.map((a) => a.name).join(",")}</span>
       <button type="button" onClick={() => void signOut?.()}>
         Sign out
@@ -431,5 +434,32 @@ describe("ConsoleSessionGate: query cache across sessions", () => {
     await waitFor(() => expect(screen.getByTestId("agent-names")).toBeInTheDocument());
     await waitFor(() => expect(screen.getByTestId("agent-names")).toHaveTextContent(/^$/));
     expect(screen.getByTestId("agent-names")).not.toHaveTextContent("operator-only-agent");
+  });
+
+  it("drops the cached agent list when another tab replaced the session and the next probe returns a different identity", async () => {
+    routes["GET /api/console/session"] = signedInAs("U0OPERATOR");
+    routes["GET /api/config"] = () => json(200, { org_name: "Example" });
+    routes["GET /api/agents"] = () => json(200, [{ id: "a1", name: "operator-only-agent" }]);
+    render(
+      <QueryClientProvider client={queryClient}>
+        <StoreProvider>
+          <ConsoleSessionGate>
+            <WiredProvider>
+              <AgentNames />
+            </WiredProvider>
+          </ConsoleSessionGate>
+        </StoreProvider>
+      </QueryClientProvider>,
+    );
+    await waitFor(() => expect(screen.getByTestId("agent-names")).toHaveTextContent("operator-only-agent"));
+
+    // Another tab signed out and signed in as a principal: this tab's next
+    // protected call is refused and its re-probe now sees the new identity.
+    routes["GET /api/console/session"] = principalSession;
+    routes["GET /api/agents"] = () => json(401, { detail: "missing or invalid API key" });
+    await userEvent.click(screen.getByRole("button", { name: "probe" }));
+    routes["GET /api/agents"] = () => json(200, []);
+
+    await waitFor(() => expect(screen.getByTestId("agent-names")).not.toHaveTextContent("operator-only-agent"));
   });
 });
