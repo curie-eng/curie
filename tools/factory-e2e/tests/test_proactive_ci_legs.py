@@ -1,0 +1,996 @@
+"""The two admission legs, offline, over recordings of real runs.
+
+Leg 1 replays a genuine schedule run of the real nightly wrapper; leg 2 replays a
+manual (workflow_dispatch) and a genuine schedule run of the dedicated fixture
+wrapper. Every negative is a minimal named edit of one recording.
+"""
+
+import asyncio
+import base64
+import copy
+import dataclasses
+import json
+import subprocess
+import sys
+from pathlib import Path
+
+import httpx
+import proactive_ci_admission
+import proactive_ci_live
+import pytest
+from proactive_ci import ADMISSION_STEPS, CASES, ROOT
+from proactive_ci_admission import (
+    GENUINE_TRIGGER,
+    SELECTION,
+    SUBSTITUTED_TRIGGER,
+    Refused,
+    observation_facts,
+    resolve_substituted,
+    substitute_trigger,
+)
+from proactive_ci_legs import (
+    RecordingTransport,
+    assert_faithful,
+    judge_substituted_admission,
+    judge_substituted_resolution,
+    leg_2_report,
+    replay_schedule_read,
+    replay_substituted_resolution,
+    trim_log,
+    trim_recording,
+)
+from proactive_ci_observation import (
+    REPLAY_API,
+    FixtureTarget,
+    Unverified,
+    _Replay,
+    scheduled_source,
+)
+from test_proactive_ci import SETTINGS, TARGET, synthetic_recording
+
+RECORDINGS = Path(__file__).resolve().parent / "recordings"
+NIGHTLY = RECORDINGS / "nightly-schedule-47333758002.json"
+DISPATCH = RECORDINGS / "fixture-dispatch-47345520901.json"
+SCHEDULED = RECORDINGS / "fixture-schedule-47346643470.json"
+NIGHTLY_WRAPPER = "/actions/runs/47333758002"
+NIGHTLY_CHILD = "/actions/runs/47333778470"
+NIGHTLY_WORKFLOW = (
+    "/contents/.github/workflows/nightly-kind.yaml?ref=61d292b820f4eb30a7d48797c5c75bc99dd3ccdd"
+)
+DISPATCH_CHILD = "/actions/runs/47345566295"
+DISPATCH_ANNOTATIONS = "/check-runs/145084226981/annotations?per_page=100&page=1"
+DISPATCH_CHILD_JOBS = "/actions/runs/47345566295/attempts/1/jobs?per_page=30&page=1"
+STAMP = "2026-12-04T12:23:17.8082838Z"
+ESC = "\x1b[36;1m"
+
+
+def load(path: Path) -> dict:
+    return json.loads(path.read_text())
+
+
+def exchanges(recording: dict, url: str) -> list[dict]:
+    found = [exchange for exchange in recording["exchanges"] if exchange["url"] == url]
+    assert found, url
+    return found
+
+
+def log_exchange(recording: dict, needle: str) -> dict:
+    found = [e for e in recording["exchanges"] if needle in e.get("text", "")]
+    assert len(found) == 1, needle
+    return found[0]
+
+
+@pytest.fixture
+def candidate() -> str:
+    return subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip()
+
+
+# --- leg 1: genuine schedule read ---------------------------------------------------------
+
+
+def schedule_read(recording: dict) -> dict:
+    return asyncio.run(replay_schedule_read(recording["nightly"], recording))
+
+
+def test_leg1_schedule_read_replays_to_the_recorded_passing_report():
+    recording = load(NIGHTLY)
+    report = schedule_read(recording)
+    assert report == recording["report"]
+    assert report["status"] == "pass"
+    assert report["trigger"] == GENUINE_TRIGGER
+    assert report["wrapper_run_id"] == 47333758002
+    assert report["event"] == "schedule"
+    assert report["fired_cron"] == "15 12 * * *"
+    assert report["fired_cron"] in report["workflow_crons"]
+    assert report["target_ref"] == "main"
+    assert report["child_run_id"] == 47333778470
+    assert report["child_attempt"] == 1
+    assert report["head_sha"] == "61d292b820f4eb30a7d48797c5c75bc99dd3ccdd"
+    assert report["outcome"] == {"exclusion": "cron_not_selected"}
+
+
+def _observed_wrapper_manual(recording):
+    exchanges(recording, NIGHTLY_WRAPPER)[0]["json"]["event"] = "workflow_dispatch"
+
+
+def _independent_wrapper_manual(recording):
+    exchanges(recording, NIGHTLY_WRAPPER)[1]["json"]["event"] = "workflow_dispatch"
+
+
+def _cron_unknown(recording):
+    log = log_exchange(recording, "  SCHEDULE: 15 12 * * *")
+    log["text"] = log["text"].replace("  SCHEDULE: 15 12 * * *", "  SCHEDULE: ")
+
+
+def _independent_child_head(recording):
+    exchanges(recording, NIGHTLY_CHILD)[1]["json"]["head_sha"] = "0" * 40
+
+
+def _independent_child_branch(recording):
+    exchanges(recording, NIGHTLY_CHILD)[1]["json"]["head_branch"] = "next"
+
+
+def _independent_wrapper_workflow(recording):
+    exchanges(recording, NIGHTLY_WRAPPER)[1]["json"]["workflow_id"] = 1
+
+
+def _child_outside_dispatch_window(recording):
+    for exchange in exchanges(recording, NIGHTLY_CHILD):
+        exchange["json"]["created_at"] = "2026-12-04T13:00:00Z"
+
+
+def _cron_not_in_workflow_file(recording):
+    contents = exchanges(recording, NIGHTLY_WORKFLOW)[0]["json"]
+    text = base64.b64decode(contents["content"]).decode()
+    edited = text.replace('    - cron: "15 12 * * *"\n', "")
+    assert edited != text
+    contents["content"] = base64.b64encode(edited.encode()).decode()
+
+
+@pytest.mark.parametrize(
+    "edit, reason",
+    [
+        (_observed_wrapper_manual, "wrapper_not_scheduled"),
+        (_independent_wrapper_manual, "wrapper_not_scheduled"),
+        (_cron_unknown, "scheduled_exclusion_unresolved"),
+        (_independent_child_head, "schedule_read_child_head_mismatch"),
+        (_independent_child_branch, "schedule_read_child_branch_mismatch"),
+        (_independent_wrapper_workflow, "schedule_read_wrapper_workflow_mismatch"),
+        (_child_outside_dispatch_window, "schedule_read_child_window_mismatch"),
+        (_cron_not_in_workflow_file, "fired_cron_not_in_workflow"),
+    ],
+    ids=[
+        "observed-event-manual",
+        "independent-event-manual",
+        "cron-unknown-unresolved",
+        "independent-child-head",
+        "independent-child-branch",
+        "independent-wrapper-workflow",
+        "child-outside-window",
+        "cron-not-in-file",
+    ],
+)
+def test_leg1_schedule_read_refuses_edited_recordings(edit, reason):
+    recording = copy.deepcopy(load(NIGHTLY))
+    edit(recording)
+    with pytest.raises(Unverified, match=f"^{reason}$"):
+        schedule_read(recording)
+
+
+# --- leg 2: substitution and resolution ---------------------------------------------------
+
+
+def resolve(recording: dict) -> dict:
+    target = FixtureTarget(**recording["target"])
+    return asyncio.run(replay_substituted_resolution(target, recording))
+
+
+def test_leg2_dispatch_run_resolves_as_a_substituted_trigger():
+    recording = load(DISPATCH)
+    target = FixtureTarget(**recording["target"])
+    report = resolve(recording)
+    assert report["trigger"] == SUBSTITUTED_TRIGGER == "substituted trigger: event and cron"
+    assert report["original_event"] == "workflow_dispatch"
+    assert report["original_cron"] is None  # a manual run echoes an empty SCHEDULE
+    assert report["substituted_fields"] == ["cron", "event"]
+    assert report["cron"] == target.cron
+    assert report["wrapper_id"] == 47345520901
+    assert report["child_id"] == 47345566295
+    assert report["fixture_head_sha"] == target.head_sha
+    assert report["assertion"] == target.assertion
+    assert report["work_item_key"].startswith("scheduled-ci:v1:")
+    assert sorted(report["admitted_assertions"]) == sorted(
+        [target.assertion, "tests/conversion.test.js > the shared meter symbol is m"]
+    )
+    assert report["admitted_assertions"].count(target.assertion) == 1
+
+
+def test_leg2_genuine_schedule_run_is_reported_genuine_with_nothing_substituted():
+    recording = load(SCHEDULED)
+    target = FixtureTarget(**recording["target"])
+    report = resolve(recording)
+    assert report["trigger"] == GENUINE_TRIGGER
+    assert report["original_event"] == "schedule"
+    assert report["original_cron"] == target.cron
+    assert report["substituted_fields"] == []
+    assert report["assertion"] == target.assertion
+
+
+def _drop_configured_assertion(recording):
+    body = exchanges(recording, DISPATCH_ANNOTATIONS)[0]["json"]
+    kept = [a for a in body if a["title"] != recording["target"]["assertion"]]
+    assert len(kept) == len(body) - 1
+    body[:] = kept
+
+
+def _child_on_next(recording):
+    for exchange in exchanges(recording, DISPATCH_CHILD):
+        exchange["json"]["head_branch"] = "next"
+
+
+@pytest.mark.parametrize(
+    "edit, reason",
+    [
+        (_drop_configured_assertion, "original_assertion_unadmitted"),
+        (_child_on_next, "scheduled_exclusion_no_child"),
+    ],
+    ids=["configured-assertion-removed", "child-branch-next"],
+)
+def test_leg2_resolution_refuses_edited_recordings(edit, reason):
+    recording = copy.deepcopy(load(DISPATCH))
+    edit(recording)
+    with pytest.raises(Unverified, match=f"^{reason}$"):
+        resolve(recording)
+
+
+def test_leg2_a_substitution_that_changes_a_third_field_is_refused(monkeypatch):
+    original = substitute_trigger
+
+    def wider(observation, cron):
+        substituted, record = original(observation, cron)
+        # A field the judge never reads: only the field diff can catch it.
+        return dataclasses.replace(substituted, wrapper_head_sha="0" * 40), record
+
+    monkeypatch.setattr(proactive_ci_admission, "substitute_trigger", wider)
+    with pytest.raises(Unverified, match="^substitution_exceeds_event_and_cron$"):
+        resolve(load(DISPATCH))
+
+
+async def _record(recording: dict) -> tuple[FixtureTarget, dict]:
+    """What `SubstitutedRuns` records for the recorded run."""
+    from curie_api.forges import types
+    from curie_api.forges.github.scheduled_runs import GitHubScheduledRuns
+
+    target = FixtureTarget(**recording["target"])
+    replay = _Replay(recording, target.repository)
+    repository = types.RepositoryRef(
+        types.GITHUB, "github.com", str(target.repository_id), target.repository
+    )
+    record: dict = {}
+    async with httpx.AsyncClient(transport=httpx.MockTransport(replay)) as http:
+        resolver = GitHubScheduledRuns(
+            http, api=REPLAY_API, token="recorded", repository=repository
+        )
+        await resolve_substituted(
+            resolver,
+            scheduled_source(target, repository),
+            repository,
+            target.wrapper_run_id,
+            record,
+        )
+    assert replay.unmatched == 0
+    return target, record
+
+
+@pytest.mark.parametrize(
+    "field, value",
+    [("target_ref", "next"), ("nightly", "false"), ("wrapper_attempt", 2)],
+)
+def test_leg2_judge_refuses_substituted_facts_that_change_a_third_field(field, value):
+    target, record = asyncio.run(_record(load(DISPATCH)))
+    # The unedited facts pass, so the edit alone fails the judge.
+    judge_substituted_resolution(
+        target,
+        record["original"],
+        record["substituted"],
+        record["substitution"],
+        record["resolution"],
+    )
+    substituted = {**record["substituted"], field: value}
+    with pytest.raises(Unverified, match="^substitution_exceeds_event_and_cron$"):
+        judge_substituted_resolution(
+            target, record["original"], substituted, record["substitution"], record["resolution"]
+        )
+
+
+def test_leg2_substitute_trigger_changes_only_event_and_cron_and_refuses_other_events():
+    from curie_api.forges.github.scheduled_runs import ScheduledObservation
+
+    manual = ScheduledObservation(
+        wrapper_run_id=5, event="workflow_dispatch", wrapper_attempt=1, nightly="true"
+    )
+    substituted, record = substitute_trigger(manual, "7 * * * *")
+    before, after = observation_facts(manual), observation_facts(substituted)
+    assert {key for key in before if before[key] != after[key]} == {"event", "cron"}
+    assert (after["event"], after["cron"]) == ("schedule", "7 * * * *")
+    assert record == {
+        "basis": SUBSTITUTED_TRIGGER,
+        "original": {"event": "workflow_dispatch", "cron": None},
+        "substituted": {"event": "schedule", "cron": "7 * * * *"},
+    }
+
+    scheduled = dataclasses.replace(manual, event="schedule", cron="1 * * * *")
+    unchanged, genuine = substitute_trigger(scheduled, "7 * * * *")
+    assert unchanged is scheduled
+    assert genuine == {
+        "basis": GENUINE_TRIGGER,
+        "original": {"event": "schedule", "cron": "1 * * * *"},
+    }
+
+    for event in ("push", "pull_request", None):
+        with pytest.raises(Refused, match="^trigger_not_substitutable$"):
+            substitute_trigger(dataclasses.replace(manual, event=event), "7 * * * *")
+
+
+# --- leg 2: admission judge ---------------------------------------------------------------
+
+
+def admission_output(recording: dict) -> tuple[FixtureTarget, dict]:
+    """A candidate output in the shape `drive` emits: the recorded run's
+    substitution and resolution, one item and open marked issue per admission."""
+    from curie_api.factory_scheduled_intake import issue_title
+
+    target, record = asyncio.run(_record(recording))
+    items, issues = [], []
+    for number, admission in enumerate(record["resolution"]["admissions"], start=40):
+        item_id = f"00000000-0000-4000-8000-{number:012d}"
+        items.append(
+            {
+                "item_id": item_id,
+                "work_item_key": admission["work_item_key"],
+                "assertion": admission["assertion"],
+                "generation": 1,
+                "issue_number": number,
+                "work_item_id": f"00000000-0000-4000-9000-{number:012d}",
+                "terminal_reason": None,
+                "settled": False,
+            }
+        )
+        issues.append(
+            {
+                "number": number,
+                "readable": True,
+                "state": "open",
+                "title": issue_title(admission["assertion"]),
+                "carries_marker": True,
+                "item_id": item_id,
+            }
+        )
+    return target, {
+        "status": "pass",
+        "wrapper_run_id": target.wrapper_run_id,
+        "selection": SELECTION,
+        "production_listing": "read",
+        "production_listing_lists_run": record["original"]["event"] == "schedule",
+        "substitution": record["substitution"],
+        "original": record["original"],
+        "substituted": record["substituted"],
+        "resolution": record["resolution"],
+        "resolver_calls": 1,
+        "refused_runs": [],
+        "bindings": 1,
+        "passes_run": 1,
+        "observation": {"outcome": "admitted", "reason": None},
+        "items": items,
+        "issues": issues,
+    }
+
+
+def _mine(output: dict, target: FixtureTarget) -> tuple[dict, dict]:
+    item = next(i for i in output["items"] if i["assertion"] == target.assertion)
+    issue = next(i for i in output["issues"] if i["number"] == item["issue_number"])
+    return item, issue
+
+
+def judge_admission(output: dict, target: FixtureTarget) -> dict:
+    resolution = judge_substituted_resolution(
+        target,
+        output["original"],
+        output["substituted"],
+        output["substitution"],
+        output["resolution"],
+    )
+    return judge_substituted_admission(target, resolution, output)
+
+
+def test_leg2_admission_judge_passes_the_drive_output():
+    target, output = admission_output(load(DISPATCH))
+    judged = judge_admission(output, target)
+    item, issue = _mine(output, target)
+    assert judged["trigger"] == SUBSTITUTED_TRIGGER
+    assert judged["original_event"] == "workflow_dispatch"
+    assert judged["observation_outcome"] == "admitted"
+    assert judged["issue_number"] == issue["number"]
+    assert judged["work_item_id"] == item["work_item_id"]
+    assert [other["assertion"] for other in judged["other_items"]] == [
+        "tests/conversion.test.js > the shared meter symbol is m"
+    ]
+    report = leg_2_report(target, output)
+    assert report["status"] == "pass", report
+    assert (report["trigger"], report["original_event"], report["original_cron"]) == (
+        SUBSTITUTED_TRIGGER,
+        "workflow_dispatch",
+        None,
+    )
+
+
+def _no_items(output, target):
+    output["items"] = []
+
+
+def _second_item_for_key(output, target):
+    item, issue = _mine(output, target)
+    output["items"].append(
+        {
+            **item,
+            "item_id": "00000000-0000-4000-8000-000000000099",
+            "issue_number": 99,
+            "generation": 2,
+        }
+    )
+    output["issues"].append({**issue, "number": 99})
+
+
+def _two_issue_rows(output, target):
+    _, issue = _mine(output, target)
+    output["issues"].append(dict(issue))
+
+
+def _closed_issue(output, target):
+    _mine(output, target)[1]["state"] = "closed"
+
+
+def _no_marker(output, target):
+    _mine(output, target)[1]["carries_marker"] = False
+
+
+def _retitled(output, target):
+    _mine(output, target)[1]["title"] = "Scheduled CI regression: something else"
+
+
+def _no_work_item(output, target):
+    _mine(output, target)[0]["work_item_id"] = None
+
+
+def _not_admitted(output, target):
+    output["observation"] = {"outcome": "not_scheduled", "reason": None}
+
+
+def _never_settled(output, target):
+    output["observation"] = None
+
+
+def _other_run(output, target):
+    output["wrapper_run_id"] = target.wrapper_run_id + 1
+
+
+@pytest.mark.parametrize(
+    "edit, reason",
+    [
+        (_no_items, "tracking_item_count_mismatch"),
+        (_second_item_for_key, "tracking_item_count_mismatch"),
+        (_two_issue_rows, "tracking_issue_count_mismatch"),
+        (_closed_issue, "tracking_issue_not_open"),
+        (_no_marker, "tracking_issue_marker_missing"),
+        (_retitled, "tracking_issue_title_mismatch"),
+        (_no_work_item, "work_item_missing"),
+        (_not_admitted, "observation_settled_not_scheduled"),
+        (_never_settled, "observation_settled_never"),
+        (_other_run, "scheduled_run_mismatch"),
+    ],
+    ids=[
+        "zero-items",
+        "two-issues-for-key",
+        "duplicate-issue-row",
+        "closed-issue",
+        "missing-marker",
+        "retitled-issue",
+        "missing-work-item",
+        "observation-not-admitted",
+        "observation-unsettled",
+        "other-wrapper-run",
+    ],
+)
+def test_leg2_admission_judge_refuses(edit, reason):
+    target, output = admission_output(load(DISPATCH))
+    edit(output, target)
+    with pytest.raises(Unverified, match=f"^{reason}$"):
+        judge_admission(output, target)
+    report = leg_2_report(target, output)
+    assert (report["status"], report["reason"]) == ("fail", reason)
+    assert report["trigger"] == SUBSTITUTED_TRIGGER
+
+
+def test_leg2_report_refuses_a_manual_run_the_production_listing_lists():
+    target, output = admission_output(load(DISPATCH))
+    output["production_listing_lists_run"] = True
+    report = leg_2_report(target, output)
+    assert (report["status"], report["reason"]) == ("fail", "production_listing_listed_manual_run")
+
+
+def test_leg2_report_carries_the_candidate_refusal():
+    target = FixtureTarget(**load(DISPATCH)["target"])
+    report = leg_2_report(target, {"status": "fail", "reason": "scheduled_policy_unwired"})
+    assert (report["status"], report["reason"]) == ("fail", "scheduled_policy_unwired")
+    assert (report["trigger"], report["original_event"], report["original_cron"]) == (
+        None,
+        None,
+        None,
+    )
+
+
+# --- verify reporting at the CLI ----------------------------------------------------------
+
+
+def write_inputs(tmp_path: Path, *, nightly: dict, fixture: dict, facts: dict) -> dict:
+    paths = {}
+    for name, body in (
+        ("schedule_read", nightly),
+        ("substituted_admission", fixture),
+        ("admission_facts", facts),
+    ):
+        paths[name] = tmp_path / f"{name}.json"
+        paths[name].write_text(json.dumps(body))
+    return {name: str(path) for name, path in paths.items()}
+
+
+def run_verify(tmp_path: Path, candidate: str, legs: dict, case: str = "all", evidence=None):
+    config = tmp_path / "config.json"
+    # The settings case replays its own scripted recording beside the legs.
+    settings = tmp_path / "settings-recording.json"
+    settings.write_text(json.dumps({**synthetic_recording(), "settings": SETTINGS}))
+    config.write_text(
+        json.dumps(
+            {
+                "mode": "scripted",
+                "leg_recordings": legs,
+                "recording": str(settings),
+                "fixture": TARGET,
+            }
+        )
+    )
+    evidence = evidence or tmp_path / "evidence"
+    completed = subprocess.run(
+        [
+            sys.executable,
+            "tools/factory-e2e/proactive_ci.py",
+            "verify",
+            "--case",
+            case,
+            "--config",
+            str(config),
+            "--candidate",
+            candidate,
+            "--evidence-dir",
+            str(evidence),
+        ],
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+        timeout=120,
+        check=False,
+    )
+    observed = json.loads(completed.stdout)
+    assert json.loads((evidence / "verify.json").read_text()) == observed
+    return completed.returncode, observed, evidence
+
+
+def passing_inputs(tmp_path: Path, fixture: Path = DISPATCH) -> dict:
+    recording = load(fixture)
+    _, facts = admission_output(recording)
+    return write_inputs(tmp_path, nightly=load(NIGHTLY), fixture=recording, facts=facts)
+
+
+def test_report_both_legs_pass_and_every_admission_step_is_labelled_substituted(
+    tmp_path, candidate
+):
+    status, observed, evidence = run_verify(tmp_path, candidate, passing_inputs(tmp_path))
+    assert status == 1  # downstream product checks stay pending
+    assert observed["status"] == "pending"
+    legs = observed["legs"]
+    assert set(legs) == {"leg_1_schedule_read", "leg_2_substituted_admission"}
+    assert legs["leg_1_schedule_read"]["status"] == "pass"
+    assert legs["leg_1_schedule_read"]["trigger"] == GENUINE_TRIGGER
+    leg_2 = legs["leg_2_substituted_admission"]
+    assert (leg_2["status"], leg_2["trigger"], leg_2["original_event"]) == (
+        "pass",
+        SUBSTITUTED_TRIGGER,
+        "workflow_dispatch",
+    )
+    assert observed["admission"] == "passed (substituted trigger: event and cron)"
+    rows = {row["case"]: row for row in observed["cases"]}
+    assert list(rows) == list(CASES)
+    assert "admission" not in rows["settings"]
+    assert rows["settings"]["status"] == "pass"
+    for name in ADMISSION_STEPS:
+        assert rows[name]["admission"] == "passed (substituted trigger: event and cron)"
+        assert rows[name]["status"] == "pending"
+        assert rows[name]["reason"] == "downstream_product_check_unavailable"
+    assert "genuine" not in json.dumps(observed["cases"])
+    for stem in ("leg-1-schedule-read", "leg-2-substituted-admission"):
+        written = json.loads((evidence / f"{stem}.json").read_text())
+        assert written["candidate_sha"] == candidate
+        assert (evidence / f"{stem}.recording.json").exists()
+
+
+def test_report_genuine_schedule_run_is_labelled_genuine(tmp_path, candidate):
+    _, observed, _ = run_verify(tmp_path, candidate, passing_inputs(tmp_path, SCHEDULED))
+    assert observed["status"] == "pending"
+    assert observed["legs"]["leg_2_substituted_admission"]["original_event"] == "schedule"
+    for row in observed["cases"]:
+        if row["case"] in ADMISSION_STEPS:
+            assert row["admission"] == "passed (genuine schedule)"
+
+
+def test_report_never_calls_a_substituted_run_genuine(tmp_path, candidate):
+    recording = load(DISPATCH)
+    _, facts = admission_output(recording)
+    # The recorded candidate output claims a genuine trigger; the replayed run decides.
+    facts["substitution"] = {
+        "basis": GENUINE_TRIGGER,
+        "original": {"event": "schedule", "cron": recording["target"]["cron"]},
+    }
+    legs = write_inputs(tmp_path, nightly=load(NIGHTLY), fixture=recording, facts=facts)
+    _, observed, _ = run_verify(tmp_path, candidate, legs)
+    assert observed["legs"]["leg_2_substituted_admission"]["trigger"] == SUBSTITUTED_TRIGGER
+    assert observed["admission"] == "passed (substituted trigger: event and cron)"
+
+
+def _leg_1_manual(inputs):
+    nightly = json.loads(Path(inputs["schedule_read"]).read_text())
+    exchanges(nightly, NIGHTLY_WRAPPER)[0]["json"]["event"] = "workflow_dispatch"
+    Path(inputs["schedule_read"]).write_text(json.dumps(nightly))
+
+
+def _leg_2_closed_issue(inputs):
+    facts = json.loads(Path(inputs["admission_facts"]).read_text())
+    target = FixtureTarget(**load(DISPATCH)["target"])
+    _closed_issue(facts, target)
+    Path(inputs["admission_facts"]).write_text(json.dumps(facts))
+
+
+@pytest.mark.parametrize(
+    "edit, leg, reason",
+    [
+        (_leg_1_manual, "leg_1_schedule_read", "wrapper_not_scheduled"),
+        (_leg_2_closed_issue, "leg_2_substituted_admission", "tracking_issue_not_open"),
+    ],
+    ids=["leg-1-not-scheduled", "leg-2-issue-closed"],
+)
+def test_report_a_failing_leg_fails_every_admission_step(tmp_path, candidate, edit, leg, reason):
+    inputs = passing_inputs(tmp_path)
+    edit(inputs)
+    status, observed, _ = run_verify(tmp_path, candidate, inputs)
+    assert status == 1
+    assert observed["status"] == "fail"
+    assert observed["legs"][leg]["status"] == "fail"
+    assert observed["legs"][leg]["reason"] == reason
+    assert observed["admission"] == "failed"
+    rows = {row["case"]: row for row in observed["cases"]}
+    assert rows["settings"]["status"] == "pass"
+    assert "admission" not in rows["settings"]
+    for name in ADMISSION_STEPS:
+        assert rows[name]["status"] == "fail"
+        assert rows[name]["admission"] == "failed"
+        assert rows[name]["failed_legs"] == [leg]
+
+
+def test_report_single_leg_case_reads_the_other_leg_for_the_same_candidate(tmp_path, candidate):
+    inputs = passing_inputs(tmp_path)
+    _, alone, evidence = run_verify(tmp_path, candidate, inputs, case="schedule-read")
+    assert alone["legs"]["leg_1_schedule_read"]["status"] == "pass"
+    assert alone["legs"]["leg_2_substituted_admission"]["reason"] == "leg_evidence_missing"
+    assert alone["admission"] == "failed"
+
+    _, paired, _ = run_verify(
+        tmp_path, candidate, inputs, case="substituted-admission", evidence=evidence
+    )
+    assert paired["admission"] == "passed (substituted trigger: event and cron)"
+    # A leg case reports the steps that depend on admission, not settings.
+    assert [row["case"] for row in paired["cases"]] == list(ADMISSION_STEPS)
+
+    leg_1 = evidence / "leg-1-schedule-read.json"
+    leg_1.write_text(json.dumps({**json.loads(leg_1.read_text()), "candidate_sha": "0" * 40}))
+    _, stale, _ = run_verify(
+        tmp_path, candidate, inputs, case="substituted-admission", evidence=evidence
+    )
+    assert stale["legs"]["leg_1_schedule_read"]["reason"] == "leg_evidence_other_candidate"
+    assert stale["admission"] == "failed"
+
+
+# --- write scope --------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("method", ["POST", "PATCH", "PUT", "DELETE"])
+def test_write_scope_read_only_transport_refuses_before_the_inner_transport(method):
+    reached: list[str] = []
+
+    def handler(request):
+        reached.append(request.method)
+        return httpx.Response(200, json={"number": 1, "state": "open", "title": "t"})
+
+    async def attempt():
+        recorder = RecordingTransport(
+            httpx.MockTransport(handler), read_only=True, repository="acme-corp/acme-fixture"
+        )
+        async with httpx.AsyncClient(transport=recorder) as client:
+            base = "https://api.github.com/repos/acme-corp/acme-fixture"
+            # A read goes through and is recorded at the repository-relative URL.
+            await client.get(base + "/issues/1")
+            with pytest.raises(Unverified, match="^read_only_write_refused$"):
+                await client.request(method, base + "/issues/1", json={"state": "closed"})
+        return recorder.exchanges
+
+    recorded = asyncio.run(attempt())
+    assert reached == ["GET"]
+    assert [(e["method"], e["url"]) for e in recorded] == [("GET", "/issues/1")]
+    assert recorded[0]["json"]["state"] == "open"
+
+
+@pytest.mark.parametrize(
+    "manifest",
+    [
+        {"repository": "acme-corp/other-fixture", "repository_id": 701, "created": True},
+        {"repository": "acme-corp/acme-fixture", "repository_id": 702, "created": True},
+        {"repository": "acme-corp/acme-fixture", "repository_id": 701, "created": False},
+    ],
+    ids=["other-repository", "other-id", "not-created"],
+)
+def test_write_scope_leg_2_refuses_a_fixture_the_manifest_does_not_own(
+    tmp_path, monkeypatch, manifest
+):
+    def untouched(*_args, **_kwargs):
+        raise AssertionError("no GitHub or cluster call may happen before ownership is proved")
+
+    monkeypatch.setattr(proactive_ci_live, "_admin", untouched)
+    monkeypatch.setattr(proactive_ci_live, "_candidate", untouched)
+    path = tmp_path / "manifest.json"
+    path.write_text(json.dumps(manifest))
+    fixture = load(DISPATCH)["target"]
+    config = {"fixture": fixture, "fixture_cleanup_manifest": str(path)}
+    with pytest.raises(Unverified, match="^fixture_ownership_unverified$"):
+        proactive_ci_live.live_substituted_admission(
+            config, FixtureTarget(**fixture), "a" * 40, tmp_path
+        )
+
+
+# --- trimming and anonymization -----------------------------------------------------------
+
+
+def _tracked_jobs() -> set[str]:
+    from curie_api.forges.github.scheduled_runs import WRAPPER_DISPATCH_JOB, WRAPPER_VERIFY_JOB
+
+    return {WRAPPER_DISPATCH_JOB, WRAPPER_VERIFY_JOB, "UI (lint + vitest + build + Playwright)"}
+
+
+def _raw_with_people(recording: dict) -> dict:
+    raw = copy.deepcopy(recording)
+    wrapper = exchanges(raw, "/actions/runs/47345520901")[0]["json"]
+    wrapper["actor"] = {"login": "octo-person", "type": "User"}
+    wrapper["triggering_actor"] = {"login": "octo-trigger", "type": "User"}
+    wrapper["display_title"] = "Nightly"
+    return raw
+
+
+def test_leg2_trim_drops_human_actors_and_keeps_the_bot():
+    trimmed = trim_recording(_raw_with_people(load(DISPATCH)), jobs=_tracked_jobs(), anonymize={})
+    wrapper = exchanges(trimmed, "/actions/runs/47345520901")[0]["json"]
+    assert "actor" not in wrapper
+    assert "triggering_actor" not in wrapper
+    assert "display_title" not in wrapper
+    child = exchanges(trimmed, DISPATCH_CHILD)[0]["json"]
+    assert child["actor"] == {"login": "github-actions[bot]", "type": "Bot"}
+    serialized = json.dumps(trimmed).casefold()
+    assert "octo-person" not in serialized and "octo-trigger" not in serialized
+
+
+def test_leg2_trim_refuses_when_a_human_login_survives():
+    raw = _raw_with_people(load(DISPATCH))
+    exchanges(raw, DISPATCH_ANNOTATIONS)[0]["json"][1]["message"] += " (reported by Octo-Trigger)"
+    with pytest.raises(Unverified, match="^recording_human_login_retained$"):
+        trim_recording(raw, jobs=_tracked_jobs(), anonymize={})
+
+
+def test_leg2_trim_anonymizes_repository_path_owner_and_id():
+    trimmed = trim_recording(
+        load(DISPATCH),
+        jobs=_tracked_jobs(),
+        anonymize={
+            "acme-corp/acme-fixture": "zeta-org/zeta-fixture",
+            "acme-corp": "zeta-org",
+            "701": "702",
+        },
+    )
+    serialized = json.dumps(trimmed)
+    assert "acme-corp" not in serialized
+    assert "zeta-org/zeta-fixture" in serialized
+    assert exchanges(trimmed, DISPATCH_CHILD)[0]["json"]["repository"] == {"id": 702}
+    # Identifiers that merely contain the id are untouched.
+    assert exchanges(trimmed, DISPATCH_CHILD)[0]["json"]["id"] == 47345566295
+
+
+def test_leg2_trim_redacts_signed_log_queries():
+    raw = copy.deepcopy(load(DISPATCH))
+    for exchange in raw["exchanges"]:
+        location = (exchange.get("headers") or {}).get("location")
+        if location:
+            exchange["headers"]["location"] = location.split("?")[0] + "?sig=s3cr3t&se=1"
+        if exchange["url"].startswith("https://"):
+            exchange["url"] = exchange["url"].split("?")[0] + "?sig=s3cr3t&se=1"
+    trimmed = trim_recording(raw, jobs=_tracked_jobs(), anonymize={})
+    assert "s3cr3t" not in json.dumps(trimmed)
+    assert trimmed["exchanges"] == load(DISPATCH)["exchanges"]
+
+
+def test_leg1_trim_keeps_public_identities_and_drops_human_logins():
+    raw = copy.deepcopy(load(NIGHTLY))
+    for exchange in exchanges(raw, NIGHTLY_WRAPPER):
+        exchange["json"]["actor"] = {"login": "octo-scheduler", "type": "User"}
+        exchange["json"]["triggering_actor"] = {"login": "octo-scheduler", "type": "User"}
+    trimmed = trim_recording(raw, jobs=_tracked_jobs(), anonymize={})
+    serialized = json.dumps(trimmed)
+    assert "octo-scheduler" not in serialized
+    # The real nightly keeps its public identities.
+    assert trimmed["repository"]["path"] == "curie-eng/curie"
+    assert exchanges(trimmed, NIGHTLY_WRAPPER)[0]["json"]["repository"] == {"id": 1290031396}
+    assert trimmed["exchanges"] == load(NIGHTLY)["exchanges"]
+
+
+def _line(text: str) -> str:
+    return f"{STAMP} {text}"
+
+
+def test_leg1_trim_log_keeps_the_env_echo_identical():
+    from curie_api.forges.github.scheduled_runs import env_echo
+
+    raw = "\n".join(
+        [
+            "﻿" + _line("##[group]Runner Image Provisioner"),
+            _line("Image: ubuntu-24.04"),
+            _line("##[endgroup]"),
+            _line("##[group]Run set -euo pipefail"),
+            _line(f"{ESC}set -euo pipefail\x1b[0m"),
+            _line(f"{ESC}echo second script line\x1b[0m"),
+            _line("shell: /usr/bin/bash -e {0}"),
+            _line("env:"),
+            _line("  GH_TOKEN: ***"),
+            _line("  SCHEDULE: 15 12 * * *"),
+            _line("  TARGET_REF: main"),
+            _line("  NIGHTLY: true"),
+            _line("##[endgroup]"),
+            _line("output between groups"),
+            _line("##[group]Run echo no env"),
+            _line(f"{ESC}echo no env\x1b[0m"),
+            _line("shell: /usr/bin/bash -e {0}"),
+            _line("##[endgroup]"),
+            _line("##[group]Run echo conflicting"),
+            _line("env:"),
+            _line("  NIGHTLY: false"),
+            _line("##[endgroup]"),
+            _line("##[group]Run echo unterminated"),
+            _line("env:"),
+            _line("  TARGET_REF: next"),
+            "",
+        ]
+    )
+    trimmed = trim_log(raw)
+    assert env_echo(trimmed) == env_echo(raw)
+    assert env_echo(raw)["NIGHTLY"] is None  # the conflicting group survives the trim
+    assert env_echo(raw)["TARGET_REF"] == "main"
+    assert trimmed.startswith("﻿")
+    for dropped in ("Runner Image", "second script line", "output between", "echo no env", "next"):
+        assert dropped not in trimmed
+    assert trim_log(trimmed) == trimmed
+    for path in (NIGHTLY, DISPATCH, SCHEDULED):
+        for exchange in load(path)["exchanges"]:
+            if "text" in exchange:
+                assert trim_log(exchange["text"]) == exchange["text"]
+                assert env_echo(trim_log(exchange["text"])) == env_echo(exchange["text"])
+
+
+def test_leg2_trim_fidelity_refuses_a_recording_that_replays_differently():
+    from curie_api.forges import types
+
+    recording = load(DISPATCH)
+    target, record = asyncio.run(_record(recording))
+    repository = types.RepositoryRef(
+        types.GITHUB, "github.com", str(target.repository_id), target.repository
+    )
+    source = scheduled_source(target, repository)
+    asyncio.run(assert_faithful(source, repository, record["original"], recording))
+    edited = copy.deepcopy(recording)
+    for job in exchanges(edited, DISPATCH_CHILD_JOBS)[0]["json"]["jobs"]:
+        if job["name"] == target.job:
+            job["conclusion"] = "success"
+    with pytest.raises(Unverified, match="^recording_not_faithful$"):
+        asyncio.run(assert_faithful(source, repository, record["original"], edited))
+
+
+# --- the fixture artifact -----------------------------------------------------------------
+
+
+def test_leg2_scheduled_marker_matches_intake():
+    import uuid
+
+    from curie_api.factory_scheduled_intake import MARKER_PREFIX, marker
+
+    assert proactive_ci_live._SCHEDULED_MARKER == f"<!-- {MARKER_PREFIX}:"
+    assert marker(uuid.uuid4()).startswith(proactive_ci_live._SCHEDULED_MARKER)
+
+
+class _FixtureIssues:
+    """`Candidate.github` over a fixture holding: issue 40 open with the
+    scheduled marker, 41 already closed with it, 77 open without it, and pull
+    request 50 carrying it."""
+
+    def __init__(self, repository: str) -> None:
+        self.repo = f"/repos/{repository}"
+        marked = "Scheduled CI regression\n\n" + proactive_ci_live._SCHEDULED_MARKER + "x -->"
+        self.issues = {
+            40: {"number": 40, "state": "open", "body": marked},
+            41: {"number": 41, "state": "closed", "body": marked},
+            77: {"number": 77, "state": "open", "body": "an unrelated issue"},
+        }
+        self.listing = [
+            self.issues[40],
+            self.issues[77],
+            {"number": 50, "state": "open", "body": marked, "pull_request": {}},
+        ]
+        self.calls: list[tuple[str, str, object]] = []
+
+    def github(self, method, path, *, token, body=None):
+        assert token == "app-token"
+        assert path.startswith(self.repo + "/issues")
+        self.calls.append((method, path, body))
+        if method == "GET" and path.startswith(self.repo + "/issues?"):
+            return 200, [dict(issue) for issue in self.listing]
+        number = int(path[len(self.repo + "/issues/") :].split("/")[0])
+        if method == "GET":
+            return 200, dict(self.issues[number])
+        if method == "POST" and path.endswith("/comments"):
+            return 201, {"id": 9000 + number}
+        if method == "PATCH":
+            self.issues[number]["state"] = body["state"]
+            return 200, dict(self.issues[number])
+        raise AssertionError((method, path))
+
+
+@pytest.mark.parametrize("recording", [DISPATCH, SCHEDULED], ids=["substituted", "genuine"])
+def test_write_scope_leg2_labels_each_tracking_issue_before_closing_it(monkeypatch, recording):
+    from proactive_ci_legs import leg_2_trigger_fields
+
+    target, output = admission_output(load(recording))
+    trigger = leg_2_trigger_fields(target, output)
+    monkeypatch.setattr(proactive_ci_live, "_app_token", lambda _candidate, _target: "app-token")
+    fixture = _FixtureIssues(target.repository)
+    outcome: dict = {}
+    closed = proactive_ci_live._close_tracking_issues(
+        fixture, target, "2026-12-04T13:00:00Z", [41, 77], trigger, outcome
+    )
+    assert closed == {"closed_issues": [40, 41]}
+    assert outcome["tracking_issue_comments"] == [{"issue": 40, "comment_id": 9040}]
+    writes = [(method, path) for method, path, _ in fixture.calls if method != "GET"]
+    repo = fixture.repo
+    # One comment, then the close, on the marked open issue only.
+    assert writes == [("POST", f"{repo}/issues/40/comments"), ("PATCH", f"{repo}/issues/40")]
+    text = next(body["body"] for method, _, body in fixture.calls if method == "POST")
+    assert str(target.wrapper_run_id) in text
+    if recording == DISPATCH:
+        assert f'"{SUBSTITUTED_TRIGGER}"' in text
+        assert "original event `workflow_dispatch`, original cron `none`" in text
+        assert "not a production schedule admission" in text
+        assert GENUINE_TRIGGER not in text
+    else:
+        assert f'"{GENUINE_TRIGGER}"' in text
+        assert f"original event `schedule`, original cron `{target.cron}`" in text
+        assert "substituted" not in text

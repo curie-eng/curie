@@ -1,7 +1,7 @@
 """Drive one fixture wrapper run through the candidate's scheduled intake (leg 2).
 
-GitHub never sends a ``schedule`` event to the dedicated fixture, and the
-production poller lists only schedule-event runs, so a manual
+GitHub rarely runs the dedicated fixture's schedule and cannot be relied on to,
+and the production poller lists only schedule-event runs, so a manual
 (``workflow_dispatch``) fixture run can reach admission only with its trigger
 substituted. `substitute_trigger` is the one place that happens: it changes
 exactly the observed event and fired cron, and records both values it replaced.
