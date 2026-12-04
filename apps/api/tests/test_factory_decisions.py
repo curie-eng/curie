@@ -11,6 +11,7 @@ engine; outcomes are read back from the tables.
 from __future__ import annotations
 
 import asyncio
+import concurrent.futures
 import dataclasses
 import sys
 import time
@@ -27,6 +28,7 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import factory_run_support as tr
+import personal_enrollment_support as enrollment
 from curie_api import factory_decisions as fd
 from curie_api import workitem_dispatch
 from curie_api.config import get_settings
@@ -51,6 +53,7 @@ from curie_api.factory_autonomy_store import (
     compare_and_set_in,
     enroll_workflow_in,
 )
+from curie_api.factory_scope import classify
 from curie_api.forges.errors import Unavailable
 from curie_api.forges.github.tracker import GitHubTracker
 from curie_api.forges.memory import InMemoryTracker
@@ -58,6 +61,7 @@ from curie_api.forges.registry import forges_registry
 from curie_api.forges.types import Actor, RepositoryRef, TrackerIssueRef
 from curie_api.workitem_dispatch import DispatchConflict
 from curie_api.workitems import lifecycle
+from curie_internal.factory_scope import BoundaryCatalog, load_catalog
 from forge_fakes.github import REPO, REPO_ID, factory_env, github_repository_binding
 from forge_fakes.github_comments import _rows
 from sqlalchemy import text
@@ -434,6 +438,7 @@ def test_policy_stop_above_the_level_records_exactly_one_outstanding_decision(
         "github_comment_id": None,
         "github_comment_state": "pending",
         "github_body_sha256": None,
+        "github_attempted_at": None,
     }
     assert view.reference == f"D-{view.id.hex[:8]}v1"
     assert view.offered == ("once", "always")
@@ -550,15 +555,14 @@ def test_the_cover_rule_binds_base_paths_category_and_level(
     lower = dataclasses.replace(SHARED, required_level=AutonomyLevel.TRUSTED)
     other_category = dataclasses.replace(STRUCTURE, required_level=AutonomyLevel.AUTONOMOUS)
     cases = [
-        (BASE, PATCH, None, True),
-        (BASE, _diff("services/api/handler.py"), None, True),  # a subset
-        (BASE, _diff("services/api/handler.py"), SHARED, True),
+        (BASE, PATCH, SHARED, True),
+        (BASE, _diff("services/api/handler.py"), SHARED, True),  # a subset
         (BASE, PATCH, lower, True),  # a lower known level
-        (BASE, _diff("services/api/handler.py", "services/web/app.py"), None, False),
-        (OTHER_BASE, PATCH, None, False),
+        (BASE, _diff("services/api/handler.py", "services/web/app.py"), SHARED, False),
+        (OTHER_BASE, PATCH, SHARED, False),
         (BASE, PATCH, other_category, False),
         (BASE, PATCH, UNKNOWN, False),  # unknown never borrows a known approval
-        (BASE, UNPARSEABLE, None, False),
+        (BASE, UNPARSEABLE, SHARED, False),
     ]
 
     async def go() -> list[bool]:
@@ -593,7 +597,9 @@ def test_an_unparseable_patch_is_covered_only_by_identical_bytes(
     async def go() -> list[bool]:
         async with case.sessions() as session:
             return [
-                await fd.authorized_by_decision(session, case.job.work_item_id, BASE, patch)
+                await fd.authorized_by_decision(
+                    session, case.job.work_item_id, BASE, patch, classification=UNKNOWN
+                )
                 for patch in (UNPARSEABLE, UNPARSEABLE + b"x", _diff("a/b.py"))
             ]
 
@@ -627,10 +633,11 @@ def test_an_unknown_level_approval_covers_only_its_own_patch(
                     session, case.job.work_item_id, BASE, patch, classification=scope
                 )
                 for patch in (first, second)
-                for scope in (None, UNKNOWN)
+                for scope in (UNKNOWN, SHARED)
             ]
 
-    assert case.call(go) == [True, True, False, False]
+    # A known classification never borrows an unknown-level approval.
+    assert case.call(go) == [True, False, False, False]
     continuation = fd.continuation_request_id(view.id)
     assert isinstance(_propose(case, UNKNOWN, first, request_id=continuation), fd.Proceed)
     asked = _propose(case, UNKNOWN, second, request_id=continuation)
@@ -1200,6 +1207,215 @@ def test_cancellation_ends_the_outstanding_decision_and_keeps_resolved_ones(
     readmitted = _pending(case, SHARED, patch=wider, request_id=uuid.uuid4())
     assert readmitted.id not in {answered.id, open_view.id}
     assert readmitted.question_version == 1
+
+
+def test_a_symlink_replacing_an_approved_file_is_not_authorized(
+    factory_db: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Paths alone never authorize: the same path replaced by a symlink
+    classifies unknown, so an "allow once" of the regular edit does not
+    cover it, and the cover rule cannot be asked without a classification."""
+
+    files = {
+        "AGENTS.md": (
+            "# Agent instructions\n\n## Directory map\n\n"
+            "| Path | Language | Scoped rules |\n|---|---|---|\n"
+            "| `services/api` | Python | [`services/api/CLAUDE.md`](services/api/CLAUDE.md) |\n"
+            "\n## Parallel work\n"
+        ),
+        "docs/interfaces.md": "| Contract | [Contract](interfaces/contract/INTERFACE.md) |\n",
+        "docs/interfaces/contract/INTERFACE.md": "The contract is `services/api/contract.py`.\n",
+        "docs/parity-seams.md": "[vector: `tests/vectors/contract.json`]\n",
+        "tests/vectors/contract.json": "{}",
+    }
+
+    async def read(path: str) -> str | None:
+        return files.get(path)
+
+    catalog = asyncio.run(load_catalog(read))
+    assert isinstance(catalog, BoundaryCatalog), catalog
+    regular = _diff("services/api/contract.py")
+    # The file's type changes to a symlink at the same path (git's mode lines).
+    symlink = (
+        b"diff --git a/services/api/contract.py b/services/api/contract.py\n"
+        b"old mode 100644\n"
+        b"new mode 120000\n"
+        b"index 1111111..2222222\n"
+        b"--- a/services/api/contract.py\n"
+        b"+++ b/services/api/contract.py\n"
+        b"@@ -1 +1 @@\n"
+        b"-old\n"
+        b"+../../../etc/passwd\n"
+        b"\\ No newline at end of file\n"
+    )
+    approved, replaced = classify(catalog, regular), classify(catalog, symlink)
+    assert (approved.category, approved.required_level) == (
+        "shared_contract",
+        AutonomyLevel.AUTONOMOUS,
+    )
+    assert (replaced.category, replaced.required_level) == ("unknown", "unknown")
+    assert fd._paths(symlink) == fd._paths(regular)
+
+    case = _case()
+    view = _pending(case, approved, patch=regular)
+    assert isinstance(_apply(case, _decision(view, "once")).result, AllowedOnce)
+
+    async def go() -> tuple[bool, bool]:
+        async with case.sessions() as session:
+            return (
+                await fd.authorized_by_decision(
+                    session, case.job.work_item_id, BASE, regular, classification=approved
+                ),
+                await fd.authorized_by_decision(
+                    session, case.job.work_item_id, BASE, symlink, classification=replaced
+                ),
+            )
+
+    assert case.call(go) == (True, False)
+
+    async def unclassified() -> object:
+        async with case.sessions() as session:
+            return await fd.authorized_by_decision(  # type: ignore[call-arg]
+                session, case.job.work_item_id, BASE, symlink
+            )
+
+    with pytest.raises(TypeError, match="classification"):
+        case.call(unclassified)
+    continuation = fd.continuation_request_id(view.id)
+    asked = _propose(case, replaced, symlink, request_id=continuation)
+    assert isinstance(asked, fd.DecisionPending) and asked.view.id != view.id
+
+
+def test_a_duplicate_answer_that_reads_the_receipt_after_the_winner_commits_replays_it(
+    factory_db: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A redelivered answer racing the first: the first commits between the
+    duplicate's reads. The duplicate replays the recorded result against the
+    decision as resolved, and writes nothing."""
+
+    case = _case()
+    view = _pending(case, SHARED)
+    decision = _decision(view, "once")
+    original = fd._receipt
+    raced: list[fd.ApplyOutcome] = []
+    started: list[bool] = []
+
+    async def receipt(session: AsyncSession, answer: Decision) -> Any:
+        if not started:
+            started.append(True)
+            # The winning apply runs to its commit on its own connection.
+            raced.append(await fd.apply_decision(case.sessions, answer, governed=case.governed))
+        return await original(session, answer)
+
+    monkeypatch.setattr(fd, "_receipt", receipt)
+    duplicate = _apply(case, decision)
+    monkeypatch.setattr(fd, "_receipt", original)
+
+    assert raced and raced[0].result == AllowedOnce(decision=decision)
+    after_winner = _snapshot(case)
+    assert duplicate.result == raced[0].result
+    assert duplicate.view is not None and duplicate.view.state == "allowed_once"
+    assert _snapshot(case) == after_winner
+    assert len(_receipts(view)) == 1
+    assert [r["id"] for r in _requests(case)] == [
+        case.job.request_id,
+        fd.continuation_request_id(view.id),
+    ]
+
+
+def test_the_policy_stop_waits_for_a_holder_of_the_asking_request_row(
+    factory_db: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Publication creation locks the request row before its decision fence.
+    A stop on the same request waits for that lock before it records the
+    decision, so a publication either sees the decision or ends first."""
+
+    case = _case()
+    pool = concurrent.futures.ThreadPoolExecutor(max_workers=1)
+    try:
+        with enrollment.row_locked(
+            "SELECT id FROM curie.execution_requests WHERE id = :id FOR UPDATE",
+            {"id": case.job.request_id},
+        ):
+            stopping = pool.submit(_propose, case, SHARED)
+            deadline = time.monotonic() + 30.0
+            while time.monotonic() < deadline and not stopping.done():
+                (row,) = _rows(
+                    "SELECT count(*) AS waiting FROM pg_stat_activity "
+                    "WHERE datname = current_database() AND wait_event_type = 'Lock'"
+                )
+                if row["waiting"] >= 1:
+                    break
+                time.sleep(0)  # each pass is a database round trip
+            assert not stopping.done(), "the stop did not wait on the request row"
+            assert row["waiting"] >= 1, "the stop never waited on the held request row"
+            assert _decisions(case) == []
+        proposed = stopping.result(timeout=60)
+    finally:
+        pool.shutdown(wait=True)
+    assert isinstance(proposed, fd.DecisionPending)
+    assert [row["id"] for row in _decisions(case)] == [proposed.view.id]
+
+
+@pytest.mark.parametrize("path", ["readmit", "pending_readmit"])
+def test_readmission_drops_a_decision_an_older_replicas_cancellation_kept(
+    factory_db: None, monkeypatch: pytest.MonkeyPatch, path: str
+) -> None:
+    """An older API replica's cancellation does not delete the outstanding
+    decision. The readmission that clears the cancellation does, so its first
+    scope check asks afresh instead of reviving the cancelled question."""
+
+    case = _case()
+    kept = _pending(case, SHARED)
+    readmitted_id = uuid.uuid4()
+    # The run ended, then the older replica cancelled and kept the decision.
+    tr._exec(
+        "UPDATE curie.execution_requests SET status = 'completed', terminal_cause = 'completed', "
+        "terminal_at = clock_timestamp(), version = version + 1 WHERE id = :id",
+        {"id": case.job.request_id},
+    )
+    tr._exec(
+        "UPDATE curie.work_items SET cancelled_at = clock_timestamp(), version = version + 1 "
+        "WHERE id = :id",
+        {"id": case.job.work_item_id},
+    )
+    if path == "pending_readmit":
+        tr._exec(
+            "UPDATE curie.work_items SET readmit_request_id = :request, "
+            "readmit_requester = 'U0REQUEST1', readmit_objective = 'Repair the admitted item' "
+            "WHERE id = :id",
+            {"id": case.job.work_item_id, "request": readmitted_id},
+        )
+    assert [row["state"] for row in _decisions(case)] == ["outstanding"]
+
+    async def readmit() -> Any:
+        async with case.sessions() as session:
+            wait = datetime.now(UTC) + timedelta(hours=1)
+            if path == "readmit":
+                result = await lifecycle.readmit(
+                    session,
+                    work_item_id=case.job.work_item_id,
+                    request_id=readmitted_id,
+                    wait_deadline=wait,
+                    objective="Repair the admitted item",
+                    requester="U0REQUEST1",
+                    trigger_label=None,
+                )
+            else:
+                result = await lifecycle.admit_pending_readmit(
+                    session, work_item_id=case.job.work_item_id, wait_deadline=wait
+                )
+            await session.commit()
+            return result
+
+    assert isinstance(case.call(readmit), lifecycle.WorkItemOutcome)
+    assert _decisions(case) == []
+    assert readmitted_id in [row["id"] for row in _requests(case)]
+    asked = _pending(case, SHARED, request_id=readmitted_id)
+    assert asked.id != kept.id and asked.question_version == 1
+    assert [(row["id"], row["asking_request_id"]) for row in _decisions(case)] == [
+        (asked.id, readmitted_id)
+    ]
 
 
 # Authority ------------------------------------------------------------------------

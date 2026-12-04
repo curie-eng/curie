@@ -2519,6 +2519,7 @@ class FactoryWorkItemDecision(Base):
     parsed). ``question_version`` moves when the offer is refreshed. The
     outcome columns are set together, once, by the one apply operation. The
     evidence is never rendered on a public or restricted surface.
+    ``github_attempted_at`` is when its GitHub comment delivery last deferred.
     """
 
     __tablename__ = "factory_work_item_decisions"
@@ -2634,6 +2635,9 @@ class FactoryWorkItemDecision(Base):
     github_comment_id: Mapped[str | None] = mapped_column(Text, default=None)
     github_comment_state: Mapped[str] = mapped_column(Text, default="pending")
     github_body_sha256: Mapped[str | None] = mapped_column(Text, default=None)
+    github_attempted_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), default=None
+    )
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
 

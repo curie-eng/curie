@@ -12,6 +12,8 @@ never writes the new Slack post kinds.
    paths could be established), the question version, the state and the
    outcome columns, which are set together once. At most one decision per
    work item is outstanding, and a request asks at most one.
+   ``github_attempted_at`` is when its GitHub comment delivery last deferred,
+   so delivery that keeps failing waits its turn behind the rest.
 2. ``factory_work_item_decision_receipts``: one receipt per (decision,
    surface, source) answer that reached a final result, so a redelivered
    reply returns its recorded result.
@@ -91,6 +93,7 @@ def upgrade() -> None:
             github_comment_id text,
             github_comment_state text NOT NULL DEFAULT 'pending',
             github_body_sha256 text,
+            github_attempted_at timestamptz,
             created_at timestamptz NOT NULL DEFAULT now(),
             updated_at timestamptz NOT NULL DEFAULT now(),
             CONSTRAINT factory_work_item_decisions_asking_request_key

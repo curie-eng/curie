@@ -662,6 +662,143 @@ def test_a_resolution_during_the_post_leaves_the_comment_owed(site: Site) -> Non
     assert _publish(site, view) == "current"
 
 
+def test_a_reused_repository_name_gets_no_decision_comment(
+    site: Site, caplog: pytest.LogCaptureFixture
+) -> None:
+    """The stored path is posted to only while it still names the bound
+    repository. A repository renamed away and its old name reused by another
+    one receives nothing; the decision stays owed. Once the name answers the
+    bound id again, the comment is delivered (as every posted case above)."""
+
+    job = _scheduled(site, 7007)
+    view = _propose(site, job, SHARED)
+    bound = site.handle
+    reads: list[str] = []
+
+    async def reused(request: httpx.Request) -> httpx.Response:
+        # https://docs.github.com/en/rest/repos/repos#get-a-repository
+        if request.method == "GET" and request.url.path == f"/repos/{REPO}":
+            reads.append(request.url.path)
+            return httpx.Response(200, json={"id": REPO_ID + 1, "full_name": REPO})
+        return await bound(request)
+
+    site.handle = reused
+    with caplog.at_level(logging.INFO, logger=fdg.__name__):
+        assert _publish(site, view) == "deferred"
+    assert reads == [f"/repos/{REPO}"]
+    assert site.github.on_issue(job.number) == []
+    row = _decision(view)
+    assert (row["github_comment_state"], row["github_comment_id"]) == ("pending", None)
+    assert row["github_attempted_at"] is not None
+    assert any(
+        str(view.id) in record.getMessage() and "repository_not_bound" in record.getMessage()
+        for record in caplog.records
+    )
+
+    site.handle = bound
+    assert _publish(site, view) == "posted"
+    (posted,) = _decision_comments(site, job, view)
+    assert _decision(view)["github_comment_id"] == str(posted["id"])
+
+
+def _deliver_owed(site: Site) -> int:
+    async def go() -> int:
+        return await fdg.deliver_owed_decisions(site.sessions, get_settings(), site.http)
+
+    return int(site.call(go))
+
+
+def _creates_by_issue(site: Site, failing: set[int]) -> dict[int, int]:
+    """Answer every comment create on an issue in ``failing`` with a 502 and
+    count the creates per issue number."""
+
+    inner = site.handle
+    creates: dict[int, int] = {}
+
+    async def counted(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        prefix = f"/repos/{REPO}/issues/"
+        if request.method == "POST" and path.startswith(prefix) and path.endswith("/comments"):
+            number = int(path[len(prefix) :].split("/")[0])
+            creates[number] = creates.get(number, 0) + 1
+            if number in failing:
+                return httpx.Response(502, json={"message": "Server Error"})
+        return await inner(request)
+
+    site.handle = counted
+    return creates
+
+
+def test_decisions_that_keep_failing_do_not_starve_a_later_one(site: Site) -> None:
+    """The reconciler's tick takes 50 owed decisions. Fifty that always defer
+    are not retried inside the retry interval, so the 51st is delivered on the
+    next tick instead of waiting behind them forever."""
+
+    numbers = list(range(7100, 7151))
+    jobs = [_scheduled(site, number) for number in numbers]
+
+    async def propose_all() -> list[fd.DecisionView]:
+        effective = await PostgresPolicySettings(site.sessions).resolve(
+            site.agent_id, site.workflow
+        )
+        views = []
+        for job in jobs:
+            async with site.sessions.begin() as session:
+                proposed = await fd.propose_scope(
+                    session,
+                    request_id=job.request_id,
+                    item=site.governed.items[job.work_item_id],
+                    classification=SHARED,
+                    effective=effective,
+                    patch=PATCH,
+                    base_sha=BASE,
+                )
+            assert isinstance(proposed, fd.DecisionPending), proposed
+            views.append(proposed.view)
+        return views
+
+    views = site.call(propose_all)
+    failing = set(numbers[:50])
+    creates = _creates_by_issue(site, failing)
+
+    assert _deliver_owed(site) == 0
+    assert creates == dict.fromkeys(numbers[:50], 1)
+    assert _deliver_owed(site) == 1
+    assert creates == {**dict.fromkeys(numbers[:50], 1), numbers[50]: 1}
+    assert len(_decision_comments(site, jobs[50], views[50])) == 1
+    assert _decision(views[50])["github_comment_state"] == "posted"
+    assert all(_decision(view)["github_comment_state"] == "pending" for view in views[:50])
+
+
+def test_a_deferred_decision_is_retried_only_after_the_retry_interval(site: Site) -> None:
+    job = _scheduled(site, 7008)
+    view = _propose(site, job, SHARED)
+    bound = site.handle
+    creates = _creates_by_issue(site, {job.number})
+
+    assert _deliver_owed(site) == 0
+    assert creates == {job.number: 1}
+    attempted = _decision(view)["github_attempted_at"]
+    assert attempted is not None
+
+    # Inside the interval the tick does not try it again.
+    assert _deliver_owed(site) == 0
+    assert creates == {job.number: 1}
+
+    # Past the interval it does; GitHub now takes the comment.
+    tr._exec(
+        "UPDATE curie.factory_work_item_decisions "
+        "SET github_attempted_at = github_attempted_at - make_interval(secs => :back) "
+        "WHERE id = :id",
+        {"id": view.id, "back": fd.GITHUB_RETRY_INTERVAL.total_seconds() + 1},
+    )
+    site.handle = bound
+    assert _deliver_owed(site) == 1
+    (posted,) = _decision_comments(site, job, view)
+    row = _decision(view)
+    assert (row["github_comment_state"], row["github_comment_id"]) == ("posted", str(posted["id"]))
+
+
 # Replies: applied --------------------------------------------------------------------
 
 

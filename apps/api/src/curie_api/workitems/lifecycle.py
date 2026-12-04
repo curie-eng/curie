@@ -2818,8 +2818,10 @@ async def readmit(
     if work_item.cancelled_at is not None:
         # A cancellation deletes the question row, but one an older API
         # replica took during a rolling upgrade kept it; the relabel must not
-        # inherit the cancelled round (#5785).
+        # inherit the cancelled round (#5785). The same holds for its
+        # outstanding work-item decision (ADR 0299): the readmission asks afresh.
         await factory_questions.delete_for_cancellation(session, work_item_id)
+        await factory_decisions.delete_for_cancellation(session, work_item_id)
     now = await database_now(session)
     moving = await session.scalar(
         select(FactoryBaseTransition)
@@ -2977,8 +2979,10 @@ async def admit_pending_readmit(
         await session.commit()
         return None
     if work_item.cancelled_at is not None:
-        # As in readmit: drop a round an older replica's cancellation kept.
+        # As in readmit: drop a round, and an outstanding decision, an older
+        # replica's cancellation kept.
         await factory_questions.delete_for_cancellation(session, work_item_id)
+        await factory_decisions.delete_for_cancellation(session, work_item_id)
     moving = await session.scalar(
         select(FactoryBaseTransition.id)
         .where(
