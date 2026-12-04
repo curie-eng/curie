@@ -28,6 +28,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, urlsplit
 
+import pytest
 import yaml
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
@@ -586,6 +587,160 @@ def test_jobs_api_still_fails_when_matrix_run_timestamps_never_arrive(tmp_path: 
     assert counts[0] == 2
     assert "matrix-run" in output.lower()
     assert "::error" in completed.stdout
+
+
+def _load_helper() -> Any:
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location("assert_upgrade_matrix_budget", HELPER)
+    assert spec and spec.loader
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+def _good_jobs() -> list[dict[str, Any]]:
+    return [
+        _images_job(90),
+        _job("E2E cluster upgrade matrix (s01)", job_seconds=800, run_seconds=700),
+    ]
+
+
+def _retry_env(monkeypatch: Any) -> None:
+    monkeypatch.setenv("GITHUB_REPOSITORY", "curie-eng/curie")
+    monkeypatch.setenv("GITHUB_RUN_ID", "1")
+    monkeypatch.setenv("GITHUB_TOKEN", "example-token")
+
+
+def _measure(helper: Any, attempts: int = 4) -> Any:
+    return helper.load_measured_rows(
+        jobs_json=None, api_url="http://x", attempts=attempts, interval_seconds=5
+    )
+
+
+def _scripted_fetch(helper: Any, results: list[Any], calls: list[int]) -> Any:
+    def fake(*_args: Any) -> Any:
+        calls.append(1)
+        result = results[min(len(calls) - 1, len(results) - 1)]
+        if isinstance(result, Exception):
+            raise result
+        return result
+
+    return fake
+
+
+def test_transient_502_then_success_passes_with_backoff(monkeypatch: Any) -> None:
+    helper = _load_helper()
+    _retry_env(monkeypatch)
+    calls: list[int] = []
+    sleeps: list[float] = []
+    monkeypatch.setattr(helper.time, "sleep", sleeps.append)
+    err = helper.TransientFetchError("jobs API returned HTTP 502")
+    monkeypatch.setattr(
+        helper, "fetch_jobs", _scripted_fetch(helper, [err, err, _good_jobs()], calls)
+    )
+    rows = _measure(helper)
+    assert len(rows) == 1
+    assert len(calls) == 3
+    assert sleeps == [5, 10]
+
+
+def test_404_fails_at_once_without_retry(monkeypatch: Any) -> None:
+    helper = _load_helper()
+    _retry_env(monkeypatch)
+    calls: list[int] = []
+    sleeps: list[float] = []
+    monkeypatch.setattr(helper.time, "sleep", sleeps.append)
+    monkeypatch.setattr(
+        helper,
+        "fetch_jobs",
+        _scripted_fetch(helper, [helper.BudgetError("jobs API returned HTTP 404")], calls),
+    )
+    with pytest.raises(helper.BudgetError, match="HTTP 404"):
+        _measure(helper)
+    assert len(calls) == 1
+    assert sleeps == []
+
+
+def test_fetch_json_classifies_status_codes(monkeypatch: Any) -> None:
+    import io
+    import urllib.error
+
+    helper = _load_helper()
+    for code, transient in [
+        (500, True),
+        (502, True),
+        (503, True),
+        (504, True),
+        (429, True),
+        (404, False),
+        (403, False),
+    ]:
+
+        def boom(*_a: Any, _c: int = code, **_k: Any) -> Any:
+            raise urllib.error.HTTPError("u", _c, "m", {}, io.BytesIO(b""))  # type: ignore[arg-type]
+
+        monkeypatch.setattr(helper.urllib.request, "urlopen", boom)
+        with pytest.raises(helper.BudgetError) as info:
+            helper.fetch_json("http://x", "t")
+        assert isinstance(info.value, helper.TransientFetchError) is transient, code
+
+    def timeout(*_a: Any, **_k: Any) -> Any:
+        raise TimeoutError("timed out")
+
+    monkeypatch.setattr(helper.urllib.request, "urlopen", timeout)
+    with pytest.raises(helper.TransientFetchError):
+        helper.fetch_json("http://x", "t")
+
+
+def test_every_attempt_502_fails_naming_the_status(monkeypatch: Any) -> None:
+    helper = _load_helper()
+    _retry_env(monkeypatch)
+    calls: list[int] = []
+    monkeypatch.setattr(helper.time, "sleep", lambda _s: None)
+    err = helper.TransientFetchError("jobs API returned HTTP 502")
+    monkeypatch.setattr(helper, "fetch_jobs", _scripted_fetch(helper, [err], calls))
+    with pytest.raises(helper.BudgetError, match="HTTP 502.*last failure after 4 attempts"):
+        _measure(helper)
+    assert len(calls) == 4
+
+
+def test_default_retry_schedule_spans_two_minutes() -> None:
+    source = HELPER.read_text(encoding="utf-8")
+    attempts = int(source.split('"--fetch-attempts", type=int, default=')[1].split(")")[0])
+    interval = float(
+        source.split('"--fetch-interval-seconds", type=float, default=')[1].split(")")[0]
+    )
+    assert sum(interval * 2**i for i in range(attempts - 1)) >= 120
+
+
+def test_missing_timestamps_then_complete_passes_on_same_schedule(monkeypatch: Any) -> None:
+    helper = _load_helper()
+    _retry_env(monkeypatch)
+    calls: list[int] = []
+    sleeps: list[float] = []
+    monkeypatch.setattr(helper.time, "sleep", sleeps.append)
+    early = [_images_job(90), _without_matrix_run_timestamps(_good_jobs()[1])]
+    monkeypatch.setattr(
+        helper, "fetch_jobs", _scripted_fetch(helper, [early, early, _good_jobs()], calls)
+    )
+    rows = _measure(helper)
+    assert rows[0].run_seconds == 700
+    assert len(calls) == 3
+    assert sleeps == [5, 10]
+
+
+def test_missing_timestamps_every_attempt_names_the_shard(monkeypatch: Any) -> None:
+    helper = _load_helper()
+    _retry_env(monkeypatch)
+    calls: list[int] = []
+    monkeypatch.setattr(helper.time, "sleep", lambda _s: None)
+    early = [_images_job(90), _without_matrix_run_timestamps(_good_jobs()[1])]
+    monkeypatch.setattr(helper, "fetch_jobs", _scripted_fetch(helper, [early], calls))
+    with pytest.raises(helper.BudgetError, match="timestamps on s01.*after 4 attempts"):
+        _measure(helper)
+    assert len(calls) == 4
 
 
 def test_e2e_required_runs_the_wall_clock_helper() -> None:
