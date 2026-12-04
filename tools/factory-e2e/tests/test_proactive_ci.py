@@ -666,14 +666,24 @@ def test_fixture_seeds_the_annotated_failure():
 
 
 def test_downstream_cases_are_incomplete(tmp_path, candidate):
+    # Settings proves itself; with no leg recordings neither admission leg is
+    # proved, so every step that needs an admission fails and names both legs.
     recording = {**synthetic_recording(), "settings": SETTINGS}
     status, observed = run_phase(tmp_path, candidate, "verify", recording, case="all")
     assert status == 1
-    assert observed["status"] == "pending"
+    assert observed["status"] == "fail"
     assert [row["case"] for row in observed["cases"]] == list(CASES)
-    rows = {row["case"]: row["status"] for row in observed["cases"]}
-    assert rows.pop("settings") == "pass"
-    assert set(rows.values()) == {"pending"}
+    assert {leg["status"] for leg in observed["legs"].values()} == {"fail"}
+    rows = {row["case"]: row for row in observed["cases"]}
+    assert rows["settings"]["status"] == "pass"
+    assert "admission" not in rows["settings"]
+    for name in CASES[1:]:
+        assert rows[name]["status"] == "fail"
+        assert rows[name]["admission"] == "failed"
+        assert rows[name]["failed_legs"] == [
+            "leg_1_schedule_read",
+            "leg_2_substituted_admission",
+        ]
 
 
 # The settings case, recorded in the shapes the factory autonomy API returns
@@ -944,8 +954,11 @@ def test_relay_config_does_not_dispatch_scheduled_repair_acceptance(tmp_path, ca
         tmp_path, candidate, "verify", case="repair", overrides={"mode": "live", "repair": {}},
     )
     assert status == 1
-    assert observed["status"] == "pending"
+    # No relay dispatch: the repair step reports only its unproved admission.
+    assert observed["status"] == "fail"
     assert observed["cases"][0]["case"] == "repair"
+    assert observed["cases"][0]["admission"] == "failed"
+    assert observed["cases"][0]["reason"] == "scheduled_admission_unproved"
 
 
 @pytest.mark.parametrize("successor", [False, True])

@@ -35,7 +35,6 @@ ADMISSION_PASSES = 3
 _ISSUE_PAGES = 10
 
 
-
 class Candidate(fe.Preflight):
     docker_context: str
 

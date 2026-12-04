@@ -2019,9 +2019,9 @@ ceiling. The authentication probe checks the exact model ID and ownership.
 
 ### Admission legs
 
-GitHub never sends a `schedule` event to the dedicated fixture, the production
-poller lists only schedule-event runs by design, and the real nightly is
-normally green. Admission is therefore proved in two legs, both in this harness
+GitHub rarely runs the dedicated fixture's schedule and cannot be relied on to
+do so, the production poller lists only schedule-event runs by design, and the
+real nightly is normally green. Admission is therefore proved in two legs, both in this harness
 and neither a production code path:
 
 1. Leg 1, `verify --case schedule-read`, is a genuine schedule read. The
@@ -2053,7 +2053,10 @@ and neither a production code path:
    exactly within event and cron, the run settles `admitted`, and the seeded
    assertion has one item with one open tracking issue (its title and marker
    as intake writes them) and a WorkItem. Every tracking issue the run opened
-   on the fixture, and only there, is closed before the namespace is deleted.
+   on the fixture, and only there, first gets one comment from the App naming
+   the trigger it was admitted with and the original event and cron, and is
+   then closed before the namespace is deleted; the leg 2 report records the
+   comment ids.
    Leg 2 refuses unless `fixture_cleanup_manifest` records creating that same
    fixture. It stops with `scheduled_policy_unwired` while the candidate wires
    no policy store; the harness never supplies one.
@@ -2068,9 +2071,11 @@ candidate SHA is a failed admission. The verify report lists the legs under
 `passed (substituted trigger: event and cron)` when both legs pass on a manual
 run, `passed (genuine schedule)` only when leg 2's run really was a schedule
 event, otherwise `failed` with `failed_legs`, which fails the step. A passed
-admission leaves the step's own product check pending. Leg 2 is never a
-genuine schedule admission: production code has no path that admits a manual
-event, and the report says which trigger each leg used.
+admission leaves the step's own product check pending. A manual run is never
+reported as a genuine schedule admission: production code has no path that
+admits a manual event, and the report says which trigger each leg used. When
+the fixture's schedule does fire, leg 2 runs that genuine run with nothing
+substituted and labels it `genuine schedule`.
 
 Scripted verify replays `leg_recordings` with no network or database:
 `schedule_read` (a leg 1 recording), `substituted_admission` (a fixture
@@ -2089,6 +2094,13 @@ the resolver and the judges read, as
 job logs cut to their env echo groups, and signed log URLs replaced. A fixture
 recording is published as `acme-corp/acme-fixture` with repository id `701`. A
 recording that does not replay to the live observation is never written.
+
+`tests/recordings/` holds three committed recordings that
+`tests/test_proactive_ci_legs.py` replays: a real schedule run of the
+`curie-eng/curie` nightly wrapper that resolves to `cron_not_selected` (leg 1),
+a manual (`workflow_dispatch`) run of the fixture wrapper, and a genuine
+schedule run of the same fixture wrapper (leg 2). The two fixture recordings
+are anonymized.
 
 The output relay charges each request's full reservation before sending it.
 Reported usage is recorded for evidence and never replenishes the allowance.
