@@ -6,7 +6,11 @@ import asyncio
 import logging
 from collections.abc import Callable
 
-from curie_protected_hooks.schema_serving import SchemaServingUnavailable, assert_servable
+from curie_protected_hooks.schema_serving import (
+    SCHEMA_PROBE_TIMEOUT_SECONDS,
+    SchemaServingUnavailable,
+    assert_servable,
+)
 from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine
 
 from .config import WorkerConfig
@@ -45,7 +49,11 @@ async def _dispose_probe(engine: AsyncEngine, primary_code: Callable[[], str]) -
         raise
 
 
-async def assert_worker_schema(config: WorkerConfig) -> None:
+async def assert_worker_schema(
+    config: WorkerConfig,
+    *,
+    probe_timeout_seconds: float = SCHEMA_PROBE_TIMEOUT_SECONDS,
+) -> None:
     """@spec PROTECTED-HOOK-SOURCE-2/10."""
     try:
         engine = create_async_engine(config.database_url)
@@ -54,7 +62,9 @@ async def assert_worker_schema(config: WorkerConfig) -> None:
         raise SchemaServingUnavailable("schema_probe_unavailable") from None
     primary: BaseException | None = None
     try:
-        await assert_servable(engine, metadata_schema=config.db_schema)
+        await assert_servable(
+            engine, metadata_schema=config.db_schema, timeout_seconds=probe_timeout_seconds
+        )
     # retain cancellation and primary failures while the probe is disposed.
     except BaseException as error:  # noqa: BLE001
         primary = error

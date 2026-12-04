@@ -26,10 +26,12 @@ from dataclasses import dataclass
 from typing import Any
 
 import pytest
-from curie_api.config import get_settings
+from curie_api.config import Settings, get_settings
 from curie_api.forges.types import GITHUB, RepositoryRef, TrackerIssueRef
 from curie_api.main import create_app
+from curie_api.models import DEFAULT_EXECUTION_DEADLINE_SECONDS, MIN_EXECUTION_DEADLINE_SECONDS
 from curie_api.workitem_dispatch import Admission, admit
+from curie_api.workitems import lifecycle as workitem_lifecycle
 from curie_api.workitems.lifecycle import WorkItemOutcome
 from fastapi.testclient import TestClient
 from forge_fakes import factory_wake
@@ -54,9 +56,11 @@ OWNER = "fixture-worker"
 PUBLICATIONS = "/v1/internal/publications"
 REQUESTS = "/v1/internal/work-items/requests"
 SNAPSHOT_TABLES = ("approvals", "publications", "thread_publication_lineages")
-# Agents in this module run with the minimum execution deadline the schema
-# allows, so the one elapsed-time case waits about a minute.
+# Agents in this module use the minimum schema override deadline for SQL fixtures;
+# the one elapsed-time case injects a short default deadline and runtime TTL so
+# it still waits out real Postgres clock_timestamp() expiration without sleeping a minute.
 DEADLINE_SECONDS = 60
+REAL_ELAPSED_DEADLINE_SECONDS = 2
 
 EXPIRED = "publication.work_item_authority_expired"
 STALE = "publication.work_item_stale_owner"
@@ -139,7 +143,7 @@ def _request_row(request_id: uuid.UUID) -> dict[str, Any]:
 # --- fixture construction ------------------------------------------------------
 
 
-async def _admit_case(name: str) -> Case:
+async def _admit_case(name: str, *, deadline: int | None = DEADLINE_SECONDS) -> Case:
     engine = create_async_engine(get_settings().database_url, poolclass=NullPool)
     try:
         async with AsyncSession(engine) as session:
@@ -155,7 +159,7 @@ async def _admit_case(name: str) -> Case:
                     "id": agent_id,
                     "name": f"authority-{agent_id.hex[:12]}",
                     "repo": REPO,
-                    "deadline": DEADLINE_SECONDS,
+                    "deadline": deadline,
                 },
             )
             await session.execute(
@@ -245,10 +249,10 @@ async def _admit_case(name: str) -> Case:
     )
 
 
-def _case(name: str) -> Case:
+def _case(name: str, *, deadline: int | None = DEADLINE_SECONDS) -> Case:
     """An admitted WorkItem whose request is still ``waiting``."""
 
-    return asyncio.run(_admit_case(name))
+    return asyncio.run(_admit_case(name, deadline=deadline))
 
 
 async def _wake_json(request_id: uuid.UUID) -> dict[str, Any]:
@@ -263,10 +267,12 @@ async def _wake_json(request_id: uuid.UUID) -> dict[str, Any]:
     return dumped
 
 
-def _started_case(client: TestClient, name: str) -> Case:
+def _started_case(
+    client: TestClient, name: str, *, deadline: int | None = DEADLINE_SECONDS
+) -> Case:
     """Actual lifecycle: the request runs through the real acquire and start routes."""
 
-    case = _case(name)
+    case = _case(name, deadline=deadline)
     prefix = f"{REQUESTS}/{case.request_id}"
     acquired = client.post(
         f"{prefix}/acquire",
@@ -387,15 +393,36 @@ def _assert_created(client: TestClient, payload: dict[str, Any], label: str) -> 
 # --- tests ---------------------------------------------------------------------
 
 
-def test_expired_new_proposal(stack: TestClient) -> None:
+def test_production_deadline_and_runtime_ttl_defaults() -> None:
+    assert DEFAULT_EXECUTION_DEADLINE_SECONDS == 1800
+    assert MIN_EXECUTION_DEADLINE_SECONDS == 60
+    assert workitem_lifecycle.DEFAULT_EXECUTION_DEADLINE_SECONDS == 1800
+    assert Settings().work_item_runtime_ttl_seconds == 45
+
+
+def test_expired_new_proposal(stack: TestClient, monkeypatch: pytest.MonkeyPatch) -> None:
     client = stack
 
-    # SLOW (about 61 s): actual elapsed-time case. The request starts through
-    # the real acquire/start routes now, then no heartbeat is ever sent. The
-    # other cases below run while its clock runs, and the remaining wait
-    # happens before it is checked, so at least 61 real seconds pass between
-    # start and the publication attempt.
-    real = _started_case(client, "real-elapsed")
+    # Actual elapsed-time case: the request starts through the real
+    # acquire/start routes with an injected 2 s default execution deadline and
+    # runtime TTL, then no heartbeat is ever sent. The other cases below run
+    # while its clock runs, and any remaining wait happens before it is checked
+    # so both execution_deadline and runtime_heartbeat_expires_at pass on the
+    # real Postgres clock_timestamp().
+    try:
+        with monkeypatch.context() as short_clock:
+            short_clock.setattr(
+                workitem_lifecycle,
+                "DEFAULT_EXECUTION_DEADLINE_SECONDS",
+                REAL_ELAPSED_DEADLINE_SECONDS,
+            )
+            short_clock.setenv(
+                "WORK_ITEM_RUNTIME_TTL_SECONDS", str(REAL_ELAPSED_DEADLINE_SECONDS)
+            )
+            get_settings.cache_clear()
+            real = _started_case(client, "real-elapsed", deadline=None)
+    finally:
+        get_settings.cache_clear()
     started_at = time.monotonic()
 
     # Positive control, actual lifecycle: a live running request publishes.
@@ -423,11 +450,11 @@ def test_expired_new_proposal(stack: TestClient) -> None:
             assert row["execution_deadline"] <= row["database_now"]
         _assert_refused(client, case.payload, EXPIRED, f"sql-{kind}")
 
-    # SLOW: really wait out the 60 s execution deadline with no heartbeat.
-    remaining = DEADLINE_SECONDS + 1 - (time.monotonic() - started_at)
+    # Really wait out the injected execution deadline and runtime lease with no heartbeat.
+    remaining = REAL_ELAPSED_DEADLINE_SECONDS + 1 - (time.monotonic() - started_at)
     if remaining > 0:
         time.sleep(remaining)
-    assert time.monotonic() - started_at >= DEADLINE_SECONDS + 1
+    assert time.monotonic() - started_at >= REAL_ELAPSED_DEADLINE_SECONDS + 1
     row = _request_row(real.request_id)
     assert row["status"] == "running", row
     assert row["runtime_owner"] == OWNER, row
