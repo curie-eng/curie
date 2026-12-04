@@ -70,9 +70,15 @@ async def _sign_in(page: Any, base: str, code: str) -> None:
 
 
 async def _open_panel(page: Any, agent: str) -> None:
-    await page.get_by_role("button", name="Agents", exact=True).first.click()
-    card = page.get_by_test_id("agent-card-name").filter(has_text=agent)
-    await card.first.click()
+    # The shell re-renders while its polls settle, which can detach a node
+    # between Playwright's actionability checks; a dispatched click needs
+    # only the node, so it does not chase re-renders.
+    nav = page.locator("nav.app-nav button").filter(has_text="Agents").first
+    await nav.wait_for(timeout=TIMEOUT_MS)
+    await nav.dispatch_event("click")
+    card = page.get_by_test_id("agent-card-name").filter(has_text=agent).first
+    await card.wait_for(timeout=TIMEOUT_MS)
+    await card.dispatch_event("click")
     await page.locator(PANEL).wait_for(timeout=TIMEOUT_MS)
     await page.get_by_test_id("factory-autonomy-version").wait_for(timeout=TIMEOUT_MS)
 
@@ -127,11 +133,22 @@ async def drive(request: dict[str, Any]) -> dict[str, Any]:
     def step(name: str, reading: dict[str, Any]) -> None:
         observed["steps"].append({"step": name, **reading})
 
+    pages: list[Any] = []
+    diagnostics: list[dict[str, Any]] = []
+
+    async def describe() -> None:
+        # Failure evidence: where each page was and what it showed.
+        for page in pages:
+            with contextlib.suppress(Exception):
+                text = await page.evaluate("document.body ? document.body.innerText : ''")
+                diagnostics.append({"url": page.url, "text": text[:1500]})
+
     try:
         async with async_playwright() as playwright:
             browser = await playwright.chromium.launch()
             try:
                 first = await (await browser.new_context()).new_page()
+                pages.append(first)
                 await _sign_in(first, base, request["code_a"])
                 await _open_panel(first, agent)
                 step("seeded", await _read(first, workflow))
@@ -148,6 +165,7 @@ async def drive(request: dict[str, Any]) -> dict[str, Any]:
                 step("stale_form_loaded", await _read(first, workflow))
 
                 second = await (await browser.new_context()).new_page()
+                pages.append(second)
                 await _sign_in(second, base, request["code_b"])
                 await _open_panel(second, agent)
                 await second.get_by_test_id("factory-autonomy-default-select").select_option("3")
@@ -162,11 +180,15 @@ async def drive(request: dict[str, Any]) -> dict[str, Any]:
                 await _save_workflow(first, workflow, "1", None)
                 await first.get_by_test_id("factory-autonomy-conflict").wait_for(timeout=TIMEOUT_MS)
                 step("stale_save_refused", await _read(first, workflow))
+            except Exception:
+                await describe()
+                raise
             finally:
                 await browser.close()
         observed["status"] = "pass"
     except Exception as error:  # noqa: BLE001 - every failure is reported as data
         observed.update(status="fail", reason=type(error).__name__, detail=str(error)[:500])
+        observed["pages"] = diagnostics
     finally:
         relay.close()
     return observed
