@@ -13,6 +13,7 @@ const PRODUCTION_ROOT = join(process.cwd(), "src");
 const EXPECTED_COMMAND_IDS = [
   "cluster.console.login",
   "cluster.deploy",
+  "cluster.factory-autonomy",
   "cluster.factory-progress",
   "cluster.memory",
   "cluster.observability.metrics",
@@ -29,6 +30,7 @@ const EXPECTED_COMMAND_IDS = [
   "init",
   "local.console.login",
   "local.deploy",
+  "local.factory-autonomy",
   "local.factory-progress",
   "local.observability.metrics",
   "local.observability.run",

@@ -88,8 +88,9 @@ def test_candidate_does_not_rewrite_released_windows() -> None:
     # Source-ticket provenance requires the 0202 schema.
     # Reading sealed execution input requires schema revision 0195.
     # Maintenance refusal settlement requires 0197.
-    # The 0203 merge revision joins both chains, so it is the floor.
-    candidate = {"schema_min": "0203", "schema_head": "0203"}
+    # The 0203 merge revision joins both chains.
+    # Factory autonomy policy (ADR 0299) requires 0204, the floor.
+    candidate = {"schema_min": "0204", "schema_head": "0204"}
     assert catalog["windows"]["0.12.0"] == released
     assert catalog["windows"]["0.12.0-rc.1"] == released
     assert catalog["windows"]["0.12.1"] == stable
@@ -97,7 +98,7 @@ def test_candidate_does_not_rewrite_released_windows() -> None:
     assert catalog["windows"]["0.12.3"] == {"schema_min": "0076", "schema_head": "0093"}
     assert catalog["candidate"] == candidate
     assert catalog["windows"]["0.13.0"] == released_0130
-    assert catalog["revisions"][-80:] == [
+    assert catalog["revisions"][-81:] == [
         "0095",
         "0096",
         "0097",
@@ -178,6 +179,7 @@ def test_candidate_does_not_rewrite_released_windows() -> None:
         "0201",
         "0202",
         "0203",
+        "0204",
     ]
     assert "0074" not in catalog["revisions"]
     prior_windows = json.loads(

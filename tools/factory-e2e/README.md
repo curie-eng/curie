@@ -1941,6 +1941,7 @@ The config is a JSON object. A live config uses these fields.
 | `install` | Explicit Kubernetes `context`, unused test `namespace`, unique `priority_classes` for platform and sandbox in that order, `docker_context`, `builder`, unused loopback `registry_port`, and candidate `curie` executable. |
 | `ledger` | Path to the existing private session reservation database. |
 | `fixture_cleanup_manifest` | Private ownership and restore record registered before creating the fixture. |
+| `browser` | For the `settings` case: `argv`, the command that runs `tools/factory-e2e/proactive_ci_settings_browser.py` with Python and Playwright's Chromium available and the `CURIE_SETTINGS_BROWSER_INPUT` variable passed through, `console_address`, the local address the console port-forward listens on, reachable from wherever `argv` runs the browser, and `console_network`. The browser's TLS ends on its own host, so the hop to `console_address` carries login codes and the session cookie unencrypted: a non-loopback address is refused unless `console_network` is `encrypted`, the operator's statement that the network between the two hosts encrypts that hop. |
 
 The fixture sources live in `fixtures/proactive-ci`. Install the two workflow
 templates under `.github/workflows` in a dedicated fixture. Bind the child job
@@ -1958,6 +1959,14 @@ candidate with release-owned PriorityClasses and verifies its running image dige
 revision labels. Cleanup verifies the PriorityClasses are absent. Downstream
 product cases report pending until their paths exist. A pending verification
 or an unverified cleanup exits nonzero.
+
+The `settings` case installs the candidate with no model provider, binds the
+fixture repository in the forges configuration, creates a factory agent and
+enrolls the scheduled wrapper workflow as its pilot. The browser program signs
+in two console sessions with single-use login codes, sets and restores the
+workflow override across reloads, and saves a stale form after the other
+session changed the default. The judge requires the API's 409 for that stale
+write as well as the readback of each step.
 
 The output relay reserves one generation's maximum before forwarding each
 request. A completed response with definitive usage returns its unused

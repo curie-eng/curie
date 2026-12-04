@@ -1334,6 +1334,48 @@ pub(super) async fn run(action: ClusterAction, context: Option<String>) -> Resul
                 .await?,
             )
         }
+        ClusterAction::FactoryAutonomy {
+            change,
+            conn,
+            dry_run,
+        } => {
+            // Resolve the flags BEFORE discovering the connection: a bad
+            // change is a usage error that needs no cluster lookup.
+            let (agent, flags) = change.into_parts();
+            let (change, expected_version) = commands::FactoryAutonomyChange::resolve(flags)?;
+            // A dry run still reads the current policy, so it resolves the
+            // connection exactly like a real call. `port_forward` must live
+            // until the result is emitted.
+            // The retry carries the resolved target this call uses (the
+            // namespace and release were retargeted from curie.yaml before
+            // dispatch), so it cannot reach another installation.
+            let connection = commands::factory_autonomy_connection_words(
+                target.as_ref().map(|target| target.context.as_str()),
+                conn.api_url.as_deref(),
+                Some(conn.namespace.as_str()),
+                Some(conn.release.as_str()),
+            );
+            let (api_url, api_key, port_forward) = commands::resolve_cluster_conn(
+                conn.api_url,
+                conn.api_key,
+                &conn.namespace,
+                &conn.release,
+                false,
+            )
+            .await?;
+            let output = commands::factory_autonomy(commands::FactoryAutonomyOpts {
+                api_url,
+                api_key,
+                agent,
+                tier: "cluster",
+                connection,
+                change,
+                expected_version,
+                dry_run,
+            })
+            .await?;
+            commands::emit_factory_autonomy(output, port_forward)
+        }
         ClusterAction::Surfaces {
             agent,
             add,

@@ -5,6 +5,7 @@ apps/api/tests/test_approval_identity_schema_candidate.py
 apps/api/tests/test_commitpoller.py
 apps/api/tests/test_deploy_notice_release_compat.py
 apps/api/tests/test_factory_progress.py
+apps/api/tests/test_factory_scope.py
 apps/api/tests/test_factory_settings_gate.py
 apps/api/tests/test_gitflow_integration.py
 apps/api/tests/test_gitflow_targets.py
@@ -61,6 +62,7 @@ examples/tests/test_sre_bot_reply_format.py
 packages/aci-protocol/tests/test_exporters.py
 packages/aci-protocol/tests/test_schema_compat.py
 packages/aci-protocol/tests/test_wire_lock.py
+packages/curie-internal/tests/test_factory_scope.py
 packages/plugin-format/tests/test_connectors.py
 packages/plugin-format/tests/test_schema_compat.py
 packages/plugin-format/tests/test_validate.py

@@ -141,7 +141,8 @@ def graph_payload() -> dict[str, Any]:
         ("0200", False),
         ("0201", False),
         ("0202", False),
-        ("0203", True),
+        ("0203", False),
+        ("0204", True),
         ("0000", True),
         ("future-expand", True),
     ],
@@ -200,11 +201,12 @@ def test_candidate_window_raises_the_floor_to_0174() -> None:
     Source-ticket provenance requires the 0202 schema.
     Reading sealed execution input requires schema revision 0195.
     Maintenance refusal settlement requires 0197.
-    The 0203 merge revision joins both chains, so it is the floor.
+    The 0203 merge revision joins both chains.
+    Factory autonomy policy (ADR 0299) requires 0204, the floor.
     """
     window = shared().load_metadata().window
-    assert window.schema_min == "0203"
-    assert window.schema_head == "0203"
+    assert window.schema_min == "0204"
+    assert window.schema_head == "0204"
 
 
 @pytest.mark.parametrize("mutation", ["bounds", "parent", "cycle", "duplicate", "type"])

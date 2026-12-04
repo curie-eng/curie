@@ -1130,3 +1130,112 @@ export async function putBehaviorPacks(
   });
   return jsonOrThrow<BehaviorPacksConfig>(resp);
 }
+
+// ---- Factory autonomy: which engineering decisions a factory may make (ADR 0299) ----
+//
+// The readback is the factory's whole policy: the default level, each enrolled CI
+// workflow with its override and effective level, who changed each and when, and
+// the level names and descriptions (the one copy lives in the API). Every write is
+// a compare-and-set: it sends the readback's `version` as `expected_version`, and a
+// stale version is refused with 409 carrying the current readback, so the console
+// can show what is there now instead of silently overwriting it.
+
+export type FactoryAutonomy = Schemas["FactoryAutonomyOut"];
+export type FactoryAutonomyLevel = Schemas["FactoryAutonomyLevelOut"];
+export type FactoryAutonomyWorkflow = Schemas["FactoryAutonomyWorkflowOut"];
+export type FactoryAutonomyDefaultIn = Schemas["FactoryAutonomyDefaultIn"];
+export type FactoryAutonomyWorkflowIn = Schemas["FactoryAutonomyWorkflowIn"];
+export type FactoryAutonomyConflict = Schemas["FactoryAutonomyConflict"];
+export type FactoryAutonomyRefusal = Schemas["FactoryAutonomyRefusal"];
+export type FactoryAutonomyRefusalCode = FactoryAutonomyRefusal["detail"]["code"];
+
+/** A write refused because the policy moved since it was read (409). */
+export class FactoryAutonomyConflictError extends ApiError {
+  currentVersion: number;
+  current: FactoryAutonomy;
+  constructor(conflict: FactoryAutonomyConflict) {
+    super(409, `The policy is now at version ${conflict.detail.current_version}.`);
+    this.name = "FactoryAutonomyConflictError";
+    this.currentVersion = conflict.detail.current_version;
+    this.current = conflict.detail.current;
+  }
+}
+
+/** A coded refusal from the factory autonomy routes (unknown factory, workflow not enrolled, ...). */
+export class FactoryAutonomyRefusalError extends ApiError {
+  code: FactoryAutonomyRefusalCode;
+  constructor(status: number, refusal: FactoryAutonomyRefusal) {
+    super(status, refusal.detail.message);
+    this.name = "FactoryAutonomyRefusalError";
+    this.code = refusal.detail.code;
+  }
+}
+
+function detailOf(body: unknown): Record<string, unknown> | null {
+  if (!body || typeof body !== "object" || !("detail" in body)) return null;
+  const detail = (body as { detail: unknown }).detail;
+  return detail && typeof detail === "object" && !Array.isArray(detail)
+    ? (detail as Record<string, unknown>)
+    : null;
+}
+
+function isConflictBody(body: unknown): body is FactoryAutonomyConflict {
+  const detail = detailOf(body);
+  return (
+    !!detail &&
+    detail.code === "policy_version_conflict" &&
+    typeof detail.current_version === "number" &&
+    !!detail.current &&
+    typeof detail.current === "object" &&
+    typeof (detail.current as { version?: unknown }).version === "number"
+  );
+}
+
+function isRefusalBody(body: unknown): body is FactoryAutonomyRefusal {
+  const detail = detailOf(body);
+  return !!detail && typeof detail.code === "string" && typeof detail.message === "string";
+}
+
+async function factoryAutonomyOrThrow(resp: Response): Promise<FactoryAutonomy> {
+  if (resp.ok) return (await resp.json()) as FactoryAutonomy;
+  const body = await resp.json().catch(() => null);
+  if (resp.status === 409 && isConflictBody(body)) throw new FactoryAutonomyConflictError(body);
+  if (isRefusalBody(body)) throw new FactoryAutonomyRefusalError(resp.status, body);
+  throw new ApiError(resp.status, describeError(body) || resp.statusText || `HTTP ${resp.status}`);
+}
+
+function factoryAutonomyPath(agentId: string, suffix = ""): string {
+  return `/agents/${encodeURIComponent(agentId)}/factory-autonomy${suffix}`;
+}
+
+export async function getFactoryAutonomy(agentId: string): Promise<FactoryAutonomy> {
+  return factoryAutonomyOrThrow(await request(factoryAutonomyPath(agentId)));
+}
+
+// Set the factory default level (0 to 4). Returns the new readback; a stale
+// `expected_version` throws FactoryAutonomyConflictError carrying the current one.
+export async function setFactoryAutonomyDefault(
+  agentId: string,
+  input: FactoryAutonomyDefaultIn,
+): Promise<FactoryAutonomy> {
+  const resp = await request(factoryAutonomyPath(agentId, "/default"), {
+    method: "PUT",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(input),
+  });
+  return factoryAutonomyOrThrow(resp);
+}
+
+// Set one enrolled workflow's override, or "inherit" to follow the factory default.
+// The repository is named by its immutable identity; the display path is not sent.
+export async function setFactoryAutonomyWorkflow(
+  agentId: string,
+  input: FactoryAutonomyWorkflowIn,
+): Promise<FactoryAutonomy> {
+  const resp = await request(factoryAutonomyPath(agentId, "/workflow"), {
+    method: "PUT",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(input),
+  });
+  return factoryAutonomyOrThrow(resp);
+}

@@ -784,6 +784,27 @@ pub(crate) enum LocalAction {
         #[arg(long)]
         dry_run: bool,
     },
+    /// Read or change one factory's autonomy policy
+    /// (`/agents/{id}/factory-autonomy`, ADR 0299).
+    ///
+    /// With no change flag this reads: the factory default, each enrolled CI
+    /// workflow with its effective level and whether it is inherited or an
+    /// explicit override, who changed each and when, and what every level
+    /// means. Each write is a compare-and-set on the policy version; a stale
+    /// write changes nothing, prints the current version and value and the
+    /// command to retry, and exits 5. `--dry-run` reads the policy and prints
+    /// the request it would send without writing.
+    FactoryAutonomy {
+        #[command(flatten)]
+        change: FactoryAutonomyArgs,
+        #[arg(long, default_value = "http://localhost:28000", env = "CURIE_API_URL")]
+        api_url: String,
+        #[arg(long, default_value = "curie-dev-key", env = "CURIE_API_KEY", hide_env_values = true, value_parser = message::api_key_or_default)]
+        api_key: String,
+        /// Read the policy and print the request without writing.
+        #[arg(long)]
+        dry_run: bool,
+    },
     /// List, add, or remove an agent's surfaces
     /// (`/agents/{id}/channels`).
     ///

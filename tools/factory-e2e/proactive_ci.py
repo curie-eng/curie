@@ -17,6 +17,7 @@ from proactive_ci_observation import (
     read_object,
     write_observation,
 )
+from proactive_ci_settings import scripted_settings
 
 CASES = (
     "settings",
@@ -49,6 +50,41 @@ def scripted_smoke(config: dict[str, Any], fixture: FixtureTarget) -> dict[str, 
     return {"status": "pass", "scope": "scripted_scheduled_observation", **result}
 
 
+def _verify_settings(
+    mode: str, config: dict[str, Any], candidate: str, evidence: Path
+) -> dict[str, Any]:
+    """The settings case: autonomy set and read back on a deployed console."""
+
+    row: dict[str, Any] = {
+        "case": "settings",
+        "command": [
+            "python3",
+            "tools/factory-e2e/proactive_ci.py",
+            "verify",
+            "--case",
+            "settings",
+            "--candidate",
+            candidate,
+        ],
+        "candidate_sha": candidate,
+        "fixture_head_sha": None,
+        "run_ids": [],
+    }
+    fixture = FixtureTarget(**config["fixture"])
+    try:
+        if mode == "scripted":
+            result = scripted_settings(read_object(Path(config["recording"])), fixture)
+        else:
+            from proactive_ci_settings import live_settings
+
+            result = live_settings(config, fixture, candidate, evidence)
+    except Unverified as error:
+        result = {"status": "fail", "reason": str(error)}
+    except (KeyError, TypeError, ValueError):
+        result = {"status": "fail", "reason": "settings_observation_unavailable"}
+    return {**row, "actor_role": "console_operator", **result}
+
+
 def execute(
     phase: str,
     candidate: str,
@@ -67,30 +103,32 @@ def execute(
 
             return live_repair(config, FixtureTarget(**config["fixture"]), candidate, evidence)
         cases = CASES if case == "all" else (case,)
-        return {
-            "status": "pending",
-            "cases": [
-                {
-                    "case": name,
-                    "status": "pending",
-                    "reason": "downstream_product_check_unavailable",
-                    "command": [
-                        "python3",
-                        "tools/factory-e2e/proactive_ci.py",
-                        "verify",
-                        "--case",
-                        name,
-                        "--candidate",
-                        candidate,
-                    ],
-                    "actor_role": None,
-                    "candidate_sha": candidate,
-                    "fixture_head_sha": None,
-                    "run_ids": [],
-                }
-                for name in cases
-            ],
-        }
+        rows = [
+            _verify_settings(mode, config, candidate, evidence)
+            if name == "settings"
+            else {
+                "case": name,
+                "status": "pending",
+                "reason": "downstream_product_check_unavailable",
+                "command": [
+                    "python3",
+                    "tools/factory-e2e/proactive_ci.py",
+                    "verify",
+                    "--case",
+                    name,
+                    "--candidate",
+                    candidate,
+                ],
+                "actor_role": None,
+                "candidate_sha": candidate,
+                "fixture_head_sha": None,
+                "run_ids": [],
+            }
+            for name in cases
+        ]
+        statuses = {row["status"] for row in rows}
+        status = "fail" if "fail" in statuses else "pending" if "pending" in statuses else "pass"
+        return {"status": status, "cases": rows}
     if mode == "scripted":
         if phase == "cleanup":
             return {"status": "pass", "scope": "scripted_no_external_resources"}

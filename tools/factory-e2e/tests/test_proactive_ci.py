@@ -10,6 +10,7 @@ import zipfile
 import pytest
 from proactive_ci import CASES, ROOT
 from proactive_ci_observation import Unverified, unpack_artifact
+from proactive_ci_settings import browser_observations, console_path_allowed
 
 # Synthetic identities in the shape of GitHub's workflow runs, workflow jobs,
 # and Vitest's JSON reporter. The manual fixture run confirmed these job fields:
@@ -192,11 +193,225 @@ def test_scripted_smoke_rejects_a_same_head_failure_from_another_child(tmp_path,
 
 
 def test_downstream_cases_are_incomplete(tmp_path, candidate):
-    status, observed = run_phase(tmp_path, candidate, "verify", case="all")
+    recording = {**RECORDING, "settings": SETTINGS}
+    status, observed = run_phase(tmp_path, candidate, "verify", recording, case="all")
     assert status == 1
     assert observed["status"] == "pending"
     assert [row["case"] for row in observed["cases"]] == list(CASES)
-    assert {row["status"] for row in observed["cases"]} == {"pending"}
+    rows = {row["case"]: row["status"] for row in observed["cases"]}
+    assert rows.pop("settings") == "pass"
+    assert set(rows.values()) == {"pending"}
+
+
+# The settings case, recorded in the shapes the factory autonomy API returns
+# (apps/api/src/curie_api/schemas/factory_autonomy.py) and the browser program
+# prints (tools/factory-e2e/proactive_ci_settings_browser.py). Two console
+# sessions act: operator a edits the workflow, operator b the default.
+def _readback(version, default, default_by, override, effective, workflow_by):
+    return {
+        "version": version,
+        "default": {
+            "level": default,
+            "updated_by": None if default_by is None else {"id": "session:2", "login": default_by},
+            "updated_at": None if default_by is None else "2026-12-04T00:00:00Z",
+        },
+        "workflows": [
+            {
+                "repository": {
+                    "kind": "github",
+                    "host": "github.com",
+                    "project_id": "701",
+                    "path": TARGET["repository"],
+                },
+                "workflow_id": TARGET["wrapper_workflow_id"],
+                "override": override,
+                "effective": effective,
+                "enrolled_at": "2026-12-04T00:00:00Z",
+                "updated_by": {"id": "session:1", "login": workflow_by},
+                "updated_at": "2026-12-04T00:00:00Z",
+            }
+        ],
+        "levels": [],
+        "always_ask": "Architectural and unknown scope always ask, even at Autonomous.",
+    }
+
+
+def _panel(step, version, default, select, effective, changed, conflict=None):
+    return {
+        "step": step,
+        "version": f"version {version}",
+        "default": default,
+        "default_changed": "Not changed yet",
+        "workflow_select": select,
+        "workflow_effective": effective,
+        "workflow_changed": changed,
+        "conflict": conflict,
+    }
+
+
+SETTINGS = {
+    "enrolled": _readback(1, 2, None, 3, {"level": 3, "source": "override"}, "platform key"),
+    "browser": {
+        "status": "pass",
+        "steps": [
+            _panel("seeded", 1, "2", "3", "Trusted (explicit)", "platform key"),
+            _panel(
+                "override_reloaded",
+                2,
+                "2",
+                "4",
+                "Autonomous (explicit)",
+                "settings-operator-a, now",
+            ),
+            _panel(
+                "inherit_reloaded",
+                3,
+                "2",
+                "inherit",
+                "Guided (inherited)",
+                "settings-operator-a, now",
+            ),
+            _panel(
+                "stale_form_loaded", 3, "2", "inherit", "Guided (inherited)", "settings-operator-a"
+            ),
+            _panel(
+                "second_session_saved",
+                4,
+                "3",
+                "inherit",
+                "Trusted (inherited)",
+                "settings-operator-a",
+            ),
+            _panel(
+                "stale_save_refused",
+                4,
+                "3",
+                "inherit",
+                "Trusted (inherited)",
+                "settings-operator-a",
+                conflict="This policy changed since you loaded it.",
+            )
+            | {
+                # Shape recorded from a deployed console's stale workflow save.
+                "stale_put": {
+                    "status": 409,
+                    "sent_expected_version": 3,
+                    "code": "policy_version_conflict",
+                    "current_version": 4,
+                }
+            },
+        ],
+    },
+    "final": _readback(
+        4,
+        3,
+        "settings-operator-b",
+        "inherit",
+        {"level": 3, "source": "default"},
+        "settings-operator-a",
+    ),
+}
+
+
+def test_scripted_settings_passes_on_the_recorded_console_round_trip(tmp_path, candidate):
+    recording = {**RECORDING, "settings": SETTINGS}
+    status, observed = run_phase(tmp_path, candidate, "verify", recording, case="settings")
+    assert status == 0
+    assert observed["status"] == "pass"
+    (row,) = observed["cases"]
+    assert row["case"] == "settings"
+    assert row["status"] == "pass"
+    assert row["actor_role"] == "console_operator"
+    assert row["judgments"]["stale_save"] == "refused, current value shown"
+    assert row["judgments"]["versions"] == {"enrolled": 1, "final": 4}
+
+
+def _step(settings, name):
+    return next(row for row in settings["browser"]["steps"] if row["step"] == name)
+
+
+def _stale_write_applied(settings):
+    settings["final"]["workflows"][0]["override"] = 1
+    settings["final"]["workflows"][0]["effective"] = {"level": 1, "source": "override"}
+
+
+def _fourth_write(settings):
+    settings["final"]["version"] = 5
+
+
+def _no_conflict(settings):
+    _step(settings, "stale_save_refused")["conflict"] = None
+
+
+def _stale_value_kept(settings):
+    _step(settings, "stale_save_refused")["workflow_select"] = "1"
+
+
+def _stale_put_never_sent(settings):
+    del _step(settings, "stale_save_refused")["stale_put"]
+
+
+def _stale_put_accepted(settings):
+    _step(settings, "stale_save_refused")["stale_put"]["status"] = 200
+
+
+def _stale_put_sent_current_version(settings):
+    _step(settings, "stale_save_refused")["stale_put"]["sent_expected_version"] = 4
+
+
+def _override_lost_on_reload(settings):
+    _step(settings, "override_reloaded")["workflow_effective"] = "Trusted (explicit)"
+
+
+def _inherit_not_restored(settings):
+    _step(settings, "inherit_reloaded")["workflow_effective"] = "Autonomous (explicit)"
+
+
+def _wrong_default_actor(settings):
+    settings["final"]["default"]["updated_by"]["login"] = "settings-operator-a"
+
+
+def _not_seeded(settings):
+    settings["enrolled"]["workflows"][0]["override"] = "inherit"
+
+
+def _browser_failed(settings):
+    settings["browser"] = {"status": "fail", "reason": "TimeoutError", "steps": []}
+
+
+@pytest.mark.parametrize(
+    ("mutate", "reason"),
+    [
+        (_stale_write_applied, "settings_api_stale_write_applied"),
+        (_fourth_write, "settings_api_version"),
+        (_no_conflict, "settings_ui_conflict_missing"),
+        (_stale_value_kept, "settings_ui_conflict_select_not_current"),
+        (_stale_put_never_sent, "settings_stale_put_not_refused"),
+        (_stale_put_accepted, "settings_stale_put_not_refused"),
+        (_stale_put_sent_current_version, "settings_stale_put_version"),
+        (_override_lost_on_reload, "settings_ui_override"),
+        (_inherit_not_restored, "settings_ui_inherit"),
+        (_wrong_default_actor, "settings_api_default_actor"),
+        (_not_seeded, "settings_pilot_seed"),
+        (_browser_failed, "settings_browser_TimeoutError"),
+    ],
+)
+def test_scripted_settings_refuses_each_unproved_step(tmp_path, candidate, mutate, reason):
+    settings = copy.deepcopy(SETTINGS)
+    mutate(settings)
+    recording = {**RECORDING, "settings": settings}
+    status, observed = run_phase(tmp_path, candidate, "verify", recording, case="settings")
+    assert status == 1
+    (row,) = observed["cases"]
+    assert row["status"] == "fail"
+    assert row["reason"] == reason
+
+
+def test_scripted_settings_without_observations_fails_closed(tmp_path, candidate):
+    status, observed = run_phase(tmp_path, candidate, "verify", case="settings")
+    assert status == 1
+    (row,) = observed["cases"]
+    assert row == {**row, "status": "fail", "reason": "settings_observation_unavailable"}
 
 
 def test_wrong_curie_candidate_is_refused(tmp_path):
@@ -485,3 +700,31 @@ def test_candidate_after_interrupted_install_removes_only_its_annotated_crd(monk
     monkeypatch.setattr(candidate, "kubectl", kubectl)
     assert candidate.delete_namespaces()["verified_absent"]
     assert list(crds) == ["foreign.example.com"]
+
+
+@pytest.mark.parametrize(
+    ("browser", "allowed"),
+    [
+        ({"console_address": "127.0.0.1"}, True),
+        ({"console_address": "::1"}, True),
+        ({"console_address": "localhost"}, True),
+        ({"console_address": "192.0.2.10"}, False),
+        ({"console_address": "192.0.2.10", "console_network": "plain"}, False),
+        ({"console_address": "192.0.2.10", "console_network": "encrypted"}, True),
+        ({}, False),
+    ],
+)
+def test_the_console_path_is_loopback_or_declared_encrypted(browser, allowed):
+    assert console_path_allowed(browser) is allowed
+
+
+def test_a_failed_launcher_cannot_pass_on_printed_observations():
+    passing = json.dumps({"status": "pass", "steps": []})
+    with pytest.raises(Unverified, match="settings_browser_exit_3"):
+        browser_observations("noise\n" + passing + "\n", 3)
+    assert browser_observations(passing, 0)["status"] == "pass"
+    # A failing run keeps its own observations, so the judge names its step.
+    failed = json.dumps({"status": "fail", "reason": "TimeoutError"})
+    assert browser_observations(failed, 1)["reason"] == "TimeoutError"
+    with pytest.raises(Unverified, match="settings_browser_output_unavailable"):
+        browser_observations("no json here", 0)

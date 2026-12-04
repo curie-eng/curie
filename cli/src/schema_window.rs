@@ -799,9 +799,10 @@ print(json.dumps(graph))
         // Source-ticket provenance requires the 0202 schema.
         // Reading sealed execution input requires schema revision 0195.
         // Maintenance refusal settlement requires 0197.
-        // The 0203 merge revision joins both chains, so it is the floor.
-        assert_eq!(candidate.schema_min, "0203");
-        assert_eq!(candidate.schema_head, "0203");
+        // The 0203 merge revision joins both chains.
+        // Factory autonomy policy (ADR 0299) requires 0204, the floor.
+        assert_eq!(candidate.schema_min, "0204");
+        assert_eq!(candidate.schema_head, "0204");
         assert_eq!(
             candidate.schema_head.as_str(),
             catalog().revisions.last().unwrap()
@@ -887,7 +888,8 @@ print(json.dumps(graph))
         assert!(!live_in_window("0200", &current));
         assert!(!live_in_window("0201", &current));
         assert!(!live_in_window("0202", &current));
-        assert!(live_in_window("0203", &current));
+        assert!(!live_in_window("0203", &current));
+        assert!(live_in_window("0204", &current));
         assert!(!live_in_window("0075", &current));
         assert!(!live_in_window("0076", &current));
         let retained = window_for("0.12.0").expect("published foundation remains catalogued");

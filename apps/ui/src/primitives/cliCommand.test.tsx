@@ -23,7 +23,7 @@ describe("cliCommand", () => {
       text: "ship it",
       user: "U9",
     });
-    expect(cmd).toBe('curie local message "ship it" --channel C123 --user U9');
+    expect(cmd).toBe("curie local message 'ship it' --channel C123 --user U9");
   });
 
   it("renders boolean flags as a bare --flag and omits false ones", () => {
@@ -32,13 +32,21 @@ describe("cliCommand", () => {
     );
   });
 
-  it("quotes only values containing whitespace", () => {
-    expect(cliCommand("skill.message", { text: "one", user: "U1" })).toBe(
-      "curie skill message one --user U1",
-    );
-    expect(cliCommand("skill.message", { text: "two words" })).toBe(
-      'curie skill message "two words"',
-    );
+  it("leaves a value made only of safe characters unquoted", () => {
+    expect(
+      cliCommand("skill.message", { text: "a_b.c/d:e=f@g%h+i,j-k9", user: "U1" }),
+    ).toBe("curie skill message a_b.c/d:e=f@g%h+i,j-k9 --user U1");
+  });
+
+  it("single-quotes whitespace, globs, $, backticks and quotes as one literal", () => {
+    const text = (value: string) => cliCommand("skill.message", { text: value });
+    expect(text("two words")).toBe("curie skill message 'two words'");
+    expect(text("repo[1]")).toBe("curie skill message 'repo[1]'");
+    expect(text("*.md")).toBe("curie skill message '*.md'");
+    expect(text("$HOME")).toBe("curie skill message '$HOME'");
+    expect(text("`id`")).toBe("curie skill message '`id`'");
+    expect(text("it's")).toBe("curie skill message 'it'\\''s'");
+    expect(text("")).toBe("curie skill message ''");
   });
 
   it("throws on a context key that is not an arg of the command", () => {

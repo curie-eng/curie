@@ -28,6 +28,7 @@ from sqlalchemy import (
     Integer,
     LargeBinary,
     Numeric,
+    SmallInteger,
     String,
     Text,
     UniqueConstraint,
@@ -6542,3 +6543,90 @@ class ConnectorApprovalRedemption(Base):
     assertion: Mapped[str | None] = mapped_column(Text, default=None)
     nonce: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), default=None)
     expires_at: Mapped[int | None] = mapped_column(BigInteger, default=None)
+
+
+class FactoryAutonomyPolicy(Base):
+    """One factory's autonomy default and its policy version (ADR 0299).
+
+    ``version`` counts every change to the default, to any workflow override
+    and every enrollment. The who and when describe the default's last change
+    and stay null until a person sets the default itself.
+    """
+
+    __tablename__ = "factory_autonomy_policies"
+    __table_args__ = (
+        CheckConstraint(
+            "default_level BETWEEN 0 AND 4", name="factory_autonomy_policies_default_level_ck"
+        ),
+        CheckConstraint("version >= 1", name="factory_autonomy_policies_version_ck"),
+        CheckConstraint(
+            "(updated_by_id IS NULL) = (updated_by_login IS NULL) "
+            "AND (updated_by_id IS NULL) = (updated_at IS NULL) "
+            "AND (updated_by_id IS NULL OR length(btrim(updated_by_id)) > 0) "
+            "AND (updated_by_login IS NULL OR length(btrim(updated_by_login)) > 0)",
+            name="factory_autonomy_policies_updated_ck",
+        ),
+        {"schema": SCHEMA},
+    )
+
+    agent_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey(
+            f"{SCHEMA}.agents.id",
+            ondelete="CASCADE",
+            name="factory_autonomy_policies_agent_id_fkey",
+        ),
+        primary_key=True,
+    )
+    default_level: Mapped[int] = mapped_column(SmallInteger)
+    version: Mapped[int] = mapped_column(Integer)
+    updated_by_id: Mapped[str | None] = mapped_column(Text, default=None)
+    updated_by_login: Mapped[str | None] = mapped_column(Text, default=None)
+    updated_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), default=None)
+
+
+class FactoryAutonomyWorkflow(Base):
+    """One CI workflow enrolled in a factory's autonomy policy (ADR 0299).
+
+    Identity is the repository's (kind, host, project id) and the workflow id;
+    ``repo_path`` is display only. A null ``override_level`` inherits the
+    factory default.
+    """
+
+    __tablename__ = "factory_autonomy_workflows"
+    __table_args__ = (
+        CheckConstraint("workflow_id > 0", name="factory_autonomy_workflows_workflow_id_ck"),
+        CheckConstraint(
+            "override_level IS NULL OR override_level BETWEEN 0 AND 4",
+            name="factory_autonomy_workflows_override_level_ck",
+        ),
+        CheckConstraint(
+            "length(btrim(repo_kind)) > 0 AND length(btrim(repo_host)) > 0 "
+            "AND length(btrim(repo_project_id)) > 0 AND length(btrim(repo_path)) > 0 "
+            "AND length(btrim(updated_by_id)) > 0 AND length(btrim(updated_by_login)) > 0",
+            name="factory_autonomy_workflows_identity_ck",
+        ),
+        {"schema": SCHEMA},
+    )
+
+    agent_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey(
+            f"{SCHEMA}.factory_autonomy_policies.agent_id",
+            ondelete="CASCADE",
+            name="factory_autonomy_workflows_agent_id_fkey",
+        ),
+        primary_key=True,
+    )
+    repo_kind: Mapped[str] = mapped_column(Text, primary_key=True)
+    repo_host: Mapped[str] = mapped_column(Text, primary_key=True)
+    repo_project_id: Mapped[str] = mapped_column(Text, primary_key=True)
+    workflow_id: Mapped[int] = mapped_column(BigInteger, primary_key=True)
+    repo_path: Mapped[str] = mapped_column(Text)
+    override_level: Mapped[int | None] = mapped_column(SmallInteger, default=None)
+    enrolled_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now()
+    )
+    updated_by_id: Mapped[str] = mapped_column(Text)
+    updated_by_login: Mapped[str] = mapped_column(Text)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
