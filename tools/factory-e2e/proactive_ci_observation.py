@@ -1,23 +1,28 @@
-"""Read a scheduled fixture run using the candidate's installed GitHub adapter."""
+"""Judge a scheduled fixture run through the candidate's scheduled-run resolver.
+
+The live smoke runs this file inside the installed candidate API pod, so it
+imports only the standard library at module level and reaches the candidate's
+own `curie_api` code inside the functions that need it.
+"""
 
 from __future__ import annotations
 
 import asyncio
-import io
 import json
 import os
 import re
 import sys
 import tempfile
-import zipfile
-from dataclasses import asdict, dataclass
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
-from urllib.parse import quote, urlsplit
+from urllib.parse import parse_qsl, unquote, urlsplit
 
 _SHA = re.compile(r"[0-9a-f]{40}")
 _REPOSITORY = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+")
-_MAX_ARTIFACT_BYTES = 1024 * 1024
+_REASON = re.compile(r"[a-z_]{1,40}")
+# The scripted replay serves recorded responses as this API origin.
+REPLAY_API = "https://api.github.com"
 
 
 class Unverified(Exception):
@@ -58,8 +63,9 @@ class FixtureTarget:
     wrapper_workflow_id: int
     child_workflow_id: int
     cron: str
-    job: str
-    assertion: str
+    job: str  # the required job's name, as the real nightly's child names it
+    test_step: str  # the step in that job that runs Vitest
+    assertion: str  # the Vitest failure annotation title, "<file> > <test name>"
     wrapper_run_id: int
 
     def __post_init__(self) -> None:
@@ -72,6 +78,7 @@ class FixtureTarget:
             or not self.ref
             or not self.cron
             or not self.job
+            or not self.test_step
             or not self.assertion
         ):
             raise Unverified("malformed_fixture_target")
@@ -90,167 +97,199 @@ def positive_id(value: Any) -> int:
     return value
 
 
-def run_attempt(
-    run: dict[str, Any],
-    target: FixtureTarget,
-    *,
-    run_id: int,
-    workflow_id: int,
-    event: str,
-    conclusion: str,
-) -> int:
-    if run.get("event") != event:
-        raise Unverified(
-            "wrapper_event_mismatch" if event == "schedule" else "child_event_mismatch"
-        )
-    if (
-        run.get("id") != run_id
-        or run.get("workflow_id") != workflow_id
-        or not isinstance(run.get("repository"), dict)
-        or run["repository"].get("id") != target.repository_id
-        or not isinstance(run.get("head_repository"), dict)
-        or run["head_repository"].get("id") != target.repository_id
-        or run.get("head_branch") != target.ref
-    ):
-        raise Unverified("run_identity_mismatch")
-    if run.get("head_sha") != target.head_sha:
-        raise Unverified("fixture_head_mismatch")
-    if run.get("status") != "completed":
-        raise Unverified("run_pending")
-    if run.get("conclusion") != conclusion:
-        raise Unverified("unexpected_run_conclusion")
-    attempt = positive_id(run.get("run_attempt"))
-    if event == "schedule" and attempt != 1:
-        raise Unverified("wrapper_rerun_ineligible")
-    return attempt
+def scheduled_source(target: FixtureTarget, repository: Any) -> Any:
+    from curie_api.factory_autonomy import BoundWorkflow, ScheduledSource
 
-
-def child_identity(receipt: dict[str, Any], target: FixtureTarget, wrapper_attempt: int) -> int:
-    expected = {
-        "repository_id": target.repository_id,
-        "wrapper_id": target.wrapper_run_id,
-        "wrapper_attempt": wrapper_attempt,
-        "event": "schedule",
-        "cron": target.cron,
-        "target_ref": target.ref,
-    }
-    if any(
-        type(receipt.get(key)) is not type(value) or receipt[key] != value
-        for key, value in expected.items()
-    ):
-        raise Unverified("dispatch_receipt_mismatch")
-    child_id = positive_id(receipt.get("child_id"))
-    if child_id == target.wrapper_run_id:
-        raise Unverified("dispatch_receipt_mismatch")
-    return child_id
-
-
-def judge_fixture(
-    target: FixtureTarget,
-    wrapper: dict[str, Any],
-    receipt: dict[str, Any],
-    child: dict[str, Any],
-    jobs: dict[str, Any],
-    vitest: dict[str, Any],
-    checks: list[dict[str, Any]],
-) -> dict[str, Any]:
-    attempt = run_attempt(
-        wrapper,
-        target,
-        run_id=target.wrapper_run_id,
-        workflow_id=target.wrapper_workflow_id,
-        event="schedule",
-        conclusion="success",
+    return ScheduledSource(
+        workflow=BoundWorkflow(repository, target.wrapper_workflow_id),
+        cron=target.cron,
+        target_ref=target.ref,
+        child_workflow_id=target.child_workflow_id,
+        job=target.job,
+        test_step=target.test_step,
     )
-    child_id = child_identity(receipt, target, attempt)
-    child_attempt = run_attempt(
-        child,
-        target,
-        run_id=child_id,
-        workflow_id=target.child_workflow_id,
-        event="workflow_dispatch",
-        conclusion="failure",
+
+
+async def resolve(
+    target: FixtureTarget, http: Any, *, api: str, token: str, repository: Any
+) -> Any:
+    """Ask the production resolver what the wrapper run admits."""
+    from curie_api.forges.github.scheduled_runs import (
+        GitHubScheduledRuns,
+        ScheduledRunPending,
+        ScheduledRunUnavailable,
     )
-    title = f"Fixture UI CI (wrapper {target.wrapper_run_id} attempt {attempt})"
-    if child_attempt != 1 or child.get("display_title") != title:
-        raise Unverified("child_dispatch_mismatch")
-    rows = jobs.get("jobs")
-    if not isinstance(rows, list) or jobs.get("total_count") != len(rows):
-        raise Unverified("incomplete_attempt_jobs")
-    ui = [job for job in rows if isinstance(job, dict) and job.get("name") == target.job]
-    if len(ui) != 1:
-        raise Unverified("required_job_unresolved")
-    job = ui[0]
+
+    runs = GitHubScheduledRuns(http, api=api, token=token, repository=repository)
+    try:
+        return await runs(scheduled_source(target, repository), target.wrapper_run_id)
+    except ScheduledRunPending:
+        raise Unverified("wrapper_pending") from None
+    except ScheduledRunUnavailable:
+        raise Unverified("observation_retryable") from None
+
+
+def judge_fixture(target: FixtureTarget, required: Any, result: Any) -> dict[str, Any]:
+    """Pass only when the resolver admits the seeded assertion from this run.
+
+    `required` is the target ref's required check names, read independently of
+    the resolver; the job must be one of them.
+
+    The fixture seeds one more failing test in a shared module, so the resolver
+    may admit other titles too. Each admission must still name this wrapper
+    run, cron, target ref, child workflow, head and job, and exactly one must
+    carry the seeded assertion.
+    """
+    from curie_api.factory_autonomy import ScheduledAdmission, ScheduledExclusion
+
+    if not isinstance(required, (list, tuple, set, frozenset)) or target.job not in required:
+        raise Unverified("required_check_not_bound")
+    if isinstance(result, ScheduledExclusion):
+        reason = result.reason if _REASON.fullmatch(str(result.reason)) else "unknown"
+        raise Unverified(f"scheduled_exclusion_{reason}")
     if (
-        job.get("run_id") != child_id
-        or job.get("run_attempt") != child_attempt
-        or job.get("head_sha") != target.head_sha
-        or job.get("conclusion") != "failure"
+        not isinstance(result, tuple)
+        or not result
+        or not all(isinstance(item, ScheduledAdmission) for item in result)
     ):
-        raise Unverified("required_job_identity_mismatch")
-    job_id = positive_id(job.get("id"))
-    steps = {
-        row.get("name"): row.get("conclusion")
-        for row in job.get("steps", [])
-        if isinstance(row, dict)
-    }
-    if steps.get("Vitest") != "failure" or any(
-        steps.get(name) != "success" for name in ("Lint", "Build", "Playwright")
-    ):
-        raise Unverified("expected_ui_step_outcomes_missing")
-    suites = vitest.get("testResults")
-    if not isinstance(suites, list) or vitest.get("success") is not False:
-        raise Unverified("original_assertion_unverified")
-    matches = [
-        assertion
-        for suite in suites
-        if isinstance(suite, dict)
-        for assertion in suite.get("assertionResults", [])
-        if isinstance(assertion, dict) and assertion.get("fullName") == target.assertion
-    ]
-    if len(matches) != 1 or matches[0].get("status") != "failed":
-        raise Unverified("original_assertion_unverified")
-    if not any(
-        check.get("head_sha") == target.head_sha
-        and check.get("name") == target.job
-        and check.get("native") is True
-        and check.get("check_id") == str(job_id)
-        and check.get("reported_state") == "failure"
-        for check in checks
-    ):
-        raise Unverified("candidate_ci_observation_missing")
+        raise Unverified("scheduled_result_malformed")
+    for item in result:
+        if (
+            item.repository.project_id != str(target.repository_id)
+            or item.wrapper.workflow_id != target.wrapper_workflow_id
+            or item.wrapper.run_id != target.wrapper_run_id
+            or item.wrapper.attempt != 1
+            or item.wrapper.cron != target.cron
+            or item.target_ref != target.ref
+            or item.child.workflow_id != target.child_workflow_id
+            or item.child.attempt != 1
+            or item.head_sha != target.head_sha
+            or item.failing_test.job != target.job
+        ):
+            raise Unverified("scheduled_admission_mismatch")
+    if len({item.work_item_key for item in result}) != len(result):
+        raise Unverified("scheduled_admission_duplicate")
+    matches = [item for item in result if item.failing_test.assertion == target.assertion]
+    if len(matches) != 1:
+        raise Unverified("original_assertion_unadmitted")
+    admitted = matches[0]
     return {
         "repository_id": target.repository_id,
         "wrapper_id": target.wrapper_run_id,
-        "wrapper_attempt": attempt,
+        "wrapper_attempt": admitted.wrapper.attempt,
         "event": "schedule",
-        "cron": target.cron,
-        "target_ref": target.ref,
-        "fixture_head_sha": target.head_sha,
-        "child_id": child_id,
-        "child_attempt": child_attempt,
-        "job_id": job_id,
-        "assertion": target.assertion,
+        "cron": admitted.wrapper.cron,
+        "target_ref": admitted.target_ref,
+        "fixture_head_sha": admitted.head_sha,
+        "child_id": admitted.child.run_id,
+        "child_attempt": admitted.child.attempt,
+        "job": admitted.failing_test.job,
+        "assertion": admitted.failing_test.assertion,
+        "work_item_key": admitted.work_item_key,
+        "admitted_assertions": [item.failing_test.assertion for item in result],
         "original_assertion": "failed",
     }
 
 
-def unpack_artifact(payload: bytes, filename: str) -> dict[str, Any]:
-    if len(payload) > _MAX_ARTIFACT_BYTES:
-        raise Unverified("artifact_too_large")
+def _query(text: str) -> tuple[tuple[str, str], ...]:
+    # A first page may be requested with or without page=1.
+    return tuple(
+        sorted(pair for pair in parse_qsl(text, keep_blank_values=True) if pair != ("page", "1"))
+    )
+
+
+class _Replay:
+    """Serve a resolver recording at the HTTP boundary.
+
+    The recording is {"source", "repository", "exchanges": [...]}; each
+    exchange holds method, url (the path and query after /repos/{owner}/{name},
+    or an absolute log URL), status, optional headers and a json or text body.
+    The harness adds "required_checks", the target ref's required check names.
+    """
+
+    def __init__(self, recording: dict[str, Any], repository: str) -> None:
+        exchanges = recording.get("exchanges")
+        if not isinstance(exchanges, list) or not exchanges:
+            raise Unverified("recording_malformed")
+        self.prefix = "/repos/" + repository
+        self.served: dict[tuple[Any, ...], list[dict[str, Any]]] = {}
+        for exchange in exchanges:
+            if (
+                not isinstance(exchange, dict)
+                or not isinstance(exchange.get("method"), str)
+                or not isinstance(exchange.get("url"), str)
+                or type(exchange.get("status")) is not int
+            ):
+                raise Unverified("recording_malformed")
+            key = self._key(exchange["method"], exchange["url"])
+            self.served.setdefault(key, []).append(exchange)
+        self.unmatched = 0
+
+    def _key(self, method: str, url: str) -> tuple[Any, ...]:
+        parts = urlsplit(url)
+        if parts.scheme:
+            return (
+                method.upper(),
+                parts.scheme,
+                parts.netloc,
+                unquote(parts.path),
+                _query(parts.query),
+            )
+        return (method.upper(), "api", unquote(parts.path), _query(parts.query))
+
+    def __call__(self, request: Any) -> Any:
+        import httpx
+
+        url = str(request.url)
+        if url.startswith(REPLAY_API + "/"):
+            parts = urlsplit(url)
+            path = unquote(parts.path)
+            if not path.startswith(self.prefix + "/"):
+                self.unmatched += 1
+                return httpx.Response(404, json={"message": "Not Found"})
+            url = path[len(self.prefix) :] + ("?" + parts.query if parts.query else "")
+        queue = self.served.get(self._key(request.method, url))
+        if not queue:
+            self.unmatched += 1
+            return httpx.Response(404, json={"message": "Not Found"})
+        # Serve recorded responses in order and repeat the last one.
+        exchange = queue.pop(0) if len(queue) > 1 else queue[0]
+        headers = exchange.get("headers") or {}
+        if "json" in exchange:
+            return httpx.Response(exchange["status"], headers=headers, json=exchange["json"])
+        return httpx.Response(
+            exchange["status"], headers=headers, content=str(exchange.get("text", "")).encode()
+        )
+
+
+async def replay_observation(target: FixtureTarget, recording: dict[str, Any]) -> dict[str, Any]:
+    """Run the recorded fixture run through the resolver and the same judgment."""
     try:
-        with zipfile.ZipFile(io.BytesIO(payload)) as archive:
-            files = archive.infolist()
-            if len(files) != 1 or files[0].filename != filename:
-                raise Unverified("unexpected_artifact_members")
-            if files[0].file_size > _MAX_ARTIFACT_BYTES:
-                raise Unverified("artifact_too_large")
-            data = json.loads(archive.read(files[0]))
-    except (OSError, TypeError, ValueError, zipfile.BadZipFile) as exc:
-        raise Unverified("invalid_artifact") from exc
-    if not isinstance(data, dict):
-        raise Unverified("invalid_artifact")
-    return data
+        import httpx
+        from curie_api.forges import types
+    except ImportError:
+        raise Unverified("scheduled_resolver_unavailable") from None
+    replay = _Replay(recording, target.repository)
+    repository = types.RepositoryRef(
+        types.GITHUB, "github.com", str(target.repository_id), target.repository
+    )
+    async with httpx.AsyncClient(transport=httpx.MockTransport(replay)) as http:
+        try:
+            result = await resolve(
+                target, http, api=REPLAY_API, token="recorded", repository=repository
+            )
+        except ImportError:
+            raise Unverified("scheduled_resolver_unavailable") from None
+        except Unverified:
+            # The resolver reads a transport error as a retryable read, so an
+            # unmatched request outranks whatever it concluded.
+            if replay.unmatched:
+                raise Unverified("recording_request_unmatched") from None
+            raise
+    if replay.unmatched:
+        raise Unverified("recording_request_unmatched")
+    # A scripted recording also records the target ref's required check names.
+    return judge_fixture(target, recording.get("required_checks"), result)
 
 
 async def installed_observation(target: FixtureTarget) -> dict[str, Any]:
@@ -258,7 +297,6 @@ async def installed_observation(target: FixtureTarget) -> dict[str, Any]:
     from curie_api.code_host_trust import code_host_verify
     from curie_api.config import get_settings
     from curie_api.forges import types
-    from curie_api.forges.github.transport import get_github_json, github_headers
     from curie_api.forges.registry import forges_registry
 
     settings = get_settings()
@@ -282,94 +320,12 @@ async def installed_observation(target: FixtureTarget) -> dict[str, Any]:
             raise Unverified("candidate_repository_mismatch")
         if resolved.default_branch != target.ref or not resolved.is_public:
             raise Unverified("candidate_fixture_target_mismatch")
-        credential = await code_host.current_installation_credential(resolved)
-        token = credential.secret
-        repo = "/repos/" + "/".join(quote(part, safe="") for part in resolved.path.split("/"))
-
-        async def get(path: str) -> dict[str, Any]:
-            return await get_github_json(
-                http,
-                api=origin,
-                token=token,
-                path=repo + path,
-                refusal="github_read_unavailable",
-            )
-
-        async def artifact(run_id: int, name: str, filename: str) -> dict[str, Any]:
-            listing = await get(f"/actions/runs/{run_id}/artifacts?per_page=100")
-            entries = listing.get("artifacts", [])
-            if not isinstance(entries, list) or listing.get("total_count") != len(entries):
-                raise Unverified("artifact_listing_incomplete")
-            matches = [
-                row
-                for row in entries
-                if isinstance(row, dict) and row.get("name") == name and row.get("expired") is False
-            ]
-            if len(matches) != 1:
-                raise Unverified("artifact_unresolved")
-            artifact_id = positive_id(matches[0].get("id"))
-            url = f"{origin}{repo}/actions/artifacts/{artifact_id}/zip"
-            redirect = await http.get(url, headers=github_headers(token), follow_redirects=False)
-            location = urlsplit(redirect.headers.get("location", ""))
-            if (
-                redirect.status_code != 302
-                or location.scheme != "https"
-                or not location.hostname
-                or location.username is not None
-                or location.password is not None
-                or not location.hostname.endswith(
-                    (
-                        ".blob.core.windows.net",
-                        ".actions.githubusercontent.com",
-                    )
-                )
-            ):
-                raise Unverified("artifact_download_unavailable")
-            data = bytearray()
-            async with http.stream("GET", location.geturl(), follow_redirects=False) as download:
-                if download.status_code != 200:
-                    raise Unverified("artifact_download_unavailable")
-                async for part in download.aiter_bytes():
-                    if len(data) + len(part) > _MAX_ARTIFACT_BYTES:
-                        raise Unverified("artifact_too_large")
-                    data.extend(part)
-            return unpack_artifact(bytes(data), filename)
-
-        wrapper = await get(f"/actions/runs/{target.wrapper_run_id}")
-        attempt = run_attempt(
-            wrapper,
-            target,
-            run_id=target.wrapper_run_id,
-            workflow_id=target.wrapper_workflow_id,
-            event="schedule",
-            conclusion="success",
-        )
-        receipt = await artifact(target.wrapper_run_id, f"dispatch-{attempt}", "dispatch.json")
-        child_id = child_identity(receipt, target, attempt)
-        child = await get(f"/actions/runs/{child_id}")
-        child_attempt = run_attempt(
-            child,
-            target,
-            run_id=child_id,
-            workflow_id=target.child_workflow_id,
-            event="workflow_dispatch",
-            conclusion="failure",
-        )
-        jobs = await get(f"/actions/runs/{child_id}/attempts/{child_attempt}/jobs?per_page=100")
-        vitest = await artifact(child_id, f"vitest-{child_attempt}", "vitest-results.json")
         required = await code_host.required_checks(resolved, target.ref)
-        if target.job not in required:
-            raise Unverified("required_check_not_bound")
-        rollup = await code_host.observe_ci(resolved, target.head_sha)
-        return judge_fixture(
-            target,
-            wrapper,
-            receipt,
-            child,
-            jobs,
-            vitest,
-            [asdict(check) for check in rollup.checks],
+        credential = await code_host.current_installation_credential(resolved)
+        result = await resolve(
+            target, http, api=origin, token=credential.secret, repository=resolved
         )
+        return judge_fixture(target, tuple(required), result)
 
 
 def main() -> int:

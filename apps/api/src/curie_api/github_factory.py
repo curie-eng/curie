@@ -353,15 +353,30 @@ def admission_result(
 async def kickoff_work_items(
     session: AsyncSession, item_ids: Collection[uuid.UUID]
 ) -> frozenset[uuid.UUID]:
-    """The WorkItems among ``item_ids`` a Slack kickoff started (#5380).
+    """The WorkItems among ``item_ids`` no label started: a Slack kickoff's
+    (#5380) or a scheduled CI item's (ADR 0299 decision 2, #6065).
 
-    No label admitted them (no stored trigger label) and their factory Slack
-    thread's origin is ``kickoff``. A WorkItem a label later readmitted stores
-    that label, so it is not one of them.
+    No label admitted them (no stored trigger label). A kickoff's factory Slack
+    thread's origin is ``kickoff``; a scheduled one is linked from its
+    scheduled item (`factory_scheduled_intake.scheduled_work_items`). A
+    WorkItem a label later readmitted stores that label, so it is not one of
+    them.
     """
 
     if not item_ids:
         return frozenset()
+    from .factory_scheduled_intake import scheduled_work_items
+
+    scheduled = await scheduled_work_items(session, item_ids)
+    unlabeled = (
+        await session.scalars(
+            select(WorkItem.id).where(
+                WorkItem.id.in_(list(scheduled)), WorkItem.trigger_label.is_(None)
+            )
+        )
+        if scheduled
+        else ()
+    )
     found = await session.scalars(
         select(WorkItem.id)
         .join(FactorySlackThread, FactorySlackThread.work_item_id == WorkItem.id)
@@ -371,7 +386,7 @@ async def kickoff_work_items(
             FactorySlackThread.origin == "kickoff",
         )
     )
-    return frozenset(found)
+    return frozenset(found) | frozenset(unlabeled)
 
 
 def admitting_label(
@@ -380,8 +395,8 @@ def admitting_label(
     """The label whose removal cancels ``item`` (#4361 decision 10), or None.
 
     The label stored when it was admitted or last readmitted. A WorkItem a
-    Slack kickoff started (one of ``kickoff_items``, from
-    `kickoff_work_items`) has none: no label removal, earlier or later,
+    Slack kickoff or a scheduled CI item started (one of ``kickoff_items``,
+    from `kickoff_work_items`) has none: no label removal, earlier or later,
     cancels it, while closing its issue still does (#5380). Any other WorkItem
     with no stored label predates the column, when the configured GitHub
     tracker label was the only install label, so it compares with that alone.

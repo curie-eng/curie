@@ -1,0 +1,362 @@
+{
+  "source": {
+    "workflow": {
+      "repository": {
+        "kind": "github",
+        "host": "github.com",
+        "project_id": "700000001",
+        "path": "acme/scheduled-ci-fixture",
+        "default_branch": null,
+        "is_public": false
+      },
+      "workflow_id": 700000011
+    },
+    "cron": "7,22,37,52 * * * *",
+    "target_ref": "main",
+    "child_workflow_id": 700000012,
+    "job": "UI (lint + vitest + build + Playwright)",
+    "test_step": "Unit tests (vitest)"
+  },
+  "repository": {
+    "kind": "github",
+    "host": "github.com",
+    "project_id": "700000001",
+    "path": "acme/scheduled-ci-fixture",
+    "default_branch": null,
+    "is_public": false
+  },
+  "note": "Recorded read-only through the production resolver from a manual (workflow_dispatch) run of the dedicated fixture wrapper after the re-mirror; bodies trimmed to fields read, repository path anonymized, signed log URLs replaced. The resolver judges it not_scheduled.",
+  "exchanges": [
+    {
+      "method": "GET",
+      "status": 200,
+      "url": "/actions/runs/70000000102",
+      "json": {
+        "id": 70000000102,
+        "head_branch": "main",
+        "head_sha": "c0ffee0000000000000000000000000000000001",
+        "event": "workflow_dispatch",
+        "status": "completed",
+        "conclusion": "failure",
+        "workflow_id": 700000011,
+        "created_at": "2026-12-04T03:21:34Z",
+        "actor": {
+          "login": "redacted-human",
+          "type": "User"
+        },
+        "run_attempt": 1,
+        "repository": {
+          "id": 700000001
+        }
+      }
+    },
+    {
+      "method": "GET",
+      "status": 200,
+      "url": "/actions/runs/70000000102/attempts/1/jobs?per_page=30&page=1",
+      "json": {
+        "total_count": 3,
+        "jobs": [
+          {
+            "id": 70000000201,
+            "run_id": 70000000102,
+            "run_attempt": 1,
+            "head_sha": "c0ffee0000000000000000000000000000000001",
+            "status": "completed",
+            "conclusion": "success",
+            "started_at": "2026-12-04T03:21:38Z",
+            "completed_at": "2026-12-04T03:21:42Z",
+            "name": "Check the schedule window",
+            "steps": [
+              {
+                "name": "Set up job",
+                "status": "completed",
+                "conclusion": "success",
+                "number": 1
+              },
+              {
+                "name": "Compare the window with the clock",
+                "status": "completed",
+                "conclusion": "success",
+                "number": 2
+              },
+              {
+                "name": "Complete job",
+                "status": "completed",
+                "conclusion": "success",
+                "number": 3
+              }
+            ]
+          },
+          {
+            "id": 70000000202,
+            "run_id": 70000000102,
+            "run_attempt": 1,
+            "head_sha": "c0ffee0000000000000000000000000000000001",
+            "status": "completed",
+            "conclusion": "success",
+            "started_at": "2026-12-04T03:21:44Z",
+            "completed_at": "2026-12-04T03:21:51Z",
+            "name": "Dispatch scheduled kind CI",
+            "steps": [
+              {
+                "name": "Set up job",
+                "status": "completed",
+                "conclusion": "success",
+                "number": 1
+              },
+              {
+                "name": "Select the target ref",
+                "status": "completed",
+                "conclusion": "success",
+                "number": 2
+              },
+              {
+                "name": "Dispatch the CI workflow",
+                "status": "completed",
+                "conclusion": "success",
+                "number": 3
+              },
+              {
+                "name": "Complete job",
+                "status": "completed",
+                "conclusion": "success",
+                "number": 4
+              }
+            ]
+          },
+          {
+            "id": 70000000204,
+            "run_id": 70000000102,
+            "run_attempt": 1,
+            "head_sha": "c0ffee0000000000000000000000000000000001",
+            "status": "completed",
+            "conclusion": "failure",
+            "started_at": "2026-12-04T03:21:54Z",
+            "completed_at": "2026-12-04T03:23:58Z",
+            "name": "Verify scheduled kind CI",
+            "steps": [
+              {
+                "name": "Set up job",
+                "status": "completed",
+                "conclusion": "success",
+                "number": 1
+              },
+              {
+                "name": "Wait for the dispatched CI result",
+                "status": "completed",
+                "conclusion": "failure",
+                "number": 2
+              },
+              {
+                "name": "Complete job",
+                "status": "completed",
+                "conclusion": "success",
+                "number": 3
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "method": "GET",
+      "status": 302,
+      "url": "/actions/jobs/70000000202/logs",
+      "headers": {
+        "location": "https://productionresultssa1.blob.core.windows.net/actions-results/00000000-0000-4000-8000-000000000001/workflow-job-run-00000000-0000-4000-8000-000000000003/logs/job/job-logs.txt?sig=recorded"
+      }
+    },
+    {
+      "method": "GET",
+      "status": 200,
+      "url": "https://productionresultssa1.blob.core.windows.net/actions-results/00000000-0000-4000-8000-000000000001/workflow-job-run-00000000-0000-4000-8000-000000000003/logs/job/job-logs.txt?sig=recorded",
+      "text": "2026-12-04T03:21:45.1948171Z ##[group]Runner Image Provisioner\n2026-12-04T03:21:45.1953733Z ##[endgroup]\n2026-12-04T03:21:45.1957422Z ##[endgroup]\n2026-12-04T03:21:45.1958033Z ##[group]Runner Image\n2026-12-04T03:21:45.1963034Z ##[endgroup]\n2026-12-04T03:21:45.1968321Z ##[endgroup]\n2026-12-04T03:21:45.3358438Z ##[group]Run set -euo pipefail\n2026-12-04T03:21:47.5157486Z env:\n2026-12-04T03:21:47.5160738Z   EVENT_NAME: workflow_dispatch\n2026-12-04T03:21:47.5161025Z   SCHEDULE: \n2026-12-04T03:21:47.5161337Z   INPUT_REF: main\n2026-12-04T03:21:47.5161625Z   INPUT_NIGHTLY: true\n2026-12-04T03:21:47.5162111Z ##[endgroup]\n2026-12-04T03:21:47.5398958Z ##[group]Run set -euo pipefail\n2026-12-04T03:21:47.5428876Z env:\n2026-12-04T03:21:47.5431741Z   TARGET_REF: main\n2026-12-04T03:21:47.5432036Z   NIGHTLY: true\n2026-12-04T03:21:47.5432303Z ##[endgroup]\n"
+    },
+    {
+      "method": "GET",
+      "status": 302,
+      "url": "/actions/jobs/70000000204/logs",
+      "headers": {
+        "location": "https://productionresultssa1.blob.core.windows.net/actions-results/00000000-0000-4000-8000-000000000001/workflow-job-run-00000000-0000-4000-8000-000000000002/logs/job/job-logs.txt?sig=recorded"
+      }
+    },
+    {
+      "method": "GET",
+      "status": 200,
+      "url": "https://productionresultssa1.blob.core.windows.net/actions-results/00000000-0000-4000-8000-000000000001/workflow-job-run-00000000-0000-4000-8000-000000000002/logs/job/job-logs.txt?sig=recorded",
+      "text": "2026-12-04T03:21:55.4991221Z ##[group]Runner Image Provisioner\n2026-12-04T03:21:55.4997336Z ##[endgroup]\n2026-12-04T03:21:55.5001631Z ##[endgroup]\n2026-12-04T03:21:55.5002398Z ##[group]Runner Image\n2026-12-04T03:21:55.5007660Z ##[endgroup]\n2026-12-04T03:21:55.5013635Z ##[endgroup]\n2026-12-04T03:21:55.6688191Z ##[group]Run python3 - <<'PY'\n2026-12-04T03:21:55.7436452Z env:\n2026-12-04T03:21:55.7442212Z   CI_RUN_ID: 70000000103\n2026-12-04T03:21:55.7442715Z ##[endgroup]\n"
+    },
+    {
+      "method": "GET",
+      "status": 200,
+      "url": "/actions/runs/70000000103",
+      "json": {
+        "id": 70000000103,
+        "head_branch": "main",
+        "head_sha": "c0ffee0000000000000000000000000000000001",
+        "event": "workflow_dispatch",
+        "status": "completed",
+        "conclusion": "failure",
+        "workflow_id": 700000012,
+        "created_at": "2026-12-04T03:21:50Z",
+        "actor": {
+          "login": "github-actions[bot]",
+          "type": "Bot"
+        },
+        "run_attempt": 1,
+        "repository": {
+          "id": 700000001
+        }
+      }
+    },
+    {
+      "method": "GET",
+      "status": 200,
+      "url": "/actions/runs/70000000103/attempts/1/jobs?per_page=30&page=1",
+      "json": {
+        "total_count": 1,
+        "jobs": [
+          {
+            "id": 70000000203,
+            "run_id": 70000000103,
+            "run_attempt": 1,
+            "head_sha": "c0ffee0000000000000000000000000000000001",
+            "status": "completed",
+            "conclusion": "failure",
+            "started_at": "2026-12-04T03:21:54Z",
+            "completed_at": "2026-12-04T03:22:02Z",
+            "name": "UI (lint + vitest + build + Playwright)",
+            "steps": [
+              {
+                "name": "Set up job",
+                "status": "completed",
+                "conclusion": "success",
+                "number": 1
+              },
+              {
+                "name": "Run actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
+                "status": "completed",
+                "conclusion": "success",
+                "number": 2
+              },
+              {
+                "name": "Install dependencies",
+                "status": "completed",
+                "conclusion": "success",
+                "number": 3
+              },
+              {
+                "name": "Lint",
+                "status": "completed",
+                "conclusion": "success",
+                "number": 4
+              },
+              {
+                "name": "Unit tests (vitest)",
+                "status": "completed",
+                "conclusion": "failure",
+                "number": 5
+              },
+              {
+                "name": "Build",
+                "status": "completed",
+                "conclusion": "skipped",
+                "number": 6
+              },
+              {
+                "name": "E2E (Playwright, stackless)",
+                "status": "completed",
+                "conclusion": "skipped",
+                "number": 7
+              },
+              {
+                "name": "Post Run actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
+                "status": "completed",
+                "conclusion": "success",
+                "number": 14
+              },
+              {
+                "name": "Complete job",
+                "status": "completed",
+                "conclusion": "success",
+                "number": 15
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "method": "GET",
+      "status": 200,
+      "url": "/check-runs/70000000203/annotations?per_page=100&page=1",
+      "json": [
+        {
+          "path": ".github",
+          "annotation_level": "failure",
+          "title": "",
+          "message": "Process completed with exit code 1."
+        },
+        {
+          "path": "tests/conversion.test.js",
+          "annotation_level": "failure",
+          "title": "tests/conversion.test.js > the shared meter symbol is m",
+          "message": "AssertionError: expected '1 cm' to be '1 m' // Object.is equality\n\nExpected: \"1 m\"\nReceived: \"1 cm\"\n\n \u276f tests/conversion.test.js:9:29\n\n"
+        },
+        {
+          "path": "tests/conversion.test.js",
+          "annotation_level": "failure",
+          "title": "tests/conversion.test.js > one hundred centimeters is one meter",
+          "message": "AssertionError: expected 10 to be 1 // Object.is equality\n\n- Expected\n+ Received\n\n- 1\n+ 10\n\n \u276f tests/conversion.test.js:5:43\n\n"
+        }
+      ]
+    },
+    {
+      "method": "GET",
+      "status": 200,
+      "url": "/actions/workflows/700000012/runs?branch=main&status=completed&per_page=20",
+      "json": {
+        "total_count": 2,
+        "workflow_runs": [
+          {
+            "id": 70000000103,
+            "head_branch": "main",
+            "head_sha": "c0ffee0000000000000000000000000000000001",
+            "event": "workflow_dispatch",
+            "status": "completed",
+            "conclusion": "failure",
+            "workflow_id": 700000012,
+            "created_at": "2026-12-04T03:21:50Z",
+            "actor": {
+              "login": "github-actions[bot]",
+              "type": "Bot"
+            },
+            "run_attempt": 1,
+            "repository": {
+              "id": 700000001
+            }
+          },
+          {
+            "id": 70000000101,
+            "head_branch": "main",
+            "head_sha": "c0ffee0000000000000000000000000000000002",
+            "event": "workflow_dispatch",
+            "status": "completed",
+            "conclusion": "failure",
+            "workflow_id": 700000012,
+            "created_at": "2026-12-03T18:15:06Z",
+            "actor": {
+              "login": "github-actions[bot]",
+              "type": "Bot"
+            },
+            "run_attempt": 1,
+            "repository": {
+              "id": 700000001
+            }
+          }
+        ]
+      }
+    }
+  ]
+}

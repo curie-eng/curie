@@ -17,7 +17,8 @@ from sqlalchemy.orm import aliased
 
 from . import factory_ci, factory_notices
 from .config import Settings
-from .forges.errors import ForgeError
+from .factory_scheduled_intake import scheduled_work_items
+from .forges.errors import ForgeError, NotFound
 from .forges.registry import forges_registry
 from .forges.trackers import (
     code_host_for_repository,
@@ -264,17 +265,31 @@ async def _read(
             item.code_host_installation_id,
             label=item.trigger_label,
         )
-        cancellation = MarkedNotice(
-            item.tracker_issue,
-            item.trigger_label or "",
-            Actor("observation", "observation"),
-            "ci-observation",
-            Disposition.CANCEL,
-            "",
-            None,
-        )
-        if await tracker.verify_current(cancellation):
-            return "invalidated", "tracker_cancelled"
+        async with sessionmaker() as session:
+            scheduled = item.id in await scheduled_work_items(session, [item.id])
+        if scheduled and item.trigger_label is None:
+            # No label started a scheduled repair (#6065): its issue's state
+            # alone decides. A closed or deleted issue cancels it.
+            try:
+                ticket = await tracker.ticket_labels(item.tracker_issue)
+            except NotFound:
+                return "invalidated", "tracker_cancelled"
+            if ticket.verified_open_issue is None:
+                return "observing", "issue_state_unavailable"
+            if not ticket.verified_open_issue:
+                return "invalidated", "tracker_cancelled"
+        else:
+            cancellation = MarkedNotice(
+                item.tracker_issue,
+                item.trigger_label or "",
+                Actor("observation", "observation"),
+                "ci-observation",
+                Disposition.CANCEL,
+                "",
+                None,
+            )
+            if await tracker.verify_current(cancellation):
+                return "invalidated", "tracker_cancelled"
         code_host = code_host_for_repository(
             registry,
             client,
