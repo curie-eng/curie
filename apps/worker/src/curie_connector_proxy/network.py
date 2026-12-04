@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import ctypes
+import errno
 import ipaddress
 import logging
 import socket
@@ -56,11 +57,21 @@ def non_loopback_addresses() -> tuple[str, ...]:
     return tuple(sorted(addresses))
 
 
+# An address that cannot be connected to from this task (a scoped link-local
+# address with no usable route, one removed since enumeration, no route to the
+# network) does not expose the listener there, so it is unreachable, not an error.
+_UNREACHABLE_ERRNOS = frozenset({errno.EADDRNOTAVAIL, errno.ENETUNREACH, errno.EHOSTUNREACH})
+
+
 async def reachable(host: str, port: int) -> bool:
     try:
         _, writer = await asyncio.wait_for(asyncio.open_connection(host, port), timeout=1)
     except ConnectionRefusedError:
         return False
+    except OSError as error:
+        if error.errno in _UNREACHABLE_ERRNOS:
+            return False
+        raise
     writer.close()
     await writer.wait_closed()
     return True

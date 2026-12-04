@@ -9,6 +9,7 @@ proxy dropped to ``PROXY_UID``) is proved on a cluster by
 from __future__ import annotations
 
 import asyncio
+import errno
 import json
 import os
 import sys
@@ -16,7 +17,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from curie_connector_proxy import hosting
+from curie_connector_proxy import hosting, network
 
 from apps.worker.tests.test_connector_proxy_proof import (
     _AUDIENCE,
@@ -97,6 +98,46 @@ def test_hosting_without_proof_still_starts_unprivileged(
     with pytest.raises(ValueError, match="did not start its loopback listeners"):
         asyncio.run(run())
     assert marker.exists()
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="covers the unprivileged start")
+def test_unusable_task_address_does_not_fail_the_listener_check(
+    tmp_path: Path, no_acl_probe: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # A runner can expose an address it cannot connect to (a scoped link-local
+    # IPv6 address, EADDRNOTAVAIL). That address does not expose the listener,
+    # so startup must still end in the listener error, not the raw OSError.
+    monkeypatch.setattr(network, "non_loopback_addresses", lambda: ("fe80::1%2",))
+    real_connection = asyncio.open_connection
+
+    async def connection(host: str, port: int, **kwargs: Any) -> Any:
+        if host == "fe80::1%2":
+            raise OSError(errno.EADDRNOTAVAIL, "Cannot assign requested address")
+        return await real_connection(host, port, **kwargs)
+
+    monkeypatch.setattr(asyncio, "open_connection", connection)
+    marker = tmp_path / "implementation-ran"
+    config = hosting.HostConfig.model_validate(_document(tmp_path, marker, proof=False))
+    with pytest.raises(ValueError, match="did not start its loopback listeners"):
+        asyncio.run(hosting.serve(config, {hosting.PASSWORD_ENV: "test-password"}))
+    assert marker.exists()
+
+
+def test_reachable_treats_only_unusable_address_errors_as_unreachable(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def failing(code: int) -> Any:
+        async def connection(host: str, port: int, **kwargs: Any) -> Any:
+            raise OSError(code, "injected")
+
+        return connection
+
+    for code in (errno.EADDRNOTAVAIL, errno.ENETUNREACH, errno.EHOSTUNREACH):
+        monkeypatch.setattr(asyncio, "open_connection", failing(code))
+        assert asyncio.run(network.reachable("fe80::1%2", 8000)) is False
+    monkeypatch.setattr(asyncio, "open_connection", failing(errno.EACCES))
+    with pytest.raises(OSError):
+        asyncio.run(network.reachable("10.0.0.1", 8000))
 
 
 def _isolation_as_current_user(
