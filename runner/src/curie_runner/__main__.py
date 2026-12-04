@@ -15,7 +15,8 @@ import contextlib
 import json
 import logging
 import os
-from collections.abc import Awaitable, Callable, Mapping
+import threading
+from collections.abc import Awaitable, Callable, Iterator, Mapping
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
@@ -31,6 +32,7 @@ from curie_telemetry import bootstrap_service_telemetry
 from plugin_format import CHANNEL_READ_SERVER_NAME
 
 from . import __version__
+from . import connectors as _connectors_module
 from .adapter import (
     ClaudeAgentSession,
     ModelSession,
@@ -159,6 +161,7 @@ from .memory_facts import (
 )
 from .memory_rules_context import Failed as RulesFailed
 from .memory_rules_context import MemoryRulesContextGate, blocked_explanation
+from .memory_rules_context import Outcome as RulesOutcome
 from .memory_rules_context import attach_gate as attach_rules_gate
 from .otel import RunTracer, build_tracer_provider
 from .platform_slack.capability import ChannelReadTurn, url_origin
@@ -182,6 +185,7 @@ from .publication_precheck import PublicationPrecheck
 from .redact import collect_held_secrets, install_stdout_redaction, register_held_secrets
 from .requester_context import BLOCKED_EXPLANATION as REQUESTER_BLOCKED_EXPLANATION
 from .requester_context import Failed as RequesterFailed
+from .requester_context import Outcome as RequesterOutcome
 from .requester_context import RequesterContextGate, attach_gate
 from .route_callers import (
     connector_urls,
@@ -1239,60 +1243,72 @@ def build_runner(
         )
         approval_gate.memory_tools_mounted = memory_tools_mounted
     workspace_cwd = str(mounted_workspace) if mounted_workspace is not None else None
-    derived_mcp_servers = derive_mcp_servers(
-        config.session.plugin_dir,
-        release=config.connector_release,
-        agent=config.connector_agent,
-        namespace=config.connector_namespace,
-        endpoints=config.connector_endpoints,
-        caller_header=config.connector_caller_token is not None,
-        env=os.environ,
-    )
-    # A policy approval cannot carry a call to these through the caller proxy
-    # (#3552); the gate sends the model to the permission path instead.
-    if approval_gate is not None:
-        approval_gate.proxied_connector_servers = proxied_connector_servers(derived_mcp_servers)
-    # Expand hosted Bearer ${NAME} headers in memory and drop NAME so Bash
-    # cannot read the PAT from the process env (#2559). The on-disk catalog
-    # keeps the placeholder; derive_mcp_servers never sees a value.
-    spawn_env = sdk_env if sdk_env is not None else os.environ
-    uploads = upload_endpoints(
-        config.session.plugin_dir,
-        agent=config.connector_agent,
-        endpoints=config.connector_endpoints,
-    )
-    for target_env in (spawn_env, os.environ):
-        target_env.pop(UPLOADS_ENV, None)
-        if uploads:
-            target_env[UPLOADS_ENV] = json.dumps(uploads, sort_keys=True)
-    # Snapshot optional binding presence before hosted credential custody.
-    # Reuse the same immutable projection for redaction and actual mounting.
-    bundle_servers = bundle_mcp_servers(config.session.plugin_dir)
-    held_secrets = collect_held_secrets(
-        config,
-        environments=(os.environ, sdk_env or {}),
-        credential_names=DEFAULT_CREDENTIAL_ENV_KEYS,
-        connector_names=declared_secret_names(config.session.plugin_dir),
-        server_groups=(bundle_servers, derived_mcp_servers),
-    )
-    # Before any header is materialized: the hosted-header channel (#5378)
-    # relays exactly the values only this process will hold.
-    derived_headers = derived_header_placeholders(derived_mcp_servers)
-    dropped = materialize_hosted_bearer_headers(derived_mcp_servers, spawn_env)
-    if spawn_env is not os.environ:
-        drop_connector_secret_names(os.environ, dropped)
-    # The caller token is a platform credential. Expand it into the hosted
-    # header, then drop the name from both the spawn mapping and the process
-    # env. Bash and hooks must not inherit it (#3550).
-    if spawn_env is os.environ:
-        materialize_connector_caller_headers(derived_mcp_servers, os.environ)
-        route_tokens = take_route_tokens(os.environ)
-    else:
-        materialize_connector_caller_headers(derived_mcp_servers, spawn_env, os.environ)
-        route_tokens = take_route_tokens(spawn_env, os.environ)
-    # ADR 0240 decision 4: a stdio server a connector route names as a caller
-    # runs under the runner, not the CLI, and gets its route tokens on a pipe.
-    declared_callers = route_callers(config.session.plugin_dir, agent=config.connector_agent)
+    with _reuse_connector_yaml():
+        derived_mcp_servers = derive_mcp_servers(
+            config.session.plugin_dir,
+            release=config.connector_release,
+            agent=config.connector_agent,
+            namespace=config.connector_namespace,
+            endpoints=config.connector_endpoints,
+            caller_header=config.connector_caller_token is not None,
+            env=os.environ,
+        )
+        # A policy approval cannot carry a call to these through the caller proxy
+        # (#3552); the gate sends the model to the permission path instead.
+        if approval_gate is not None:
+            approval_gate.proxied_connector_servers = proxied_connector_servers(derived_mcp_servers)
+        # Expand hosted Bearer ${NAME} headers in memory and drop NAME so Bash
+        # cannot read the PAT from the process env (#2559). The on-disk catalog
+        # keeps the placeholder; derive_mcp_servers never sees a value.
+        spawn_env = sdk_env if sdk_env is not None else os.environ
+        uploads = upload_endpoints(
+            config.session.plugin_dir,
+            agent=config.connector_agent,
+            endpoints=config.connector_endpoints,
+        )
+        for target_env in (spawn_env, os.environ):
+            target_env.pop(UPLOADS_ENV, None)
+            if uploads:
+                target_env[UPLOADS_ENV] = json.dumps(uploads, sort_keys=True)
+        # Snapshot optional binding presence before hosted credential custody.
+        # Reuse the same immutable projection for redaction and actual mounting.
+        bundle_servers = bundle_mcp_servers(config.session.plugin_dir)
+        held_secrets = collect_held_secrets(
+            config,
+            environments=(os.environ, sdk_env or {}),
+            credential_names=DEFAULT_CREDENTIAL_ENV_KEYS,
+            connector_names=declared_secret_names(config.session.plugin_dir),
+            server_groups=(bundle_servers, derived_mcp_servers),
+        )
+        # Before any header is materialized: the hosted-header channel (#5378)
+        # relays exactly the values only this process will hold.
+        derived_headers = derived_header_placeholders(derived_mcp_servers)
+        dropped = materialize_hosted_bearer_headers(derived_mcp_servers, spawn_env)
+        if spawn_env is not os.environ:
+            drop_connector_secret_names(os.environ, dropped)
+        # The caller token is a platform credential. Expand it into the hosted
+        # header, then drop the name from both the spawn mapping and the process
+        # env. Bash and hooks must not inherit it (#3550).
+        if spawn_env is os.environ:
+            materialize_connector_caller_headers(derived_mcp_servers, os.environ)
+            route_tokens = take_route_tokens(os.environ)
+        else:
+            materialize_connector_caller_headers(derived_mcp_servers, spawn_env, os.environ)
+            route_tokens = take_route_tokens(spawn_env, os.environ)
+        # ADR 0240 decision 4: a stdio server a connector route names as a caller
+        # runs under the runner, not the CLI, and gets its route tokens on a pipe.
+        declared_callers = route_callers(config.session.plugin_dir, agent=config.connector_agent)
+        boot_connector_urls = (
+            connector_urls(
+                config.session.plugin_dir,
+                release=config.connector_release,
+                agent=config.connector_agent,
+                namespace=config.connector_namespace,
+                endpoints=config.connector_endpoints,
+            )
+            if declared_callers and not fake_model
+            else {}
+        )
     # Fake-model boots never execute bundle servers, including startup code
     # that could call an external service before the first tool invocation.
     if declared_callers and not fake_model:
@@ -1300,13 +1316,7 @@ def build_runner(
             bundle_servers,
             callers=declared_callers,
             tokens=route_tokens,
-            connector_urls=connector_urls(
-                config.session.plugin_dir,
-                release=config.connector_release,
-                agent=config.connector_agent,
-                namespace=config.connector_namespace,
-                endpoints=config.connector_endpoints,
-            ),
+            connector_urls=boot_connector_urls,
             source_env=os.environ,
             lock_library=route_caller_lock_library(os.environ),
             # The bundle root, as the capability probe uses, never a
@@ -1735,13 +1745,29 @@ def build_runner(
     async def initialize_session() -> None:
         nonlocal preflight_block, real_options
         if preflight_block is None and bound_contract.contract.execution is not None:
-            outcome = await requester_gate.wait()
+            outcome: RequesterOutcome | None = None
+            rules_outcome: RulesOutcome | None = None
+
+            async def wait_requester() -> None:
+                nonlocal outcome
+                outcome = await requester_gate.wait()
+                if isinstance(outcome, RequesterFailed):
+                    # Blocked before any model session: a learned rules envelope
+                    # still to come is answered as such, never acknowledged.
+                    rules_gate.block()
+                    gate_tasks.cancel_scope.cancel()
+
+            async def wait_rules() -> None:
+                nonlocal rules_outcome
+                rules_outcome = await rules_gate.wait()
+
+            async with anyio.create_task_group() as gate_tasks:
+                gate_tasks.start_soon(wait_requester)
+                gate_tasks.start_soon(wait_rules)
+
             if isinstance(outcome, RequesterFailed):
                 preflight_block = REQUESTER_BLOCKED_EXPLANATION
-                # Blocked before any model session: a learned rules envelope
-                # still to come is answered as such, never acknowledged.
-                rules_gate.block()
-            elif isinstance(rules_outcome := await rules_gate.wait(), RulesFailed):
+            elif isinstance(rules_outcome, RulesFailed):
                 # The session waits for both acknowledgments (#5798).
                 preflight_block = blocked_explanation(rules_outcome.reason)
         if build_real_options is not None:
@@ -2285,6 +2311,40 @@ def _serve_executor(config: RunnerConfig, serving_token: str | None) -> None:
         },
     )
     web.run_app(app, host="0.0.0.0", port=config.port)
+
+
+_CONNECTOR_YAML_CACHE_LOCK = threading.Lock()
+
+
+@contextlib.contextmanager
+def _reuse_connector_yaml() -> Iterator[None]:
+    """Parse connectors.yaml and deploy.yaml once across synchronous boot helpers."""
+
+    with _CONNECTOR_YAML_CACHE_LOCK:
+        orig_read = _connectors_module._read  # noqa: SLF001
+        orig_allowlist = _connectors_module._allowlist  # noqa: SLF001
+        read_cache: dict[Path, Any] = {}
+        allowlist_cache: dict[tuple[Path, str], frozenset[str] | None] = {}
+
+        def cached_read(plugin_dir: str | Path) -> Any:
+            key = Path(plugin_dir)
+            if key not in read_cache:
+                read_cache[key] = orig_read(plugin_dir)
+            return read_cache[key]
+
+        def cached_allowlist(plugin_dir: str | Path, agent: str) -> frozenset[str] | None:
+            key = (Path(plugin_dir), agent)
+            if key not in allowlist_cache:
+                allowlist_cache[key] = orig_allowlist(plugin_dir, agent)
+            return allowlist_cache[key]
+
+        _connectors_module._read = cached_read  # noqa: SLF001
+        _connectors_module._allowlist = cached_allowlist  # noqa: SLF001
+        try:
+            yield
+        finally:
+            _connectors_module._read = orig_read  # noqa: SLF001
+            _connectors_module._allowlist = orig_allowlist  # noqa: SLF001
 
 
 def _serve() -> None:
