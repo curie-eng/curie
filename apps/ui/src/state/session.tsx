@@ -8,6 +8,8 @@ import {
   isUnauthorized,
   logoutConsoleSession,
   onUnauthorized,
+  principalIdentity,
+  setExpectedPrincipal,
   type ConsoleSession,
 } from "../api/client";
 import { ConsoleGateFrame, LoginScreen } from "../components/LoginScreen";
@@ -26,7 +28,9 @@ import { StoreProvider } from "./store";
 // router accepts only the platform key or a sandbox token). It triggers one
 // deduplicated re-probe of the session; only a 401 from that probe returns to
 // the login screen. A live probe, or one the rate limiter refused, keeps the
-// operator where they are and leaves the view to show its own error.
+// operator where they are and leaves the view to show its own error. A 409
+// expected-principal refusal (the shared cookie now names someone else)
+// triggers the same re-probe.
 
 // The least time between focus-triggered session re-probes.
 const FOCUS_RECHECK_MS = 15_000;
@@ -53,9 +57,22 @@ type GateState =
 
 // Who a session belongs to. Tabs share the cookie, so another tab can replace
 // the session this tab was rendered for. Cache keys written after an await
-// include it, so a late response lands under the identity that sent it.
+// include it, so a late response lands under the identity that sent it. It is
+// the same identity every write names to the API (X-Curie-Expected-Principal).
 export function identityOf(session: ConsoleSession): string {
-  return `${session.kind ?? "operator"}:${session.subject ?? ""}`;
+  return principalIdentity(session);
+}
+
+// Entering signedIn names the identity every write acts as before anything
+// behind the gate renders; entering signedOut clears it.
+function enterSignedIn(session: ConsoleSession): GateState {
+  setExpectedPrincipal(principalIdentity(session));
+  return { kind: "signedIn", session };
+}
+
+function enterSignedOut(notice: string | null): GateState {
+  setExpectedPrincipal(null);
+  return { kind: "signedOut", notice };
 }
 
 function unavailableMessage(e: unknown): string {
@@ -88,7 +105,7 @@ export function ConsoleSessionGate({ children }: { children: ReactNode }) {
         // Cached responses belong to the session that fetched them (the global
         // staleTime would otherwise serve them to the next sign-in unrefetched).
         queryClient.clear();
-        setState({ kind: "signedOut", notice: null });
+        setState(enterSignedOut(null));
       }
     } catch {
       // A failed logout leaves the console up. The cookie is still live.
@@ -100,12 +117,12 @@ export function ConsoleSessionGate({ children }: { children: ReactNode }) {
     getConsoleSession()
       .then((session) => {
         if (!live) return;
-        setState(acceptsSession(session) ? { kind: "signedIn", session } : { kind: "signedOut", notice: null });
+        setState(acceptsSession(session) ? enterSignedIn(session) : enterSignedOut(null));
       })
       .catch((e: unknown) => {
         if (!live) return;
         setState(
-          isUnauthorized(e) ? { kind: "signedOut", notice: null } : { kind: "unavailable", message: unavailableMessage(e) },
+          isUnauthorized(e) ? enterSignedOut(null) : { kind: "unavailable", message: unavailableMessage(e) },
         );
       });
     return () => {
@@ -141,7 +158,7 @@ export function ConsoleSessionGate({ children }: { children: ReactNode }) {
             if (live && held && acceptsSession(probed) && identityOf(probed) !== identityOf(held)) {
               queryClient.clear();
               sessionRef.current = probed;
-              setState({ kind: "signedIn", session: probed });
+              setState(enterSignedIn(probed));
             }
           },
           (e: unknown) => {
@@ -149,7 +166,7 @@ export function ConsoleSessionGate({ children }: { children: ReactNode }) {
               const notice =
                 sessionRef.current?.kind === "principal" ? PRINCIPAL_EXPIRED_NOTICE : EXPIRED_NOTICE;
               queryClient.clear();
-              setState({ kind: "signedOut", notice });
+              setState(enterSignedOut(notice));
             }
           },
         )
@@ -225,7 +242,7 @@ export function ConsoleSessionGate({ children }: { children: ReactNode }) {
             notice={state.notice}
             onSignedIn={(session) => {
               queryClient.clear();
-              setState({ kind: "signedIn", session });
+              setState(enterSignedIn(session));
             }}
           />
         </StoreProvider>

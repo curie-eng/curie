@@ -102,13 +102,63 @@ export function onUnauthorized(listener: UnauthorizedListener): () => void {
   };
 }
 
+// Every tab shares the one session cookie, so a sign-in in another tab can swap
+// the credential under this one. Each write names the identity this tab was
+// rendered for, and the API refuses it (409) when the live cookie names
+// someone else. The session gate sets the identity on sign-in and clears it on
+// sign-out.
+export const EXPECTED_PRINCIPAL_HEADER = "X-Curie-Expected-Principal";
+const EXPECTED_PRINCIPAL_REFUSALS = new Set(["expected_principal_mismatch", "expected_principal_required"]);
+
+let expectedPrincipal: string | null = null;
+
+// The identity GET /console/session names, as the API compares it: kind and subject.
+export function principalIdentity(session: ConsoleSession): string {
+  return `${session.kind ?? "operator"}:${session.subject ?? ""}`;
+}
+
+export function setExpectedPrincipal(identity: string | null): void {
+  expectedPrincipal = identity;
+}
+
+// Subjects are free-form and fetch refuses a non-Latin-1 header value, so the
+// identity travels percent-encoded; the API decodes it before comparing.
+function withExpectedPrincipal(init: RequestInit): RequestInit {
+  const method = (init.method ?? "GET").toUpperCase();
+  if (expectedPrincipal === null || method === "GET" || method === "HEAD") return init;
+  const headers = new Headers(init.headers);
+  headers.set(EXPECTED_PRINCIPAL_HEADER, encodeURIComponent(expectedPrincipal));
+  return { ...init, headers };
+}
+
+async function isExpectedPrincipalRefusal(resp: Response): Promise<boolean> {
+  if (resp.status !== 409) return false;
+  const body: unknown = await resp
+    .clone()
+    .json()
+    .catch(() => null);
+  if (!body || typeof body !== "object" || !("detail" in body)) return false;
+  const detail = (body as { detail: unknown }).detail;
+  return typeof detail === "string" && EXPECTED_PRINCIPAL_REFUSALS.has(detail);
+}
+
+function notifyUnauthorized(): void {
+  for (const listener of [...unauthorizedListeners]) listener();
+}
+
 // The one wrapper every protected call goes through: the session cookie is the
-// only credential, and a 401 notifies the listeners above. It neither throws on
-// a status nor reads the body; callers keep their own error mapping.
+// only credential, and a 401 or an expected-principal 409 notifies the listeners
+// above. It never throws on a status and reads only a clone of a 409 body;
+// callers keep their own error mapping.
 async function request(path: string, init: RequestInit = {}): Promise<Response> {
-  const resp = await fetch(url(path), { ...init, credentials: "same-origin" });
+  const resp = await fetch(url(path), { ...withExpectedPrincipal(init), credentials: "same-origin" });
   if (resp.status === 401) {
-    for (const listener of [...unauthorizedListeners]) listener();
+    notifyUnauthorized();
+  } else if (await isExpectedPrincipalRefusal(resp)) {
+    // The cookie now names someone else. The write is dropped on purpose, never
+    // retried as the new identity: the gate re-probes, and the caller still gets
+    // the 409 to map to its own error.
+    notifyUnauthorized();
   }
   return resp;
 }
@@ -1001,11 +1051,17 @@ export async function getConsoleSignInMethods(): Promise<ConsoleSignInMethods> {
 
 // End the cookie session. Direct fetch, same as the probe: a 401 here is the
 // answer, not a signal to re-probe. True only when the API clears the cookie.
+// It still names the expected identity, so a tab cannot end the session another
+// person's sign-in put in the cookie; that refusal re-probes like any other.
 export async function logoutConsoleSession(): Promise<boolean> {
   const resp = await fetch(url("/console/logout"), {
-    method: "POST",
+    ...withExpectedPrincipal({ method: "POST" }),
     credentials: "same-origin",
   });
+  if (await isExpectedPrincipalRefusal(resp)) {
+    notifyUnauthorized();
+    return false;
+  }
   return resp.status === 204;
 }
 
