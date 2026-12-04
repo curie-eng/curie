@@ -11,6 +11,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+from proactive_ci_admission import GENUINE_TRIGGER, SUBSTITUTED_TRIGGER
 from proactive_ci_observation import (
     FixtureTarget,
     Unverified,
@@ -34,6 +35,16 @@ CASES = (
     "unknown",
 )
 REHEARSAL = "relay-rehearsal"
+# The admission proof's two legs (README "Scheduled CI acceptance"): leg 1 reads
+# a genuine schedule run of the real nightly, leg 2 admits a manual fixture run
+# with its event and cron substituted.
+LEG_CASES = ("schedule-read", "substituted-admission")
+LEGS = {
+    "schedule-read": ("leg_1_schedule_read", "leg-1-schedule-read"),
+    "substituted-admission": ("leg_2_substituted_admission", "leg-2-substituted-admission"),
+}
+# Every step after settings needs a proved admission.
+ADMISSION_STEPS = CASES[1:]
 ROOT = Path(__file__).resolve().parents[2]
 
 
@@ -78,6 +89,152 @@ def _verify_settings(
     return {**row, "actor_role": "console_operator", **result}
 
 
+def _scripted_leg(leg: str, config: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any]]:
+    from proactive_ci_legs import replay_schedule_read, scripted_substituted_admission
+
+    paths = config["leg_recordings"]
+    if leg == "schedule-read":
+        recording = read_object(Path(paths["schedule_read"]))
+        return asyncio.run(replay_schedule_read(recording["nightly"], recording)), recording
+    recording = read_object(Path(paths["substituted_admission"]))
+    facts = read_object(Path(paths["admission_facts"]))
+    report = asyncio.run(scripted_substituted_admission(recording, facts))
+    return report, recording
+
+
+def _live_leg(
+    leg: str, candidate: str, config: dict[str, Any], evidence: Path
+) -> tuple[dict[str, Any], dict[str, Any] | None]:
+    if leg == "schedule-read":
+        from proactive_ci_legs import live_schedule_read
+
+        return live_schedule_read(config)
+    from proactive_ci_live import live_substituted_admission
+
+    fixture = FixtureTarget(**config["fixture"])
+    return live_substituted_admission(config, fixture, candidate, evidence)
+
+
+def run_leg(
+    leg: str, mode: str, candidate: str, config: dict[str, Any], evidence: Path
+) -> dict[str, Any]:
+    """Run one leg, write its report and the recording beside it."""
+
+    key, stem = LEGS[leg]
+    recording: dict[str, Any] | None = None
+    try:
+        if mode == "scripted":
+            report, recording = _scripted_leg(leg, config)
+        else:
+            report, recording = _live_leg(leg, candidate, config, evidence)
+    except Unverified as error:
+        report = {"status": "fail", "reason": str(error)}
+    except (KeyError, TypeError, ValueError, OSError, subprocess.SubprocessError):
+        report = {"status": "fail", "reason": "leg_input_or_environment_unavailable"}
+    report = {**report, "leg": key, "candidate_sha": candidate}
+    if recording is not None:
+        name = f"{stem}.recording.json"
+        write_observation(evidence / name, recording)
+        report["recording"] = name
+    write_observation(evidence / f"{stem}.json", report)
+    return report
+
+
+def read_leg(leg: str, candidate: str, evidence: Path) -> dict[str, Any]:
+    """A leg another verify wrote for this same candidate, else a failed leg."""
+
+    key, stem = LEGS[leg]
+    path = evidence / f"{stem}.json"
+    if not path.exists():
+        return {"leg": key, "status": "fail", "reason": "leg_evidence_missing"}
+    try:
+        report = read_object(path)
+    except (Unverified, ValueError, OSError):
+        return {"leg": key, "status": "fail", "reason": "leg_evidence_unreadable"}
+    if report.get("candidate_sha") != candidate:
+        return {"leg": key, "status": "fail", "reason": "leg_evidence_other_candidate"}
+    return report
+
+
+def admission_label(legs: dict[str, dict[str, Any]]) -> tuple[str, list[str]]:
+    """What the two legs prove about admission, and the legs that failed.
+
+    Leg 2 counts as a genuine schedule admission only when its run's event
+    really was ``schedule``; a substituted manual run is labelled as one.
+    """
+
+    failed = [key for key, report in legs.items() if report.get("status") != "pass"]
+    if failed:
+        return "failed", failed
+    leg_2 = legs["leg_2_substituted_admission"]
+    basis, event = leg_2.get("trigger"), leg_2.get("original_event")
+    if basis == SUBSTITUTED_TRIGGER and event == "workflow_dispatch":
+        return f"passed ({SUBSTITUTED_TRIGGER})", []
+    if basis == GENUINE_TRIGGER and event == "schedule":
+        return f"passed ({GENUINE_TRIGGER})", []
+    return "failed", ["leg_2_substituted_admission"]
+
+
+def _step(name: str, candidate: str, admission: str, failed: list[str]) -> dict[str, Any]:
+    row: dict[str, Any] = {
+        "case": name,
+        "status": "pending",
+        "reason": "downstream_product_check_unavailable",
+        "command": [
+            "python3",
+            "tools/factory-e2e/proactive_ci.py",
+            "verify",
+            "--case",
+            name,
+            "--candidate",
+            candidate,
+        ],
+        "actor_role": None,
+        "candidate_sha": candidate,
+        "fixture_head_sha": None,
+        "run_ids": [],
+    }
+    if name in ADMISSION_STEPS:
+        row["admission"] = admission
+        if failed:
+            # The step's own product check stays unclaimed either way.
+            row.update(status="fail", reason="scheduled_admission_unproved", failed_legs=failed)
+    return row
+
+
+def verify(
+    mode: str, candidate: str, config: dict[str, Any], evidence: Path, case: str
+) -> dict[str, Any]:
+    ran = LEG_CASES if case == "all" else tuple(leg for leg in LEG_CASES if leg == case)
+    legs = {
+        LEGS[leg][0]: (
+            run_leg(leg, mode, candidate, config, evidence)
+            if leg in ran
+            else read_leg(leg, candidate, evidence)
+        )
+        for leg in LEG_CASES
+    }
+    admission, failed = admission_label(legs)
+    # A leg case reports the steps that depend on admission; settings does not.
+    steps = CASES if case == "all" else ADMISSION_STEPS if case in LEG_CASES else (case,)
+    rows = [
+        _verify_settings(mode, config, candidate, evidence)
+        if name == "settings"
+        else _step(name, candidate, admission, failed)
+        for name in steps
+    ]
+    statuses = {row["status"] for row in rows}
+    if any(legs[LEGS[leg][0]].get("status") != "pass" for leg in ran):
+        statuses.add("fail")
+    status = "fail" if "fail" in statuses else "pending" if "pending" in statuses else "pass"
+    return {
+        "status": status,
+        "legs": legs,
+        "admission": admission,
+        "cases": rows,
+    }
+
+
 def execute(
     phase: str,
     candidate: str,
@@ -95,33 +252,7 @@ def execute(
             from proactive_ci_live import live_repair
 
             return live_repair(config, FixtureTarget(**config["fixture"]), candidate, evidence)
-        cases = CASES if case == "all" else (case,)
-        rows = [
-            _verify_settings(mode, config, candidate, evidence)
-            if name == "settings"
-            else {
-                "case": name,
-                "status": "pending",
-                "reason": "downstream_product_check_unavailable",
-                "command": [
-                    "python3",
-                    "tools/factory-e2e/proactive_ci.py",
-                    "verify",
-                    "--case",
-                    name,
-                    "--candidate",
-                    candidate,
-                ],
-                "actor_role": None,
-                "candidate_sha": candidate,
-                "fixture_head_sha": None,
-                "run_ids": [],
-            }
-            for name in cases
-        ]
-        statuses = {row["status"] for row in rows}
-        status = "fail" if "fail" in statuses else "pending" if "pending" in statuses else "pass"
-        return {"status": status, "cases": rows}
+        return verify(mode, candidate, config, evidence, case)
     if mode == "scripted":
         if phase == "cleanup":
             return {"status": "pass", "scope": "scripted_no_external_resources"}
@@ -147,7 +278,7 @@ def main() -> int:
     parser.add_argument("--config", type=Path, required=True)
     parser.add_argument("--candidate", required=True)
     parser.add_argument("--evidence-dir", type=Path, required=True)
-    parser.add_argument("--case", choices=("all", *CASES, REHEARSAL))
+    parser.add_argument("--case", choices=("all", *LEG_CASES, *CASES, REHEARSAL))
     args = parser.parse_args()
     if args.case is not None and args.phase != "verify":
         parser.error("--case requires verify")

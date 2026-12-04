@@ -1,0 +1,1470 @@
+{
+  "kind": "schedule_read",
+  "nightly": {
+    "repository": "curie-eng/curie",
+    "repository_id": 1290031396,
+    "wrapper_workflow_id": 364994617,
+    "child_workflow_id": 307513450,
+    "cron": "15 6 * * *",
+    "target_ref": "main",
+    "job": "UI (lint + vitest + build + Playwright)",
+    "test_step": "Unit tests (vitest)",
+    "workflow_path": ".github/workflows/nightly-kind.yaml",
+    "lookback_hours": 72
+  },
+  "since": "2026-12-01T13:58:01.926023+00:00",
+  "source": {
+    "workflow_id": 364994617,
+    "cron": "15 6 * * *",
+    "target_ref": "main",
+    "child_workflow_id": 307513450,
+    "job": "UI (lint + vitest + build + Playwright)",
+    "test_step": "Unit tests (vitest)"
+  },
+  "repository": {
+    "kind": "github",
+    "host": "github.com",
+    "project_id": "1290031396",
+    "path": "curie-eng/curie"
+  },
+  "exchanges": [
+    {
+      "method": "GET",
+      "status": 200,
+      "url": "/actions/workflows/364994617/runs?event=schedule&status=completed&per_page=50&page=1",
+      "json": {
+        "total_count": 255,
+        "workflow_runs": [
+          {
+            "id": 47333758002,
+            "workflow_id": 364994617,
+            "event": "schedule",
+            "run_attempt": 1,
+            "status": "completed",
+            "conclusion": "success",
+            "head_sha": "61d292b820f4eb30a7d48797c5c75bc99dd3ccdd",
+            "head_branch": "main",
+            "created_at": "2026-12-04T12:23:14Z",
+            "repository": {
+              "id": 1290031396
+            }
+          },
+          {
+            "id": 47307942936,
+            "workflow_id": 364994617,
+            "event": "schedule",
+            "run_attempt": 1,
+            "status": "completed",
+            "conclusion": "success",
+            "head_sha": "61d292b820f4eb30a7d48797c5c75bc99dd3ccdd",
+            "head_branch": "main",
+            "created_at": "2026-12-04T09:35:27Z",
+            "repository": {
+              "id": 1290031396
+            }
+          },
+          {
+            "id": 47281329000,
+            "workflow_id": 364994617,
+            "event": "schedule",
+            "run_attempt": 1,
+            "status": "completed",
+            "conclusion": "success",
+            "head_sha": "95a47799ecee91ab37cb7d88c46a7a69cc68cab0",
+            "head_branch": "main",
+            "created_at": "2026-12-04T06:26:26Z",
+            "repository": {
+              "id": 1290031396
+            }
+          },
+          {
+            "id": 47240152804,
+            "workflow_id": 364994617,
+            "event": "schedule",
+            "run_attempt": 1,
+            "status": "completed",
+            "conclusion": "success",
+            "head_sha": "0d9d11e216353798333bdf599b7e466e29b3eb57",
+            "head_branch": "main",
+            "created_at": "2026-12-04T01:02:04Z",
+            "repository": {
+              "id": 1290031396
+            }
+          },
+          {
+            "id": 47173587405,
+            "workflow_id": 364994617,
+            "event": "schedule",
+            "run_attempt": 1,
+            "status": "completed",
+            "conclusion": "success",
+            "head_sha": "33bb2f3d9c018451d4c6f24fc3883734846a76b6",
+            "head_branch": "main",
+            "created_at": "2026-12-03T18:25:18Z",
+            "repository": {
+              "id": 1290031396
+            }
+          },
+          {
+            "id": 47106320871,
+            "workflow_id": 364994617,
+            "event": "schedule",
+            "run_attempt": 1,
+            "status": "completed",
+            "conclusion": "failure",
+            "head_sha": "33bb2f3d9c018451d4c6f24fc3883734846a76b6",
+            "head_branch": "main",
+            "created_at": "2026-12-03T12:30:38Z",
+            "repository": {
+              "id": 1290031396
+            }
+          },
+          {
+            "id": 47078892120,
+            "workflow_id": 364994617,
+            "event": "schedule",
+            "run_attempt": 1,
+            "status": "completed",
+            "conclusion": "success",
+            "head_sha": "33bb2f3d9c018451d4c6f24fc3883734846a76b6",
+            "head_branch": "main",
+            "created_at": "2026-12-03T09:43:42Z",
+            "repository": {
+              "id": 1290031396
+            }
+          },
+          {
+            "id": 47051389100,
+            "workflow_id": 364994617,
+            "event": "schedule",
+            "run_attempt": 1,
+            "status": "completed",
+            "conclusion": "success",
+            "head_sha": "21e5d0fc22e994b6e777d81a0c99a3641aee1a82",
+            "head_branch": "main",
+            "created_at": "2026-12-03T06:36:56Z",
+            "repository": {
+              "id": 1290031396
+            }
+          },
+          {
+            "id": 47006673748,
+            "workflow_id": 364994617,
+            "event": "schedule",
+            "run_attempt": 1,
+            "status": "completed",
+            "conclusion": "success",
+            "head_sha": "a2d951373b4d685ea14181ad2b901e4fcf7e405c",
+            "head_branch": "main",
+            "created_at": "2026-12-03T00:51:11Z",
+            "repository": {
+              "id": 1290031396
+            }
+          },
+          {
+            "id": 46940508464,
+            "workflow_id": 364994617,
+            "event": "schedule",
+            "run_attempt": 1,
+            "status": "completed",
+            "conclusion": "failure",
+            "head_sha": "5f61db4f2d5ff7b8149b9dea98812dee6965331c",
+            "head_branch": "main",
+            "created_at": "2026-12-02T18:28:21Z",
+            "repository": {
+              "id": 1290031396
+            }
+          },
+          {
+            "id": 46881782960,
+            "workflow_id": 364994617,
+            "event": "schedule",
+            "run_attempt": 1,
+            "status": "completed",
+            "conclusion": "success",
+            "head_sha": "f067cd588e6d83a84e116f465ce9c389740db867",
+            "head_branch": "main",
+            "created_at": "2026-12-02T12:30:29Z",
+            "repository": {
+              "id": 1290031396
+            }
+          },
+          {
+            "id": 46853820816,
+            "workflow_id": 364994617,
+            "event": "schedule",
+            "run_attempt": 1,
+            "status": "completed",
+            "conclusion": "failure",
+            "head_sha": "3e584de3d2aab853e5a20c33cd510cfa3852d37a",
+            "head_branch": "main",
+            "created_at": "2026-12-02T09:43:12Z",
+            "repository": {
+              "id": 1290031396
+            }
+          },
+          {
+            "id": 46825787878,
+            "workflow_id": 364994617,
+            "event": "schedule",
+            "run_attempt": 1,
+            "status": "completed",
+            "conclusion": "success",
+            "head_sha": "cc9e59e3b0ae54dc4224fb072df0f097fa10aeef",
+            "head_branch": "main",
+            "created_at": "2026-12-02T06:35:04Z",
+            "repository": {
+              "id": 1290031396
+            }
+          },
+          {
+            "id": 46782046434,
+            "workflow_id": 364994617,
+            "event": "schedule",
+            "run_attempt": 1,
+            "status": "completed",
+            "conclusion": "success",
+            "head_sha": "35a96f5603beba4af6982b256a483988f8a3c535",
+            "head_branch": "main",
+            "created_at": "2026-12-02T00:48:47Z",
+            "repository": {
+              "id": 1290031396
+            }
+          },
+          {
+            "id": 46714858328,
+            "workflow_id": 364994617,
+            "event": "schedule",
+            "run_attempt": 1,
+            "status": "completed",
+            "conclusion": "success",
+            "head_sha": "2c877b2c7f2e05a93d29a0fc5f87a913e6b82a47",
+            "head_branch": "main",
+            "created_at": "2026-12-01T18:27:00Z",
+            "repository": {
+              "id": 1290031396
+            }
+          },
+          {
+            "id": 46646991257,
+            "workflow_id": 364994617,
+            "event": "schedule",
+            "run_attempt": 1,
+            "status": "completed",
+            "conclusion": "success",
+            "head_sha": "57f1ce5c17e757f3c3d21a24279b973f8220f34b",
+            "head_branch": "main",
+            "created_at": "2026-12-01T12:31:32Z",
+            "repository": {
+              "id": 1290031396
+            }
+          },
+          {
+            "id": 46619309448,
+            "workflow_id": 364994617,
+            "event": "schedule",
+            "run_attempt": 1,
+            "status": "completed",
+            "conclusion": "success",
+            "head_sha": "57f1ce5c17e757f3c3d21a24279b973f8220f34b",
+            "head_branch": "main",
+            "created_at": "2026-12-01T09:43:14Z",
+            "repository": {
+              "id": 1290031396
+            }
+          },
+          {
+            "id": 46591789832,
+            "workflow_id": 364994617,
+            "event": "schedule",
+            "run_attempt": 1,
+            "status": "completed",
+            "conclusion": "success",
+            "head_sha": "57f1ce5c17e757f3c3d21a24279b973f8220f34b",
+            "head_branch": "main",
+            "created_at": "2026-12-01T06:36:44Z",
+            "repository": {
+              "id": 1290031396
+            }
+          },
+          {
+            "id": 46548954393,
+            "workflow_id": 364994617,
+            "event": "schedule",
+            "run_attempt": 1,
+            "status": "completed",
+            "conclusion": "success",
+            "head_sha": "b995d2c03f9b3930b8c22efd379acecc8063ac7e",
+            "head_branch": "main",
+            "created_at": "2026-12-01T00:53:55Z",
+            "repository": {
+              "id": 1290031396
+            }
+          },
+          {
+            "id": 46483462720,
+            "workflow_id": 364994617,
+            "event": "schedule",
+            "run_attempt": 1,
+            "status": "completed",
+            "conclusion": "success",
+            "head_sha": "2031d26ab12e4ac2fa4a69c10d55f05b1ccffd0b",
+            "head_branch": "main",
+            "created_at": "2026-11-30T18:21:52Z",
+            "repository": {
+              "id": 1290031396
+            }
+          },
+          {
+            "id": 46418200194,
+            "workflow_id": 364994617,
+            "event": "schedule",
+            "run_attempt": 1,
+            "status": "completed",
+            "conclusion": "success",
+            "head_sha": "feccc5efa1b78336de620ef886bbb137268d23c0",
+            "head_branch": "main",
+            "created_at": "2026-11-30T12:23:38Z",
+            "repository": {
+              "id": 1290031396
+            }
+          },
+          {
+            "id": 46392371270,
+            "workflow_id": 364994617,
+            "event": "schedule",
+            "run_attempt": 1,
+            "status": "completed",
+            "conclusion": "success",
+            "head_sha": "39abcb92cd8f7ec61ce2e0a42c636e2002fb5f26",
+            "head_branch": "main",
+            "created_at": "2026-11-30T09:38:01Z",
+            "repository": {
+              "id": 1290031396
+            }
+          },
+          {
+            "id": 46367488701,
+            "workflow_id": 364994617,
+            "event": "schedule",
+            "run_attempt": 1,
+            "status": "completed",
+            "conclusion": "failure",
+            "head_sha": "39abcb92cd8f7ec61ce2e0a42c636e2002fb5f26",
+            "head_branch": "main",
+            "created_at": "2026-11-30T06:36:02Z",
+            "repository": {
+              "id": 1290031396
+            }
+          },
+          {
+            "id": 46330424599,
+            "workflow_id": 364994617,
+            "event": "schedule",
+            "run_attempt": 1,
+            "status": "completed",
+            "conclusion": "success",
+            "head_sha": "39abcb92cd8f7ec61ce2e0a42c636e2002fb5f26",
+            "head_branch": "main",
+            "created_at": "2026-11-30T00:41:40Z",
+            "repository": {
+              "id": 1290031396
+            }
+          },
+          {
+            "id": 46294522590,
+            "workflow_id": 364994617,
+            "event": "schedule",
+            "run_attempt": 1,
+            "status": "completed",
+            "conclusion": "success",
+            "head_sha": "70faa68c7717db813628d78d5ee539d742958e94",
+            "head_branch": "main",
+            "created_at": "2026-11-29T18:18:57Z",
+            "repository": {
+              "id": 1290031396
+            }
+          },
+          {
+            "id": 46261843780,
+            "workflow_id": 364994617,
+            "event": "schedule",
+            "run_attempt": 1,
+            "status": "completed",
+            "conclusion": "success",
+            "head_sha": "70faa68c7717db813628d78d5ee539d742958e94",
+            "head_branch": "main",
+            "created_at": "2026-11-29T12:21:32Z",
+            "repository": {
+              "id": 1290031396
+            }
+          },
+          {
+            "id": 46248211766,
+            "workflow_id": 364994617,
+            "event": "schedule",
+            "run_attempt": 1,
+            "status": "completed",
+            "conclusion": "success",
+            "head_sha": "70faa68c7717db813628d78d5ee539d742958e94",
+            "head_branch": "main",
+            "created_at": "2026-11-29T09:36:04Z",
+            "repository": {
+              "id": 1290031396
+            }
+          },
+          {
+            "id": 46233352342,
+            "workflow_id": 364994617,
+            "event": "schedule",
+            "run_attempt": 1,
+            "status": "completed",
+            "conclusion": "success",
+            "head_sha": "70faa68c7717db813628d78d5ee539d742958e94",
+            "head_branch": "main",
+            "created_at": "2026-11-29T06:24:40Z",
+            "repository": {
+              "id": 1290031396
+            }
+          },
+          {
+            "id": 46207586700,
+            "workflow_id": 364994617,
+            "event": "schedule",
+            "run_attempt": 1,
+            "status": "completed",
+            "conclusion": "failure",
+            "head_sha": "70faa68c7717db813628d78d5ee539d742958e94",
+            "head_branch": "main",
+            "created_at": "2026-11-29T00:41:18Z",
+            "repository": {
+              "id": 1290031396
+            }
+          },
+          {
+            "id": 46175155449,
+            "workflow_id": 364994617,
+            "event": "schedule",
+            "run_attempt": 1,
+            "status": "completed",
+            "conclusion": "success",
+            "head_sha": "2fa5e5d038d3f6364027856ce906d355081769cd",
+            "head_branch": "main",
+            "created_at": "2026-11-28T18:18:41Z",
+            "repository": {
+              "id": 1290031396
+            }
+          },
+          {
+            "id": 46144199208,
+            "workflow_id": 364994617,
+            "event": "schedule",
+            "run_attempt": 1,
+            "status": "completed",
+            "conclusion": "success",
+            "head_sha": "1b180918c464fdf09b3a97655d6d49877b23aacb",
+            "head_branch": "main",
+            "created_at": "2026-11-28T12:20:51Z",
+            "repository": {
+              "id": 1290031396
+            }
+          },
+          {
+            "id": 46131221276,
+            "workflow_id": 364994617,
+            "event": "schedule",
+            "run_attempt": 1,
+            "status": "completed",
+            "conclusion": "success",
+            "head_sha": "c3da8afd1261a425ec2a38a791452b62497f8b12",
+            "head_branch": "main",
+            "created_at": "2026-11-28T09:35:56Z",
+            "repository": {
+              "id": 1290031396
+            }
+          },
+          {
+            "id": 46116420078,
+            "workflow_id": 364994617,
+            "event": "schedule",
+            "run_attempt": 1,
+            "status": "completed",
+            "conclusion": "success",
+            "head_sha": "c3da8afd1261a425ec2a38a791452b62497f8b12",
+            "head_branch": "main",
+            "created_at": "2026-11-28T06:24:00Z",
+            "repository": {
+              "id": 1290031396
+            }
+          },
+          {
+            "id": 46088782961,
+            "workflow_id": 364994617,
+            "event": "schedule",
+            "run_attempt": 1,
+            "status": "completed",
+            "conclusion": "success",
+            "head_sha": "c3da8afd1261a425ec2a38a791452b62497f8b12",
+            "head_branch": "main",
+            "created_at": "2026-11-28T00:36:24Z",
+            "repository": {
+              "id": 1290031396
+            }
+          },
+          {
+            "id": 46048567178,
+            "workflow_id": 364994617,
+            "event": "schedule",
+            "run_attempt": 1,
+            "status": "completed",
+            "conclusion": "success",
+            "head_sha": "4c47000db016218e2f78006706f16fbf25bbcb2b",
+            "head_branch": "main",
+            "created_at": "2026-11-27T18:19:15Z",
+            "repository": {
+              "id": 1290031396
+            }
+          },
+          {
+            "id": 45998202385,
+            "workflow_id": 364994617,
+            "event": "schedule",
+            "run_attempt": 1,
+            "status": "completed",
+            "conclusion": "failure",
+            "head_sha": "cd806da4406c132c40f35b49ecc195354daf1aa2",
+            "head_branch": "main",
+            "created_at": "2026-11-27T12:23:13Z",
+            "repository": {
+              "id": 1290031396
+            }
+          },
+          {
+            "id": 45975075320,
+            "workflow_id": 364994617,
+            "event": "schedule",
+            "run_attempt": 1,
+            "status": "completed",
+            "conclusion": "success",
+            "head_sha": "3c13c1daf06f38c2094817b4fbb8037b28a0241d",
+            "head_branch": "main",
+            "created_at": "2026-11-27T09:36:11Z",
+            "repository": {
+              "id": 1290031396
+            }
+          },
+          {
+            "id": 45951911771,
+            "workflow_id": 364994617,
+            "event": "schedule",
+            "run_attempt": 1,
+            "status": "completed",
+            "conclusion": "success",
+            "head_sha": "3c13c1daf06f38c2094817b4fbb8037b28a0241d",
+            "head_branch": "main",
+            "created_at": "2026-11-27T06:26:51Z",
+            "repository": {
+              "id": 1290031396
+            }
+          },
+          {
+            "id": 45917836336,
+            "workflow_id": 364994617,
+            "event": "schedule",
+            "run_attempt": 1,
+            "status": "completed",
+            "conclusion": "success",
+            "head_sha": "3c13c1daf06f38c2094817b4fbb8037b28a0241d",
+            "head_branch": "main",
+            "created_at": "2026-11-27T00:37:48Z",
+            "repository": {
+              "id": 1290031396
+            }
+          },
+          {
+            "id": 45875065516,
+            "workflow_id": 364994617,
+            "event": "schedule",
+            "run_attempt": 1,
+            "status": "completed",
+            "conclusion": "success",
+            "head_sha": "56020da9ed3dafafa99a3d4bea6e269085671b5a",
+            "head_branch": "main",
+            "created_at": "2026-11-26T18:20:02Z",
+            "repository": {
+              "id": 1290031396
+            }
+          },
+          {
+            "id": 45819128517,
+            "workflow_id": 364994617,
+            "event": "schedule",
+            "run_attempt": 1,
+            "status": "completed",
+            "conclusion": "success",
+            "head_sha": "b0009582bf765bdf65c831f9833e375ed107a12a",
+            "head_branch": "main",
+            "created_at": "2026-11-26T12:23:01Z",
+            "repository": {
+              "id": 1290031396
+            }
+          },
+          {
+            "id": 45793405548,
+            "workflow_id": 364994617,
+            "event": "schedule",
+            "run_attempt": 1,
+            "status": "completed",
+            "conclusion": "success",
+            "head_sha": "b0009582bf765bdf65c831f9833e375ed107a12a",
+            "head_branch": "main",
+            "created_at": "2026-11-26T09:35:37Z",
+            "repository": {
+              "id": 1290031396
+            }
+          },
+          {
+            "id": 45768252913,
+            "workflow_id": 364994617,
+            "event": "schedule",
+            "run_attempt": 1,
+            "status": "completed",
+            "conclusion": "success",
+            "head_sha": "b0009582bf765bdf65c831f9833e375ed107a12a",
+            "head_branch": "main",
+            "created_at": "2026-11-26T06:26:52Z",
+            "repository": {
+              "id": 1290031396
+            }
+          },
+          {
+            "id": 45730021505,
+            "workflow_id": 364994617,
+            "event": "schedule",
+            "run_attempt": 1,
+            "status": "completed",
+            "conclusion": "success",
+            "head_sha": "641ff8247103aa9b6581e01d61b0013af9ad2784",
+            "head_branch": "main",
+            "created_at": "2026-11-26T00:37:11Z",
+            "repository": {
+              "id": 1290031396
+            }
+          },
+          {
+            "id": 45673817294,
+            "workflow_id": 364994617,
+            "event": "schedule",
+            "run_attempt": 1,
+            "status": "completed",
+            "conclusion": "success",
+            "head_sha": "dc54acf0d78688fbc16e89e23da5775e2702d0af",
+            "head_branch": "main",
+            "created_at": "2026-11-25T18:18:38Z",
+            "repository": {
+              "id": 1290031396
+            }
+          },
+          {
+            "id": 45613371882,
+            "workflow_id": 364994617,
+            "event": "schedule",
+            "run_attempt": 1,
+            "status": "completed",
+            "conclusion": "success",
+            "head_sha": "c1330ee6b738dad35f018121777ed09c230713e8",
+            "head_branch": "main",
+            "created_at": "2026-11-25T12:23:57Z",
+            "repository": {
+              "id": 1290031396
+            }
+          },
+          {
+            "id": 45586978532,
+            "workflow_id": 364994617,
+            "event": "schedule",
+            "run_attempt": 1,
+            "status": "completed",
+            "conclusion": "success",
+            "head_sha": "7261f5b56255c31289693f0d43e81c1e4f51bd6c",
+            "head_branch": "main",
+            "created_at": "2026-11-25T09:36:18Z",
+            "repository": {
+              "id": 1290031396
+            }
+          },
+          {
+            "id": 45560689126,
+            "workflow_id": 364994617,
+            "event": "schedule",
+            "run_attempt": 1,
+            "status": "completed",
+            "conclusion": "success",
+            "head_sha": "7261f5b56255c31289693f0d43e81c1e4f51bd6c",
+            "head_branch": "main",
+            "created_at": "2026-11-25T06:27:04Z",
+            "repository": {
+              "id": 1290031396
+            }
+          },
+          {
+            "id": 45519667203,
+            "workflow_id": 364994617,
+            "event": "schedule",
+            "run_attempt": 1,
+            "status": "completed",
+            "conclusion": "success",
+            "head_sha": "7261f5b56255c31289693f0d43e81c1e4f51bd6c",
+            "head_branch": "main",
+            "created_at": "2026-11-25T00:38:40Z",
+            "repository": {
+              "id": 1290031396
+            }
+          },
+          {
+            "id": 45458282814,
+            "workflow_id": 364994617,
+            "event": "schedule",
+            "run_attempt": 1,
+            "status": "completed",
+            "conclusion": "success",
+            "head_sha": "7fb74e0675ff8521af728cba8d2458482ea40b7e",
+            "head_branch": "main",
+            "created_at": "2026-11-24T18:19:32Z",
+            "repository": {
+              "id": 1290031396
+            }
+          }
+        ]
+      }
+    },
+    {
+      "method": "GET",
+      "status": 200,
+      "url": "/actions/runs/47333758002",
+      "json": {
+        "id": 47333758002,
+        "workflow_id": 364994617,
+        "event": "schedule",
+        "run_attempt": 1,
+        "status": "completed",
+        "conclusion": "success",
+        "head_sha": "61d292b820f4eb30a7d48797c5c75bc99dd3ccdd",
+        "head_branch": "main",
+        "created_at": "2026-12-04T12:23:14Z",
+        "repository": {
+          "id": 1290031396
+        }
+      }
+    },
+    {
+      "method": "GET",
+      "status": 200,
+      "url": "/actions/runs/47333758002/attempts/1/jobs?per_page=30&page=1",
+      "json": {
+        "total_count": 3,
+        "jobs": [
+          {
+            "id": 145043753828,
+            "name": "Dispatch scheduled kind CI",
+            "run_id": 47333758002,
+            "run_attempt": 1,
+            "status": "completed",
+            "conclusion": "success",
+            "head_sha": "61d292b820f4eb30a7d48797c5c75bc99dd3ccdd",
+            "started_at": "2026-12-04T12:23:17Z",
+            "completed_at": "2026-12-04T12:23:23Z",
+            "steps": [
+              {
+                "number": 1,
+                "name": "Set up job",
+                "conclusion": "success"
+              },
+              {
+                "number": 2,
+                "name": "Select the target ref",
+                "conclusion": "success"
+              },
+              {
+                "number": 3,
+                "name": "Dispatch the CI workflow",
+                "conclusion": "success"
+              },
+              {
+                "number": 4,
+                "name": "Complete job",
+                "conclusion": "success"
+              }
+            ]
+          },
+          {
+            "id": 145043833964,
+            "name": "Verify scheduled kind CI",
+            "run_id": 47333758002,
+            "run_attempt": 1,
+            "status": "completed",
+            "conclusion": "success",
+            "head_sha": "61d292b820f4eb30a7d48797c5c75bc99dd3ccdd",
+            "started_at": "2026-12-04T12:23:26Z",
+            "completed_at": "2026-12-04T13:25:39Z",
+            "steps": [
+              {
+                "number": 1,
+                "name": "Set up job",
+                "conclusion": "success"
+              },
+              {
+                "number": 2,
+                "name": "Wait for the dispatched CI result",
+                "conclusion": "success"
+              },
+              {
+                "number": 3,
+                "name": "Complete job",
+                "conclusion": "success"
+              }
+            ]
+          },
+          {
+            "id": 145077608904,
+            "name": "Report scheduled kind CI result"
+          }
+        ]
+      }
+    },
+    {
+      "method": "GET",
+      "status": 302,
+      "url": "/actions/jobs/145043753828/logs",
+      "headers": {
+        "location": "https://productionresultssa15.blob.core.windows.net/actions-results/d7145be9-e03c-89b8-8ed1-ba673de67dfa/workflow-job-run-8ba7464c-dd0f-5aba-a5ed-fa3d59f97ece/logs/job/job-logs.txt?sv=recorded&sig=redacted"
+      }
+    },
+    {
+      "method": "GET",
+      "status": 200,
+      "url": "https://productionresultssa15.blob.core.windows.net/actions-results/d7145be9-e03c-89b8-8ed1-ba673de67dfa/workflow-job-run-8ba7464c-dd0f-5aba-a5ed-fa3d59f97ece/logs/job/job-logs.txt?sv=recorded&sig=redacted",
+      "text": "\ufeff2026-12-04T12:23:17.8082838Z ##[group]Run set -euo pipefail\n2026-12-04T12:23:17.8083436Z \u001b[36;1mset -euo pipefail\u001b[0m\n2026-12-04T12:23:19.7921979Z shell: /usr/bin/bash -e {0}\n2026-12-04T12:23:19.7922722Z env:\n2026-12-04T12:23:19.7924995Z   GH_TOKEN: ***\n2026-12-04T12:23:19.7925294Z   GH_REPO: curie-eng/curie\n2026-12-04T12:23:19.7925594Z   EVENT_NAME: schedule\n2026-12-04T12:23:19.7925903Z   SCHEDULE: 15 12 * * *\n2026-12-04T12:23:19.7926214Z   INPUT_REF: \n2026-12-04T12:23:19.7926476Z   INPUT_NIGHTLY: \n2026-12-04T12:23:19.7927005Z ##[endgroup]\n2026-12-04T12:23:19.8172310Z ##[group]Run set -euo pipefail\n2026-12-04T12:23:19.8172675Z \u001b[36;1mset -euo pipefail\u001b[0m\n2026-12-04T12:23:19.8203953Z shell: /usr/bin/bash -e {0}\n2026-12-04T12:23:19.8204297Z env:\n2026-12-04T12:23:19.8206218Z   GH_TOKEN: ***\n2026-12-04T12:23:19.8206496Z   GH_REPO: curie-eng/curie\n2026-12-04T12:23:19.8206770Z   TARGET_REF: main\n2026-12-04T12:23:19.8207091Z   NIGHTLY: false\n2026-12-04T12:23:19.8207358Z ##[endgroup]\n"
+    },
+    {
+      "method": "GET",
+      "status": 302,
+      "url": "/actions/jobs/145043833964/logs",
+      "headers": {
+        "location": "https://productionresultssa15.blob.core.windows.net/actions-results/d7145be9-e03c-89b8-8ed1-ba673de67dfa/workflow-job-run-bab577c3-d24e-5ab9-802f-07c5e06bdae9/logs/job/job-logs.txt?sv=recorded&sig=redacted"
+      }
+    },
+    {
+      "method": "GET",
+      "status": 200,
+      "url": "https://productionresultssa15.blob.core.windows.net/actions-results/d7145be9-e03c-89b8-8ed1-ba673de67dfa/workflow-job-run-bab577c3-d24e-5ab9-802f-07c5e06bdae9/logs/job/job-logs.txt?sv=recorded&sig=redacted",
+      "text": "\ufeff2026-12-04T12:23:27.1029670Z ##[group]Run python3 - <<'PY'\n2026-12-04T12:23:27.1030556Z \u001b[36;1mpython3 - <<'PY'\u001b[0m\n2026-12-04T12:23:27.3046417Z shell: /usr/bin/bash -e {0}\n2026-12-04T12:23:27.3047375Z env:\n2026-12-04T12:23:27.3050940Z   GH_TOKEN: ***\n2026-12-04T12:23:27.3051319Z   GH_REPO: curie-eng/curie\n2026-12-04T12:23:27.3051725Z   CI_RUN_ID: 47333778470\n2026-12-04T12:23:27.3052107Z ##[endgroup]\n"
+    },
+    {
+      "method": "GET",
+      "status": 200,
+      "url": "/actions/runs/47333778470",
+      "json": {
+        "id": 47333778470,
+        "workflow_id": 307513450,
+        "event": "workflow_dispatch",
+        "run_attempt": 1,
+        "status": "completed",
+        "conclusion": "success",
+        "head_sha": "61d292b820f4eb30a7d48797c5c75bc99dd3ccdd",
+        "head_branch": "main",
+        "created_at": "2026-12-04T12:23:22Z",
+        "repository": {
+          "id": 1290031396
+        },
+        "actor": {
+          "login": "github-actions[bot]",
+          "type": "Bot"
+        }
+      }
+    },
+    {
+      "method": "GET",
+      "status": 200,
+      "url": "/actions/runs/47333778470/attempts/1/jobs?per_page=30&page=1",
+      "json": {
+        "total_count": 90,
+        "jobs": [
+          {
+            "id": 145043837930,
+            "name": "Compose (release stack validates)"
+          },
+          {
+            "id": 145043838159,
+            "name": "Action SHA pins"
+          },
+          {
+            "id": 145043838245,
+            "name": "Preserve next on release merge"
+          },
+          {
+            "id": 145043838371,
+            "name": "Contracts (generated TypeScript compiles)"
+          },
+          {
+            "id": 145043838377,
+            "name": "Rust (fmt + clippy)"
+          },
+          {
+            "id": 145043838390,
+            "name": "UI (lint + vitest + build + Playwright)",
+            "run_id": 47333778470,
+            "run_attempt": 1,
+            "status": "completed",
+            "conclusion": "success",
+            "head_sha": "61d292b820f4eb30a7d48797c5c75bc99dd3ccdd",
+            "started_at": "2026-12-04T12:23:26Z",
+            "completed_at": "2026-12-04T12:25:58Z",
+            "steps": [
+              {
+                "number": 1,
+                "name": "Set up job",
+                "conclusion": "success"
+              },
+              {
+                "number": 2,
+                "name": "Initialize containers",
+                "conclusion": "success"
+              },
+              {
+                "number": 3,
+                "name": "Run actions/checkout@v7",
+                "conclusion": "success"
+              },
+              {
+                "number": 4,
+                "name": "Trust the checked out workspace in this container",
+                "conclusion": "success"
+              },
+              {
+                "number": 5,
+                "name": "Install pnpm",
+                "conclusion": "success"
+              },
+              {
+                "number": 6,
+                "name": "Back off before retrying Install pnpm",
+                "conclusion": "skipped"
+              },
+              {
+                "number": 7,
+                "name": "Install pnpm (retry)",
+                "conclusion": "skipped"
+              },
+              {
+                "number": 8,
+                "name": "Install Node",
+                "conclusion": "success"
+              },
+              {
+                "number": 9,
+                "name": "Back off before retrying Install Node",
+                "conclusion": "skipped"
+              },
+              {
+                "number": 10,
+                "name": "Install Node (retry)",
+                "conclusion": "skipped"
+              },
+              {
+                "number": 11,
+                "name": "Install dependencies",
+                "conclusion": "success"
+              },
+              {
+                "number": 12,
+                "name": "Command manifest is current",
+                "conclusion": "success"
+              },
+              {
+                "number": 13,
+                "name": "API types are current",
+                "conclusion": "success"
+              },
+              {
+                "number": 14,
+                "name": "Lint",
+                "conclusion": "success"
+              },
+              {
+                "number": 15,
+                "name": "Unit tests (vitest)",
+                "conclusion": "success"
+              },
+              {
+                "number": 16,
+                "name": "Build",
+                "conclusion": "success"
+              },
+              {
+                "number": 17,
+                "name": "E2E (Playwright, stackless)",
+                "conclusion": "success"
+              },
+              {
+                "number": 31,
+                "name": "Post Install Node",
+                "conclusion": "success"
+              },
+              {
+                "number": 32,
+                "name": "Post Install pnpm",
+                "conclusion": "success"
+              },
+              {
+                "number": 33,
+                "name": "Post Run actions/checkout@v7",
+                "conclusion": "success"
+              },
+              {
+                "number": 34,
+                "name": "Stop containers",
+                "conclusion": "success"
+              },
+              {
+                "number": 35,
+                "name": "Complete job",
+                "conclusion": "success"
+              }
+            ]
+          },
+          {
+            "id": 145043838408,
+            "name": "SRE bot adapter credential reconciliation"
+          },
+          {
+            "id": 145043838577,
+            "name": "Turn canary contract"
+          },
+          {
+            "id": 145043838778,
+            "name": "Select end to end tiers"
+          },
+          {
+            "id": 145043840238,
+            "name": "Commit messages (no AI attribution)"
+          },
+          {
+            "id": 145044078654,
+            "name": "CI policy (workflow meta-tests)"
+          },
+          {
+            "id": 145044078740,
+            "name": "Python container fixtures (pytest)"
+          },
+          {
+            "id": 145044078851,
+            "name": "Python pytest (shard 5/6)"
+          },
+          {
+            "id": 145044078871,
+            "name": "Python pytest (shard 3/6)"
+          },
+          {
+            "id": 145044078896,
+            "name": "Python dry run fixture (pytest)"
+          },
+          {
+            "id": 145044078898,
+            "name": "Build the curie release binary"
+          },
+          {
+            "id": 145044078908,
+            "name": "Select Rust tests"
+          },
+          {
+            "id": 145044078919,
+            "name": "Python pytest (shard 1/6)"
+          },
+          {
+            "id": 145044078969,
+            "name": "Build CI images (no push)"
+          },
+          {
+            "id": 145044078978,
+            "name": "Python static gates"
+          },
+          {
+            "id": 145044078999,
+            "name": "Python pytest (shard 6/6)"
+          },
+          {
+            "id": 145044079006,
+            "name": "Python pytest (shard 4/6)"
+          },
+          {
+            "id": 145044079021,
+            "name": "Python pytest (shard 2/6)"
+          },
+          {
+            "id": 145044079046,
+            "name": "Runtime assertion registration"
+          },
+          {
+            "id": 145044079080,
+            "name": "CLI builds for macOS (the fourth release target)"
+          },
+          {
+            "id": 145044079101,
+            "name": "E2E cluster upgrade matrix shards"
+          },
+          {
+            "id": 145044079228,
+            "name": "CLI runs on old glibc (and publishes per-commit binaries)"
+          },
+          {
+            "id": 145044079423,
+            "name": "Build sre-bot-self-upgrade image (no push)"
+          },
+          {
+            "id": 145044079573,
+            "name": "Build sre-bot-metrics image (no push)"
+          },
+          {
+            "id": 145044079606,
+            "name": "Build sre-bot-restarter image (no push)"
+          }
+        ]
+      }
+    },
+    {
+      "method": "GET",
+      "status": 200,
+      "url": "/actions/runs/47333778470/attempts/1/jobs?per_page=30&page=2",
+      "json": {
+        "total_count": 90,
+        "jobs": [
+          {
+            "id": 145044079644,
+            "name": "Build sre-bot-scaler image (no push)"
+          },
+          {
+            "id": 145044079680,
+            "name": "Build github-activity-github image (no push)"
+          },
+          {
+            "id": 145044079869,
+            "name": "Build sre-bot-tempo image (no push)"
+          },
+          {
+            "id": 145044082168,
+            "name": "Forge instance regression (kind, ${{ matrix.suite }})"
+          },
+          {
+            "id": 145044216848,
+            "name": "Rust test build"
+          },
+          {
+            "id": 145044852289,
+            "name": "Image proofs (smoke, Docker daemon, toolchain)"
+          },
+          {
+            "id": 145045114697,
+            "name": "Rust convergence regressions (kind)"
+          },
+          {
+            "id": 145045114775,
+            "name": "Rust test (partition 2/3)"
+          },
+          {
+            "id": 145045114816,
+            "name": "Rust test (partition 1/3)"
+          },
+          {
+            "id": 145045114866,
+            "name": "Rust test (partition 3/3)"
+          },
+          {
+            "id": 145046982946,
+            "name": "E2E parity ladder (local-release, fake model)"
+          },
+          {
+            "id": 145046982991,
+            "name": "E2E parity ladder (skill + local, fake model)"
+          },
+          {
+            "id": 145046983068,
+            "name": "E2E OIDC console login (real Dex)"
+          },
+          {
+            "id": 145046983132,
+            "name": "E2E approval resume after worker and store restarts (kind)"
+          },
+          {
+            "id": 145046983149,
+            "name": "E2E parity ladder (cluster rung on kind, fake model)"
+          },
+          {
+            "id": 145046983223,
+            "name": "E2E chart runtime regressions (kind, Calico, chart)"
+          },
+          {
+            "id": 145046983273,
+            "name": "E2E chart runtime regressions (kind, Calico, upgrade)"
+          },
+          {
+            "id": 145046983290,
+            "name": "Admitted agent runtime regressions (kind, shard 5/7)"
+          },
+          {
+            "id": 145046983295,
+            "name": "E2E scripted factory (kind, scripted model, initial-binding-2)"
+          },
+          {
+            "id": 145046983303,
+            "name": "E2E scripted factory (kind, scripted model, jira-one-ticket)"
+          },
+          {
+            "id": 145046983346,
+            "name": "E2E chart runtime regressions (kind, Calico, workload-2)"
+          },
+          {
+            "id": 145046983362,
+            "name": "E2E scripted factory (kind, scripted model, static-token-rotation)"
+          },
+          {
+            "id": 145046983366,
+            "name": "E2E scripted factory (kind, scripted model, initial-binding-3)"
+          },
+          {
+            "id": 145046983368,
+            "name": "E2E released chart upgrade negative control (nil unsafe helpers)"
+          },
+          {
+            "id": 145046983375,
+            "name": "Admitted agent runtime regressions (kind, shard 2/7)"
+          },
+          {
+            "id": 145046983393,
+            "name": "Admitted agent runtime regressions (kind, shard 3/7)"
+          },
+          {
+            "id": 145046983411,
+            "name": "E2E chart runtime regressions (kind, Calico, workload-1)"
+          },
+          {
+            "id": 145046983423,
+            "name": "E2E scripted factory (kind, scripted model, initial-binding-1)"
+          },
+          {
+            "id": 145046983436,
+            "name": "Admitted agent runtime regressions (kind, shard 1/7)"
+          },
+          {
+            "id": 145046983437,
+            "name": "Eval falsifiability gate (fake model, offline)"
+          }
+        ]
+      }
+    },
+    {
+      "method": "GET",
+      "status": 200,
+      "url": "/actions/runs/47333778470/attempts/1/jobs?per_page=30&page=3",
+      "json": {
+        "total_count": 90,
+        "jobs": [
+          {
+            "id": 145046983463,
+            "name": "Admitted agent runtime regressions (kind, shard 6/7)"
+          },
+          {
+            "id": 145046983478,
+            "name": "E2E scripted factory (kind, scripted model, scenario)"
+          },
+          {
+            "id": 145046983550,
+            "name": "Admitted agent runtime regressions (kind, shard 4/7)"
+          },
+          {
+            "id": 145046983557,
+            "name": "E2E scripted factory (kind, scripted model, learned-rules)"
+          },
+          {
+            "id": 145046983604,
+            "name": "E2E cluster upgrade matrix (s05)"
+          },
+          {
+            "id": 145046983636,
+            "name": "E2E scripted factory (kind, scripted model, fresh-install)"
+          },
+          {
+            "id": 145046983638,
+            "name": "E2E cluster upgrade matrix (s15)"
+          },
+          {
+            "id": 145046983668,
+            "name": "Admitted agent runtime regressions (kind, shard 7/7)"
+          },
+          {
+            "id": 145046983673,
+            "name": "E2E cluster upgrade matrix (s21)"
+          },
+          {
+            "id": 145046983704,
+            "name": "E2E cluster upgrade matrix (s01)"
+          },
+          {
+            "id": 145046983714,
+            "name": "E2E cluster upgrade matrix (s19)"
+          },
+          {
+            "id": 145046983723,
+            "name": "E2E cluster upgrade matrix (s20)"
+          },
+          {
+            "id": 145046983727,
+            "name": "E2E cluster upgrade matrix (s02)"
+          },
+          {
+            "id": 145046983733,
+            "name": "E2E cluster upgrade matrix (s16)"
+          },
+          {
+            "id": 145046983737,
+            "name": "E2E cluster upgrade matrix (s13)"
+          },
+          {
+            "id": 145046983790,
+            "name": "E2E cluster upgrade matrix (s18)"
+          },
+          {
+            "id": 145046983797,
+            "name": "E2E cluster upgrade matrix (s06)"
+          },
+          {
+            "id": 145046983809,
+            "name": "E2E cluster upgrade matrix (s03)"
+          },
+          {
+            "id": 145046983826,
+            "name": "E2E cluster upgrade matrix (s07)"
+          },
+          {
+            "id": 145046983845,
+            "name": "E2E cluster upgrade matrix (s08)"
+          },
+          {
+            "id": 145046983865,
+            "name": "E2E cluster upgrade matrix (s11)"
+          },
+          {
+            "id": 145046983897,
+            "name": "E2E cluster upgrade matrix (s14)"
+          },
+          {
+            "id": 145046983904,
+            "name": "E2E cluster upgrade matrix (s09)"
+          },
+          {
+            "id": 145046983917,
+            "name": "E2E cluster upgrade matrix (s04)"
+          },
+          {
+            "id": 145046983983,
+            "name": "E2E cluster upgrade matrix (s17)"
+          },
+          {
+            "id": 145046985756,
+            "name": "E2E released chart upgrade (released install to candidate)"
+          },
+          {
+            "id": 145046986683,
+            "name": "E2E rollout-free invocation and dead-consumer recovery (kind)"
+          },
+          {
+            "id": 145047317931,
+            "name": "Rust (fmt + clippy + test)"
+          },
+          {
+            "id": 145056721172,
+            "name": "Python (ruff + mypy + pytest)"
+          },
+          {
+            "id": 145076331932,
+            "name": "E2E required"
+          }
+        ]
+      }
+    },
+    {
+      "method": "GET",
+      "status": 200,
+      "url": "/actions/runs/47333758002",
+      "json": {
+        "id": 47333758002,
+        "workflow_id": 364994617,
+        "event": "schedule",
+        "run_attempt": 1,
+        "status": "completed",
+        "conclusion": "success",
+        "head_sha": "61d292b820f4eb30a7d48797c5c75bc99dd3ccdd",
+        "head_branch": "main",
+        "created_at": "2026-12-04T12:23:14Z",
+        "repository": {
+          "id": 1290031396
+        }
+      }
+    },
+    {
+      "method": "GET",
+      "status": 200,
+      "url": "/actions/runs/47333778470",
+      "json": {
+        "id": 47333778470,
+        "workflow_id": 307513450,
+        "event": "workflow_dispatch",
+        "run_attempt": 1,
+        "status": "completed",
+        "conclusion": "success",
+        "head_sha": "61d292b820f4eb30a7d48797c5c75bc99dd3ccdd",
+        "head_branch": "main",
+        "created_at": "2026-12-04T12:23:22Z",
+        "repository": {
+          "id": 1290031396
+        },
+        "actor": {
+          "login": "github-actions[bot]",
+          "type": "Bot"
+        }
+      }
+    },
+    {
+      "method": "GET",
+      "status": 200,
+      "url": "/contents/.github/workflows/nightly-kind.yaml?ref=61d292b820f4eb30a7d48797c5c75bc99dd3ccdd",
+      "json": {
+        "content": "bmFtZTogU2NoZWR1bGVkIGtpbmQgQ0kKCiMgU2NoZWR1bGVkIHdvcmtmbG93\ncyBsaXZlIG9uIHRoZSBkZWZhdWx0IGJyYW5jaCBhbmQgZGlzcGF0Y2ggZnVs\nbCBDSSBvbgojIHRoZSBzZWxlY3RlZCByZWxlYXNlIHRyYWluIHJlZi4Kb246\nCiAgc2NoZWR1bGU6CiAgICAtIGNyb246ICIzMCA5ICogKiAqIgogICAgLSBj\ncm9uOiAiMTUgNiAqICogKiIKICAgIC0gY3JvbjogIjE1IDAgKiAqICoiCiAg\nICAtIGNyb246ICIxNSAxMiAqICogKiIKICAgIC0gY3JvbjogIjE1IDE4ICog\nKiAqIgogIHdvcmtmbG93X2Rpc3BhdGNoOgogICAgaW5wdXRzOgogICAgICBy\nZWY6CiAgICAgICAgZGVzY3JpcHRpb246IFJlbGVhc2UgdHJhaW4gcmVmCiAg\nICAgICAgcmVxdWlyZWQ6IHRydWUKICAgICAgICB0eXBlOiBjaG9pY2UKICAg\nICAgICBvcHRpb25zOiBbbWFpbiwgbmV4dF0KICAgICAgICBkZWZhdWx0OiBu\nZXh0CiAgICAgIG5pZ2h0bHk6CiAgICAgICAgZGVzY3JpcHRpb246IFJ1biB0\naGUgbmlnaHRseSBraW5kIGpvYnMKICAgICAgICByZXF1aXJlZDogZmFsc2UK\nICAgICAgICB0eXBlOiBib29sZWFuCiAgICAgICAgZGVmYXVsdDogdHJ1ZQoK\ncGVybWlzc2lvbnM6CiAgY29udGVudHM6IHJlYWQKCmpvYnM6CiAgZGlzcGF0\nY2g6CiAgICBuYW1lOiBEaXNwYXRjaCBzY2hlZHVsZWQga2luZCBDSQogICAg\ncnVucy1vbjogdWJ1bnR1LTI0LjA0CiAgICB0aW1lb3V0LW1pbnV0ZXM6IDUK\nICAgIHBlcm1pc3Npb25zOgogICAgICBhY3Rpb25zOiB3cml0ZQogICAgICBj\nb250ZW50czogcmVhZAogICAgb3V0cHV0czoKICAgICAgdGFyZ2V0X3JlZjog\nJHt7IHN0ZXBzLnRhcmdldC5vdXRwdXRzLnJlZiB9fQogICAgICBydW5faWQ6\nICR7eyBzdGVwcy5kaXNwYXRjaF9jaS5vdXRwdXRzLnJ1bl9pZCB9fQogICAg\nICBydW5fdXJsOiAke3sgc3RlcHMuZGlzcGF0Y2hfY2kub3V0cHV0cy5ydW5f\ndXJsIH19CiAgICAgIGVycm9yOiAke3sgc3RlcHMuZGlzcGF0Y2hfY2kub3V0\ncHV0cy5lcnJvciB9fQogICAgZW52OgogICAgICBHSF9UT0tFTjogJHt7IHNl\nY3JldHMuR0lUSFVCX1RPS0VOIH19CiAgICAgIEdIX1JFUE86ICR7eyBnaXRo\ndWIucmVwb3NpdG9yeSB9fQogICAgc3RlcHM6CiAgICAgIC0gbmFtZTogU2Vs\nZWN0IHRoZSB0YXJnZXQgcmVmCiAgICAgICAgaWQ6IHRhcmdldAogICAgICAg\nIGVudjoKICAgICAgICAgIEVWRU5UX05BTUU6ICR7eyBnaXRodWIuZXZlbnRf\nbmFtZSB9fQogICAgICAgICAgU0NIRURVTEU6ICR7eyBnaXRodWIuZXZlbnQu\nc2NoZWR1bGUgfX0KICAgICAgICAgIElOUFVUX1JFRjogJHt7IGlucHV0cy5y\nZWYgfX0KICAgICAgICAgIElOUFVUX05JR0hUTFk6ICR7eyBpbnB1dHMubmln\naHRseSB9fQogICAgICAgIHJ1bjogfAogICAgICAgICAgc2V0IC1ldW8gcGlw\nZWZhaWwKICAgICAgICAgIGNhc2UgIiRFVkVOVF9OQU1FIiBpbgogICAgICAg\nICAgICBzY2hlZHVsZSkKICAgICAgICAgICAgICBjYXNlICIkU0NIRURVTEUi\nIGluCiAgICAgICAgICAgICAgICAnMzAgOSAqICogKicpIHRhcmdldF9yZWY9\nbmV4dCA7OwogICAgICAgICAgICAgICAgJzE1IDYgKiAqIConKSB0YXJnZXRf\ncmVmPW1haW4gOzsKICAgICAgICAgICAgICAgICcxNSAwICogKiAqJ3wnMTUg\nMTIgKiAqIConfCcxNSAxOCAqICogKicpIHRhcmdldF9yZWY9bWFpbiA7Owog\nICAgICAgICAgICAgICAgKikgZWNobyAiVW5rbm93biBraW5kIHNjaGVkdWxl\nIiA+JjI7IGV4aXQgMSA7OwogICAgICAgICAgICAgIGVzYWMKICAgICAgICAg\nICAgICBjYXNlICIkU0NIRURVTEUiIGluCiAgICAgICAgICAgICAgICAnMzAg\nOSAqICogKid8JzE1IDYgKiAqIConKSBuaWdodGx5PXRydWUgOzsKICAgICAg\nICAgICAgICAgICopIG5pZ2h0bHk9ZmFsc2UgOzsKICAgICAgICAgICAgICBl\nc2FjCiAgICAgICAgICAgICAgOzsKICAgICAgICAgICAgd29ya2Zsb3dfZGlz\ncGF0Y2gpCiAgICAgICAgICAgICAgY2FzZSAiJElOUFVUX1JFRiIgaW4KICAg\nICAgICAgICAgICAgIG1haW58bmV4dCkgdGFyZ2V0X3JlZj0iJElOUFVUX1JF\nRiIgOzsKICAgICAgICAgICAgICAgICopIGVjaG8gIkludmFsaWQga2luZCB0\nYXJnZXQgcmVmIiA+JjI7IGV4aXQgMSA7OwogICAgICAgICAgICAgIGVzYWMK\nICAgICAgICAgICAgICBjYXNlICIkSU5QVVRfTklHSFRMWSIgaW4KICAgICAg\nICAgICAgICAgIHRydWV8ZmFsc2UpIG5pZ2h0bHk9IiRJTlBVVF9OSUdIVExZ\nIiA7OwogICAgICAgICAgICAgICAgKikgZWNobyAiSW52YWxpZCBuaWdodGx5\nIGlucHV0IiA+JjI7IGV4aXQgMSA7OwogICAgICAgICAgICAgIGVzYWMKICAg\nICAgICAgICAgICA7OwogICAgICAgICAgICAqKSBlY2hvICJVbnN1cHBvcnRl\nZCBraW5kIHRyaWdnZXIiID4mMjsgZXhpdCAxIDs7CiAgICAgICAgICBlc2Fj\nCiAgICAgICAgICBwcmludGYgJ3JlZj0lc1xubmlnaHRseT0lc1xuJyAiJHRh\ncmdldF9yZWYiICIkbmlnaHRseSIgPj4gIiRHSVRIVUJfT1VUUFVUIgogICAg\nICAtIG5hbWU6IERpc3BhdGNoIHRoZSBDSSB3b3JrZmxvdwogICAgICAgIGlk\nOiBkaXNwYXRjaF9jaQogICAgICAgIGVudjoKICAgICAgICAgIFRBUkdFVF9S\nRUY6ICR7eyBzdGVwcy50YXJnZXQub3V0cHV0cy5yZWYgfX0KICAgICAgICAg\nIE5JR0hUTFk6ICR7eyBzdGVwcy50YXJnZXQub3V0cHV0cy5uaWdodGx5IH19\nCiAgICAgICAgIyBUaGUgZGlzcGF0Y2ggZXJyb3IgdXNlZCB0byByZWFjaCBv\nbmx5IHRoaXMgc3RlcCBsb2csIHNvIGZpdmUgbmlnaHRzIG9mCiAgICAgICAg\nIyAibm90IGEgZ2l0IHJlcG9zaXRvcnkiICgyMDI2LTA5LTI0Li4yOCkgYW5k\nIHRoZSAyMDI2LTEwLTIwIEhUVFAgNDIyIGZvciBhbgogICAgICAgICMgdW5k\nZWNsYXJlZCBpbnB1dCBzaG93ZWQgb25seSAiTm8gQ0kgcnVuIHdhcyBjb25m\naXJtZWQiIGluIHRoZSB0cmFja2luZwogICAgICAgICMgaXNzdWUuIEV4cG9y\ndCBpdCBhcyBhIG9uZS1saW5lIGFubm90YXRpb24gYW5kIGEgam9iIG91dHB1\ndCBmb3IgdGhlIHJlcG9ydC4KICAgICAgICAjIEdpdEh1YiBzdGlsbCByZWFk\ncyBHSVRIVUJfT1VUUFVUIGZyb20gYSBzdGVwIHRoYXQgdGhlbiBleGl0cyBu\nb256ZXJvLgogICAgICAgIHJ1bjogfAogICAgICAgICAgc2V0IC1ldW8gcGlw\nZWZhaWwKICAgICAgICAgIGVycm9yX2ZpbGU9JChta3RlbXAgIiR7UlVOTkVS\nX1RFTVA6LS90bXB9L2Rpc3BhdGNoLWVycm9yLlhYWFhYWCIpCiAgICAgICAg\nICBpZiAhIGRpc3BhdGNoPSQoZ2ggYXBpIC0tbWV0aG9kIFBPU1QgInJlcG9z\nLyRHSF9SRVBPL2FjdGlvbnMvd29ya2Zsb3dzL2NpLnlhbWwvZGlzcGF0Y2hl\ncyIgXAogICAgICAgICAgICAtZiAicmVmPSRUQVJHRVRfUkVGIiAtZiAiaW5w\ndXRzW25pZ2h0bHldPSROSUdIVExZIiAtRiByZXR1cm5fcnVuX2RldGFpbHM9\ndHJ1ZSAyPiAiJGVycm9yX2ZpbGUiKTsgdGhlbgogICAgICAgICAgICBlcnJv\ncj0kKHRyIC1zICdbOnNwYWNlOl0nICcgJyA8ICIkZXJyb3JfZmlsZSIgfCBz\nZWQgLWUgJ3MvXiAvLycpCiAgICAgICAgICAgIGVycm9yPSR7ZXJyb3I6MDo1\nMDB9CiAgICAgICAgICAgIGVycm9yPSR7ZXJyb3IlIH0KICAgICAgICAgICAg\nZWNobyAiOjplcnJvciB0aXRsZT1DSSBkaXNwYXRjaCBmYWlsZWQ6OkRpc3Bh\ndGNoIHRvICRUQVJHRVRfUkVGIGZhaWxlZDogJGVycm9yIgogICAgICAgICAg\nICBwcmludGYgJ2Vycm9yPSVzXG4nICIkZXJyb3IiID4+ICIkR0lUSFVCX09V\nVFBVVCIKICAgICAgICAgICAgZXhpdCAxCiAgICAgICAgICBmaQogICAgICAg\nICAgcnVuX2lkPSQoanEgLWVyICcud29ya2Zsb3dfcnVuX2lkIHwgc2VsZWN0\nKHR5cGUgPT0gIm51bWJlciIgYW5kIC4gPiAwIGFuZCAuID09IGZsb29yKScg\nPDw8ICIkZGlzcGF0Y2giKQogICAgICAgICAgcnVuX3VybD0kKGpxIC1lciAn\nLmh0bWxfdXJsIHwgc2VsZWN0KHR5cGUgPT0gInN0cmluZyIgYW5kIGxlbmd0\naCA+IDApJyA8PDwgIiRkaXNwYXRjaCIpCiAgICAgICAgICBwcmludGYgJ3J1\nbl9pZD0lc1xucnVuX3VybD0lc1xuJyAiJHJ1bl9pZCIgIiRydW5fdXJsIiA+\nPiAiJEdJVEhVQl9PVVRQVVQiCgogIHZlcmlmeToKICAgIG5hbWU6IFZlcmlm\neSBzY2hlZHVsZWQga2luZCBDSQogICAgbmVlZHM6IGRpc3BhdGNoCiAgICBy\ndW5zLW9uOiB1YnVudHUtMjQuMDQKICAgIHRpbWVvdXQtbWludXRlczogMzUw\nCiAgICBwZXJtaXNzaW9uczoKICAgICAgYWN0aW9uczogcmVhZAogICAgICBj\nb250ZW50czogcmVhZAogICAgZW52OgogICAgICBHSF9UT0tFTjogJHt7IHNl\nY3JldHMuR0lUSFVCX1RPS0VOIH19CiAgICAgIEdIX1JFUE86ICR7eyBnaXRo\ndWIucmVwb3NpdG9yeSB9fQogICAgc3RlcHM6CiAgICAgIC0gbmFtZTogV2Fp\ndCBmb3IgdGhlIGRpc3BhdGNoZWQgQ0kgcmVzdWx0CiAgICAgICAgZW52Ogog\nICAgICAgICAgQ0lfUlVOX0lEOiAke3sgbmVlZHMuZGlzcGF0Y2gub3V0cHV0\ncy5ydW5faWQgfX0KICAgICAgICAjIGdoIHJ1biB3YXRjaCByZWZyZXNoZXMg\nZXZlcnkgMyBzZWNvbmRzIGFuZCBleGl0cyBvbiBIVFRQIDQwMywgc28gYQog\nICAgICAgICMgbG9uZyBraW5kIHJ1biBzcGVuZHMgdGhlIHNoYXJlZCBpbnN0\nYWxsYXRpb24gcmF0ZSBsaW1pdCBhbmQgdGhlIGd1YXJkCiAgICAgICAgIyBn\nb2VzIHJlZCB3aGlsZSBDSSBpcyBncmVlbi4gUG9sbCB0aGUgcnVuIG9iamVj\ndCBzbG93bHkgYW5kIHdhaXQgb3V0CiAgICAgICAgIyBhIHJhdGUtbGltaXQg\ncmVzcG9uc2UgZm9yIGl0cyBSZXRyeS1BZnRlciAob3IgdGhlIHJlc2V0IHRp\nbWUpLgogICAgICAgIHJ1bjogfAogICAgICAgICAgcHl0aG9uMyAtIDw8J1BZ\nJwogICAgICAgICAgaW1wb3J0IGpzb24KICAgICAgICAgIGltcG9ydCBvcwog\nICAgICAgICAgaW1wb3J0IHJlCiAgICAgICAgICBpbXBvcnQgc3VicHJvY2Vz\ncwogICAgICAgICAgaW1wb3J0IHRpbWUKCiAgICAgICAgICBQT0xMX1NFQ09O\nRFMgPSBpbnQob3MuZW52aXJvbi5nZXQoIktJTkRfUE9MTF9JTlRFUlZBTF9T\nRUNPTkRTIiwgIjEyMCIpKQogICAgICAgICAgRkFMTEJBQ0tfV0FJVCA9IGlu\ndChvcy5lbnZpcm9uLmdldCgiS0lORF9SQVRFX0xJTUlUX0ZBTExCQUNLX1NF\nQ09ORFMiLCAiNjAiKSkKCgogICAgICAgICAgZGVmIHNwbGl0X3Jlc3BvbnNl\nKHN0ZG91dCk6CiAgICAgICAgICAgICAgdGV4dCA9IHN0ZG91dC5yZXBsYWNl\nKCJcclxuIiwgIlxuIikKICAgICAgICAgICAgICBzdGF0dXMgPSAwCiAgICAg\nICAgICAgICAgaGVhZGVycyA9IHt9CiAgICAgICAgICAgICAgYm9keSA9IHRl\neHQKICAgICAgICAgICAgICBoZWFkLCBzZXBhcmF0b3IsIHJlc3QgPSB0ZXh0\nLnBhcnRpdGlvbigiXG5cbiIpCiAgICAgICAgICAgICAgcGllY2VzID0gaGVh\nZC5zcGxpdCgpCiAgICAgICAgICAgICAgaWYgdGV4dC5zdGFydHN3aXRoKCJI\nVFRQLyIpIGFuZCBzZXBhcmF0b3IgYW5kIGxlbihwaWVjZXMpID4gMSBhbmQg\ncGllY2VzWzFdLmlzZGlnaXQoKToKICAgICAgICAgICAgICAgICAgc3RhdHVz\nID0gaW50KHBpZWNlc1sxXSkKICAgICAgICAgICAgICAgICAgYm9keSA9IHJl\nc3QKICAgICAgICAgICAgICAgICAgZm9yIGxpbmUgaW4gaGVhZC5zcGxpdGxp\nbmVzKClbMTpdOgogICAgICAgICAgICAgICAgICAgICAgbmFtZSwgY29sb24s\nIHZhbHVlID0gbGluZS5wYXJ0aXRpb24oIjoiKQogICAgICAgICAgICAgICAg\nICAgICAgaWYgY29sb246CiAgICAgICAgICAgICAgICAgICAgICAgICAgaGVh\nZGVyc1tuYW1lLnN0cmlwKCkubG93ZXIoKV0gPSB2YWx1ZS5zdHJpcCgpCiAg\nICAgICAgICAgICAgcmV0dXJuIHN0YXR1cywgaGVhZGVycywgYm9keQoKCiAg\nICAgICAgICBkZWYgcmF0ZV9saW1pdGVkKHN0YXR1cywgYm9keSwgc3RkZXJy\nKToKICAgICAgICAgICAgICAjIEdpdEh1YiBkb2N1bWVudHMgYSBwcmltYXJ5\nIG9yIHNlY29uZGFyeSBsaW1pdCBhcyBIVFRQIDQwMyBvciA0MjkKICAgICAg\nICAgICAgICAjIHdpdGggYSBtZXNzYWdlLCBhbmQgdGhlIEdyYXBoUUwgQVBJ\nIGFzIEhUVFAgMjAwIHdob3NlIGVycm9ycwogICAgICAgICAgICAgICMgdGV4\ndCBzYXlzIHRoZSByYXRlIGxpbWl0IHdhcyBleGNlZWRlZC4gZ2ggcHJpbnRz\nIHRoYXQgdGV4dCBvbgogICAgICAgICAgICAgICMgc3RkZXJyIGFuZCBvZnRl\nbiBvbWl0cyB0aGUgc3RhdHVzIGNvZGUuCiAgICAgICAgICAgICAgIyBodHRw\nczovL2RvY3MuZ2l0aHViLmNvbS9lbi9yZXN0L3VzaW5nLXRoZS1yZXN0LWFw\naS9yYXRlLWxpbWl0cy1mb3ItdGhlLXJlc3QtYXBpCiAgICAgICAgICAgICAg\nIyBodHRwczovL2RvY3MuZ2l0aHViLmNvbS9lbi9ncmFwaHFsL292ZXJ2aWV3\nL3JhdGUtbGltaXRzLWFuZC1ub2RlLWxpbWl0cy1mb3ItdGhlLWdyYXBocWwt\nYXBpCiAgICAgICAgICAgICAgdGV4dHMgPSBbc3RkZXJyXQogICAgICAgICAg\nICAgIHBhcnNlZCA9IGpzb24ubG9hZHMoYm9keSkgaWYgYm9keS5sc3RyaXAo\nKS5zdGFydHN3aXRoKCJ7IikgZWxzZSBOb25lCiAgICAgICAgICAgICAgaWYg\naXNpbnN0YW5jZShwYXJzZWQsIGRpY3QpOgogICAgICAgICAgICAgICAgICBt\nZXNzYWdlID0gcGFyc2VkLmdldCgibWVzc2FnZSIpCiAgICAgICAgICAgICAg\nICAgIGlmIGlzaW5zdGFuY2UobWVzc2FnZSwgc3RyKToKICAgICAgICAgICAg\nICAgICAgICAgIHRleHRzLmFwcGVuZChtZXNzYWdlKQogICAgICAgICAgICAg\nICAgICBmb3IgZXJyb3IgaW4gcGFyc2VkLmdldCgiZXJyb3JzIikgb3IgW106\nCiAgICAgICAgICAgICAgICAgICAgICBpZiBpc2luc3RhbmNlKGVycm9yLCBk\naWN0KSBhbmQgaXNpbnN0YW5jZShlcnJvci5nZXQoIm1lc3NhZ2UiKSwgc3Ry\nKToKICAgICAgICAgICAgICAgICAgICAgICAgICB0ZXh0cy5hcHBlbmQoZXJy\nb3JbIm1lc3NhZ2UiXSkKICAgICAgICAgICAgICBibG9iID0gIlxuIi5qb2lu\nKHRleHRzKS5sb3dlcigpCiAgICAgICAgICAgICAgaWYgInJhdGUgbGltaXQi\nIG5vdCBpbiBibG9iOgogICAgICAgICAgICAgICAgICByZXR1cm4gRmFsc2UK\nICAgICAgICAgICAgICBpZiBzdGF0dXMgaW4gKDAsIDIwMCwgNDAzLCA0Mjkp\nOgogICAgICAgICAgICAgICAgICByZXR1cm4gVHJ1ZQogICAgICAgICAgICAg\nIHJldHVybiAiNDAzIiBpbiBibG9iIG9yICI0MjkiIGluIGJsb2IKCgogICAg\nICAgICAgZGVmIHdhaXRfc2Vjb25kcyhoZWFkZXJzLCBzdGRlcnIpOgogICAg\nICAgICAgICAgIHJldHJ5X2FmdGVyID0gaGVhZGVycy5nZXQoInJldHJ5LWFm\ndGVyIiwgIiIpCiAgICAgICAgICAgICAgaWYgcmV0cnlfYWZ0ZXIuaXNkaWdp\ndCgpOgogICAgICAgICAgICAgICAgICByZXR1cm4gaW50KHJldHJ5X2FmdGVy\nKQogICAgICAgICAgICAgIHJlc2V0ID0gaGVhZGVycy5nZXQoIngtcmF0ZWxp\nbWl0LXJlc2V0IiwgIiIpCiAgICAgICAgICAgICAgaWYgcmVzZXQuaXNkaWdp\ndCgpOgogICAgICAgICAgICAgICAgICBkZWxheSA9IGludChyZXNldCkgLSBp\nbnQodGltZS50aW1lKCkpCiAgICAgICAgICAgICAgICAgIGlmIGRlbGF5ID4g\nMDoKICAgICAgICAgICAgICAgICAgICAgIHJldHVybiBkZWxheQogICAgICAg\nICAgICAgIG1hdGNoID0gcmUuc2VhcmNoKHIicmV0cnktYWZ0ZXI6XHMqKFxk\nKykiLCBzdGRlcnIsIHJlLklHTk9SRUNBU0UpCiAgICAgICAgICAgICAgaWYg\nbWF0Y2g6CiAgICAgICAgICAgICAgICAgIHJldHVybiBpbnQobWF0Y2guZ3Jv\ndXAoMSkpCiAgICAgICAgICAgICAgcmV0dXJuIEZBTExCQUNLX1dBSVQKCgog\nICAgICAgICAgZGVmIGdldF9qc29uKGVuZHBvaW50KToKICAgICAgICAgICAg\nICB3aGlsZSBUcnVlOgogICAgICAgICAgICAgICAgICBwcm9jID0gc3VicHJv\nY2Vzcy5ydW4oCiAgICAgICAgICAgICAgICAgICAgICBbImdoIiwgImFwaSIs\nICItLWluY2x1ZGUiLCBlbmRwb2ludF0sCiAgICAgICAgICAgICAgICAgICAg\nICBjYXB0dXJlX291dHB1dD1UcnVlLAogICAgICAgICAgICAgICAgICAgICAg\ndGV4dD1UcnVlLAogICAgICAgICAgICAgICAgICAgICAgY2hlY2s9RmFsc2Us\nCiAgICAgICAgICAgICAgICAgICkKICAgICAgICAgICAgICAgICAgc3RhdHVz\nLCBoZWFkZXJzLCBib2R5ID0gc3BsaXRfcmVzcG9uc2UocHJvYy5zdGRvdXQp\nCiAgICAgICAgICAgICAgICAgIGlmIHJhdGVfbGltaXRlZChzdGF0dXMsIGJv\nZHksIHByb2Muc3RkZXJyKToKICAgICAgICAgICAgICAgICAgICAgIHRpbWUu\nc2xlZXAod2FpdF9zZWNvbmRzKGhlYWRlcnMsIHByb2Muc3RkZXJyKSkKICAg\nICAgICAgICAgICAgICAgICAgIGNvbnRpbnVlCiAgICAgICAgICAgICAgICAg\nIGlmIHByb2MucmV0dXJuY29kZSAhPSAwIG9yIHN0YXR1cyA+PSA0MDA6CiAg\nICAgICAgICAgICAgICAgICAgICBkZXRhaWwgPSAocHJvYy5zdGRlcnIgb3Ig\nYm9keSkuc3RyaXAoKQogICAgICAgICAgICAgICAgICAgICAgcmFpc2UgU3lz\ndGVtRXhpdChkZXRhaWwgb3IgZiJHaXRIdWIgQVBJIGZhaWxlZCAoe3N0YXR1\ncyBvciBwcm9jLnJldHVybmNvZGV9KSIpCiAgICAgICAgICAgICAgICAgIHJl\ndHVybiBqc29uLmxvYWRzKGJvZHkpCgoKICAgICAgICAgIHJ1bl9pZCA9IG9z\nLmVudmlyb25bIkNJX1JVTl9JRCJdCiAgICAgICAgICBpZiBub3QgcnVuX2lk\nLmlzZGlnaXQoKSBvciBpbnQocnVuX2lkKSA8PSAwOgogICAgICAgICAgICAg\nIHJhaXNlIFN5c3RlbUV4aXQoIk1pc3NpbmcgZGlzcGF0Y2hlZCBydW4gaWQi\nKQogICAgICAgICAgZW5kcG9pbnQgPSBmInJlcG9zL3tvcy5lbnZpcm9uWydH\nSF9SRVBPJ119L2FjdGlvbnMvcnVucy97cnVuX2lkfSIKICAgICAgICAgIHdo\naWxlIFRydWU6CiAgICAgICAgICAgICAgcnVuID0gZ2V0X2pzb24oZW5kcG9p\nbnQpCiAgICAgICAgICAgICAgaWYgcnVuLmdldCgic3RhdHVzIikgPT0gImNv\nbXBsZXRlZCI6CiAgICAgICAgICAgICAgICAgIHJhaXNlIFN5c3RlbUV4aXQo\nMCBpZiBydW4uZ2V0KCJjb25jbHVzaW9uIikgPT0gInN1Y2Nlc3MiIGVsc2Ug\nMSkKICAgICAgICAgICAgICB0aW1lLnNsZWVwKFBPTExfU0VDT05EUykKICAg\nICAgICAgIFBZCgogIHJlcG9ydDoKICAgIG5hbWU6IFJlcG9ydCBzY2hlZHVs\nZWQga2luZCBDSSByZXN1bHQKICAgIG5lZWRzOiBbZGlzcGF0Y2gsIHZlcmlm\neV0KICAgIGlmOiAke3sgYWx3YXlzKCkgfX0KICAgIHJ1bnMtb246IHVidW50\ndS0yNC4wNAogICAgIyBMb25nIGVub3VnaCB0byBzbGVlcCB1bnRpbCBhbiBo\nb3VybHkgQWN0aW9ucyB0b2tlbiB3aW5kb3cgcmVzZXRzLCB0aGVuCiAgICAj\nIHN0aWxsIGZpbGUgb3IgY2xvc2UgdGhlIHRyYWNraW5nIGlzc3VlLiBBIDUg\nbWludXRlIGNhcCBkaWVkIG9uIHRoZSBzYW1lCiAgICAjIDQwMyB0aGF0IGVu\nZGVkIFZlcmlmeSwgc28gdGhlIHJlZCBndWFyZCBydW4gbGVmdCBubyBpc3N1\nZS4KICAgIHRpbWVvdXQtbWludXRlczogNzUKICAgIHBlcm1pc3Npb25zOgog\nICAgICBpc3N1ZXM6IHdyaXRlCiAgICAgIGFjdGlvbnM6IHJlYWQKICAgIHN0\nZXBzOgogICAgICAtIG5hbWU6IFVwZGF0ZSB0aGUgdHJhY2tpbmcgaXNzdWUg\nZm9yIHRoZSB0YXJnZXQgcmVmCiAgICAgICAgZW52OgogICAgICAgICAgR0hf\nVE9LRU46ICR7eyBzZWNyZXRzLkdJVEhVQl9UT0tFTiB9fQogICAgICAgICAg\nR0hfUkVQTzogJHt7IGdpdGh1Yi5yZXBvc2l0b3J5IH19CiAgICAgICAgICBD\nSV9SVU5fSUQ6ICR7eyBuZWVkcy5kaXNwYXRjaC5vdXRwdXRzLnJ1bl9pZCB9\nfQogICAgICAgICAgQ0lfUlVOX1VSTDogJHt7IG5lZWRzLmRpc3BhdGNoLm91\ndHB1dHMucnVuX3VybCB9fQogICAgICAgICAgVEFSR0VUX1JFRjogJHt7IG5l\nZWRzLmRpc3BhdGNoLm91dHB1dHMudGFyZ2V0X3JlZiB9fQogICAgICAgICAg\nRElTUEFUQ0hfUkVTVUxUOiAke3sgbmVlZHMuZGlzcGF0Y2gucmVzdWx0IH19\nCiAgICAgICAgICBESVNQQVRDSF9FUlJPUjogJHt7IG5lZWRzLmRpc3BhdGNo\nLm91dHB1dHMuZXJyb3IgfX0KICAgICAgICAgIFZFUklGWV9SRVNVTFQ6ICR7\neyBuZWVkcy52ZXJpZnkucmVzdWx0IH19CiAgICAgICAgICBOSUdIVExZX1JV\nTl9VUkw6ICR7eyBnaXRodWIuc2VydmVyX3VybCB9fS8ke3sgZ2l0aHViLnJl\ncG9zaXRvcnkgfX0vYWN0aW9ucy9ydW5zLyR7eyBnaXRodWIucnVuX2lkIH19\nCiAgICAgICAgcnVuOiB8CiAgICAgICAgICBweXRob24zIC0gPDwnUFknCiAg\nICAgICAgICBpbXBvcnQganNvbgogICAgICAgICAgaW1wb3J0IG9zCiAgICAg\nICAgICBpbXBvcnQgcmUKICAgICAgICAgIGltcG9ydCBzdWJwcm9jZXNzCiAg\nICAgICAgICBpbXBvcnQgdGltZQoKICAgICAgICAgIEZBTExCQUNLX1dBSVQg\nPSBpbnQob3MuZW52aXJvbi5nZXQoIktJTkRfUkFURV9MSU1JVF9GQUxMQkFD\nS19TRUNPTkRTIiwgIjYwIikpCgogICAgICAgICAgcmVwbyA9IG9zLmVudmly\nb25bIkdIX1JFUE8iXQogICAgICAgICAgdGFyZ2V0X3JlZiA9IG9zLmVudmly\nb25bIlRBUkdFVF9SRUYiXQogICAgICAgICAgaWYgdGFyZ2V0X3JlZiBub3Qg\naW4geyJtYWluIiwgIm5leHQifToKICAgICAgICAgICAgICByYWlzZSBTeXN0\nZW1FeGl0KCJJbnZhbGlkIGtpbmQgdGFyZ2V0IHJlZiIpCiAgICAgICAgICBs\nYWJlbCA9IHsKICAgICAgICAgICAgICAibWFpbiI6ICJTY2hlZHVsZWQga2lu\nZCBDSSBvbiBtYWluIiwKICAgICAgICAgICAgICAibmV4dCI6ICJOaWdodGx5\nIGtpbmQgQ0kgb24gbmV4dCIsCiAgICAgICAgICB9W3RhcmdldF9yZWZdCiAg\nICAgICAgICB0aXRsZSA9IGYie2xhYmVsfSBpcyBmYWlsaW5nIgogICAgICAg\nICAgZmFpbGVkX2NvbmNsdXNpb25zID0geyJmYWlsdXJlIiwgInRpbWVkX291\ndCIsICJjYW5jZWxsZWQifQoKICAgICAgICAgIGRlZiBzcGxpdF9yZXNwb25z\nZShzdGRvdXQpOgogICAgICAgICAgICAgIHRleHQgPSBzdGRvdXQucmVwbGFj\nZSgiXHJcbiIsICJcbiIpCiAgICAgICAgICAgICAgc3RhdHVzID0gMAogICAg\nICAgICAgICAgIGhlYWRlcnMgPSB7fQogICAgICAgICAgICAgIGJvZHkgPSB0\nZXh0CiAgICAgICAgICAgICAgaGVhZCwgc2VwYXJhdG9yLCByZXN0ID0gdGV4\ndC5wYXJ0aXRpb24oIlxuXG4iKQogICAgICAgICAgICAgIHBpZWNlcyA9IGhl\nYWQuc3BsaXQoKQogICAgICAgICAgICAgIGlmIHRleHQuc3RhcnRzd2l0aCgi\nSFRUUC8iKSBhbmQgc2VwYXJhdG9yIGFuZCBsZW4ocGllY2VzKSA+IDEgYW5k\nIHBpZWNlc1sxXS5pc2RpZ2l0KCk6CiAgICAgICAgICAgICAgICAgIHN0YXR1\ncyA9IGludChwaWVjZXNbMV0pCiAgICAgICAgICAgICAgICAgIGJvZHkgPSBy\nZXN0CiAgICAgICAgICAgICAgICAgIGZvciBsaW5lIGluIGhlYWQuc3BsaXRs\naW5lcygpWzE6XToKICAgICAgICAgICAgICAgICAgICAgIG5hbWUsIGNvbG9u\nLCB2YWx1ZSA9IGxpbmUucGFydGl0aW9uKCI6IikKICAgICAgICAgICAgICAg\nICAgICAgIGlmIGNvbG9uOgogICAgICAgICAgICAgICAgICAgICAgICAgIGhl\nYWRlcnNbbmFtZS5zdHJpcCgpLmxvd2VyKCldID0gdmFsdWUuc3RyaXAoKQog\nICAgICAgICAgICAgIHJldHVybiBzdGF0dXMsIGhlYWRlcnMsIGJvZHkKCiAg\nICAgICAgICBkZWYgcmF0ZV9saW1pdGVkKHN0YXR1cywgYm9keSwgc3RkZXJy\nKToKICAgICAgICAgICAgICAjIFNhbWUgcnVsZSBhcyBWZXJpZnkuIEEgR3Jh\ncGhRTCBsaW1pdCBpcyBIVFRQIDIwMCBwbHVzIGFuIGVycm9ycwogICAgICAg\nICAgICAgICMgbWVzc2FnZSwgYW5kIGdoIG9mdGVuIHByaW50cyBvbmx5IHRo\nYXQgbWVzc2FnZS4KICAgICAgICAgICAgICB0ZXh0cyA9IFtzdGRlcnJdCiAg\nICAgICAgICAgICAgcGFyc2VkID0ganNvbi5sb2Fkcyhib2R5KSBpZiBib2R5\nLmxzdHJpcCgpLnN0YXJ0c3dpdGgoInsiKSBlbHNlIE5vbmUKICAgICAgICAg\nICAgICBpZiBpc2luc3RhbmNlKHBhcnNlZCwgZGljdCk6CiAgICAgICAgICAg\nICAgICAgIG1lc3NhZ2UgPSBwYXJzZWQuZ2V0KCJtZXNzYWdlIikKICAgICAg\nICAgICAgICAgICAgaWYgaXNpbnN0YW5jZShtZXNzYWdlLCBzdHIpOgogICAg\nICAgICAgICAgICAgICAgICAgdGV4dHMuYXBwZW5kKG1lc3NhZ2UpCiAgICAg\nICAgICAgICAgICAgIGZvciBlcnJvciBpbiBwYXJzZWQuZ2V0KCJlcnJvcnMi\nKSBvciBbXToKICAgICAgICAgICAgICAgICAgICAgIGlmIGlzaW5zdGFuY2Uo\nZXJyb3IsIGRpY3QpIGFuZCBpc2luc3RhbmNlKGVycm9yLmdldCgibWVzc2Fn\nZSIpLCBzdHIpOgogICAgICAgICAgICAgICAgICAgICAgICAgIHRleHRzLmFw\ncGVuZChlcnJvclsibWVzc2FnZSJdKQogICAgICAgICAgICAgIGJsb2IgPSAi\nXG4iLmpvaW4odGV4dHMpLmxvd2VyKCkKICAgICAgICAgICAgICBpZiAicmF0\nZSBsaW1pdCIgbm90IGluIGJsb2I6CiAgICAgICAgICAgICAgICAgIHJldHVy\nbiBGYWxzZQogICAgICAgICAgICAgIGlmIHN0YXR1cyBpbiAoMCwgMjAwLCA0\nMDMsIDQyOSk6CiAgICAgICAgICAgICAgICAgIHJldHVybiBUcnVlCiAgICAg\nICAgICAgICAgcmV0dXJuICI0MDMiIGluIGJsb2Igb3IgIjQyOSIgaW4gYmxv\nYgoKICAgICAgICAgIGRlZiB3YWl0X3NlY29uZHMoaGVhZGVycywgc3RkZXJy\nKToKICAgICAgICAgICAgICByZXRyeV9hZnRlciA9IGhlYWRlcnMuZ2V0KCJy\nZXRyeS1hZnRlciIsICIiKQogICAgICAgICAgICAgIGlmIHJldHJ5X2FmdGVy\nLmlzZGlnaXQoKToKICAgICAgICAgICAgICAgICAgcmV0dXJuIGludChyZXRy\neV9hZnRlcikKICAgICAgICAgICAgICByZXNldCA9IGhlYWRlcnMuZ2V0KCJ4\nLXJhdGVsaW1pdC1yZXNldCIsICIiKQogICAgICAgICAgICAgIGlmIHJlc2V0\nLmlzZGlnaXQoKToKICAgICAgICAgICAgICAgICAgZGVsYXkgPSBpbnQocmVz\nZXQpIC0gaW50KHRpbWUudGltZSgpKQogICAgICAgICAgICAgICAgICBpZiBk\nZWxheSA+IDA6CiAgICAgICAgICAgICAgICAgICAgICByZXR1cm4gZGVsYXkK\nICAgICAgICAgICAgICBtYXRjaCA9IHJlLnNlYXJjaChyInJldHJ5LWFmdGVy\nOlxzKihcZCspIiwgc3RkZXJyLCByZS5JR05PUkVDQVNFKQogICAgICAgICAg\nICAgIGlmIG1hdGNoOgogICAgICAgICAgICAgICAgICByZXR1cm4gaW50KG1h\ndGNoLmdyb3VwKDEpKQogICAgICAgICAgICAgIHJldHVybiBGQUxMQkFDS19X\nQUlUCgogICAgICAgICAgZGVmIHJlcXVlc3QobWV0aG9kLCBlbmRwb2ludCwg\ncGF5bG9hZD1Ob25lKToKICAgICAgICAgICAgICAjIE9uZSBjbGllbnQgc28g\nYSA0MDMgc3RpbGwgZXhwb3NlcyBSZXRyeS1BZnRlci4gSXNzdWUgd3JpdGVz\nIHVzZQogICAgICAgICAgICAgICMgUkVTVCBmb3IgdGhlIHNhbWUgcmVhc29u\nLiBnaCBpc3N1ZSB1c2VzIEdyYXBoUUwgYW5kIGhpZGVzIGl0LgogICAgICAg\nICAgICAgICMgaHR0cHM6Ly9kb2NzLmdpdGh1Yi5jb20vZW4vcmVzdC9pc3N1\nZXMvaXNzdWVzI2NyZWF0ZS1hbi1pc3N1ZQogICAgICAgICAgICAgICMgaHR0\ncHM6Ly9kb2NzLmdpdGh1Yi5jb20vZW4vcmVzdC9pc3N1ZXMvY29tbWVudHMj\nY3JlYXRlLWFuLWlzc3VlLWNvbW1lbnQKICAgICAgICAgICAgICAjIGh0dHBz\nOi8vZG9jcy5naXRodWIuY29tL2VuL3Jlc3QvaXNzdWVzL2lzc3VlcyN1cGRh\ndGUtYW4taXNzdWUKICAgICAgICAgICAgICB3aGlsZSBUcnVlOgogICAgICAg\nICAgICAgICAgICBjb21tYW5kID0gWyJnaCIsICJhcGkiLCAiLS1pbmNsdWRl\nIiwgZW5kcG9pbnRdCiAgICAgICAgICAgICAgICAgIHN0ZGluID0gTm9uZQog\nICAgICAgICAgICAgICAgICBpZiBtZXRob2QgIT0gIkdFVCI6CiAgICAgICAg\nICAgICAgICAgICAgICBjb21tYW5kID0gWwogICAgICAgICAgICAgICAgICAg\nICAgICAgICJnaCIsICJhcGkiLCAiLS1pbmNsdWRlIiwgIi0tbWV0aG9kIiwg\nbWV0aG9kLCAiLS1pbnB1dCIsICItIiwgZW5kcG9pbnRdCiAgICAgICAgICAg\nICAgICAgICAgICBzdGRpbiA9IGpzb24uZHVtcHMocGF5bG9hZCkKICAgICAg\nICAgICAgICAgICAgcHJvYyA9IHN1YnByb2Nlc3MucnVuKAogICAgICAgICAg\nICAgICAgICAgICAgY29tbWFuZCwgaW5wdXQ9c3RkaW4sIGNhcHR1cmVfb3V0\ncHV0PVRydWUsIHRleHQ9VHJ1ZSwgY2hlY2s9RmFsc2UpCiAgICAgICAgICAg\nICAgICAgIHN0YXR1cywgaGVhZGVycywgcmVzcG9uc2UgPSBzcGxpdF9yZXNw\nb25zZShwcm9jLnN0ZG91dCkKICAgICAgICAgICAgICAgICAgaWYgcmF0ZV9s\naW1pdGVkKHN0YXR1cywgcmVzcG9uc2UsIHByb2Muc3RkZXJyKToKICAgICAg\nICAgICAgICAgICAgICAgIHRpbWUuc2xlZXAod2FpdF9zZWNvbmRzKGhlYWRl\ncnMsIHByb2Muc3RkZXJyKSkKICAgICAgICAgICAgICAgICAgICAgIGNvbnRp\nbnVlCiAgICAgICAgICAgICAgICAgIGlmIHByb2MucmV0dXJuY29kZSAhPSAw\nIG9yIHN0YXR1cyA+PSA0MDA6CiAgICAgICAgICAgICAgICAgICAgICByYWlz\nZSBzdWJwcm9jZXNzLkNhbGxlZFByb2Nlc3NFcnJvcigKICAgICAgICAgICAg\nICAgICAgICAgICAgICBwcm9jLnJldHVybmNvZGUgb3Igc3RhdHVzLCBjb21t\nYW5kLCByZXNwb25zZSwgcHJvYy5zdGRlcnIpCiAgICAgICAgICAgICAgICAg\nIHJldHVybiBoZWFkZXJzLCByZXNwb25zZQoKICAgICAgICAgIGRlZiBuZXh0\nX3BhZ2UoaGVhZGVycyk6CiAgICAgICAgICAgICAgZm9yIHBhcnQgaW4gaGVh\nZGVycy5nZXQoImxpbmsiLCAiIikuc3BsaXQoIiwiKToKICAgICAgICAgICAg\nICAgICAgaWYgJ3JlbD0ibmV4dCInIGluIHBhcnQ6CiAgICAgICAgICAgICAg\nICAgICAgICBzdGFydCA9IHBhcnQuZmluZCgiPCIpCiAgICAgICAgICAgICAg\nICAgICAgICBlbmQgPSBwYXJ0LmZpbmQoIj4iKQogICAgICAgICAgICAgICAg\nICAgICAgaWYgMCA8PSBzdGFydCA8IGVuZDoKICAgICAgICAgICAgICAgICAg\nICAgICAgICB1cmwgPSBwYXJ0W3N0YXJ0ICsgMTplbmRdCiAgICAgICAgICAg\nICAgICAgICAgICAgICAgbWFya2VyID0gIjovL2FwaS5naXRodWIuY29tLyIK\nICAgICAgICAgICAgICAgICAgICAgICAgICBpZiBtYXJrZXIgaW4gdXJsOgog\nICAgICAgICAgICAgICAgICAgICAgICAgICAgICByZXR1cm4gdXJsLnNwbGl0\nKG1hcmtlciwgMSlbMV0KICAgICAgICAgICAgICAgICAgICAgICAgICByZXR1\ncm4gdXJsCiAgICAgICAgICAgICAgcmV0dXJuICIiCgogICAgICAgICAgZGVm\nIHJlYWRfcGFnZXMoZW5kcG9pbnQpOgogICAgICAgICAgICAgICMgZ2ggLS1w\nYWdpbmF0ZSBoaWRlcyBSZXRyeS1BZnRlciwgc28gZm9sbG93IExpbmsgb25l\nIHBhZ2UgYXQgYSB0aW1lLgogICAgICAgICAgICAgIHBhZ2VzID0gW10KICAg\nICAgICAgICAgICBjdXJyZW50ID0gZW5kcG9pbnQKICAgICAgICAgICAgICB3\naGlsZSBjdXJyZW50OgogICAgICAgICAgICAgICAgICBoZWFkZXJzLCByZXNw\nb25zZSA9IHJlcXVlc3QoIkdFVCIsIGN1cnJlbnQpCiAgICAgICAgICAgICAg\nICAgIHBhZ2VzLmFwcGVuZChqc29uLmxvYWRzKHJlc3BvbnNlKSkKICAgICAg\nICAgICAgICAgICAgY3VycmVudCA9IG5leHRfcGFnZShoZWFkZXJzKQogICAg\nICAgICAgICAgIHJldHVybiBwYWdlcwoKICAgICAgICAgIGRlZiB3cml0ZV9q\nc29uKG1ldGhvZCwgZW5kcG9pbnQsIHBheWxvYWQpOgogICAgICAgICAgICAg\nIF9oZWFkZXJzLCByZXNwb25zZSA9IHJlcXVlc3QobWV0aG9kLCBlbmRwb2lu\ndCwgcGF5bG9hZCkKICAgICAgICAgICAgICByZXR1cm4ganNvbi5sb2Fkcyhy\nZXNwb25zZSkgaWYgcmVzcG9uc2Uuc3RyaXAoKSBlbHNlIHt9CgogICAgICAg\nICAgaXNzdWVfbnVtYmVyID0gbWluKAogICAgICAgICAgICAgIChpc3N1ZVsi\nbnVtYmVyIl0KICAgICAgICAgICAgICAgICAgZm9yIHBhZ2UgaW4gcmVhZF9w\nYWdlcyhmInJlcG9zL3tyZXBvfS9pc3N1ZXM/c3RhdGU9b3BlbiZwZXJfcGFn\nZT0xMDAiKQogICAgICAgICAgICAgICAgICBmb3IgaXNzdWUgaW4gcGFnZQog\nICAgICAgICAgICAgICAgICBpZiAicHVsbF9yZXF1ZXN0IiBub3QgaW4gaXNz\ndWUKICAgICAgICAgICAgICAgICAgYW5kIGlzc3VlLmdldCgidGl0bGUiKSA9\nPSB0aXRsZQogICAgICAgICAgICAgICAgICBhbmQgKGlzc3VlLmdldCgidXNl\nciIpIG9yIHt9KS5nZXQoImxvZ2luIikgPT0gImdpdGh1Yi1hY3Rpb25zW2Jv\ndF0iKSwKICAgICAgICAgICAgICBkZWZhdWx0PU5vbmUpCiAgICAgICAgICBu\naWdodGx5X3VybCA9IG9zLmVudmlyb25bIk5JR0hUTFlfUlVOX1VSTCJdCiAg\nICAgICAgICBydW5fdXJsID0gb3MuZW52aXJvblsiQ0lfUlVOX1VSTCJdCiAg\nICAgICAgICBkaXNwYXRjaF9yZXN1bHQgPSBvcy5lbnZpcm9uWyJESVNQQVRD\nSF9SRVNVTFQiXQogICAgICAgICAgdmVyaWZ5X3Jlc3VsdCA9IG9zLmVudmly\nb25bIlZFUklGWV9SRVNVTFQiXQoKICAgICAgICAgIGdyZWVuID0gZGlzcGF0\nY2hfcmVzdWx0ID09ICJzdWNjZXNzIiBhbmQgdmVyaWZ5X3Jlc3VsdCA9PSAi\nc3VjY2VzcyIKICAgICAgICAgIGlmIGdyZWVuOgogICAgICAgICAgICAgIGlm\nIGlzc3VlX251bWJlciBpcyBOb25lOgogICAgICAgICAgICAgICAgICByYWlz\nZSBTeXN0ZW1FeGl0KDApCiAgICAgICAgICAgICAgYm9keSA9ICgKICAgICAg\nICAgICAgICAgICAgZiJ7bGFiZWx9IHBhc3NlZC5cblxuIgogICAgICAgICAg\nICAgICAgICBmIk5pZ2h0bHkgd29ya2Zsb3c6IHtuaWdodGx5X3VybH1cbiIK\nICAgICAgICAgICAgICAgICAgZiJEaXNwYXRjaGVkIENJIHJ1bjoge3J1bl91\ncmx9IikKICAgICAgICAgIGVsc2U6CiAgICAgICAgICAgICAgbGluZXMgPSBb\nCiAgICAgICAgICAgICAgICAgIGYie2xhYmVsfSBkaWQgbm90IHN1Y2NlZWQu\nIiwKICAgICAgICAgICAgICAgICAgIiIsCiAgICAgICAgICAgICAgICAgIGYi\nTmlnaHRseSB3b3JrZmxvdzoge25pZ2h0bHlfdXJsfSIsCiAgICAgICAgICAg\nICAgICAgIGYiRGlzcGF0Y2ggcmVzdWx0OiB7ZGlzcGF0Y2hfcmVzdWx0fSIs\nCiAgICAgICAgICAgICAgICAgIGYiVmVyaWZpY2F0aW9uIHJlc3VsdDoge3Zl\ncmlmeV9yZXN1bHR9IiwgIiIsCiAgICAgICAgICAgICAgXQogICAgICAgICAg\nICAgIGlmIHJ1bl91cmw6CiAgICAgICAgICAgICAgICAgIGxpbmVzLmFwcGVu\nZChmIkRpc3BhdGNoZWQgQ0kgcnVuOiB7cnVuX3VybH0iKQogICAgICAgICAg\nICAgICAgICB0cnk6CiAgICAgICAgICAgICAgICAgICAgICBwYWdlcyA9IHJl\nYWRfcGFnZXMoCiAgICAgICAgICAgICAgICAgICAgICAgICAgZiJyZXBvcy97\ncmVwb30vYWN0aW9ucy9ydW5zL3tvcy5lbnZpcm9uWydDSV9SVU5fSUQnXX0v\nam9icz9maWx0ZXI9bGF0ZXN0JnBlcl9wYWdlPTEwMCIpCiAgICAgICAgICAg\nICAgICAgIGV4Y2VwdCAoc3VicHJvY2Vzcy5DYWxsZWRQcm9jZXNzRXJyb3Is\nIGpzb24uSlNPTkRlY29kZUVycm9yKToKICAgICAgICAgICAgICAgICAgICAg\nIGxpbmVzLmV4dGVuZChbIiIsICJGYWlsZWQgam9iczogY291bGQgbm90IGJl\nIGxpc3RlZCJdKQogICAgICAgICAgICAgICAgICBlbHNlOiAgIyBUaGUgY29t\ncGxldGUgam9iIGxpc3Rpbmcgc3VwcGxpZXMgZmFpbHVyZSBkZXRhaWxzLgog\nICAgICAgICAgICAgICAgICAgICAgbGluZXMuZXh0ZW5kKFsiIiwgIkZhaWxl\nZCBqb2JzOiJdKQogICAgICAgICAgICAgICAgICAgICAgam9icyA9IFsKICAg\nICAgICAgICAgICAgICAgICAgICAgICBqb2IKICAgICAgICAgICAgICAgICAg\nICAgICAgICBmb3IgcGFnZSBpbiBwYWdlcwogICAgICAgICAgICAgICAgICAg\nICAgICAgIGZvciBqb2IgaW4gcGFnZVsiam9icyJdCiAgICAgICAgICAgICAg\nICAgICAgICAgICAgaWYgam9iLmdldCgiY29uY2x1c2lvbiIpIGluIGZhaWxl\nZF9jb25jbHVzaW9uc10KICAgICAgICAgICAgICAgICAgICAgIGZvciBpbmRl\neCwgam9iIGluIGVudW1lcmF0ZShqb2JzLCAxKToKICAgICAgICAgICAgICAg\nICAgICAgICAgICBzdGVwcyA9IFsKICAgICAgICAgICAgICAgICAgICAgICAg\nICAgICAgc3RlcFsibmFtZSJdCiAgICAgICAgICAgICAgICAgICAgICAgICAg\nICAgIGZvciBzdGVwIGluIGpvYi5nZXQoInN0ZXBzIiwgW10pCiAgICAgICAg\nICAgICAgICAgICAgICAgICAgICAgIGlmIHN0ZXAuZ2V0KCJjb25jbHVzaW9u\nIikgaW4gZmFpbGVkX2NvbmNsdXNpb25zXQogICAgICAgICAgICAgICAgICAg\nICAgICAgIGRldGFpbCA9ICIsICIuam9pbihzdGVwcykgaWYgc3RlcHMgZWxz\nZSAoCiAgICAgICAgICAgICAgICAgICAgICAgICAgICAgIGYibm8gZmFpbGVk\nIHN0ZXAgcmVjb3JkZWQgKHtqb2JbJ2NvbmNsdXNpb24nXX0pIikKICAgICAg\nICAgICAgICAgICAgICAgICAgICBsaW5lcy5hcHBlbmQoZiJ7aW5kZXh9LiB7\nam9iWyduYW1lJ119OiB7ZGV0YWlsfSIpCiAgICAgICAgICAgICAgICAgICAg\nICBpZiBub3Qgam9iczoKICAgICAgICAgICAgICAgICAgICAgICAgICBsaW5l\ncy5hcHBlbmQoIk5vIGZhaWxlZCBqb2JzIHJlY29yZGVkLiIpCiAgICAgICAg\nICAgICAgZWxzZTogICMgRGlzcGF0Y2ggZGlkIG5vdCBjb25maXJtIGEgQ0kg\ncnVuLgogICAgICAgICAgICAgICAgICBsaW5lcy5hcHBlbmQoCiAgICAgICAg\nICAgICAgICAgICAgICAiTm8gQ0kgcnVuIHdhcyBjb25maXJtZWQuIEluc3Bl\nY3QgdGhlIG5pZ2h0bHkgd29ya2Zsb3cgbG9ncyBmb3IgdGhlIGRpc3BhdGNo\nIGZhaWx1cmUuIikKICAgICAgICAgICAgICAgICAgZGlzcGF0Y2hfZXJyb3Ig\nPSBvcy5lbnZpcm9uWyJESVNQQVRDSF9FUlJPUiJdCiAgICAgICAgICAgICAg\nICAgIGlmIGRpc3BhdGNoX2Vycm9yOgogICAgICAgICAgICAgICAgICAgICAg\nbGluZXMuZXh0ZW5kKFsiIiwgZiJEaXNwYXRjaCBlcnJvcjoge2Rpc3BhdGNo\nX2Vycm9yfSJdKQogICAgICAgICAgICAgICAgICAgICAgaWYgIlVuZXhwZWN0\nZWQgaW5wdXRzIiBpbiBkaXNwYXRjaF9lcnJvcjoKICAgICAgICAgICAgICAg\nICAgICAgICAgICBoaW50ID0gKAogICAgICAgICAgICAgICAgICAgICAgICAg\nICAgICBmIlRoZSBjaS55YW1sIG9uIHt0YXJnZXRfcmVmfSBkb2VzIG5vdCBk\nZWNsYXJlIGFuIGlucHV0IHRoaXMgd29ya2Zsb3cgc2VuZHMuICIKICAgICAg\nICAgICAgICAgICAgICAgICAgICAgICAgZiJNZXJnZSBtYWluIGludG8ge3Rh\ncmdldF9yZWZ9IHNvIGJvdGggcmVsZWFzZSB0cmFpbnMgYWNjZXB0IHRoZSBz\nYW1lIGRpc3BhdGNoIGlucHV0cy4iKQogICAgICAgICAgICAgICAgICAgICAg\nICAgIGxpbmVzLmV4dGVuZChbIiIsIGhpbnRdKQogICAgICAgICAgICAgIGJv\nZHkgPSAiXG4iLmpvaW4obGluZXMpCiAgICAgICAgICBpZiBpc3N1ZV9udW1i\nZXIgaXMgTm9uZToKICAgICAgICAgICAgICB3cml0ZV9qc29uKCJQT1NUIiwg\nZiJyZXBvcy97cmVwb30vaXNzdWVzIiwgeyJ0aXRsZSI6IHRpdGxlLCAiYm9k\neSI6IGJvZHl9KQogICAgICAgICAgZWxzZTogICMgUmV1c2UgdGhlIGV4aXN0\naW5nIGJvdCB0cmFja2luZyBpc3N1ZS4KICAgICAgICAgICAgICBjb21tZW50\nX2VuZHBvaW50ID0gZiJyZXBvcy97cmVwb30vaXNzdWVzL3tpc3N1ZV9udW1i\nZXJ9L2NvbW1lbnRzIgogICAgICAgICAgICAgIHdyaXRlX2pzb24oIlBPU1Qi\nLCBjb21tZW50X2VuZHBvaW50LCB7ImJvZHkiOiBib2R5fSkKICAgICAgICAg\nICAgICBpZiBncmVlbjoKICAgICAgICAgICAgICAgICAgY2xvc2VfZW5kcG9p\nbnQgPSBmInJlcG9zL3tyZXBvfS9pc3N1ZXMve2lzc3VlX251bWJlcn0iCiAg\nICAgICAgICAgICAgICAgIHdyaXRlX2pzb24oIlBBVENIIiwgY2xvc2VfZW5k\ncG9pbnQsIHsic3RhdGUiOiAiY2xvc2VkIiwgInN0YXRlX3JlYXNvbiI6ICJj\nb21wbGV0ZWQifSkKICAgICAgICAgIFBZCg==\n",
+        "encoding": "base64",
+        "path": ".github/workflows/nightly-kind.yaml",
+        "sha": "168303543b5c462ca088e204de07198186f9196c"
+      }
+    }
+  ],
+  "report": {
+    "status": "pass",
+    "trigger": "genuine schedule",
+    "wrapper_run_id": 47333758002,
+    "event": "schedule",
+    "fired_cron": "15 12 * * *",
+    "workflow_crons": [
+      "30 9 * * *",
+      "15 6 * * *",
+      "15 0 * * *",
+      "15 12 * * *",
+      "15 18 * * *"
+    ],
+    "target_ref": "main",
+    "child_run_id": 47333778470,
+    "child_attempt": 1,
+    "head_sha": "61d292b820f4eb30a7d48797c5c75bc99dd3ccdd",
+    "outcome": {
+      "exclusion": "cron_not_selected"
+    }
+  }
+}
