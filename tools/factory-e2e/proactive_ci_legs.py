@@ -868,8 +868,11 @@ def judge_substituted_admission(
     if number is None or len(found) != 1:
         raise Unverified("tracking_issue_count_mismatch")
     issue = found[0]
-    # The fixture listing: no other issue carries this item's marker, and no
-    # other open issue has its title.
+    # The fixture listing: it shows the linked issue (a listing that never
+    # caught up proves nothing), no other issue carries this item's marker,
+    # and no other open issue has its title.
+    if issue.get("listed") is not True:
+        raise Unverified("fixture_issue_listing_stale")
     if issue.get("marker_numbers") != [number] or issue.get("open_title_numbers") != [number]:
         raise Unverified("tracking_issue_count_mismatch")
     if issue.get("readable") is not True:
