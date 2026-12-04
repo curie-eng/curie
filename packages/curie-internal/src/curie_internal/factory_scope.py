@@ -128,12 +128,31 @@ PUBLIC_API_MANIFESTS: tuple[str, ...] = (
 # module docstring. A route, request or response schema, or CLI argument change
 # edits one of these whether or not the change regenerates the manifests above,
 # so an edit here asks instead of reading as Guided. ``main.py`` defines routes
-# directly on the app (``/health``, ``/ready``) and mounts every router.
-# A repository test checks that every API module defining a route is covered.
+# directly on the app (``/health``, ``/ready``) and mounts every router. The
+# single modules after ``schemas`` define request or response models a route
+# serves outside ``schemas/``. Repository tests check that every API module
+# defining a route, and every module defining a model a route serves, is
+# covered, so a new one fails until it is listed here.
 PUBLIC_API_SOURCES: tuple[str, ...] = (
     "apps/api/src/curie_api/main.py",
     "apps/api/src/curie_api/routers",
     "apps/api/src/curie_api/schemas",
+    "apps/api/src/curie_api/factory_facts_schema.py",
+    "apps/api/src/curie_api/factory_progress.py",
+    "apps/api/src/curie_api/factory_usage.py",
+    "apps/api/src/curie_api/forge_credential_health.py",
+    "apps/api/src/curie_api/hook_source_policy_schemas.py",
+    "apps/api/src/curie_api/identity/slack.py",
+    "apps/api/src/curie_api/memory_rules_context.py",
+    "apps/api/src/curie_api/requester_instruction_context.py",
+    "apps/api/src/curie_api/turn_progress.py",
+    "apps/api/src/curie_api/workitem_dispatch.py",
+    "packages/aci-protocol/src/aci_protocol/events.py",
+    "packages/aci-protocol/src/aci_protocol/turn.py",
+    "packages/aci-protocol/src/aci_protocol/wire.py",
+    "packages/curie-internal/src/curie_internal/factory_run_handoff.py",
+    "packages/curie-internal/src/curie_internal/identity_approval.py",
+    "packages/curie-internal/src/curie_internal/identity_authority.py",
     "cli/src/args",
 )
 

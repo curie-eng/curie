@@ -168,6 +168,7 @@ async def drive(request: dict[str, Any]) -> dict[str, Any]:
     from playwright.async_api import async_playwright
 
     host, port = request["console"].rsplit(":", 1)
+    host = host.removeprefix("[").removesuffix("]")
     certificates = tempfile.TemporaryDirectory()
     relay = await _relay(host, int(port), _tls_context(certificates.name))
     local = relay.sockets[0].getsockname()[1]

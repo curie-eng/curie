@@ -253,7 +253,9 @@ def _console_forward(candidate: Any, address: str) -> str:
         stderr=subprocess.DEVNULL,
     )
     candidate.teardown.push("stop console port-forward", lambda: {"stopped": fe._stop(process)})
-    console = f"{address}:{local}"
+    # An IPv6 literal needs brackets in a URL; the browser program strips them
+    # again for its socket.
+    console = f"[{address}]:{local}" if ":" in address else f"{address}:{local}"
 
     def ready() -> bool:
         try:

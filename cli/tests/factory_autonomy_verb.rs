@@ -296,6 +296,54 @@ fn read_reports_levels_sources_and_actors_at_both_tiers() {
 }
 
 #[test]
+fn a_local_endpoint_never_goes_through_a_system_proxy() {
+    // The unspecified address reaches this machine's listener, so the CLI's
+    // shared client treats it as local and bypasses any configured proxy.
+    // A client of its own that bypassed only loopback names would hand the
+    // request, and its `X-API-Key`, to the proxy instead.
+    let proxy = serve(|_| Response::json(502, r#"{"detail":"proxied"}"#));
+    for tier in TIERS {
+        let (server, _) = api(enrolled(3, serde_json::json!("inherit")));
+        let local = server.base_url.replace("127.0.0.1", "0.0.0.0");
+        let mut argv = vec![tier, "factory-autonomy", "--agent", AGENT_ID, "--json"];
+        argv.extend_from_slice(&["--api-url", &local, "--api-key", "k"]);
+        let output = Command::new(bin())
+            .args(&argv)
+            .env_remove("CURIE_API_URL")
+            .env_remove("CURIE_API_KEY")
+            .env_remove("CURIE_NAMESPACE")
+            .env_remove("NO_PROXY")
+            .env_remove("no_proxy")
+            .env("HTTP_PROXY", &proxy.base_url)
+            .env("http_proxy", &proxy.base_url)
+            .env("ALL_PROXY", &proxy.base_url)
+            .env("KUBECONFIG", "/nonexistent/curie-test-kubeconfig")
+            .output()
+            .expect("run curie");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert_eq!(
+            output.status.code(),
+            Some(0),
+            "{tier}: {stdout}{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(
+            server.recorded().iter().any(|r| r.method == "GET"),
+            "{tier}: the read reached the API directly"
+        );
+    }
+    assert!(
+        proxy.recorded().is_empty(),
+        "the proxy saw a local request: {:?}",
+        proxy
+            .recorded()
+            .iter()
+            .map(|r| (r.method.clone(), r.path.clone()))
+            .collect::<Vec<_>>()
+    );
+}
+
+#[test]
 fn read_resolves_an_agent_name_through_the_agent_list() {
     let (server, _) = api(enrolled(1, serde_json::json!("inherit")));
     let run = invoke(

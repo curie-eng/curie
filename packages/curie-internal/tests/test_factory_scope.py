@@ -134,7 +134,9 @@ def test_catalog_takes_services_and_only_admissible_contract_paths(
         "tests/vectors/approval-action-ids.json",
         "tests/vectors/approval-principal.json",
     )
-    assert catalog.known_roots == {"apps", "charts", "cli", "docs", "tests"}
+    # ``packages`` comes from the public API sources (frozen contract models a
+    # route serves); a path there outside every service still always asks.
+    assert catalog.known_roots == {"apps", "charts", "cli", "docs", "packages", "tests"}
 
 
 # Categories

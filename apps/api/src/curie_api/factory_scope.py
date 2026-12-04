@@ -1,9 +1,10 @@
 """API adapter for factory scope classification (ADR 0299).
 
-The rules live in the pure core ``curie_internal.factory_scope``, which the
-worker also imports, so normal and recovered publication classify the same
-validated change list with the same rules. This module adds what is API
-specific:
+The rules live in the pure core ``curie_internal.factory_scope`` so that the
+worker can import them too, letting normal and recovered publication classify
+the same validated change list with the same rules. No worker path imports
+them yet; that integration is a later ADR 0299 package. This module adds what
+is API specific:
 
 1. ``TrustedBaseFiles``, the port that reads one repository at the admitted
    base commit. The boundary catalog comes only from it, never from the patch.
@@ -199,6 +200,11 @@ def _consume_hunks(lines: Sequence[str], index: int) -> tuple[int, int]:
                 raise UnparseablePatch("truncated hunk")
             line = lines[index]
             marker = line[:1]
+            if index == len(lines) - 1 and line in ("", "\r"):
+                # The element after the patch's final newline is the end of
+                # the input, not an empty context line: a hunk still owed a
+                # line here was cut short.
+                raise UnparseablePatch("truncated hunk")
             if marker == " " or line in ("", "\r"):
                 old, new = old - 1, new - 1
             elif marker == "-":

@@ -2343,7 +2343,7 @@ pub fn resolve_local_api_key(base_url: &str, api_key: &str) -> String {
 /// second, equal bound would only be a second number to keep in step.
 ///
 /// Returns reqwest's own error so each caller keeps its own `.context`.
-fn http_client(
+pub(crate) fn http_client(
     base_url: &str,
     connect_timeout: Option<std::time::Duration>,
 ) -> std::result::Result<reqwest::Client, reqwest::Error> {

@@ -25,7 +25,13 @@ from curie_api.factory_scope import (
     to_scope,
 )
 from curie_api.forges.types import RepositoryRef
-from curie_internal.factory_scope import BoundaryCatalog, ChangedPath, Scope, load_catalog
+from curie_internal.factory_scope import (
+    BoundaryCatalog,
+    ChangedPath,
+    Scope,
+    is_public_api_source,
+    load_catalog,
+)
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 REPOSITORY = RepositoryRef(kind="github", host="github.com", project_id="42", path="acme/app")
@@ -464,6 +470,36 @@ def test_diff_header_without_a_change_is_unknown(patch: str) -> None:
     assert result.evidence[0].startswith("unknown: unparseable patch")
 
 
+HUNK_OWING_ITS_LAST_CONTEXT_LINE = (
+    GIT_HEADER + INDEX_LINE + f"--- a/{SERVICE_FILE}\n+++ b/{SERVICE_FILE}\n"
+    "@@ -1,3 +1,3 @@\n line one\n-line two\n+line 2\n"
+)
+
+
+def test_hunk_cut_before_its_last_context_line_is_unknown() -> None:
+    # The final newline leaves an empty element after it; that is the end of
+    # the input, not the third context line the header promised.
+    with pytest.raises(UnparseablePatch):
+        parse_patch(HUNK_OWING_ITS_LAST_CONTEXT_LINE.encode())
+    result = _classify(HUNK_OWING_ITS_LAST_CONTEXT_LINE.encode())
+    assert (result.category, result.required_level) == ("unknown", "unknown")
+
+
+@pytest.mark.parametrize(
+    "tail",
+    [
+        pytest.param(" line three\n", id="space-prefixed-context"),
+        pytest.param("\n\n", id="whitespace-stripped-empty-context"),
+    ],
+)
+def test_hunk_with_its_last_context_line_still_parses(tail: str) -> None:
+    # Liveness: a complete hunk parses, including an empty context line whose
+    # leading space an editor or mail client stripped.
+    (changed,) = parse_patch((HUNK_OWING_ITS_LAST_CONTEXT_LINE + tail).encode())
+    assert changed.path == SERVICE_FILE
+    assert _classify((HUNK_OWING_ITS_LAST_CONTEXT_LINE + tail).encode()).category != "unknown"
+
+
 EMPTY_NEW_FILE = """\
 diff --git a/apps/api/src/empty.py b/apps/api/src/empty.py
 new file mode 100644
@@ -786,6 +822,84 @@ def test_repo_route_added_to_main_without_regenerating_openapi_is_architecture(
     assert result == ScopeClassification(
         category="architecture",
         evidence=(f"architecture: public API source changed: {MAIN_PATH}",),
+        required_level="unknown",
+    )
+
+
+def _served_model_modules() -> dict[str, list[str]]:
+    """Repository paths of every module defining a model a route serves or accepts."""
+
+    import inspect
+    import typing
+
+    from curie_api.main import create_app
+    from fastapi.routing import APIRoute
+    from pydantic import BaseModel
+
+    def leaves(routes: typing.Iterable[object], seen: set[int]) -> typing.Iterator[APIRoute]:
+        for route in routes:
+            if id(route) in seen:
+                continue
+            seen.add(id(route))
+            if isinstance(route, APIRoute):
+                yield route
+                continue
+            # Included routers wrap the router they include.
+            for holder in (route, getattr(route, "original_router", None)):
+                inner = getattr(holder, "routes", None)
+                if inner:
+                    yield from leaves(inner, seen)
+                    break
+
+    def models(annotation: object, found: set[type], depth: int = 0) -> None:
+        if annotation is None or depth > 10:
+            return
+        if isinstance(annotation, type) and issubclass(annotation, BaseModel):
+            if annotation not in found:
+                found.add(annotation)
+                for field in annotation.model_fields.values():
+                    models(field.annotation, found, depth + 1)
+            return
+        for argument in typing.get_args(annotation):
+            models(argument, found, depth + 1)
+
+    modules: dict[str, list[str]] = {}
+    for route in leaves(create_app().routes, set()):
+        found: set[type] = set()
+        models(route.response_model, found)
+        if route.body_field is not None:
+            models(route.body_field.field_info.annotation, found)
+        for response in (route.responses or {}).values():
+            if isinstance(response, dict):
+                models(response.get("model"), found)
+        for model in found:
+            path = Path(inspect.getfile(model)).resolve()
+            if REPO_ROOT not in path.parents or ".venv" in path.parts:
+                continue  # framework models such as FastAPI's validation error
+            modules.setdefault(str(path.relative_to(REPO_ROOT)), []).append(route.path)
+    return modules
+
+
+def test_repo_every_served_model_module_is_a_public_api_source() -> None:
+    # A field added to a model a route serves changes the public API even when
+    # the model lives outside schemas/ and openapi.json is not regenerated.
+    modules = _served_model_modules()
+    # The scan must see the real app: schemas/ alone supplies dozens of modules.
+    assert len(modules) > 40, sorted(modules)
+    assert "apps/api/src/curie_api/hook_source_policy_schemas.py" in modules
+    uncovered = sorted(path for path in modules if not is_public_api_source(path))
+    assert uncovered == [], f"model modules a route serves, not listed: {uncovered}"
+
+
+HOOK_SCHEMAS_PATH = "apps/api/src/curie_api/hook_source_policy_schemas.py"
+
+
+def test_repo_served_model_outside_schemas_is_architecture(repo_catalog: BoundaryCatalog) -> None:
+    assert (REPO_ROOT / HOOK_SCHEMAS_PATH).is_file()
+    result = classify(repo_catalog, _bytes(modify(HOOK_SCHEMAS_PATH)))
+    assert result == ScopeClassification(
+        category="architecture",
+        evidence=(f"architecture: public API source changed: {HOOK_SCHEMAS_PATH}",),
         required_level="unknown",
     )
 

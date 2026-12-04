@@ -1139,23 +1139,15 @@ impl AutonomyApi {
                  unencrypted. Use an https:// URL for non-local endpoints."
             ));
         }
-        // Never follow a redirect: it would carry `X-API-Key` to the host it
-        // names. Loopback traffic never goes through a system proxy.
-        let mut builder = reqwest::Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .connect_timeout(Duration::from_secs(5))
-            .timeout(Duration::from_secs(30));
-        if reqwest::Url::parse(&base_url)
-            .ok()
-            .and_then(|url| url.host_str().map(str::to_string))
-            .is_some_and(|host| crate::oci_registry::is_loopback_host(&host))
-        {
-            builder = builder.no_proxy();
-        }
+        // The CLI's one client builder: it never follows a redirect (which
+        // would carry `X-API-Key` to the host it names) and keeps every local
+        // endpoint off a system proxy.
+        let http = crate::api::http_client(&base_url, Some(Duration::from_secs(5)))
+            .context("building HTTP client")?;
         Ok(Self {
             base_url,
             api_key: api_key.to_string(),
-            http: builder.build().context("building HTTP client")?,
+            http,
         })
     }
 
@@ -1170,6 +1162,7 @@ impl AutonomyApi {
         let mut request = self
             .http
             .request(method.clone(), format!("{}{path}", self.base_url))
+            .timeout(Duration::from_secs(30))
             .header("X-API-Key", &self.api_key);
         if let Some(body) = body {
             request = request.json(body);
