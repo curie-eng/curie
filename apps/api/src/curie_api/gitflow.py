@@ -275,6 +275,33 @@ def verify_push_origin(
     return trusted_url
 
 
+def _branch_name_for_ref(ref: str) -> str | None:
+    """Extract a safe branch name from ``refs/heads/<branch>``, or None."""
+    if not ref.startswith("refs/heads/"):
+        return None
+    branch = ref.removeprefix("refs/heads/")
+    if not branch or branch.startswith("-"):
+        return None
+    return branch
+
+
+def _is_missing_commit_error(result: subprocess.CompletedProcess[bytes], sha: str) -> bool:
+    """Whether ``git merge-base --is-ancestor`` failed solely because ``sha`` is absent."""
+    if result.returncode != 128:
+        return False
+    detail = _git_failure_detail(result)
+    lower = detail.lower()
+    return sha in detail and (
+        "not a valid commit name" in lower or "not a valid object name" in lower
+    )
+
+
+def _is_shallow_unsupported_error(exc: subprocess.CalledProcessError) -> bool:
+    """Whether a remote rejected ``git clone --depth=1`` (for example dumb HTTP)."""
+    detail = _git_failure_detail(exc).lower()
+    return "dumb http" in detail or "does not support shallow" in detail
+
+
 def clone_and_archive(
     clone_url: str,
     sha: str,
@@ -284,7 +311,7 @@ def clone_and_archive(
     ref: str,
     credentials: Any = None,
 ) -> bytes:
-    """Mirror-clone the repo and return a tar of the tree at ``sha``.
+    """Clone the target branch and return a tar of the tree at ``sha``.
 
     Refuses clone URLs outside the configured scheme allowlist and restricts git
     to safe transports, so a webhook cannot coerce an arbitrary git command.
@@ -294,6 +321,13 @@ def clone_and_archive(
     from the agent row) and then discarded. Git is handed the derived origin,
     for both the clone argv and the credential header, so a signed-but-forged
     payload cannot choose where the platform GitHub token travels (#1122).
+
+    For ``refs/heads/<branch>`` pushes, a single-branch shallow bare clone
+    avoids fetching unrelated branches, tags, pull refs, and full repository
+    history on the common branch-tip push. If ``sha`` is an older commit on
+    ``ref`` (or absent from the shallow tip), git unshallows the branch before
+    deciding ancestry; if the remote rejects shallow clones, it falls back to a
+    full mirror clone.
     """
 
     trusted_url = verify_push_origin(
@@ -310,6 +344,8 @@ def clone_and_archive(
             trusted_url, settings, repo_full_name=repo_full_name, credentials=credentials
         ),
     }
+    branch = _branch_name_for_ref(ref)
+    shallow_branch_clone = branch is not None
     try:
         try:
             # `git help config` (git 2.43.0): "http.followRedirects: Whether git
@@ -320,8 +356,24 @@ def clone_and_archive(
             # The initial request is precisely the one carrying the extraheader,
             # so the default would let a redirect target receive the credential.
             # `-c` must precede the `clone` subcommand to take effect.
-            subprocess.run(
-                [
+            if branch is not None:
+                clone_argv = [
+                    "git",
+                    "-c",
+                    "http.followRedirects=false",
+                    "clone",
+                    "--quiet",
+                    "--bare",
+                    "--single-branch",
+                    f"--branch={branch}",
+                    "--no-tags",
+                    "--depth=1",
+                    "--",
+                    trusted_url,
+                    tmp,
+                ]
+            else:
+                clone_argv = [
                     "git",
                     "-c",
                     "http.followRedirects=false",
@@ -331,12 +383,38 @@ def clone_and_archive(
                     "--",
                     trusted_url,
                     tmp,
-                ],
-                check=True,
-                capture_output=True,
-                env=env,
-                timeout=120,
-            )
+                ]
+            try:
+                subprocess.run(
+                    clone_argv,
+                    check=True,
+                    capture_output=True,
+                    env=env,
+                    timeout=120,
+                )
+            except subprocess.CalledProcessError as exc:
+                if not shallow_branch_clone or not _is_shallow_unsupported_error(exc):
+                    raise
+                shutil.rmtree(tmp, ignore_errors=True)
+                os.makedirs(tmp, exist_ok=True)
+                shallow_branch_clone = False
+                subprocess.run(
+                    [
+                        "git",
+                        "-c",
+                        "http.followRedirects=false",
+                        "clone",
+                        "--quiet",
+                        "--mirror",
+                        "--",
+                        trusted_url,
+                        tmp,
+                    ],
+                    check=True,
+                    capture_output=True,
+                    env=env,
+                    timeout=120,
+                )
             ancestry = subprocess.run(
                 ["git", "-C", tmp, "merge-base", "--is-ancestor", sha, ref],
                 check=False,
@@ -344,6 +422,36 @@ def clone_and_archive(
                 env=env,
                 timeout=120,
             )
+            if shallow_branch_clone and _is_missing_commit_error(ancestry, sha):
+                if (Path(tmp) / "shallow").exists():
+                    subprocess.run(
+                        [
+                            "git",
+                            "-C",
+                            tmp,
+                            "-c",
+                            "http.followRedirects=false",
+                            "fetch",
+                            "--quiet",
+                            "--unshallow",
+                            "--no-tags",
+                        ],
+                        check=True,
+                        capture_output=True,
+                        env=env,
+                        timeout=120,
+                    )
+                    ancestry = subprocess.run(
+                        ["git", "-C", tmp, "merge-base", "--is-ancestor", sha, ref],
+                        check=False,
+                        capture_output=True,
+                        env=env,
+                        timeout=120,
+                    )
+                if _is_missing_commit_error(ancestry, sha):
+                    raise CommitNotOnBranch(
+                        f"commit {sha[:12]} is not reachable from {ref}"
+                    )
             if ancestry.returncode == 1:
                 raise CommitNotOnBranch(
                     f"commit {sha[:12]} is not reachable from {ref}"
@@ -434,6 +542,19 @@ def _rejected(
         agent_id=agent_id,
         errors=[{"code": exc.code, "message": str(exc)}],
     )
+
+
+async def _release_read_transaction(session: AsyncSession) -> None:
+    """End a read-only transaction before slow git, object-store, or Valkey I/O.
+
+    Sessions use ``expire_on_commit=False``, so committing an open read
+    transaction immediately returns the checked-out connection to the main pool
+    while keeping loaded ORM rows readable without re-querying.
+    """
+    in_tx = getattr(session, "in_transaction", None)
+    commit = getattr(session, "commit", None)
+    if callable(in_tx) and callable(commit) and in_tx():
+        await commit()
 
 
 async def process_push(
@@ -581,6 +702,10 @@ async def process_push(
             if may_reuse_without_remote_verification
             else None
         )
+        # Release the read transaction before slow git clone, archive extraction,
+        # or object-store download so the pooled connection does not sit IDLE IN
+        # TRANSACTION across network or subprocess timeouts.
+        await _release_read_transaction(session)
         if prebuilt is not None:
             prebuilt_ref = str(prebuilt.bundle_ref)
             # One fetch and one bounded extraction reads deploy.yaml and gathers
@@ -696,6 +821,7 @@ async def process_push(
                 ):
                     sibling_inspection = prebuilt_inspection
                 else:
+                    await _release_read_transaction(session)
                     sibling_inspection = await deploy.inspect_stored_bundle(
                         store, sibling, settings
                     )
@@ -781,6 +907,7 @@ async def process_push(
                 )
             except (deploy.ApprovalRoutesUnbound, approver_tickets.BundleGateMismatch) as exc:
                 return _rejected(exc, agent.id)
+            await _release_read_transaction(session)
             await deploy.store_bundle(
                 store,
                 session,
@@ -809,6 +936,8 @@ async def process_push(
             )
             else None
         )
+        if reused_inspection is None:
+            await _release_read_transaction(session)
         try:
             await deploy.check_stored_bundle_for_deploy(
                 store,
@@ -839,6 +968,7 @@ async def process_push(
     # Only when this delivery actually built the bundle, so a redelivered push
     # for an already-bundled version does not spawn a duplicate eval job.
     if environment is Environment.dev and bundle_built:
+        await _release_read_transaction(session)
         await eval_queue.enqueue(
             EvalJob(
                 agent_id=agent.id,
