@@ -30,7 +30,7 @@ def _read(path: Path) -> Any:
 
 
 def mint_claim_upload_tokens(
-    signing_key: str, *, bundle: Path | None, endpoints: ConnectorEndpointBinding | None
+    signing_key: str, *, claim: str, bundle: Path | None, endpoints: ConnectorEndpointBinding | None
 ) -> dict[str, str]:
     if endpoints is None or not any(e.upload_url for e in endpoints.connectors.values()):
         return {}
@@ -49,7 +49,7 @@ def mint_claim_upload_tokens(
         declared = restrict_connectors(declared, connectors_for_agent(targets, endpoints.agent))
     exp = int(time.time()) + UPLOAD_TOKEN_TTL_SECONDS
     return {
-        name: mint_upload(signing_key, agent=endpoints.agent, connector=name, exp=exp)
+        name: mint_upload(signing_key, agent=endpoints.agent, connector=name, exp=exp, claim=claim)
         for name, spec in declared.connectors.items()
         if spec.is_hosted
         and name in endpoints.connectors

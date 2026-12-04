@@ -875,6 +875,7 @@ class StaticPoolSandboxClient(ClaimInputStaging):
             )
             upload_tokens = mint_claim_upload_tokens(
                 self._connector_upload_signing_key,
+                claim=name,
                 bundle=Path(bundle) if bundle is not None else None,
                 endpoints=endpoints,
             )

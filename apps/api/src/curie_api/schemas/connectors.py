@@ -164,7 +164,7 @@ class WorkloadExchangeRequest(BaseModel):
     caller_token: str = Field(min_length=1, max_length=4096)
     scope: str = Field(min_length=1, max_length=32)
     aud: str = Field(min_length=1, max_length=256)
-    # ADR 0297: required for scope ``upload`` and refused for scope ``mcp``.
+    # Upload and attachment_upload scopes require the proxy-computed body digest.
     body_sha256: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
 
 

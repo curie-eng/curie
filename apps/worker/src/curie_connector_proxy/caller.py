@@ -452,9 +452,15 @@ def _decide_scoped(
     # Closed: a ``principal`` here is invalid. ADR 0270 decision 2 keeps a
     # route an agent/run credential without human authority.
     present = set(parsed)
-    if prefix == UPLOAD_PREFIX and present != _ROUTE_CLAIMS:
-        return Decision(agent=None, refusal=INVALID)
-    if present != _ROUTE_CLAIMS and present != _ROUTE_CLAIMS | _RUN_CLAIMS:
+    if prefix == UPLOAD_PREFIX:
+        if present not in (_ROUTE_CLAIMS, _ROUTE_CLAIMS | {"claim"}):
+            return Decision(agent=None, refusal=INVALID)
+        if "claim" in parsed and (
+            not isinstance(parsed["claim"], str)
+            or re.fullmatch(r"[a-z0-9][a-z0-9-]{0,62}", parsed["claim"]) is None
+        ):
+            return Decision(agent=None, refusal=INVALID)
+    elif present not in (_ROUTE_CLAIMS, _ROUTE_CLAIMS | _RUN_CLAIMS):
         return Decision(agent=None, refusal=INVALID)
     agent, named, exp = parsed["agent"], parsed["connector"], parsed["exp"]
     if not isinstance(agent, str) or not agent or type(exp) is not int:

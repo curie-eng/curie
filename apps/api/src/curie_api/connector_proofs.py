@@ -96,6 +96,7 @@ class ProxyAuthClaims:
 class VerifiedCallerToken:
     agent: str
     exp: int
+    claim: str | None = None
 
 
 def connector_proof_issuer(installation_id: str) -> str:
@@ -325,12 +326,10 @@ def verify_upload_token(
 ) -> VerifiedCallerToken:
     """Verify a worker-minted ``ccu`` upload capability bound to ``connector``.
 
-    Its signed claims are exactly ``agent``, ``connector`` and ``exp``, the shape
-    the upload listener admits; a capability for another connector is a binding
-    mismatch.
+    An upload credential staged for a sandbox includes its claim name.
     """
     parsed = _verified_payload(public_keys, token, expected_prefix="ccu")
-    if frozenset(parsed) != _UPLOAD_CLAIMS:
+    if frozenset(parsed) not in (_UPLOAD_CLAIMS, _UPLOAD_CLAIMS | {"claim"}):
         raise ProofRefused("malformed")
     agent = parsed["agent"]
     named = parsed["connector"]
@@ -343,11 +342,16 @@ def verify_upload_token(
         or type(exp) is not int
     ):
         raise ProofRefused("malformed")
+    claim = parsed.get("claim")
+    if "claim" in parsed and (
+        not isinstance(claim, str) or re.fullmatch(r"[a-z0-9][a-z0-9-]{0,62}", claim) is None
+    ):
+        raise ProofRefused("malformed")
     if named != connector:
         raise ProofRefused("binding_mismatch")
     if exp <= now:
         raise ProofRefused("expired")
-    return VerifiedCallerToken(agent=agent, exp=exp)
+    return VerifiedCallerToken(agent=agent, exp=exp, claim=claim)
 
 
 def peer_credential_sha256(bearer: str) -> str:

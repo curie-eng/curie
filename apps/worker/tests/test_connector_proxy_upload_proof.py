@@ -53,7 +53,9 @@ _MULTIPART = (
 )
 
 
-def _mint_upload_jwt(signing_key: Ed25519PrivateKey, *, now: int, body_sha256: str) -> str:
+def _mint_upload_jwt(
+    signing_key: Ed25519PrivateKey, *, now: int, body_sha256: str, scope: str = "upload"
+) -> str:
     header = {
         "alg": "EdDSA",
         "typ": "curie-workload+jwt",
@@ -68,7 +70,7 @@ def _mint_upload_jwt(signing_key: Ed25519PrivateKey, *, now: int, body_sha256: s
         "iat": now,
         "exp": now + 120,
         "jti": str(uuid4()),
-        "scope": "upload",
+        "scope": scope,
         "body_sha256": body_sha256,
     }
     h64 = b64encode(json.dumps(header, separators=(",", ":")).encode())
@@ -274,6 +276,75 @@ def test_proof_required_upload_hashes_spooled_bytes_and_forwards_exactly_those(
                     assert resp.status == 200, await resp.text()
                 assert harness.exchange_seen[-1]["body_sha256"] == vector["sha256"]
                 assert harness.upstream_seen[-1]["body"] == body
+
+    asyncio.run(run())
+
+
+def test_attachment_upload_forwards_only_the_verified_bytes(tmp_path: Path) -> None:
+    attachments = tmp_path / "attachments"
+    attachments.mkdir()
+    inbound = attachments / "inbound.txt"
+    generated = attachments / "generated.txt"
+    inbound.write_bytes(b"inbound fixture")
+    generated.write_bytes(b"workspace output")
+    original = inbound.read_bytes()
+    expected = upload_sha256([original])
+    header = "X-Curie-Require-Attachment"
+
+    async def exchange(request: web.Request, harness: _Harness) -> web.Response:
+        body = await request.json()
+        harness.exchange_seen.append(body)
+        if body["scope"] == "attachment_upload" and body["body_sha256"] != expected:
+            return web.json_response({"detail": "binding_mismatch"}, status=403)
+        token = _mint_upload_jwt(
+            harness.workload_signer,
+            now=int(time.time()),
+            body_sha256=body["body_sha256"],
+            scope=body["scope"],
+        )
+        return web.json_response({"workload_token": token})
+
+    async def run() -> None:
+        async with (
+            _upload_proxy(tmp_path, exchange=exchange) as (proxy, harness),
+            aiohttp.ClientSession() as client,
+        ):
+            url = proxy.make_url(_UPLOAD_PATH)
+            caller_headers = {caller.HEADER: _ccu()}
+            required = {**caller_headers, header: "1"}
+            inbound.write_bytes(original + b" changed")
+            for file in (generated, inbound):
+                async with client.post(url, headers=required, data=file.read_bytes()) as response:
+                    assert response.status == 403, await response.text()
+                assert not harness.upstream_seen
+
+            inbound.write_bytes(original)
+            async with client.post(url, headers=required, data=inbound.read_bytes()) as response:
+                assert response.status == 200, await response.text()
+            [forwarded] = harness.upstream_seen
+            assert forwarded["body"] == original
+            assert header.lower() not in {name.lower() for name, _ in forwarded["headers"]}
+            assert (
+                harness.verifier()
+                .verify_workload(forwarded["headers"], "attachment_upload", body_sha256=expected)
+                .body_sha256
+                == expected
+            )
+
+            async with client.post(
+                url, headers=caller_headers, data=b"workspace output"
+            ) as response:
+                assert response.status == 200, await response.text()
+            assert (
+                harness.verifier()
+                .verify_workload(
+                    harness.upstream_seen[-1]["headers"],
+                    "upload",
+                    body_sha256=upload_sha256([b"workspace output"]),
+                )
+                .scope
+                == "upload"
+            )
 
     asyncio.run(run())
 

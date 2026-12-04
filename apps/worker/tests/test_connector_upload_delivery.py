@@ -47,12 +47,15 @@ def _bundle(root: Path) -> Path:
 
 def test_only_this_agents_declared_upload_gets_a_one_hour_token(tmp_path: Path) -> None:
     before = int(time.time())
-    tokens = mint_claim_upload_tokens(SEED, bundle=_bundle(tmp_path), endpoints=_binding())
+    tokens = mint_claim_upload_tokens(
+        SEED, claim="test-claim", bundle=_bundle(tmp_path), endpoints=_binding()
+    )
     after = int(time.time())
     assert set(tokens) == {"reviewer"}
     token = tokens["reviewer"]
     payload = json.loads(base64.urlsafe_b64decode(token.split(".")[1] + "=="))
-    assert set(payload) == {"agent", "connector", "exp"}
+    assert set(payload) == {"agent", "connector", "exp", "claim"}
+    assert payload["claim"] == "test-claim"
     assert before + 3600 <= payload["exp"] <= after + 3600
     assert caller.decide_upload(
         KEYS, token, connector="reviewer", admits=frozenset({"acme-dev"}), now=after
@@ -71,15 +74,22 @@ def test_only_this_agents_declared_upload_gets_a_one_hour_token(tmp_path: Path) 
 
 
 def test_no_upload_listener_needs_no_key_or_bundle(tmp_path: Path) -> None:
-    assert mint_claim_upload_tokens("", bundle=None, endpoints=None) == {}
-    assert mint_claim_upload_tokens("", bundle=tmp_path, endpoints=_binding(uploads=False)) == {}
+    assert mint_claim_upload_tokens("", claim="test-claim", bundle=None, endpoints=None) == {}
+    assert (
+        mint_claim_upload_tokens(
+            "", claim="test-claim", bundle=tmp_path, endpoints=_binding(uploads=False)
+        )
+        == {}
+    )
 
 
 def test_an_upload_listener_requires_a_key_and_bundle(tmp_path: Path) -> None:
     with pytest.raises(ValueError, match="signing key"):
-        mint_claim_upload_tokens("", bundle=_bundle(tmp_path), endpoints=_binding())
+        mint_claim_upload_tokens(
+            "", claim="test-claim", bundle=_bundle(tmp_path), endpoints=_binding()
+        )
     with pytest.raises(ValueError, match="bundle"):
-        mint_claim_upload_tokens(SEED, bundle=None, endpoints=_binding())
+        mint_claim_upload_tokens(SEED, claim="test-claim", bundle=None, endpoints=_binding())
 
 
 @pytest.mark.parametrize("name", ["connectors.yaml", "deploy.yaml"])
@@ -97,13 +107,15 @@ def test_required_bundle_inputs_fail_closed(
     else:
         path.write_text(contents)
     with pytest.raises(ValueError, match="upload"):
-        mint_claim_upload_tokens(SEED, bundle=bundle, endpoints=_binding())
+        mint_claim_upload_tokens(SEED, claim="test-claim", bundle=bundle, endpoints=_binding())
 
 
 def test_absent_deploy_file_allows_declared_hosted_connectors(tmp_path: Path) -> None:
     bundle = _bundle(tmp_path)
     (bundle / "deploy.yaml").unlink()
-    assert set(mint_claim_upload_tokens(SEED, bundle=bundle, endpoints=_binding())) == {
+    assert set(
+        mint_claim_upload_tokens(SEED, claim="test-claim", bundle=bundle, endpoints=_binding())
+    ) == {
         "reviewer",
         "private",
     }
@@ -111,7 +123,7 @@ def test_absent_deploy_file_allows_declared_hosted_connectors(tmp_path: Path) ->
 
 def test_other_authenticated_agent_receives_its_own_allowed_connector(tmp_path: Path) -> None:
     tokens = mint_claim_upload_tokens(
-        SEED, bundle=_bundle(tmp_path), endpoints=_binding(agent="acme-prod")
+        SEED, claim="test-claim", bundle=_bundle(tmp_path), endpoints=_binding(agent="acme-prod")
     )
     assert set(tokens) == {"private"}
     assert caller.decide_upload(

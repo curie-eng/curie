@@ -13,7 +13,7 @@ from ._digest import MAX_INTEGER
 from ._json import decode_object
 
 Profile = Literal["workload", "approval"]
-Scope = Literal["mcp", "upload"]
+Scope = Literal["mcp", "upload", "attachment_upload"]
 Kind = Literal["slack", "oidc", "operator"]
 KINDS = frozenset({"slack", "oidc", "operator"})
 TYPES = {"workload": "curie-workload+jwt", "approval": "curie-approval+jwt"}
@@ -173,17 +173,19 @@ def _common(payload: dict[str, Any]) -> tuple[str, str, str, str, int, int, str]
 
 def parse_workload(payload: dict[str, Any]) -> Workload:
     scope = payload.get("scope")
-    if scope not in ("mcp", "upload"):
+    if scope not in ("mcp", "upload", "attachment_upload"):
         raise ValueError("invalid scope")
-    names = _BASE_CLAIMS | {"body_sha256"} if scope == "upload" else _BASE_CLAIMS
+    names = _BASE_CLAIMS | {"body_sha256"} if scope != "mcp" else _BASE_CLAIMS
     members(payload, names)
     issuer, tenant, audience, subject, issued, expires, nonce = _common(payload)
     actor = None
     if payload["act"] is not None:
+        if scope == "attachment_upload":
+            raise ValueError("attachment uploads require a direct agent")
         actor = Actor(text(members(payload["act"], {"sub"})["sub"]))
         urn(actor.sub, "agent")
     urn(subject, "connector" if actor else "agent")
-    body = digest_string(payload["body_sha256"]) if scope == "upload" else None
+    body = digest_string(payload["body_sha256"]) if scope != "mcp" else None
     return Workload(issuer, tenant, audience, subject, actor, issued, expires, nonce, scope, body)
 
 

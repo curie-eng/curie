@@ -13,14 +13,15 @@ import math
 import time
 import uuid
 from dataclasses import dataclass
-from typing import Annotated
+from typing import Annotated, cast
 
 from curie_connector_auth import ProofRefused
+from curie_connector_auth._wire import Scope
 from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
 from fastapi.responses import JSONResponse
 from sqlalchemy.exc import IntegrityError
 
-from .. import connector_redemption
+from .. import connector_attachment_uploads, connector_redemption
 from ..__main__ import TLS_LISTENER_SCOPE_KEY
 from ..auth import require_internal_worker_token
 from ..config import Settings, get_settings
@@ -168,6 +169,7 @@ ProxyAuthDep = Annotated[_AuthenticatedProxy, Depends(_authenticate_connector_pr
 @router.post("/exchange", response_model=WorkloadExchangeResponse)
 async def exchange_workload_proof(
     data: WorkloadExchangeRequest,
+    request: Request,
     proxy: ProxyAuthDep,
     session: SessionDep,
     response: Response,
@@ -184,9 +186,12 @@ async def exchange_workload_proof(
             detail="wrong_audience",
             headers={"Cache-Control": "no-store"},
         )
-    # ADR 0297: an MCP token carries no body digest; an upload token always
-    # carries the digest of the exact bytes the proxy spooled.
-    if (data.scope, data.body_sha256 is None) not in (("mcp", True), ("upload", False)):
+    scope = data.scope
+    if (scope, data.body_sha256 is None) not in (
+        ("mcp", True),
+        ("upload", False),
+        ("attachment_upload", False),
+    ):
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="binding_mismatch",
@@ -208,7 +213,7 @@ async def exchange_workload_proof(
         )
 
     try:
-        if data.scope == "upload":
+        if scope in ("upload", "attachment_upload"):
             verified_caller = verify_upload_token(
                 caller_proxy.public_keys,
                 data.caller_token,
@@ -263,12 +268,25 @@ async def exchange_workload_proof(
             headers={"Cache-Control": "no-store"},
         )
 
+    if scope == "attachment_upload":
+        assert data.body_sha256 is not None
+        try:
+            await connector_attachment_uploads.require_verified_attachment(
+                request.app.state.valkey,
+                session,
+                agent_id=caller_agent.id,
+                claim=verified_caller.claim,
+                digest=data.body_sha256,
+            )
+        except ProofRefused as exc:
+            raise _refused(exc.code) from None
+
     try:
         signed = proxy.signer.mint_workload(
             tenant_id=registration.tenant_id,
             audience=expected_connector_aud,
             subject=agent_subject(registration.tenant_id, caller_agent.id),
-            scope="upload" if data.scope == "upload" else "mcp",
+            scope=cast(Scope, scope),
             body_sha256=data.body_sha256,
             parent_exp=verified_caller.exp,
         )
@@ -363,7 +381,7 @@ async def exchange_peer_workload_proof(
         raise _refused(exc.code) from None
     # A direct agent token only: a peer token (``act`` set) is never exchanged
     # again, and its subject is a connector, not an agent.
-    if parent.act is not None:
+    if parent.act is not None or parent.scope == "attachment_upload":
         raise _refused("binding_mismatch")
     if (data.scope, data.body_sha256 is None) not in (("mcp", True), ("upload", False)):
         raise _refused("binding_mismatch")
