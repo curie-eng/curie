@@ -99,8 +99,9 @@ CONTRACT = "0041"
 # Reading sealed execution input requires schema revision 0195.
 # Maintenance refusal settlement requires 0197.
 # The 0203 merge revision joins both chains.
-# Factory autonomy policy (ADR 0299) requires 0204, the floor.
-APP_SCHEMA_MIN = "0204"
+# Factory autonomy policy (ADR 0299) requires 0204.
+# Factory work-item decisions (ADR 0299) require 0206, the floor.
+APP_SCHEMA_MIN = "0206"
 REVIEW_SCHEMA_MIN = "0063"
 PREV = "0040"
 
@@ -133,7 +134,7 @@ def test_released_application_declares_a_machine_readable_window() -> None:
     window = load_window()
     assert window.schema_min == APP_SCHEMA_MIN
     assert window.schema_head == HEAD
-    assert HEAD == "0204"
+    assert HEAD == "0206"
     kinds = load_kinds()
     assert kinds[CONTRACT] == KIND_CONTRACT
     # 0103 drops the GitHub identity columns (ADR 0197): a contract below the floor.
@@ -282,6 +283,7 @@ def test_upgrade_from_either_train_applies_the_missing_sibling_and_preserves_row
             "0202",
             "0203",
             "0204",
+            "0206",
         } <= pending
         assert not pending & {"0091", "0092", "0093"}
     else:
@@ -367,8 +369,9 @@ def test_upgrade_from_either_train_applies_the_missing_sibling_and_preserves_row
             "0202",
             "0203",
             "0204",
+            "0206",
         }
-    assert current_revision() == "0204"
+    assert current_revision() == "0206"
     assert sql_rows("SELECT name FROM curie.agents WHERE id=:id", {"id": agent_id}) == [
         ("merge-example",)
     ]
@@ -501,8 +504,9 @@ def test_agent_reads_refuse_the_schema_before_deploy_notification_expand() -> No
     # Reading sealed execution input requires schema revision 0195.
     # Maintenance refusal settlement requires 0197.
     # The 0203 merge revision joins both chains.
-    # Factory autonomy policy (ADR 0299) requires 0204, the floor.
-    for revision in sorted(known - {"0204"}):
+    # Factory autonomy policy (ADR 0299) requires 0204.
+    # Factory work-item decisions (ADR 0299) require 0206, the floor.
+    for revision in sorted(known - {"0206"}):
         assert can_serve(revision, window, known) is False
     assert can_serve("0140", window, known) is False
     assert can_serve("0141", window, known) is False
@@ -560,7 +564,8 @@ def test_agent_reads_refuse_the_schema_before_deploy_notification_expand() -> No
     assert can_serve("0201", window, known) is False
     assert can_serve("0202", window, known) is False
     assert can_serve("0203", window, known) is False
-    assert can_serve("0204", window, known) is True
+    assert can_serve("0204", window, known) is False
+    assert can_serve("0206", window, known) is True
 
 
 def test_planner_refuses_irreversible_before_mutation() -> None:

@@ -109,6 +109,20 @@ def test_decision_result_covers_the_five_outcomes() -> None:
     }
 
 
+def test_decision_displays_unknown_like_a_stale_answer() -> None:
+    """Unknown scope offers "allow once", so an answer may carry the unknown level."""
+
+    fields = {f.name: f.type for f in dataclasses.fields(fa.Decision)}
+    stale = {f.name: f.type for f in dataclasses.fields(fa.DecisionStale)}
+    assert fields["displayed_level"] == stale["required_level"]
+    assert set(get_args(fields["displayed_level"])) == {
+        fa.AutonomyLevel,
+        get_args(stale["required_level"])[1],
+    }
+    unknown = dataclasses.replace(DECISION, displayed_level="unknown")
+    assert fa.AllowedOnce(decision=unknown).decision.displayed_level == "unknown"
+
+
 def test_refusal_reasons_and_nightly_literals() -> None:
     def literal(cls: type, name: str) -> tuple[object, ...]:
         return get_args({f.name: f.type for f in dataclasses.fields(cls)}[name])
