@@ -42,12 +42,13 @@ from curie_api.factory_autonomy import (
     FailingTest,
     ScheduledAdmission,
     ScheduledExclusion,
+    ScheduledRunPending,
+    ScheduledRunUnavailable,
     ScheduledSource,
     WrapperRun,
 )
 from curie_api.factory_base_reconcile import base_selection_unchanged, observe_base_labels
 from curie_api.factory_poll_intake import Cadence, IntakeClock, poll_once
-from curie_api.forges.github.scheduled_runs import ScheduledRunPending, ScheduledRunUnavailable
 from curie_api.forges.types import RepositoryRef
 from curie_api.models import WorkItem
 from fastapi.testclient import TestClient
@@ -1485,7 +1486,7 @@ def test_malformed_sources_refuse_boot() -> None:
 #
 # The tests above give intake a fake resolver, and test_scheduled_nightly_resolver.py
 # runs the resolver alone. These run the production `scheduled_runs` wiring
-# (`GitHubScheduledRuns` plus the wrapper's creation time) inside `poll_once`, with
+# (`GitHubScheduledRuns`, which also reads the wrapper's creation time) inside `poll_once`, with
 # every Actions, check-run and compare read and every signed log fetch answered by a
 # replay of a recording in fixtures/scheduled_nightly/. Issues, branches and the
 # repository read stay on the `ScheduledHub` and `PollGitHub` fakes.

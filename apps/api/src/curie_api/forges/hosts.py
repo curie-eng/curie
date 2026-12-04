@@ -14,6 +14,7 @@ which the same publication and rediscovery paths use for those repositories.
 from __future__ import annotations
 
 from collections.abc import Mapping
+from typing import TYPE_CHECKING
 from urllib.parse import urlsplit
 
 import httpx
@@ -22,11 +23,17 @@ from curie_api.config import Settings
 from curie_api.forges import types
 from curie_api.forges.errors import NotFound, Unavailable
 from curie_api.forges.github.code_host import PATH_ID_PREFIX, GitHubCodeHost
+from curie_api.forges.github.comments import static_token
 from curie_api.forges.github.connection import GitHubCodeHostConnection, GitHubTrackerConnection
+from curie_api.forges.github.transport import Unavailable as TransportUnavailable
 from curie_api.forges.ports import CodeHost
 from curie_api.forges.registry import ForgeRegistry, forges_registry
 from curie_api.forges.types import PullRequest, PullRequestRef, RepositoryRef, TrackerIssueRef
 from curie_api.github_app import GitHubAuth, GitHubCredentials, credentials_for_auth
+
+if TYPE_CHECKING:
+    from curie_api.forges.github.scheduled_runs import GitHubScheduledRuns
+    from curie_api.forges.github.tracker import GitHubTracker
 
 
 def code_host_for(
@@ -110,6 +117,36 @@ def factory_tracker(registry: ForgeRegistry) -> GitHubTrackerConnection:
     if connection is None:
         raise Unavailable("tracker_unconfigured")
     return connection
+
+
+def factory_scheduled_tracker(
+    registry: ForgeRegistry,
+    client: httpx.AsyncClient,
+    *,
+    repo: str,
+    repository_id: int,
+    token: str,
+) -> GitHubTracker:
+    """The factory's tracker on one repository, writing with an installation
+    token the caller already minted (scheduled intake)."""
+
+    return factory_tracker(registry).for_repository(
+        client, repo_full_name=repo, repository_id=repository_id, token=static_token(token)
+    )
+
+
+def factory_scheduled_runs(
+    client: httpx.AsyncClient, *, api: str, token: str, repository: RepositoryRef
+) -> GitHubScheduledRuns:
+    """The scheduled CI resolver on one repository's GitHub Actions."""
+
+    from curie_api.forges.github.scheduled_runs import GitHubScheduledRuns
+
+    return GitHubScheduledRuns(client, api=api, token=token, repository=repository)
+
+
+# The GitHub transport failures a factory caller retries on its next pass.
+FACTORY_TRANSPORT_RETRYABLE: tuple[type[BaseException], ...] = (TransportUnavailable,)
 
 
 def factory_repository(

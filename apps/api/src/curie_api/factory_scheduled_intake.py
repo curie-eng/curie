@@ -93,8 +93,7 @@ import uuid
 from collections.abc import Collection, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timedelta
-from typing import TYPE_CHECKING, Protocol
-from urllib.parse import quote
+from typing import Any, Protocol
 
 import httpx
 from curie_telemetry import record_metric
@@ -112,16 +111,14 @@ from .factory_autonomy import (
     PolicySettings,
     ScheduledAdmission,
     ScheduledExclusion,
+    ScheduledRunPending,
+    ScheduledRunUnavailable,
     ScheduledSource,
 )
-from .forges.errors import ForgeError, NotFound
-from .forges.github.binding import GITHUB_CHANNEL_KIND
-from .forges.github.comments import static_token
-from .forges.github.tracker import GitHubTracker, IssuePostRefused, IssuePostUnknown
-from .forges.github.transport import Unavailable as TransportUnavailable
-from .forges.github.transport import get_github_json, parse_time
+from .forges.errors import ForgeError, IssuePostRefused, IssuePostUnknown, NotFound, Unavailable
+from .forges.surfaces import SURFACE_KIND
 from .forges.types import GITHUB, ReplyTarget, RepositoryRef, TrackerIssueRef
-from .github_review_events import FeedbackIgnored, FeedbackUnavailable
+from .github_review_events import FeedbackUnavailable
 from .models import (
     AgentChannel,
     ExecutionRequest,
@@ -132,9 +129,6 @@ from .models import (
     ThreadPublicationLineage,
     WorkItem,
 )
-
-if TYPE_CHECKING:
-    from .forges.github.scheduled_runs import GitHubScheduledRuns
 
 logger = logging.getLogger(__name__)
 
@@ -153,6 +147,9 @@ BINDING_CHANGED_MARKER = "curie-scheduled-binding-changed"
 ALREADY_FIXED_MARKER = "curie-scheduled-already-fixed"
 BASE_NOT_ALLOWED_MARKER = "curie-scheduled-base-not-allowed"
 PERSONAL_OWNER_MARKER = "curie-scheduled-personal-owner-required"
+# The AgentChannel kind of the GitHub surface: the agent surface kind that
+# serves a GitHub repository's issues.
+_GITHUB_SURFACE = SURFACE_KIND[GITHUB]
 
 
 class ScheduledRuns(Protocol):
@@ -175,6 +172,47 @@ class ScheduledRuns(Protocol):
     ) -> datetime: ...
 
 
+class ScheduledIssueState(Protocol):
+    """One issue's state as the tracker answers it now."""
+
+    @property
+    def state(self) -> str | None: ...
+
+    @property
+    def pull_request(self) -> bool: ...
+
+
+class ScheduledMarkedComments(Protocol):
+    """The tracker's marked comments, as intake writes them."""
+
+    async def upsert_marked(self, target: ReplyTarget, marker: str, body: str) -> object: ...
+
+
+class ScheduledTracker(Protocol):
+    """What intake asks the factory's tracker on the repository."""
+
+    @property
+    def host(self) -> str: ...
+
+    @property
+    def app_id(self) -> str: ...
+
+    @property
+    def marked_comments(self) -> ScheduledMarkedComments: ...
+
+    async def app_slug(self) -> str | None: ...
+
+    async def issues_created_since(
+        self, since: datetime, *, creator: str
+    ) -> list[dict[str, Any]]: ...
+
+    async def open_issue(self, title: str, body: str) -> int: ...
+
+    async def close_issue(self, number: int, comment: str, *, marker: str = ...) -> None: ...
+
+    async def issue_state(self, number: int) -> ScheduledIssueState: ...
+
+
 # --- production wiring -----------------------------------------------------------------
 
 
@@ -190,86 +228,19 @@ def policy_settings(sessionmaker: async_sessionmaker[AsyncSession]) -> PolicySet
 def scheduled_runs(
     client: httpx.AsyncClient, *, api: str, token: str, repository: RepositoryRef
 ) -> ScheduledRuns:
-    from .forges.github.scheduled_runs import GitHubScheduledRuns
+    from .forges.hosts import factory_scheduled_runs
 
-    return _GitHubRuns(
-        GitHubScheduledRuns(client, api=api, token=token, repository=repository),
-        client,
-        api=api,
-        token=token,
-        repository=repository,
-    )
-
-
-class _GitHubRuns:
-    """The production resolver plus the wrapper run's creation time."""
-
-    def __init__(
-        self,
-        resolver: GitHubScheduledRuns,
-        client: httpx.AsyncClient,
-        *,
-        api: str,
-        token: str,
-        repository: RepositoryRef,
-    ) -> None:
-        owner, _, name = repository.path.partition("/")
-        self._resolver = resolver
-        self._client = client
-        self._api = api.rstrip("/")
-        self._token = token
-        self._repo = f"{quote(owner, safe='')}/{quote(name, safe='')}"
-
-    async def __call__(
-        self, source: ScheduledSource, wrapper_run_id: int
-    ) -> tuple[ScheduledAdmission, ...] | ScheduledExclusion:
-        return await self._resolver(source, wrapper_run_id)
-
-    async def completed_schedule_runs(
-        self, source: ScheduledSource, *, since: datetime
-    ) -> list[int]:
-        return await self._resolver.completed_schedule_runs(source, since=since)
-
-    async def already_fixed(
-        self, source: ScheduledSource, *, target_ref: str, head_sha: str, after: datetime
-    ) -> bool:
-        return await self._resolver.already_fixed(
-            source, target_ref=target_ref, head_sha=head_sha, after=after
-        )
-
-    async def wrapper_created_at(self, source: ScheduledSource, wrapper_run_id: int) -> datetime:
-        """GitHub's ``created_at`` of the wrapper run; retryable when unreadable."""
-
-        from .forges.github.scheduled_runs import ScheduledRunUnavailable
-
-        try:
-            run = await get_github_json(
-                self._client,
-                api=self._api,
-                token=self._token,
-                path=f"/repos/{self._repo}/actions/runs/{wrapper_run_id}",
-                refusal="scheduled_wrapper_run",
-            )
-        except FeedbackIgnored:
-            raise ScheduledRunUnavailable("wrapper_run_unreadable") from None
-        created = parse_time(run.get("created_at"))
-        if (
-            run.get("id") != wrapper_run_id
-            or run.get("workflow_id") != source.workflow.workflow_id
-            or created is None
-        ):
-            raise ScheduledRunUnavailable("wrapper_run_unreadable")
-        return created
+    return factory_scheduled_runs(client, api=api, token=token, repository=repository)
 
 
 def _retryable() -> tuple[type[BaseException], ...]:
-    from .forges.github.scheduled_runs import ScheduledRunPending, ScheduledRunUnavailable
+    from .forges.hosts import FACTORY_TRANSPORT_RETRYABLE
 
     return (
         ScheduledRunPending,
         ScheduledRunUnavailable,
         ForgeError,
-        TransportUnavailable,
+        *FACTORY_TRANSPORT_RETRYABLE,
         FeedbackUnavailable,
         httpx.HTTPError,
     )
@@ -418,7 +389,7 @@ class _Pass:
     installation_id: int
     resolver: ScheduledRuns
     policy: PolicySettings
-    tracker: GitHubTracker
+    tracker: ScheduledTracker
     # The repository's default branch as this pass read it (base policy).
     default_branch: str | None
 
@@ -498,13 +469,13 @@ async def _poll(
     repository_id: int,
     default_branch: str | None,
 ) -> None:
-    from .forges.hosts import factory_repository, factory_tracker
+    from .forges.hosts import factory_repository, factory_scheduled_tracker
     from .forges.registry import forges_registry
 
     registry = forges_registry(settings)
     repository = factory_repository(registry, path=repo, project_id=repository_id)
-    tracker = factory_tracker(registry).for_repository(
-        client, repo_full_name=repo, repository_id=repository_id, token=static_token(token)
+    tracker = factory_scheduled_tracker(
+        registry, client, repo=repo, repository_id=repository_id, token=token
     )
     run = _Pass(
         sessionmaker,
@@ -572,7 +543,7 @@ async def _current_bindings(
     session: AsyncSession, repo: str, *, hold: bool = False
 ) -> list[_Binding]:
     query = select(AgentChannel.id, AgentChannel.agent_id).where(
-        AgentChannel.kind == GITHUB_CHANNEL_KIND, AgentChannel.address == repo
+        AgentChannel.kind == _GITHUB_SURFACE, AgentChannel.address == repo
     )
     if hold:
         # Held to the end of the caller's transaction: no delete can replace
@@ -1252,7 +1223,7 @@ async def _end_personal_owner_required(run: _Pass, item: FactoryScheduledItem) -
 async def _creator(run: _Pass) -> str:
     slug = await run.tracker.app_slug()
     if not slug:
-        raise TransportUnavailable("app_slug")
+        raise Unavailable("app_slug")
     return f"{slug}[bot]"
 
 
@@ -1488,7 +1459,7 @@ async def _admit_work_item(run: _Pass, item: FactoryScheduledItem) -> None:
         # lock, item row, binding rows, pair lock.
         if not closed:
             await _current_bindings(session, run.repo, hold=True)
-            await lock_pair(session, GITHUB_CHANNEL_KIND, run.repo)
+            await lock_pair(session, _GITHUB_SURFACE, run.repo)
             changed = _binding_changed(await _current_bindings(session, run.repo), locked)
         if closed:
             locked.terminal_reason = "tracker_cancelled"

@@ -114,11 +114,8 @@ async def resolve(
     target: FixtureTarget, http: Any, *, api: str, token: str, repository: Any
 ) -> Any:
     """Ask the production resolver what the wrapper run admits."""
-    from curie_api.forges.github.scheduled_runs import (
-        GitHubScheduledRuns,
-        ScheduledRunPending,
-        ScheduledRunUnavailable,
-    )
+    from curie_api.factory_autonomy import ScheduledRunPending, ScheduledRunUnavailable
+    from curie_api.forges.github.scheduled_runs import GitHubScheduledRuns
 
     runs = GitHubScheduledRuns(http, api=api, token=token, repository=repository)
     try:

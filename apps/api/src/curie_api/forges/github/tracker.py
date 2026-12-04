@@ -45,7 +45,8 @@ import httpx
 
 from curie_api.forges.capabilities import TRACKER_OPERATIONS, Operation, Support
 from curie_api.forges.errors import (
-    ForgeError,
+    IssuePostRefused,
+    IssuePostUnknown,
     NotFound,
     Unauthorized,
     Unavailable,
@@ -100,22 +101,6 @@ _MAX_PAGES = 50
 _CREATED_SINCE_MAX_PAGES = 10
 # The marker of the comment that explains a duplicate issue's closing.
 DUPLICATE_MARKER = "curie-duplicate-issue"
-
-
-class IssuePostUnknown(Unavailable):
-    """An issue POST whose result is unknown: it may have created the issue
-    (transport failure, timeout, 408 or 5xx, or a 201 whose body is unreadable).
-    GitHub's create-issue call takes no idempotency key."""
-
-
-class IssuePostRefused(ForgeError):
-    """An issue POST GitHub definitively refused: a 4xx other than 401, 403,
-    404, 408 or 429 (those may be a credential, permission or rate limit that
-    clears). It created nothing and repeating it gives the same answer."""
-
-    def __init__(self, what: str, status: int) -> None:
-        super().__init__(what)
-        self.status = status
 
 
 # 4xx answers to an issue POST that may clear on a later attempt.

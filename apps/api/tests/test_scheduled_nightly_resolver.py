@@ -38,14 +38,14 @@ from curie_api.factory_autonomy import (
     BoundWorkflow,
     ScheduledAdmission,
     ScheduledExclusion,
+    ScheduledRunPending,
+    ScheduledRunUnavailable,
     ScheduledSource,
 )
 from curie_api.forges.github.scheduled_runs import (
     FailureAnnotation,
     GitHubScheduledRuns,
     ScheduledObservation,
-    ScheduledRunPending,
-    ScheduledRunUnavailable,
     env_echo,
     judge,
     work_item_key,

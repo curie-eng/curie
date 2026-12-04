@@ -83,12 +83,15 @@ from curie_api.factory_autonomy import (
     FailingTest,
     ScheduledAdmission,
     ScheduledExclusion,
+    ScheduledRunPending,
+    ScheduledRunUnavailable,
     ScheduledSource,
     WrapperRun,
 )
 from curie_api.forges.types import RepositoryRef
+from curie_api.github_review_events import FeedbackIgnored
 
-from .transport import github_headers, parse_time
+from .transport import get_github_json, github_headers, parse_time
 
 WRAPPER_DISPATCH_JOB = "Dispatch scheduled kind CI"
 WRAPPER_VERIFY_JOB = "Verify scheduled kind CI"
@@ -127,14 +130,6 @@ type ObservationStep = Literal[
     "annotations",
     "already_fixed",
 ]
-
-
-class ScheduledRunPending(Exception):
-    """The wrapper run is not completed yet: decide nothing."""
-
-
-class ScheduledRunUnavailable(Exception):
-    """GitHub could not answer a read the decision needs: try this run again later."""
 
 
 @dataclass(frozen=True)
@@ -472,7 +467,9 @@ class GitHubScheduledRuns:
         self._token = token
         self._repository = repository
         self._repository_id = int(repository.project_id)
-        self._base = f"{api.rstrip('/')}/repos/{quote(owner, safe='')}/{quote(name, safe='')}"
+        self._api = api.rstrip("/")
+        self._repo = f"{quote(owner, safe='')}/{quote(name, safe='')}"
+        self._base = f"{self._api}/repos/{self._repo}"
 
     async def __call__(
         self, source: ScheduledSource, wrapper_run_id: int
@@ -492,6 +489,28 @@ class GitHubScheduledRuns:
             # Facts read before the failed read did not decide: no evidence yet.
             raise ScheduledRunUnavailable(f"{observation.stop_step}: {observation.stop_reason}")
         return result
+
+    async def wrapper_created_at(self, source: ScheduledSource, wrapper_run_id: int) -> datetime:
+        """GitHub's ``created_at`` of the wrapper run; retryable when unreadable."""
+
+        try:
+            run = await get_github_json(
+                self._client,
+                api=self._api,
+                token=self._token,
+                path=f"/repos/{self._repo}/actions/runs/{wrapper_run_id}",
+                refusal="scheduled_wrapper_run",
+            )
+        except FeedbackIgnored:
+            raise ScheduledRunUnavailable("wrapper_run_unreadable") from None
+        created = parse_time(run.get("created_at"))
+        if (
+            run.get("id") != wrapper_run_id
+            or run.get("workflow_id") != source.workflow.workflow_id
+            or created is None
+        ):
+            raise ScheduledRunUnavailable("wrapper_run_unreadable")
+        return created
 
     async def completed_schedule_runs(
         self, source: ScheduledSource, *, since: datetime
