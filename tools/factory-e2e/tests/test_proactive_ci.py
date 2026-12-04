@@ -205,10 +205,20 @@ def test_wrong_curie_candidate_is_refused(tmp_path):
     assert observed["reason"] == "candidate_head_mismatch"
 
 
-def test_live_rehearsal_refuses_another_candidates_authorization(tmp_path, candidate):
+@pytest.mark.parametrize(
+    ("authorized_candidate", "stream_only", "reason"),
+    [
+        (False, True, "live_slot_authorization_mismatch"),
+        (True, False, "invalid_live_relay_limits"),
+    ],
+    ids=("wrong-candidate", "non-streaming"),
+)
+def test_live_rehearsal_refuses_invalid_start_config(
+    tmp_path, candidate, authorized_candidate, stream_only, reason
+):
     approval = tmp_path / "approval.json"
     approval.write_text(json.dumps({
-        "candidate": "0" * 40,
+        "candidate": candidate if authorized_candidate else "0" * 40,
         "repository_id": TARGET["repository_id"],
         "namespace": "test-acme-fixture",
         "issue_number": 9,
@@ -230,14 +240,14 @@ def test_live_rehearsal_refuses_another_candidates_authorization(tmp_path, candi
                     "base_url": "https://example.com",
                     "allowed_models": ["claude-fixture"],
                     "upstream_header_refs": {"X-Api-Key": str(key)},
-                    "max_tokens": 4, "stream_only": True,
+                    "max_tokens": 4, "stream_only": stream_only,
                 },
                 "authorization_ref": str(approval),
             },
         },
     )
     assert status == 1
-    assert observed["reason"] == "live_slot_authorization_mismatch"
+    assert observed["reason"] == reason
     assert not (tmp_path / "evidence" / "sessions").exists()
 
 

@@ -21,7 +21,7 @@ from proactive_ci_budget import (
     relay_server,
     reserve_session,
 )
-from proactive_ci_observation import Unverified
+from proactive_ci_observation import FixtureTarget, Unverified
 from proactive_ci_relay_live import Rehearsal, probe_model, relay_source, running_relay
 
 _TABLE = """CREATE TABLE reservation (
@@ -266,6 +266,63 @@ def test_rehearsal_refuses_unusable_driver_source(tmp_path, monkeypatch, content
     monkeypatch.setattr(proactive_ci_budget, "__file__", str(source))
     with pytest.raises(Unverified, match="live_relay_source_unavailable"):
         relay_source()
+
+
+def test_failed_relay_load_leaves_rehearsal_ledger_untouched(tmp_path, monkeypatch):
+    from proactive_ci_live import live_repair
+
+    target = FixtureTarget(
+        repository="acme-corp/acme-fixture",
+        repository_id=701,
+        ref="main",
+        head_sha="b" * 40,
+        wrapper_workflow_id=711,
+        child_workflow_id=712,
+        cron="7,22,37,52 * * * *",
+        job="UI",
+        assertion="one hundred centimeters is one meter",
+        wrapper_run_id=801,
+    )
+    ledger = tmp_path / "fixture.sqlite3"
+    key = tmp_path / "fixture-key"
+    approval = tmp_path / "approval.json"
+    candidate = "a" * 40
+    namespace = "test-acme-fixture"
+    model = "claude-fixture"
+    endpoint = "https://example.com"
+    key.write_text("fixture-key")
+    approval.write_text(json.dumps({
+        "candidate": candidate,
+        "repository_id": target.repository_id,
+        "namespace": namespace,
+        "issue_number": 9,
+        "slot": 1,
+        "model": model,
+        "base_url": endpoint,
+        "max_tokens": 4,
+        "token_limit": 10,
+    }))
+    config = {
+        "ledger": str(ledger),
+        "fixture": {"repository_id": target.repository_id},
+        "install": {"namespace": namespace},
+        "repair": {
+            "slot": 1, "issue_number": 9, "token_limit": 10,
+            "authorization_ref": str(approval),
+            "route": {
+                "base_url": endpoint, "allowed_models": [model],
+                "upstream_header_refs": {"X-Api-Key": str(key)},
+                "max_tokens": 4, "stream_only": True,
+            },
+        },
+    }
+    monkeypatch.setattr(proactive_ci_budget, "__file__", str(tmp_path / "missing_relay.py"))
+    with closing(sqlite3.connect(ledger)) as db:
+        db.executescript(_TABLE + _UPDATE_GUARD + _DELETE_GUARD)
+        with pytest.raises(Unverified, match="live_relay_source_unavailable"):
+            live_repair(config, target, candidate, tmp_path)
+        assert db.execute("SELECT slot FROM reservation").fetchall() == []
+    assert not (tmp_path / "sessions").exists()
 
 
 def test_live_relay_process_refuses_non_streaming_before_forwarding(tmp_path):
