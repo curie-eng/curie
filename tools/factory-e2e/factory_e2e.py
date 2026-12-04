@@ -3017,14 +3017,13 @@ class Preflight:
                 ).strip()
             ):
                 self.created_crds.append(match.group(1))
-                # Created here, already carrying the owner label, so no crash
-                # can leave an unmarked CRD; helm skips a CRD that exists.
-                labelled = self.kubectl(
-                    "label", "--local", "-f", str(manifest), OWNER_LABEL, "-o", "yaml"
+                labelled = json.loads(
+                    self.kubectl("label", "--local", "-f", str(manifest), OWNER_LABEL, "-o", "json")
                 )
+                labelled["metadata"].setdefault("annotations", {})[RUN_ANNOTATION] = self.run_id
                 run(
                     ["kubectl", "--context", self.config.kube_context, "create", "-f", "-"],
-                    input_text=labelled,
+                    input_text=json.dumps(labelled),
                 )
         # Helm skips existing CRDs and applies their custom resources at once,
         # so each one must be served before the install starts.

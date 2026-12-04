@@ -1,0 +1,43 @@
+name: Fixture UI CI
+run-name: "Fixture UI CI (wrapper ${{ inputs.wrapper_id }} attempt ${{ inputs.wrapper_attempt }})"
+on:
+  workflow_dispatch:
+    inputs:
+      wrapper_id:
+        required: true
+        type: string
+      wrapper_attempt:
+        required: true
+        type: string
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  ui:
+    name: UI
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - run: npm ci
+      - name: Lint
+        run: npm run lint
+      - name: Vitest
+        id: vitest
+        run: npm exec -- vitest run --reporter=json --outputFile=vitest-results.json
+      - name: Build
+        if: success() || steps.vitest.outcome == 'failure'
+        run: npm run build
+      - name: Playwright
+        if: success() || steps.vitest.outcome == 'failure'
+        run: |
+          npm exec -- playwright install --with-deps chromium
+          npm exec -- playwright test
+      - name: Record the Vitest result
+        if: always() && steps.vitest.outcome != 'skipped'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: vitest-${{ github.run_attempt }}
+          path: vitest-results.json
+          if-no-files-found: error
+          retention-days: 2
