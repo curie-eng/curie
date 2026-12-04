@@ -505,6 +505,37 @@ describe("ConsoleSessionGate: query cache across sessions", () => {
       await waitFor(() => expect(screen.getByTestId("agent-names")).not.toHaveTextContent("operator-only-agent"));
     });
 
+    it("defers a single return inside the throttle window to the window's end instead of dropping it", async () => {
+      mountOperatorTab();
+      await waitFor(() => expect(screen.getByTestId("agent-names")).toHaveTextContent("operator-only-agent"));
+      expect(sessionProbes()).toBe(1);
+
+      // Another tab swaps the session; the operator comes back once, 5 s after
+      // the last probe, and does nothing else.
+      routes["GET /api/console/session"] = principalSession;
+      routes["GET /api/agents"] = () => json(200, []);
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+      try {
+        now += 5_000;
+        act(() => {
+          window.dispatchEvent(new Event("focus"));
+        });
+        expect(sessionProbes()).toBe(1); // still throttled
+        act(() => {
+          vi.advanceTimersByTime(9_999);
+        });
+        expect(sessionProbes()).toBe(1);
+        now += 10_000;
+        act(() => {
+          vi.advanceTimersByTime(1);
+        });
+      } finally {
+        vi.useRealTimers();
+      }
+      await waitFor(() => expect(sessionProbes()).toBe(2));
+      await waitFor(() => expect(screen.getByTestId("agent-names")).not.toHaveTextContent("operator-only-agent"));
+    });
+
     it("keeps the cache when focus finds the same identity, and throttles to one probe per 15 s", async () => {
       mountOperatorTab();
       await waitFor(() => expect(screen.getByTestId("agent-names")).toHaveTextContent("operator-only-agent"));

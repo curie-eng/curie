@@ -6,6 +6,7 @@ import { StoreProvider } from "../../state/store";
 import { ConsoleSessionGate } from "../../state/session";
 import { WiredSettings } from "./WiredStubs";
 import { WiredProvider } from "../../state/wired";
+import { getAgents } from "../../api/client";
 
 // The real view, client and session gate run over a stubbed fetch. Bodies mirror
 // apps/api/src/curie_api/schemas/personal_enrollments.py, and a refusal is
@@ -372,6 +373,36 @@ describe("claude_plan session", () => {
     await screen.findByTestId("claude-plan-sign-in");
     await waitFor(() => expect(calls("GET", "/api/console/sign-in-methods")).toHaveLength(1));
     expect(screen.queryByTestId("claude-plan-oidc-sign-in")).toBeNull();
+  });
+
+  it("claude_plan a write that settles after another tab swapped the principal does not fill the new principal's status", async () => {
+    setEnrollment(absent);
+    let settle!: (r: Response) => void;
+    routes["PUT /api/personal-claude/enrollment"] = () => new Promise<Response>((r) => (settle = r));
+    mount();
+    expect(await status()).toHaveTextContent("Not connected");
+    await userEvent.type(tokenBox(), SENTINEL);
+    await userEvent.click(screen.getByTestId("claude-plan-write"));
+    await waitFor(() => expect(calls("PUT", "/api/personal-claude/enrollment")).toHaveLength(1));
+
+    // Another tab signs in as a second principal, who has no plan. A 401 from a
+    // protected call makes this tab re-probe and adopt that principal.
+    routes["GET /api/console/session"] = () =>
+      json(200, { ...PRINCIPAL, subject: "principal:p2", principal: { id: "p2", display_name: "Bob", email: "bob@example.com" } });
+    routes["GET /api/agents"] = () => json(401, { detail: "missing or invalid credential" });
+    await act(async () => {
+      await getAgents().catch(() => undefined);
+    });
+    routes["GET /api/agents"] = () => json(200, []);
+    await waitFor(() => expect(calls("GET", "/api/personal-claude/enrollment")).toHaveLength(2));
+    expect(await status()).toHaveTextContent("Not connected");
+
+    // The first principal's write lands now, on the shared query client.
+    await act(async () => {
+      settle(json(200, active(1, 1)));
+      await new Promise((r) => setTimeout(r, 50));
+    });
+    expect(screen.getByTestId("claude-plan-status")).toHaveTextContent("Not connected");
   });
 
   it("claude_plan a load failure offers a retry", async () => {

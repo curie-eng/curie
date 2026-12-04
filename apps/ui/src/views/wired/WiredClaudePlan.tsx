@@ -3,7 +3,7 @@ import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { C } from "../../tokens";
 import { Button, Card, CliHint, Modal, Notice, cliCommand } from "../../primitives";
 import { useStore } from "../../state/store";
-import { useOptionalConsoleSession } from "../../state/session";
+import { identityOf, useOptionalConsoleSession } from "../../state/session";
 import { CLAUDE_PLAN_PATH } from "../../state/route";
 import { organizationSignInHref } from "../../components/LoginScreen";
 import {
@@ -28,7 +28,9 @@ import { LinkedAccounts } from "./LinkedAccounts";
 // or any browser storage, and no error message is built from it. Status is the
 // only thing the query cache holds.
 
-const STATUS_KEY = ["personal-claude-enrollment"] as const;
+// Keyed by identity: a write that settles after another tab swapped the session
+// must not fill the next identity's status from the shared query client.
+const statusKey = (identity: string) => ["personal-claude-enrollment", identity] as const;
 const POLL_MS = 5000;
 
 const TOKEN_REFUSALS: Record<Exclude<EnrollmentTokenCheck, { ok: true }>["reason"], string> = {
@@ -131,18 +133,20 @@ function ClaudePlanBody() {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [confirming, setConfirming] = useState(false);
+  const session = useOptionalConsoleSession();
+  const key = statusKey(session ? identityOf(session) : "none");
 
   // The query holds status only. Polling runs while teardown is owed and stops
   // at zero.
   const query = useQuery({
-    queryKey: STATUS_KEY,
+    queryKey: key,
     queryFn: getPersonalEnrollment,
     refetchInterval: (q) => (hasTeardown(q.state.data) ? POLL_MS : false),
     gcTime: 0,
   });
   const current = query.data;
 
-  const reload = () => queryClient.invalidateQueries({ queryKey: STATUS_KEY });
+  const reload = () => queryClient.invalidateQueries({ queryKey: key });
 
   // Run one write. The token leaves this scope only inside `send`, and the
   // paste box is emptied whether the request succeeded or failed.
@@ -150,7 +154,7 @@ function ClaudePlanBody() {
     setBusy(true);
     setError(null);
     try {
-      queryClient.setQueryData(STATUS_KEY, await send());
+      queryClient.setQueryData(key, await send());
       dispatch({ type: "toast", message: done });
     } catch (e) {
       setError(describeEnrollmentError(e));

@@ -46,8 +46,9 @@ type GateState =
   | { kind: "signedIn"; session: ConsoleSession };
 
 // Who a session belongs to. Tabs share the cookie, so another tab can replace
-// the session this tab was rendered for.
-function identityOf(session: ConsoleSession): string {
+// the session this tab was rendered for. Cache keys written after an await
+// include it, so a late response lands under the identity that sent it.
+export function identityOf(session: ConsoleSession): string {
   return `${session.kind ?? "operator"}:${session.subject ?? ""}`;
 }
 
@@ -111,8 +112,15 @@ export function ConsoleSessionGate({ children }: { children: ReactNode }) {
   useEffect(() => {
     if (!signedIn) return;
     let live = true;
+    // A focus or visibility return the throttle deferred, run when the window ends.
+    let trailing: ReturnType<typeof setTimeout> | null = null;
     const recheck = () => {
       if (reprobe.current) return;
+      // This probe starts after any deferred return, so it answers that return too.
+      if (trailing !== null) {
+        clearTimeout(trailing);
+        trailing = null;
+      }
       lastProbeAt.current = Date.now();
       reprobe.current = getConsoleSession()
         .then(
@@ -143,17 +151,37 @@ export function ConsoleSessionGate({ children }: { children: ReactNode }) {
     const unsubscribe = onUnauthorized(recheck);
     // The cookie is shared by every tab, and GET /agents accepts a principal as
     // well as an operator, so a swapped session need not produce a 401 here.
-    // Coming back to the tab re-probes it, at most once per FOCUS_RECHECK_MS.
+    // Coming back to the tab re-probes it, at most once per FOCUS_RECHECK_MS. A
+    // return inside the window is deferred to the window's end, never dropped,
+    // so a swap made just before it still surfaces without another event.
     const onReturn = () => {
       if (document.visibilityState === "hidden") return;
-      if (Date.now() - lastProbeAt.current < FOCUS_RECHECK_MS) return;
-      recheck();
+      const wait = lastProbeAt.current + FOCUS_RECHECK_MS - Date.now();
+      if (wait <= 0 && !reprobe.current) {
+        recheck();
+        return;
+      }
+      if (trailing !== null) return;
+      trailing = setTimeout(() => {
+        trailing = null;
+        if (!live) return;
+        // A probe still in flight began before this return; probe again after it.
+        const inFlight = reprobe.current;
+        if (inFlight) {
+          void inFlight.then(() => {
+            if (live) recheck();
+          });
+        } else {
+          recheck();
+        }
+      }, Math.max(wait, 0));
     };
     lastProbeAt.current = Date.now();
     window.addEventListener("focus", onReturn);
     document.addEventListener("visibilitychange", onReturn);
     return () => {
       live = false;
+      if (trailing !== null) clearTimeout(trailing);
       unsubscribe();
       window.removeEventListener("focus", onReturn);
       document.removeEventListener("visibilitychange", onReturn);
