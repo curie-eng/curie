@@ -220,9 +220,16 @@ def drive_settings(candidate: Any, config: dict[str, Any], target: FixtureTarget
     )
     candidate.port_forward()
     status, agent = _api(
-        candidate, "POST", "/agents", {"name": AGENT_NAME, "repo_full_name": target.repository}
+        candidate,
+        "POST",
+        "/agents",
+        {
+            "name": AGENT_NAME,
+            "repo_full_name": target.repository,
+            "channel": {"kind": "github", "address": target.repository},
+        },
     )
-    _require(status == 201 and isinstance(agent, dict), "settings_agent_unavailable")
+    _require(status == 201 and isinstance(agent, dict), f"settings_agent_http_{status}")
     agent_id = str(agent["id"])
     status, _ = _api(
         candidate,
