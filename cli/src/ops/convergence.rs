@@ -6,6 +6,7 @@ use std::process::Stdio;
 use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
+use futures_util::stream::{self, StreamExt};
 use serde::Deserialize;
 use serde_json::Value;
 use time::format_description::well_known::Rfc3339;
@@ -861,6 +862,96 @@ fn workload(
     }
 }
 
+/// Bounded concurrency for independent per-namespace and per-node `kubectl get` reads.
+const MAX_CONCURRENT_KUBECTL_READS: usize = 8;
+
+/// Parse managed workloads (`Deployment`, `StatefulSet`, `DaemonSet`) from a
+/// rendered Helm YAML manifest.
+fn parse_expected_workloads(manifest: &str) -> Result<Vec<Value>> {
+    let mut expected = Vec::new();
+    for document in serde_norway::Deserializer::from_str(manifest) {
+        let value = Value::deserialize(document).context("target release manifest is malformed")?;
+        if matches!(
+            text(&value, "/kind"),
+            "Deployment" | "StatefulSet" | "DaemonSet"
+        ) {
+            expected.push(value);
+        }
+    }
+    Ok(expected)
+}
+
+/// Cache parsed target workloads across convergence polling ticks, keyed by
+/// Helm release revision. A Helm revision's manifest is immutable, so reusing
+/// the parsed workloads avoids re-running `helm get manifest` and re-parsing
+/// the full YAML manifest via `serde_norway` on every 2s tick.
+#[derive(Default)]
+struct ManifestCache {
+    entry: Option<(u64, Vec<Value>)>,
+}
+
+impl ManifestCache {
+    async fn get_or_load<F, Fut>(&mut self, revision: u64, load_raw: F) -> Result<&[Value]>
+    where
+        F: FnOnce() -> Fut,
+        Fut: std::future::Future<Output = Result<String>>,
+    {
+        let hit = self
+            .entry
+            .as_ref()
+            .is_some_and(|(cached_rev, _)| *cached_rev == revision);
+        if !hit {
+            let raw = load_raw().await?;
+            let parsed = parse_expected_workloads(&raw)?;
+            self.entry = Some((revision, parsed));
+        }
+        Ok(&self.entry.as_ref().expect("populated above").1)
+    }
+}
+
+/// Decide whether `observe_inner` must issue a closing `helm status` check at
+/// the end of a sample.
+///
+/// Every sample that produces a final verdict (standalone `observe()`,
+/// converged `issues.is_empty()`, terminal `result.terminal`, or the last
+/// sample before the convergence deadline) and every non-deployed state
+/// (`pending-install`, `pending-upgrade`, `pending-rollback`, etc.) runs the
+/// closing check so mid-sample transitions or replacements cannot produce a
+/// false verdict. Intermediate `deployed` ticks in a retry loop skip the
+/// redundant second `helm status` because the next tick starts with
+/// `helm status` and re-verifies the pinned revision and state.
+fn needs_closing_status(
+    will_retry_if_unconverged: bool,
+    state: &str,
+    result: &Observation,
+) -> bool {
+    !will_retry_if_unconverged || state != "deployed" || result.issues.is_empty() || result.terminal
+}
+
+/// Run indexed async operations with bounded concurrency and return their
+/// outcomes sorted by input index so errors and entries stay deterministic.
+/// Every spawned future runs to completion (avoiding early drops of child
+/// reaping code in [`capture`]).
+async fn run_bounded_collect<I, T, F, Fut>(
+    items: Vec<I>,
+    max_concurrency: usize,
+    op: F,
+) -> Vec<(usize, Result<T>)>
+where
+    F: Fn(I) -> Fut,
+    Fut: std::future::Future<Output = Result<T>>,
+{
+    let limit = max_concurrency.max(1);
+    let op = &op;
+    let mut results: Vec<(usize, Result<T>)> = stream::iter(items.into_iter().enumerate())
+        .map(|(idx, item)| async move { (idx, op(item).await) })
+        .buffer_unordered(limit)
+        .collect()
+        .await;
+    results.sort_by_key(|(idx, _)| *idx);
+    results
+}
+
 /// Every facet, for a sample in which nothing about the target was observed.
 const UNOBSERVED: [Facet; 8] = [
     Facet::Image,
@@ -882,6 +973,8 @@ async fn observe_inner(
     pinned: Option<u64>,
     requested_manifest: Option<&str>,
     deadlines: Deadlines,
+    manifest_cache: Option<&mut ManifestCache>,
+    in_wait_loop: bool,
 ) -> Result<Observation> {
     let status = helm_status(opts, deadlines).await?;
     let (revision, state) = helm_identity(&status)?;
@@ -915,27 +1008,23 @@ async fn observe_inner(
             result.terminal = true;
         }
     }
-    let manifest = match requested_manifest {
-        Some(manifest) => manifest.to_owned(),
-        None => {
-            capture(
-                manifest_command(opts, &revision.to_string()),
-                "read target release manifest",
-                deadlines,
-            )
-            .await?
-        }
-    };
-    let mut expected = Vec::new();
-    for document in serde_norway::Deserializer::from_str(&manifest) {
-        let value = Value::deserialize(document).context("target release manifest is malformed")?;
-        if matches!(
-            text(&value, "/kind"),
-            "Deployment" | "StatefulSet" | "DaemonSet"
-        ) {
-            expected.push(value);
-        }
-    }
+    let mut local_cache = ManifestCache::default();
+    let cache = manifest_cache.unwrap_or(&mut local_cache);
+    let expected = cache
+        .get_or_load(revision, || async {
+            match requested_manifest {
+                Some(manifest) => Ok(manifest.to_owned()),
+                None => {
+                    capture(
+                        manifest_command(opts, &revision.to_string()),
+                        "read target release manifest",
+                        deadlines,
+                    )
+                    .await
+                }
+            }
+        })
+        .await?;
     if expected.is_empty() {
         result.issue(
             Facet::Rollout,
@@ -945,11 +1034,12 @@ async fn observe_inner(
         result.terminal = true;
     }
     let mut namespaces: BTreeMap<String, Vec<Value>> = BTreeMap::new();
-    for object in &expected {
+    for object in expected {
         namespaces
             .entry(namespace(object, opts).to_owned())
             .or_default();
     }
+    let mut job_hooks: Vec<(String, String)> = Vec::new();
     for hook in array(&status, "/hooks") {
         if !array(hook, "/events").iter().any(|event| {
             matches!(
@@ -967,28 +1057,58 @@ async fn observe_inner(
         if text(hook, "/kind") == "Job" {
             let hook_manifest: Value = serde_norway::from_str(text(hook, "/manifest"))
                 .context("hook manifest is malformed")?;
-            namespaces
-                .entry(namespace(&hook_manifest, opts).to_owned())
-                .or_default();
+            let hook_ns = namespace(&hook_manifest, opts).to_owned();
+            namespaces.entry(hook_ns.clone()).or_default();
+            job_hooks.push((text(hook, "/name").to_owned(), hook_ns));
         }
     }
-    for (namespace, items) in &mut namespaces {
-        let raw = capture(
-            workloads_command(namespace),
-            "read target workloads and pods",
-            deadlines,
+    let namespace_keys: Vec<String> = namespaces.keys().cloned().collect();
+    if namespace_keys.len() <= 1 {
+        for ns in namespace_keys {
+            let raw = capture(
+                workloads_command(&ns),
+                "read target workloads and pods",
+                deadlines,
+            )
+            .await?;
+            let value: Value =
+                serde_json::from_str(&raw).context("target workloads and pods are malformed")?;
+            let items = value
+                .get("items")
+                .and_then(Value::as_array)
+                .context("target workload response has no items")?
+                .clone();
+            namespaces.insert(ns, items);
+        }
+    } else {
+        let fetched = run_bounded_collect(
+            namespace_keys,
+            MAX_CONCURRENT_KUBECTL_READS,
+            |ns| async move {
+                let raw = capture(
+                    workloads_command(&ns),
+                    "read target workloads and pods",
+                    deadlines,
+                )
+                .await?;
+                let value: Value = serde_json::from_str(&raw)
+                    .context("target workloads and pods are malformed")?;
+                let items = value
+                    .get("items")
+                    .and_then(Value::as_array)
+                    .context("target workload response has no items")?
+                    .clone();
+                Ok((ns, items))
+            },
         )
-        .await?;
-        let value: Value =
-            serde_json::from_str(&raw).context("target workloads and pods are malformed")?;
-        *items = value
-            .get("items")
-            .and_then(Value::as_array)
-            .context("target workload response has no items")?
-            .clone();
+        .await;
+        for (_, outcome) in fetched {
+            let (ns, items) = outcome?;
+            namespaces.insert(ns, items);
+        }
     }
     let mut needed_nodes = BTreeSet::new();
-    for object in &expected {
+    for object in expected {
         for pod in namespaces[namespace(object, opts)]
             .iter()
             .filter(|item| counted_pod(object, item))
@@ -1015,19 +1135,41 @@ async fn observe_inner(
         }
     }
     let mut nodes = BTreeMap::new();
-    for name in needed_nodes {
-        let raw = capture(node_images_command(&name), "read serving Node image inventory", deadlines).await
-            .map_err(|error| crate::exit::CliError::failure(format!(
-                "tagged image alias requires get-node read access for the serving Pod; inspect that access or select a digest-pinned target image: {error}"
-            )).with_fix("allow read access to the serving Node or select a digest-pinned target image, then rerun the same cluster command"))?;
-        let node: Value =
-            serde_json::from_str(&raw).context("serving Node image inventory is malformed")?;
-        if text(&node, "/kind") != "Node" || text(&node, "/metadata/name") != name {
-            bail!("image inventory did not identify the serving Pod's Node; retry with a verifiable node observation");
+    let node_names: Vec<String> = needed_nodes.into_iter().collect();
+    if node_names.len() <= 1 {
+        for name in node_names {
+            let raw = capture(node_images_command(&name), "read serving Node image inventory", deadlines).await
+                .map_err(|error| crate::exit::CliError::failure(format!(
+                    "tagged image alias requires get-node read access for the serving Pod; inspect that access or select a digest-pinned target image: {error}"
+                )).with_fix("allow read access to the serving Node or select a digest-pinned target image, then rerun the same cluster command"))?;
+            let node: Value =
+                serde_json::from_str(&raw).context("serving Node image inventory is malformed")?;
+            if text(&node, "/kind") != "Node" || text(&node, "/metadata/name") != name {
+                bail!("image inventory did not identify the serving Pod's Node; retry with a verifiable node observation");
+            }
+            nodes.insert(name, node);
         }
-        nodes.insert(name, node);
+    } else {
+        let fetched =
+            run_bounded_collect(node_names, MAX_CONCURRENT_KUBECTL_READS, |name| async move {
+                let raw = capture(node_images_command(&name), "read serving Node image inventory", deadlines).await
+                    .map_err(|error| crate::exit::CliError::failure(format!(
+                        "tagged image alias requires get-node read access for the serving Pod; inspect that access or select a digest-pinned target image: {error}"
+                    )).with_fix("allow read access to the serving Node or select a digest-pinned target image, then rerun the same cluster command"))?;
+                let node: Value = serde_json::from_str(&raw)
+                    .context("serving Node image inventory is malformed")?;
+                if text(&node, "/kind") != "Node" || text(&node, "/metadata/name") != name {
+                    bail!("image inventory did not identify the serving Pod's Node; retry with a verifiable node observation");
+                }
+                Ok((name, node))
+            })
+            .await;
+        for (_, outcome) in fetched {
+            let (name, node) = outcome?;
+            nodes.insert(name, node);
+        }
     }
-    for object in &expected {
+    for object in expected {
         let items = &namespaces[namespace(object, opts)];
         if let Some(actual) = items.iter().find(|item| {
             text(item, "/kind") == text(object, "/kind")
@@ -1042,27 +1184,12 @@ async fn observe_inner(
             );
         }
     }
-    for hook in array(&status, "/hooks") {
-        if text(hook, "/kind") != "Job"
-            || !array(hook, "/events").iter().any(|event| {
-                matches!(
-                    event.as_str(),
-                    Some("pre-install" | "post-install" | "pre-upgrade" | "post-upgrade")
-                )
-            })
-        {
-            continue;
-        }
-        let hook_manifest: Value = serde_norway::from_str(text(hook, "/manifest"))
-            .context("hook manifest is malformed")?;
-        for job in namespaces[namespace(&hook_manifest, opts)]
-            .iter()
-            .filter(|item| {
-                text(item, "/kind") == "Job"
-                    && text(item, "/metadata/name") == text(hook, "/name")
-                    && !hook_job_predates_revision(item, last_deployed)
-            })
-        {
+    for (hook_name, hook_ns) in &job_hooks {
+        for job in namespaces[hook_ns.as_str()].iter().filter(|item| {
+            text(item, "/kind") == "Job"
+                && text(item, "/metadata/name") == hook_name.as_str()
+                && !hook_job_predates_revision(item, last_deployed)
+        }) {
             for condition in array(job, "/status/conditions") {
                 if text(condition, "/type") == "Failed" && text(condition, "/status") == "True" {
                     let name = text(job, "/metadata/name");
@@ -1072,30 +1199,36 @@ async fn observe_inner(
             }
         }
     }
-    let final_status = helm_status(opts, deadlines).await?;
-    let (final_revision, final_state) = helm_identity(&final_status)?;
-    if final_revision != revision {
-        let expected = pinned.unwrap_or(revision);
-        result.issue(
-            Facet::Rollout,
-            "Helm release",
-            format!("revision changed during convergence observation; expected revision={expected}, before revision={revision} status={state}, after revision={final_revision} status={final_state}"),
-        );
-        result.terminal = true;
-    } else if final_state != state {
-        // The same revision moved status mid-sample, so the facts read in
-        // between belong to no single release state. Discard them all and let
-        // the waiter reread; this is a transition, not a replacement.
-        let mut discarded = Observation {
-            revision: Some(revision),
-            ..Observation::default()
-        };
-        discarded.issue_multi(
-            &UNOBSERVED,
-            "Helm release",
-            format!("status changed during convergence observation; before revision={revision} status={state}, after revision={final_revision} status={final_state}; sample discarded"),
-        );
-        return Ok(discarded);
+    let will_retry_if_unconverged = in_wait_loop
+        && deadlines
+            .convergence
+            .is_some_and(|(deadline, _)| Instant::now() + Duration::from_secs(2) < deadline);
+    if needs_closing_status(will_retry_if_unconverged, state, &result) {
+        let final_status = helm_status(opts, deadlines).await?;
+        let (final_revision, final_state) = helm_identity(&final_status)?;
+        if final_revision != revision {
+            let expected = pinned.unwrap_or(revision);
+            result.issue(
+                Facet::Rollout,
+                "Helm release",
+                format!("revision changed during convergence observation; expected revision={expected}, before revision={revision} status={state}, after revision={final_revision} status={final_state}"),
+            );
+            result.terminal = true;
+        } else if final_state != state {
+            // The same revision moved status mid-sample, so the facts read in
+            // between belong to no single release state. Discard them all and let
+            // the waiter reread; this is a transition, not a replacement.
+            let mut discarded = Observation {
+                revision: Some(revision),
+                ..Observation::default()
+            };
+            discarded.issue_multi(
+                &UNOBSERVED,
+                "Helm release",
+                format!("status changed during convergence observation; before revision={revision} status={state}, after revision={final_revision} status={final_state}; sample discarded"),
+            );
+            return Ok(discarded);
+        }
     }
     Ok(result)
 }
@@ -1105,12 +1238,22 @@ async fn observe_pinned(
     expected: Option<u64>,
     requested_manifest: Option<&str>,
     convergence: Option<(Instant, u64)>,
+    manifest_cache: Option<&mut ManifestCache>,
+    in_wait_loop: bool,
 ) -> Result<Observation> {
     let deadlines = Deadlines {
         observation: Instant::now() + Duration::from_secs(30),
         convergence,
     };
-    let result = observe_inner(opts, expected, requested_manifest, deadlines).await;
+    let result = observe_inner(
+        opts,
+        expected,
+        requested_manifest,
+        deadlines,
+        manifest_cache,
+        in_wait_loop,
+    )
+    .await;
     let (deadline, message) = deadlines.outer();
     if Instant::now() >= deadline {
         return tokio::time::timeout_at(deadline, std::future::pending())
@@ -1122,7 +1265,7 @@ async fn observe_pinned(
 
 /// One unpinned sample of whatever revision Helm currently reports.
 pub(super) async fn observe(opts: &CommonOpts) -> Result<Observation> {
-    observe_pinned(opts, None, None, None).await
+    observe_pinned(opts, None, None, None, None, false).await
 }
 
 pub(super) async fn installation_failure(
@@ -1163,9 +1306,17 @@ pub(super) async fn wait(opts: &CommonOpts, invocation: UpInvocation) -> Result<
         UpInvocation::Apply => "run `curie cluster status` to inspect the failed rollout; correct the target configuration in `curie.yaml` and rerun `curie apply`",
     };
     let mut expected = None;
+    let mut manifest_cache = ManifestCache::default();
     loop {
-        let observation =
-            observe_pinned(opts, expected, None, Some((deadline, timeout_secs))).await;
+        let observation = observe_pinned(
+            opts,
+            expected,
+            None,
+            Some((deadline, timeout_secs)),
+            Some(&mut manifest_cache),
+            true,
+        )
+        .await;
         let result = match observation {
             Ok(result) => result,
             Err(error) if last_issues.is_empty() => return Err(error),
@@ -1218,12 +1369,15 @@ pub(super) async fn wait_for_observation(
     let deadline = tokio::time::Instant::now() + Duration::from_secs(timeout_secs);
     let mut carried = Observation::default();
     let mut expected = None;
+    let mut manifest_cache = ManifestCache::default();
     loop {
         let observed = observe_pinned(
             opts,
             expected,
             requested_manifest,
             Some((deadline, timeout_secs)),
+            Some(&mut manifest_cache),
+            true,
         )
         .await;
         let result = match observed {
@@ -1365,6 +1519,123 @@ mod timestamp_tests {
             short_deadlines.outer().1,
             "post-Helm convergence timed out after 7 seconds"
         );
+    }
+
+    #[tokio::test]
+    async fn manifest_cache_reuses_parsed_workloads_for_same_revision_and_invalidates_on_change() {
+        let mut cache = ManifestCache::default();
+        let mut loads = 0usize;
+        let rev1_manifest = r#"apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: api
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: ignored
+"#;
+
+        {
+            let first = cache
+                .get_or_load(1, || {
+                    loads += 1;
+                    async { Ok(rev1_manifest.to_owned()) }
+                })
+                .await
+                .unwrap();
+            assert_eq!(first.len(), 1);
+            assert_eq!(text(&first[0], "/metadata/name"), "api");
+        }
+        assert_eq!(loads, 1);
+
+        {
+            let second = cache
+                .get_or_load(1, || {
+                    loads += 1;
+                    async { Ok(String::new()) }
+                })
+                .await
+                .unwrap();
+            assert_eq!(second.len(), 1);
+            assert_eq!(text(&second[0], "/metadata/name"), "api");
+        }
+        assert_eq!(loads, 1, "same revision must hit the manifest cache");
+
+        let rev2_manifest = r#"apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: valkey
+"#;
+        {
+            let third = cache
+                .get_or_load(2, || {
+                    loads += 1;
+                    async { Ok(rev2_manifest.to_owned()) }
+                })
+                .await
+                .unwrap();
+            assert_eq!(third.len(), 1);
+            assert_eq!(text(&third[0], "/metadata/name"), "valkey");
+        }
+        assert_eq!(loads, 2, "new revision must reload and reparse manifest");
+    }
+
+    #[test]
+    fn needs_closing_status_skips_only_retryable_deployed_intermediate_ticks() {
+        let healthy = Observation::default();
+        assert!(needs_closing_status(true, "deployed", &healthy));
+
+        let mut unconverged = Observation::default();
+        unconverged.issue(Facet::Replicas, "api", "replicas desired=1 ready=0");
+        assert!(
+            !needs_closing_status(true, "deployed", &unconverged),
+            "retryable deployed intermediate tick should skip redundant second helm status"
+        );
+        assert!(
+            needs_closing_status(false, "deployed", &unconverged),
+            "standalone observe or final tick must run closing helm status"
+        );
+        assert!(
+            needs_closing_status(true, "pending-install", &unconverged),
+            "pending release state must always run closing helm status"
+        );
+
+        let mut terminal = Observation {
+            terminal: true,
+            ..Observation::default()
+        };
+        terminal.issue(Facet::Rollout, "api", "ProgressDeadlineExceeded");
+        assert!(
+            needs_closing_status(true, "deployed", &terminal),
+            "terminal verdict must always run closing helm status"
+        );
+    }
+
+    #[tokio::test]
+    async fn run_bounded_collect_preserves_order_and_bounds_concurrency() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        let active = Arc::new(AtomicUsize::new(0));
+        let max_seen = Arc::new(AtomicUsize::new(0));
+        let results = run_bounded_collect(vec![0usize, 1, 2, 3, 4], 2, |item| {
+            let active = Arc::clone(&active);
+            let max_seen = Arc::clone(&max_seen);
+            async move {
+                let current = active.fetch_add(1, Ordering::SeqCst) + 1;
+                max_seen.fetch_max(current, Ordering::SeqCst);
+                tokio::time::sleep(Duration::from_millis(((5 - item) * 10) as u64)).await;
+                active.fetch_sub(1, Ordering::SeqCst);
+                Ok::<_, anyhow::Error>(item * 10)
+            }
+        })
+        .await;
+
+        let values: Vec<usize> = results.into_iter().map(|(_, r)| r.unwrap()).collect();
+        assert_eq!(values, vec![0, 10, 20, 30, 40]);
+        assert!(max_seen.load(Ordering::SeqCst) <= 2);
+        assert!(max_seen.load(Ordering::SeqCst) >= 2);
     }
 }
 

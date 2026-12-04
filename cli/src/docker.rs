@@ -807,39 +807,22 @@ fn connector_readiness_timeout(
     )
 }
 
-async fn inspect_connector_runtime_state(
-    display_name: &str,
-    inspect_ref: &str,
-    deadline: Instant,
-) -> Result<Option<ConnectorRuntimeState>> {
-    let remaining = deadline.saturating_duration_since(Instant::now());
-    if remaining == Duration::ZERO {
-        return Ok(None);
+fn build_connector_inspect_command(inspect_refs: &[&str]) -> crate::ops::OpsCommand {
+    let mut args = Vec::with_capacity(3 + inspect_refs.len());
+    args.push("inspect".into());
+    args.push("--format".into());
+    args.push(CONNECTOR_INSPECT_FORMAT.into());
+    for inspect_ref in inspect_refs {
+        args.push((*inspect_ref).to_string());
     }
-    let command = crate::connector_build::plain_command(
-        "docker",
-        vec![
-            "inspect".into(),
-            "--format".into(),
-            CONNECTOR_INSPECT_FORMAT.into(),
-            inspect_ref.to_string(),
-        ],
-    );
-    let captured = match tokio::time::timeout(remaining, crate::ops::run_capture(&command)).await {
-        Ok(captured) => captured,
-        Err(_) => return Ok(None),
-    };
-    let (ok, stdout, _stderr) = captured.map_err(|_| {
-        connector_readiness_failure(display_name, "Docker could not inspect its readiness state")
-    })?;
-    if !ok {
-        return Err(connector_readiness_failure(
-            display_name,
-            "Docker could not inspect its readiness state",
-        ));
-    }
+    crate::connector_build::plain_command("docker", args)
+}
 
-    let mut fields = stdout.trim().split('\t');
+fn parse_connector_runtime_state_line(
+    display_name: &str,
+    line: &str,
+) -> Result<ConnectorRuntimeState> {
+    let mut fields = line.trim().split('\t');
     let status = fields.next().map(str::to_string);
     let running = fields.next().and_then(|field| field.parse::<bool>().ok());
     let restarting = fields.next().and_then(|field| field.parse::<bool>().ok());
@@ -860,7 +843,7 @@ async fn inspect_connector_runtime_state(
         ));
     }
 
-    Ok(Some(ConnectorRuntimeState {
+    Ok(ConnectorRuntimeState {
         status: status.expect("validated above"),
         running: running.expect("validated above"),
         restarting: restarting.expect("validated above"),
@@ -870,7 +853,114 @@ async fn inspect_connector_runtime_state(
             "none" => None,
             value => Some(value.to_string()),
         },
-    }))
+    })
+}
+
+fn parse_batched_connector_runtime_states(
+    containers: &[(String, String)],
+    stdout: &str,
+) -> Result<Vec<ConnectorRuntimeState>> {
+    let trimmed = stdout.trim_end_matches(['\r', '\n']);
+    let lines: Vec<&str> = if trimmed.is_empty() {
+        Vec::new()
+    } else {
+        trimmed.lines().collect()
+    };
+    if lines.len() != containers.len() {
+        let names: Vec<String> = containers
+            .iter()
+            .map(|(display_name, _)| display_name.clone())
+            .collect();
+        return Err(connector_readiness_failures(
+            &names,
+            "Docker returned an unreadable readiness state",
+        ));
+    }
+    containers
+        .iter()
+        .zip(lines)
+        .map(|((display_name, _), line)| parse_connector_runtime_state_line(display_name, line))
+        .collect()
+}
+
+async fn inspect_connector_runtime_state(
+    display_name: &str,
+    inspect_ref: &str,
+    deadline: Instant,
+) -> Result<Option<ConnectorRuntimeState>> {
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    if remaining == Duration::ZERO {
+        return Ok(None);
+    }
+    let command = build_connector_inspect_command(&[inspect_ref]);
+    let captured = match tokio::time::timeout(remaining, crate::ops::run_capture(&command)).await {
+        Ok(captured) => captured,
+        Err(_) => return Ok(None),
+    };
+    let (ok, stdout, _stderr) = captured.map_err(|_| {
+        connector_readiness_failure(display_name, "Docker could not inspect its readiness state")
+    })?;
+    if !ok {
+        return Err(connector_readiness_failure(
+            display_name,
+            "Docker could not inspect its readiness state",
+        ));
+    }
+    Ok(Some(parse_connector_runtime_state_line(
+        display_name,
+        &stdout,
+    )?))
+}
+
+async fn inspect_connectors_runtime_states(
+    containers: &[(String, String)],
+    deadline: Instant,
+) -> Result<Option<Vec<ConnectorRuntimeState>>> {
+    if containers.len() == 1 {
+        let (display_name, inspect_ref) = &containers[0];
+        return Ok(
+            inspect_connector_runtime_state(display_name, inspect_ref, deadline)
+                .await?
+                .map(|state| vec![state]),
+        );
+    }
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    if remaining == Duration::ZERO {
+        return Ok(None);
+    }
+    let refs: Vec<&str> = containers
+        .iter()
+        .map(|(_, inspect_ref)| inspect_ref.as_str())
+        .collect();
+    let command = build_connector_inspect_command(&refs);
+    let captured = match tokio::time::timeout(remaining, crate::ops::run_capture(&command)).await {
+        Ok(captured) => captured,
+        Err(_) => return Ok(None),
+    };
+    let (ok, stdout, _stderr) = captured.map_err(|_| {
+        let names: Vec<String> = containers
+            .iter()
+            .map(|(display_name, _)| display_name.clone())
+            .collect();
+        connector_readiness_failures(&names, "Docker could not inspect its readiness state")
+    })?;
+    if ok {
+        if let Ok(states) = parse_batched_connector_runtime_states(containers, &stdout) {
+            return Ok(Some(states));
+        }
+    }
+    // When a batched inspect fails or returns an unexpected line count, probe
+    // individually to attribute the failure to the exact connector.
+    let mut states = Vec::with_capacity(containers.len());
+    for (display_name, inspect_ref) in containers {
+        let Some(state) =
+            inspect_connector_runtime_state(display_name, inspect_ref, deadline).await?
+        else {
+            return Ok(None);
+        };
+        states.push(state);
+    }
+    Ok(Some(states))
 }
 
 /// Wait for every named connector started by one command to prove process
@@ -884,6 +974,14 @@ pub(crate) async fn wait_for_connectors_ready(
 ) -> Result<()> {
     if containers.is_empty() {
         return Ok(());
+    }
+    for (display_name, inspect_ref) in containers {
+        if inspect_ref.is_empty() {
+            return Err(connector_readiness_failure(
+                display_name,
+                "its container was not created",
+            ));
+        }
     }
     let mut states: Vec<ConnectorWaitState> = (0..containers.len())
         .map(|_| ConnectorWaitState::default())
@@ -902,21 +1000,16 @@ pub(crate) async fn wait_for_connectors_ready(
             return Err(connector_readiness_timeout(containers, &last_pending));
         }
 
+        let Some(runtime_states) = inspect_connectors_runtime_states(containers, deadline).await?
+        else {
+            return Err(connector_readiness_timeout(containers, &last_pending));
+        };
+
         let mut all_ready = true;
         let mut observed_pending = Vec::new();
-        for ((display_name, inspect_ref), wait_state) in containers.iter().zip(states.iter_mut()) {
-            if inspect_ref.is_empty() {
-                return Err(connector_readiness_failure(
-                    display_name,
-                    "its container was not created",
-                ));
-            }
-
-            let Some(state) =
-                inspect_connector_runtime_state(display_name, inspect_ref, deadline).await?
-            else {
-                return Err(connector_readiness_timeout(containers, &last_pending));
-            };
+        for (((display_name, _), wait_state), state) in
+            containers.iter().zip(states.iter_mut()).zip(runtime_states)
+        {
             if let Some(previous) = wait_state.restart_count {
                 if previous != state.restart_count {
                     return Err(connector_readiness_failure(
@@ -3880,4 +3973,78 @@ pub async fn run_connector_teardown(steps: &[ConnectorTeardownStep]) -> Vec<Stri
         }
     }
     problems
+}
+
+#[cfg(test)]
+mod connector_inspect_batch_tests {
+    use super::*;
+
+    #[test]
+    fn connector_inspect_command_batches_all_container_refs() {
+        let cmd = build_connector_inspect_command(&["cid-1", "cid-2", "cid-3"]);
+        assert_eq!(cmd.program, "docker");
+        assert_eq!(
+            cmd.argv(),
+            vec![
+                "inspect",
+                "--format",
+                CONNECTOR_INSPECT_FORMAT,
+                "cid-1",
+                "cid-2",
+                "cid-3",
+            ]
+        );
+    }
+
+    #[test]
+    fn parse_batched_connector_runtime_states_parses_multiple_containers_in_order() {
+        let containers = vec![
+            ("alpha".to_string(), "cid-1".to_string()),
+            ("beta".to_string(), "cid-2".to_string()),
+            ("gamma".to_string(), "cid-3".to_string()),
+        ];
+        let stdout = "\
+running\ttrue\tfalse\t0\t0\thealthy\n\
+running\ttrue\tfalse\t0\t1\tstarting\n\
+exited\tfalse\tfalse\t137\t2\tnone\n";
+
+        let states = parse_batched_connector_runtime_states(&containers, stdout)
+            .expect("valid batched inspect output");
+        assert_eq!(states.len(), 3);
+        assert_eq!(states[0].status, "running");
+        assert!(states[0].running);
+        assert_eq!(states[0].health.as_deref(), Some("healthy"));
+
+        assert_eq!(states[1].restart_count, 1);
+        assert_eq!(states[1].health.as_deref(), Some("starting"));
+
+        assert_eq!(states[2].status, "exited");
+        assert!(!states[2].running);
+        assert_eq!(states[2].exit_code, 137);
+        assert_eq!(states[2].health, None);
+    }
+
+    #[test]
+    fn parse_batched_connector_runtime_states_rejects_mismatched_line_count_or_malformed_line() {
+        let containers = vec![
+            ("alpha".to_string(), "cid-1".to_string()),
+            ("beta".to_string(), "cid-2".to_string()),
+        ];
+        let err = parse_batched_connector_runtime_states(
+            &containers,
+            "running\ttrue\tfalse\t0\t0\thealthy\n",
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("unreadable readiness state"),
+            "{err}"
+        );
+
+        let err = parse_batched_connector_runtime_states(
+            &containers,
+            "running\ttrue\tfalse\t0\t0\thealthy\nbogus-line\n",
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("beta"), "{err}");
+    }
 }
