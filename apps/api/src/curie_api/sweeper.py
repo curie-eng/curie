@@ -69,7 +69,7 @@ from .config import get_settings
 from .identity.http_approval import approval_is_selected
 from .identity.http_invocation import HttpInvocationRuntime
 from .identity_fence import lock_identity_reader
-from .models import Approval, ApprovalStatus
+from .models import Agent, Approval, ApprovalStatus
 from .remediation_approvals import (
     REMEDIATION_PURPOSE,
     reconcile_remediation_approvals,
@@ -189,6 +189,8 @@ async def sweep_expired_approvals(
     # legacy candidates, and the pass pages past any it classifies as selected,
     # so rows this writer must leave pending never fill its batch.
     approval_work: list[tuple[uuid.UUID, Any, str]] = []
+    agents_by_id: dict[uuid.UUID, Agent] = {}
+    fetched_agent_ids: set[uuid.UUID] = set()
     after: tuple[datetime, uuid.UUID] | None = None
     for _ in range(_LEGACY_PAGES):
         page = await crud_approvals.list_expired_pending_approvals(
@@ -197,7 +199,21 @@ async def sweep_expired_approvals(
         if not page:
             break
         after = (cast(datetime, page[-1].expires_at), page[-1].id)
+        missing_agent_ids = list(
+            dict.fromkeys(
+                record.agent_id
+                for record in page
+                if record.agent_id is not None and record.agent_id not in fetched_agent_ids
+            )
+        )
+        if missing_agent_ids:
+            fetched_agent_ids.update(missing_agent_ids)
+            agents_by_id.update(
+                await crud_agents.get_agents_by_ids(session, missing_agent_ids)
+            )
         for record in page:
+            if len(approval_work) >= limit:
+                break
             try:
                 selected = await approval_is_selected(
                     session, record, runtime=identity_runtime,
@@ -208,10 +224,11 @@ async def sweep_expired_approvals(
                     record.id,
                 )
                 continue
-            if not selected and len(approval_work) < limit:
+            if not selected:
                 agent = (
-                    await crud_agents.get_agent(session, record.agent_id)
-                    if record.agent_id is not None else None
+                    agents_by_id.get(record.agent_id)
+                    if record.agent_id is not None
+                    else None
                 )
                 label = agent_metric_label(agent.name if agent is not None else None)
                 approval_work.append((record.id, approval_trace_context(record), label))
