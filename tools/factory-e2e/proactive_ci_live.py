@@ -784,8 +784,13 @@ def _scheduled_values(
         "test_step": target.test_step,
     }
 
+    from proactive_ci_settings import settings_values
+
+    # The deployment binding the fixture repository, for enrollment to accept it.
+    bound = settings_values(target)
+
     def values(release: dict[str, Any]) -> dict[str, Any]:
-        release = _priority_values(release)
+        release = bound(release)
         release.setdefault("api", {}).setdefault("extraEnv", []).append(
             {"name": "FACTORY_SCHEDULED_SOURCES", "value": json.dumps([source])}
         )
@@ -795,6 +800,41 @@ def _scheduled_values(
         return release
 
     return values
+
+
+def _enroll(candidate: Candidate, target: FixtureTarget) -> dict[str, Any]:
+    """Enroll the fixture's wrapper workflow in the bound agent's autonomy
+    policy, the explicit administrative call scheduled intake waits for, and
+    return the workflow's readback."""
+
+    agent_id = candidate.evidence.get("agent_id")
+    headers = {"X-API-Key": candidate.api_key}
+    status, _ = candidate.api(
+        "POST",
+        f"/agents/{agent_id}/factory-autonomy/workflows",
+        headers=headers,
+        body={
+            "repository": {
+                "kind": "github",
+                "host": "github.com",
+                "project_id": str(target.repository_id),
+                "path": target.repository,
+            },
+            "workflow_id": target.wrapper_workflow_id,
+        },
+    )
+    if status != 201:
+        raise Unverified(f"candidate_enrollment_http_{status}")
+    status, policy = candidate.api("GET", f"/agents/{agent_id}/factory-autonomy", headers=headers)
+    workflows = policy.get("workflows") if status == 200 and isinstance(policy, dict) else None
+    enrolled = [
+        workflow
+        for workflow in workflows or ()
+        if isinstance(workflow, dict) and workflow.get("workflow_id") == target.wrapper_workflow_id
+    ]
+    if len(enrolled) != 1:
+        raise Unverified("candidate_enrollment_unread")
+    return enrolled[0]
 
 
 def harness_comment(target: FixtureTarget, trigger: dict[str, Any]) -> str:
@@ -972,6 +1012,7 @@ def live_substituted_admission(
         # starts (an admitted WorkItem waits, and no branch is pushed), so no
         # bundle is deployed.
         candidate.bind_agent(github_token=False, bundle=False)
+        enrollment = _enroll(candidate, target)
         _workers(candidate, 0)
         branches_before = _fixture_branches(candidate, target)
         candidate.teardown.push(
@@ -992,6 +1033,7 @@ def live_substituted_admission(
                 known.append(issue["number"])
         report = {
             **leg_2_report(target, output),
+            "enrollment": enrollment,
             "external_command": command,
             "actor_role": "factory_app",
             "scope": "installed_substituted_admission",

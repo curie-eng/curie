@@ -21,6 +21,7 @@ from __future__ import annotations
 import asyncio
 import dataclasses
 import json
+import logging
 import re
 import sys
 import time
@@ -447,6 +448,44 @@ async def _issues(
     return found
 
 
+_REASON_LIMIT = 20
+
+
+class _IntakeReasons(logging.Handler):
+    """Collects why the scheduled step idled or failed, from the structured
+    ``reason`` its log records carry and the type of any logged exception.
+    Free log text is never kept: it may name provider-controlled content."""
+
+    def __init__(self) -> None:
+        super().__init__(logging.INFO)
+        self.reasons: list[str] = []
+
+    def emit(self, record: logging.LogRecord) -> None:
+        reason = getattr(record, "reason", None)
+        if isinstance(reason, str) and re.fullmatch(r"[a-z_]{1,64}", reason):
+            entry = reason
+        elif record.exc_info and record.exc_info[0] is not None:
+            entry = f"exception:{record.exc_info[0].__name__}"
+        else:
+            return
+        if entry not in self.reasons and len(self.reasons) < _REASON_LIMIT:
+            self.reasons.append(entry)
+
+
+@asynccontextmanager
+async def _intake_reasons(name: str) -> AsyncIterator[_IntakeReasons]:
+    logger = logging.getLogger(name)
+    handler = _IntakeReasons()
+    level = logger.level
+    logger.addHandler(handler)
+    logger.setLevel(logging.INFO)
+    try:
+        yield handler
+    finally:
+        logger.removeHandler(handler)
+        logger.setLevel(level)
+
+
 async def drive(
     target: AdmissionTarget,
     passes: int,
@@ -530,7 +569,7 @@ async def drive(
             ):
                 raise Refused("candidate_repository_mismatch")
             bindings = len(await intake._bindings(sessionmaker, repo))
-            async with _poll_lock(engine, deadline):
+            async with _poll_lock(engine, deadline), _intake_reasons(intake.__name__) as seen:
                 # This process only: the installed API keeps the production wiring.
                 if not production:
                     intake.scheduled_runs = substituted
@@ -586,6 +625,7 @@ async def drive(
         "refused_runs": record.get("refused_runs", []),
         "bindings": bindings,
         "passes_run": passes_run,
+        "intake_reasons": seen.reasons,
         "observation": facts["observation"],
         "items": facts["items"],
         "issues": issues,
