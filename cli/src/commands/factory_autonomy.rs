@@ -1645,7 +1645,7 @@ mod tests {
         );
         assert!(factory_autonomy_connection_words(None, None, None, None).is_empty());
         let words = factory_autonomy_connection_words(
-            Some("kind-a"),
+            Some("test-context"),
             Some("http://h:1"),
             Some("ns 1"),
             Some("curie"),
@@ -1653,7 +1653,7 @@ mod tests {
         assert_eq!(
             words,
             [
-                "--context kind-a",
+                "--context test-context",
                 "--api-url http://h:1",
                 "--namespace 'ns 1'",
                 "--release curie"
@@ -1661,7 +1661,7 @@ mod tests {
         );
         let kept = factory_autonomy_retry_command("cluster", "agent-1", &words, &change, 4);
         assert!(kept.contains(
-            "--agent agent-1 --context kind-a --api-url http://h:1 --namespace 'ns 1' --release curie --default"
+            "--agent agent-1 --context test-context --api-url http://h:1 --namespace 'ns 1' --release curie --default"
         ));
     }
 
