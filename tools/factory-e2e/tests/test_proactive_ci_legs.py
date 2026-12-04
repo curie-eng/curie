@@ -961,18 +961,18 @@ def _with_real_log_urls(recording: dict) -> dict:
             if isinstance(value, str) and "recorded.blob.core.windows.net" in value:
                 holder[field] = value.replace(
                     "recorded.blob.core.windows.net/actions-results/recorded/job-",
-                    "productionresultssa7.blob.core.windows.net/actions-results/"
-                    "0f6e12ec-7748-4fc2-91fa-0b6dc6861ee8/workflow-job-run-",
+                    "examplestorage.blob.core.windows.net/actions-results/"
+                    "00000000-0000-4000-8000-00000000abcd/workflow-job-run-",
                 )
     return raw
 
 
 def test_leg2_trim_replaces_private_log_storage_paths():
     raw = _with_real_log_urls(load(DISPATCH))
-    assert "productionresultssa7" in json.dumps(raw)
+    assert "examplestorage" in json.dumps(raw)
     trimmed = trim_recording(raw, jobs=_tracked_jobs(), anonymize={})
     text = json.dumps(trimmed)
-    assert "productionresultssa7" not in text and "0f6e12ec" not in text
+    assert "examplestorage" not in text and "00000000-0000-4000-8000-00000000abcd" not in text
     redirects = [e for e in trimmed["exchanges"] if e["status"] == 302]
     blobs = [e for e in trimmed["exchanges"] if "blob.core.windows.net" in e["url"]]
     assert redirects and len(blobs) == len(redirects)
@@ -1332,6 +1332,57 @@ def test_cleanup_recovers_the_leg_2_install_journal(tmp_path, monkeypatch, regis
     assert made[0] == journal_dir
     assert ("registry", "test-acme-fixture-registry", "run-2") in calls
     assert ("namespaces", "run-2") in calls
+
+
+def test_cleanup_recovers_an_unfinished_leg_2_install_before_a_finished_root_one(
+    tmp_path, monkeypatch
+):
+    # The root install finished (run-1); leg 2's was interrupted (run-2) and
+    # still holds the shared registry name. The run-1 ownership check refuses
+    # that registry, so run-2's journal must remove it first.
+    config = {
+        "fixture": load(DISPATCH)["target"],
+        "install": {
+            "priority_classes": ["acme-platform", "acme-sandbox"],
+            "registry_port": 56160,
+        },
+    }
+    base = {
+        "candidate": "a" * 40,
+        "namespace": "test-acme-fixture",
+        "registry": "test-acme-fixture-registry",
+        "context": "scratch-cluster",
+        "priority_classes": ["acme-platform", "acme-sandbox"],
+        "image_refs": [],
+    }
+    root = tmp_path / "candidate-resources.json"
+    root.write_text(json.dumps({**base, "run_id": "run-1", "cleanup_verified": True}))
+    leg_dir = tmp_path / proactive_ci_live.LEG_2_INSTALL
+    leg_dir.mkdir()
+    (leg_dir / "candidate-resources.json").write_text(json.dumps({**base, "run_id": "run-2"}))
+    calls: list = []
+    held_by = ["run-2"]
+
+    def candidate(_config, _target, _sha, _directory):
+        return _CleanupCluster(tmp_path / f"work-{len(calls)}-{id(_directory)}", calls)
+
+    def registry(_config, name, owner):
+        calls.append(("registry", owner))
+        if held_by and held_by[0] != owner:
+            raise Unverified("candidate_registry_owner_mismatch")
+        held_by.clear()
+        return {"registry_absent": True}
+
+    monkeypatch.setattr(proactive_ci_live, "_candidate", candidate)
+    monkeypatch.setattr(proactive_ci_live, "_delete_registry", registry)
+    monkeypatch.setattr(proactive_ci_live, "_delete_priorities", lambda *_a: None)
+    proactive_ci_live._clean_candidate(config, "a" * 40, tmp_path)
+    assert [c for c in calls if c[0] == "registry"] == [
+        ("registry", "run-2"),
+        ("registry", "run-1"),
+    ]
+    assert not held_by
+    assert json.loads((leg_dir / "candidate-resources.json").read_text())["cleanup_verified"]
 
 
 # --- the in-candidate drive's preconditions ------------------------------------------------

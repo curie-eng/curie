@@ -1238,9 +1238,26 @@ def _clean_candidate(config: dict[str, Any], sha: str, evidence: Path) -> None:
     root one (settings, smoke) and leg 2's own, then verify the cluster holds
     none of the owned namespaces or PriorityClasses."""
 
-    for directory in (evidence, evidence / LEG_2_INSTALL):
-        if (directory / "candidate-resources.json").exists():
+    directories = [
+        directory
+        for directory in (evidence, evidence / LEG_2_INSTALL)
+        if (directory / "candidate-resources.json").exists()
+    ]
+    # Unfinished installs first: two installs share the registry name, and a
+    # finished install's ownership check refuses the registry another run
+    # still holds until that run's own journal removes it. Every journal is
+    # tried before the first failure is raised.
+    directories.sort(
+        key=lambda d: read_object(d / "candidate-resources.json").get("cleanup_verified") is True
+    )
+    failure: Unverified | None = None
+    for directory in directories:
+        try:
             _clean_journal(config, sha, directory)
+        except Unverified as error:
+            failure = failure or error
+    if failure is not None:
+        raise failure
     candidate = _candidate(config, FixtureTarget(**config["fixture"]), sha, evidence)
     try:
         if _priority_objects(candidate, _priority_names(config)):
