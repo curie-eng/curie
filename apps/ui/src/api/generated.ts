@@ -1714,6 +1714,30 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/agents/{agent_id}/work-items/{work_item_id}/decision": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Decide Work Item
+         * @description Allow the decision's repair once, or always allow its level on the workflow.
+         *
+         *     "once" covers this work item's proposed repair only. "always" sets the
+         *     workflow's own level to the level the repair needs (offered only when that
+         *     level is known); the factory default and other workflows are untouched.
+         */
+        post: operations["decide_work_item_agents__agent_id__work_items__work_item_id__decision_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/approvals": {
         parameters: {
             query?: never;
@@ -5479,7 +5503,9 @@ export interface paths {
          *     is answered ``publication_recovery`` with no execution binding, so its
          *     runner constructs no model session. A capability that does not name its
          *     WorkItem's issue, a cancelled WorkItem, and a request that can no longer
-         *     run are 409 ``invalid_context``.
+         *     run are 409 ``invalid_context``. An implementation request whose work
+         *     item an autonomy policy governs also answers ``scope_check`` true (ADR
+         *     0299): the runner then mounts ``propose_repair_scope``.
          */
         post: operations["read_completion_contract_work_items_completion_contract_post"];
         delete?: never;
@@ -5562,6 +5588,39 @@ export interface paths {
          *     submitted text.
          */
         post: operations["post_rule_proposal_work_items_rule_proposal_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/work-items/scope": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Post Scope
+         * @description The policy stop for this execution's proposed repair scope (ADR 0299).
+         *
+         *     The body is read only after the capability is verified; any body outside
+         *     the bounds is 409 ``invalid_scope`` echoing nothing. The capability must
+         *     name its WorkItem's issue, the request must be running and its WorkItem
+         *     not cancelled, checked before and after the provider read. A work item no
+         *     autonomy policy governs is 409 ``not_governed`` and nothing else is read.
+         *     Otherwise the patch is classified at the admitted base commit (the
+         *     model's classification can only raise it), the workflow's effective
+         *     policy is resolved, and `factory_decisions.propose_scope` answers
+         *     ``proceed`` (``policy`` or ``allowed_once``) or ``decision_pending`` with
+         *     the one outstanding decision, which a repeat call returns again. A
+         *     classifier failure is 503 ``scope_unavailable`` and a policy store
+         *     failure 503 ``policy_unavailable``; neither writes anything.
+         */
+        post: operations["post_scope_work_items_scope_post"];
         delete?: never;
         options?: never;
         head?: never;
@@ -8709,26 +8768,6 @@ export interface components {
             status?: "complete";
         };
         /**
-         * CompletionContractOut
-         * @description How the execution completes: by a pull request (``implementation``), or
-         *     by publishing a retained publication candidate with no model run
-         *     (``publication_recovery``, #5429).
-         *
-         *     ``execution`` is the ADR 0278 binding of an ``implementation`` execution.
-         *     A ``publication_recovery`` answer carries none: that process runs no
-         *     model, so it waits for no requester context.
-         */
-        CompletionContractOut: {
-            /**
-             * Completion Contract
-             * @enum {string}
-             */
-            completion_contract: "implementation" | "publication_recovery";
-            execution: components["schemas"]["ExecutionBindingOut"] | null;
-            /** Rule Proposal */
-            rule_proposal: boolean;
-        };
-        /**
          * ConnectorManifests
          * @description Kubernetes objects derived from a version's ``connectors.yaml``.
          *
@@ -10062,6 +10101,147 @@ export interface components {
              */
             tenant_id: string;
         };
+        /**
+         * FactoryDecisionActorOut
+         * @description The code host account that decided: immutable id and the login it had.
+         */
+        FactoryDecisionActorOut: {
+            /** Id */
+            id: string;
+            /** Login */
+            login: string;
+        };
+        /** FactoryDecisionAuthRefusal */
+        FactoryDecisionAuthRefusal: {
+            /** Detail */
+            detail: string;
+        };
+        /**
+         * FactoryDecisionEffectiveOut
+         * @description The workflow's effective level when the offer was made, and where it came from.
+         */
+        FactoryDecisionEffectiveOut: {
+            /** Level */
+            level: number;
+            /** Name */
+            name: string;
+            /** Policy Version */
+            policy_version: number;
+            /**
+             * Source
+             * @enum {string}
+             */
+            source: "default" | "override";
+        };
+        /**
+         * FactoryDecisionIn
+         * @description One answer to the decision the console showed.
+         *
+         *     ``question_version`` and ``displayed_level`` are what the person saw; a
+         *     refreshed offer answers ``stale``. ``request_key`` names this submission:
+         *     sending it again returns the recorded result.
+         */
+        FactoryDecisionIn: {
+            /**
+             * Choice
+             * @enum {string}
+             */
+            choice: "once" | "always";
+            /**
+             * Decision Id
+             * Format: uuid
+             */
+            decision_id: string;
+            /** Displayed Level */
+            displayed_level: number | "unknown";
+            /** Question Version */
+            question_version: number;
+            /**
+             * Request Key
+             * Format: uuid
+             */
+            request_key: string;
+        };
+        /**
+         * FactoryDecisionLevelOut
+         * @description One autonomy level by name, and the decisions it permits.
+         */
+        FactoryDecisionLevelOut: {
+            /** Level */
+            level: number;
+            /** Name */
+            name: string;
+            /** Permits */
+            permits: string;
+        };
+        /**
+         * FactoryDecisionOut
+         * @description An applied answer and the decision as it now stands.
+         */
+        FactoryDecisionOut: {
+            decision: components["schemas"]["WorkItemDecisionOut"];
+            /**
+             * Result
+             * @enum {string}
+             */
+            result: "allowed_once" | "always_allowed";
+        };
+        /** FactoryDecisionOutcomeOut */
+        FactoryDecisionOutcomeOut: {
+            actor: components["schemas"]["FactoryDecisionActorOut"];
+            /**
+             * Choice
+             * @enum {string}
+             */
+            choice: "once" | "always";
+            /** Policy Version */
+            policy_version: number | null;
+            /**
+             * Resolved At
+             * Format: date-time
+             */
+            resolved_at: string;
+            /**
+             * Surface
+             * @enum {string}
+             */
+            surface: "github" | "slack" | "console";
+        };
+        /** FactoryDecisionRefusal */
+        FactoryDecisionRefusal: {
+            detail: components["schemas"]["FactoryDecisionRefusalDetail"];
+        };
+        /** FactoryDecisionRefusalDetail */
+        FactoryDecisionRefusalDetail: {
+            /**
+             * Code
+             * @enum {string}
+             */
+            code: "invalid_request" | "not_found" | "link_required" | "link_ambiguous" | "not_eligible" | "authority_unavailable" | "already_decided" | "stale" | "closed" | "choice_not_offered" | "unavailable";
+            decision?: components["schemas"]["WorkItemDecisionOut"] | null;
+            /** Message */
+            message: string;
+        };
+        /** FactoryDecisionRepositoryOut */
+        FactoryDecisionRepositoryOut: {
+            /** Host */
+            host: string;
+            /** Kind */
+            kind: string;
+            /** Path */
+            path: string;
+            /** Project Id */
+            project_id: string;
+        };
+        /**
+         * FactoryDecisionWorkflowOut
+         * @description The CI workflow whose level "always allow" sets.
+         */
+        FactoryDecisionWorkflowOut: {
+            repository: components["schemas"]["FactoryDecisionRepositoryOut"];
+            /** Workflow Id */
+            workflow_id: number;
+        };
         /** FactoryFact */
         FactoryFact: {
             code_host_credential: components["schemas"]["CredentialFact"];
@@ -10216,11 +10396,15 @@ export interface components {
         };
         /** FactorySlackSteerOut */
         FactorySlackSteerOut: {
+            /** Current Decision Reference */
+            current_decision_reference?: string | null;
+            /** Decision Reference */
+            decision_reference?: string | null;
             /**
              * Outcome
              * @enum {string}
              */
-            outcome: "admitted" | "queued" | "applied" | "source_changed" | "target_mismatch" | "guidance_queue_full" | "guidance_expired" | "invalid_text" | "not_mapped" | "receipt_mismatch" | "sender_unverified" | "code_host_identity_missing" | "code_host_identity_ambiguous" | "code_host_identity_unsupported" | "code_host_mismatch" | "repository_mismatch" | "not_authorized" | "work_item_cancelled" | "lineage_closed" | "no_pull_request" | "pull_request_not_open" | "pull_request_branch_mismatch" | "authority_changed" | "objective_too_large" | "admission_refused";
+            outcome: "admitted" | "queued" | "applied" | "source_changed" | "target_mismatch" | "guidance_queue_full" | "guidance_expired" | "invalid_text" | "not_mapped" | "receipt_mismatch" | "sender_unverified" | "code_host_identity_missing" | "code_host_identity_ambiguous" | "code_host_identity_unsupported" | "code_host_mismatch" | "repository_mismatch" | "not_authorized" | "work_item_cancelled" | "lineage_closed" | "no_pull_request" | "pull_request_not_open" | "pull_request_branch_mismatch" | "authority_changed" | "objective_too_large" | "admission_refused" | "decision_applied" | "decision_already_decided" | "decision_stale" | "decision_not_eligible" | "decision_unavailable" | "decision_not_found";
             /** Pull Request Url */
             pull_request_url?: string | null;
             /** Reason */
@@ -13889,6 +14073,84 @@ export interface components {
             schedules: components["schemas"]["AgentSchedulesOut"][];
         };
         /**
+         * ScopeDecisionOut
+         * @description The decision a person must answer before the work resumes.
+         *
+         *     ``reference`` is the displayed ``D-<8 hex>v<version>``; both reply forms
+         *     name it and ``required_level``. ``offered`` is ``once`` alone when the
+         *     required level is unknown or the scope is never admitted at any level.
+         */
+        ScopeDecisionOut: {
+            /** Effective Level */
+            effective_level: number;
+            /**
+             * Effective Source
+             * @enum {string}
+             */
+            effective_source: "default" | "override";
+            /** Offered */
+            offered: ("once" | "always")[];
+            /** Reference */
+            reference: string;
+            /** Required Level */
+            required_level: number | "unknown";
+        };
+        /**
+         * ScopeEffectiveOut
+         * @description The workflow's effective autonomy policy the stop read.
+         */
+        ScopeEffectiveOut: {
+            /** Level */
+            level: number;
+            /**
+             * Source
+             * @enum {string}
+             */
+            source: "default" | "override";
+            /** Version */
+            version: number;
+        };
+        /**
+         * ScopeOut
+         * @description ``proceed`` (with ``reason`` and ``effective``) or ``decision_pending``
+         *     (with ``decision``); the other fields are omitted.
+         */
+        ScopeOut: {
+            decision?: components["schemas"]["ScopeDecisionOut"] | null;
+            effective?: components["schemas"]["ScopeEffectiveOut"] | null;
+            /**
+             * Outcome
+             * @enum {string}
+             */
+            outcome: "proceed" | "decision_pending";
+            /** Reason */
+            reason?: ("policy" | "allowed_once") | null;
+        };
+        /**
+         * ScopedCompletionContractOut
+         * @description The completion contract answer with the policy stop flag (ADR 0299).
+         *
+         *     ``scope_check`` is true only for a request whose work item an autonomy
+         *     policy governs; the runner then mounts ``propose_repair_scope`` and must
+         *     call it with the full diff before any publication. Absent or false
+         *     otherwise, and an older runner ignores it.
+         */
+        ScopedCompletionContractOut: {
+            /**
+             * Completion Contract
+             * @enum {string}
+             */
+            completion_contract: "implementation" | "publication_recovery";
+            execution: components["schemas"]["ExecutionBindingOut"] | null;
+            /** Rule Proposal */
+            rule_proposal: boolean;
+            /**
+             * Scope Check
+             * @default false
+             */
+            scope_check?: boolean;
+        };
+        /**
          * SelectedApproverV1
          * @description One verified selected person, projected to canonical identity. @spec REQUEST-APPROVAL-4.
          */
@@ -14875,6 +15137,36 @@ export interface components {
              */
             owner?: "bundle";
         };
+        /**
+         * WorkItemDecisionOut
+         * @description A work item's outstanding decision, else its latest resolved one.
+         */
+        WorkItemDecisionOut: {
+            /** Category */
+            category: string;
+            effective: components["schemas"]["FactoryDecisionEffectiveOut"];
+            /**
+             * Id
+             * Format: uuid
+             */
+            id: string;
+            /** Offered */
+            offered: ("once" | "always")[];
+            outcome: components["schemas"]["FactoryDecisionOutcomeOut"] | null;
+            proposed: components["schemas"]["FactoryDecisionLevelOut"] | null;
+            /** Question Version */
+            question_version: number;
+            /** Reference */
+            reference: string;
+            /** Required Level */
+            required_level: number | "unknown";
+            /**
+             * State
+             * @enum {string}
+             */
+            state: "outstanding" | "allowed_once" | "always_allowed";
+            workflow: components["schemas"]["FactoryDecisionWorkflowOut"];
+        };
         /** WorkItemMaintenanceEventOut */
         WorkItemMaintenanceEventOut: {
             /** Base Ref */
@@ -14940,6 +15232,7 @@ export interface components {
              * Format: date-time
              */
             created_at: string;
+            decision?: components["schemas"]["WorkItemDecisionOut"] | null;
             /** Enrollment Generation */
             enrollment_generation?: number | null;
             /**
@@ -19579,6 +19872,89 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    decide_work_item_agents__agent_id__work_items__work_item_id__decision_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                agent_id: string;
+                work_item_id: string;
+            };
+            cookie?: {
+                "__Host-curie_console_session"?: string | null;
+            };
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["FactoryDecisionIn"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["FactoryDecisionOut"];
+                };
+            };
+            /** @description Not an active principal's live console session, or another credential sent */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["FactoryDecisionAuthRefusal"];
+                };
+            };
+            /** @description `link_required`, `link_ambiguous`, `not_eligible`, or the console session origin rejected */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["FactoryDecisionRefusal"] | components["schemas"]["FactoryDecisionAuthRefusal"];
+                };
+            };
+            /** @description `not_found` */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["FactoryDecisionRefusal"];
+                };
+            };
+            /** @description `already_decided` (with the recorded outcome), `stale` (with the refreshed decision) or `closed` */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["FactoryDecisionRefusal"];
+                };
+            };
+            /** @description `invalid_request` or `choice_not_offered` */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["FactoryDecisionRefusal"];
+                };
+            };
+            /** @description `authority_unavailable` or `unavailable` */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["FactoryDecisionRefusal"];
                 };
             };
         };
@@ -27185,7 +27561,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["CompletionContractOut"];
+                    "application/json": components["schemas"]["ScopedCompletionContractOut"];
                 };
             };
             /** @description Validation Error */
@@ -27309,6 +27685,50 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["RuleProposalOut"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    post_scope_work_items_scope_post: {
+        parameters: {
+            query?: never;
+            header?: {
+                "X-Curie-Issue-Read"?: string | null;
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": {
+                    /** Category */
+                    category: string;
+                    /** Evidence */
+                    evidence: string[];
+                    /** Patch */
+                    patch: string;
+                    /** Required Level */
+                    required_level: number | "unknown";
+                };
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ScopeOut"];
                 };
             };
             /** @description Validation Error */
