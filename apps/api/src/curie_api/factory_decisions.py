@@ -39,11 +39,11 @@ import re
 import uuid
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Final, Literal, Protocol, cast
 
 import httpx
-from sqlalchemy import Text, delete, exists, func, select, update
+from sqlalchemy import Text, delete, exists, func, or_, select, update
 from sqlalchemy import cast as sql_cast
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -86,6 +86,7 @@ from .models import (
 )
 
 __all__ = [
+    "GITHUB_RETRY_INTERVAL",
     "ApplyOutcome",
     "AuthorityUnavailable",
     "ContinuationUnavailable",
@@ -109,6 +110,7 @@ __all__ = [
     "decisions_owing_github",
     "governed_work_items",
     "has_outstanding_decision",
+    "mark_github_attempted",
     "mark_github_posted",
     "outstanding_decision_asked_by",
     "parse_reply",
@@ -124,6 +126,10 @@ __all__ = [
 OUTSTANDING: Final = "outstanding"
 ALLOWED_ONCE: Final = "allowed_once"
 ALWAYS_ALLOWED: Final = "always_allowed"
+
+GITHUB_RETRY_INTERVAL: Final = timedelta(seconds=60)
+"""How long a decision whose comment delivery deferred waits before the
+reconciler's tick tries it again."""
 
 type DecisionState = Literal["outstanding", "allowed_once", "always_allowed"]
 type Choice = Literal["once", "always"]
@@ -513,21 +519,50 @@ async def decisions_needing_github(
 
 
 async def decisions_owing_github(session: AsyncSession, *, limit: int) -> list[uuid.UUID]:
-    """Ids of the decisions whose GitHub comment is owed, oldest change first.
+    """Ids of the decisions whose GitHub comment is owed and due for an attempt.
 
     ``pending`` means owed for every reason: never posted, resolved since, or
-    refreshed since. Needs no repository, so webhook intake can ask it too.
+    refreshed since. A row whose last attempt deferred waits
+    `GITHUB_RETRY_INTERVAL` before it is due again. Never attempted rows come
+    first, then the longest waiting, so rows that keep failing cannot hold
+    the ``limit`` against the rest. Needs no repository, so webhook intake
+    can ask it too.
     """
 
+    attempted = FactoryWorkItemDecision.github_attempted_at
     return list(
         (
             await session.scalars(
                 select(FactoryWorkItemDecision.id)
-                .where(FactoryWorkItemDecision.github_comment_state == "pending")
-                .order_by(FactoryWorkItemDecision.updated_at, FactoryWorkItemDecision.id)
+                .where(
+                    FactoryWorkItemDecision.github_comment_state == "pending",
+                    or_(
+                        attempted.is_(None),
+                        attempted <= func.clock_timestamp() - GITHUB_RETRY_INTERVAL,
+                    ),
+                )
+                .order_by(
+                    attempted.asc().nulls_first(),
+                    FactoryWorkItemDecision.created_at,
+                    FactoryWorkItemDecision.id,
+                )
                 .limit(limit)
             )
         ).all()
+    )
+
+
+async def mark_github_attempted(session: AsyncSession, decision_id: uuid.UUID) -> None:
+    """Record, at the database clock, a delivery attempt that did not post.
+
+    `decisions_owing_github` skips the row until `GITHUB_RETRY_INTERVAL`
+    has passed. Runs in the caller's transaction and never commits.
+    """
+
+    await session.execute(
+        update(FactoryWorkItemDecision)
+        .where(FactoryWorkItemDecision.id == decision_id)
+        .values(github_attempted_at=func.clock_timestamp())
     )
 
 
@@ -684,7 +719,7 @@ def _covers(
     base_sha: str,
     paths: tuple[str, ...] | None,
     digest: str,
-    classification: ScopeClassification | None,
+    classification: ScopeClassification,
 ) -> bool:
     if row.state != ALLOWED_ONCE or row.base_sha != base_sha:
         return False
@@ -697,8 +732,6 @@ def _covers(
             return False
     elif digest != row.patch_sha256:
         return False
-    if classification is None:
-        return True
     if classification.category != row.category:
         return False
     required = classification.required_level
@@ -712,7 +745,7 @@ async def _covered(
     work_item_id: uuid.UUID,
     base_sha: str,
     patch: bytes,
-    classification: ScopeClassification | None,
+    classification: ScopeClassification,
 ) -> bool:
     rows = (
         await session.scalars(
@@ -739,16 +772,18 @@ async def authorized_by_decision(
     base_sha: str,
     patch: bytes,
     *,
-    classification: ScopeClassification | None = None,
+    classification: ScopeClassification,
 ) -> bool:
     """Whether an "allow once" of this work item authorizes ``patch`` at ``base_sha``.
 
     The cover rule: same base commit, every changed path among the approved
     ones (identical patch bytes when the approved patch could not be parsed
     or was approved at an unknown level; an unparseable new patch is
-    otherwise never covered), and, when the
-    caller has the classification, the same category with a required level
+    otherwise never covered), and the same category with a required level
     known and no higher than the approved one, or both unknown.
+    ``classification`` is required: paths alone never authorize, since the
+    same path can change type (a regular file replaced by a symlink
+    classifies unknown).
     """
 
     return await _covered(session, work_item_id, base_sha, patch, classification)
@@ -770,6 +805,16 @@ async def _lock_work_item(session: AsyncSession, work_item_id: uuid.UUID) -> Wor
     return await lock_work_item(session, work_item_id)
 
 
+async def _lock_request(session: AsyncSession, request_id: uuid.UUID) -> None:
+    """Lock the asking request row ``FOR UPDATE``, the row publication creation
+    locks before its decision fence. A request id with no row locks nothing:
+    no publication can name it."""
+
+    from .workitems.lifecycle import lock_request_by_id
+
+    await lock_request_by_id(session, request_id)
+
+
 async def propose_scope(
     session: AsyncSession,
     *,
@@ -789,9 +834,13 @@ async def propose_scope(
        outstanding decision, else a new outstanding one: ``DecisionPending``.
        ``on_change`` runs only when a new decision row was written.
 
-    Takes the agent row ``FOR KEY SHARE`` and the WorkItem row, in that order,
-    before deciding 2 and 3. Never commits: the caller commits, then does its
-    post-commit work with the returned view.
+    Takes the agent row ``FOR KEY SHARE``, the WorkItem row and the asking
+    request row, in that order, before deciding 2 and 3. The request lock
+    serializes the stop with publication creation, which locks the same row
+    before it checks the decision fence: a publication either sees the
+    decision this stop records or waits until the stop has committed. Never
+    commits: the caller commits, then does its post-commit work with the
+    returned view.
     """
 
     if admits(effective.level, classification):
@@ -800,6 +849,7 @@ async def propose_scope(
         raise DecisionNotFound(f"agent {item.factory}")
     if await _lock_work_item(session, item.work_item_id) is None:
         raise DecisionNotFound(f"work item {item.work_item_id}")
+    await _lock_request(session, request_id)
     if await _covered(session, item.work_item_id, base_sha, patch, classification):
         return Proceed(reason="allowed_once", effective=effective)
     existing = await _existing_for(session, item.work_item_id, request_id)
@@ -1025,10 +1075,13 @@ async def _apply(
         if fenced is not None:
             await session.rollback()
             return ApplyOutcome(result=fenced, view=None)
+    # The receipt is read before the row, each in its own statement: a
+    # receipt a concurrent apply committed is then never replayed against the
+    # row as it stood before that apply.
+    receipt = await _receipt(session, decision)
     row = await _decision_row(session, decision.question_id)
     if row is None or row.work_item_id != decision.work_item_id:
         raise DecisionNotFound(str(decision.question_id))
-    receipt = await _receipt(session, decision)
     if receipt is not None:
         return ApplyOutcome(result=_replayed(receipt, row), view=_view(row))
     if not await _lock_agent(session, row.agent_id):

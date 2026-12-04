@@ -45,6 +45,7 @@ from typing import Any, Final, Literal
 
 import httpx
 from sqlalchemy import select, text
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from . import completion_contract, factory_decisions
@@ -77,7 +78,7 @@ from .forges.errors import ForgeError, NotFound
 from .forges.github.review_polling import trailing_id
 from .forges.github.tracker import GitHubTracker
 from .forges.github.transport import parse_time
-from .forges.ports import MarkedComments
+from .forges.ports import MarkedComments, Tracker
 from .forges.registry import forges_registry
 from .forges.types import Actor, ReplyTarget, RepositoryRef, TrackerIssueRef
 from .github_app import GitHubAppError
@@ -344,12 +345,12 @@ def _owed(view: DecisionView) -> bool:
     )
 
 
-def _comments_for(
+def _tracker_for(
     settings: Settings,
     client: httpx.AsyncClient,
     work_item: WorkItem,
     tracker: GitHubTracker | None,
-) -> MarkedComments:
+) -> Tracker:
     """The poll pass's own tracker when the issue is on its repository, else the
     WorkItem's tracker under its recorded installation."""
 
@@ -360,8 +361,26 @@ def _comments_for(
         and issue.host == tracker.host
         and issue.scope_id == str(tracker.repository_id)
     ):
-        return tracker.marked_comments
-    return completion_contract.work_item_tracker(settings, client, work_item).marked_comments
+        return tracker
+    return completion_contract.work_item_tracker(settings, client, work_item)
+
+
+async def _deferred(
+    sessionmaker: async_sessionmaker[AsyncSession], decision_id: uuid.UUID
+) -> Delivery:
+    """Record the deferred attempt in a short transaction of its own, so the
+    reconciler's tick retries the row only after the retry interval."""
+
+    try:
+        async with sessionmaker.begin() as session:
+            await factory_decisions.mark_github_attempted(session, decision_id)
+    except (SQLAlchemyError, OSError) as exc:
+        logger.info(
+            "factory decision attempt not recorded decision=%s reason=%s",
+            decision_id,
+            type(exc).__name__,
+        )
+    return "deferred"
 
 
 async def publish_decision(
@@ -378,8 +397,10 @@ async def publish_decision(
     ``busy``: another sender holds this decision, or it was answered or
     refreshed while the comment was written, so it stays owed and a later
     pass retries;
-    ``deferred``: the tracker failed, the decision stays owed; ``gone``: no such
-    decision or WorkItem. Never raises for a provider failure.
+    ``deferred``: the tracker failed, or the stored repository path no longer
+    names the bound repository, so nothing was posted, the decision stays
+    owed and the attempt is recorded; ``gone``: no such decision or WorkItem.
+    Never raises for a provider failure.
     """
 
     async with sessionmaker() as session:
@@ -398,8 +419,16 @@ async def publish_decision(
             if view.github_comment_state == "posted" and view.github_body_sha256 == digest:
                 await session.rollback()
                 return "current"
-            comments = _comments_for(settings, client, work_item, tracker)
-            result = await comments.upsert_marked(
+            target = _tracker_for(settings, client, work_item, tracker)
+            # A renamed repository's reused name must not receive the comment.
+            if isinstance(target, GitHubTracker) and not await target.repository_is_bound():
+                await session.rollback()
+                logger.info(
+                    "factory decision comment deferred decision=%s reason=repository_not_bound",
+                    decision_id,
+                )
+                return await _deferred(sessionmaker, decision_id)
+            result = await target.marked_comments.upsert_marked(
                 ReplyTarget.on_issue(work_item.tracker_issue), decision_marker(view.id), body
             )
             marked = await factory_decisions.mark_github_posted(
@@ -420,7 +449,7 @@ async def publish_decision(
                 decision_id,
                 type(exc).__name__,
             )
-            return "deferred"
+            return await _deferred(sessionmaker, decision_id)
         except BaseException:
             await session.rollback()
             raise

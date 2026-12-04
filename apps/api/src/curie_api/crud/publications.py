@@ -13,6 +13,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from curie_api.schemas.channels import BUILTIN_CLUSTER_MESSAGE_ADAPTER
 from curie_api.schemas.publications import PublicationCreate
 
+from .. import factory_decisions
 from ..config import get_settings
 from ..factory_conflict_authority import (
     ConflictAuthorityMismatch,
@@ -353,6 +354,23 @@ async def _refuse_fenced_work_item(
     return active
 
 
+async def _decision_outstanding(session: AsyncSession, request: ExecutionRequest) -> bool:
+    """Whether a work-item decision (ADR 0299) fences ``request``'s publication.
+
+    ``request`` is the one `_refuse_fenced_work_item` resolved and locked, so
+    a resumed approval that names no request is fenced like one that does.
+    The request that asked a decision never publishes, whatever its answer:
+    the answer's continuation request does. Any request of a WorkItem whose
+    decision is still outstanding waits for that answer too. The policy stop
+    locks the asking request row before it records a decision, so a stop
+    either committed before this read or waits until this transaction ends.
+    """
+
+    if await factory_decisions.request_asked_decision(session, request.id):
+        return True
+    return await factory_decisions.has_outstanding_decision(session, request.work_item_id)
+
+
 async def adoptable_revision_ids(
     session: AsyncSession, request: ExecutionRequest | None, lineage_id: uuid.UUID
 ) -> list[uuid.UUID]:
@@ -481,6 +499,11 @@ async def create_publication(
         request_id=data.work_item_request_id,
         runtime_epoch=data.work_item_runtime_epoch,
     )
+    if owned_request is not None and await _decision_outstanding(session, owned_request):
+        raise PublicationLineageConflict(
+            "publication.decision_outstanding",
+            "A factory decision fences this request, so only its continuation may publish.",
+        )
     lineage = await select_thread_publication_lineage(
         session,
         agent_id=deployment.agent_id,

@@ -8613,6 +8613,56 @@ def test_factory_publication_is_fenced_by_a_work_item_decision(
         assert created.status_code == 201, created.text
 
 
+@pytest.mark.parametrize(
+    ("asked_by", "state", "refused"),
+    [
+        ("self", "outstanding", True),
+        ("self", "allowed_once", True),
+        ("earlier", "outstanding", True),
+        ("earlier", "allowed_once", False),
+        (None, None, False),
+    ],
+)
+def test_a_resumed_factory_approval_is_fenced_by_its_active_requests_decision(
+    _factory_publication_case: tuple[TestClient, uuid.UUID, dict[str, Any]],
+    asked_by: str | None,
+    state: str | None,
+    refused: bool,
+) -> None:
+    """A resumed approval turn names no request: the publication adopts the
+    conversation's running request, and the decision fence holds for that
+    request exactly as for one the caller named (ADR 0299)."""
+
+    client, request_id, payload = _factory_publication_case
+    recorded = _record_factory_verification(client, request_id, outcome="passed")
+    assert recorded.status_code == 201, recorded.text
+    if asked_by is not None and state is not None:
+        _record_work_item_decision(request_id, asked_by=asked_by, state=state)
+    resumed = {
+        key: value
+        for key, value in payload.items()
+        if key not in ("work_item_request_id", "work_item_runtime_epoch")
+    }
+
+    created = _post_factory_publication(client, resumed)
+
+    if refused:
+        assert created.status_code == 409, created.text
+        assert created.json()["detail"]["code"] == "publication.decision_outstanding"
+        approvals = _factory_rows(
+            "SELECT id FROM curie.approvals WHERE dedupe_key = :key",
+            {"key": payload["dedupe_key"]},
+        )
+        assert approvals == []
+    else:
+        assert created.status_code == 201, created.text
+        (publication,) = _factory_rows(
+            "SELECT execution_request_id FROM curie.publications WHERE id = :id",
+            {"id": created.json()["id"]},
+        )
+        assert publication["execution_request_id"] == request_id
+
+
 def assert_single_ask_line(body: str, before: str, mention: str = "curie") -> list[str]:
     """The body has exactly one ask line, the current text, one blank line after ``before``.
 

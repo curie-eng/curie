@@ -844,6 +844,22 @@ def _tick(stack: Stack) -> int:
     return stack.site.call(deliver)
 
 
+def _waits_out_the_retry_interval(stack: Stack, view: fd.DecisionView) -> None:
+    """The deferred attempt was just recorded: the tick leaves the row alone
+    inside the retry interval, then it is moved back past the interval."""
+
+    assert _decision(view)["github_attempted_at"] is not None
+    writes = len(stack.hub.writes)
+    assert _tick(stack) == 0
+    assert len(stack.hub.writes) == writes
+    tr._exec(
+        "UPDATE curie.factory_work_item_decisions "
+        "SET github_attempted_at = github_attempted_at - make_interval(secs => :back) "
+        "WHERE id = :id",
+        {"id": view.id, "back": fd.GITHUB_RETRY_INTERVAL.total_seconds() + 1},
+    )
+
+
 def test_a_decision_comment_github_refused_at_the_stop_is_posted_by_the_webhook_mode_tick(
     stack: Stack,
 ) -> None:
@@ -853,6 +869,7 @@ def test_a_decision_comment_github_refused_at_the_stop_is_posted_by_the_webhook_
     assert _decision_comments(stack.site, case.job, case.view) == []
     assert _decision(case.view)["github_comment_state"] == "pending"
 
+    _waits_out_the_retry_interval(stack, case.view)
     assert _tick(stack) == 1
 
     (comment,) = _decision_comments(stack.site, case.job, case.view)
@@ -878,6 +895,7 @@ def test_a_resolution_whose_comment_edit_github_refused_is_refreshed_by_the_webh
     assert comment["body"] == outstanding["body"]
     assert "is resolved: allowed once" not in comment["body"]
 
+    _waits_out_the_retry_interval(stack, case.view)
     assert _tick(stack) == 1
 
     (comment,) = _decision_comments(stack.site, case.job, case.view)
