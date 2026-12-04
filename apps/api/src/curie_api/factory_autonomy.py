@@ -171,7 +171,8 @@ class Decision:
     question_id: UUID
     question_version: int
     choice: Literal["once", "always"]
-    displayed_level: AutonomyLevel
+    # The required level the person saw; unknown scope offers only "once".
+    displayed_level: AutonomyLevel | Literal["unknown"]
     actor: Actor
     receipt: DecisionReceipt
 
