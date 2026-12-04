@@ -1230,6 +1230,115 @@ def _patch_snapshot_backoff(monkeypatch: pytest.MonkeyPatch) -> list[float]:
     return delays
 
 
+@pytest.mark.parametrize(
+    "body", [None, "Fixes the widget conversion."], ids=["omitted-body", "provided-body"]
+)
+def test_snapshot_with_optional_body_reaches_publication_approval(
+    make_harness, tmp_path: Path, body: str | None
+) -> None:
+    from claude_agent_sdk import AssistantMessage, ToolUseBlock
+    from curie_runner import RunTracer, SideEffectClassifier, create_app, workspace_snapshot
+    from curie_runner.approval import ApprovalGate
+    from curie_runner.fake import FakeModelSession
+    from curie_runner.memory_rules_context import MemoryRulesContextGate
+    from curie_runner.requester_context import ExecutionBinding, RequesterContextGate
+    from curie_runner.session import SessionRunner
+
+    from apps.worker.tests.test_publication_snapshot_trusted_base import _archive, _git, _prepared
+
+    repo, base_sha = _prepared(tmp_path)
+    _git(repo, "remote", "set-url", "origin", f"https://github.com/{WORK_ITEM_REPO}.git")
+    archive = _archive(repo, base_sha)
+    (repo / "src/app.py").write_text("x = 2\n")
+    title = "Fix widget conversion"
+    proposal = {"title": title}
+    if body is not None:
+        proposal["body"] = body
+
+    class PublicationWorkspace(_Workspace):
+        def __init__(self, substrate: object) -> None:
+            super().__init__(substrate)
+            self.preparer = SimpleNamespace(
+                limits=SimpleNamespace(max_archive_bytes=len(archive) + 1)
+            )
+
+        def current(self, _thread_key: str) -> object:
+            return SimpleNamespace(repo_full_name=WORK_ITEM_REPO, base_sha=base_sha)
+
+        def stream_current_base(self, _thread_key: str) -> list[bytes]:
+            return [archive]
+
+    async def exercise() -> None:
+        request_id = uuid.uuid4()
+        items = _WorkItems()
+        context = await items.requester_context(request_id, runtime_epoch=1)
+        execution = ExecutionBinding(
+            tenant_id=context["tenant_id"],
+            work_item_id=context["work_item_id"],
+            execution_request_id=context["execution_request_id"],
+            execution_fence=context["execution_fence"],
+        )
+        requester_context = RequesterContextGate()
+        requester_context.bind(execution)
+        memory_rules_context = MemoryRulesContextGate()
+        memory_rules_context.bind(execution)
+
+        gate = ApprovalGate(required=frozenset({PUBLISH_TOOL}))
+        model = FakeModelSession(
+            lambda: [
+                AssistantMessage(
+                    model="fake-model",
+                    content=[ToolUseBlock(id="publish", name=PUBLISH_TOOL, input=proposal)],
+                ),
+            ],
+            approval_gate=gate,
+        )
+        runner = SessionRunner(
+            max_usd_per_day=None,
+            held_secrets=frozenset(),
+            session_factory=lambda: model,
+            ceiling=0,
+            tracer=RunTracer(None),
+            classifier=SideEffectClassifier(),
+            trace_name="publication-snapshot",
+            approval_gate=gate,
+        )
+        binding = _Binding()
+        app = create_app(
+            runner,
+            token=binding.boot_env(None, "publication")["CURIE_RUNNER_TOKEN"],
+            requester_context=requester_context,
+            memory_rules_context=memory_rules_context,
+            snapshotter=workspace_snapshot.workspace_snapshotter(
+                repo,
+                trusted_origin="https://github.com",
+                repository_path=WORK_ITEM_REPO,
+                proposal=lambda: (gate.publication_title, gate.publication_body),
+            ),
+        )
+        publications = _PublicationApi()
+        async with make_harness(
+            binding=binding,
+            workspace_factory=PublicationWorkspace,
+            publication_creator=publications,
+            work_items=items,
+            runner_app=app,
+            workspace_scratch_root=str(tmp_path),
+        ) as h:
+            event = _turn(f"work-item-{request_id}-execute-1", ISSUE_PROMPT)
+            await h.kernel.process_event(event)
+
+            assert items.finishes == []
+            [request] = publications.creates
+            payload = request.to_json()  # type: ignore[attr-defined]
+            assert payload["title"] == title
+            assert payload["body"] == (body or "")
+            assert payload["changed_paths"] == ["src/app.py"]
+            assert items.calls.count("hold_for_approval") == 1
+
+    asyncio.run(exercise())
+
+
 def test_snapshot_read_retries_then_creates_exactly_one_publication_approval(
     make_harness, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
