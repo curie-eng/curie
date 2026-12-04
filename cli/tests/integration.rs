@@ -114,6 +114,7 @@ mod example_builtin_coding_tools;
 mod example_dark_factory_render;
 mod example_sre_bot_install;
 mod exit_codes;
+mod factory_autonomy_verb;
 mod factory_github_app;
 mod factory_preparation_install;
 mod factory_progress_verb;

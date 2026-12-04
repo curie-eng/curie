@@ -43,11 +43,11 @@ use curie::api::{
 use curie::channel_token::ChannelTokenOutput;
 use curie::commands::{
     AccessPolicyOutput, ActionsOutput, ApprovalsOutput, BudgetOutput, CallersOutput,
-    ChannelsOutput, CodingInstructionsOutput, DeleteOutput, DirectoryOutput, FactoryProgressOutput,
-    HookFireOutput, HookOutput, KillOutput, MemoryChannel, MemoryOutput, MemoryRulesOutput,
-    OverridesOutput, PublicationPolicyOutput, ResetThreadOutput, ResumeOutput, SchedulesOutput,
-    SkillApprovalsOutput, SubscriptionOutput, SubscriptionVerb, VersionsOutput, WakeKeyOutput,
-    WorkItemsOutput,
+    ChannelsOutput, CodingInstructionsOutput, DeleteOutput, DirectoryOutput, FactoryAutonomyOutput,
+    FactoryProgressOutput, HookFireOutput, HookOutput, KillOutput, MemoryChannel, MemoryOutput,
+    MemoryRulesOutput, OverridesOutput, PublicationPolicyOutput, ResetThreadOutput, ResumeOutput,
+    SchedulesOutput, SkillApprovalsOutput, SubscriptionOutput, SubscriptionVerb, VersionsOutput,
+    WakeKeyOutput, WorkItemsOutput,
 };
 use curie::comms::CommsOutput;
 use curie::factory_intake::FactoryIntakeOutput;
@@ -187,6 +187,45 @@ macro_rules! samples {
     ($( $variant:literal => $ctor:expr ),* $(,)?) => {
         vec![ $( ($variant, $ctor.to_json()) ),* ]
     };
+}
+
+fn autonomy_context() -> curie::commands::AutonomyContext {
+    curie::commands::AutonomyContext {
+        tier: "cluster",
+        agent_id: "agent-1".to_string(),
+        policy: curie::commands::AutonomyPolicy::from_value(&serde_json::json!({
+            "version": 2,
+            "default": {
+                "level": 2,
+                "updated_by": {"id": "platform-key", "login": "platform key"},
+                "updated_at": "2026-12-01T00:00:00Z",
+            },
+            "workflows": [{
+                "repository": {"kind": "github", "host": "github.com", "project_id": "1", "path": "acme/app"},
+                "workflow_id": 7,
+                "override": "inherit",
+                "effective": {"level": 2, "source": "default"},
+                "enrolled_at": "2026-12-01T00:00:00Z",
+                "updated_by": {"id": "platform-key", "login": "platform key"},
+                "updated_at": "2026-12-01T00:00:00Z",
+            }],
+            "levels": [{"level": 2, "name": "Guided", "description": "Decide details."}],
+            "always_ask": "Architectural and unknown scope always ask.",
+        }))
+        .expect("a valid readback"),
+    }
+}
+
+fn autonomy_override() -> curie::commands::FactoryAutonomyChange {
+    curie::commands::FactoryAutonomyChange::Override {
+        repository: curie::commands::AutonomyRepositoryIdentity {
+            kind: "github".to_string(),
+            host: "github.com".to_string(),
+            project_id: "1".to_string(),
+        },
+        workflow_id: 7,
+        value: curie::commands::AutonomyOverride::Level(4),
+    }
 }
 
 fn plan() -> DryRunPlan {
@@ -476,6 +515,34 @@ fn registry() -> BTreeMap<&'static str, Vec<VariantJson>> {
                 publication_draft: false,
                 publication_branch_prefix: None,
                 changed: false,
+            },
+        ],
+    );
+    m.insert(
+        "FactoryAutonomyOutput",
+        samples![
+            "Read" => FactoryAutonomyOutput::Read(autonomy_context()),
+            "DryRun" => FactoryAutonomyOutput::DryRun {
+                context: autonomy_context(),
+                change: curie::commands::FactoryAutonomyChange::Default { level: 3 },
+                request: curie::commands::factory_autonomy_request(
+                    "agent-1",
+                    &curie::commands::FactoryAutonomyChange::Default { level: 3 },
+                    2,
+                ),
+            },
+            "Written" => FactoryAutonomyOutput::Written {
+                context: autonomy_context(),
+                change: autonomy_override(),
+                request: curie::commands::factory_autonomy_request("agent-1", &autonomy_override(), 2)
+                    .expect("a write"),
+                changed: true,
+            },
+            "Conflict" => FactoryAutonomyOutput::Conflict {
+                context: autonomy_context(),
+                change: autonomy_override(),
+                request: curie::commands::factory_autonomy_request("agent-1", &autonomy_override(), 1)
+                    .expect("a write"),
             },
         ],
     );

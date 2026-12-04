@@ -1,7 +1,7 @@
 ---
 seam: CLI output (agent-facing `--json`)
 kind: CLEAN
-impls: 88 outputs behind one trait
+impls: 89 outputs behind one trait
 grade: not separately graded
 epics:
   - "#456"
@@ -13,7 +13,7 @@ order: 18
 > Part of the Curie swappable-seam catalog — see the [seam index](../../interfaces.md).
 
 <!-- BEGIN GENERATED: header (curie dev docs-lint) -->
-> **Kind:** CLEAN &nbsp;·&nbsp; **Implementations today:** 88 outputs behind one trait &nbsp;·&nbsp; **Swap-readiness grade:** not separately graded
+> **Kind:** CLEAN &nbsp;·&nbsp; **Implementations today:** 89 outputs behind one trait &nbsp;·&nbsp; **Swap-readiness grade:** not separately graded
 <!-- END GENERATED: header -->
 
 **Kind legend:** CLEAN = a real `Protocol`/typed port class · SOFT = swap via env/URL/prefix/wire, no code interface · NONE = not built yet.
@@ -56,7 +56,13 @@ This is the catalog's first **Rust** seam. It is listed here because the agent-f
   centrally by `main` and classified by `cli/src/exit.rs` into four stable exit codes
   agents branch on: `0` Success, `1` Failure, `2` Usage (deterministic input error;
   same argv fails identically), `3` Transient (retryable; dependency unreachable or
-  timed out). `CliOutput` covers only exit-0 stdout.
+  timed out). `CliOutput` covers only exit-0 stdout, with one documented
+  exception: `FactoryAutonomyOutput` (`cli/src/commands/factory_autonomy.rs`,
+  the `local`/`cluster factory-autonomy` verb) emits its `conflict` branch
+  through `Ui::emit` for a stale write (`409 policy_version_conflict`) and then
+  exits `5` (the Conflict class), so an agent can tell "reread and retry"
+  from a plain failure. That object names the current version and
+  value and the command to retry (`cli/schema/factory-autonomy.schema.json`).
 - **Human and JSON render the same value.** Both methods read the same owned data,
   so the two paths cannot disagree about content — only about form. `VersionsOutput`
   (`cli/src/commands/agent_actions.rs`) documents this obligation explicitly: it holds versions
@@ -66,7 +72,7 @@ This is the catalog's first **Rust** seam. It is listed here because the agent-f
 
 ## Implementations today
 
-88 `CliOutput` implementations, all in the CLI crate, grouped by owning module:
+89 `CliOutput` implementations, all in the CLI crate, grouped by owning module:
 
 `CodingInstructionsOutput` in `cli/src/commands/coding_instructions.rs` reports the owner
 profile and whether this deployment applies it to factory runs, or a dry-run plan.
@@ -90,7 +96,7 @@ protected-process migration as one JSON object or a human confirmation.
   `EvalOutput`, `DeployOutput`, `AllTargetsDeployOutput`, `KillOutput`, `ResumeOutput`,
   `BudgetOutput`, `ResetThreadOutput`,
   `DeleteOutput`, `VersionsOutput`, `MemoryOutput`, `MemoryGuidanceOutput`, `HookOutput`, `ApprovalsOutput`, `RequesterIdentityOutput`,
-  `SkillApprovalsOutput`, `OverridesOutput`, `PublicationPolicyOutput`, `FactoryProgressOutput`, `WorkItemsOutput`, `WorkItemRetryOutput`,
+  `SkillApprovalsOutput`, `OverridesOutput`, `PublicationPolicyOutput`, `FactoryAutonomyOutput`, `FactoryProgressOutput`, `WorkItemsOutput`, `WorkItemRetryOutput`,
   `SchedulesOutput`, `HookFireOutput`, `WakeKeyOutput` (the `local`/`cluster hook wake-key` read or rotation: the read carries the secret and generation, the rotation carries the generation only), `ChannelsOutput`, `CallersOutput`, `AccessPolicyOutput`,
   `DirectoryOutput` (a directory administration plan or tenant/resource API receipt),
   `ActionsOutput` (the `local`/`cluster actions` verbs and the action executor receipt),
@@ -160,7 +166,7 @@ That set is not hand-maintained prose: `cli/schema/index.json` carries one
   result. This syntactic inventory does not prove that every verb returns a
   `CliOutput` or honors the one-object JSON contract.
 2. **Committed JSON Schemas with a drift gate (since #841).** Each `to_json` is no
-  longer schema-free: there are 88 committed schemas under `cli/schema/` with an
+  longer schema-free: there are 89 committed schemas under `cli/schema/` with an
   index (`cli/schema/index.json`), a `syn`-based inventory gate over every `impl
   CliOutput`, and per-family output validation — result families are validated
   against real `to_json()` output across 88 tests in `cli/tests/json_contract.rs`.

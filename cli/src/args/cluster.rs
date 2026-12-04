@@ -107,6 +107,114 @@ pub(crate) struct SubscriptionSession {
     pub(crate) dry_run: bool,
 }
 
+/// The flags of `<tier> factory-autonomy`, shared by both tiers.
+///
+/// Exactly one change per invocation: `--default`, `--override` or
+/// `--enroll`, or none to read. The workflow and repository flags name the
+/// workflow `--override` changes or `--enroll` enrolls, and are refused on
+/// their own.
+#[derive(Args, Debug, Clone)]
+#[group(skip)]
+pub(crate) struct FactoryAutonomyArgs {
+    /// Factory agent id. A name is also accepted and resolved through the
+    /// agent list.
+    #[arg(long, value_name = "AGENT")]
+    pub(crate) agent: String,
+    /// Set the factory default level: off, supervised, guided, trusted,
+    /// autonomous, or 0 to 4.
+    #[arg(
+        long = "default",
+        value_name = "LEVEL",
+        value_parser = commands::parse_autonomy_level,
+        groups = ["factory_autonomy_change", "factory_autonomy_versioned"]
+    )]
+    pub(crate) default_level: Option<u8>,
+    /// Set one enrolled workflow's override: inherit (follow the factory
+    /// default), off, supervised, guided, trusted, autonomous, or 0 to 4.
+    /// Needs --workflow-id and the repository identity flags.
+    #[arg(
+        long = "override",
+        value_name = "LEVEL",
+        value_parser = commands::parse_autonomy_override,
+        groups = [
+            "factory_autonomy_change",
+            "factory_autonomy_versioned",
+            "factory_autonomy_workflow",
+        ],
+        requires_all = ["workflow_id", "repository_kind", "repository_host", "repository_id"]
+    )]
+    pub(crate) override_level: Option<commands::AutonomyOverride>,
+    /// Enroll the factory's one pilot CI workflow; it starts at the pilot
+    /// override. Needs --workflow-id, the repository identity flags and
+    /// --repository-path.
+    #[arg(
+        long,
+        groups = ["factory_autonomy_change", "factory_autonomy_workflow"],
+        requires_all = [
+            "workflow_id",
+            "repository_kind",
+            "repository_host",
+            "repository_id",
+            "repository_path",
+        ]
+    )]
+    pub(crate) enroll: bool,
+    /// The CI workflow's numeric id.
+    #[arg(
+        long,
+        value_name = "N",
+        value_parser = clap::value_parser!(i64).range(1..),
+        requires = "factory_autonomy_workflow"
+    )]
+    pub(crate) workflow_id: Option<i64>,
+    /// Repository forge kind, as the forges config names it (e.g. github).
+    #[arg(long, value_name = "KIND", requires = "factory_autonomy_workflow")]
+    pub(crate) repository_kind: Option<String>,
+    /// Repository forge host (e.g. github.com).
+    #[arg(long, value_name = "HOST", requires = "factory_autonomy_workflow")]
+    pub(crate) repository_host: Option<String>,
+    /// Repository project id on the forge: its immutable identity.
+    #[arg(
+        long,
+        value_name = "PROJECT_ID",
+        requires = "factory_autonomy_workflow"
+    )]
+    pub(crate) repository_id: Option<String>,
+    /// Repository path for display, OWNER/NAME (--enroll only; never identity).
+    #[arg(long, value_name = "OWNER/NAME", requires = "enroll")]
+    pub(crate) repository_path: Option<String>,
+    /// The policy version this change is based on. Omit to read the policy
+    /// first and send the version read; the API refuses either when the
+    /// policy has moved since.
+    #[arg(
+        long,
+        value_name = "N",
+        value_parser = clap::value_parser!(i64).range(0..=2_147_483_647),
+        requires = "factory_autonomy_versioned"
+    )]
+    pub(crate) expected_version: Option<i64>,
+}
+
+impl FactoryAutonomyArgs {
+    /// Split into the agent and the change flags the handler resolves.
+    pub(crate) fn into_parts(self) -> (String, commands::FactoryAutonomyFlags) {
+        (
+            self.agent,
+            commands::FactoryAutonomyFlags {
+                default_level: self.default_level,
+                override_level: self.override_level,
+                enroll: self.enroll,
+                workflow_id: self.workflow_id,
+                repository_kind: self.repository_kind,
+                repository_host: self.repository_host,
+                repository_id: self.repository_id,
+                repository_path: self.repository_path,
+                expected_version: self.expected_version,
+            },
+        )
+    }
+}
+
 /// The learned rule flags of `cluster memory`. `--rules` lists; `--accept`,
 /// `--reject` and `--remove` act as the signed-in person, so they read a
 /// private session file and never the platform key.
@@ -1296,6 +1404,25 @@ pub(crate) enum ClusterAction {
         #[command(flatten)]
         conn: ClusterConn,
         /// Print what would be done and exit without making a request.
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// Read or change one factory's autonomy policy
+    /// (`/agents/{id}/factory-autonomy`, ADR 0299).
+    ///
+    /// With no change flag this reads: the factory default, each enrolled CI
+    /// workflow with its effective level and whether it is inherited or an
+    /// explicit override, who changed each and when, and what every level
+    /// means. Each write is a compare-and-set on the policy version; a stale
+    /// write changes nothing, prints the current version and value and the
+    /// command to retry, and exits 5. `--dry-run` reads the policy and prints
+    /// the request it would send without writing.
+    FactoryAutonomy {
+        #[command(flatten)]
+        change: FactoryAutonomyArgs,
+        #[command(flatten)]
+        conn: ClusterConn,
+        /// Read the policy and print the request without writing.
         #[arg(long)]
         dry_run: bool,
     },

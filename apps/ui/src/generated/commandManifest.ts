@@ -3745,6 +3745,129 @@ export const commandManifest = {
           "name": "factory-progress"
         },
         {
+          "about": "Read or change one factory's autonomy policy (`/agents/{id}/factory-autonomy`, ADR 0299)",
+          "args": [
+            {
+              "global": false,
+              "help": "Factory agent id. A name is also accepted and resolved through the agent list",
+              "id": "agent",
+              "long": "agent",
+              "positional": false,
+              "required": true
+            },
+            {
+              "global": false,
+              "help": "Set the factory default level: off, supervised, guided, trusted, autonomous, or 0 to 4",
+              "id": "default_level",
+              "long": "default",
+              "positional": false,
+              "required": false
+            },
+            {
+              "global": false,
+              "help": "Set one enrolled workflow's override: inherit (follow the factory default), off, supervised, guided, trusted, autonomous, or 0 to 4. Needs --workflow-id and the repository identity flags",
+              "id": "override_level",
+              "long": "override",
+              "positional": false,
+              "required": false
+            },
+            {
+              "global": false,
+              "help": "Enroll the factory's one pilot CI workflow; it starts at the pilot override. Needs --workflow-id, the repository identity flags and --repository-path",
+              "id": "enroll",
+              "long": "enroll",
+              "positional": false,
+              "possible_values": [
+                "true",
+                "false"
+              ],
+              "required": false
+            },
+            {
+              "global": false,
+              "help": "The CI workflow's numeric id",
+              "id": "workflow_id",
+              "long": "workflow-id",
+              "positional": false,
+              "required": false
+            },
+            {
+              "global": false,
+              "help": "Repository forge kind, as the forges config names it (e.g. github)",
+              "id": "repository_kind",
+              "long": "repository-kind",
+              "positional": false,
+              "required": false
+            },
+            {
+              "global": false,
+              "help": "Repository forge host (e.g. github.com)",
+              "id": "repository_host",
+              "long": "repository-host",
+              "positional": false,
+              "required": false
+            },
+            {
+              "global": false,
+              "help": "Repository project id on the forge: its immutable identity",
+              "id": "repository_id",
+              "long": "repository-id",
+              "positional": false,
+              "required": false
+            },
+            {
+              "global": false,
+              "help": "Repository path for display, OWNER/NAME (--enroll only; never identity)",
+              "id": "repository_path",
+              "long": "repository-path",
+              "positional": false,
+              "required": false
+            },
+            {
+              "global": false,
+              "help": "The policy version this change is based on. Omit to read the policy first and send the version read; the API refuses either when the policy has moved since",
+              "id": "expected_version",
+              "long": "expected-version",
+              "positional": false,
+              "required": false
+            },
+            {
+              "default_values": [
+                "http://localhost:28000"
+              ],
+              "env": "CURIE_API_URL",
+              "global": false,
+              "id": "api_url",
+              "long": "api-url",
+              "positional": false,
+              "required": false
+            },
+            {
+              "env": "CURIE_API_KEY",
+              "global": false,
+              "id": "api_key",
+              "long": "api-key",
+              "positional": false,
+              "required": false
+            },
+            {
+              "global": false,
+              "help": "Read the policy and print the request without writing",
+              "id": "dry_run",
+              "long": "dry-run",
+              "positional": false,
+              "possible_values": [
+                "true",
+                "false"
+              ],
+              "required": false
+            }
+          ],
+          "hidden": false,
+          "long_about": "Read or change one factory's autonomy policy (`/agents/{id}/factory-autonomy`, ADR 0299).\n\nWith no change flag this reads: the factory default, each enrolled CI workflow with its effective level and whether it is inherited or an explicit override, who changed each and when, and what every level means. Each write is a compare-and-set on the policy version; a stale write changes nothing, prints the current version and value and the command to retry, and exits 5. `--dry-run` reads the policy and prints the request it would send without writing.",
+          "name": "factory-autonomy"
+        },
+        {
           "about": "List, add, or remove an agent's surfaces (`/agents/{id}/channels`)",
           "args": [
             {
@@ -7608,6 +7731,151 @@ export const commandManifest = {
           "hidden": false,
           "long_about": "Read or set the Slack channel one agent's factory runs post progress to (`PATCH /agents/{id}`, `factory_slack_channel`).\n\nThis is its own verb, not a flag on `curie cluster factory`: that command configures release-wide Helm intake, has no API connection and no agent argument, so a per-agent setting there would be ambiguous.\n\nWith no destination flag this inspects. The agent must already hold exactly one Slack binding with an identity for the channel; add it first with `curie cluster surfaces <agent> --add slack=<CHANNEL_ID>` (when another agent already holds the default Slack identity on that channel, add it under a free declared identity with `--adapter <identity>`), or, when the channel is bound under several identities, remove the extra with `curie cluster surfaces <agent> --remove slack=<CHANNEL_ID> --adapter <identity>`. Binding it is a separate decision because it also makes the agent answer there.\n\n`--no-slack-channel` clears the configured progress channel: the progress lane stops rooting runs there and stops replying and editing cards in the threads it already rooted. A thread that a Slack kickoff started keeps its own progress either way.",
           "name": "factory-progress"
+        },
+        {
+          "about": "Read or change one factory's autonomy policy (`/agents/{id}/factory-autonomy`, ADR 0299)",
+          "args": [
+            {
+              "global": false,
+              "help": "Factory agent id. A name is also accepted and resolved through the agent list",
+              "id": "agent",
+              "long": "agent",
+              "positional": false,
+              "required": true
+            },
+            {
+              "global": false,
+              "help": "Set the factory default level: off, supervised, guided, trusted, autonomous, or 0 to 4",
+              "id": "default_level",
+              "long": "default",
+              "positional": false,
+              "required": false
+            },
+            {
+              "global": false,
+              "help": "Set one enrolled workflow's override: inherit (follow the factory default), off, supervised, guided, trusted, autonomous, or 0 to 4. Needs --workflow-id and the repository identity flags",
+              "id": "override_level",
+              "long": "override",
+              "positional": false,
+              "required": false
+            },
+            {
+              "global": false,
+              "help": "Enroll the factory's one pilot CI workflow; it starts at the pilot override. Needs --workflow-id, the repository identity flags and --repository-path",
+              "id": "enroll",
+              "long": "enroll",
+              "positional": false,
+              "possible_values": [
+                "true",
+                "false"
+              ],
+              "required": false
+            },
+            {
+              "global": false,
+              "help": "The CI workflow's numeric id",
+              "id": "workflow_id",
+              "long": "workflow-id",
+              "positional": false,
+              "required": false
+            },
+            {
+              "global": false,
+              "help": "Repository forge kind, as the forges config names it (e.g. github)",
+              "id": "repository_kind",
+              "long": "repository-kind",
+              "positional": false,
+              "required": false
+            },
+            {
+              "global": false,
+              "help": "Repository forge host (e.g. github.com)",
+              "id": "repository_host",
+              "long": "repository-host",
+              "positional": false,
+              "required": false
+            },
+            {
+              "global": false,
+              "help": "Repository project id on the forge: its immutable identity",
+              "id": "repository_id",
+              "long": "repository-id",
+              "positional": false,
+              "required": false
+            },
+            {
+              "global": false,
+              "help": "Repository path for display, OWNER/NAME (--enroll only; never identity)",
+              "id": "repository_path",
+              "long": "repository-path",
+              "positional": false,
+              "required": false
+            },
+            {
+              "global": false,
+              "help": "The policy version this change is based on. Omit to read the policy first and send the version read; the API refuses either when the policy has moved since",
+              "id": "expected_version",
+              "long": "expected-version",
+              "positional": false,
+              "required": false
+            },
+            {
+              "env": "CURIE_API_URL",
+              "global": false,
+              "help": "Platform API base URL. Omit to self-plumb a loopback tunnel to the release API",
+              "id": "api_url",
+              "long": "api-url",
+              "positional": false,
+              "required": false
+            },
+            {
+              "env": "CURIE_API_KEY",
+              "global": false,
+              "help": "Platform API key. Omit to read the release's `api.apiKey` from its Secret",
+              "id": "api_key",
+              "long": "api-key",
+              "positional": false,
+              "required": false
+            },
+            {
+              "default_values": [
+                "curie"
+              ],
+              "env": "CURIE_NAMESPACE",
+              "global": false,
+              "help": "Kubernetes namespace of the release. Default: curie",
+              "id": "namespace",
+              "long": "namespace",
+              "positional": false,
+              "required": false
+            },
+            {
+              "default_values": [
+                "curie"
+              ],
+              "global": false,
+              "help": "Helm release name. Default: curie",
+              "id": "release",
+              "long": "release",
+              "positional": false,
+              "required": false
+            },
+            {
+              "global": false,
+              "help": "Read the policy and print the request without writing",
+              "id": "dry_run",
+              "long": "dry-run",
+              "positional": false,
+              "possible_values": [
+                "true",
+                "false"
+              ],
+              "required": false
+            }
+          ],
+          "hidden": false,
+          "long_about": "Read or change one factory's autonomy policy (`/agents/{id}/factory-autonomy`, ADR 0299).\n\nWith no change flag this reads: the factory default, each enrolled CI workflow with its effective level and whether it is inherited or an explicit override, who changed each and when, and what every level means. Each write is a compare-and-set on the policy version; a stale write changes nothing, prints the current version and value and the command to retry, and exits 5. `--dry-run` reads the policy and prints the request it would send without writing.",
+          "name": "factory-autonomy"
         },
         {
           "about": "List, add, or remove an agent's surfaces (`/agents/{id}/channels`)",

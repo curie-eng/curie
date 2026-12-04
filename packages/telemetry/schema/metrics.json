@@ -1379,6 +1379,10 @@
           "/agents/{agent_id}/connectors/{connector}/proxy-key",
           "/agents/{agent_id}/connectors/{connector}/peer-credential",
           "/agents/{agent_id}/cost",
+          "/agents/{agent_id}/factory-autonomy",
+          "/agents/{agent_id}/factory-autonomy/default",
+          "/agents/{agent_id}/factory-autonomy/workflow",
+          "/agents/{agent_id}/factory-autonomy/workflows",
           "/agents/{agent_id}/hook-secret",
           "/agents/{agent_id}/kill",
           "/agents/{agent_id}/memory",
@@ -1647,7 +1651,7 @@
           "5xx"
         ]
       },
-      "cardinality_bound": 10840
+      "cardinality_bound": 11000
     },
     "curie.http.server.request.duration": {
       "type": "histogram",
@@ -1684,6 +1688,10 @@
           "/agents/{agent_id}/connectors/{connector}/proxy-key",
           "/agents/{agent_id}/connectors/{connector}/peer-credential",
           "/agents/{agent_id}/cost",
+          "/agents/{agent_id}/factory-autonomy",
+          "/agents/{agent_id}/factory-autonomy/default",
+          "/agents/{agent_id}/factory-autonomy/workflow",
+          "/agents/{agent_id}/factory-autonomy/workflows",
           "/agents/{agent_id}/hook-secret",
           "/agents/{agent_id}/kill",
           "/agents/{agent_id}/memory",
@@ -1952,7 +1960,7 @@
           "5xx"
         ]
       },
-      "cardinality_bound": 10840
+      "cardinality_bound": 11000
     },
     "curie.http.server.active": {
       "type": "up_down_counter",
@@ -1989,6 +1997,10 @@
           "/agents/{agent_id}/connectors/{connector}/proxy-key",
           "/agents/{agent_id}/connectors/{connector}/peer-credential",
           "/agents/{agent_id}/cost",
+          "/agents/{agent_id}/factory-autonomy",
+          "/agents/{agent_id}/factory-autonomy/default",
+          "/agents/{agent_id}/factory-autonomy/workflow",
+          "/agents/{agent_id}/factory-autonomy/workflows",
           "/agents/{agent_id}/hook-secret",
           "/agents/{agent_id}/kill",
           "/agents/{agent_id}/memory",
@@ -2250,7 +2262,7 @@
           "OTHER"
         ]
       },
-      "cardinality_bound": 2168
+      "cardinality_bound": 2200
     },
     "curie.background.loop": {
       "type": "counter",

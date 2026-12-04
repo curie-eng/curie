@@ -672,6 +672,91 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/agents/{agent_id}/factory-autonomy": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Read Factory Autonomy
+         * @description The factory default, every enrolled workflow, and what each level means.
+         */
+        get: operations["read_factory_autonomy_agents__agent_id__factory_autonomy_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/agents/{agent_id}/factory-autonomy/default": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        /**
+         * Set Factory Autonomy Default
+         * @description Set the factory default level, if the policy is still at ``expected_version``.
+         */
+        put: operations["set_factory_autonomy_default_agents__agent_id__factory_autonomy_default_put"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/agents/{agent_id}/factory-autonomy/workflow": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        /**
+         * Set Factory Autonomy Workflow
+         * @description Set an enrolled workflow's override, or ``inherit`` to follow the default.
+         */
+        put: operations["set_factory_autonomy_workflow_agents__agent_id__factory_autonomy_workflow_put"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/agents/{agent_id}/factory-autonomy/workflows": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Enroll Factory Autonomy Workflow
+         * @description Enroll the factory's one pilot CI workflow at the pilot override (201).
+         *
+         *     Enrolling the workflow already enrolled changes nothing (200). A
+         *     repository no binding of this deployment's forges config lists is 422
+         *     ``repository_not_bound``; a different workflow while one is enrolled is
+         *     409 ``pilot_workflow_already_enrolled``. Neither refusal writes anything.
+         */
+        post: operations["enroll_factory_autonomy_workflow_agents__agent_id__factory_autonomy_workflows_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/agents/{agent_id}/hook-secret": {
         parameters: {
             query?: never;
@@ -9789,6 +9874,170 @@ export interface components {
             /** Value */
             value: unknown;
         };
+        /** FactoryAutonomyActorOut */
+        FactoryAutonomyActorOut: {
+            /** Id */
+            id: string;
+            /** Login */
+            login: string;
+        };
+        /** FactoryAutonomyConflict */
+        FactoryAutonomyConflict: {
+            detail: components["schemas"]["FactoryAutonomyConflictDetail"];
+        };
+        /** FactoryAutonomyConflictDetail */
+        FactoryAutonomyConflictDetail: {
+            /**
+             * Code
+             * @constant
+             */
+            code: "policy_version_conflict";
+            current: components["schemas"]["FactoryAutonomyOut"];
+            /** Current Version */
+            current_version: number;
+        };
+        /**
+         * FactoryAutonomyDefaultIn
+         * @description Set the factory default; ``expected_version`` is the version last read.
+         */
+        FactoryAutonomyDefaultIn: {
+            /** Expected Version */
+            expected_version: number;
+            /** Level */
+            level: number;
+        };
+        /** FactoryAutonomyDefaultOut */
+        FactoryAutonomyDefaultOut: {
+            /** Level */
+            level: number;
+            /** Updated At */
+            updated_at: string | null;
+            updated_by: components["schemas"]["FactoryAutonomyActorOut"] | null;
+        };
+        /** FactoryAutonomyEffectiveOut */
+        FactoryAutonomyEffectiveOut: {
+            /** Level */
+            level: number;
+            /**
+             * Source
+             * @enum {string}
+             */
+            source: "default" | "override";
+        };
+        /**
+         * FactoryAutonomyEnrollIn
+         * @description Enroll one CI workflow; it starts at the pilot override.
+         */
+        FactoryAutonomyEnrollIn: {
+            repository: components["schemas"]["FactoryAutonomyRepositoryIn"];
+            /** Workflow Id */
+            workflow_id: number;
+        };
+        /** FactoryAutonomyLevelOut */
+        FactoryAutonomyLevelOut: {
+            /** Description */
+            description: string;
+            /** Level */
+            level: number;
+            /** Name */
+            name: string;
+        };
+        /**
+         * FactoryAutonomyOut
+         * @description The factory's whole policy: send ``version`` back as ``expected_version``.
+         */
+        FactoryAutonomyOut: {
+            /** Always Ask */
+            always_ask: string;
+            default: components["schemas"]["FactoryAutonomyDefaultOut"];
+            /** Levels */
+            levels: components["schemas"]["FactoryAutonomyLevelOut"][];
+            /** Version */
+            version: number;
+            /** Workflows */
+            workflows: components["schemas"]["FactoryAutonomyWorkflowOut"][];
+        };
+        /** FactoryAutonomyRefusal */
+        FactoryAutonomyRefusal: {
+            detail: components["schemas"]["FactoryAutonomyRefusalDetail"];
+        };
+        /** FactoryAutonomyRefusalDetail */
+        FactoryAutonomyRefusalDetail: {
+            /**
+             * Code
+             * @enum {string}
+             */
+            code: "factory_not_found" | "workflow_not_enrolled" | "repository_not_bound" | "pilot_workflow_already_enrolled";
+            /** Message */
+            message: string;
+        };
+        /**
+         * FactoryAutonomyRepositoryIdentity
+         * @description A repository by its immutable identity; the path never decides identity.
+         */
+        FactoryAutonomyRepositoryIdentity: {
+            /** Host */
+            host: string;
+            /** Kind */
+            kind: string;
+            /** Project Id */
+            project_id: string;
+        };
+        /** FactoryAutonomyRepositoryIn */
+        FactoryAutonomyRepositoryIn: {
+            /** Host */
+            host: string;
+            /** Kind */
+            kind: string;
+            /** Path */
+            path: string;
+            /** Project Id */
+            project_id: string;
+        };
+        /** FactoryAutonomyRepositoryOut */
+        FactoryAutonomyRepositoryOut: {
+            /** Host */
+            host: string;
+            /** Kind */
+            kind: string;
+            /** Path */
+            path: string;
+            /** Project Id */
+            project_id: string;
+        };
+        /**
+         * FactoryAutonomyWorkflowIn
+         * @description Set one enrolled workflow's override, or ``inherit`` to follow the default.
+         */
+        FactoryAutonomyWorkflowIn: {
+            /** Expected Version */
+            expected_version: number;
+            /** Override */
+            override: "inherit" | number;
+            repository: components["schemas"]["FactoryAutonomyRepositoryIdentity"];
+            /** Workflow Id */
+            workflow_id: number;
+        };
+        /** FactoryAutonomyWorkflowOut */
+        FactoryAutonomyWorkflowOut: {
+            effective: components["schemas"]["FactoryAutonomyEffectiveOut"];
+            /**
+             * Enrolled At
+             * Format: date-time
+             */
+            enrolled_at: string;
+            /** Override */
+            override: "inherit" | number;
+            repository: components["schemas"]["FactoryAutonomyRepositoryOut"];
+            /**
+             * Updated At
+             * Format: date-time
+             */
+            updated_at: string;
+            updated_by: components["schemas"]["FactoryAutonomyActorOut"];
+            /** Workflow Id */
+            workflow_id: number;
+        };
         /** FactoryContext */
         FactoryContext: {
             /** Adapter */
@@ -16399,6 +16648,222 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["CostReport"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    read_factory_autonomy_agents__agent_id__factory_autonomy_get: {
+        parameters: {
+            query?: never;
+            header?: {
+                "x-api-key"?: string | null;
+            };
+            path: {
+                agent_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["FactoryAutonomyOut"];
+                };
+            };
+            /** @description `factory_not_found` */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["FactoryAutonomyRefusal"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    set_factory_autonomy_default_agents__agent_id__factory_autonomy_default_put: {
+        parameters: {
+            query?: never;
+            header?: {
+                "x-api-key"?: string | null;
+            };
+            path: {
+                agent_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["FactoryAutonomyDefaultIn"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["FactoryAutonomyOut"];
+                };
+            };
+            /** @description `factory_not_found` */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["FactoryAutonomyRefusal"];
+                };
+            };
+            /** @description `policy_version_conflict` */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["FactoryAutonomyConflict"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    set_factory_autonomy_workflow_agents__agent_id__factory_autonomy_workflow_put: {
+        parameters: {
+            query?: never;
+            header?: {
+                "x-api-key"?: string | null;
+            };
+            path: {
+                agent_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["FactoryAutonomyWorkflowIn"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["FactoryAutonomyOut"];
+                };
+            };
+            /** @description `factory_not_found` or `workflow_not_enrolled` */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["FactoryAutonomyRefusal"];
+                };
+            };
+            /** @description `policy_version_conflict` */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["FactoryAutonomyConflict"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    enroll_factory_autonomy_workflow_agents__agent_id__factory_autonomy_workflows_post: {
+        parameters: {
+            query?: never;
+            header?: {
+                "x-api-key"?: string | null;
+            };
+            path: {
+                agent_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["FactoryAutonomyEnrollIn"];
+            };
+        };
+        responses: {
+            /** @description Already enrolled; nothing changed */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["FactoryAutonomyOut"];
+                };
+            };
+            /** @description Successful Response */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["FactoryAutonomyOut"];
+                };
+            };
+            /** @description `factory_not_found` */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["FactoryAutonomyRefusal"];
+                };
+            };
+            /** @description `pilot_workflow_already_enrolled` */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["FactoryAutonomyRefusal"];
                 };
             };
             /** @description Validation Error */

@@ -10242,6 +10242,458 @@
         "title": "ExecutionSample",
         "type": "object"
       },
+      "FactoryAutonomyActorOut": {
+        "properties": {
+          "id": {
+            "title": "Id",
+            "type": "string"
+          },
+          "login": {
+            "title": "Login",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "login"
+        ],
+        "title": "FactoryAutonomyActorOut",
+        "type": "object"
+      },
+      "FactoryAutonomyConflict": {
+        "properties": {
+          "detail": {
+            "$ref": "#/components/schemas/FactoryAutonomyConflictDetail"
+          }
+        },
+        "required": [
+          "detail"
+        ],
+        "title": "FactoryAutonomyConflict",
+        "type": "object"
+      },
+      "FactoryAutonomyConflictDetail": {
+        "properties": {
+          "code": {
+            "const": "policy_version_conflict",
+            "title": "Code",
+            "type": "string"
+          },
+          "current": {
+            "$ref": "#/components/schemas/FactoryAutonomyOut"
+          },
+          "current_version": {
+            "title": "Current Version",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "code",
+          "current_version",
+          "current"
+        ],
+        "title": "FactoryAutonomyConflictDetail",
+        "type": "object"
+      },
+      "FactoryAutonomyDefaultIn": {
+        "additionalProperties": false,
+        "description": "Set the factory default; ``expected_version`` is the version last read.",
+        "properties": {
+          "expected_version": {
+            "maximum": 2147483647.0,
+            "minimum": 0.0,
+            "title": "Expected Version",
+            "type": "integer"
+          },
+          "level": {
+            "maximum": 4.0,
+            "minimum": 0.0,
+            "title": "Level",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "level",
+          "expected_version"
+        ],
+        "title": "FactoryAutonomyDefaultIn",
+        "type": "object"
+      },
+      "FactoryAutonomyDefaultOut": {
+        "properties": {
+          "level": {
+            "maximum": 4.0,
+            "minimum": 0.0,
+            "title": "Level",
+            "type": "integer"
+          },
+          "updated_at": {
+            "anyOf": [
+              {
+                "format": "date-time",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Updated At"
+          },
+          "updated_by": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/FactoryAutonomyActorOut"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "level",
+          "updated_by",
+          "updated_at"
+        ],
+        "title": "FactoryAutonomyDefaultOut",
+        "type": "object"
+      },
+      "FactoryAutonomyEffectiveOut": {
+        "properties": {
+          "level": {
+            "maximum": 4.0,
+            "minimum": 0.0,
+            "title": "Level",
+            "type": "integer"
+          },
+          "source": {
+            "enum": [
+              "default",
+              "override"
+            ],
+            "title": "Source",
+            "type": "string"
+          }
+        },
+        "required": [
+          "level",
+          "source"
+        ],
+        "title": "FactoryAutonomyEffectiveOut",
+        "type": "object"
+      },
+      "FactoryAutonomyEnrollIn": {
+        "additionalProperties": false,
+        "description": "Enroll one CI workflow; it starts at the pilot override.",
+        "properties": {
+          "repository": {
+            "$ref": "#/components/schemas/FactoryAutonomyRepositoryIn"
+          },
+          "workflow_id": {
+            "maximum": 9.223372036854776e+18,
+            "minimum": 1.0,
+            "title": "Workflow Id",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "repository",
+          "workflow_id"
+        ],
+        "title": "FactoryAutonomyEnrollIn",
+        "type": "object"
+      },
+      "FactoryAutonomyLevelOut": {
+        "properties": {
+          "description": {
+            "title": "Description",
+            "type": "string"
+          },
+          "level": {
+            "maximum": 4.0,
+            "minimum": 0.0,
+            "title": "Level",
+            "type": "integer"
+          },
+          "name": {
+            "title": "Name",
+            "type": "string"
+          }
+        },
+        "required": [
+          "level",
+          "name",
+          "description"
+        ],
+        "title": "FactoryAutonomyLevelOut",
+        "type": "object"
+      },
+      "FactoryAutonomyOut": {
+        "description": "The factory's whole policy: send ``version`` back as ``expected_version``.",
+        "properties": {
+          "always_ask": {
+            "title": "Always Ask",
+            "type": "string"
+          },
+          "default": {
+            "$ref": "#/components/schemas/FactoryAutonomyDefaultOut"
+          },
+          "levels": {
+            "items": {
+              "$ref": "#/components/schemas/FactoryAutonomyLevelOut"
+            },
+            "title": "Levels",
+            "type": "array"
+          },
+          "version": {
+            "title": "Version",
+            "type": "integer"
+          },
+          "workflows": {
+            "items": {
+              "$ref": "#/components/schemas/FactoryAutonomyWorkflowOut"
+            },
+            "title": "Workflows",
+            "type": "array"
+          }
+        },
+        "required": [
+          "version",
+          "default",
+          "workflows",
+          "levels",
+          "always_ask"
+        ],
+        "title": "FactoryAutonomyOut",
+        "type": "object"
+      },
+      "FactoryAutonomyRefusal": {
+        "properties": {
+          "detail": {
+            "$ref": "#/components/schemas/FactoryAutonomyRefusalDetail"
+          }
+        },
+        "required": [
+          "detail"
+        ],
+        "title": "FactoryAutonomyRefusal",
+        "type": "object"
+      },
+      "FactoryAutonomyRefusalDetail": {
+        "properties": {
+          "code": {
+            "enum": [
+              "factory_not_found",
+              "workflow_not_enrolled",
+              "repository_not_bound",
+              "pilot_workflow_already_enrolled"
+            ],
+            "title": "Code",
+            "type": "string"
+          },
+          "message": {
+            "title": "Message",
+            "type": "string"
+          }
+        },
+        "required": [
+          "code",
+          "message"
+        ],
+        "title": "FactoryAutonomyRefusalDetail",
+        "type": "object"
+      },
+      "FactoryAutonomyRepositoryIdentity": {
+        "additionalProperties": false,
+        "description": "A repository by its immutable identity; the path never decides identity.",
+        "properties": {
+          "host": {
+            "maxLength": 512,
+            "minLength": 1,
+            "title": "Host",
+            "type": "string"
+          },
+          "kind": {
+            "maxLength": 512,
+            "minLength": 1,
+            "title": "Kind",
+            "type": "string"
+          },
+          "project_id": {
+            "maxLength": 512,
+            "minLength": 1,
+            "title": "Project Id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "kind",
+          "host",
+          "project_id"
+        ],
+        "title": "FactoryAutonomyRepositoryIdentity",
+        "type": "object"
+      },
+      "FactoryAutonomyRepositoryIn": {
+        "additionalProperties": false,
+        "properties": {
+          "host": {
+            "maxLength": 512,
+            "minLength": 1,
+            "title": "Host",
+            "type": "string"
+          },
+          "kind": {
+            "maxLength": 512,
+            "minLength": 1,
+            "title": "Kind",
+            "type": "string"
+          },
+          "path": {
+            "maxLength": 1024,
+            "minLength": 1,
+            "title": "Path",
+            "type": "string"
+          },
+          "project_id": {
+            "maxLength": 512,
+            "minLength": 1,
+            "title": "Project Id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "kind",
+          "host",
+          "project_id",
+          "path"
+        ],
+        "title": "FactoryAutonomyRepositoryIn",
+        "type": "object"
+      },
+      "FactoryAutonomyRepositoryOut": {
+        "properties": {
+          "host": {
+            "title": "Host",
+            "type": "string"
+          },
+          "kind": {
+            "title": "Kind",
+            "type": "string"
+          },
+          "path": {
+            "title": "Path",
+            "type": "string"
+          },
+          "project_id": {
+            "title": "Project Id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "kind",
+          "host",
+          "project_id",
+          "path"
+        ],
+        "title": "FactoryAutonomyRepositoryOut",
+        "type": "object"
+      },
+      "FactoryAutonomyWorkflowIn": {
+        "additionalProperties": false,
+        "description": "Set one enrolled workflow's override, or ``inherit`` to follow the default.",
+        "properties": {
+          "expected_version": {
+            "maximum": 2147483647.0,
+            "minimum": 0.0,
+            "title": "Expected Version",
+            "type": "integer"
+          },
+          "override": {
+            "anyOf": [
+              {
+                "const": "inherit",
+                "type": "string"
+              },
+              {
+                "maximum": 4.0,
+                "minimum": 0.0,
+                "type": "integer"
+              }
+            ],
+            "title": "Override"
+          },
+          "repository": {
+            "$ref": "#/components/schemas/FactoryAutonomyRepositoryIdentity"
+          },
+          "workflow_id": {
+            "maximum": 9.223372036854776e+18,
+            "minimum": 1.0,
+            "title": "Workflow Id",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "repository",
+          "workflow_id",
+          "override",
+          "expected_version"
+        ],
+        "title": "FactoryAutonomyWorkflowIn",
+        "type": "object"
+      },
+      "FactoryAutonomyWorkflowOut": {
+        "properties": {
+          "effective": {
+            "$ref": "#/components/schemas/FactoryAutonomyEffectiveOut"
+          },
+          "enrolled_at": {
+            "format": "date-time",
+            "title": "Enrolled At",
+            "type": "string"
+          },
+          "override": {
+            "anyOf": [
+              {
+                "const": "inherit",
+                "type": "string"
+              },
+              {
+                "maximum": 4.0,
+                "minimum": 0.0,
+                "type": "integer"
+              }
+            ],
+            "title": "Override"
+          },
+          "repository": {
+            "$ref": "#/components/schemas/FactoryAutonomyRepositoryOut"
+          },
+          "updated_at": {
+            "format": "date-time",
+            "title": "Updated At",
+            "type": "string"
+          },
+          "updated_by": {
+            "$ref": "#/components/schemas/FactoryAutonomyActorOut"
+          },
+          "workflow_id": {
+            "title": "Workflow Id",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "repository",
+          "workflow_id",
+          "override",
+          "effective",
+          "enrolled_at",
+          "updated_by",
+          "updated_at"
+        ],
+        "title": "FactoryAutonomyWorkflowOut",
+        "type": "object"
+      },
       "FactoryContext": {
         "additionalProperties": false,
         "properties": {
@@ -25456,6 +25908,356 @@
         "summary": "Get Cost",
         "tags": [
           "control"
+        ]
+      }
+    },
+    "/agents/{agent_id}/factory-autonomy": {
+      "get": {
+        "description": "The factory default, every enrolled workflow, and what each level means.",
+        "operationId": "read_factory_autonomy_agents__agent_id__factory_autonomy_get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "agent_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "title": "Agent Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "x-api-key",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "X-Api-Key"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/FactoryAutonomyOut"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/FactoryAutonomyRefusal"
+                }
+              }
+            },
+            "description": "`factory_not_found`"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Read Factory Autonomy",
+        "tags": [
+          "factory-autonomy"
+        ]
+      }
+    },
+    "/agents/{agent_id}/factory-autonomy/default": {
+      "put": {
+        "description": "Set the factory default level, if the policy is still at ``expected_version``.",
+        "operationId": "set_factory_autonomy_default_agents__agent_id__factory_autonomy_default_put",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "agent_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "title": "Agent Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "x-api-key",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "X-Api-Key"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/FactoryAutonomyDefaultIn"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/FactoryAutonomyOut"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/FactoryAutonomyRefusal"
+                }
+              }
+            },
+            "description": "`factory_not_found`"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/FactoryAutonomyConflict"
+                }
+              }
+            },
+            "description": "`policy_version_conflict`"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Set Factory Autonomy Default",
+        "tags": [
+          "factory-autonomy"
+        ]
+      }
+    },
+    "/agents/{agent_id}/factory-autonomy/workflow": {
+      "put": {
+        "description": "Set an enrolled workflow's override, or ``inherit`` to follow the default.",
+        "operationId": "set_factory_autonomy_workflow_agents__agent_id__factory_autonomy_workflow_put",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "agent_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "title": "Agent Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "x-api-key",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "X-Api-Key"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/FactoryAutonomyWorkflowIn"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/FactoryAutonomyOut"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/FactoryAutonomyRefusal"
+                }
+              }
+            },
+            "description": "`factory_not_found` or `workflow_not_enrolled`"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/FactoryAutonomyConflict"
+                }
+              }
+            },
+            "description": "`policy_version_conflict`"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Set Factory Autonomy Workflow",
+        "tags": [
+          "factory-autonomy"
+        ]
+      }
+    },
+    "/agents/{agent_id}/factory-autonomy/workflows": {
+      "post": {
+        "description": "Enroll the factory's one pilot CI workflow at the pilot override (201).\n\nEnrolling the workflow already enrolled changes nothing (200). A\nrepository no binding of this deployment's forges config lists is 422\n``repository_not_bound``; a different workflow while one is enrolled is\n409 ``pilot_workflow_already_enrolled``. Neither refusal writes anything.",
+        "operationId": "enroll_factory_autonomy_workflow_agents__agent_id__factory_autonomy_workflows_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "agent_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "title": "Agent Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "x-api-key",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "X-Api-Key"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/FactoryAutonomyEnrollIn"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/FactoryAutonomyOut"
+                }
+              }
+            },
+            "description": "Already enrolled; nothing changed"
+          },
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/FactoryAutonomyOut"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/FactoryAutonomyRefusal"
+                }
+              }
+            },
+            "description": "`factory_not_found`"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/FactoryAutonomyRefusal"
+                }
+              }
+            },
+            "description": "`pilot_workflow_already_enrolled`"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Enroll Factory Autonomy Workflow",
+        "tags": [
+          "factory-autonomy"
         ]
       }
     },

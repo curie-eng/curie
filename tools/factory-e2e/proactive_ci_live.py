@@ -343,6 +343,13 @@ def _run_candidate(
     evidence: Path,
     run_case: Callable[[Candidate], dict[str, Any]],
 ) -> dict[str, Any]:
+    """Create the candidate's owned resources, run ``run_case``, then tear down.
+
+    ``run_case`` installs the candidate itself; its Helm values must keep the
+    release-owned PriorityClasses that ``_priority_values`` sets. The report
+    is ``run_case``'s, or a failure, plus the verified cleanup steps.
+    """
+
     candidate = _candidate(config, target, sha, evidence)
     registry = candidate.namespace + "-registry"
     journal_path = evidence / "candidate-resources.json"

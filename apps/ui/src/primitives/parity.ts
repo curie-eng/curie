@@ -123,6 +123,10 @@ export const WIRED_ACTIONS = [
   // the surfaces verb, which is where the binding is added.
   { id: "factory-progress-cluster", label: "Set the factory progress channel (prod)", mapping: { command: "cluster.factory-progress" } },
   { id: "factory-progress-local", label: "Set the factory progress channel (dev)", mapping: { command: "local.factory-progress" } },
+  // WiredFactoryAutonomy (ADR 0299): read or change the factory default level, a
+  // workflow override, or enroll the pilot CI workflow. Env-scoped like deploy.
+  { id: "factory-autonomy-cluster", label: "Set factory autonomy (prod)", mapping: { command: "cluster.factory-autonomy" } },
+  { id: "factory-autonomy-local", label: "Set factory autonomy (dev)", mapping: { command: "local.factory-autonomy" } },
   { id: "surfaces-cluster", label: "Add an agent surface (prod)", mapping: { command: "cluster.surfaces" } },
   { id: "surfaces-local", label: "Add an agent surface (dev)", mapping: { command: "local.surfaces" } },
 

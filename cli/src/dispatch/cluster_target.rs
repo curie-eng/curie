@@ -141,6 +141,7 @@ pub(crate) fn cluster_action_target(action: &ClusterAction) -> (Option<&str>, Op
         | ClusterAction::Overrides { conn, .. }
         | ClusterAction::PublicationPolicy { conn, .. }
         | ClusterAction::FactoryProgress { conn, .. }
+        | ClusterAction::FactoryAutonomy { conn, .. }
         | ClusterAction::Surfaces { conn, .. }
         | ClusterAction::Callers { conn, .. }
         | ClusterAction::AccessPolicy { conn, .. }
@@ -309,6 +310,7 @@ pub(crate) fn retarget_cluster_action(
         | ClusterAction::Overrides { conn, .. }
         | ClusterAction::PublicationPolicy { conn, .. }
         | ClusterAction::FactoryProgress { conn, .. }
+        | ClusterAction::FactoryAutonomy { conn, .. }
         | ClusterAction::Surfaces { conn, .. }
         | ClusterAction::Callers { conn, .. }
         | ClusterAction::AccessPolicy { conn, .. }
