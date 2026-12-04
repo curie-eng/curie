@@ -39,10 +39,12 @@ import logging
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
-from typing import Any, Protocol, cast, runtime_checkable
+from typing import Any, Protocol, Self, cast, runtime_checkable
 
 import aiohttp
 from aci_protocol import BootEnv
+
+from .memory import _SharedClientSession
 
 logger = logging.getLogger(__name__)
 
@@ -100,10 +102,31 @@ HISTORY_APPEND_RESERVE_BYTES = 8_192
 _COMPACTION_ATTEMPTS = 3
 
 
+_JSON_SCALARS = frozenset((str, int, float, bool, type(None)))
+
+
+def _clone_json(value: Any) -> Any:
+    """Return a detached JSON-safe copy without a serialize/parse round-trip."""
+
+    value_type = type(value)
+    if value_type in _JSON_SCALARS:
+        return value
+    if value_type is list or value_type is tuple:
+        return [_clone_json(item) for item in value]
+    if value_type is dict:
+        cloned: dict[str, Any] = {}
+        for key, item in value.items():
+            if type(key) is not str:
+                return json.loads(json.dumps(value))
+            cloned[key] = _clone_json(item)
+        return cloned
+    return json.loads(json.dumps(value))
+
+
 def _json_copy(value: JsonContent) -> JsonContent:
     """Return a detached JSON-safe copy of message content."""
 
-    return cast("JsonContent", json.loads(json.dumps(value)))
+    return cast("JsonContent", _clone_json(value))
 
 
 @dataclass(frozen=True)
@@ -133,6 +156,13 @@ class ConversationMessage:
 
     def to_dict(self) -> dict[str, Any]:
         data = {"role": self.role, "content": _json_copy(self.content)}
+        if self.assistant_group is not None:
+            data["assistant_group"] = self.assistant_group
+        return data
+
+    def _to_dict_shallow(self) -> dict[str, Any]:
+        """Read-only wire projection for immediate JSON serialization without cloning."""
+        data: dict[str, Any] = {"role": self.role, "content": self.content}
         if self.assistant_group is not None:
             data["assistant_group"] = self.assistant_group
         return data
@@ -280,7 +310,7 @@ def _visible_text(turn: Sequence[ConversationMessage]) -> list[ConversationMessa
             texts.append({"type": "text", "text": message.content})
             continue
         texts.extend(
-            cast("dict[str, Any]", json.loads(json.dumps(dict(block))))
+            cast("dict[str, Any]", _clone_json(dict(block)))
             for block in message.content
             if block.get("type") == "text"
         )
@@ -452,7 +482,14 @@ class HarnessReplayState:
         return {
             "harness": self.harness,
             "kind": self.kind,
-            "entries": json.loads(json.dumps(self.entries)),
+            "entries": _clone_json(self.entries),
+        }
+
+    def _to_dict_shallow(self) -> dict[str, Any]:
+        return {
+            "harness": self.harness,
+            "kind": self.kind,
+            "entries": list(self.entries),
         }
 
     @classmethod
@@ -526,6 +563,26 @@ class TurnRecord:
             data["record_id"] = self.record_id
         return data
 
+    def _to_dict_shallow(self) -> dict[str, Any]:
+        """Read-only wire projection for immediate JSON serialization without cloning."""
+        data: dict[str, Any] = {
+            "type": "turn",
+            "user": self.user,
+            "assistant": self.assistant,
+            "ts": self.ts,
+            "messages": [message._to_dict_shallow() for message in self.messages],
+            "status": self.status,
+            "approval": self.approval.to_dict() if self.approval is not None else None,
+            "harness_replay": (
+                self.harness_replay._to_dict_shallow()
+                if self.harness_replay is not None
+                else None
+            ),
+        }
+        if self.record_id:
+            data["record_id"] = self.record_id
+        return data
+
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> TurnRecord:
         raw_messages = data.get("messages")
@@ -562,12 +619,6 @@ def _state_value_size(record: Mapping[str, Any]) -> int:
     """Return the state API's encoded size for a one-record transcript."""
 
     return _value_size([record])
-
-
-def _digest_marker(value: str) -> str:
-    encoded = value.encode("utf-8")
-    digest = hashlib.sha256(encoded).hexdigest()
-    return f"[history payload omitted; sha256={digest}; original_bytes={len(encoded)}]"
 
 
 def _add_text_payload(
@@ -680,6 +731,14 @@ def _replace_path(root: dict[str, Any], path: tuple[str | int, ...], replacement
 
 def _compact_tool_groups(raw: dict[str, Any], max_value_bytes: int) -> dict[str, Any]:
     """Omit oldest complete tool exchanges without splitting a message group."""
+    compacted, _ = _compact_tool_groups_sized(raw, max_value_bytes, _state_value_size(raw))
+    return compacted
+
+
+def _compact_tool_groups_sized(
+    raw: dict[str, Any], max_value_bytes: int, initial_size: int
+) -> tuple[dict[str, Any], int]:
+    """Omit oldest complete tool exchanges in O(N) using exact per-message size deltas."""
 
     messages = raw["messages"]
     uses: dict[str, list[tuple[int, int]]] = {}
@@ -747,44 +806,86 @@ def _compact_tool_groups(raw: dict[str, Any], max_value_bytes: int) -> dict[str,
         visited.update(group)
         groups.append(group)
 
-    removed: set[int] = set()
-    candidate = raw
     # Keep the most recent exchange even when it is complete. Earlier groups
     # remain in their original order, and only empty messages are discarded.
-    for group in groups[:-1]:
-        if group & protected:
-            continue
-        removed.update(group)
+    eligible_groups = [group for group in groups[:-1] if not (group & protected)]
+    if not eligible_groups:
+        return raw, initial_size
+
+    omitted_types = ("tool_use", "tool_result", "thinking", "redacted_thinking")
+    msg_info: dict[
+        int, tuple[list[dict[str, Any]], list[dict[str, Any]], int, int, int | None]
+    ] = {}
+    for group in eligible_groups:
+        for index in group:
+            if index in msg_info:
+                continue
+            message = messages[index]
+            content = message["content"]
+            retained_blocks: list[dict[str, Any]] = []
+            omitted_blocks: list[dict[str, Any]] = []
+            msg_calls = 0
+            for block in (
+                [{"type": "text", "text": content}] if isinstance(content, str) else content
+            ):
+                if block.get("type") in omitted_types:
+                    omitted_blocks.append(block)
+                    msg_calls += block.get("type") == "tool_use"
+                else:
+                    retained_blocks.append(block)
+            orig_bytes = len(json.dumps(message, separators=(",", ":")).encode("utf-8"))
+            retained_bytes = (
+                len(
+                    json.dumps(
+                        {"role": message["role"], "content": retained_blocks},
+                        separators=(",", ":"),
+                    ).encode("utf-8")
+                )
+                if retained_blocks
+                else None
+            )
+            msg_info[index] = (
+                omitted_blocks,
+                retained_blocks,
+                msg_calls,
+                orig_bytes,
+                retained_bytes,
+            )
+
+    # Groups are discovered in ascending min-index order, so the earliest
+    # removed message across any non-empty prefix is fixed at eligible_groups[0].
+    first_removed = min(eligible_groups[0])
+    dummy_marker = {
+        "type": "text",
+        "text": f"[history tool groups omitted; count=0; sha256={'0' * 64}]",
+    }
+    first_msg_base_bytes = len(
+        json.dumps(
+            {
+                "role": messages[first_removed]["role"],
+                "content": [dummy_marker, *msg_info[first_removed][1]],
+            },
+            separators=(",", ":"),
+        ).encode("utf-8")
+    )
+
+    def _materialize(removed_set: set[int]) -> dict[str, Any]:
         omitted: list[dict[str, Any]] = []
         kept: list[dict[str, Any]] = []
         marker_content: list[dict[str, Any]] | None = None
         call_count = 0
         for index, message in enumerate(messages):
-            if index not in removed:
+            if index not in removed_set:
                 kept.append(message)
                 continue
-            content = message["content"]
-            retained_blocks: list[dict[str, Any]] = []
-            omitted_blocks: list[dict[str, Any]] = []
-            for block in (
-                [{"type": "text", "text": content}] if isinstance(content, str) else content
-            ):
-                if block.get("type") in (
-                    "tool_use",
-                    "tool_result",
-                    "thinking",
-                    "redacted_thinking",
-                ):
-                    omitted_blocks.append(block)
-                    call_count += block.get("type") == "tool_use"
-                else:
-                    retained_blocks.append(block)
+            omitted_blocks, retained_blocks, calls, _, _ = msg_info[index]
+            call_count += calls
             omitted.append({"role": message["role"], "content": omitted_blocks})
             if marker_content is None:
-                marker_content = retained_blocks
-                kept.append({"role": message["role"], "content": retained_blocks})
+                marker_content = list(retained_blocks)
+                kept.append({"role": message["role"], "content": marker_content})
             elif retained_blocks:
-                kept.append({"role": message["role"], "content": retained_blocks})
+                kept.append({"role": message["role"], "content": list(retained_blocks)})
         digest = hashlib.sha256(
             json.dumps(omitted, separators=(",", ":"), sort_keys=True).encode("utf-8")
         ).hexdigest()
@@ -796,10 +897,89 @@ def _compact_tool_groups(raw: dict[str, Any], max_value_bytes: int) -> dict[str,
                 "text": f"[history tool groups omitted; count={call_count}; sha256={digest}]",
             },
         )
-        candidate = {**raw, "messages": kept}
-        if _state_value_size(candidate) <= max_value_bytes:
-            return candidate
-    return candidate
+        return {**raw, "messages": kept}
+
+    removed: set[int] = set()
+    delta = 0
+    total_calls = 0
+    for group in eligible_groups:
+        for index in group:
+            if index in removed:
+                continue
+            removed.add(index)
+            _, _, msg_calls, orig_bytes, retained_bytes = msg_info[index]
+            total_calls += msg_calls
+            if index == first_removed:
+                delta += first_msg_base_bytes - orig_bytes
+            elif retained_bytes is not None:
+                delta += retained_bytes - orig_bytes
+            else:
+                delta -= orig_bytes + 1
+        estimated = initial_size + delta + (len(str(total_calls)) - 1)
+        if estimated <= max_value_bytes:
+            candidate = _materialize(removed)
+            actual = _state_value_size(candidate)
+            if actual <= max_value_bytes:
+                return candidate, actual
+
+    candidate = _materialize(removed)
+    return candidate, _state_value_size(candidate)
+
+
+def _bound_turn_record_dict(
+    record: TurnRecord, *, max_value_bytes: int
+) -> dict[str, Any] | None:
+    """Compact ``record`` into a bounded dict, or return ``None`` if it already fits."""
+
+    if max_value_bytes <= 0:
+        raise HistoryError("history value byte cap must be positive")
+
+    validate_group_provenance(record.messages)
+    current_size = _state_value_size(record._to_dict_shallow())
+    if current_size <= max_value_bytes:
+        return None
+
+    raw = record.to_dict()
+    if raw["harness_replay"] is not None:
+        raw["harness_replay"] = None
+        current_size = _state_value_size(raw)
+        if current_size <= max_value_bytes:
+            return raw
+
+    for tool_results_only in (True, False):
+        if not tool_results_only:
+            raw, current_size = _compact_tool_groups_sized(raw, max_value_bytes, current_size)
+            if current_size <= max_value_bytes:
+                return raw
+
+        candidates = _turn_text_payloads(raw, tool_results_only=tool_results_only)
+        ordered: list[tuple[int, int, str, str, list[tuple[str | int, ...]]]] = []
+        for original, (priority, paths) in candidates.items():
+            encoded = original.encode("utf-8")
+            digest = hashlib.sha256(encoded).hexdigest()
+            marker = f"[history payload omitted; sha256={digest}; original_bytes={len(encoded)}]"
+            original_size = len(json.dumps(original))
+            marker_size = len(json.dumps(marker))
+            savings = (original_size - marker_size) * len(paths)
+            if savings > 0:
+                ordered.append((priority, -savings, digest, marker, paths))
+
+        for _priority, negative_savings, _digest, marker, paths in sorted(ordered):
+            for path in paths:
+                _replace_path(raw, path, marker)
+            current_size += negative_savings
+            if current_size <= max_value_bytes:
+                actual_size = _state_value_size(raw)
+                if actual_size <= max_value_bytes:
+                    return raw
+                current_size = actual_size
+
+    irreducible_size = _state_value_size(raw)
+    raise HistoryError(
+        f"history turn cannot fit: one turn is {irreducible_size} bytes after compaction, over the "
+        f"{max_value_bytes}-byte turn bound of the per-thread transcript cap "
+        "(raise api.transcriptMaxThreadBytes)"
+    )
 
 
 def bound_turn_record(record: TurnRecord, *, max_value_bytes: int) -> TurnRecord:
@@ -814,54 +994,10 @@ def bound_turn_record(record: TurnRecord, *, max_value_bytes: int) -> TurnRecord
     remaining structure exceeds the cap, fail before append.
     """
 
-    if max_value_bytes <= 0:
-        raise HistoryError("history value byte cap must be positive")
-
-    validate_group_provenance(record.messages)
-    raw = record.to_dict()
-    if _state_value_size(raw) <= max_value_bytes:
+    compacted = _bound_turn_record_dict(record, max_value_bytes=max_value_bytes)
+    if compacted is None:
         return record
-
-    raw["harness_replay"] = None
-    if _state_value_size(raw) <= max_value_bytes:
-        return TurnRecord.from_dict(raw)
-
-    for tool_results_only in (True, False):
-        if not tool_results_only:
-            raw = _compact_tool_groups(raw, max_value_bytes)
-            if _state_value_size(raw) <= max_value_bytes:
-                return TurnRecord.from_dict(raw)
-
-        candidates = _turn_text_payloads(raw, tool_results_only=tool_results_only)
-        ordered: list[tuple[int, int, str, str, list[tuple[str | int, ...]]]] = []
-        for original, (priority, paths) in candidates.items():
-            marker = _digest_marker(original)
-            original_size = len(json.dumps(original).encode("utf-8"))
-            marker_size = len(json.dumps(marker).encode("utf-8"))
-            savings = (original_size - marker_size) * len(paths)
-            if savings > 0:
-                ordered.append(
-                    (
-                        priority,
-                        -savings,
-                        hashlib.sha256(original.encode("utf-8")).hexdigest(),
-                        marker,
-                        paths,
-                    )
-                )
-
-        for _priority, _negative_savings, _digest, marker, paths in sorted(ordered):
-            for path in paths:
-                _replace_path(raw, path, marker)
-            if _state_value_size(raw) <= max_value_bytes:
-                return TurnRecord.from_dict(raw)
-
-    irreducible_size = _state_value_size(raw)
-    raise HistoryError(
-        f"history turn cannot fit: one turn is {irreducible_size} bytes after compaction, over the "
-        f"{max_value_bytes}-byte turn bound of the per-thread transcript cap "
-        "(raise api.transcriptMaxThreadBytes)"
-    )
+    return TurnRecord.from_dict(compacted)
 
 
 @dataclass(frozen=True)
@@ -1071,6 +1207,17 @@ class StateApiTranscriptStore:
         self._max_value_bytes: int | None = None
         # The raw value and version the last load() saw, for boot compaction.
         self._snapshot: tuple[list[Any], int] | None = None
+        self._http = _SharedClientSession(aiohttp.ClientTimeout(total=15))
+
+    async def aclose(self) -> None:
+        """Close the underlying HTTP session if open."""
+        await self._http.aclose()
+
+    async def __aenter__(self) -> Self:
+        return self
+
+    async def __aexit__(self, *_exc: object) -> None:
+        await self.aclose()
 
     def _headers(self) -> dict[str, str]:
         return {"X-API-Key": self._token} if self._token else {}
@@ -1114,70 +1261,72 @@ class StateApiTranscriptStore:
             return resp.status
 
     async def load(self) -> list[HistoryRecord]:
-        timeout = aiohttp.ClientTimeout(total=15)
-        async with aiohttp.ClientSession(timeout=timeout) as session:
-            self._snapshot = await self._fetch(session)
+        session = await self._http.get()
+        self._snapshot = await self._fetch(session)
         if self._snapshot is None:
             return []
         return _parse_records(self._snapshot[0])
 
     async def append(self, record: HistoryRecord) -> bool:
-        timeout = aiohttp.ClientTimeout(total=15)
-        async with aiohttp.ClientSession(timeout=timeout) as session:
-            if self._max_value_bytes is None:
-                await self._fetch(session)
-            assert self._max_value_bytes is not None
-            if isinstance(record, TurnRecord):
-                # A lone turn leaves the reserve even on a fresh transcript.
-                try:
-                    record = bound_turn_record(
-                        record,
-                        max_value_bytes=self._max_value_bytes - HISTORY_APPEND_RESERVE_BYTES,
-                    )
-                except HistoryError as exc:
-                    raise HistoryCapacityError(413, str(exc)) from None
-            item = record.to_dict()
-            status = await self._post(session, item)
-            if status in (200, 201):
-                return isinstance(record, TurnRecord) and record.harness_replay is not None
-            if status != 413:
-                raise HistoryAppendError(status)
-            if isinstance(record, SummaryRecord):
-                # Boot owns summary capacity: it compacts against what it loaded.
-                raise HistoryCapacityError(status)
-            for _attempt in range(_COMPACTION_ATTEMPTS):
-                snapshot = await self._fetch(session)
-                if snapshot is None:
-                    # The turn was bounded to leave the reserve, so a refusal on
-                    # an empty key is the cap itself, not something to compact.
-                    raise HistoryCapacityError(413)
-                value, version = snapshot
-                record_id = item.get("record_id")
-                if record_id and any(
-                    isinstance(stored, dict) and stored.get("record_id") == record_id
-                    for stored in value
-                ):
-                    # An earlier attempt of this turn already landed (#5366).
-                    # Whether it kept native replay is unknown, so report not.
-                    return False
-                assert self._max_value_bytes is not None
-                status = await self._put(
-                    session,
-                    compact_transcript_value(
-                        [*value, item],
-                        max_value_bytes=self._max_value_bytes,
-                        reserve_bytes=HISTORY_APPEND_RESERVE_BYTES,
-                    ),
-                    version,
+        session = await self._http.get()
+        if self._max_value_bytes is None:
+            await self._fetch(session)
+        assert self._max_value_bytes is not None
+        if isinstance(record, TurnRecord):
+            # A lone turn leaves the reserve even on a fresh transcript.
+            try:
+                compacted = _bound_turn_record_dict(
+                    record,
+                    max_value_bytes=self._max_value_bytes - HISTORY_APPEND_RESERVE_BYTES,
                 )
-                if status in (200, 201):
-                    # Capacity compaction always drops the latest native replay.
-                    return False
-                if status == 409:
-                    continue
-                if status == 413:
-                    raise HistoryCapacityError(status)
-                raise HistoryAppendError(status)
+            except HistoryError as exc:
+                raise HistoryCapacityError(413, str(exc)) from None
+            item = compacted if compacted is not None else record._to_dict_shallow()
+            kept_native_replay = item.get("harness_replay") is not None
+        else:
+            item = record.to_dict()
+            kept_native_replay = False
+        status = await self._post(session, item)
+        if status in (200, 201):
+            return kept_native_replay
+        if status != 413:
+            raise HistoryAppendError(status)
+        if isinstance(record, SummaryRecord):
+            # Boot owns summary capacity: it compacts against what it loaded.
+            raise HistoryCapacityError(status)
+        for _attempt in range(_COMPACTION_ATTEMPTS):
+            snapshot = await self._fetch(session)
+            if snapshot is None:
+                # The turn was bounded to leave the reserve, so a refusal on
+                # an empty key is the cap itself, not something to compact.
+                raise HistoryCapacityError(413)
+            value, version = snapshot
+            record_id = item.get("record_id")
+            if record_id and any(
+                isinstance(stored, dict) and stored.get("record_id") == record_id
+                for stored in value
+            ):
+                # An earlier attempt of this turn already landed (#5366).
+                # Whether it kept native replay is unknown, so report not.
+                return False
+            assert self._max_value_bytes is not None
+            status = await self._put(
+                session,
+                compact_transcript_value(
+                    [*value, item],
+                    max_value_bytes=self._max_value_bytes,
+                    reserve_bytes=HISTORY_APPEND_RESERVE_BYTES,
+                ),
+                version,
+            )
+            if status in (200, 201):
+                # Capacity compaction always drops the latest native replay.
+                return False
+            if status == 409:
+                continue
+            if status == 413:
+                raise HistoryCapacityError(status)
+            raise HistoryAppendError(status)
         raise HistoryAppendError(409)
 
     async def compact(self) -> None:
@@ -1195,9 +1344,8 @@ class StateApiTranscriptStore:
             max_value_bytes=self._max_value_bytes,
             reserve_bytes=HISTORY_APPEND_RESERVE_BYTES,
         )
-        timeout = aiohttp.ClientTimeout(total=15)
-        async with aiohttp.ClientSession(timeout=timeout) as session:
-            status = await self._put(session, compacted, version)
+        session = await self._http.get()
+        status = await self._put(session, compacted, version)
         self._snapshot = None
         if status in (200, 201):
             return
@@ -1233,7 +1381,7 @@ def resolve_history(
 def _replay_bytes(messages: Sequence[ConversationMessage]) -> int:
     return len(
         json.dumps(
-            [message.to_dict() for message in messages],
+            [message._to_dict_shallow() for message in messages],
             separators=(",", ":"),
             sort_keys=True,
         ).encode("utf-8")
@@ -1257,10 +1405,10 @@ def _fold_harness_replay(turns: Sequence[TurnRecord]) -> HarnessReplayState | No
             continue
         if state.kind == "checkpoint":
             harness = state.harness
-            entries = [json.loads(json.dumps(entry)) for entry in state.entries]
+            entries = [_clone_json(entry) for entry in state.entries]
             checkpoint_seen = True
         elif checkpoint_seen and state.harness == harness:
-            entries.extend(json.loads(json.dumps(entry)) for entry in state.entries)
+            entries.extend(_clone_json(entry) for entry in state.entries)
     if not checkpoint_seen or harness is None:
         return None
     return HarnessReplayState(harness=harness, kind="checkpoint", entries=tuple(entries))
@@ -1303,7 +1451,7 @@ def _make_summary(
 ) -> SummaryRecord:
     portable_turns: list[dict[str, Any]] = []
     for turn in compacted:
-        portable = turn.to_dict()
+        portable = turn._to_dict_shallow()
         portable.pop("harness_replay", None)
         # A per-attempt identity, not conversation content (#5366).
         portable.pop("record_id", None)
@@ -1515,13 +1663,14 @@ def compact_transcript_value(
         budget = limit - (_value_size(prefix) - 1 if prefix else 0)
         if budget <= 2:
             raise HistoryCapacityError(413)
+        kept_record = replace(active_turns[-1], harness_replay=None)
         try:
-            kept = bound_turn_record(
-                replace(active_turns[-1], harness_replay=None), max_value_bytes=budget
-            )
+            compacted_turn = _bound_turn_record_dict(kept_record, max_value_bytes=budget)
         except HistoryError:
             raise HistoryCapacityError(413) from None
-        compacted.append(kept.to_dict())
+        compacted.append(
+            compacted_turn if compacted_turn is not None else kept_record.to_dict()
+        )
     if _value_size(compacted) > limit:
         raise HistoryCapacityError(413)
     return compacted
