@@ -175,6 +175,14 @@ _CLAIM_PREPARATION_TIMEOUT_S = 5.0
 # run on every claim; errors are never cached so recovery is immediate.
 _RUNTIME_CLASS_OVERHEAD_TTL_S = 60.0
 
+# Short TTLs for read-only SandboxWarmPool existence probes. Pools are chart-
+# managed cluster config that rarely change, while every claim probes agent and
+# repository pools. Positive results cache longer; 404 misses use a shorter TTL
+# so newly rolled-out pools become visible promptly. Non-404 API errors are
+# never cached so recovery is immediate.
+_WARM_POOL_EXISTS_TTL_S = 30.0
+_WARM_POOL_MISSING_TTL_S = 5.0
+
 
 def _conditions_ready(status: dict[str, Any]) -> bool:
     for cond in status.get("conditions") or []:
@@ -870,6 +878,8 @@ class KubernetesSandboxClient:
         self._tool_probe_sandboxes: dict[str, str] = {}
         self._runtime_class_cache: dict[str, tuple[float, dict[str, str]]] = {}
         self._runtime_class_cache_lock = threading.Lock()
+        self._warm_pool_cache: dict[str, tuple[float, bool]] = {}
+        self._warm_pool_cache_lock = threading.Lock()
 
     def inspect_tool_probe(self, pool: str, *, deadline: float) -> ProbeSelection:
         template = self._pool_template_name(pool, request_timeout_seconds=_claim_timeout(deadline))
@@ -1105,6 +1115,8 @@ class KubernetesSandboxClient:
                 body,
                 _request_timeout=_claim_timeout(deadline),
             )
+            if plural == "sandboxwarmpools":
+                self._invalidate_warm_pool_cache(name)
             return
         self._api.patch_namespaced_custom_object(
             EXT_GROUP,
@@ -1115,6 +1127,16 @@ class KubernetesSandboxClient:
             body,
             _request_timeout=_claim_timeout(deadline),
         )
+        if plural == "sandboxwarmpools":
+            self._invalidate_warm_pool_cache(name)
+
+    def _invalidate_warm_pool_cache(self, name: str) -> None:
+        cache: dict[str, tuple[float, bool]] | None = self.__dict__.get("_warm_pool_cache")
+        lock: threading.Lock | None = self.__dict__.get("_warm_pool_cache_lock")
+        if cache is None or lock is None:
+            return
+        with lock:
+            cache.pop(name, None)
 
     def _claim_scoped_pool(
         self,
@@ -1930,9 +1952,22 @@ class KubernetesSandboxClient:
         """Whether this namespace already has the named SandboxWarmPool.
 
         A missing pool is false. Any other API error propagates so the caller
-        can keep today's pool choice instead of failing the claim.
+        can keep today's pool choice instead of failing the claim. Successful
+        reads (both present and 404-missing) are cached for a short TTL; API
+        errors are never cached so recovery is immediate.
         """
 
+        cache: dict[str, tuple[float, bool]] = self.__dict__.setdefault(
+            "_warm_pool_cache", {}
+        )
+        lock: threading.Lock = self.__dict__.setdefault(
+            "_warm_pool_cache_lock", threading.Lock()
+        )
+        now = time.monotonic()
+        with lock:
+            entry = cache.get(name)
+            if entry is not None and entry[0] > now:
+                return entry[1]
         try:
             self._api.get_namespaced_custom_object(
                 EXT_GROUP,
@@ -1944,8 +1979,12 @@ class KubernetesSandboxClient:
             )
         except k8s_client.ApiException as exc:
             if exc.status == 404:
+                with lock:
+                    cache[name] = (time.monotonic() + _WARM_POOL_MISSING_TTL_S, False)
                 return False
             raise
+        with lock:
+            cache[name] = (time.monotonic() + _WARM_POOL_EXISTS_TTL_S, True)
         return True
 
     def get_sandbox(self, name: str, *, request_timeout_seconds: float) -> SandboxView | None:

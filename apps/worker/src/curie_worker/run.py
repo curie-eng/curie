@@ -2019,33 +2019,39 @@ async def _run_runtime(rt: Runtime, config: WorkerConfig, resources: WorkerResou
     # stay live until TTL", never to a worker that will not start.
     # It is bounded because the heartbeat has not started yet -- see
     # _CARD_MIGRATION_BUDGET_S.
-    try:
-        await asyncio.wait_for(
-            rt.card_store.migrate_legacy_thread_keyed_refs(),
-            timeout=_CARD_MIGRATION_BUDGET_S,
-        )
-    except TimeoutError:
-        logger.warning(
-            "legacy approval card migration exceeded its %.0fs boot budget and was "
-            "cut short; any legacy ref it did not reach simply lapses with its TTL",
-            _CARD_MIGRATION_BUDGET_S,
-        )
-    except Exception as exc:
-        if is_dependency_not_ready(exc):
-            logger.warning(
-                "legacy approval card migration skipped: a dependency is not ready "
-                "yet (expected during startup) cause=%s: %s",
-                type(exc).__name__,
-                " ".join(str(exc).split()),
+    async def _run_boot_card_migration() -> None:
+        try:
+            await asyncio.wait_for(
+                rt.card_store.migrate_legacy_thread_keyed_refs(),
+                timeout=_CARD_MIGRATION_BUDGET_S,
             )
-        else:
-            logger.exception("legacy approval card migration failed; continuing boot")
+        except TimeoutError:
+            logger.warning(
+                "legacy approval card migration exceeded its %.0fs boot budget and was "
+                "cut short; any legacy ref it did not reach simply lapses with its TTL",
+                _CARD_MIGRATION_BUDGET_S,
+            )
+        except Exception as exc:
+            if is_dependency_not_ready(exc):
+                logger.warning(
+                    "legacy approval card migration skipped: a dependency is not ready "
+                    "yet (expected during startup) cause=%s: %s",
+                    type(exc).__name__,
+                    " ".join(str(exc).split()),
+                )
+            else:
+                logger.exception("legacy approval card migration failed; continuing boot")
+
     # One boot sweep before any consumer reads: a run this process's previous
     # incarnation owned is an orphan now (#3076). Swallowed like the migration.
+    # Both one-shot boot tasks are independent and run concurrently so both
+    # finish before any consumer reads while capping worst-case boot stall to a
+    # single budget window instead of the sum of both.
     sweeper = rt.orphan_sweeper
-    if sweeper is not None:
+
+    async def _run_boot_orphan_sweep(active_sweeper: WorkItemOrphanSweeper) -> None:
         try:
-            await asyncio.wait_for(sweeper.sweep(), timeout=_ORPHAN_SWEEP_BUDGET_S)
+            await asyncio.wait_for(active_sweeper.sweep(), timeout=_ORPHAN_SWEEP_BUDGET_S)
         except TimeoutError:
             logger.warning("work-item orphan boot sweep exceeded its budget; the loop resumes it")
         except Exception as exc:
@@ -2058,6 +2064,11 @@ async def _run_runtime(rt: Runtime, config: WorkerConfig, resources: WorkerResou
                 )
             else:
                 logger.exception("work-item orphan boot sweep failed; continuing boot")
+
+    if sweeper is not None:
+        await asyncio.gather(_run_boot_card_migration(), _run_boot_orphan_sweep(sweeper))
+    else:
+        await _run_boot_card_migration()
     retention = getattr(rt, "stream_retention", None)
     policy = _supervise_policy(config)
 
