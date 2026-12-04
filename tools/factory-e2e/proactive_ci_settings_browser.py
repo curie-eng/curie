@@ -136,19 +136,37 @@ async def drive(request: dict[str, Any]) -> dict[str, Any]:
     pages: list[Any] = []
     diagnostics: list[dict[str, Any]] = []
 
+    refusals: list[dict[str, Any]] = []
+
+    def watch(page: Any) -> Any:
+        # Failure evidence: every refused request, by path and status only.
+        def note(response: Any) -> None:
+            if response.status >= 400:
+                refusals.append(
+                    {
+                        "path": response.url.split("?", 1)[0].removeprefix(base),
+                        "status": response.status,
+                    }
+                )
+
+        page.on("response", note)
+        pages.append(page)
+        return page
+
     async def describe() -> None:
-        # Failure evidence: where each page was and what it showed.
+        # Failure evidence: where each page was, what it showed, and which
+        # cookies (names only) its context held.
         for page in pages:
             with contextlib.suppress(Exception):
                 text = await page.evaluate("document.body ? document.body.innerText : ''")
-                diagnostics.append({"url": page.url, "text": text[:1500]})
+                cookies = [cookie["name"] for cookie in await page.context.cookies()]
+                diagnostics.append({"url": page.url, "text": text[:1500], "cookies": cookies})
 
     try:
         async with async_playwright() as playwright:
             browser = await playwright.chromium.launch()
             try:
-                first = await (await browser.new_context()).new_page()
-                pages.append(first)
+                first = watch(await (await browser.new_context()).new_page())
                 await _sign_in(first, base, request["code_a"])
                 await _open_panel(first, agent)
                 step("seeded", await _read(first, workflow))
@@ -164,8 +182,7 @@ async def drive(request: dict[str, Any]) -> dict[str, Any]:
                 await _reload(first, agent)
                 step("stale_form_loaded", await _read(first, workflow))
 
-                second = await (await browser.new_context()).new_page()
-                pages.append(second)
+                second = watch(await (await browser.new_context()).new_page())
                 await _sign_in(second, base, request["code_b"])
                 await _open_panel(second, agent)
                 await second.get_by_test_id("factory-autonomy-default-select").select_option("3")
@@ -189,6 +206,7 @@ async def drive(request: dict[str, Any]) -> dict[str, Any]:
     except Exception as error:  # noqa: BLE001 - every failure is reported as data
         observed.update(status="fail", reason=type(error).__name__, detail=str(error)[:500])
         observed["pages"] = diagnostics
+        observed["refused_requests"] = refusals[-20:]
     finally:
         relay.close()
     return observed
