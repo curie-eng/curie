@@ -3158,3 +3158,190 @@ def test_a_runner_lock_is_stale_once_the_runner_source_changes(tmp_path: Path) -
     assert not result.valid
     issue = next(i for i in result.errors if i.code == "connectors.lock_stale")
     assert "runner" in issue.message
+
+
+# --- Single-parse manifest loading inside validate_bundle --------------------
+
+
+def _full_bundle_for_parse_count(tmp_path: Path) -> Path:
+    from plugin_format import connector_lock
+    from plugin_format.connectors import ConnectorBuild
+
+    root = tmp_path / "full-bundle"
+    (root / ".claude-plugin").mkdir(parents=True)
+    (root / ".claude-plugin" / "plugin.json").write_text(
+        json.dumps(
+            {
+                "name": "acme-bot",
+                "version": "1.0.0",
+                "mcpServers": {
+                    "stdio-helper": {"command": "./bin/helper"},
+                    "remote-api": {"type": "http", "url": "https://api.example.com/mcp"},
+                },
+                "approvalPolicy": {
+                    "gates": [
+                        {"gate": "mcp__plugin_acme-bot_stdio-helper__write", "route": "ops"},
+                        {"gate": "mcp__grafana__mutate", "route": "ops"},
+                    ]
+                },
+                "toolPolicy": {
+                    "enforcement": "curie/mcp-tool-policy@1",
+                    "allow": ["stdio-helper/read_*", "grafana/query_*", "remote-api/*"],
+                    "approvalRequired": ["stdio-helper/write", "grafana/mutate"],
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    (root / ".mcp.json").write_text(
+        json.dumps({"mcpServers": {"extra-stdio": {"command": "./bin/extra"}}}),
+        encoding="utf-8",
+    )
+    ctx = root / "connectors" / "built-conn"
+    ctx.mkdir(parents=True)
+    (ctx / "Dockerfile").write_text("FROM scratch\n", encoding="utf-8")
+    build = ConnectorBuild(context="connectors/built-conn", platforms=["linux/amd64"])
+    digest = connector_lock.source_digest_of(ctx, build)
+    (root / "connectors.yaml").write_text(
+        "connectors:\n"
+        "  grafana:\n"
+        "    image: grafana/mcp-grafana:0.17.2\n"
+        "    routes:\n"
+        "      - path: /hooks/alerts\n"
+        "        methods: [POST]\n"
+        "        max_body_bytes: 65536\n"
+        "        callers: [stdio-helper, extra-stdio]\n"
+        "  built-conn:\n"
+        "    build:\n"
+        "      context: connectors/built-conn\n"
+        "      platforms: [linux/amd64]\n",
+        encoding="utf-8",
+    )
+    (root / "connectors.lock.yaml").write_text(
+        "version: 1\n"
+        "connectors:\n"
+        "  built-conn:\n"
+        f"    image: ghcr.io/acme-corp/built-conn@sha256:{'a' * 64}\n"
+        "    delivery: registry\n"
+        "    platforms: [linux/amd64]\n"
+        f"    source_digest: {digest}\n",
+        encoding="utf-8",
+    )
+    (root / "deploy.yaml").write_text(
+        "targets:\n"
+        "  prod:\n"
+        "    agent: acme-bot\n"
+        "    env: prod\n"
+        "    slack_channel: C0EXAMPLE1\n"
+        "    connectors: [grafana, built-conn]\n",
+        encoding="utf-8",
+    )
+    return root
+
+
+def test_validate_bundle_reads_manifests_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """validate_bundle reads plugin.json, .mcp.json, and connectors.yaml once each."""
+    import plugin_format.validate as validate_mod
+
+    root = _full_bundle_for_parse_count(tmp_path)
+    reads: dict[str, int] = {}
+    orig_read_text = Path.read_text
+
+    def _counting_read_text(self: Path, *args: object, **kwargs: object) -> str:
+        try:
+            key = self.relative_to(root).as_posix()
+        except ValueError:
+            key = str(self)
+        reads[key] = reads.get(key, 0) + 1
+        return orig_read_text(self, *args, **kwargs)  # type: ignore[arg-type]
+
+    connector_validations = 0
+    orig_validate_connectors = validate_mod.validate_connectors
+
+    def _counting_validate_connectors(data: object) -> object:
+        nonlocal connector_validations
+        connector_validations += 1
+        return orig_validate_connectors(data)
+
+    monkeypatch.setattr(Path, "read_text", _counting_read_text)
+    monkeypatch.setattr(validate_mod, "validate_connectors", _counting_validate_connectors)
+
+    result = validate_bundle(root, enforces_tool_policy="curie/mcp-tool-policy@1")
+    assert result.valid, [(e.code, e.message) for e in result.errors]
+    assert reads[".claude-plugin/plugin.json"] == 1
+    assert reads[".mcp.json"] == 1
+    assert reads["connectors.yaml"] == 1
+    assert reads["connectors.lock.yaml"] == 1
+    assert reads["deploy.yaml"] == 1
+    assert connector_validations == 1
+
+
+def test_validate_bundle_single_parse_preserves_cross_check_errors_and_order(
+    tmp_path: Path,
+) -> None:
+    """Threaded manifest/connector results preserve every cross-check error and ordering."""
+    root = _full_bundle_for_parse_count(tmp_path)
+    # Remove lock, add name collision, non-stdio and undeclared route callers,
+    # and an unknown deploy target connector.
+    (root / "connectors.lock.yaml").unlink()
+    (root / ".mcp.json").write_text(
+        json.dumps(
+            {
+                "mcpServers": {
+                    # Overrides inline stdio-helper with remote http, matching
+                    # declared_mcp_servers precedence.
+                    "stdio-helper": {"type": "http", "url": "https://override.example.com/mcp"},
+                    "grafana": {"command": "./bin/shadow"},
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    (root / "deploy.yaml").write_text(
+        "targets:\n"
+        "  prod:\n"
+        "    agent: acme-bot\n"
+        "    env: prod\n"
+        "    slack_channel: C0EXAMPLE1\n"
+        "    connectors: [grafana, ghost-conn]\n",
+        encoding="utf-8",
+    )
+
+    result = validate_bundle(root, enforces_tool_policy="curie/mcp-tool-policy@1")
+    codes = [e.code for e in result.errors]
+    assert codes == [
+        "connectors.duplicate_server",
+        "connectors.route_caller_not_stdio",
+        "connectors.route_caller_undeclared",
+        "connectors.lock_missing",
+        "deploy.unknown_connector",
+    ]
+
+
+def test_validate_bundle_single_parse_propagates_poison_on_invalid_connectors(
+    tmp_path: Path,
+) -> None:
+    """An invalid connectors.yaml poisons cross-checks without re-parsing."""
+    root = _full_bundle_for_parse_count(tmp_path)
+    (root / "connectors.yaml").write_text(
+        "connectors:\n  grafana:\n    image: x:1\n  grafana:\n    image: x:2\n",
+        encoding="utf-8",
+    )
+
+    result = validate_bundle(root, enforces_tool_policy="curie/mcp-tool-policy@1")
+    codes = [e.code for e in result.errors]
+    assert codes == ["connectors.duplicate_connector"]
+
+
+def test_validate_bundle_single_parse_propagates_poison_on_invalid_mcp(
+    tmp_path: Path,
+) -> None:
+    """An unreadable .mcp.json poisons connector/policy cross-checks."""
+    root = _full_bundle_for_parse_count(tmp_path)
+    (root / ".mcp.json").write_text("{not valid json", encoding="utf-8")
+
+    result = validate_bundle(root, enforces_tool_policy="curie/mcp-tool-policy@1")
+    codes = [e.code for e in result.errors]
+    assert codes == ["mcp.invalid_json"]
