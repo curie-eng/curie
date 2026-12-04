@@ -140,6 +140,12 @@ def _child_outside_dispatch_window(recording):
         exchange["json"]["created_at"] = "2026-12-04T13:00:00Z"
 
 
+def _observed_wrapper_head(recording):
+    # Only the resolver's own wrapper read changes; the independent read (and
+    # the workflow file it selects) stays as recorded.
+    exchanges(recording, NIGHTLY_WRAPPER)[0]["json"]["head_sha"] = "1" * 40
+
+
 def _observed_child_pushed(recording):
     # The resolver's own read: it marks the child unconfirmed, yet the cron
     # exclusion still wins in the production judgment.
@@ -172,6 +178,7 @@ def _cron_not_in_workflow_file(recording):
         (_independent_child_branch, "schedule_read_child_branch_mismatch"),
         (_independent_wrapper_workflow, "schedule_read_wrapper_workflow_mismatch"),
         (_child_outside_dispatch_window, "schedule_read_child_window_mismatch"),
+        (_observed_wrapper_head, "schedule_read_wrapper_head_mismatch"),
         (_observed_child_pushed, "schedule_read_child_confirmed_mismatch"),
         (_independent_child_pushed, "schedule_read_child_event_mismatch"),
         (_independent_child_other_repository, "schedule_read_child_repository_mismatch"),
@@ -185,6 +192,7 @@ def _cron_not_in_workflow_file(recording):
         "independent-child-branch",
         "independent-wrapper-workflow",
         "child-outside-window",
+        "observed-wrapper-head",
         "observed-child-pushed",
         "independent-child-pushed",
         "independent-child-other-repository",
@@ -712,6 +720,48 @@ def _leg_2_manual_run_listed(inputs):
 
 
 @pytest.mark.parametrize(
+    ("event", "listed", "reason"),
+    [
+        ("workflow_dispatch", False, None),
+        ("workflow_dispatch", True, "production_listing_listed_manual_run"),
+        ("workflow_dispatch", None, "production_listing_unobserved"),
+        ("schedule", True, None),
+        ("schedule", False, "genuine_run_not_discovered"),
+        ("schedule", None, "genuine_run_not_discovered"),
+    ],
+)
+def test_leg2_production_listing_decides_manual_absence_and_genuine_discovery(
+    event, listed, reason
+):
+    from proactive_ci_legs import judge_production_listing
+
+    output = {"production_listing_lists_run": listed}
+    if reason is None:
+        judge_production_listing(event, output)
+    else:
+        with pytest.raises(Unverified, match=f"^{reason}$"):
+            judge_production_listing(event, output)
+
+
+def test_report_genuine_run_production_discovery_never_saw_is_not_genuine(tmp_path, candidate):
+    recording = load(SCHEDULED)
+    _, facts = admission_output(recording)
+    facts["production_listing_lists_run"] = False
+    legs = write_inputs(tmp_path, nightly=load(NIGHTLY), fixture=recording, facts=facts)
+    _, observed, _ = run_verify(tmp_path, candidate, legs)
+    leg_2 = observed["legs"]["leg_2_substituted_admission"]
+    assert (leg_2["status"], leg_2["reason"]) == ("fail", "genuine_run_not_discovered")
+    assert observed["admission"] == "failed"
+
+
+def _leg_2_listing_unavailable(inputs):
+    # An unavailable listing is no proof that the manual run was left out.
+    facts = json.loads(Path(inputs["admission_facts"]).read_text())
+    facts["production_listing_lists_run"] = None
+    Path(inputs["admission_facts"]).write_text(json.dumps(facts))
+
+
+@pytest.mark.parametrize(
     "edit, leg, reason",
     [
         (_leg_1_manual, "leg_1_schedule_read", "wrapper_not_scheduled"),
@@ -721,8 +771,18 @@ def _leg_2_manual_run_listed(inputs):
             "leg_2_substituted_admission",
             "production_listing_listed_manual_run",
         ),
+        (
+            _leg_2_listing_unavailable,
+            "leg_2_substituted_admission",
+            "production_listing_unobserved",
+        ),
     ],
-    ids=["leg-1-not-scheduled", "leg-2-issue-closed", "leg-2-manual-run-listed"],
+    ids=[
+        "leg-1-not-scheduled",
+        "leg-2-issue-closed",
+        "leg-2-manual-run-listed",
+        "leg-2-listing-unavailable",
+    ],
 )
 def test_report_a_failing_leg_fails_every_admission_step(tmp_path, candidate, edit, leg, reason):
     inputs = passing_inputs(tmp_path)
@@ -891,6 +951,41 @@ def test_leg2_trim_drops_human_actors_and_keeps_the_bot():
     assert child["actor"] == {"login": "github-actions[bot]", "type": "Bot"}
     serialized = json.dumps(trimmed).casefold()
     assert "octo-person" not in serialized and "octo-trigger" not in serialized
+
+
+def _with_real_log_urls(recording: dict) -> dict:
+    raw = copy.deepcopy(recording)
+    for exchange in raw["exchanges"]:
+        for holder, field in ((exchange, "url"), (exchange.get("headers") or {}, "location")):
+            value = holder.get(field)
+            if isinstance(value, str) and "recorded.blob.core.windows.net" in value:
+                holder[field] = value.replace(
+                    "recorded.blob.core.windows.net/actions-results/recorded/job-",
+                    "productionresultssa7.blob.core.windows.net/actions-results/"
+                    "0f6e12ec-7748-4fc2-91fa-0b6dc6861ee8/workflow-job-run-",
+                )
+    return raw
+
+
+def test_leg2_trim_replaces_private_log_storage_paths():
+    raw = _with_real_log_urls(load(DISPATCH))
+    assert "productionresultssa7" in json.dumps(raw)
+    trimmed = trim_recording(raw, jobs=_tracked_jobs(), anonymize={})
+    text = json.dumps(trimmed)
+    assert "productionresultssa7" not in text and "0f6e12ec" not in text
+    redirects = [e for e in trimmed["exchanges"] if e["status"] == 302]
+    blobs = [e for e in trimmed["exchanges"] if "blob.core.windows.net" in e["url"]]
+    assert redirects and len(blobs) == len(redirects)
+    # Each redirect points at exactly the URL its recorded GET was made to.
+    assert [e["headers"]["location"] for e in redirects] == [e["url"] for e in blobs]
+    assert trimmed == load(DISPATCH) | {"exchanges": trimmed["exchanges"]}
+
+
+def test_leg2_trim_refuses_a_log_body_with_no_redirect():
+    raw = _with_real_log_urls(load(DISPATCH))
+    raw["exchanges"] = [e for e in raw["exchanges"] if e["status"] != 302]
+    with pytest.raises(Unverified, match="^recording_log_blob_unlinked$"):
+        trim_recording(raw, jobs=_tracked_jobs(), anonymize={})
 
 
 def test_leg2_trim_refuses_when_a_human_login_survives():
@@ -1146,6 +1241,97 @@ def test_write_scope_leg2_gives_a_genuine_only_issue_the_genuine_note(monkeypatc
     assert f'"{GENUINE_TRIGGER}"' in notes[42]
     assert str(genuine_run) in notes[42]
     assert "substituted" not in notes[42]
+
+
+class _CleanupCluster:
+    """A candidate for `_clean_candidate`: the owned names, a real teardown
+    stack and a cluster that holds no namespace or PriorityClass."""
+
+    def __init__(self, workdir: Path, calls: list) -> None:
+        import factory_e2e as fe
+
+        self.namespace = "test-acme-fixture"
+        self.config = type("C", (), {"kube_context": "scratch-cluster"})()
+        self.workdir = workdir
+        self.workdir.mkdir(parents=True, exist_ok=True)
+        self.teardown = fe.Teardown()
+        self.run_id = None
+        self.calls = calls
+
+    def publication_namespace(self):
+        return self.namespace + "-publication"
+
+    def _namespace_absent(self, _name):
+        return True
+
+    def delete_namespaces(self):
+        self.calls.append(("namespaces", self.run_id))
+
+    def kubectl(self, *args):
+        assert args[:2] == ("get", "priorityclass")
+        return ""
+
+
+@pytest.mark.parametrize("registry_removed", [True, False], ids=["recovered", "registry-remains"])
+def test_cleanup_recovers_the_leg_2_install_journal(tmp_path, monkeypatch, registry_removed):
+    # Leg 2's install journals under leg-2-install/; cleanup must read it, and
+    # a registry it cannot remove fails cleanup instead of passing it.
+    config = {
+        "fixture": load(DISPATCH)["target"],
+        "install": {
+            "priority_classes": ["acme-platform", "acme-sandbox"],
+            "registry_port": 56160,
+        },
+    }
+    journal_dir = tmp_path / proactive_ci_live.LEG_2_INSTALL
+    journal_dir.mkdir()
+    journal_path = journal_dir / "candidate-resources.json"
+    journal_path.write_text(
+        json.dumps(
+            {
+                "candidate": "a" * 40,
+                "namespace": "test-acme-fixture",
+                "run_id": "run-2",
+                "registry": "test-acme-fixture-registry",
+                "context": "scratch-cluster",
+                "priority_classes": ["acme-platform", "acme-sandbox"],
+                "image_refs": ["localhost:56160/factory-e2e-x/curie-api@sha256:" + "0" * 64],
+            }
+        )
+    )
+    calls: list = []
+    made: list = []
+
+    def candidate(_config, _target, _sha, directory):
+        made.append(directory)
+        return _CleanupCluster(tmp_path / f"work-{len(made)}", calls)
+
+    def registry(_config, name, owner):
+        calls.append(("registry", name, owner))
+        if not registry_removed:
+            raise Unverified("candidate_registry_not_removed")
+        return {"registry_absent": True}
+
+    monkeypatch.setattr(proactive_ci_live, "_candidate", candidate)
+    monkeypatch.setattr(proactive_ci_live, "_delete_registry", registry)
+    monkeypatch.setattr(
+        proactive_ci_live, "_remove_image", lambda _c, ref: calls.append(("image", ref))
+    )
+    monkeypatch.setattr(
+        proactive_ci_live,
+        "_delete_priorities",
+        lambda _cand, names: calls.append(("priorities", tuple(names))),
+    )
+    if registry_removed:
+        proactive_ci_live._clean_candidate(config, "a" * 40, tmp_path)
+        assert json.loads(journal_path.read_text())["cleanup_verified"] is True
+    else:
+        with pytest.raises(Unverified, match="^candidate_cluster_cleanup_unverified$"):
+            proactive_ci_live._clean_candidate(config, "a" * 40, tmp_path)
+        assert "cleanup_verified" not in json.loads(journal_path.read_text())
+    assert made[0] == journal_dir
+    assert ("registry", "test-acme-fixture-registry", "run-2") in calls
+    assert ("namespaces", "run-2") in calls
 
 
 # --- the in-candidate drive's preconditions ------------------------------------------------

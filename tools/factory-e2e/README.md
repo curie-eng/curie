@@ -2032,7 +2032,7 @@ and neither a production code path:
    method but GET). It observes once and applies the production `judge` and the
    resolver's two post rules. Independent Runs API reads of the wrapper and the
    child, and the wrapper file at the wrapper's head, must confirm every
-   identity the resolver recorded: wrapper id, workflow and attempt, event
+   identity the resolver recorded: wrapper id, workflow, attempt and head, event
    `schedule`, child id, workflow, head SHA and branch (the observed target
    ref), the child created inside the dispatch window, the child confirmed by
    the resolver and shown by the Runs API as a dispatch in the same
@@ -2050,14 +2050,18 @@ and neither a production code path:
    leaves a workflow that is not enrolled alone), scales the workers to zero
    (an admitted WorkItem waits and pushes no branch), and runs
    `proactive_ci_admission.py` in the API pod. That install's evidence and
-   resource journal go to `leg-2-install/` under the evidence directory. That program holds the poll
+   resource journal go to `leg-2-install/` under the evidence directory, and
+   `cleanup` recovers that journal as well as the root one. That program holds
+   the poll
    pass lock, replaces the scheduled-run wiring in its own process with one
    that names the run, and calls the production `poll_scheduled`. Exactly two
    observed fields are substituted, the event (to `schedule`) and the fired
    cron (to the configured cron), in one function, `substitute_trigger`; the
    production observation, judgment, item, tracking issue and WorkItem
    admission do the rest. The leg passes only when the changed fields are
-   exactly within event and cron, the run settles `admitted`, and the seeded
+   exactly within event and cron, the production listing was read and did not
+   list the manual run (a schedule run counts as genuine only when it did),
+   the run settles `admitted`, and the seeded
    assertion has one item with one open tracking issue (its title and marker
    as intake writes them) and a WorkItem. The program lists the fixture's
    issues (retrying, within a bound, until the listing shows the linked
@@ -2106,7 +2110,9 @@ python3 tools/factory-e2e/proactive_ci_legs.py record-fixture-run --config CONFI
 Both read through the production resolver, read-only, and keep only the fields
 the resolver and the judges read, as
 `apps/api/tests/fixtures/scheduled_nightly/README.md` describes: no human login,
-job logs cut to their env echo groups, and signed log URLs replaced. A fixture
+job logs cut to their env echo groups, and each signed log URL (storage
+account and object path included) replaced, in the redirect and its GET alike,
+by a synthetic URL named by the job id. A fixture
 recording is published as `acme-corp/acme-fixture` with repository id `701`. A
 recording that does not replay to the live observation is never written.
 

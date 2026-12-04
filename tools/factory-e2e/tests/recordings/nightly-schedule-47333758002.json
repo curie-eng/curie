@@ -837,13 +837,13 @@
       "status": 302,
       "url": "/actions/jobs/145043753828/logs",
       "headers": {
-        "location": "https://productionresultssa15.blob.core.windows.net/actions-results/d7145be9-e03c-89b8-8ed1-ba673de67dfa/workflow-job-run-8ba7464c-dd0f-5aba-a5ed-fa3d59f97ece/logs/job/job-logs.txt?sv=recorded&sig=redacted"
+        "location": "https://recorded.blob.core.windows.net/actions-results/recorded/job-145043753828/logs/job/job-logs.txt?sv=recorded&sig=redacted"
       }
     },
     {
       "method": "GET",
       "status": 200,
-      "url": "https://productionresultssa15.blob.core.windows.net/actions-results/d7145be9-e03c-89b8-8ed1-ba673de67dfa/workflow-job-run-8ba7464c-dd0f-5aba-a5ed-fa3d59f97ece/logs/job/job-logs.txt?sv=recorded&sig=redacted",
+      "url": "https://recorded.blob.core.windows.net/actions-results/recorded/job-145043753828/logs/job/job-logs.txt?sv=recorded&sig=redacted",
       "text": "\ufeff2026-12-04T12:23:17.8082838Z ##[group]Run set -euo pipefail\n2026-12-04T12:23:17.8083436Z \u001b[36;1mset -euo pipefail\u001b[0m\n2026-12-04T12:23:19.7921979Z shell: /usr/bin/bash -e {0}\n2026-12-04T12:23:19.7922722Z env:\n2026-12-04T12:23:19.7924995Z   GH_TOKEN: ***\n2026-12-04T12:23:19.7925294Z   GH_REPO: curie-eng/curie\n2026-12-04T12:23:19.7925594Z   EVENT_NAME: schedule\n2026-12-04T12:23:19.7925903Z   SCHEDULE: 15 12 * * *\n2026-12-04T12:23:19.7926214Z   INPUT_REF: \n2026-12-04T12:23:19.7926476Z   INPUT_NIGHTLY: \n2026-12-04T12:23:19.7927005Z ##[endgroup]\n2026-12-04T12:23:19.8172310Z ##[group]Run set -euo pipefail\n2026-12-04T12:23:19.8172675Z \u001b[36;1mset -euo pipefail\u001b[0m\n2026-12-04T12:23:19.8203953Z shell: /usr/bin/bash -e {0}\n2026-12-04T12:23:19.8204297Z env:\n2026-12-04T12:23:19.8206218Z   GH_TOKEN: ***\n2026-12-04T12:23:19.8206496Z   GH_REPO: curie-eng/curie\n2026-12-04T12:23:19.8206770Z   TARGET_REF: main\n2026-12-04T12:23:19.8207091Z   NIGHTLY: false\n2026-12-04T12:23:19.8207358Z ##[endgroup]\n"
     },
     {
@@ -851,13 +851,13 @@
       "status": 302,
       "url": "/actions/jobs/145043833964/logs",
       "headers": {
-        "location": "https://productionresultssa15.blob.core.windows.net/actions-results/d7145be9-e03c-89b8-8ed1-ba673de67dfa/workflow-job-run-bab577c3-d24e-5ab9-802f-07c5e06bdae9/logs/job/job-logs.txt?sv=recorded&sig=redacted"
+        "location": "https://recorded.blob.core.windows.net/actions-results/recorded/job-145043833964/logs/job/job-logs.txt?sv=recorded&sig=redacted"
       }
     },
     {
       "method": "GET",
       "status": 200,
-      "url": "https://productionresultssa15.blob.core.windows.net/actions-results/d7145be9-e03c-89b8-8ed1-ba673de67dfa/workflow-job-run-bab577c3-d24e-5ab9-802f-07c5e06bdae9/logs/job/job-logs.txt?sv=recorded&sig=redacted",
+      "url": "https://recorded.blob.core.windows.net/actions-results/recorded/job-145043833964/logs/job/job-logs.txt?sv=recorded&sig=redacted",
       "text": "\ufeff2026-12-04T12:23:27.1029670Z ##[group]Run python3 - <<'PY'\n2026-12-04T12:23:27.1030556Z \u001b[36;1mpython3 - <<'PY'\u001b[0m\n2026-12-04T12:23:27.3046417Z shell: /usr/bin/bash -e {0}\n2026-12-04T12:23:27.3047375Z env:\n2026-12-04T12:23:27.3050940Z   GH_TOKEN: ***\n2026-12-04T12:23:27.3051319Z   GH_REPO: curie-eng/curie\n2026-12-04T12:23:27.3051725Z   CI_RUN_ID: 47333778470\n2026-12-04T12:23:27.3052107Z ##[endgroup]\n"
     },
     {

@@ -314,6 +314,45 @@ def _redacted_location(url: str) -> str:
     return urlunsplit(parts._replace(query=REDACTED_LOG_QUERY))
 
 
+_JOB_LOGS = re.compile(r"/actions/jobs/(\d+)/logs")
+SYNTHETIC_LOG_HOST = "recorded.blob.core.windows.net"
+
+
+def synthetic_log_urls(exchanges: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Replace each job-log redirect target, and the GET that follows it, with
+    one synthetic URL named by the job id the recording already holds. The
+    signed URL's storage account and object path name the real run's private
+    storage; replay still follows the redirect to the recorded body.
+    Idempotent: a synthetic URL maps to itself."""
+
+    def key(url: str) -> str:
+        return urlunsplit(urlsplit(url)._replace(query=""))
+
+    targets: dict[str, str] = {}
+    for exchange in exchanges:
+        match = _JOB_LOGS.fullmatch(str(exchange.get("url", "")))
+        location = (exchange.get("headers") or {}).get("location")
+        if match and isinstance(location, str):
+            synthetic = urlunsplit(
+                (
+                    "https",
+                    SYNTHETIC_LOG_HOST,
+                    f"/actions-results/recorded/job-{match.group(1)}/logs/job/job-logs.txt",
+                    REDACTED_LOG_QUERY,
+                    "",
+                )
+            )
+            targets[key(location)] = synthetic
+            exchange["headers"] = {"location": synthetic}
+    for exchange in exchanges:
+        url = str(exchange.get("url", ""))
+        if _is_log_url(url):
+            if key(url) not in targets:
+                raise Unverified("recording_log_blob_unlinked")
+            exchange["url"] = targets[key(url)]
+    return exchanges
+
+
 def _is_log_url(url: str) -> bool:
     parts = urlsplit(url)
     host = parts.hostname or ""
@@ -374,7 +413,7 @@ def trim_recording(
                 out["json"] = _trim_body(kind, exchange["json"], jobs)
         trimmed_exchanges.append(out)
     trimmed = {key: value for key, value in recording.items() if key != "exchanges"}
-    trimmed["exchanges"] = trimmed_exchanges
+    trimmed["exchanges"] = synthetic_log_urls(trimmed_exchanges)
     serialized = json.dumps(trimmed)
     for key in sorted(anonymize, key=len, reverse=True):
         serialized = _token(key).sub(lambda _m, k=key: anonymize[k], serialized)
@@ -669,6 +708,9 @@ def judge_schedule_read(
         ("wrapper_workflow", wrapper.get("workflow_id") == nightly["wrapper_workflow_id"]),
         ("wrapper_repository", wrapper.get("repository_id") == nightly["repository_id"]),
         ("wrapper_attempt", wrapper.get("run_attempt") == obs.get("wrapper_attempt")),
+        # The workflow file is read at the Runs API's wrapper head, so that
+        # head must be the one the resolver observed.
+        ("wrapper_head", wrapper.get("head_sha") == obs.get("wrapper_head_sha")),
         ("attempt_read", obs.get("child_attempt_read") == 1),
         ("child_id", child.get("id") == obs.get("child_run_id")),
         ("child_head", child.get("head_sha") == obs.get("child_head_sha")),
@@ -904,6 +946,22 @@ def judge_substituted_admission(
     }
 
 
+def judge_production_listing(event: Any, output: dict[str, Any]) -> None:
+    """What the production listing must have shown of leg 2's run. A manual
+    run passes only when the listing was read and did not list it; a schedule
+    run counts as genuine only when production discovery listed it. An
+    unavailable listing proves neither."""
+
+    listed = output.get("production_listing_lists_run")
+    if event == "workflow_dispatch":
+        if listed is True:
+            raise Unverified("production_listing_listed_manual_run")
+        if listed is not False:
+            raise Unverified("production_listing_unobserved")
+    elif event == "schedule" and listed is not True:
+        raise Unverified("genuine_run_not_discovered")
+
+
 def leg_2_trigger_fields(target: FixtureTarget, output: dict[str, Any]) -> dict[str, Any]:
     """The trigger basis and original event and cron every leg 2 report carries."""
 
@@ -935,10 +993,7 @@ def leg_2_report(target: FixtureTarget, pod_output: Any) -> dict[str, Any]:
             substitution,
             output.get("resolution"),
         )
-        if report["original_event"] == "workflow_dispatch" and output.get(
-            "production_listing_lists_run"
-        ):
-            raise Unverified("production_listing_listed_manual_run")
+        judge_production_listing(report["original_event"], output)
         admission = judge_substituted_admission(target, resolution, output)
     except Unverified as error:
         return {**report, "status": "fail", "reason": str(error)}
@@ -1002,10 +1057,7 @@ async def scripted_substituted_admission(
     base = leg_2_trigger_fields(target, output)
     try:
         resolution = await replay_substituted_resolution(target, recording)
-        if resolution["original_event"] == "workflow_dispatch" and output.get(
-            "production_listing_lists_run"
-        ):
-            raise Unverified("production_listing_listed_manual_run")
+        judge_production_listing(resolution["original_event"], output)
         admission = judge_substituted_admission(target, resolution, output)
     except Unverified as error:
         return {**base, "status": "fail", "reason": str(error)}
