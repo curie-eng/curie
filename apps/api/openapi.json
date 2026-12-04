@@ -10390,7 +10390,7 @@
             "$ref": "#/components/schemas/FactoryAutonomyRepositoryIn"
           },
           "workflow_id": {
-            "maximum": 9.223372036854776e+18,
+            "maximum": 9007199254740991.0,
             "minimum": 1.0,
             "title": "Workflow Id",
             "type": "integer"
@@ -10627,7 +10627,7 @@
             "$ref": "#/components/schemas/FactoryAutonomyRepositoryIdentity"
           },
           "workflow_id": {
-            "maximum": 9.223372036854776e+18,
+            "maximum": 9007199254740991.0,
             "minimum": 1.0,
             "title": "Workflow Id",
             "type": "integer"
@@ -26248,11 +26248,18 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
+                  "anyOf": [
+                    {
+                      "$ref": "#/components/schemas/HTTPValidationError"
+                    },
+                    {
+                      "$ref": "#/components/schemas/FactoryAutonomyRefusal"
+                    }
+                  ]
                 }
               }
             },
-            "description": "Validation Error"
+            "description": "Validation error or `repository_not_bound`"
           }
         },
         "summary": "Enroll Factory Autonomy Workflow",

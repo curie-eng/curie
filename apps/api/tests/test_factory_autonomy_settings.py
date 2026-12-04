@@ -34,6 +34,8 @@ from curie_api.factory_autonomy_store import (
     RepositoryNotBound,
     WorkflowNotEnrolled,
     compare_and_set_in,
+    enroll_workflow_in,
+    readback_at_in,
 )
 from curie_api.forges.config import ForgesConfig
 from curie_api.forges.types import Actor, RepositoryRef
@@ -531,5 +533,56 @@ def test_the_in_transaction_change_rolls_back_with_its_callers_transaction(
         assert await store.resolve(agent_id, PILOT) == EffectivePolicy(
             level=AutonomyLevel.AUTONOMOUS, version=2, source="override"
         )
+
+    _run(body)
+
+
+def test_the_in_transaction_readback_is_the_version_its_change_answered(
+    clean_db: None,
+) -> None:
+    async def body(
+        sessions: async_sessionmaker[AsyncSession], store: PostgresPolicySettings
+    ) -> None:
+        agent_id = await _agent(sessions)
+        async with sessions.begin() as session:
+            enrollment = await enroll_workflow_in(session, agent_id, PILOT, ADA, FORGES)
+            assert enrollment == Enrollment(enrolled=True, version=1)
+            enrolled = await readback_at_in(session, agent_id, enrollment.version)
+            assert enrolled.version == 1
+            assert enrolled.workflows[0].override == PILOT_CI_OVERRIDE
+        async with sessions.begin() as session:
+            trusted = FactoryDefault(level=AutonomyLevel.TRUSTED)
+            assert await compare_and_set_in(session, agent_id, trusted, 1, ADA) == (
+                PolicyUpdated(2)
+            )
+            # Uncommitted, and read under the lock the change holds.
+            policy = await readback_at_in(session, agent_id, 2)
+            assert (policy.version, policy.default.level, policy.default.updated_by) == (
+                2,
+                AutonomyLevel.TRUSTED,
+                ADA,
+            )
+            with pytest.raises(RuntimeError):
+                await readback_at_in(session, agent_id, 1)
+        assert await store.read_policy(agent_id) == policy
+
+        # A change that found no policy row reads the initial default, even
+        # after a concurrent first write commits before its readback.
+        unwritten = await _agent(sessions)
+        async with sessions.begin() as session:
+            unchanged = FactoryDefault(level=INITIAL_FACTORY_LEVEL)
+            assert await compare_and_set_in(session, unwritten, unchanged, 0, ADA) == (
+                PolicyUpdated(0)
+            )
+            off = FactoryDefault(level=AutonomyLevel.OFF)
+            assert await store.compare_and_set(unwritten, off, 0, GRACE) == PolicyUpdated(1)
+            initial = await readback_at_in(session, unwritten, 0)
+            assert (initial.version, initial.default.level, initial.workflows) == (
+                0,
+                INITIAL_FACTORY_LEVEL,
+                (),
+            )
+            assert initial.default.updated_by is None
+        assert (await store.read_policy(unwritten)).version == 1
 
     _run(body)

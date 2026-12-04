@@ -20,17 +20,19 @@ Inputs a change cannot influence together:
 
 Each path gets one reason, in this precedence:
 
-1. invalid path, symlink or submodule entry: unknown;
+1. invalid path, or a ``special`` entry (symlink, submodule, or a file type
+   the change does not establish): unknown;
 2. boundary definition source (``AGENTS.md``, ``docs/interfaces.md``,
    ``docs/parity-seams.md``, ``docs/interfaces/**/INTERFACE.md``):
    architecture;
-3. public API manifest (``PUBLIC_API_MANIFESTS``): architecture. A new public
-   API must ask. Every route change regenerates ``apps/api/openapi.json`` and
-   the UI's generated wire types, and every CLI verb change regenerates
-   ``cli/command-manifest.json`` and the UI's generated command manifest; CI
-   drift gates fail a change that skips the regeneration. So a change that adds
-   or alters a public API touches one of these files, and that is how it is
-   recognized, without trusting anything the change says about itself;
+3. public API surface: architecture. A new public API must ask. The generated
+   manifests (``PUBLIC_API_MANIFESTS``) change with every route or CLI verb
+   change, but only when the change regenerates them; the CI drift gate that
+   enforces regeneration runs after classification, so a change that edits a
+   route and skips the regeneration would otherwise read as an ordinary edit.
+   The source modules that define the surface (``PUBLIC_API_SOURCES``) are
+   therefore architecture too, without trusting anything the change says about
+   itself;
 4. known contract path, inside or outside a service: shared_contract;
 5. inside a service: that service, structural (added, deleted, renamed,
    copied to, mode changed) or modified;
@@ -42,7 +44,15 @@ Aggregate: any architecture or unknown path makes the requirement unknown
 are unknown (uncertain consumer); otherwise the highest of shared_contract
 (AUTONOMOUS, 4), service_structure (TRUSTED, 3) and implementation (GUIDED, 2).
 An empty change and an incomplete catalog are unknown. "Unknown" is ``None``
-and is never admitted; Off (0) and Supervised (1) admit nothing.
+and is never admitted; Off (0) and Supervised (1) admit nothing, and the
+architecture and unknown categories are never admitted at any level.
+
+A trusted source that yields no entries makes the catalog incomplete: an
+``AGENTS.md`` with no directory map services, a ``docs/interfaces.md`` that
+links no ``INTERFACE.md``, and a ``docs/parity-seams.md`` or linked
+``INTERFACE.md`` that contributes no contract file to the built catalog. An
+emptied registry would otherwise silently drop the contracts recorded only
+there and lower their edits to Guided or Trusted.
 
 Contract entry rules (documented choice). Contracts are FILES: an entry
 matches only the exact path it names. A directory named in a seam entry (for
@@ -76,6 +86,7 @@ __all__ = [
     "INTERFACES_MD",
     "PARITY_SEAMS_MD",
     "PUBLIC_API_MANIFESTS",
+    "PUBLIC_API_SOURCES",
     "SERVICE_STRUCTURE",
     "SHARED_CONTRACT",
     "TRUSTED",
@@ -92,6 +103,7 @@ __all__ = [
     "combine",
     "contract_candidates",
     "is_boundary_source",
+    "is_public_api_source",
     "linked_interface_docs",
     "load_catalog",
     "parse_services",
@@ -109,6 +121,16 @@ PUBLIC_API_MANIFESTS: tuple[str, ...] = (
     "apps/ui/src/api/generated.ts",
     "apps/ui/src/generated/commandManifest.ts",
     "cli/command-manifest.json",
+)
+
+# Source modules that define the public API, matched as directory prefixes;
+# see rule 3 in the module docstring. A route, request or response schema, or
+# CLI argument change edits one of these whether or not the change regenerates
+# the manifests above, so an edit here asks instead of reading as Guided.
+PUBLIC_API_SOURCES: tuple[str, ...] = (
+    "apps/api/src/curie_api/routers",
+    "apps/api/src/curie_api/schemas",
+    "cli/src/args",
 )
 
 IMPLEMENTATION = "implementation"
@@ -129,13 +151,13 @@ _RANK: dict[str, int] = {
     UNKNOWN: 5,
     ARCHITECTURE: 6,
 }
-_REQUIRED: dict[str, int | None] = {
+# The only categories that can ever be admitted, with the least level each needs.
+_ADMISSIBLE: dict[str, int] = {
     IMPLEMENTATION: GUIDED,
     SERVICE_STRUCTURE: TRUSTED,
     SHARED_CONTRACT: AUTONOMOUS,
-    UNKNOWN: None,
-    ARCHITECTURE: None,
 }
+_REQUIRED: dict[str, int | None] = {**_ADMISSIBLE, UNKNOWN: None, ARCHITECTURE: None}
 _CONTRACT_EXISTENCE_READS = 8
 
 type ChangeStatus = Literal[
@@ -158,7 +180,10 @@ type ReadBaseFile = Callable[[str], Awaitable[str | None]]
 class ChangedPath:
     """One repository-relative path a change touches.
 
-    ``special`` marks a symlink or submodule entry, which is always unknown.
+    ``special`` marks an entry that is not known to be a regular file: a
+    symlink, a submodule, or an entry whose file type the change does not
+    establish (for example a pure rename or copy that carries no file mode).
+    It is always unknown.
     """
 
     path: str
@@ -185,7 +210,13 @@ class BoundaryCatalog:
 
     @property
     def known_roots(self) -> frozenset[str]:
-        paths = (*self.services, *self.contracts, *PUBLIC_API_MANIFESTS, INTERFACES_MD)
+        paths = (
+            *self.services,
+            *self.contracts,
+            *PUBLIC_API_MANIFESTS,
+            *PUBLIC_API_SOURCES,
+            INTERFACES_MD,
+        )
         return frozenset(path.split("/", 1)[0] for path in paths)
 
 
@@ -314,9 +345,9 @@ async def load_catalog(read: ReadBaseFile) -> BoundaryCatalog | IncompleteCatalo
             reasons.append(f"base source missing: {path}")
         else:
             texts[path] = text
-    seam_texts: list[str] = []
+    seam_texts: dict[str, str] = {}
     if PARITY_SEAMS_MD in texts:
-        seam_texts.append(texts[PARITY_SEAMS_MD])
+        seam_texts[PARITY_SEAMS_MD] = texts[PARITY_SEAMS_MD]
     if INTERFACES_MD in texts:
         docs = linked_interface_docs(texts[INTERFACES_MD])
         if not docs:
@@ -326,13 +357,26 @@ async def load_catalog(read: ReadBaseFile) -> BoundaryCatalog | IncompleteCatalo
             if text is None:
                 reasons.append(f"base source missing: {doc}")
             else:
-                seam_texts.append(text)
+                seam_texts[doc] = text
     services = parse_services(texts[AGENTS_MD]) if AGENTS_MD in texts else ()
     if AGENTS_MD in texts and not services:
         reasons.append(f"base source malformed: {AGENTS_MD} has no directory map services")
     if reasons:
         return IncompleteCatalog(reasons=tuple(sorted(reasons)))
-    return await build_catalog(services, contract_candidates(seam_texts), read)
+    catalog = await build_catalog(services, contract_candidates(seam_texts.values()), read)
+    # Every seam source must contribute at least one contract file; see the
+    # module docstring. An emptied registry is incomplete, never a smaller catalog.
+    kept = frozenset(catalog.contracts)
+    for path, text in seam_texts.items():
+        if not any(entry in kept for entry, _ in contract_candidates((text,))):
+            reasons.append(f"base source malformed: {path} names no contract files")
+    if reasons:
+        return IncompleteCatalog(reasons=tuple(sorted(reasons)))
+    return catalog
+
+
+def is_public_api_source(path: str) -> bool:
+    return any(_under(path, root) for root in PUBLIC_API_SOURCES)
 
 
 def is_boundary_source(path: str) -> bool:
@@ -384,11 +428,13 @@ def classify_changes(
         if not _valid_path(path):
             key = (UNKNOWN, "invalid path")
         elif path in special:
-            key = (UNKNOWN, "symlink or submodule change")
+            key = (UNKNOWN, "symlink, submodule or unestablished file type")
         elif is_boundary_source(path):
             key = (ARCHITECTURE, "boundary definition changed")
         elif path in PUBLIC_API_MANIFESTS:
             key = (ARCHITECTURE, "public API manifest changed")
+        elif is_public_api_source(path):
+            key = (ARCHITECTURE, "public API source changed")
         elif path in contracts:
             key = (SHARED_CONTRACT, "known contract path")
         elif (service := _service_of(path, catalog.services)) is not None:
@@ -429,28 +475,50 @@ def _requirement_rank(value: int | None) -> int:
     return _MAX_LEVEL + 1 if value is None else value
 
 
-def combine(derived: Scope, model: Scope) -> Scope:
-    """Merge the derived and model results; the model can never lower the requirement.
+def _known_category(category: object) -> str:
+    """A category outside the vocabulary is uncertain scope, so it counts as unknown."""
+    return category if isinstance(category, str) and category in _RANK else UNKNOWN
 
-    Unknown dominates, otherwise the higher level wins and its category is
-    returned (the derived one on a tie). A model requirement that is not a
-    level 0..4 counts as unknown. Evidence is the union, labelled by
-    provenance.
+
+def combine(derived: Scope, model: Scope) -> Scope:
+    """Merge the derived and model results; the model can raise but never waive.
+
+    The stricter category wins (architecture, then unknown, then
+    shared_contract, service_structure, implementation; the derived one on a
+    tie), and the requirement is the highest of both requirements and both
+    categories' own requirements, so a category can never travel with a level
+    below the one it needs. A category outside the vocabulary and a
+    requirement that is not a level 0..4 count as unknown. The result is
+    always consistent: architecture and unknown carry None, and a None
+    requirement never carries an admissible category. Evidence is the union,
+    labelled by provenance.
     """
-    derived_required = _normalized_required(derived.required)
-    model_required = _normalized_required(model.required)
-    if _requirement_rank(model_required) > _requirement_rank(derived_required):
-        category, required = model.category, model_required
-    else:
-        category, required = derived.category, derived_required
+    categories = (_known_category(derived.category), _known_category(model.category))
+    category = max(categories, key=lambda name: _RANK[name])
+    requirements = (
+        _normalized_required(derived.required),
+        _normalized_required(model.required),
+        *(_REQUIRED[name] for name in categories),
+    )
+    required = max(requirements, key=_requirement_rank)
+    if required is None and category in _ADMISSIBLE:
+        category = UNKNOWN
     evidence = {f"derived: {entry}" for entry in derived.evidence}
     evidence.update(f"model: {entry}" for entry in model.evidence)
     return Scope(category=category, evidence=tuple(sorted(evidence)), required=required)
 
 
 def admits(level: int, scope: Scope) -> bool:
-    """True only for a known requirement at or below ``level``, from Guided up."""
+    """True only for an admissible category whose requirement is at or below ``level``.
+
+    Architecture, unknown and any other category are refused at every level,
+    whatever the numeric requirement says; Off and Supervised admit nothing;
+    a known category never admits below its own requirement.
+    """
     if _normalized_required(level) is None or level < GUIDED:
         return False
+    floor = _ADMISSIBLE.get(scope.category) if isinstance(scope.category, str) else None
     required = _normalized_required(scope.required)
-    return required is not None and level >= required
+    if floor is None or required is None:
+        return False
+    return level >= max(required, floor)

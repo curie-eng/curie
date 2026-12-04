@@ -146,6 +146,22 @@ rename to {new}
 """
 
 
+def rename_with_mode(old: str, new: str, mode: str = "100644") -> str:
+    """A rename with a content change: git prints the file mode on the index line."""
+    return f"""\
+diff --git a/{old} b/{new}
+similarity index 90%
+rename from {old}
+rename to {new}
+index 3b18e51..a4c2f9d {mode}
+--- a/{old}
++++ b/{new}
+@@ -1 +1 @@
+-OLD = 1
++NEW = 1
+"""
+
+
 def _bytes(*sections: str) -> bytes:
     return "".join(sections).encode()
 
@@ -173,18 +189,88 @@ def test_rename_counts_both_paths() -> None:
         "apps/api/tests/ids.json",
         "tests/vectors/approval-action-ids.json",
     )
+    # A pure rename carries no file mode, so its file type is not established.
     assert set(parse_patch(patch)) == {
-        ChangedPath("tests/vectors/approval-action-ids.json", "renamed_from"),
-        ChangedPath("apps/api/tests/ids.json", "renamed_to"),
+        ChangedPath("tests/vectors/approval-action-ids.json", "renamed_from", special=True),
+        ChangedPath("apps/api/tests/ids.json", "renamed_to", special=True),
     }
-    # Moving a contract file out keeps the contract requirement.
-    assert _classify(patch).required_level == AutonomyLevel.AUTONOMOUS
+    assert _classify(patch).required_level == "unknown"
+    # With a regular file mode, moving a contract file out keeps the contract requirement.
+    moded = _bytes(
+        rename_with_mode("tests/vectors/approval-action-ids.json", "apps/api/tests/ids.json")
+    )
+    assert _classify(moded).required_level == AutonomyLevel.AUTONOMOUS
 
 
 def test_rename_across_services_is_unknown() -> None:
-    patch = _bytes(rename("apps/api/src/util.py", "cli/src/util.py"))
+    patch = _bytes(rename_with_mode("apps/api/src/util.py", "cli/src/util.py"))
     result = _classify(patch)
     assert (result.category, result.required_level) == ("unknown", "unknown")
+    assert any("non-contract paths span services apps/api, cli" in e for e in result.evidence)
+
+
+PURE_COPY = """\
+diff --git a/apps/api/src/a.py b/apps/api/src/b.py
+similarity index 100%
+copy from apps/api/src/a.py
+copy to apps/api/src/b.py
+"""
+
+
+@pytest.mark.parametrize(
+    "patch",
+    [
+        pytest.param(_bytes(rename("apps/api/src/a.py", "apps/api/src/b.py")), id="pure-rename"),
+        pytest.param(PURE_COPY.encode(), id="pure-copy"),
+    ],
+)
+def test_rename_or_copy_without_a_file_mode_is_unknown(patch: bytes) -> None:
+    # The same header shape describes a symlink, so a one-service rename or copy
+    # with no mode must not classify as service_structure.
+    assert all(change.special for change in parse_patch(patch))
+    result = _classify(patch)
+    assert (result.category, result.required_level) == ("unknown", "unknown")
+    assert result.evidence == (
+        "unknown: symlink, submodule or unestablished file type: "
+        "apps/api/src/a.py, apps/api/src/b.py",
+    )
+
+
+@pytest.mark.parametrize(
+    "patch",
+    [
+        pytest.param(
+            _bytes(rename_with_mode("apps/api/src/a.py", "apps/api/src/b.py")), id="index-644"
+        ),
+        pytest.param(
+            _bytes(rename_with_mode("apps/api/src/a.py", "apps/api/src/b.py", "100755")),
+            id="index-755",
+        ),
+        pytest.param(
+            b"diff --git a/apps/api/src/a.py b/apps/api/src/b.py\n"
+            b"old mode 100644\n"
+            b"new mode 100755\n"
+            b"similarity index 100%\n"
+            b"rename from apps/api/src/a.py\n"
+            b"rename to apps/api/src/b.py\n",
+            id="mode-lines",
+        ),
+    ],
+)
+def test_rename_with_a_regular_file_mode_classifies_normally(patch: bytes) -> None:
+    assert not any(change.special for change in parse_patch(patch))
+    result = _classify(patch)
+    assert (result.category, result.required_level) == (
+        "service_structure",
+        AutonomyLevel.TRUSTED,
+    )
+
+
+@pytest.mark.parametrize("mode", ["120000", "160000"])
+def test_rename_with_a_symlink_or_gitlink_mode_stays_special(mode: str) -> None:
+    patch = _bytes(rename_with_mode("apps/api/src/a.py", "apps/api/src/b.py", mode))
+    assert all(change.special for change in parse_patch(patch))
+    assert _classify(patch).required_level == "unknown"
 
 
 def test_copy_counts_source_and_destination() -> None:
@@ -410,6 +496,19 @@ def test_missing_base_source_is_unknown_even_when_the_patch_adds_it(missing: str
     )
 
 
+def test_empty_parity_registry_is_unknown() -> None:
+    # An emptied registry must not build a smaller catalog that lowers its contracts.
+    files = {**BASE, "docs/parity-seams.md": ""}
+    patch = _bytes(modify("tests/vectors/approval-action-ids.json"))
+    assert _classify(patch, files) == ScopeClassification(
+        category="unknown",
+        evidence=("unknown: base source malformed: docs/parity-seams.md names no contract files",),
+        required_level="unknown",
+    )
+    # Liveness: the same patch against the non-empty registry is a known contract.
+    assert _classify(patch).required_level == AutonomyLevel.AUTONOMOUS
+
+
 # Mapping, combine, admits over the frozen types
 
 
@@ -438,14 +537,42 @@ def test_model_unknown_dominates() -> None:
     assert (combined.category, combined.required_level) == ("unknown", "unknown")
 
 
-ADMITTED = {(level, required) for level in (2, 3, 4) for required in range(level + 1)}
+@pytest.mark.parametrize("category", ["architecture", "unknown"])
+def test_model_architecture_with_a_level_cannot_proceed(category: str) -> None:
+    derived = _classify(_bytes(modify("apps/api/src/a.py")))
+    assert derived.required_level is AutonomyLevel.GUIDED
+    model = ScopeClassification(category, ("needs a new seam",), AutonomyLevel.AUTONOMOUS)
+    combined = combine(derived, model)
+    assert (combined.category, combined.required_level) == (category, "unknown")
+    assert not any(admits(level, combined) for level in AutonomyLevel)
+    # admits refuses the category even when a numeric level is attached.
+    assert not any(admits(level, model) for level in AutonomyLevel)
+
+
+def test_model_raises_guided_to_trusted() -> None:
+    derived = _classify(_bytes(modify("apps/api/src/a.py")))
+    model = ScopeClassification("service_structure", ("adds a module",), AutonomyLevel.TRUSTED)
+    combined = combine(derived, model)
+    assert (combined.category, combined.required_level) == (
+        "service_structure",
+        AutonomyLevel.TRUSTED,
+    )
+    assert admits(AutonomyLevel.TRUSTED, combined)
+    assert not admits(AutonomyLevel.GUIDED, combined)
+
+
+FLOOR = {"implementation": 2, "service_structure": 3, "shared_contract": 4}
 
 
 @pytest.mark.parametrize("level", list(AutonomyLevel))
 @pytest.mark.parametrize("required", [*AutonomyLevel, "unknown"])
-def test_admits_matrix(level: AutonomyLevel, required: AutonomyLevel | str) -> None:
-    classification = ScopeClassification("any", (), required)  # type: ignore[arg-type]
-    expected = required != "unknown" and (int(level), int(required)) in ADMITTED
+@pytest.mark.parametrize("category", [*FLOOR, "architecture", "unknown", "any"])
+def test_admits_matrix(level: AutonomyLevel, required: AutonomyLevel | str, category: str) -> None:
+    classification = ScopeClassification(category, (), required)  # type: ignore[arg-type]
+    floor = FLOOR.get(category)
+    expected = (
+        floor is not None and required != "unknown" and int(level) >= max(int(required), floor)
+    )
     assert admits(level, classification) is expected
 
 
@@ -463,15 +590,12 @@ def test_repo_one_line_approval_principal_edit_is_shared_contract(
     )
 
 
-def test_repo_route_added_in_existing_router_with_openapi_is_architecture(
-    repo_catalog: BoundaryCatalog,
-) -> None:
-    router_path = "apps/api/src/curie_api/routers/agent_access.py"
-    router = f"""\
-diff --git a/{router_path} b/{router_path}
+ROUTER_PATH = "apps/api/src/curie_api/routers/agent_access.py"
+ROUTER_PATCH = f"""\
+diff --git a/{ROUTER_PATH} b/{ROUTER_PATH}
 index 4c1d2e3..9a8b7c6 100644
---- a/{router_path}
-+++ b/{router_path}
+--- a/{ROUTER_PATH}
++++ b/{ROUTER_PATH}
 @@ -120,3 +120,8 @@ async def list_agent_access(
      return AgentAccessList(items=items)
 
@@ -482,6 +606,22 @@ index 4c1d2e3..9a8b7c6 100644
 +
 +
 """
+
+
+def test_repo_route_added_without_regenerating_openapi_is_architecture(
+    repo_catalog: BoundaryCatalog,
+) -> None:
+    result = classify(repo_catalog, _bytes(ROUTER_PATCH))
+    assert result == ScopeClassification(
+        category="architecture",
+        evidence=(f"architecture: public API source changed: {ROUTER_PATH}",),
+        required_level="unknown",
+    )
+
+
+def test_repo_route_added_in_existing_router_with_openapi_is_architecture(
+    repo_catalog: BoundaryCatalog,
+) -> None:
     openapi = """\
 diff --git a/apps/api/openapi.json b/apps/api/openapi.json
 index 0f1e2d3..4c5b6a7 100644
@@ -502,7 +642,7 @@ index 0f1e2d3..4c5b6a7 100644
        "get": {
          "operationId": "list_approval_routes",
 """
-    result = classify(repo_catalog, _bytes(router, openapi))
+    result = classify(repo_catalog, _bytes(ROUTER_PATCH, openapi))
     assert (result.category, result.required_level) == ("architecture", "unknown")
     assert "architecture: public API manifest changed: apps/api/openapi.json" in result.evidence
 

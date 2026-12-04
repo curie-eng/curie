@@ -235,10 +235,10 @@ def _readback(version, default, default_by, override, effective, workflow_by):
     }
 
 
-def _panel(step, default, select, effective, changed, conflict=None):
+def _panel(step, version, default, select, effective, changed, conflict=None):
     return {
         "step": step,
-        "version": "version 1",
+        "version": f"version {version}",
         "default": default,
         "default_changed": "Not changed yet",
         "workflow_select": select,
@@ -253,27 +253,52 @@ SETTINGS = {
     "browser": {
         "status": "pass",
         "steps": [
-            _panel("seeded", "2", "3", "Trusted (explicit)", "platform key"),
+            _panel("seeded", 1, "2", "3", "Trusted (explicit)", "platform key"),
             _panel(
-                "override_reloaded", "2", "4", "Autonomous (explicit)", "settings-operator-a, now"
+                "override_reloaded",
+                2,
+                "2",
+                "4",
+                "Autonomous (explicit)",
+                "settings-operator-a, now",
             ),
             _panel(
-                "inherit_reloaded", "2", "inherit", "Guided (inherited)", "settings-operator-a, now"
+                "inherit_reloaded",
+                3,
+                "2",
+                "inherit",
+                "Guided (inherited)",
+                "settings-operator-a, now",
             ),
             _panel(
-                "stale_form_loaded", "2", "inherit", "Guided (inherited)", "settings-operator-a"
+                "stale_form_loaded", 3, "2", "inherit", "Guided (inherited)", "settings-operator-a"
             ),
             _panel(
-                "second_session_saved", "3", "inherit", "Trusted (inherited)", "settings-operator-a"
+                "second_session_saved",
+                4,
+                "3",
+                "inherit",
+                "Trusted (inherited)",
+                "settings-operator-a",
             ),
             _panel(
                 "stale_save_refused",
+                4,
                 "3",
                 "inherit",
                 "Trusted (inherited)",
                 "settings-operator-a",
                 conflict="This policy changed since you loaded it.",
-            ),
+            )
+            | {
+                # Shape recorded from a deployed console's stale workflow save.
+                "stale_put": {
+                    "status": 409,
+                    "sent_expected_version": 3,
+                    "code": "policy_version_conflict",
+                    "current_version": 4,
+                }
+            },
         ],
     },
     "final": _readback(
@@ -321,6 +346,18 @@ def _stale_value_kept(settings):
     _step(settings, "stale_save_refused")["workflow_select"] = "1"
 
 
+def _stale_put_never_sent(settings):
+    del _step(settings, "stale_save_refused")["stale_put"]
+
+
+def _stale_put_accepted(settings):
+    _step(settings, "stale_save_refused")["stale_put"]["status"] = 200
+
+
+def _stale_put_sent_current_version(settings):
+    _step(settings, "stale_save_refused")["stale_put"]["sent_expected_version"] = 4
+
+
 def _override_lost_on_reload(settings):
     _step(settings, "override_reloaded")["workflow_effective"] = "Trusted (explicit)"
 
@@ -348,6 +385,9 @@ def _browser_failed(settings):
         (_fourth_write, "settings_api_version"),
         (_no_conflict, "settings_ui_conflict_missing"),
         (_stale_value_kept, "settings_ui_conflict_select_not_current"),
+        (_stale_put_never_sent, "settings_stale_put_not_refused"),
+        (_stale_put_accepted, "settings_stale_put_not_refused"),
+        (_stale_put_sent_current_version, "settings_stale_put_version"),
         (_override_lost_on_reload, "settings_ui_override"),
         (_inherit_not_restored, "settings_ui_inherit"),
         (_wrong_default_actor, "settings_api_default_actor"),

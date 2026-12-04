@@ -11,6 +11,11 @@ specific:
    the core's ``ChangedPath`` list from the file headers alone. It fails closed:
    content without a parsable file header, a truncated hunk, a combined diff or
    an ambiguous header is ``UnparseablePatch``, which classifies as unknown.
+   A rename or copy whose patch carries no regular file mode (100644 or
+   100755) is marked ``special``: a pure rename has the same header shape for
+   a regular file and a symlink, so its file type is not established and it
+   classifies as unknown. Symlink (120000) and gitlink (160000) modes are
+   always ``special``.
 3. The mapping between the core ``Scope`` and the frozen
    ``ScopeClassification`` with ``AutonomyLevel``, plus ``combine`` and
    ``admits`` over the frozen types.
@@ -87,6 +92,7 @@ _HUNK = re.compile(r"@@ -\d+(?:,(\d+))? \+\d+(?:,(\d+))? @@")
 _BASE85_LINE = re.compile(r"[A-Za-z][0-9A-Za-z!#$%&()*+\-;<=>?@^_`{|}~]*")
 _BINARY_BLOCK = re.compile(r"(?:literal|delta) \d+")
 _SPECIAL_MODES = frozenset({"120000", "160000"})
+_REGULAR_MODES = frozenset({"100644", "100755"})
 _C_ESCAPES = {"a": 7, "b": 8, "t": 9, "n": 10, "v": 11, "f": 12, "r": 13, '"': 34, "\\": 92}
 
 
@@ -222,24 +228,32 @@ class _Section:
     kind: _Kind = "modified"
     mode_changed: bool = False
     special: bool = False
+    regular_mode: bool = False
+
+    def saw_mode(self, mode: str) -> None:
+        self.special = self.special or mode in _SPECIAL_MODES
+        self.regular_mode = self.regular_mode or mode in _REGULAR_MODES
 
     def changes(self) -> list[ChangedPath]:
         if not self.old and not self.new:
             raise UnparseablePatch("diff header without file names")
         pairs: list[tuple[str, ChangeStatus]]
+        special = self.special
         if self.kind in ("added", "deleted"):
             status: ChangeStatus = "added" if self.kind == "added" else "deleted"
             pairs = [(path, status) for path in self.old | self.new]
         elif self.kind == "copied":
             pairs = [(path, "copied_from") for path in self.old]
             pairs += [(path, "copied_to") for path in self.new]
+            special = special or not self.regular_mode
         elif self.kind == "renamed" or self.old != self.new:
             pairs = [(path, "renamed_from") for path in self.old]
             pairs += [(path, "renamed_to") for path in self.new]
+            special = special or not self.regular_mode
         else:
             status = "mode_changed" if self.mode_changed else "modified"
             pairs = [(path, status) for path in self.old]
-        return [ChangedPath(path, status, self.special) for path, status in sorted(pairs)]
+        return [ChangedPath(path, status, special) for path, status in sorted(pairs)]
 
 
 def _git_section(lines: Sequence[str], index: int) -> tuple[list[ChangedPath], int]:
@@ -254,13 +268,13 @@ def _git_section(lines: Sequence[str], index: int) -> tuple[list[ChangedPath], i
         mode = line.rsplit(" ", 1)[-1]
         if line.startswith(("old mode ", "new mode ")):
             section.mode_changed = True
-            section.special = section.special or mode in _SPECIAL_MODES
+            section.saw_mode(mode)
         elif line.startswith("new file mode "):
             section.kind = "added"
-            section.special = section.special or mode in _SPECIAL_MODES
+            section.saw_mode(mode)
         elif line.startswith("deleted file mode "):
             section.kind = "deleted"
-            section.special = section.special or mode in _SPECIAL_MODES
+            section.saw_mode(mode)
         elif line.startswith(("rename from ", "rename old ", "copy from ")):
             section.old.add(_plain_name(line.split(" ", 2)[2]))
             section.kind = "copied" if line.startswith("copy") else "renamed"
@@ -271,7 +285,8 @@ def _git_section(lines: Sequence[str], index: int) -> tuple[list[ChangedPath], i
             pass
         elif line.startswith("index "):
             parts = line.split(" ")
-            section.special = section.special or (len(parts) == 3 and parts[2] in _SPECIAL_MODES)
+            if len(parts) == 3:
+                section.saw_mode(parts[2])
         elif line.startswith("--- "):
             if index + 1 >= len(lines) or not lines[index + 1].startswith("+++ "):
                 raise UnparseablePatch("'---' without '+++'")
@@ -410,7 +425,8 @@ def combine(derived: ScopeClassification, model: ScopeClassification) -> ScopeCl
 
 
 def admits(level: AutonomyLevel, classification: ScopeClassification) -> bool:
-    """The core ``admits``: Off and Supervised admit nothing, unknown is never admitted."""
+    """The core ``admits``: Off and Supervised admit nothing; architecture, unknown and
+    any category outside the vocabulary are never admitted, whatever the level."""
     return admits_level(level, to_scope(classification))
 
 

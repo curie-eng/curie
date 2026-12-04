@@ -193,6 +193,7 @@ fn autonomy_context() -> curie::commands::AutonomyContext {
     curie::commands::AutonomyContext {
         tier: "cluster",
         agent_id: "agent-1".to_string(),
+        connection: Vec::new(),
         policy: curie::commands::AutonomyPolicy::from_value(&serde_json::json!({
             "version": 2,
             "default": {

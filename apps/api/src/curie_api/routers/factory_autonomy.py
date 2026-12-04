@@ -5,9 +5,12 @@ Every route takes the platform key or a live console session
 principal's console session sees only an agent of its own tenant, and another
 tenant's agent is the same 404 as an unknown one.
 
-Writes go through ``PostgresPolicySettings``, the one settings operation, and
-answer the full readback. A stale ``expected_version`` is a 409 carrying the
-current readback, so a client can show what changed without another read.
+Writes go through ``compare_and_set_in`` and ``enroll_workflow_in``, the one
+settings operation, and answer the full readback, taken in the write's own
+transaction under the policy row lock it holds, so the answer is the version
+this write produced or met and never a later one. A stale ``expected_version``
+is a 409 carrying the current readback, so a client can show what changed
+without another read.
 The actor recorded on a change comes only from the credential, never the body.
 """
 
@@ -39,6 +42,8 @@ from ..factory_autonomy_store import (
     RepositoryNotBound,
     WorkflowNotEnrolled,
     compare_and_set_in,
+    enroll_workflow_in,
+    readback_at_in,
 )
 from ..forges.registry import ForgeRegistry
 from ..forges.types import Actor, RepositoryRef
@@ -74,6 +79,20 @@ _NOT_FOUND: dict[int | str, dict[str, Any]] = {
 _WRITE_REFUSALS: dict[int | str, dict[str, Any]] = {
     **_NOT_FOUND,
     409: {"model": FactoryAutonomyConflict, "description": "`policy_version_conflict`"},
+}
+# Enrollment's 422 is either FastAPI's validation list or the coded refusal.
+_SHAPE_OR_UNBOUND: dict[str, Any] = {
+    "description": "Validation error or `repository_not_bound`",
+    "content": {
+        "application/json": {
+            "schema": {
+                "anyOf": [
+                    {"$ref": "#/components/schemas/HTTPValidationError"},
+                    {"$ref": "#/components/schemas/FactoryAutonomyRefusal"},
+                ]
+            }
+        }
+    },
 }
 
 
@@ -192,11 +211,21 @@ async def _apply(
     change: FactoryDefault | WorkflowSetting,
     expected_version: int,
 ) -> FactoryAutonomyOut:
+    """Change the policy and answer the version this change produced or met.
+
+    The readback is taken in the change's own transaction, under the policy
+    row lock it holds, so a write that commits right after this one never
+    shows in this one's answer.
+    """
+
     actor = await _visible_actor(request, agent_id, administrator)
-    sessions = _sessions(request)
     try:
-        async with sessions.begin() as session:
+        async with _sessions(request).begin() as session:
             outcome = await compare_and_set_in(session, agent_id, change, expected_version, actor)
+            version = (
+                outcome.current_version if isinstance(outcome, PolicyConflict) else outcome.version
+            )
+            current = _readback(await readback_at_in(session, agent_id, version))
     except FactoryNotFound:
         raise _factory_not_found() from None
     except WorkflowNotEnrolled:
@@ -204,7 +233,6 @@ async def _apply(
             "workflow_not_enrolled",
             "This workflow is not enrolled in the factory's autonomy policy. Enroll it first.",
         ) from None
-    current = await _current(PostgresPolicySettings(sessions), agent_id)
     if isinstance(outcome, PolicyConflict):
         detail = FactoryAutonomyConflictDetail(
             code="policy_version_conflict", current_version=current.version, current=current
@@ -293,6 +321,7 @@ async def set_factory_autonomy_workflow(
             "model": FactoryAutonomyRefusal,
             "description": "`pilot_workflow_already_enrolled`",
         },
+        422: _SHAPE_OR_UNBOUND,
     },
 )
 async def enroll_factory_autonomy_workflow(
@@ -311,7 +340,6 @@ async def enroll_factory_autonomy_workflow(
     """
 
     actor = await _visible_actor(request, agent_id, administrator)
-    settings = PostgresPolicySettings(_sessions(request))
     repository = body.repository
     workflow = BoundWorkflow(
         repository=RepositoryRef(
@@ -324,7 +352,11 @@ async def enroll_factory_autonomy_workflow(
     )
     registry: ForgeRegistry = request.app.state.forges
     try:
-        enrollment = await settings.enroll_workflow(agent_id, workflow, actor, registry.config)
+        async with _sessions(request).begin() as session:
+            enrollment = await enroll_workflow_in(
+                session, agent_id, workflow, actor, registry.config
+            )
+            current = _readback(await readback_at_in(session, agent_id, enrollment.version))
     except FactoryNotFound:
         raise _factory_not_found() from None
     except RepositoryNotBound:
@@ -341,4 +373,4 @@ async def enroll_factory_autonomy_workflow(
         ) from None
     if not enrollment.enrolled:
         response.status_code = status.HTTP_200_OK
-    return await _current(settings, agent_id)
+    return current

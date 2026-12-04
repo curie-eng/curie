@@ -1,8 +1,12 @@
 """The one factory autonomy settings operation, on Postgres (ADR 0299).
 
 ``compare_and_set_in`` is the settings change itself and runs inside the
-caller's transaction. ``PostgresPolicySettings`` implements the frozen
-``PolicySettings`` protocol on top of it, plus enrollment and the readback.
+caller's transaction, as do ``enroll_workflow_in`` and the readback
+``read_policy_in``. ``readback_at_in`` reads, in the change's own
+transaction and under the lock it holds, the version that change answered,
+so a response never reports a later write. ``PostgresPolicySettings``
+implements the frozen ``PolicySettings`` protocol on top of them, plus
+enrollment and the readback, each in a transaction of its own.
 The settings routes call these, and so will the decision surfaces that write
 "always allow", committing the change with their own decision record.
 
@@ -395,147 +399,190 @@ class PostgresPolicySettings:
         actor: Actor,
         forges: ForgesConfig,
     ) -> Enrollment:
-        """Enroll the factory's one pilot CI workflow at the pilot override, once.
+        """``enroll_workflow_in`` in a transaction of its own, committed on return."""
 
-        Refuses a repository no binding of ``forges`` lists
-        (``RepositoryNotBound``) and a second, different workflow while one is
-        enrolled (``PilotWorkflowAlreadyEnrolled``); either refusal writes
-        nothing. The workflow already enrolled keeps its override and the
-        version stays; enrollment never reseeds.
-        """
-
-        _require_identity(workflow)
-        if not workflow.repository.path.strip():
-            raise ValueError("repository path must not be blank")
-        if not repository_bound(forges, workflow.repository):
-            raise RepositoryNotBound(repr(workflow.repository))
         async with self._sessions.begin() as session:
-            await _lock_factory(session, factory)
-            policy = await _policy_for_update(session, factory)
-            created_policy = policy is None and await _insert_policy(
-                session, factory, INITIAL_FACTORY_LEVEL, None
-            )
-            if created_policy:
-                version = 1
-            else:
-                # Either it existed, or a concurrent first write committed it.
-                policy = policy or await _policy_for_update(session, factory)
-                assert policy is not None
-                version = policy.version
-            enrolled = (
-                (
-                    await session.execute(
-                        select(FactoryAutonomyWorkflow).where(
-                            FactoryAutonomyWorkflow.agent_id == factory
-                        )
-                    )
-                )
-                .scalars()
-                .all()
-            )
-            if any(_same_workflow(row, workflow) for row in enrolled):
-                return Enrollment(enrolled=False, version=version)
-            if enrolled:
-                raise PilotWorkflowAlreadyEnrolled(str(factory))
-            repository = workflow.repository
-            await session.execute(
-                insert(FactoryAutonomyWorkflow).values(
-                    agent_id=factory,
-                    repo_kind=repository.kind,
-                    repo_host=repository.host,
-                    repo_project_id=repository.project_id,
-                    repo_path=repository.path,
-                    workflow_id=workflow.workflow_id,
-                    override_level=int(PILOT_CI_OVERRIDE),
-                    updated_by_id=actor.id,
-                    updated_by_login=actor.login,
-                )
-            )
-            if not created_policy:
-                version = await _bump(session, factory)
-            return Enrollment(enrolled=True, version=version)
+            return await enroll_workflow_in(session, factory, workflow, actor, forges)
 
     async def read_policy(self, factory: uuid.UUID) -> PolicyReadback:
-        """The factory's version, default and every enrolled workflow, as one snapshot.
-
-        The policy row is read ``FOR SHARE``, so no write lands between it and
-        the workflow rows.
-        """
+        """``read_policy_in`` in a transaction of its own."""
 
         async with self._sessions.begin() as session:
-            exists = await session.scalar(select(Agent.id).where(Agent.id == factory))
-            if exists is None:
-                raise FactoryNotFound(str(factory))
-            policy = (
-                await session.execute(
-                    select(FactoryAutonomyPolicy)
-                    .where(FactoryAutonomyPolicy.agent_id == factory)
-                    .with_for_update(read=True)
-                    .execution_options(populate_existing=True)
+            return await read_policy_in(session, factory)
+
+
+async def enroll_workflow_in(
+    session: AsyncSession,
+    factory: uuid.UUID,
+    workflow: BoundWorkflow,
+    actor: Actor,
+    forges: ForgesConfig,
+) -> Enrollment:
+    """Enroll the factory's one pilot CI workflow at the pilot override, once.
+
+    Runs inside the caller's open transaction and never commits; the policy
+    row stays locked ``FOR UPDATE`` until the caller's transaction ends.
+    Refuses a repository no binding of ``forges`` lists
+    (``RepositoryNotBound``) and a second, different workflow while one is
+    enrolled (``PilotWorkflowAlreadyEnrolled``); either refusal writes
+    nothing. The workflow already enrolled keeps its override and the
+    version stays; enrollment never reseeds.
+    """
+
+    _require_identity(workflow)
+    if not workflow.repository.path.strip():
+        raise ValueError("repository path must not be blank")
+    if not repository_bound(forges, workflow.repository):
+        raise RepositoryNotBound(repr(workflow.repository))
+    await _lock_factory(session, factory)
+    policy = await _policy_for_update(session, factory)
+    created_policy = policy is None and await _insert_policy(
+        session, factory, INITIAL_FACTORY_LEVEL, None
+    )
+    if created_policy:
+        version = 1
+    else:
+        # Either it existed, or a concurrent first write committed it.
+        policy = policy or await _policy_for_update(session, factory)
+        assert policy is not None
+        version = policy.version
+    enrolled = (
+        (
+            await session.execute(
+                select(FactoryAutonomyWorkflow).where(FactoryAutonomyWorkflow.agent_id == factory)
+            )
+        )
+        .scalars()
+        .all()
+    )
+    if any(_same_workflow(row, workflow) for row in enrolled):
+        return Enrollment(enrolled=False, version=version)
+    if enrolled:
+        raise PilotWorkflowAlreadyEnrolled(str(factory))
+    repository = workflow.repository
+    await session.execute(
+        insert(FactoryAutonomyWorkflow).values(
+            agent_id=factory,
+            repo_kind=repository.kind,
+            repo_host=repository.host,
+            repo_project_id=repository.project_id,
+            repo_path=repository.path,
+            workflow_id=workflow.workflow_id,
+            override_level=int(PILOT_CI_OVERRIDE),
+            updated_by_id=actor.id,
+            updated_by_login=actor.login,
+        )
+    )
+    if not created_policy:
+        version = await _bump(session, factory)
+    return Enrollment(enrolled=True, version=version)
+
+
+def _initial_readback(factory: uuid.UUID) -> PolicyReadback:
+    """What a factory with no policy row reads: the initial default at version 0."""
+
+    return PolicyReadback(
+        factory=factory,
+        version=0,
+        default=DefaultReadback(level=INITIAL_FACTORY_LEVEL, updated_by=None, updated_at=None),
+        workflows=(),
+    )
+
+
+async def read_policy_in(session: AsyncSession, factory: uuid.UUID) -> PolicyReadback:
+    """The factory's version, default and every enrolled workflow, as one snapshot.
+
+    Runs inside the caller's open transaction. The policy row is read ``FOR
+    SHARE``, so no write lands between it and the workflow rows; a caller
+    that already holds it ``FOR UPDATE`` reads its own uncommitted change.
+    """
+
+    exists = await session.scalar(select(Agent.id).where(Agent.id == factory))
+    if exists is None:
+        raise FactoryNotFound(str(factory))
+    policy = (
+        await session.execute(
+            select(FactoryAutonomyPolicy)
+            .where(FactoryAutonomyPolicy.agent_id == factory)
+            .with_for_update(read=True)
+            .execution_options(populate_existing=True)
+        )
+    ).scalar_one_or_none()
+    if policy is None:
+        return _initial_readback(factory)
+    rows = (
+        (
+            await session.execute(
+                select(FactoryAutonomyWorkflow)
+                .where(FactoryAutonomyWorkflow.agent_id == factory)
+                .order_by(
+                    FactoryAutonomyWorkflow.repo_kind,
+                    FactoryAutonomyWorkflow.repo_host,
+                    FactoryAutonomyWorkflow.repo_project_id,
+                    FactoryAutonomyWorkflow.workflow_id,
                 )
-            ).scalar_one_or_none()
-            if policy is None:
-                return PolicyReadback(
-                    factory=factory,
-                    version=0,
-                    default=DefaultReadback(
-                        level=INITIAL_FACTORY_LEVEL, updated_by=None, updated_at=None
+                .execution_options(populate_existing=True)
+            )
+        )
+        .scalars()
+        .all()
+    )
+    default_by = (
+        None
+        if policy.updated_by_id is None or policy.updated_by_login is None
+        else Actor(id=policy.updated_by_id, login=policy.updated_by_login)
+    )
+    return PolicyReadback(
+        factory=factory,
+        version=policy.version,
+        default=DefaultReadback(
+            level=AutonomyLevel(policy.default_level),
+            updated_by=default_by,
+            updated_at=policy.updated_at,
+        ),
+        workflows=tuple(
+            WorkflowReadback(
+                workflow=BoundWorkflow(
+                    repository=RepositoryRef(
+                        kind=row.repo_kind,
+                        host=row.repo_host,
+                        project_id=row.repo_project_id,
+                        path=row.repo_path,
                     ),
-                    workflows=(),
-                )
-            rows = (
-                (
-                    await session.execute(
-                        select(FactoryAutonomyWorkflow)
-                        .where(FactoryAutonomyWorkflow.agent_id == factory)
-                        .order_by(
-                            FactoryAutonomyWorkflow.repo_kind,
-                            FactoryAutonomyWorkflow.repo_host,
-                            FactoryAutonomyWorkflow.repo_project_id,
-                            FactoryAutonomyWorkflow.workflow_id,
-                        )
-                        .execution_options(populate_existing=True)
-                    )
-                )
-                .scalars()
-                .all()
-            )
-            default_by = (
-                None
-                if policy.updated_by_id is None or policy.updated_by_login is None
-                else Actor(id=policy.updated_by_id, login=policy.updated_by_login)
-            )
-            return PolicyReadback(
-                factory=factory,
-                version=policy.version,
-                default=DefaultReadback(
-                    level=AutonomyLevel(policy.default_level),
-                    updated_by=default_by,
-                    updated_at=policy.updated_at,
+                    workflow_id=row.workflow_id,
                 ),
-                workflows=tuple(
-                    WorkflowReadback(
-                        workflow=BoundWorkflow(
-                            repository=RepositoryRef(
-                                kind=row.repo_kind,
-                                host=row.repo_host,
-                                project_id=row.repo_project_id,
-                                path=row.repo_path,
-                            ),
-                            workflow_id=row.workflow_id,
-                        ),
-                        override=(
-                            INHERIT
-                            if row.override_level is None
-                            else AutonomyLevel(row.override_level)
-                        ),
-                        effective=_effective(
-                            policy.default_level, row.override_level, policy.version
-                        ),
-                        enrolled_at=row.enrolled_at,
-                        updated_by=Actor(id=row.updated_by_id, login=row.updated_by_login),
-                        updated_at=row.updated_at,
-                    )
-                    for row in rows
+                override=(
+                    INHERIT if row.override_level is None else AutonomyLevel(row.override_level)
                 ),
+                effective=_effective(policy.default_level, row.override_level, policy.version),
+                enrolled_at=row.enrolled_at,
+                updated_by=Actor(id=row.updated_by_id, login=row.updated_by_login),
+                updated_at=row.updated_at,
             )
+            for row in rows
+        ),
+    )
+
+
+async def readback_at_in(session: AsyncSession, factory: uuid.UUID, version: int) -> PolicyReadback:
+    """The readback of the version a change in this transaction just answered.
+
+    Call it in the same transaction as ``compare_and_set_in`` or
+    ``enroll_workflow_in``, with the version its outcome named (the version
+    written, kept, or found current on a conflict), before the transaction
+    ends. Every outcome at version 1 or later holds the policy row ``FOR
+    UPDATE``, so no other write can land between the change and this read,
+    and the readback is exactly that version. Version 0 means the change found
+    no policy row and wrote none, so the readback is the initial default
+    whatever a concurrent first write has done since.
+    """
+
+    if version == 0:
+        return _initial_readback(factory)
+    policy = await read_policy_in(session, factory)
+    if policy.version != version:
+        raise RuntimeError(
+            f"factory {factory} read version {policy.version} under the lock "
+            f"its change took at version {version}"
+        )
+    return policy

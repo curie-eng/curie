@@ -682,11 +682,17 @@ pub(super) async fn run(action: LocalAction) -> Result<()> {
         } => {
             let (agent, flags) = change.into_parts();
             let (change, expected_version) = commands::FactoryAutonomyChange::resolve(flags)?;
+            let connection = commands::factory_autonomy_connection_words(
+                Some(api_url.as_str()).filter(|url| *url != "http://localhost:28000"),
+                None,
+                None,
+            );
             let output = commands::factory_autonomy(commands::FactoryAutonomyOpts {
                 api_url,
                 api_key,
                 agent,
                 tier: "local",
+                connection,
                 change,
                 expected_version,
                 dry_run,

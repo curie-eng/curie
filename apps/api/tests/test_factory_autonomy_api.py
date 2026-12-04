@@ -8,8 +8,10 @@ binding one GitHub repository. Nothing inside the API is faked.
 
 from __future__ import annotations
 
+import json
 import uuid
-from collections.abc import Iterator
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
+from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -19,6 +21,11 @@ import personal_execution_support as pe
 import pytest
 from curie_api.auth import CONSOLE_SESSION_COOKIE
 from curie_api.config import get_settings
+from curie_api.export_openapi import render_openapi
+from curie_api.factory_autonomy import AutonomyLevel, FactoryDefault, PolicyUpdated
+from curie_api.factory_autonomy_store import PostgresPolicySettings
+from curie_api.forges.types import Actor
+from curie_api.schemas.factory_autonomy import FactoryAutonomyRefusal
 from curie_internal.sandbox_token import mint
 from fastapi.testclient import TestClient
 from forge_fakes.github import (
@@ -33,6 +40,8 @@ from personal_enrollment_support import ORIGIN, FakeCustodyStore, Owner
 LOGIN_SUBJECT = "U0EXAMPLE1"
 REPOSITORY = {"kind": "github", "host": "github.com", "project_id": str(REPO_ID)}
 WORKFLOW_ID = 7
+# The largest integer a JavaScript number carries exactly, so the console can.
+MAX_WORKFLOW_ID = 2**53 - 1
 LEVELS = [
     {"level": 0, "name": "Off", "description": "Leave this workflow's signals alone."},
     {
@@ -324,6 +333,7 @@ def test_enrollment_seeds_trusted_once_and_refuses_unbound_or_second_workflows(
     unbound = _enroll(stack, repository={**REPOSITORY, "project_id": "9999"})
     assert unbound.status_code == 422, unbound.text
     assert unbound.json()["detail"]["code"] == "repository_not_bound"
+    FactoryAutonomyRefusal.model_validate(unbound.json())
     assert _stored(stack.agent_id) == ([], [])
 
     enrolled = _enroll(stack)
@@ -496,3 +506,144 @@ def test_an_unknown_agent_is_404_on_every_route(stack: Stack) -> None:
         assert response.status_code == 404, response.text
         assert response.json()["detail"]["code"] == "factory_not_found"
     assert pe.rows("SELECT count(*) AS n FROM curie.factory_autonomy_policies") == [{"n": 0}]
+
+
+# --- workflow id bound -----------------------------------------------------------------
+
+
+def test_the_largest_workflow_id_the_console_can_carry_enrolls_and_changes(stack: Stack) -> None:
+    enrolled = _enroll(stack, workflow_id=MAX_WORKFLOW_ID)
+    assert enrolled.status_code == 201, enrolled.text
+    assert _workflow(enrolled.json())["workflow_id"] == MAX_WORKFLOW_ID
+    changed = _set_workflow(stack, 4, 1, workflow_id=MAX_WORKFLOW_ID)
+    assert changed.status_code == 200, changed.text
+    workflow = _workflow(changed.json())
+    assert (workflow["workflow_id"], workflow["override"]) == (MAX_WORKFLOW_ID, 4)
+
+
+@pytest.mark.parametrize(
+    "workflow_id",
+    [0, -1, MAX_WORKFLOW_ID + 1, 2**63 - 1],
+    ids=["zero", "negative", "above-js-safe", "bigint-max"],
+)
+def test_a_workflow_id_the_console_cannot_carry_is_422_and_writes_nothing(
+    stack: Stack, workflow_id: int
+) -> None:
+    refused = _enroll(stack, workflow_id=workflow_id)
+    assert refused.status_code == 422, refused.text
+    assert isinstance(refused.json()["detail"], list), refused.text
+    assert _stored(stack.agent_id) == ([], [])
+
+    assert _enroll(stack).status_code == 201
+    before = _stored(stack.agent_id)
+    refused = _set_workflow(stack, 4, 1, workflow_id=workflow_id)
+    assert refused.status_code == 422, refused.text
+    assert isinstance(refused.json()["detail"], list), refused.text
+    assert _stored(stack.agent_id) == before
+
+
+# --- OpenAPI ---------------------------------------------------------------------------
+
+
+def test_enrollment_documents_its_coded_422_beside_the_validation_list() -> None:
+    document = json.loads(render_openapi())
+    route = document["paths"]["/agents/{agent_id}/factory-autonomy/workflows"]["post"]
+    schema = route["responses"]["422"]["content"]["application/json"]["schema"]
+    assert schema == {
+        "anyOf": [
+            {"$ref": "#/components/schemas/HTTPValidationError"},
+            {"$ref": "#/components/schemas/FactoryAutonomyRefusal"},
+        ]
+    }
+    refusal = document["components"]["schemas"]["FactoryAutonomyRefusalDetail"]
+    assert "repository_not_bound" in refusal["properties"]["code"]["enum"]
+
+
+# --- a write answers its own version ---------------------------------------------------
+
+
+class _WriteAfterFirstCommit:
+    """The app's sessionmaker, running one more write right after the first
+    transaction it begins has committed, before the request answers.
+
+    That is the moment a response built from a second, later read would pick
+    up someone else's change.
+    """
+
+    def __init__(
+        self,
+        sessions: Any,
+        write: Callable[[Any], Awaitable[None]],
+    ) -> None:
+        self._sessions = sessions
+        self._write = write
+        self.fired = False
+
+    def __call__(self, *args: Any, **kwargs: Any) -> Any:
+        return self._sessions(*args, **kwargs)
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._sessions, name)
+
+    @asynccontextmanager
+    async def begin(self) -> AsyncIterator[Any]:
+        async with self._sessions.begin() as session:
+            yield session
+        if not self.fired:
+            self.fired = True
+            await self._write(self._sessions)
+
+
+@pytest.mark.parametrize(
+    ("write", "expected"),
+    [
+        ("default", (200, 2, 3)),
+        ("workflow", (200, 2, 2)),
+        ("unchanged", (200, 1, 2)),
+        ("conflict", (409, 1, 2)),
+        ("enroll", (201, 1, 2)),
+    ],
+)
+def test_a_write_answers_its_own_version_when_another_commits_right_after(
+    stack: Stack, write: str, expected: tuple[int, int, int]
+) -> None:
+    if write != "enroll":
+        assert _enroll(stack).status_code == 201
+    outcomes: list[Any] = []
+
+    async def set_off(sessions: Any) -> None:
+        store = PostgresPolicySettings(sessions)
+        version = (await store.read_policy(stack.agent_id)).version
+        change = FactoryDefault(level=AutonomyLevel.OFF)
+        actor = Actor(id="other-writer", login="other writer")
+        outcomes.append(await store.compare_and_set(stack.agent_id, change, version, actor))
+
+    app: Any = stack.client.app
+    original = app.state.sessionmaker
+    hook = _WriteAfterFirstCommit(original, set_off)
+    app.state.sessionmaker = hook
+    try:
+        response = {
+            "default": lambda: _set_default(stack, 3, 1),
+            "workflow": lambda: _set_workflow(stack, 4, 1),
+            "unchanged": lambda: _set_default(stack, 2, 1),
+            "conflict": lambda: _set_default(stack, 3, 0),
+            "enroll": lambda: _enroll(stack),
+        }[write]()
+    finally:
+        app.state.sessionmaker = original
+
+    status_code, version, default_level = expected
+    assert response.status_code == status_code, response.text
+    body = response.json()
+    if status_code == 409:
+        assert body["detail"]["current_version"] == version
+        body = body["detail"]["current"]
+    assert (body["version"], body["default"]["level"]) == (version, default_level)
+    if write == "workflow":
+        assert _workflow(body)["override"] == 4
+    # The other write really landed right after this one, before the answer.
+    assert hook.fired
+    assert outcomes == [PolicyUpdated(version=version + 1)]
+    after = _read(stack)
+    assert (after["version"], after["default"]["level"]) == (version + 1, 0)

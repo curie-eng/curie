@@ -16866,13 +16866,13 @@ export interface operations {
                     "application/json": components["schemas"]["FactoryAutonomyRefusal"];
                 };
             };
-            /** @description Validation Error */
+            /** @description Validation error or `repository_not_bound` */
             422: {
                 headers: {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
+                    "application/json": components["schemas"]["HTTPValidationError"] | components["schemas"]["FactoryAutonomyRefusal"];
                 };
             };
         };

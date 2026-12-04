@@ -589,6 +589,9 @@ pub struct AutonomyContext {
     pub tier: &'static str,
     pub agent_id: String,
     pub policy: AutonomyPolicy,
+    /// The connection flags the caller set, shell-quoted, so a printed retry
+    /// reaches the same installation. Never holds a key.
+    pub connection: Vec<String>,
 }
 
 /// Output of `<tier> factory-autonomy`.
@@ -676,10 +679,12 @@ fn current_value_line(change: &FactoryAutonomyChange, policy: &AutonomyPolicy) -
     }
 }
 
-/// The command that repeats `change` against `version`.
+/// The command that repeats `change` against `version`, keeping the
+/// `connection` flags (already shell-quoted) the caller selected.
 pub fn factory_autonomy_retry_command(
     tier: &str,
     agent_id: &str,
+    connection: &[String],
     change: &FactoryAutonomyChange,
     version: i64,
 ) -> String {
@@ -691,6 +696,7 @@ pub fn factory_autonomy_retry_command(
         "--agent".to_string(),
         quote(agent_id),
     ];
+    words.extend(connection.iter().cloned());
     match change {
         FactoryAutonomyChange::Inspect => {}
         FactoryAutonomyChange::Default { level } => {
@@ -929,6 +935,7 @@ impl crate::ui::CliOutput for FactoryAutonomyOutput {
                 "retry": factory_autonomy_retry_command(
                     context.tier,
                     &context.agent_id,
+                    &context.connection,
                     change,
                     context.policy.version,
                 ),
@@ -975,6 +982,7 @@ impl crate::ui::CliOutput for FactoryAutonomyOutput {
                     factory_autonomy_retry_command(
                         context.tier,
                         &context.agent_id,
+                        &context.connection,
                         change,
                         context.policy.version,
                     )
@@ -1028,6 +1036,9 @@ pub struct FactoryAutonomyOpts {
     pub agent: String,
     /// `cluster` or `local`, for the commands the output prints.
     pub tier: &'static str,
+    /// The connection flags the caller set, shell-quoted (see
+    /// [`AutonomyContext::connection`]).
+    pub connection: Vec<String>,
     pub change: FactoryAutonomyChange,
     /// The version to compare against; `None` reads it first.
     pub expected_version: Option<i64>,
@@ -1243,6 +1254,7 @@ pub async fn factory_autonomy(opts: FactoryAutonomyOpts) -> Result<FactoryAutono
         tier: opts.tier,
         agent_id: agent_id.clone(),
         policy,
+        connection: opts.connection.clone(),
     };
     let expected = opts.expected_version.unwrap_or(current.version);
     let Some(request) = factory_autonomy_request(&agent_id, &opts.change, expected) else {
@@ -1317,6 +1329,27 @@ pub async fn factory_autonomy(opts: FactoryAutonomyOpts) -> Result<FactoryAutono
         request,
         changed,
     })
+}
+
+/// The connection flags a caller set, shell-quoted for a retry command. A flag
+/// still at its default is left out, and the API key is never included.
+pub fn factory_autonomy_connection_words(
+    api_url: Option<&str>,
+    namespace: Option<&str>,
+    release: Option<&str>,
+) -> Vec<String> {
+    let quote = crate::ops::shell_quote;
+    let mut words = Vec::new();
+    for (flag, value) in [
+        ("--api-url", api_url),
+        ("--namespace", namespace),
+        ("--release", release),
+    ] {
+        if let Some(value) = value {
+            words.push(format!("{flag} {}", quote(value)));
+        }
+    }
+    words
 }
 
 #[cfg(test)]
@@ -1606,6 +1639,21 @@ mod tests {
     }
 
     #[test]
+    fn retry_command_carries_only_the_connection_flags_that_were_set() {
+        let change = FactoryAutonomyChange::Default { level: 3 };
+        let bare = factory_autonomy_retry_command("local", "agent-1", &[], &change, 4);
+        assert_eq!(
+            bare,
+            "curie local factory-autonomy --agent agent-1 --default trusted --expected-version 4"
+        );
+        assert!(factory_autonomy_connection_words(None, None, None).is_empty());
+        let words = factory_autonomy_connection_words(Some("http://h:1"), Some("ns 1"), None);
+        assert_eq!(words, ["--api-url http://h:1", "--namespace 'ns 1'"]);
+        let kept = factory_autonomy_retry_command("cluster", "agent-1", &words, &change, 4);
+        assert!(kept.contains("--agent agent-1 --api-url http://h:1 --namespace 'ns 1' --default"));
+    }
+
+    #[test]
     fn factory_autonomy_conflict_reports_current_value_and_retry() {
         let policy = AutonomyPolicy::from_value(&policy_value(8, 2, json!(4))).unwrap();
         let change = FactoryAutonomyChange::Override {
@@ -1619,6 +1667,7 @@ mod tests {
                 tier: "local",
                 agent_id: "agent-1".to_string(),
                 policy,
+                connection: Vec::new(),
             },
             change,
             request,

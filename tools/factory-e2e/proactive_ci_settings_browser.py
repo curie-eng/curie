@@ -132,6 +132,33 @@ async def _save_workflow(page: Any, workflow: int, value: str, expect: str | Non
         )
 
 
+def _is_workflow_write(response: Any) -> bool:
+    return response.request.method == "PUT" and response.url.split("?", 1)[0].endswith(
+        "/factory-autonomy/workflow"
+    )
+
+
+async def _write_evidence(response: Any) -> dict[str, Any]:
+    """The workflow write as the API saw it: the version sent and the answer."""
+
+    try:
+        sent = json.loads(response.request.post_data or "{}")
+    except ValueError:
+        sent = {}
+    try:
+        body = await response.json()
+    except Exception:  # noqa: BLE001 - a non-JSON answer is recorded as absent
+        body = {}
+    detail = body.get("detail") if isinstance(body, dict) else None
+    detail = detail if isinstance(detail, dict) else {}
+    return {
+        "status": response.status,
+        "sent_expected_version": sent.get("expected_version"),
+        "code": detail.get("code"),
+        "current_version": detail.get("current_version"),
+    }
+
+
 async def _reload(page: Any, agent: str) -> None:
     await page.reload()
     await _open_panel(page, agent)
@@ -217,9 +244,14 @@ async def drive(request: dict[str, Any]) -> dict[str, Any]:
                 )
                 step("second_session_saved", await _read(second, workflow))
 
-                await _save_workflow(first, workflow, "1", None)
+                # The stale form's save must reach the API and be refused
+                # there; a console that only refreshed and showed a notice
+                # locally would satisfy every on-screen check.
+                async with first.expect_response(_is_workflow_write) as written:
+                    await _save_workflow(first, workflow, "1", None)
+                stale_put = await _write_evidence(await written.value)
                 await first.get_by_test_id("factory-autonomy-conflict").wait_for(timeout=TIMEOUT_MS)
-                step("stale_save_refused", await _read(first, workflow))
+                step("stale_save_refused", {**await _read(first, workflow), "stale_put": stale_put})
             except Exception:
                 await describe()
                 raise

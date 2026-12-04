@@ -203,11 +203,11 @@ function DefaultRow({ agentId, policy, handlers }: { agentId: string; policy: Fa
         <div style={{ marginLeft: "auto", display: "flex", flexWrap: "wrap" }}>
           <CliHint
             label="cluster"
-            command={cliCommand("cluster.factory-autonomy", { agent: agentId, default: String(draft) })}
+            command={cliCommand("cluster.factory-autonomy", { agent: agentId, default: String(draft), "expected-version": String(policy.version) })}
           />
           <CliHint
             label="local"
-            command={cliCommand("local.factory-autonomy", { agent: agentId, default: String(draft) })}
+            command={cliCommand("local.factory-autonomy", { agent: agentId, default: String(draft), "expected-version": String(policy.version) })}
           />
         </div>
       </div>
@@ -296,6 +296,7 @@ function WorkflowRow({
               "repository-host": r.host,
               "repository-id": r.project_id,
               override: String(draft),
+              "expected-version": String(policy.version),
             })}
           />
           <CliHint
@@ -307,6 +308,7 @@ function WorkflowRow({
               "repository-host": r.host,
               "repository-id": r.project_id,
               override: String(draft),
+              "expected-version": String(policy.version),
             })}
           />
         </div>

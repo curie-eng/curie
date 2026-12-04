@@ -549,21 +549,23 @@ fn stale_write_exits_five_with_the_current_value_at_both_tiers() {
         assert_eq!(
             value["retry"],
             format!(
-                "curie {tier} factory-autonomy --agent {AGENT_ID} --repository-kind github \
+                "curie {tier} factory-autonomy --agent {AGENT_ID} --api-url {} --repository-kind github \
                  --repository-host github.com --repository-id 4242 --workflow-id 77 \
-                 --override inherit --expected-version 7"
+                 --override inherit --expected-version 7",
+                server.base_url
             )
         );
         assert_eq!(stored.lock().unwrap().workflow, Some(serde_json::json!(4)));
 
-        let human = run_default_stale(tier);
+        let (human_server, human) = run_default_stale(tier);
         assert_eq!(human.code, CONFLICT_EXIT, "{tier}: {}", human.output());
         for expected in [
             "Stale write refused: the policy is at version 7, not version 1 as sent",
             "Current value: factory default Guided (2)",
             &format!(
-                "curie {tier} factory-autonomy --agent {AGENT_ID} --default trusted \
-                 --expected-version 7"
+                "curie {tier} factory-autonomy --agent {AGENT_ID} --api-url {} --default trusted \
+                 --expected-version 7",
+                human_server.base_url
             ),
         ] {
             assert!(
@@ -575,9 +577,9 @@ fn stale_write_exits_five_with_the_current_value_at_both_tiers() {
     }
 }
 
-fn run_default_stale(tier: &str) -> Run {
+fn run_default_stale(tier: &str) -> (MockServer, Run) {
     let (server, _) = api(enrolled(7, serde_json::json!(4)));
-    invoke(
+    let run = invoke(
         tier,
         &server.base_url,
         &[
@@ -588,7 +590,99 @@ fn run_default_stale(tier: &str) -> Run {
             "--expected-version",
             "1",
         ],
-    )
+    );
+    (server, run)
+}
+
+#[test]
+fn stale_retry_keeps_the_explicit_connection_selection_and_never_the_key() {
+    // Cluster: a non-default release and namespace ride along with --api-url.
+    let (server, _) = api(enrolled(7, serde_json::json!(4)));
+    let run = invoke(
+        "cluster",
+        &server.base_url,
+        &[
+            "--agent",
+            AGENT_ID,
+            "--default",
+            "3",
+            "--expected-version",
+            "1",
+            "--namespace",
+            "team a",
+            "--release",
+            "edge",
+            "--json",
+        ],
+    );
+    assert_eq!(run.code, CONFLICT_EXIT, "{}", run.output());
+    let retry = run.json()["retry"].as_str().unwrap().to_string();
+    assert_eq!(
+        retry,
+        format!(
+            "curie cluster factory-autonomy --agent {AGENT_ID} --api-url {} --namespace 'team a' \
+             --release edge --default trusted --expected-version 7",
+            server.base_url
+        )
+    );
+    assert!(!retry.contains("api-key"), "{retry}");
+
+    // Local: only --api-url, which this test always sets explicitly.
+    let (server, _) = api(enrolled(7, serde_json::json!(4)));
+    let run = invoke(
+        "local",
+        &server.base_url,
+        &[
+            "--agent",
+            AGENT_ID,
+            "--default",
+            "3",
+            "--expected-version",
+            "1",
+            "--json",
+        ],
+    );
+    let retry = run.json()["retry"].as_str().unwrap().to_string();
+    assert!(
+        retry.contains(&format!("--api-url {}", server.base_url)),
+        "{retry}"
+    );
+    assert!(!retry.contains("api-key"), "{retry}");
+}
+
+#[test]
+fn stale_retry_as_printed_reaches_the_same_installation_and_succeeds() {
+    // Liveness: the printed command, run verbatim plus the key, ends in a write.
+    for tier in TIERS {
+        let (server, stored) = api(enrolled(7, serde_json::json!(4)));
+        let run = invoke(
+            tier,
+            &server.base_url,
+            &[
+                "--agent",
+                AGENT_ID,
+                "--default",
+                "3",
+                "--expected-version",
+                "1",
+                "--json",
+            ],
+        );
+        assert_eq!(run.code, CONFLICT_EXIT, "{tier}: {}", run.output());
+        let retry = run.json()["retry"].as_str().unwrap().to_string();
+        let words: Vec<&str> = retry.split_whitespace().collect();
+        assert_eq!(&words[..3], ["curie", tier, "factory-autonomy"]);
+        let output = Command::new(bin())
+            .args(&words[1..])
+            .args(["--api-key", "k"])
+            .env_remove("CURIE_API_URL")
+            .env_remove("CURIE_API_KEY")
+            .env("KUBECONFIG", "/nonexistent/curie-test-kubeconfig")
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(0), "{tier}: {retry}");
+        assert_eq!(stored.lock().unwrap().default, 3, "{tier}");
+    }
 }
 
 #[test]

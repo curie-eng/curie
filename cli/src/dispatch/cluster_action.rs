@@ -1346,6 +1346,11 @@ pub(super) async fn run(action: ClusterAction, context: Option<String>) -> Resul
             // A dry run still reads the current policy, so it resolves the
             // connection exactly like a real call. `port_forward` must live
             // until the result is emitted.
+            let connection = commands::factory_autonomy_connection_words(
+                conn.api_url.as_deref(),
+                Some(conn.namespace.as_str()).filter(|namespace| *namespace != "curie"),
+                Some(conn.release.as_str()).filter(|release| *release != "curie"),
+            );
             let (api_url, api_key, port_forward) = commands::resolve_cluster_conn(
                 conn.api_url,
                 conn.api_key,
@@ -1359,6 +1364,7 @@ pub(super) async fn run(action: ClusterAction, context: Option<String>) -> Resul
                 api_key,
                 agent,
                 tier: "cluster",
+                connection,
                 change,
                 expected_version,
                 dry_run,

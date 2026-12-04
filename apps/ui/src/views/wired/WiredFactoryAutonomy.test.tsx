@@ -323,20 +323,39 @@ describe("WiredFactoryAutonomy", () => {
     expect(explain).toHaveTextContent(ALWAYS_ASK);
   });
 
-  it("offers CLI commands for the current edits", async () => {
+  it("offers CLI commands for the current edits, each pinned to the displayed version", async () => {
     renderPanel();
     const select = await loaded();
     await userEvent.selectOptions(select, "4");
-    expect(
-      screen.getByLabelText("Copy command: curie cluster factory-autonomy --agent a1 --default 4"),
-    ).toBeInTheDocument();
-    expect(screen.getByLabelText("Copy command: curie local factory-autonomy --agent a1 --default 4")).toBeInTheDocument();
+    const hint = (tier: string, text: RegExp) =>
+      screen.getByLabelText(new RegExp(`^Copy command: curie ${tier} factory-autonomy .*${text.source}`));
+    hint("cluster", /--default 4/);
+    hint("local", /--default 4/);
+    expect(hint("cluster", /--default 4/).getAttribute("aria-label")).toMatch(/--expected-version 3(?!\d)/);
+    expect(hint("local", /--default 4/).getAttribute("aria-label")).toMatch(/--expected-version 3(?!\d)/);
     await userEvent.selectOptions(screen.getByTestId("factory-autonomy-workflow-select-4242"), "3");
-    expect(
-      screen.getByLabelText(
-        "Copy command: curie cluster factory-autonomy --agent a1 --workflow-id 4242 --repository-kind github --repository-host github.com --repository-id R_kgDOexample --override 3",
-      ),
-    ).toBeInTheDocument();
+    const override = hint("cluster", /--override 3/).getAttribute("aria-label") ?? "";
+    expect(override).toContain("--workflow-id 4242 --repository-kind github --repository-host github.com");
+    expect(override).toMatch(/--expected-version 3(?!\d)/);
+    expect(hint("local", /--override 3/).getAttribute("aria-label")).toMatch(/--expected-version 3(?!\d)/);
+  });
+
+  it("changes the hinted version when a refresh brings a newer policy", async () => {
+    const now = policy({
+      version: 5,
+      workflows: [workflow({ override: 1, effective: { level: 1, source: "override" } })],
+    });
+    putResponses.push(() => jsonResponse(409, { detail: { code: "policy_version_conflict", current_version: 5, current: now } }));
+    renderPanel();
+    await loaded();
+    await userEvent.selectOptions(screen.getByTestId("factory-autonomy-workflow-select-4242"), "4");
+    await userEvent.click(screen.getByTestId("factory-autonomy-workflow-save-4242"));
+    await screen.findByTestId("factory-autonomy-conflict");
+    await userEvent.selectOptions(screen.getByTestId("factory-autonomy-workflow-select-4242"), "3");
+    const label =
+      screen.getByLabelText(/^Copy command: curie cluster factory-autonomy .*--override 3/).getAttribute("aria-label") ?? "";
+    expect(label).toMatch(/--expected-version 5(?!\d)/);
+    expect(label).not.toMatch(/--expected-version 3(?!\d)/);
   });
 
   it("shows the empty state with the enroll command when no workflow is enrolled", async () => {

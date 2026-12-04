@@ -11,6 +11,7 @@ from curie_internal.factory_scope import (
     ARCHITECTURE,
     IMPLEMENTATION,
     PUBLIC_API_MANIFESTS,
+    PUBLIC_API_SOURCES,
     SERVICE_STRUCTURE,
     SHARED_CONTRACT,
     UNKNOWN,
@@ -265,6 +266,41 @@ def test_public_api_manifest_is_architecture(catalog: BoundaryCatalog, path: str
     assert f"architecture: public API manifest changed: {path}" in scope.evidence
 
 
+@pytest.mark.parametrize(
+    "change",
+    [
+        ChangedPath("apps/api/src/curie_api/routers/agent_access.py", "modified"),
+        ChangedPath("apps/api/src/curie_api/routers/brand_new.py", "added"),
+        ChangedPath("apps/api/src/curie_api/schemas/agents.py", "modified"),
+        ChangedPath("cli/src/args/cluster.rs", "modified"),
+    ],
+)
+def test_public_api_source_without_manifest_is_architecture(
+    catalog: BoundaryCatalog, change: ChangedPath
+) -> None:
+    # A route, schema or CLI verb edit that skips regenerating the manifests
+    # changes one file in one service and must still ask.
+    scope = classify_changes(catalog, (change,))
+    assert scope == Scope(
+        category=ARCHITECTURE,
+        evidence=(f"architecture: public API source changed: {change.path}",),
+        required=None,
+    )
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "apps/api/src/curie_api/routers_util.py",
+        "apps/api/src/curie_api/schemas_cache.py",
+        "cli/src/args_help.rs",
+    ],
+)
+def test_public_api_source_prefix_is_segment_bounded(catalog: BoundaryCatalog, path: str) -> None:
+    scope = classify_changes(catalog, _modified(path))
+    assert (scope.category, scope.required) == (IMPLEMENTATION, 2)
+
+
 @pytest.mark.parametrize("path", ["newsvc/main.py", "tools/not-a-service/run.py"])
 def test_top_level_directory_outside_the_catalog_is_architecture(
     catalog: BoundaryCatalog, path: str
@@ -298,7 +334,9 @@ def test_symlink_or_submodule_is_unknown(catalog: BoundaryCatalog) -> None:
     changes = (ChangedPath("apps/api/src/link", "added", special=True),)
     scope = classify_changes(catalog, changes)
     assert (scope.category, scope.required) == (UNKNOWN, None)
-    assert scope.evidence == ("unknown: symlink or submodule change: apps/api/src/link",)
+    assert scope.evidence == (
+        "unknown: symlink, submodule or unestablished file type: apps/api/src/link",
+    )
 
 
 def test_empty_change_is_unknown(catalog: BoundaryCatalog) -> None:
@@ -338,6 +376,27 @@ def test_evidence_is_sorted_and_deterministic(catalog: BoundaryCatalog) -> None:
             ("docs/interfaces.md", "# Interfaces\n\nNo seam table.\n"),
             "base source malformed: docs/interfaces.md has no seam table links",
         ),
+        (
+            None,
+            ("docs/parity-seams.md", ""),
+            "base source malformed: docs/parity-seams.md names no contract files",
+        ),
+        (
+            None,
+            ("docs/parity-seams.md", "## Parity seams\n\nNone recorded yet.\n"),
+            "base source malformed: docs/parity-seams.md names no contract files",
+        ),
+        (
+            None,
+            # Only a directory, which is never a contract entry.
+            ("docs/parity-seams.md", "1. runner adapters (`runner/src/curie_runner`).\n"),
+            "base source malformed: docs/parity-seams.md names no contract files",
+        ),
+        (
+            None,
+            ("docs/interfaces/queue/INTERFACE.md", "# INTERFACE: Queue\n"),
+            "base source malformed: docs/interfaces/queue/INTERFACE.md names no contract files",
+        ),
     ],
 )
 def test_missing_or_malformed_base_source_makes_everything_unknown(
@@ -375,41 +434,86 @@ def test_model_raises_and_unknown_dominates() -> None:
     assert (unknown.category, unknown.required) == (UNKNOWN, None)
     kept = combine(Scope(ARCHITECTURE, ("a",), None), Scope(SHARED_CONTRACT, ("b",), 4))
     assert (kept.category, kept.required) == (ARCHITECTURE, None)
-    tie = combine(Scope(SHARED_CONTRACT, ("a",), 4), Scope("other", ("b",), 4))
-    assert tie.category == SHARED_CONTRACT
+    tie = combine(Scope(SHARED_CONTRACT, ("a",), 4), Scope(SHARED_CONTRACT, ("b",), 4))
+    assert (tie.category, tie.required) == (SHARED_CONTRACT, 4)
     assert tie.evidence == ("derived: a", "model: b")
+
+
+@pytest.mark.parametrize("category", [ARCHITECTURE, UNKNOWN])
+@pytest.mark.parametrize("model_required", [0, 1, 2, 3, 4])
+def test_model_architecture_or_unknown_with_a_level_is_never_admitted(
+    catalog: BoundaryCatalog, category: str, model_required: int
+) -> None:
+    derived = classify_changes(catalog, _modified("apps/api/src/curie_api/widgets.py"))
+    assert (derived.category, derived.required) == (IMPLEMENTATION, 2)
+    combined = combine(derived, Scope(category, ("needs a new seam",), model_required))
+    assert (combined.category, combined.required) == (category, None)
+    assert not any(admits(level, combined) for level in range(5))
+
+
+@pytest.mark.parametrize(
+    ("model", "expected"),
+    [
+        (Scope(SERVICE_STRUCTURE, ("adds a module",), 3), (SERVICE_STRUCTURE, 3)),
+        # A category never travels below its own requirement: shared_contract is Autonomous.
+        (Scope(SHARED_CONTRACT, ("touches a seam",), 3), (SHARED_CONTRACT, 4)),
+        (Scope(SHARED_CONTRACT, ("touches a seam",), 2), (SHARED_CONTRACT, 4)),
+        # A higher level with a lower category raises the level and keeps the category.
+        (Scope(IMPLEMENTATION, ("risky",), 3), (IMPLEMENTATION, 3)),
+    ],
+)
+def test_model_raises_guided_by_category_and_level(
+    catalog: BoundaryCatalog, model: Scope, expected: tuple[str, int]
+) -> None:
+    derived = classify_changes(catalog, _modified("apps/api/src/curie_api/widgets.py"))
+    combined = combine(derived, model)
+    assert (combined.category, combined.required) == expected
+    assert admits(expected[1], combined)
+    assert not admits(expected[1] - 1, combined)
+
+
+def test_model_lower_category_cannot_lower_a_derived_structure() -> None:
+    derived = Scope(SERVICE_STRUCTURE, ("s",), 3)
+    combined = combine(derived, Scope(IMPLEMENTATION, ("m",), 2))
+    assert (combined.category, combined.required) == (SERVICE_STRUCTURE, 3)
 
 
 @pytest.mark.parametrize("bad", [7, -1, True, "4", 2.0])
 def test_unreadable_model_requirement_is_unknown(bad: object) -> None:
     derived = Scope(IMPLEMENTATION, ("x",), 2)
-    combined = combine(derived, Scope("odd", (), bad))  # type: ignore[arg-type]
-    assert (combined.category, combined.required) == ("odd", None)
+    combined = combine(derived, Scope(IMPLEMENTATION, (), bad))  # type: ignore[arg-type]
+    assert (combined.category, combined.required) == (UNKNOWN, None)
+
+
+@pytest.mark.parametrize("category", ["odd", "", "Shared_Contract"])
+def test_model_category_outside_the_vocabulary_is_unknown(category: str) -> None:
+    derived = Scope(SHARED_CONTRACT, ("x",), 4)
+    combined = combine(derived, Scope(category, ("y",), 4))
+    assert (combined.category, combined.required) == (UNKNOWN, None)
 
 
 # admits
 
-ADMITTED = {
-    (2, 0),
-    (2, 1),
-    (2, 2),
-    (3, 0),
-    (3, 1),
-    (3, 2),
-    (3, 3),
-    (4, 0),
-    (4, 1),
-    (4, 2),
-    (4, 3),
-    (4, 4),
-}
+CATEGORY_FLOOR = {IMPLEMENTATION: 2, SERVICE_STRUCTURE: 3, SHARED_CONTRACT: 4}
 
 
 @pytest.mark.parametrize("level", [0, 1, 2, 3, 4])
 @pytest.mark.parametrize("required", [0, 1, 2, 3, 4, None])
-def test_admits_matrix(level: int, required: int | None) -> None:
-    scope = Scope("any", (), required)
-    assert admits(level, scope) is ((level, required) in ADMITTED)
+@pytest.mark.parametrize("category", [*CATEGORY_FLOOR, ARCHITECTURE, UNKNOWN, "any"])
+def test_admits_matrix(level: int, required: int | None, category: str) -> None:
+    floor = CATEGORY_FLOOR.get(category)
+    expected = (
+        floor is not None and required is not None and level >= 2 and level >= max(required, floor)
+    )
+    assert admits(level, Scope(category, (), required)) is expected
+
+
+@pytest.mark.parametrize("category", [ARCHITECTURE, UNKNOWN])
+@pytest.mark.parametrize("required", [0, 1, 2, 3, 4])
+def test_admits_refuses_architecture_and_unknown_at_every_level(
+    category: str, required: int
+) -> None:
+    assert not any(admits(level, Scope(category, (), required)) for level in range(5))
 
 
 @pytest.mark.parametrize("level", [5, -1, True])
@@ -524,6 +628,24 @@ def test_repo_two_services_non_contract_is_unknown(repo_catalog: BoundaryCatalog
     assert (scope.category, scope.required) == (UNKNOWN, None)
 
 
+@pytest.mark.parametrize(
+    "path",
+    [
+        "apps/api/src/curie_api/routers/agent_access.py",
+        "apps/api/src/curie_api/schemas/agents.py",
+        "cli/src/args/cluster.rs",
+    ],
+)
+def test_repo_public_api_source_without_manifest_is_architecture(
+    repo_catalog: BoundaryCatalog, path: str
+) -> None:
+    assert (REPO_ROOT / path).is_file()
+    assert all((REPO_ROOT / root).is_dir() for root in PUBLIC_API_SOURCES)
+    scope = classify_changes(repo_catalog, _modified(path))
+    assert (scope.category, scope.required) == (ARCHITECTURE, None)
+    assert f"architecture: public API source changed: {path}" in scope.evidence
+
+
 def test_repo_route_and_openapi_is_architecture(repo_catalog: BoundaryCatalog) -> None:
     changes = _modified("apps/api/src/curie_api/routers/agent_access.py", "apps/api/openapi.json")
     scope = classify_changes(repo_catalog, changes)
@@ -544,6 +666,11 @@ def test_repo_route_and_openapi_is_architecture(repo_catalog: BoundaryCatalog) -
             "# Interfaces\n",
             "base source malformed: docs/interfaces.md has no seam table links",
         ),
+        (
+            "docs/parity-seams.md",
+            "",
+            "base source malformed: docs/parity-seams.md names no contract files",
+        ),
     ],
 )
 def test_repo_missing_or_malformed_source_is_unknown(
@@ -555,3 +682,23 @@ def test_repo_missing_or_malformed_source_is_unknown(
     catalog = asyncio.run(load_catalog(read))
     scope = classify_changes(catalog, _modified(NON_CONTRACT_API))
     assert scope == Scope(UNKNOWN, (f"unknown: {reason}",), None)
+
+
+def test_repo_empty_parity_registry_cannot_lower_its_contracts() -> None:
+    # approval_principal.py is recorded as a contract only in the parity registry.
+    path = "apps/api/src/curie_api/approval_principal.py"
+    assert path in (REPO_ROOT / "docs/parity-seams.md").read_text(encoding="utf-8")
+
+    async def read(name: str) -> str | None:
+        return "" if name == "docs/parity-seams.md" else await _read_repo(name)
+
+    catalog = asyncio.run(load_catalog(read))
+    assert isinstance(catalog, IncompleteCatalog)
+    scope = classify_changes(catalog, _modified(path))
+    assert (scope.category, scope.required) == (UNKNOWN, None)
+
+
+def test_repo_every_seam_source_contributes_contracts(repo_catalog: BoundaryCatalog) -> None:
+    # Liveness: the real registries each name at least one kept contract file.
+    assert "tests/vectors/approval-action-ids.json" in repo_catalog.contracts
+    assert len(repo_catalog.contracts) > 100

@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import subprocess
 from pathlib import Path
 from typing import Any
@@ -41,6 +42,12 @@ def _workflow(readback: dict[str, Any], workflow_id: int) -> dict[str, Any]:
     rows = [row for row in readback.get("workflows", []) if row.get("workflow_id") == workflow_id]
     _require(len(rows) == 1, "settings_workflow_missing")
     return rows[0]
+
+
+def _shown_version(text: Any) -> int | None:
+    # The panel renders "version N".
+    match = re.fullmatch(r"version (\d+)", text) if isinstance(text, str) else None
+    return int(match.group(1)) if match else None
 
 
 def _has(text: Any, *parts: str) -> bool:
@@ -92,6 +99,18 @@ def judge_settings(
     _require(refused["default"] == SECOND_DEFAULT, "settings_ui_conflict_current_default")
     _require(refused["workflow_select"] == "inherit", "settings_ui_conflict_select_not_current")
     _require(_has(refused["workflow_effective"], "Trusted", "inherited"), "settings_ui_conflict")
+    # The refusal came from the API: the stale form sent the version it was
+    # loaded at and the API answered with the conflict and a newer version.
+    stale_put = refused.get("stale_put") or {}
+    _require(
+        stale_put.get("status") == 409 and stale_put.get("code") == "policy_version_conflict",
+        "settings_stale_put_not_refused",
+    )
+    stale_version = _shown_version(steps["stale_form_loaded"].get("version"))
+    _require(
+        stale_version is not None and stale_put.get("sent_expected_version") == stale_version,
+        "settings_stale_put_version",
+    )
 
     row = _workflow(final, workflow_id)
     default = final.get("default", {})
@@ -108,6 +127,7 @@ def judge_settings(
     # Override, restore and the second session's default: exactly three
     # writes after enrollment. A fourth would be the refused stale save.
     _require(final.get("version") == enrolled.get("version", 0) + 3, "settings_api_version")
+    _require(stale_put.get("current_version") == final.get("version"), "settings_stale_put_current")
     return {
         "pilot_seed": "Trusted (explicit)",
         "override_after_reload": override["workflow_effective"],
