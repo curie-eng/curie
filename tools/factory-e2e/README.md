@@ -2060,8 +2060,10 @@ and neither a production code path:
    exactly within event and cron, the run settles `admitted`, and the seeded
    assertion has one item with one open tracking issue (its title and marker
    as intake writes them) and a WorkItem. The program lists the fixture's
-   issues, so a second issue carrying the item's marker, or a second open one
-   with its title, fails the leg. When the program idles or a pass fails, its
+   issues (retrying, within a bound, until the listing shows the linked
+   issues, since it trails a new issue), so a second issue carrying the item's
+   marker, or a second open one with its title, fails the leg, and a listing
+   that never shows the linked issue fails it as `fixture_issue_listing_stale`. When the program idles or a pass fails, its
    output names the intake's structured reasons (`intake_reasons`). Every
    tracking issue the candidate reported, or a bot opened on the fixture after
    the leg started, first gets one comment from the App naming the trigger it

@@ -410,6 +410,10 @@ def _finished(facts: dict[str, Any], target: AdmissionTarget, record: dict[str, 
 
 
 _ISSUE_PAGES = 10
+# GitHub's issue listing trails a just-created issue by seconds (observed live:
+# the linked issues were readable by number yet absent from the listing).
+_LISTING_ATTEMPTS = 12
+_LISTING_RETRY_S = 5.0
 
 
 async def _wrapper_event(client: Any, *, api: str, token: str, repo: str, run_id: int) -> Any:
@@ -475,7 +479,15 @@ async def _issues(
     from curie_api.github_review_events import FeedbackIgnored, FeedbackUnavailable
     from curie_api.repo_full_name import repo_url_path
 
-    listing = await _issue_listing(client, api=api, token=token, repo=repo) if items else []
+    linked = {item["issue_number"] for item in items if item["issue_number"] is not None}
+    listing: list[dict[str, Any]] = []
+    for attempt in range(_LISTING_ATTEMPTS if items else 0):
+        listing = await _issue_listing(client, api=api, token=token, repo=repo)
+        if linked <= {issue["number"] for issue in listing}:
+            break
+        if attempt + 1 < _LISTING_ATTEMPTS:
+            await asyncio.sleep(_LISTING_RETRY_S)
+    listed = {issue["number"] for issue in listing}
     found: list[dict[str, Any]] = []
     for item in items:
         number = item["issue_number"]
@@ -500,6 +512,7 @@ async def _issues(
                 {
                     "number": number,
                     "readable": False,
+                    "listed": number in listed,
                     "marker_numbers": marked,
                     "open_title_numbers": titled,
                 }
@@ -514,6 +527,7 @@ async def _issues(
                 "title": issue.get("title"),
                 "carries_marker": isinstance(body, str) and tag in body,
                 "item_id": item["item_id"],
+                "listed": number in listed,
                 "marker_numbers": marked,
                 "open_title_numbers": titled,
             }

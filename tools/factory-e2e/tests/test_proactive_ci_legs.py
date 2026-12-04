@@ -385,6 +385,7 @@ def admission_output(recording: dict) -> tuple[FixtureTarget, dict]:
                 "title": issue_title(admission["assertion"]),
                 "carries_marker": True,
                 "item_id": item_id,
+                "listed": True,
                 "marker_numbers": [number],
                 "open_title_numbers": [number],
             }
@@ -469,6 +470,11 @@ def _two_issue_rows(output, target):
     output["issues"].append(dict(issue))
 
 
+def _listing_never_caught_up(output, target):
+    issue = _mine(output, target)[1]
+    issue.update(listed=False, marker_numbers=[], open_title_numbers=[])
+
+
 def _second_marked_issue(output, target):
     # Another issue number carries the same item marker; the database never
     # links it, only the fixture listing shows it.
@@ -513,6 +519,7 @@ def _other_run(output, target):
         (_no_items, "tracking_item_count_mismatch"),
         (_second_item_for_key, "tracking_item_count_mismatch"),
         (_two_issue_rows, "tracking_issue_count_mismatch"),
+        (_listing_never_caught_up, "fixture_issue_listing_stale"),
         (_second_marked_issue, "tracking_issue_count_mismatch"),
         (_second_open_titled_issue, "tracking_issue_count_mismatch"),
         (_closed_issue, "tracking_issue_not_open"),
@@ -527,6 +534,7 @@ def _other_run(output, target):
         "zero-items",
         "two-issues-for-key",
         "duplicate-issue-row",
+        "listing-stale",
         "second-marked-issue",
         "second-open-titled-issue",
         "closed-issue",
@@ -1321,7 +1329,7 @@ def test_leg2_install_evidence_has_its_own_directory(tmp_path, monkeypatch):
     assert report["install_evidence"] == proactive_ci_live.LEG_2_INSTALL
 
 
-def test_leg2_drive_lists_every_issue_carrying_the_item_marker():
+def test_leg2_drive_lists_every_issue_carrying_the_item_marker(monkeypatch):
     # The database links issue 40; issue 41 carries the same marker and 12 is
     # an open issue with the same title. Both must show in the pod's facts.
     from curie_api.factory_scheduled_intake import issue_title, marker
@@ -1338,10 +1346,15 @@ def test_leg2_drive_lists_every_issue_carrying_the_item_marker():
         {"number": 50, "state": "open", "title": title, "body": tag, "pull_request": {}},
     ]
 
+    monkeypatch.setattr(proactive_ci_admission, "_LISTING_RETRY_S", 0)
+    lists: list[int] = []
+
     def handler(request):
         if request.url.path.endswith("/issues"):
             assert request.url.params["state"] == "all"
-            return httpx.Response(200, json=listing)
+            lists.append(1)
+            # The first listing trails the just-created issue 40.
+            return httpx.Response(200, json=listing[1:] if len(lists) == 1 else listing)
         return httpx.Response(200, json=listing[0])
 
     async def collect():
@@ -1355,9 +1368,38 @@ def test_leg2_drive_lists_every_issue_carrying_the_item_marker():
             )
 
     (issue,) = asyncio.run(collect())
+    assert len(lists) == 2
     assert issue["number"] == 40 and issue["carries_marker"] is True
+    assert issue["listed"] is True
     assert issue["marker_numbers"] == [40, 41]
     assert issue["open_title_numbers"] == [12, 40]
+
+
+def test_leg2_drive_reports_a_listing_that_never_shows_the_linked_issue(monkeypatch):
+    monkeypatch.setattr(proactive_ci_admission, "_LISTING_RETRY_S", 0)
+    item_id = "00000000-0000-4000-8000-000000000040"
+    calls: list[int] = []
+
+    def handler(request):
+        if request.url.path.endswith("/issues"):
+            calls.append(1)
+            return httpx.Response(200, json=[])
+        return httpx.Response(200, json={"number": 40, "state": "open", "title": "t", "body": ""})
+
+    async def collect():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            return await proactive_ci_admission._issues(
+                client,
+                api="https://api.github.test",
+                token="t",
+                repo="acme-corp/acme-fixture",
+                items=[{"item_id": item_id, "issue_number": 40, "assertion": "a > b"}],
+            )
+
+    (issue,) = asyncio.run(collect())
+    # Bounded: the listing is retried, then reported as not showing the issue.
+    assert len(calls) == proactive_ci_admission._LISTING_ATTEMPTS
+    assert issue["listed"] is False
 
 
 def test_leg2_drive_reports_structured_intake_reasons_only():
