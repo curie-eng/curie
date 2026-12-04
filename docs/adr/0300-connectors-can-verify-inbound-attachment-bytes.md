@@ -4,7 +4,8 @@ Date: 2026-12-04
 
 Status: Accepted
 
-Approved by Brian Connolly (maintainer) on 2026-12-04.
+Accepted by Brian Conn on 2026-12-04 under [ADR 0102](0102-accepted-alongside-implementation-with-explicit-approval.md)
+alongside implementation.
 
 ## Context
 
