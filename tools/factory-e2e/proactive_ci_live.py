@@ -789,6 +789,9 @@ def _scheduled_values(
         release.setdefault("api", {}).setdefault("extraEnv", []).append(
             {"name": "FACTORY_SCHEDULED_SOURCES", "value": json.dumps([source])}
         )
+        # No timer poll pass: only the harness runs the scheduled step, so the
+        # substituted run and a genuine run are each admitted by a known pass.
+        release["factory"]["intake"] = "webhook"
         return release
 
     return values
@@ -886,7 +889,48 @@ def _close_tracking_issues(
             if status != 200 or not isinstance(issue, dict) or issue.get("state") != "closed":
                 raise Unverified("fixture_issue_close_unverified")
         closed.append(number)
+    outcome["closed_issues"] = closed
     return {"closed_issues": closed}
+
+
+def _fixture_branches(candidate: Candidate, target: FixtureTarget) -> set[str]:
+    token = _app_token(candidate, target)
+    names: set[str] = set()
+    for page in range(1, _ISSUE_PAGES + 1):
+        status, listing = candidate.github(
+            "GET", f"/repos/{target.repository}/branches?per_page=100&page={page}", token=token
+        )
+        if status != 200 or not isinstance(listing, list):
+            raise Unverified("fixture_branch_listing_unavailable")
+        names.update(b["name"] for b in listing if isinstance(b, dict) and "name" in b)
+        if len(listing) < 100:
+            return names
+    raise Unverified("fixture_branch_listing_too_long")
+
+
+def _delete_new_branches(
+    candidate: Candidate, target: FixtureTarget, before: set[str], outcome: dict[str, Any]
+) -> dict[str, Any]:
+    """Delete every factory branch (``curie/``) that appeared on the fixture
+    during the leg; other new branches are reported, never touched."""
+
+    token = _app_token(candidate, target)
+    new = sorted(_fixture_branches(candidate, target) - before)
+    deleted = []
+    for name in new:
+        if not name.startswith("curie/"):
+            continue
+        status, _ = candidate.github(
+            "DELETE",
+            f"/repos/{target.repository}/git/refs/heads/{quote(name, safe='/')}",
+            token=token,
+        )
+        if status != 204:
+            raise Unverified("fixture_branch_delete_failed")
+        deleted.append(name)
+    outcome["deleted_branches"] = deleted
+    outcome["new_branches"] = new
+    return {"deleted_branches": deleted, "new_branches": new}
 
 
 def live_substituted_admission(
@@ -925,6 +969,13 @@ def live_substituted_admission(
         )
         candidate.port_forward()
         candidate.bind_agent()
+        # No execution starts: an admitted WorkItem waits, and no branch is pushed.
+        _workers(candidate, 0)
+        branches_before = _fixture_branches(candidate, target)
+        candidate.teardown.push(
+            "delete candidate branches",
+            lambda: _delete_new_branches(candidate, target, branches_before, issue_outcome),
+        )
         output, command = _run_in_api(
             candidate,
             "proactive_ci_admission.py",
@@ -937,18 +988,41 @@ def live_substituted_admission(
         for issue in output.get("issues") or ():
             if isinstance(issue, dict) and type(issue.get("number")) is int:
                 known.append(issue["number"])
-        return {
+        report = {
             **leg_2_report(target, output),
             "external_command": command,
             "actor_role": "factory_app",
             "scope": "installed_substituted_admission",
         }
+        genuine = config.get("genuine_wrapper_run_id")
+        if genuine is not None:
+            # A bonus, never a gate: the unpatched production step on a genuine
+            # schedule run of the fixture, reported apart from the substituted leg.
+            bonus, _ = _run_in_api(
+                candidate,
+                "proactive_ci_admission.py",
+                {
+                    **asdict(target),
+                    "wrapper_run_id": genuine,
+                    "passes": passes,
+                    "mode": "production",
+                },
+                unavailable="candidate_admission_unavailable",
+                timeout=900,
+            )
+            for issue in bonus.get("issues") or ():
+                if isinstance(issue, dict) and type(issue.get("number")) is int:
+                    known.append(issue["number"])
+            report["genuine_admission"] = bonus
+        return report
 
     report = _run_candidate(config, target, sha, evidence, work)
     output = outputs.get("output")
     # A failure before the pod answered still reports the trigger fields (as None).
     report = {**leg_2_trigger_fields(target, output or {}), **report}
     report["tracking_issue_comments"] = issue_outcome.get("tracking_issue_comments", [])
+    report["closed_issues"] = issue_outcome.get("closed_issues", [])
+    report["deleted_branches"] = issue_outcome.get("deleted_branches", [])
     return report, output
 
 

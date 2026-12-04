@@ -453,10 +453,16 @@ async def drive(
     *,
     interval_s: float = 5.0,
     deadline_s: float = 600.0,
+    production: bool = False,
 ) -> dict[str, Any]:
     """Run the production scheduled poll step up to ``passes`` times with the
     named run's trigger substituted, then report what the database and GitHub
-    hold for it."""
+    hold for it.
+
+    With ``production`` nothing is substituted or named: the unpatched
+    production step lists the wrapper's schedule runs itself, which is how a
+    genuine schedule run on the fixture is admitted and reported as genuine.
+    """
 
     import httpx
     from curie_api import factory_scheduled_intake as intake
@@ -526,7 +532,8 @@ async def drive(
             bindings = len(await intake._bindings(sessionmaker, repo))
             async with _poll_lock(engine, deadline):
                 # This process only: the installed API keeps the production wiring.
-                intake.scheduled_runs = substituted
+                if not production:
+                    intake.scheduled_runs = substituted
                 try:
                     while True:
                         await intake.poll_scheduled(
@@ -558,10 +565,15 @@ async def drive(
 
     mine = [item for item in facts["items"] if item["assertion"] == target.assertion]
     admitted = any(item["issue_number"] and item["work_item_id"] for item in mine)
+    if production and (facts["observation"] or {}).get("outcome") != "admitted":
+        # Only the production listing inserts the row, so an admitted row is
+        # the production poller's own genuine admission of this run.
+        admitted = False
     reason = record.get("refusal") or (None if admitted else "admission_incomplete")
     return {
         "status": "pass" if reason is None else "fail",
         **({"reason": reason} if reason else {}),
+        "trigger": GENUINE_TRIGGER if production else SUBSTITUTED_TRIGGER,
         "wrapper_run_id": target.wrapper_run_id,
         "selection": record.get("selection"),
         "production_listing": record.get("production_listing"),
@@ -586,11 +598,12 @@ def main() -> int:
         if not isinstance(payload, dict):
             raise Refused("admission_target_malformed")
         passes = payload.pop("passes", 3)
+        production = payload.pop("mode", "substituted") == "production"
         try:
             target = AdmissionTarget(**payload)
         except TypeError:
             raise Refused("admission_target_malformed") from None
-        outcome = asyncio.run(drive(target, passes))
+        outcome = asyncio.run(drive(target, passes, production=production))
     except Refused as error:
         print(json.dumps({"status": "fail", "reason": str(error)}))
         return 1
