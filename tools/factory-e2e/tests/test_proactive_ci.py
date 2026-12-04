@@ -102,12 +102,14 @@ def candidate() -> str:
     return subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip()
 
 
-def run_phase(tmp_path, candidate, phase, recording=RECORDING, case=None):
+def run_phase(tmp_path, candidate, phase, recording=RECORDING, case=None, overrides=None):
     sources = tmp_path / "recording.json"
     sources.write_text(json.dumps(recording))
     config = tmp_path / "config.json"
     config.write_text(
-        json.dumps({"mode": "scripted", "recording": str(sources), "fixture": TARGET})
+        json.dumps({
+            "mode": "scripted", "recording": str(sources), "fixture": TARGET, **(overrides or {}),
+        })
     )
     evidence = tmp_path / "evidence"
     completed = subprocess.run(
@@ -201,6 +203,102 @@ def test_wrong_curie_candidate_is_refused(tmp_path):
     status, observed = run_phase(tmp_path, "0" * 40, "smoke")
     assert status == 1
     assert observed["reason"] == "candidate_head_mismatch"
+
+
+@pytest.mark.parametrize(
+    ("authorized_candidate", "stream_only", "reason"),
+    [
+        (False, True, "live_slot_authorization_mismatch"),
+        (True, False, "invalid_live_relay_limits"),
+    ],
+    ids=("wrong-candidate", "non-streaming"),
+)
+def test_live_rehearsal_refuses_invalid_start_config(
+    tmp_path, candidate, authorized_candidate, stream_only, reason
+):
+    approval = tmp_path / "approval.json"
+    approval.write_text(json.dumps({
+        "candidate": candidate if authorized_candidate else "0" * 40,
+        "repository_id": TARGET["repository_id"],
+        "namespace": "test-acme-fixture",
+        "issue_number": 9,
+        "slot": 1,
+        "model": "claude-fixture",
+        "base_url": "https://example.com",
+        "max_tokens": 4,
+        "token_limit": 10,
+    }))
+    key = tmp_path / "relay-key"
+    key.write_text("fixture-key")
+    status, observed = run_phase(
+        tmp_path, candidate, "verify", case="relay-rehearsal", overrides={
+            "mode": "live",
+            "install": {"namespace": "test-acme-fixture"},
+            "repair": {
+                "slot": 1, "issue_number": 9, "token_limit": 10,
+                "route": {
+                    "base_url": "https://example.com",
+                    "allowed_models": ["claude-fixture"],
+                    "upstream_header_refs": {"X-Api-Key": str(key)},
+                    "max_tokens": 4, "stream_only": stream_only,
+                },
+                "authorization_ref": str(approval),
+            },
+        },
+    )
+    assert status == 1
+    assert observed["reason"] == reason
+    assert not (tmp_path / "evidence" / "sessions").exists()
+
+
+def test_relay_config_does_not_dispatch_scheduled_repair_acceptance(tmp_path, candidate):
+    status, observed = run_phase(
+        tmp_path, candidate, "verify", case="repair", overrides={"mode": "live", "repair": {}},
+    )
+    assert status == 1
+    assert observed["status"] == "pending"
+    assert observed["cases"][0]["case"] == "repair"
+
+
+@pytest.mark.parametrize("successor", [False, True])
+def test_rehearsal_holds_worker_and_checks_publication_and_retry_history(monkeypatch, successor):
+    from proactive_ci_live import _run_repair_turn
+
+    events = []
+
+    class Candidate:
+        release = "acme-fixture"
+        namespace = "test-acme-fixture"
+
+        def kubectl(self, *args):
+            if args[2] == "scale":
+                events.append(args[-1])
+            return ""
+
+        def work_item_detail(self, item_id):
+            assert item_id == "item"
+            events.append("read")
+            active = "--replicas=0" not in events
+            requests = [{"sequence": 1, "status": "running", "retry_of_request_id": None}]
+            if successor and not active:
+                requests.append({"sequence": 2, "status": "waiting", "retry_of_request_id": "old"})
+            return {
+                "id": item_id,
+                "state": "awaiting_approval",
+                "pr": None,
+                "publication": {"approval_status": "pending"},
+                "requests": requests,
+            }
+
+    if successor:
+        with pytest.raises(Unverified, match="rehearsal_request_history_unverified"):
+            _run_repair_turn(Candidate(), "item")
+    else:
+        assert _run_repair_turn(Candidate(), "item") == {
+            "request_status": "running",
+            "publication_approval_pending": True,
+        }
+    assert events == ["--replicas=1", "read", "--replicas=0", "read"]
 
 
 @pytest.mark.parametrize("name", ("dispatch.json", "../dispatch.json"))

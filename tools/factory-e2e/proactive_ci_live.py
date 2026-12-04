@@ -8,19 +8,25 @@ import re
 import shutil
 import sqlite3
 import subprocess
+import uuid
+from collections.abc import Callable
 from contextlib import closing
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from pathlib import Path
 from typing import Any
 from urllib.parse import quote
 
 import factory_e2e as fe
+from proactive_ci_budget import BudgetRefusal, reserve_session
 from proactive_ci_observation import FixtureTarget, Unverified, read_object, write_observation
+from proactive_ci_relay_live import Rehearsal, probe_model, relay_source, running_relay
 
 ROOT = Path(__file__).resolve().parents[2]
 
 _GIT_PATH = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+")
 _REGISTRY_OWNER = "curie.dev/candidate-observation"
+_RELAY_POD = "repair-model-relay"
+_RELAY_PORT = 8080
 
 
 class Candidate(fe.Preflight):
@@ -313,6 +319,30 @@ def live_smoke(
     sha: str,
     evidence: Path,
 ) -> dict[str, Any]:
+    def observe(candidate: Candidate) -> dict[str, Any]:
+        candidate.install(egress_cidrs=(), extra_values=_priority_values)
+        result, command = _observe(candidate, target)
+        return {
+            **result,
+            "external_command": command,
+            "actor_role": "factory_app",
+            "scope": "installed_scheduled_observation",
+            "run_ids": {
+                "wrapper": target.wrapper_run_id,
+                "child": result.get("child_id"),
+            },
+        }
+
+    return _run_candidate(config, target, sha, evidence, observe)
+
+
+def _run_candidate(
+    config: dict[str, Any],
+    target: FixtureTarget,
+    sha: str,
+    evidence: Path,
+    run_case: Callable[[Candidate], dict[str, Any]],
+) -> dict[str, Any]:
     candidate = _candidate(config, target, sha, evidence)
     registry = candidate.namespace + "-registry"
     journal_path = evidence / "candidate-resources.json"
@@ -381,21 +411,10 @@ def live_smoke(
             lambda: _delete_priorities(candidate, priorities),
         )
         candidate.create_namespace()
-        candidate.install(egress_cidrs=(), extra_values=_priority_values)
-        result, command = _observe(candidate, target)
-        report = {
-            **result,
-            "external_command": command,
-            "actor_role": "factory_app",
-            "scope": "installed_scheduled_observation",
-            "run_ids": {
-                "wrapper": target.wrapper_run_id,
-                "child": result.get("child_id"),
-            },
-        }
+        report = run_case(candidate)
     except Unverified as error:
         report = {"status": "fail", "reason": str(error)}
-    except (fe.ConfigError, fe.PreflightFailed, OSError, subprocess.SubprocessError):
+    except (fe.ConfigError, fe.PreflightFailed, OSError, subprocess.SubprocessError, ValueError):
         report = {"status": "fail", "reason": "candidate_install_or_observation_failed"}
     finally:
         try:
@@ -421,6 +440,296 @@ def live_smoke(
         **report,
         "candidate_cleanup": [{key: row[key] for key in ("step", "ok")} for row in cleanup],
     }
+
+
+def _relay_pod(candidate: Candidate) -> str:
+    assert candidate.candidate_images is not None
+    image = candidate.candidate_images["curie-api"]
+    spec = {
+        "apiVersion": "v1",
+        "kind": "Pod",
+        "metadata": {"name": _RELAY_POD, "namespace": candidate.namespace},
+        "spec": {
+            "restartPolicy": "Never",
+            "automountServiceAccountToken": False,
+            "activeDeadlineSeconds": 1800,
+            "containers": [
+                {
+                    "name": "relay",
+                    "image": image.pinned,
+                    "command": ["python", "-c", "import time; time.sleep(1800)"],
+                    "securityContext": {
+                        "allowPrivilegeEscalation": False,
+                        "runAsNonRoot": True,
+                        "capabilities": {"drop": ["ALL"]},
+                        "seccompProfile": {"type": "RuntimeDefault"},
+                    },
+                }
+            ],
+        },
+    }
+    prefix = ["kubectl", "--context", candidate.config.kube_context, "-n", candidate.namespace]
+    fe.run([*prefix, "create", "-f", "-"], input_text=json.dumps(spec))
+    candidate.kubectl(
+        "-n",
+        candidate.namespace,
+        "wait",
+        "--for=condition=Ready",
+        f"pod/{_RELAY_POD}",
+        "--timeout=120s",
+    )
+    pod = json.loads(
+        candidate.kubectl("-n", candidate.namespace, "get", "pod", _RELAY_POD, "-o", "json")
+    )
+    health = pod["status"]["containerStatuses"][0]
+    if fe.digest_of(health["imageID"]) not in image.digests or health["restartCount"] != 0:
+        raise Unverified("relay_image_or_process_mismatch")
+    ip = pod["status"].get("podIP")
+    if not isinstance(ip, str) or not re.fullmatch(r"[0-9.]+", ip):
+        raise Unverified("relay_pod_address_unavailable")
+    return ip
+
+
+def _repair_values(values: dict[str, Any], max_tokens: int) -> dict[str, Any]:
+    _priority_values(values)
+    runner = values["agentSandbox"]["runner"]
+    runner.setdefault("extraEnv", []).extend(
+        [
+            {"name": "CLAUDE_CODE_MAX_OUTPUT_TOKENS", "value": str(max_tokens)},
+            {"name": "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "value": "1"},
+            {"name": "CLAUDE_CODE_DISABLE_AUTO_MEMORY", "value": "1"},
+        ]
+    )
+    values["security"]["networkPolicy"]["enabled"] = True
+    values["factory"]["intake"] = "webhook"
+    values["worker"]["extraEnv"].append({"name": "CURIE_MAX_ATTEMPTS", "value": "1"})
+    return values
+
+
+def _workers(candidate: Candidate, replicas: int) -> None:
+    ns = candidate.namespace
+    deploy = f"deployment/{candidate.release}-worker"
+    candidate.kubectl("-n", ns, "scale", deploy, f"--replicas={replicas}")
+    if replicas:
+        candidate.kubectl("-n", ns, "rollout", "status", deploy, "--timeout=120s")
+        return
+    selector = f"app.kubernetes.io/instance={candidate.release},app.kubernetes.io/component=worker"
+
+    def stopped() -> bool:
+        pods = candidate.kubectl("-n", ns, "get", "pods", "-l", selector, "-o", "name")
+        return not pods.strip()
+
+    fe._wait("rehearsal worker hold", 120, stopped, 1)
+
+
+def _admit_repair(
+    candidate: Candidate, target: FixtureTarget, rehearsal: Rehearsal
+) -> tuple[str, str]:
+    issue = rehearsal.issue_number
+    status, ticket = candidate.as_actor("GET", f"/repos/{target.repository}/issues/{issue}")
+    actor_status, actor = candidate.as_actor("GET", "/user")
+    if (
+        status != 200
+        or actor_status != 200
+        or ticket.get("number") != issue
+        or ticket.get("state") != "open"
+        or "pull_request" in ticket
+        or ticket.get("user", {}).get("id") != actor.get("id")
+        or candidate.default_branch_head() != target.head_sha
+    ):
+        raise Unverified("rehearsal_issue_or_head_unverified")
+    request_id = str(uuid.uuid4())
+    agent = candidate.evidence["agent_id"]
+    status, body = candidate.api(
+        "POST",
+        "/v1/internal/work-items/admissions",
+        headers={"X-Curie-Worker-Token": candidate.worker_token},
+        body={
+            "agent_id": agent,
+            "kind": "github",
+            "address": target.repository,
+            "reply_conversation_id": f"issue-{issue}",
+            "tracker": {
+                "kind": "github",
+                "host": "github.com",
+                "scope_id": str(target.repository_id),
+                "issue_id": str(issue),
+            },
+            "repository": {
+                "code_host_kind": "github",
+                "host": "github.com",
+                "project_id": str(target.repository_id),
+                "path": target.repository,
+            },
+            "code_host_installation_id": int(candidate.config.installation_id),
+            "objective": (
+                f"https://github.com/{target.repository}/issues/{issue}\n"
+                "Apply the smallest repair for the fixture issue and run its verification. "
+                "Request publication approval for the verified change through the platform."
+            ),
+            "requester": f"github:{actor['id']}:{actor['login']}",
+            "request_id": request_id,
+        },
+    )
+    if status != 200 or not isinstance(body, dict) or body.get("replayed") is not False:
+        raise Unverified("fixture_repair_not_admitted")
+    request, item = body["request"], body["work_item"]
+    if (
+        request["id"] != request_id
+        or request["status"] != "waiting"
+        or request["work_item_id"] != item["id"]
+        or item["agent_id"] != agent
+    ):
+        raise Unverified("fixture_repair_not_waiting")
+    return request_id, item["id"]
+
+
+def _run_repair_turn(candidate: Candidate, item_id: str) -> dict[str, Any]:
+    def observe() -> dict[str, Any] | None:
+        item = candidate.work_item_detail(item_id)
+        if item is None:
+            return None
+        requests = item.get("requests")
+        if (
+            item.get("id") != item_id
+            or not isinstance(requests, list)
+            or len(requests) != 1
+            or not isinstance(requests[0], dict)
+            or requests[0].get("sequence") != 1
+            or "retry_of_request_id" not in requests[0]
+            or requests[0]["retry_of_request_id"] is not None
+        ):
+            raise Unverified("rehearsal_request_history_unverified")
+        status = requests[0]["status"]
+        publication = item.get("publication")
+        pending = (
+            status == "running"
+            and item.get("state") == "awaiting_approval"
+            and isinstance(publication, dict)
+            and publication.get("approval_status") == "pending"
+            and "pr" in item
+            and item["pr"] is None
+        )
+        if pending or status in {"completed", "failed", "expired", "cancelled"} or item.get("pr"):
+            return {"request_status": status, "publication_approval_pending": pending}
+        return None
+
+    try:
+        _workers(candidate, 1)
+        fe._wait("fixture publication approval or terminal request", 600, observe, 2)
+    finally:
+        _workers(candidate, 0)
+    result = observe()
+    if result is None:
+        raise Unverified("rehearsal_outcome_unverified_after_worker_hold")
+    return result
+
+
+def live_repair(
+    config: dict[str, Any], target: FixtureTarget, sha: str, evidence: Path
+) -> dict[str, Any]:
+    rehearsal = Rehearsal.from_config(config, sha)
+    source = relay_source()
+
+    def repair(candidate: Candidate) -> dict[str, Any]:
+        pod_ip = _relay_pod(candidate)
+        candidate.config = replace(
+            candidate.config,
+            model=rehearsal.route.model,
+            model_base_url=f"http://{pod_ip}:{_RELAY_PORT}",
+            model_api_key=rehearsal.route.access_token,
+            bundle_dir=ROOT / "examples" / "coder",
+        )
+        candidate.install(
+            egress_cidrs=(),
+            extra_values=lambda values: _repair_values(values, rehearsal.route.max_tokens),
+        )
+        candidate.port_forward()
+        candidate.bind_agent(github_token=False)
+        _workers(candidate, 0)
+        agent_id = candidate.evidence["agent_id"]
+        status, agent = candidate.api(
+            "PATCH",
+            f"/agents/{agent_id}",
+            headers={"X-API-Key": candidate.api_key},
+            body={"publication_policy": "approve", "thinking": "disabled"},
+        )
+        if status != 200 or agent.get("publication_policy") != "approve":
+            raise Unverified("rehearsal_publication_policy_unverified")
+        request_id, item_id = _admit_repair(candidate, target, rehearsal)
+        candidate.evidence["repair"] = {"request_id": request_id, "work_item_id": item_id}
+        relay_python = [
+            "kubectl",
+            "--context",
+            candidate.config.kube_context,
+            "-n",
+            candidate.namespace,
+            "exec",
+            "-i",
+            _RELAY_POD,
+            "--",
+            "python",
+        ]
+
+        probe_model(rehearsal.route, relay_python)
+        try:
+            reservation = reserve_session(
+                Path(config["ledger"]),
+                sha,
+                "fixture repair rehearsal",
+                rehearsal.token_limit,
+                expected_slot=rehearsal.slot,
+            )
+        except BudgetRefusal as error:
+            raise Unverified(str(error)) from None
+        try:
+            with running_relay(
+                [*relay_python, "-c", source],
+                rehearsal,
+                reservation,
+                evidence,
+                host="0.0.0.0",
+                port=_RELAY_PORT,
+            ) as (_, usage):
+                try:
+                    turn = _run_repair_turn(candidate, item_id)
+                except Unverified as error:
+                    turn = {"reason": str(error)}
+                except fe.PreflightFailed:
+                    turn = {"reason": "rehearsal_worker_or_outcome_unverified"}
+        except BudgetRefusal as error:
+            raise Unverified(str(error)) from None
+        finally:
+            candidate.kubectl(
+                "-n", candidate.namespace, "delete", "pod", _RELAY_POD, "--timeout=120s"
+            )
+        report = {
+            "status": "fail",
+            "scope": "live_repair_rehearsal",
+            "actor_role": "factory_app",
+            "work_item_id": item_id,
+            "execution_request_id": request_id,
+            "slot": reservation.slot,
+            "relay_usage": usage,
+            **turn,
+        }
+        if (
+            turn.get("publication_approval_pending") is True
+            and usage.get("overrun") is False
+            and usage.get("in_flight_output_allowance") == 0
+            and type(usage.get("charged_output_allowance")) is int
+            and usage["charged_output_allowance"] <= rehearsal.token_limit
+            and type(usage.get("observed_output_tokens")) is int
+            and 0 < usage["observed_output_tokens"] <= rehearsal.token_limit
+            and type(usage.get("observed_tool_uses")) is int
+            and usage["observed_tool_uses"] >= 2
+        ):
+            report["status"] = "pass"
+        elif "reason" not in report:
+            report["reason"] = "fixture_publication_or_usage_unverified"
+        return report
+
+    return _run_candidate(config, target, sha, evidence, repair)
 
 
 def _admin(method: str, path: str) -> Any:

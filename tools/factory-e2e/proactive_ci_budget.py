@@ -7,12 +7,13 @@ import json
 import os
 import re
 import sqlite3
+import sys
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from threading import Lock
+from threading import Lock, Thread
 from typing import Any
 from urllib.error import HTTPError
 from urllib.parse import urlsplit
@@ -60,7 +61,7 @@ class Reservation:
     candidate: str
     token_limit: int
 
-    def open_relay(self, evidence: Path) -> SessionBudget:
+    def record_launch(self, evidence: Path) -> Path:
         directory = evidence / "sessions" / str(self.slot)
         directory.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         try:
@@ -71,7 +72,10 @@ class Reservation:
             directory / "launch.json",
             {"slot": self.slot, "candidate": self.candidate, "token_limit": self.token_limit},
         )
-        return SessionBudget(self.token_limit, directory)
+        return directory
+
+    def open_relay(self, evidence: Path) -> SessionBudget:
+        return SessionBudget(self.token_limit, self.record_launch(evidence))
 
 
 def _validate_ledger_schema(db: sqlite3.Connection) -> None:
@@ -97,7 +101,9 @@ def _validate_ledger_schema(db: sqlite3.Connection) -> None:
         raise BudgetRefusal("invalid_session_ledger_schema")
 
 
-def reserve_session(ledger: Path, candidate: str, purpose: str, limit: int) -> Reservation:
+def reserve_session(
+    ledger: Path, candidate: str, purpose: str, limit: int, *, expected_slot: int | None = None
+) -> Reservation:
     if (
         not re.fullmatch(r"[0-9a-f]{40}", candidate)
         or not purpose.strip()
@@ -112,11 +118,15 @@ def reserve_session(ledger: Path, candidate: str, purpose: str, limit: int) -> R
                 db.execute("BEGIN IMMEDIATE")
                 _validate_ledger_schema(db)
                 (slot,) = db.execute(
-                    """INSERT INTO reservation(slot, purpose, candidate, token_limit)
-                       SELECT COALESCE(MAX(slot), 0) + 1, ?, ?, ? FROM reservation
-                       RETURNING slot""",
-                    (purpose, candidate, limit),
+                    "SELECT COALESCE(MAX(slot), 0) + 1 FROM reservation"
                 ).fetchone()
+                if expected_slot is not None and slot != expected_slot:
+                    raise BudgetRefusal("authorized_slot_unavailable")
+                db.execute(
+                    "INSERT INTO reservation(slot, purpose, candidate, token_limit) "
+                    "VALUES (?, ?, ?, ?)",
+                    (slot, purpose, candidate, limit),
+                )
         finally:
             db.close()
     except sqlite3.IntegrityError:
@@ -133,7 +143,7 @@ class CallAllowance:
 
 
 class SessionBudget:
-    """Keep each request's full reservation charged through the session."""
+    """Reserve one generation per forwarded request and refund proven unused output."""
 
     def __init__(self, limit: int, evidence: Path | None = None) -> None:
         if not count(limit):
@@ -144,6 +154,7 @@ class SessionBudget:
         self._lock = Lock()
         self._calls = 0
         self._observed = 0
+        self._tool_uses = 0
         self._uncertain = 0
         self._pending = 0
         self._closed = False
@@ -161,7 +172,7 @@ class SessionBudget:
             self._pending += allowed
             return CallAllowance(allowed)
 
-    def settle(self, call: CallAllowance, output_tokens: int | None) -> None:
+    def settle(self, call: CallAllowance, output_tokens: int | None, *, tool_uses: int = 0) -> None:
         with self._lock:
             if call.settled:
                 raise BudgetRefusal("duplicate_settlement")
@@ -171,9 +182,11 @@ class SessionBudget:
                 self._uncertain += call.maximum
                 return
             self._observed += output_tokens
+            self._tool_uses += tool_uses
             if output_tokens > call.maximum:
                 self._overrun = self._closed = True
                 raise BudgetRefusal("upstream_output_limit_exceeded")
+            self.remaining += call.maximum - output_tokens
 
     def finish(self) -> dict[str, Any]:
         with self._lock:
@@ -181,6 +194,7 @@ class SessionBudget:
             summary = {
                 "generation_requests": self._calls,
                 "observed_output_tokens": self._observed,
+                "observed_tool_uses": self._tool_uses,
                 "charged_output_allowance": self._limit - self.remaining,
                 "charged_unknown_output": self._uncertain + self._pending,
                 "remaining_output_allowance": self.remaining,
@@ -204,6 +218,7 @@ class StreamUsage:
     output: int | None = None
     ended: bool = False
     malformed: bool = False
+    tool_uses: int = 0
 
     def observe(self, line: bytes) -> None:
         if not line.startswith(b"data:"):
@@ -223,6 +238,10 @@ class StreamUsage:
             self.output = output
         elif message.get("type") == "message_stop":
             self.ended = True
+        elif message.get("type") == "content_block_start":
+            block = message.get("content_block")
+            if isinstance(block, dict) and block.get("type") == "tool_use":
+                self.tool_uses += 1
         elif message.get("type") == "error":
             self.malformed = True
 
@@ -242,6 +261,8 @@ class RelayRoute:
     access_token: str = field(repr=False)
     upstream_headers: Mapping[str, str] = field(repr=False)
     forward_headers: tuple[str, ...] = ()
+    max_tokens: int = _MAX_TOKEN_LIMIT
+    stream_only: bool = False
 
     @classmethod
     def from_config(cls, config: Mapping[str, Any], access_token: str) -> RelayRoute:
@@ -265,6 +286,8 @@ class RelayRoute:
                 access_token,
                 upstream_headers,
                 tuple(config.get("forward_headers", ())),
+                config.get("max_tokens", _MAX_TOKEN_LIMIT),
+                config.get("stream_only", False),
             )
         except (AttributeError, KeyError, OSError, TypeError, ValueError):
             raise BudgetRefusal("invalid_model_route") from None
@@ -280,6 +303,9 @@ class RelayRoute:
             or url.fragment
             or not self.model
             or not self.access_token
+            or not count(self.max_tokens)
+            or self.max_tokens > _MAX_TOKEN_LIMIT
+            or type(self.stream_only) is not bool
             or any(
                 not re.fullmatch(r"[A-Za-z0-9-]+", name)
                 or any(ord(character) < 32 or ord(character) > 126 for character in value)
@@ -335,6 +361,9 @@ def relay_server(
             if not isinstance(payload, dict) or payload.get("model") != route.model:
                 self.reject(400, "model_not_allowed")
                 return
+            if route.stream_only and payload.get("stream") is not True:
+                self.reject(400, "stream_required")
+                return
             tools = payload.get("tools", [])
             if (
                 not isinstance(tools, list)
@@ -349,7 +378,10 @@ def relay_server(
                 self.reject(400, "unsupported_model_operation")
                 return
             try:
-                call = budget.charge(payload.get("max_tokens"))
+                requested = payload.get("max_tokens")
+                if not count(requested):
+                    raise BudgetRefusal("invalid_max_tokens")
+                call = budget.charge(min(requested, route.max_tokens))
             except BudgetRefusal as error:
                 self.reject(429, str(error))
                 return
@@ -367,6 +399,7 @@ def relay_server(
                 method="POST",
             )
             output = None
+            tool_uses = 0
             started = False
             try:
                 with opener.open(request, timeout=60) as upstream:
@@ -381,7 +414,12 @@ def relay_server(
                             self.wfile.write(line)
                             self.wfile.flush()
                         output = usage.definitive()
+                        if output is not None:
+                            tool_uses = usage.tool_uses
                     else:
+                        if route.stream_only:
+                            self.reject(502, "upstream_stream_required")
+                            return
                         raw = upstream.read(_MAX_RESPONSE + 1)
                         if len(raw) > _MAX_RESPONSE:
                             self.reject(502, "model_response_too_large")
@@ -400,7 +438,7 @@ def relay_server(
                 if not started:
                     self.reject(502, "upstream_response_unverified")
             finally:
-                budget.settle(call, output)
+                budget.settle(call, output, tool_uses=tool_uses)
 
     class RelayServer(ThreadingHTTPServer):
         def handle_error(self, request: Any, client_address: Any) -> None:
@@ -408,3 +446,24 @@ def relay_server(
             return
 
     return RelayServer(bind, Handler)
+
+
+def serve_session() -> None:
+    config = json.loads(sys.stdin.readline())
+    route = RelayRoute(**config["route"])
+    budget = SessionBudget(config["token_limit"])
+    with relay_server((config["host"], config["port"]), route, budget) as server:
+        thread = Thread(target=server.serve_forever)
+        thread.start()
+        try:
+            print(json.dumps({"port": server.server_port}), flush=True)
+            sys.stdin.readline()
+        finally:
+            report = budget.finish()
+            server.shutdown()
+            thread.join()
+        print(json.dumps(report), flush=True)
+
+
+if __name__ == "__main__":
+    serve_session()

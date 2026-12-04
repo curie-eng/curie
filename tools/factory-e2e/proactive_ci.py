@@ -31,6 +31,7 @@ CASES = (
     "permissions",
     "unknown",
 )
+REHEARSAL = "relay-rehearsal"
 ROOT = Path(__file__).resolve().parents[2]
 
 
@@ -59,6 +60,12 @@ def execute(
     if mode not in ("scripted", "live"):
         raise Unverified("invalid_fixture_mode")
     if phase == "verify":
+        if case == REHEARSAL:
+            if mode != "live":
+                raise Unverified("relay_rehearsal_requires_live_mode")
+            from proactive_ci_live import live_repair
+
+            return live_repair(config, FixtureTarget(**config["fixture"]), candidate, evidence)
         cases = CASES if case == "all" else (case,)
         return {
             "status": "pending",
@@ -109,7 +116,7 @@ def main() -> int:
     parser.add_argument("--config", type=Path, required=True)
     parser.add_argument("--candidate", required=True)
     parser.add_argument("--evidence-dir", type=Path, required=True)
-    parser.add_argument("--case", choices=("all", *CASES))
+    parser.add_argument("--case", choices=("all", *CASES, REHEARSAL))
     args = parser.parse_args()
     if args.case is not None and args.phase != "verify":
         parser.error("--case requires verify")
