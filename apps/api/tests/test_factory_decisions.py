@@ -13,6 +13,7 @@ from __future__ import annotations
 import asyncio
 import dataclasses
 import sys
+import time
 import uuid
 from collections.abc import Iterator
 from dataclasses import dataclass, field
@@ -823,7 +824,8 @@ def test_two_concurrent_answers_resolve_exactly_once(
 
 
 async def _waiting_on_lock(case: _Case, count: int) -> None:
-    for _ in range(200):
+    deadline = time.monotonic() + 10.0
+    while time.monotonic() < deadline:
         async with case.sessions() as session:
             waiting = await session.scalar(
                 text(
@@ -833,7 +835,7 @@ async def _waiting_on_lock(case: _Case, count: int) -> None:
             )
         if waiting is not None and waiting >= count:
             return
-        await asyncio.sleep(0.05)
+        await asyncio.sleep(0)
     raise AssertionError("the answers never waited on the held row")
 
 
