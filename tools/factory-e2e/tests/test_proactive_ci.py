@@ -102,12 +102,14 @@ def candidate() -> str:
     return subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip()
 
 
-def run_phase(tmp_path, candidate, phase, recording=RECORDING, case=None):
+def run_phase(tmp_path, candidate, phase, recording=RECORDING, case=None, overrides=None):
     sources = tmp_path / "recording.json"
     sources.write_text(json.dumps(recording))
     config = tmp_path / "config.json"
     config.write_text(
-        json.dumps({"mode": "scripted", "recording": str(sources), "fixture": TARGET})
+        json.dumps({
+            "mode": "scripted", "recording": str(sources), "fixture": TARGET, **(overrides or {}),
+        })
     )
     evidence = tmp_path / "evidence"
     completed = subprocess.run(
@@ -201,6 +203,32 @@ def test_wrong_curie_candidate_is_refused(tmp_path):
     status, observed = run_phase(tmp_path, "0" * 40, "smoke")
     assert status == 1
     assert observed["reason"] == "candidate_head_mismatch"
+
+
+def test_live_repair_refuses_another_candidates_authorization(tmp_path, candidate):
+    approval = tmp_path / "approval.json"
+    approval.write_text(json.dumps({"candidate": "0" * 40}))
+    key = tmp_path / "relay-key"
+    key.write_text("fixture-key")
+    status, observed = run_phase(
+        tmp_path, candidate, "verify", case="repair", overrides={
+            "mode": "live",
+            "install": {"namespace": "test-acme-fixture"},
+            "repair": {
+                "slot": 1, "issue_number": 9, "token_limit": 10,
+                "route": {
+                    "base_url": "https://example.com",
+                    "allowed_models": ["claude-fixture"],
+                    "upstream_header_refs": {"X-Api-Key": str(key)},
+                    "max_attempts": 2, "max_tokens": 4, "stream_only": True,
+                },
+                "authorization_ref": str(approval),
+            },
+        },
+    )
+    assert status == 1
+    assert observed["reason"] == "live_slot_authorization_mismatch"
+    assert not (tmp_path / "evidence" / "sessions").exists()
 
 
 @pytest.mark.parametrize("name", ("dispatch.json", "../dispatch.json"))

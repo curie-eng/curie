@@ -1959,5 +1959,13 @@ revision labels. Cleanup verifies the PriorityClasses are absent. Downstream
 product cases report pending until their paths exist. A pending verification
 or an unverified cleanup exits nonzero.
 
-The output relay charges each request's full reservation before sending it.
-Reported usage is recorded for evidence and never replenishes the allowance.
+The output relay reserves each request's worst case before sending it. A
+completed response with definitive usage returns its unused allowance to the
+same slot. Interrupted responses and unobserved attempts stay fully charged.
+
+`verify --case repair` runs a live rehearsal when CONFIG contains `repair`.
+Supply the fixture `issue_number`, `slot`, `token_limit`, a private
+`authorization_ref`, and the relay `route`. The route uses `base_url`,
+`allowed_models`, `upstream_header_refs`, `max_tokens`, `max_attempts`,
+and `stream_only: true`. The authorization names the candidate, repository
+ID, namespace, issue number, slot, model, base URL, and all three numeric limits.

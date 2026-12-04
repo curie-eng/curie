@@ -2,10 +2,12 @@
 
 import json
 import sqlite3
+import sys
 from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 from threading import Event, Thread
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
@@ -19,6 +21,7 @@ from proactive_ci_budget import (
     relay_server,
     reserve_session,
 )
+from proactive_ci_relay_live import Rehearsal, probe_model, running_relay
 
 _TABLE = """CREATE TABLE reservation (
     slot INTEGER PRIMARY KEY CHECK(slot BETWEEN 1 AND 3),
@@ -74,6 +77,8 @@ def test_valid_ledger_appends_and_keeps_the_existing_reservation(tmp_path):
     ledger = tmp_path / "fixture.sqlite3"
     with closing(sqlite3.connect(ledger)) as db:
         db.executescript(_TABLE + _UPDATE_GUARD + _DELETE_GUARD)
+        with pytest.raises(BudgetRefusal, match="authorized_slot_unavailable"):
+            reserve_session(ledger, "a" * 40, "wrong slot", 8192, expected_slot=2)
         first = reserve_session(ledger, "a" * 40, "first fixture rehearsal", 8192)
         second = reserve_session(ledger, "b" * 40, "second fixture rehearsal", 8)
         assert (first.slot, second.slot) == (1, 2)
@@ -121,10 +126,18 @@ def invoke(url: str, maximum: int, label: str, **extra):
 
 
 @contextmanager
-def relay(budget, send):
+def upstream_server(send):
     seen = []
 
     class Upstream(BaseHTTPRequestHandler):
+        def do_GET(self):
+            if self.path != "/v1/models" or self.headers.get("X-Api-Key") != "upstream-fixture":
+                self.send_error(401)
+                return
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(b'{"data":[{"id":"fixture-model"}]}')
+
         def do_POST(self):
             request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
             label = request["messages"][0]["content"]
@@ -136,6 +149,12 @@ def relay(budget, send):
             self.wfile.write(response)
 
     with serving(ThreadingHTTPServer(("127.0.0.1", 0), Upstream)) as upstream:
+        yield upstream, seen
+
+
+@contextmanager
+def relay(budget, send):
+    with upstream_server(send) as (upstream, seen):
         route = RelayRoute.from_config(
             {"base_url": upstream, "allowed_models": ["fixture-model"]},
             "fixture-credential",
@@ -150,16 +169,16 @@ def message(output):
 
 def test_second_generation_is_clamped_before_the_upstream_can_start():
     budget = SessionBudget(10)
-    with relay(budget, lambda label, maximum: message(2 if label == "first" else maximum)) as live:
+    with relay(budget, lambda label, maximum: message(4 if label == "first" else maximum)) as live:
         base, seen = live
         assert invoke(base, 6, "first")[0] == 200
         assert invoke(base, 8, "next")[0] == 200
         status, body = invoke(base, 8, "third")
         assert status == 429
         assert json.loads(body)["error"]["message"] == "output_budget_exhausted"
-        assert seen == [("first", 6), ("next", 4)]
+        assert seen == [("first", 6), ("next", 6)]
     result = budget.finish()
-    assert result["observed_output_tokens"] == 6
+    assert result["observed_output_tokens"] == 10
     assert result["charged_output_allowance"] == 10
 
 
@@ -201,11 +220,62 @@ def test_retry_uses_remaining_output_after_stream_receipt(complete):
     with relay(budget, send) as (base, seen):
         assert invoke(base, 7, "first", stream=True)[0] == 200
         assert invoke(base, 9, "retry")[0] == 200
-        assert seen == [("first", 7), ("retry", 3)]
+        assert seen == [("first", 7), ("retry", 8 if complete else 3)]
     result = budget.finish()
     assert result["remaining_output_allowance"] == 0
     assert result["charged_output_allowance"] == 10
     assert result["charged_unknown_output"] == (0 if complete else 7)
+
+
+def test_definitive_usage_allows_more_calls_in_the_same_reserved_slot(tmp_path):
+    ledger = tmp_path / "fixture.sqlite3"
+    with closing(sqlite3.connect(ledger)) as db:
+        db.executescript(_TABLE + _UPDATE_GUARD + _DELETE_GUARD)
+        reservation = reserve_session(ledger, "a" * 40, "fixture repair", 10)
+        budget = reservation.open_relay(tmp_path)
+        with relay(budget, lambda _label, maximum: message(min(2, maximum))) as (base, seen):
+            for index in range(5):
+                assert invoke(base, 6, str(index))[0] == 200
+            assert invoke(base, 6, "too late")[0] == 429
+            assert seen == [(str(n), limit) for n, limit in enumerate((6, 6, 6, 4, 2))]
+        result = budget.finish()
+        assert result["observed_output_tokens"] == result["charged_output_allowance"] == 10
+        assert db.execute("SELECT slot, token_limit FROM reservation").fetchall() == [(1, 10)]
+
+
+def test_live_relay_process_requires_streaming_and_retains_hidden_attempts(tmp_path):
+    def reply(_label, _maximum):
+        return "text/event-stream", (
+            b'data: {"type":"content_block_start","content_block":{"type":"tool_use"}}\n\n'
+            b'data: {"type":"message_delta","usage":{"output_tokens":1}}\n\n'
+            b'data: {"type":"message_stop"}\n\n'
+        )
+
+    ledger = tmp_path / "fixture.sqlite3"
+    with closing(sqlite3.connect(ledger)) as db:
+        db.executescript(_TABLE + _UPDATE_GUARD + _DELETE_GUARD)
+    budget_source = Path(__file__).resolve().parents[1] / "proactive_ci_budget.py"
+    with upstream_server(reply) as (upstream, seen):
+        route = RelayRoute(
+            upstream, "fixture-model", "fixture-credential", {"X-Api-Key": "upstream-fixture"},
+            max_attempts=3, max_tokens=3, stream_only=True,
+        )
+        probe_model(route)
+        config = Rehearsal(route, token_limit=10, slot=1, issue_number=9)
+        reservation = reserve_session(ledger, "a" * 40, "fixture repair", 10, expected_slot=1)
+        with running_relay([sys.executable, str(budget_source)], config, reservation, tmp_path,
+                           host="127.0.0.1", port=0) as (port, summary):
+            base = f"http://127.0.0.1:{port}"
+            assert invoke(base, 6, "non-streaming")[0] == 400
+            assert invoke(base, 6, "first", stream=True)[0] == 200
+            assert invoke(base, 6, "second", stream=True)[0] == 200
+            assert invoke(base, 6, "too late", stream=True)[0] == 429
+            assert seen == [("first", 3), ("second", 1)]
+    assert summary["observed_output_tokens"] == 2
+    assert summary["observed_tool_uses"] == 2
+    assert summary["charged_unknown_output"] == 8
+    assert summary["charged_output_allowance"] == 10
+    assert json.loads((tmp_path / "sessions/1/termination.json").read_text()) == summary
 
 
 def test_server_side_helper_is_refused_before_upstream():
@@ -335,10 +405,9 @@ def test_native_runner_route_clamps_the_next_model_request(tmp_path, monkeypatch
             env=resolve_sdk_env(boot),
         )
         anyio.run(two_turns, options)
-        assert [ceiling for _, ceiling in seen] == [6, 4]
+        assert [ceiling for _, ceiling in seen] == [6, 6]
     result = budget.finish()
-    assert result["observed_output_tokens"] == 6
-    assert result["charged_output_allowance"] == 10
+    assert result["observed_output_tokens"] == result["charged_output_allowance"] == 8
 
 
 @pytest.mark.parametrize("models", [[], ["fixture-*"], ["fixture-model-high"], ["one", "two"]])

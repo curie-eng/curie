@@ -59,6 +59,10 @@ def execute(
     if mode not in ("scripted", "live"):
         raise Unverified("invalid_fixture_mode")
     if phase == "verify":
+        if mode == "live" and case == "repair" and "repair" in config:
+            from proactive_ci_live import live_repair
+
+            return live_repair(config, FixtureTarget(**config["fixture"]), candidate, evidence)
         cases = CASES if case == "all" else (case,)
         return {
             "status": "pending",
