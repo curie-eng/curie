@@ -14,6 +14,7 @@ from __future__ import annotations
 import contextlib
 import json
 import logging
+import math
 import os
 import threading
 from collections.abc import Awaitable, Callable, Iterator, Mapping
@@ -1748,9 +1749,12 @@ def build_runner(
             outcome: RequesterOutcome | None = None
             rules_outcome: RulesOutcome | None = None
 
+            requester_arrived = anyio.Event()
+
             async def wait_requester() -> None:
                 nonlocal outcome
                 outcome = await requester_gate.wait()
+                requester_arrived.set()
                 if isinstance(outcome, RequesterFailed):
                     # Blocked before any model session: a learned rules envelope
                     # still to come is answered as such, never acknowledged.
@@ -1758,8 +1762,27 @@ def build_runner(
                     gate_tasks.cancel_scope.cancel()
 
             async def wait_rules() -> None:
+                # The worker delivers the requester envelope, then the rules one,
+                # so the rules deadline runs from the requester outcome, not from
+                # the start of the requester wait. Both waits still overlap: the
+                # first has no deadline and returns as soon as the rules envelope
+                # lands; the second starts the deadline once the requester is in.
                 nonlocal rules_outcome
-                rules_outcome = await rules_gate.wait()
+                async with anyio.create_task_group() as rules_tasks:
+
+                    async def unbounded() -> None:
+                        nonlocal rules_outcome
+                        rules_outcome = await rules_gate.wait(math.inf)
+                        rules_tasks.cancel_scope.cancel()
+
+                    async def bounded() -> None:
+                        nonlocal rules_outcome
+                        await requester_arrived.wait()
+                        rules_outcome = await rules_gate.wait()
+                        rules_tasks.cancel_scope.cancel()
+
+                    rules_tasks.start_soon(unbounded)
+                    rules_tasks.start_soon(bounded)
 
             async with anyio.create_task_group() as gate_tasks:
                 gate_tasks.start_soon(wait_requester)
