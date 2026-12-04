@@ -726,6 +726,14 @@ def test_a_compare_without_a_status_never_admits(body: Any) -> None:
         _resolve(record)
 
 
+@pytest.mark.parametrize("status", ["unknown", ""])
+def test_unrecognized_compare_status_defers_admission(status: str) -> None:
+    record = _red(fixed_until=GREEN_PUSH_CREATED)
+    _exchange(record, COMPARE)["json"]["status"] = status
+    with pytest.raises(ScheduledRunUnavailable):
+        _resolve(record)
+
+
 def test_a_readable_empty_freshness_listing_is_false_not_unavailable() -> None:
     record = _red()
     _fixed_listing_edit(record, lambda e: e.update(json={"workflow_runs": []}))

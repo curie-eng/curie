@@ -208,6 +208,11 @@ class FakePolicy:
         self.calls.append((factory, workflow))
         return EffectivePolicy(AutonomyLevel.TRUSTED, 7, "override")
 
+    async def resolve_in(
+        self, session: Any, factory: uuid.UUID, workflow: BoundWorkflow
+    ) -> EffectivePolicy:
+        return EffectivePolicy(AutonomyLevel.TRUSTED, 7, "override")
+
     async def compare_and_set(self, *args: Any, **kwargs: Any) -> Any:
         raise AssertionError("intake never writes policy")
 
@@ -892,6 +897,157 @@ def test_the_factory_policy_store_gates_and_records_admission(
         effective.source,
     )
     assert item["work_item_id"] is not None
+
+
+def test_policy_switched_off_during_resolution_defers_admission(
+    scheduled: Scheduled, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from curie_api.factory_autonomy import WorkflowSetting
+    from curie_api.factory_autonomy_store import PostgresPolicySettings
+    from curie_api.forges.config import ForgesConfig
+    from curie_api.forges.types import Actor
+
+    monkeypatch.setattr(factory_scheduled_intake, "policy_settings", _STORE_POLICY_SETTINGS)
+    [agent] = _sql(
+        "SELECT agent_id FROM curie.agent_channels WHERE kind = 'github' AND address = :r",
+        {"r": REPO},
+    )
+    workflow = _source().workflow
+    actor = Actor(id="principal:00000000-0000-0000-0000-00000000a0da", login="Ada")
+    forges = ForgesConfig.model_validate(
+        forges_document(bindings=[github_repository_binding(repo=REPO, repo_id=REPO_ID)])
+    )
+
+    async def enroll() -> None:
+        engine = create_async_engine(get_settings().database_url)
+        try:
+            store = PostgresPolicySettings(async_sessionmaker(engine, expire_on_commit=False))
+            await store.enroll_workflow(agent["agent_id"], workflow, actor, forges)
+        finally:
+            await engine.dispose()
+
+    asyncio.run(enroll())
+    original = FakeRuns.__call__
+
+    async def switch_off(self: FakeRuns, source: ScheduledSource, wrapper_run_id: int) -> Any:
+        result = await original(self, source, wrapper_run_id)
+        engine = create_async_engine(get_settings().database_url)
+        try:
+            store = PostgresPolicySettings(async_sessionmaker(engine, expire_on_commit=False))
+            current = await store.resolve(agent["agent_id"], workflow)
+            await store.compare_and_set(
+                agent["agent_id"],
+                WorkflowSetting(workflow, AutonomyLevel.OFF),
+                current.version,
+                actor,
+            )
+        finally:
+            await engine.dispose()
+        return result
+
+    monkeypatch.setattr(FakeRuns, "__call__", switch_off)
+    run_id = next(_RUNS)
+    scheduled.runs.answer(run_id, (admission(run_id),))
+    _pass()
+    assert _items() == [] and _signals() == [] and _work_items() == []
+    assert scheduled.hub.posts == 0
+    assert all(row["outcome"] is None for row in _observations())
+
+    async def resume_policy() -> EffectivePolicy:
+        engine = create_async_engine(get_settings().database_url)
+        try:
+            store = PostgresPolicySettings(async_sessionmaker(engine, expire_on_commit=False))
+            current = await store.resolve(agent["agent_id"], workflow)
+            await store.compare_and_set(
+                agent["agent_id"],
+                WorkflowSetting(workflow, AutonomyLevel.GUIDED),
+                current.version,
+                actor,
+            )
+            return await store.resolve(agent["agent_id"], workflow)
+        finally:
+            await engine.dispose()
+
+    expected = asyncio.run(resume_policy())
+
+    async def switch_to_trusted(
+        self: FakeRuns, source: ScheduledSource, wrapper_run_id: int
+    ) -> Any:
+        result = await original(self, source, wrapper_run_id)
+        engine = create_async_engine(get_settings().database_url)
+        try:
+            store = PostgresPolicySettings(async_sessionmaker(engine, expire_on_commit=False))
+            await store.compare_and_set(
+                agent["agent_id"],
+                WorkflowSetting(workflow, AutonomyLevel.TRUSTED),
+                expected.version,
+                actor,
+            )
+        finally:
+            await engine.dispose()
+        return result
+
+    monkeypatch.setattr(FakeRuns, "__call__", switch_to_trusted)
+    _pass()
+    [item] = _items()
+    assert (item["policy_level"], item["policy_version"], item["policy_source"]) == (
+        int(AutonomyLevel.TRUSTED),
+        expected.version + 1,
+        "override",
+    )
+    assert item["work_item_id"] is not None
+
+
+@pytest.mark.parametrize("path", ["freshness", "refusal"])
+def test_disappearing_comment_does_not_settle_an_open_issue(
+    scheduled: Scheduled, monkeypatch: pytest.MonkeyPatch, path: str
+) -> None:
+    resume = _stop_admission(monkeypatch)
+    run_id = next(_RUNS)
+    scheduled.runs.answer(run_id, (admission(run_id),))
+    _pass()
+    [item] = _items()
+    resume()
+    marker = (
+        factory_scheduled_intake.ALREADY_FIXED_MARKER
+        if path == "freshness"
+        else factory_scheduled_intake.BINDING_CHANGED_MARKER
+    )
+    comment_id = 9876543
+    comment = scheduled.github.add_issue_comment(
+        item["issue_number"], comment_id, f"<!-- {marker} --> old"
+    )
+    comment["user"] = {"id": 99, "login": "curie[bot]", "type": "Bot"}
+    comment["performed_via_github_app"] = {"id": 51, "slug": "curie"}
+    original = scheduled.hub.handle
+    vanished = []
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        if request.method == "PATCH" and request.url.path.endswith(
+            f"/issues/comments/{comment_id}"
+        ):
+            vanished.append(True)
+            return httpx.Response(404, json={"message": "Not Found"})
+        return original(request)
+
+    monkeypatch.setattr(scheduled.github, "handle", handle)
+    if path == "freshness":
+        scheduled.runs.green_at = datetime.now(UTC)
+    else:
+        _sql("DELETE FROM curie.agent_channels WHERE kind = 'github' AND address = :r", {"r": REPO})
+    _pass()
+    assert vanished
+    [pending] = _items()
+    assert pending["terminal_reason"] is None
+    assert scheduled.github.issues[item["issue_number"]].state == "open"
+    scheduled.github.comments.pop(comment_id)
+    _pass()
+    [ended] = _items()
+    assert ended["terminal_reason"] == (
+        "already_fixed" if path == "freshness" else "binding_changed"
+    )
+    if path == "freshness":
+        assert scheduled.github.issues[item["issue_number"]].state == "closed"
 
 
 def test_ambiguous_binding_starts_nothing_and_is_retried(scheduled: Scheduled) -> None:

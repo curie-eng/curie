@@ -216,7 +216,15 @@ class ScheduledTracker(Protocol):
 # --- production wiring -----------------------------------------------------------------
 
 
-def policy_settings(sessionmaker: async_sessionmaker[AsyncSession]) -> PolicySettings | None:
+class AdmissionPolicySettings(PolicySettings, Protocol):
+    async def resolve_in(
+        self, session: AsyncSession, factory: uuid.UUID, workflow: BoundWorkflow
+    ) -> EffectivePolicy: ...
+
+
+def policy_settings(
+    sessionmaker: async_sessionmaker[AsyncSession],
+) -> AdmissionPolicySettings | None:
     """The factory policy store (R9). Scheduled intake does not run at all
     without one; a test may answer None to prove that."""
 
@@ -388,7 +396,7 @@ class _Pass:
     repository: RepositoryRef
     installation_id: int
     resolver: ScheduledRuns
-    policy: PolicySettings
+    policy: AdmissionPolicySettings
     tracker: ScheduledTracker
     # The repository's default branch as this pass read it (base policy).
     default_branch: str | None
@@ -460,7 +468,7 @@ async def _poll(
     settings: Settings,
     client: httpx.AsyncClient,
     sources: Sequence[ScheduledSourceSetting],
-    policy: PolicySettings,
+    policy: AdmissionPolicySettings,
     *,
     repo: str,
     api: str,
@@ -725,17 +733,25 @@ async def _observe_runs(run: _Pass, source: ScheduledSource, binding: _Binding) 
         except _retryable():
             logger.info("factory scheduled run %s in %s deferred", wrapper_run_id, run.repo)
             continue
-        admit = ScheduledItems(
-            run.sessionmaker,
-            agent_id=binding.agent_id,
-            binding_id=binding.id,
-            policy=policy,
-            wrapper_created_at=created,
-        )
         # The whole admission set and the run's outcome commit together
         # (AC5): a stop part way leaves nothing, so the run is resolved
         # again, never settled with part of its admissions.
         async with run.sessionmaker() as session:
+            try:
+                current = await run.policy.resolve_in(session, binding.agent_id, source.workflow)
+            except WorkflowNotEnrolled:
+                await session.rollback()
+                continue
+            if current.level == AutonomyLevel.OFF:
+                await session.rollback()
+                continue
+            admit = ScheduledItems(
+                run.sessionmaker,
+                agent_id=binding.agent_id,
+                binding_id=binding.id,
+                policy=current,
+                wrapper_created_at=created,
+            )
             await admit.lock(session, result)
             for admission in result:
                 await admit.write(session, admission)
@@ -1167,8 +1183,8 @@ async def _end_with_comment(
                 ReplyTarget.on_issue(_issue(run, item.issue_number)), marker_name, comment
             )
         except NotFound:
-            # A deleted issue (404 or 410) needs no explanation: settle.
-            _log_issue_gone(item.id, item.issue_number)
+            if not await _issue_closed_or_gone(run, item.id, item.issue_number):
+                return
     await _end(run, item.id, reason)
 
 
@@ -1179,6 +1195,15 @@ def _log_issue_gone(item_id: uuid.UUID, number: int) -> None:
         number,
         extra={"item_id": str(item_id), "reason": "issue_gone"},
     )
+
+
+async def _issue_closed_or_gone(run: _Pass, item_id: uuid.UUID, number: int) -> bool:
+    try:
+        state = await run.tracker.issue_state(number)
+    except NotFound:
+        _log_issue_gone(item_id, number)
+        return True
+    return not state.pull_request and state.state == "closed"
 
 
 async def _end_binding_changed(run: _Pass, item: FactoryScheduledItem) -> None:
@@ -1720,8 +1745,8 @@ async def _close_fixed(run: _Pass, item_id: uuid.UUID) -> None:
                 marker=ALREADY_FIXED_MARKER,
             )
         except NotFound:
-            # A deleted issue (404 or 410) has nothing left to close.
-            _log_issue_gone(item_id, item.issue_number)
+            if not await _issue_closed_or_gone(run, item_id, item.issue_number):
+                return
     else:
         await _close_unlinked_markers(run, item_id, "already_fixed", promote=True)
     async with run.sessionmaker() as session:

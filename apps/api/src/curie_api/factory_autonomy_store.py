@@ -361,6 +361,21 @@ class PostgresPolicySettings:
     def __init__(self, sessions: async_sessionmaker[AsyncSession]) -> None:
         self._sessions = sessions
 
+    async def resolve_in(
+        self, session: AsyncSession, factory: uuid.UUID, workflow: BoundWorkflow
+    ) -> EffectivePolicy:
+        readback = await read_policy_in(session, factory)
+        for entry in readback.workflows:
+            stored, requested = entry.workflow, workflow
+            if (
+                stored.workflow_id == requested.workflow_id
+                and stored.repository.kind == requested.repository.kind
+                and stored.repository.host == requested.repository.host
+                and stored.repository.project_id == requested.repository.project_id
+            ):
+                return entry.effective
+        raise WorkflowNotEnrolled(f"{workflow!r} is not enrolled in factory {factory}")
+
     async def resolve(self, factory: uuid.UUID, workflow: BoundWorkflow) -> EffectivePolicy:
         async with self._sessions() as session:
             row = (

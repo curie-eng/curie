@@ -640,7 +640,9 @@ class GitHubScheduledRuns:
             f"/compare/{quote(head_sha, safe='')}...{quote(new_head, safe='')}", None
         )
         compare_status = compare.get("status") if isinstance(compare, dict) else None
-        if not isinstance(compare_status, str):
+        if not isinstance(compare_status, str) or compare_status not in (
+            "ahead", "behind", "diverged", "identical"
+        ):
             raise _Stop("already_fixed", "malformed_response")
         return compare_status == "ahead"
 
