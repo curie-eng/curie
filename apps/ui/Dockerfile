@@ -11,7 +11,7 @@
 # apps/ui/Dockerfile.dockerignore (BuildKit honors <dockerfile>.dockerignore over
 # the context-root one) trims the root context to the UI plus that vector. The
 # API types (src/api/generated.ts) are committed; nothing is generated here.
-FROM node:22.23.5-slim@sha256:be979e5523c76fa4d5ca4ebd3099078f220aa47ec39c48ad5b5df9314debd6eb AS build
+FROM node:26.14.0-slim@sha256:0266f6c9d930c7e62881a56f737231ea23fc02b0e96703da0784a09032f71389 AS build
 WORKDIR /app
 # Pin pnpm explicitly: package.json has no packageManager field, so corepack
 # would otherwise pull whatever pnpm is latest. pnpm 10+ turns a dependency with
