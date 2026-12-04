@@ -835,7 +835,9 @@ def test_headless_visible_outcome_cold_reconciles_once_then_live_followup_steers
             assert workspace.touches == 1
             assert substrate.adopts == 1
             assert runner.starts == 1
-            assert runner.steers == 2
+            # Cold reconciliation skips the guaranteed-409 steer on the freshly
+            # replaced sandbox; only the live follow-up on the retained route steers.
+            assert runner.steers == 1
 
     asyncio.run(go())
 
