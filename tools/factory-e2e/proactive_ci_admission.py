@@ -409,17 +409,82 @@ def _finished(facts: dict[str, Any], target: AdmissionTarget, record: dict[str, 
     return outcome == "admitted" and not mine
 
 
-async def _issues(
-    client: Any, *, api: str, token: str, repo: str, items: list[dict[str, Any]]
-) -> list[dict[str, Any]]:
-    from curie_api.factory_scheduled_intake import marker
+_ISSUE_PAGES = 10
+
+
+async def _wrapper_event(client: Any, *, api: str, token: str, repo: str, run_id: int) -> Any:
     from curie_api.forges.github.transport import get_github_json
     from curie_api.github_review_events import FeedbackIgnored, FeedbackUnavailable
     from curie_api.repo_full_name import repo_url_path
 
+    try:
+        run = await get_github_json(
+            client,
+            api=api,
+            token=token,
+            path=f"/repos/{repo_url_path(repo)}/actions/runs/{int(run_id)}",
+            refusal="scheduled_wrapper",
+        )
+    except (FeedbackIgnored, FeedbackUnavailable):
+        raise Refused("genuine_run_unreadable") from None
+    return run.get("event")
+
+
+async def _issue_listing(client: Any, *, api: str, token: str, repo: str) -> list[dict[str, Any]]:
+    """Every issue on the fixture, in any state, pull requests left out."""
+
+    import httpx
+    from curie_api.forges.github.transport import github_headers
+    from curie_api.repo_full_name import repo_url_path
+
+    issues: list[dict[str, Any]] = []
+    for page in range(1, _ISSUE_PAGES + 1):
+        try:
+            response = await client.get(
+                f"{api}/repos/{repo_url_path(repo)}/issues",
+                params={"state": "all", "per_page": "100", "page": str(page)},
+                headers=github_headers(token),
+                follow_redirects=False,
+            )
+        except httpx.HTTPError:
+            raise Refused("fixture_issue_listing_unavailable") from None
+        listing = response.json() if response.status_code == 200 else None
+        if not isinstance(listing, list):
+            raise Refused("fixture_issue_listing_unavailable")
+        issues.extend(
+            issue
+            for issue in listing
+            if isinstance(issue, dict)
+            and "pull_request" not in issue
+            and type(issue.get("number")) is int
+        )
+        if len(listing) < 100:
+            return issues
+    raise Refused("fixture_issue_listing_too_long")
+
+
+async def _issues(
+    client: Any, *, api: str, token: str, repo: str, items: list[dict[str, Any]]
+) -> list[dict[str, Any]]:
+    """Each item's linked issue, plus every fixture issue that carries the
+    item's marker and every open one with its title, so a second tracking
+    issue under another number is seen too."""
+
+    from curie_api.factory_scheduled_intake import issue_title, marker
+    from curie_api.forges.github.transport import get_github_json
+    from curie_api.github_review_events import FeedbackIgnored, FeedbackUnavailable
+    from curie_api.repo_full_name import repo_url_path
+
+    listing = await _issue_listing(client, api=api, token=token, repo=repo) if items else []
     found: list[dict[str, Any]] = []
     for item in items:
         number = item["issue_number"]
+        tag = marker(uuid.UUID(item["item_id"]))
+        title = issue_title(item["assertion"])
+        marked = sorted(i["number"] for i in listing if tag in (i.get("body") or ""))
+        titled = sorted(
+            i["number"] for i in listing if i.get("state") == "open" and i.get("title") == title
+        )
         if number is None:
             continue
         try:
@@ -431,7 +496,14 @@ async def _issues(
                 refusal="scheduled_issue",
             )
         except (FeedbackIgnored, FeedbackUnavailable):
-            found.append({"number": number, "readable": False})
+            found.append(
+                {
+                    "number": number,
+                    "readable": False,
+                    "marker_numbers": marked,
+                    "open_title_numbers": titled,
+                }
+            )
             continue
         body = issue.get("body")
         found.append(
@@ -440,12 +512,26 @@ async def _issues(
                 "readable": True,
                 "state": issue.get("state"),
                 "title": issue.get("title"),
-                "carries_marker": isinstance(body, str)
-                and marker(uuid.UUID(item["item_id"])) in body,
+                "carries_marker": isinstance(body, str) and tag in body,
                 "item_id": item["item_id"],
+                "marker_numbers": marked,
+                "open_title_numbers": titled,
             }
         )
     return found
+
+
+def trigger_label(record: dict[str, Any], *, production: bool) -> str:
+    """The trigger a drive output carries: genuine for the production pass
+    (which checks the run's event first), else the observed basis, so a
+    schedule run named in the substituted mode is labelled genuine. A run
+    never observed keeps the label of the attempt."""
+
+    if production:
+        return GENUINE_TRIGGER
+    substitution = record.get("substitution")
+    basis = substitution.get("basis") if isinstance(substitution, dict) else None
+    return basis if basis in (GENUINE_TRIGGER, SUBSTITUTED_TRIGGER) else SUBSTITUTED_TRIGGER
 
 
 _REASON_LIMIT = 20
@@ -568,6 +654,17 @@ async def drive(
                 or full_name.casefold() != repo.casefold()
             ):
                 raise Refused("candidate_repository_mismatch")
+            wrapper_event = None
+            if production:
+                # Genuine only when GitHub says the run was a schedule event
+                # and no earlier pass (a substituted one included) observed it.
+                wrapper_event = await _wrapper_event(
+                    client, api=api, token=token, repo=repo, run_id=target.wrapper_run_id
+                )
+                if wrapper_event != "schedule":
+                    raise Refused("genuine_run_not_scheduled")
+                if (await _database_facts(sessionmaker, target))["observation"] is not None:
+                    raise Refused("genuine_run_already_observed")
             bindings = len(await intake._bindings(sessionmaker, repo))
             async with _poll_lock(engine, deadline), _intake_reasons(intake.__name__) as seen:
                 # This process only: the installed API keeps the production wiring.
@@ -612,7 +709,8 @@ async def drive(
     return {
         "status": "pass" if reason is None else "fail",
         **({"reason": reason} if reason else {}),
-        "trigger": GENUINE_TRIGGER if production else SUBSTITUTED_TRIGGER,
+        "trigger": trigger_label(record, production=production),
+        "wrapper_event": wrapper_event,
         "wrapper_run_id": target.wrapper_run_id,
         "selection": record.get("selection"),
         "production_listing": record.get("production_listing"),

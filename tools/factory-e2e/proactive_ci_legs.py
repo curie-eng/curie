@@ -680,6 +680,11 @@ def judge_schedule_read(
         ("child_attempt", child.get("run_attempt") == obs.get("child_run_attempt")),
         ("child_created", created is not None and created == _time(obs.get("child_created_at"))),
         ("child_window", in_window),
+        # The authoritative child: the resolver confirmed it, and the Runs API
+        # independently shows a dispatch in the same repository.
+        ("child_confirmed", obs.get("child_confirmed") is True),
+        ("child_event", child.get("event") == "workflow_dispatch"),
+        ("child_repository", child.get("repository_id") == nightly["repository_id"]),
     )
     for name, holds in checks:
         if not holds:
@@ -863,6 +868,10 @@ def judge_substituted_admission(
     if number is None or len(found) != 1:
         raise Unverified("tracking_issue_count_mismatch")
     issue = found[0]
+    # The fixture listing: no other issue carries this item's marker, and no
+    # other open issue has its title.
+    if issue.get("marker_numbers") != [number] or issue.get("open_title_numbers") != [number]:
+        raise Unverified("tracking_issue_count_mismatch")
     if issue.get("readable") is not True:
         raise Unverified("tracking_issue_unreadable")
     if issue.get("state") != "open":
@@ -990,6 +999,10 @@ async def scripted_substituted_admission(
     base = leg_2_trigger_fields(target, output)
     try:
         resolution = await replay_substituted_resolution(target, recording)
+        if resolution["original_event"] == "workflow_dispatch" and output.get(
+            "production_listing_lists_run"
+        ):
+            raise Unverified("production_listing_listed_manual_run")
         admission = judge_substituted_admission(target, resolution, output)
     except Unverified as error:
         return {**base, "status": "fail", "reason": str(error)}

@@ -1945,7 +1945,7 @@ The config is a JSON object. A live config uses these fields.
 | `nightly` | The real nightly for leg 1: `repository` path and numeric `repository_id`, `wrapper_workflow_id`, `child_workflow_id`, the configured `cron`, `target_ref`, `job`, `test_step`, `workflow_path` (`.github/workflows/nightly-kind.yaml`) and `lookback_hours`. |
 | `token_ref` | File holding a GitHub token for the read-only leg 1 reads and for recording. It is never printed or written. |
 | `admission_passes` | Optional bound (1 to 20, default 3) on the scheduled poll passes leg 2 runs inside the candidate. |
-| `genuine_wrapper_run_id` | Optional genuine schedule-event run of the fixture wrapper. After leg 2, the unpatched production scheduled step runs once more and its result is reported apart, as `genuine_admission`; it never decides leg 2. |
+| `genuine_wrapper_run_id` | Optional genuine schedule-event run of the fixture wrapper, never leg 2's own run. After leg 2, the unpatched production scheduled step runs once more and its result is reported apart, as `genuine_admission`; it never decides leg 2. That pass refuses unless GitHub shows the run's event as `schedule` and no earlier pass observed it. |
 
 The fixture sources live in `fixtures/proactive-ci`. Install the two workflow
 templates under `.github/workflows` in a dedicated fixture: `nightly.yml`
@@ -1978,9 +1978,9 @@ manual wrapper dispatch, handed to the resolver directly, resolves to
 `not_scheduled`; the poller's discovery never lists one.
 
 The live smoke installs the candidate and runs that resolver inside it as its
-App. It rehearses the resolver only. The acceptance proof for scheduled intake
-is the installed poller producing one issue, one work item and one execution
-request from the scheduled run; that live leg runs separately.
+App. It rehearses the resolver only. Admission into scheduled intake (one
+issue and one work item from the run) is proved by the admission legs below;
+the execution request that follows is a downstream step that stays pending.
 
 Scripted mode supplies `fixture` and a local `recording` in the resolver's
 recording format (`source`, `repository` and `exchanges`), plus
@@ -2034,8 +2034,9 @@ and neither a production code path:
    child, and the wrapper file at the wrapper's head, must confirm every
    identity the resolver recorded: wrapper id, workflow and attempt, event
    `schedule`, child id, workflow, head SHA and branch (the observed target
-   ref), the child created inside the dispatch window, and the fired cron being
-   one of that file's crons. The typed outcome is recorded; on a green nightly
+   ref), the child created inside the dispatch window, the child confirmed by
+   the resolver and shown by the Runs API as a dispatch in the same
+   repository, and the fired cron being one of that file's crons. The typed outcome is recorded; on a green nightly
    it is an exclusion such as `job_not_failed` or `cron_not_selected`, and only
    `unresolved` fails the leg.
 2. Leg 2, `verify --case substituted-admission`, is a substituted-trigger
@@ -2043,9 +2044,13 @@ and neither a production code path:
    wrapper run whose child has a real red Vitest assertion. The live leg
    installs the candidate with `FACTORY_SCHEDULED_SOURCES` naming the fixture
    as its one source, the default service model auth mode and no model key,
-   webhook intake (so no timer poll pass runs), binds the factory agent to the
-   fixture, scales the workers to zero (an admitted WorkItem waits and pushes
-   no branch), and runs `proactive_ci_admission.py` in the API pod. That program holds the poll
+   webhook intake (so no timer poll pass runs) and a deployment binding naming
+   the fixture. It binds the factory agent to the fixture with no bundle,
+   enrolls the fixture wrapper workflow in the agent's autonomy policy (intake
+   leaves a workflow that is not enrolled alone), scales the workers to zero
+   (an admitted WorkItem waits and pushes no branch), and runs
+   `proactive_ci_admission.py` in the API pod. That install's evidence and
+   resource journal go to `leg-2-install/` under the evidence directory. That program holds the poll
    pass lock, replaces the scheduled-run wiring in its own process with one
    that names the run, and calls the production `poll_scheduled`. Exactly two
    observed fields are substituted, the event (to `schedule`) and the fired
@@ -2054,12 +2059,17 @@ and neither a production code path:
    admission do the rest. The leg passes only when the changed fields are
    exactly within event and cron, the run settles `admitted`, and the seeded
    assertion has one item with one open tracking issue (its title and marker
-   as intake writes them) and a WorkItem. Every tracking issue the run opened
-   on the fixture, and only there, first gets one comment from the App naming
-   the trigger it was admitted with and the original event and cron, and is
-   then closed before the namespace is deleted, and any `curie/` branch that
-   appeared on the fixture during the leg is deleted; the leg 2 report records
-   the comment ids, closed issues and deleted branches.
+   as intake writes them) and a WorkItem. The program lists the fixture's
+   issues, so a second issue carrying the item's marker, or a second open one
+   with its title, fails the leg. When the program idles or a pass fails, its
+   output names the intake's structured reasons (`intake_reasons`). Every
+   tracking issue the candidate reported, or a bot opened on the fixture after
+   the leg started, first gets one comment from the App naming the trigger it
+   was admitted with and the original event and cron, and is then closed
+   before the namespace is deleted. Any `curie/` branch that appeared on the
+   fixture during the leg is deleted (with the workers at zero none is
+   expected). The leg 2 report records the comment ids, closed issues and
+   deleted branches.
    Leg 2 refuses unless `fixture_cleanup_manifest` records creating that same
    fixture. It stops with `scheduled_policy_unwired` while the candidate wires
    no policy store; the harness never supplies one.
@@ -2068,8 +2078,8 @@ and neither a production code path:
 `leg-1-schedule-read.json` or `leg-2-substituted-admission.json` to the
 evidence directory with its recording beside it (`*.recording.json`: the
 trimmed leg 1 recording, or the candidate's leg 2 output). A single leg case
-reads the other leg from those files; one missing or written for another
-candidate SHA is a failed admission. The verify report lists the legs under
+reads the other leg from those files; one missing, or written for another
+candidate SHA or in the other mode (scripted or live), is a failed admission. The verify report lists the legs under
 `legs`, and every step after `settings` carries `admission`:
 `passed (substituted trigger: event and cron)` when both legs pass on a manual
 run, `passed (genuine schedule)` only when leg 2's run really was a schedule
@@ -2104,6 +2114,3 @@ recording that does not replay to the live observation is never written.
 a manual (`workflow_dispatch`) run of the fixture wrapper, and a genuine
 schedule run of the same fixture wrapper (leg 2). The two fixture recordings
 are anonymized.
-
-The output relay charges each request's full reservation before sending it.
-Reported usage is recorded for evidence and never replenishes the allowance.

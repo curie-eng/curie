@@ -12,6 +12,7 @@ import dataclasses
 import json
 import subprocess
 import sys
+import uuid
 from pathlib import Path
 
 import httpx
@@ -139,6 +140,20 @@ def _child_outside_dispatch_window(recording):
         exchange["json"]["created_at"] = "2026-12-04T13:00:00Z"
 
 
+def _observed_child_pushed(recording):
+    # The resolver's own read: it marks the child unconfirmed, yet the cron
+    # exclusion still wins in the production judgment.
+    exchanges(recording, NIGHTLY_CHILD)[0]["json"]["event"] = "push"
+
+
+def _independent_child_pushed(recording):
+    exchanges(recording, NIGHTLY_CHILD)[1]["json"]["event"] = "push"
+
+
+def _independent_child_other_repository(recording):
+    exchanges(recording, NIGHTLY_CHILD)[1]["json"]["repository"]["id"] = 1
+
+
 def _cron_not_in_workflow_file(recording):
     contents = exchanges(recording, NIGHTLY_WORKFLOW)[0]["json"]
     text = base64.b64decode(contents["content"]).decode()
@@ -157,6 +172,9 @@ def _cron_not_in_workflow_file(recording):
         (_independent_child_branch, "schedule_read_child_branch_mismatch"),
         (_independent_wrapper_workflow, "schedule_read_wrapper_workflow_mismatch"),
         (_child_outside_dispatch_window, "schedule_read_child_window_mismatch"),
+        (_observed_child_pushed, "schedule_read_child_confirmed_mismatch"),
+        (_independent_child_pushed, "schedule_read_child_event_mismatch"),
+        (_independent_child_other_repository, "schedule_read_child_repository_mismatch"),
         (_cron_not_in_workflow_file, "fired_cron_not_in_workflow"),
     ],
     ids=[
@@ -167,6 +185,9 @@ def _cron_not_in_workflow_file(recording):
         "independent-child-branch",
         "independent-wrapper-workflow",
         "child-outside-window",
+        "observed-child-pushed",
+        "independent-child-pushed",
+        "independent-child-other-repository",
         "cron-not-in-file",
     ],
 )
@@ -364,6 +385,8 @@ def admission_output(recording: dict) -> tuple[FixtureTarget, dict]:
                 "title": issue_title(admission["assertion"]),
                 "carries_marker": True,
                 "item_id": item_id,
+                "marker_numbers": [number],
+                "open_title_numbers": [number],
             }
         )
     return target, {
@@ -446,6 +469,16 @@ def _two_issue_rows(output, target):
     output["issues"].append(dict(issue))
 
 
+def _second_marked_issue(output, target):
+    # Another issue number carries the same item marker; the database never
+    # links it, only the fixture listing shows it.
+    _mine(output, target)[1]["marker_numbers"].append(77)
+
+
+def _second_open_titled_issue(output, target):
+    _mine(output, target)[1]["open_title_numbers"].insert(0, 12)
+
+
 def _closed_issue(output, target):
     _mine(output, target)[1]["state"] = "closed"
 
@@ -480,6 +513,8 @@ def _other_run(output, target):
         (_no_items, "tracking_item_count_mismatch"),
         (_second_item_for_key, "tracking_item_count_mismatch"),
         (_two_issue_rows, "tracking_issue_count_mismatch"),
+        (_second_marked_issue, "tracking_issue_count_mismatch"),
+        (_second_open_titled_issue, "tracking_issue_count_mismatch"),
         (_closed_issue, "tracking_issue_not_open"),
         (_no_marker, "tracking_issue_marker_missing"),
         (_retitled, "tracking_issue_title_mismatch"),
@@ -492,6 +527,8 @@ def _other_run(output, target):
         "zero-items",
         "two-issues-for-key",
         "duplicate-issue-row",
+        "second-marked-issue",
+        "second-open-titled-issue",
         "closed-issue",
         "missing-marker",
         "retitled-issue",
@@ -659,13 +696,25 @@ def _leg_2_closed_issue(inputs):
     Path(inputs["admission_facts"]).write_text(json.dumps(facts))
 
 
+def _leg_2_manual_run_listed(inputs):
+    # The production listing must never list a manual run, in scripted mode too.
+    facts = json.loads(Path(inputs["admission_facts"]).read_text())
+    facts["production_listing_lists_run"] = True
+    Path(inputs["admission_facts"]).write_text(json.dumps(facts))
+
+
 @pytest.mark.parametrize(
     "edit, leg, reason",
     [
         (_leg_1_manual, "leg_1_schedule_read", "wrapper_not_scheduled"),
         (_leg_2_closed_issue, "leg_2_substituted_admission", "tracking_issue_not_open"),
+        (
+            _leg_2_manual_run_listed,
+            "leg_2_substituted_admission",
+            "production_listing_listed_manual_run",
+        ),
     ],
-    ids=["leg-1-not-scheduled", "leg-2-issue-closed"],
+    ids=["leg-1-not-scheduled", "leg-2-issue-closed", "leg-2-manual-run-listed"],
 )
 def test_report_a_failing_leg_fails_every_admission_step(tmp_path, candidate, edit, leg, reason):
     inputs = passing_inputs(tmp_path)
@@ -706,6 +755,16 @@ def test_report_single_leg_case_reads_the_other_leg_for_the_same_candidate(tmp_p
     )
     assert stale["legs"]["leg_1_schedule_read"]["reason"] == "leg_evidence_other_candidate"
     assert stale["admission"] == "failed"
+
+    # A leg written in another mode (a live one here) never pairs with a scripted one.
+    leg_1.write_text(
+        json.dumps({**json.loads(leg_1.read_text()), "candidate_sha": candidate, "mode": "live"})
+    )
+    _, mixed, _ = run_verify(
+        tmp_path, candidate, inputs, case="substituted-admission", evidence=evidence
+    )
+    assert mixed["legs"]["leg_1_schedule_read"]["reason"] == "leg_evidence_other_mode"
+    assert mixed["admission"] == "failed"
 
 
 # --- write scope --------------------------------------------------------------------------
@@ -962,21 +1021,41 @@ def test_leg2_scheduled_marker_matches_intake():
 
 class _FixtureIssues:
     """`Candidate.github` over a fixture holding: issue 40 open with the
-    scheduled marker, 41 already closed with it, 77 open without it, and pull
-    request 50 carrying it."""
+    scheduled marker, opened by a bot during the leg; 41 already closed with
+    it; 77 open without it; 60 marked but opened by the bot before the leg; 61
+    marked, opened during the leg by a person; 42 marked and open, reported
+    by nothing the listing selects; and pull request 50 carrying the marker."""
 
     def __init__(self, repository: str) -> None:
         self.repo = f"/repos/{repository}"
         marked = "Scheduled CI regression\n\n" + proactive_ci_live._SCHEDULED_MARKER + "x -->"
+        bot = {"login": "acme-app[bot]", "type": "Bot"}
+        person = {"login": "someone", "type": "User"}
+        during, before = "2026-12-04T13:05:00Z", "2026-12-04T12:00:00Z"
+
+        def issue(number, state, body, user=bot, created=during):
+            return {
+                "number": number,
+                "state": state,
+                "body": body,
+                "user": user,
+                "created_at": created,
+            }
+
         self.issues = {
-            40: {"number": 40, "state": "open", "body": marked},
-            41: {"number": 41, "state": "closed", "body": marked},
-            77: {"number": 77, "state": "open", "body": "an unrelated issue"},
+            40: issue(40, "open", marked),
+            41: issue(41, "closed", marked),
+            42: issue(42, "open", marked, created=before),
+            60: issue(60, "open", marked, created=before),
+            61: issue(61, "open", marked, user=person),
+            77: issue(77, "open", "an unrelated issue"),
         }
         self.listing = [
             self.issues[40],
+            self.issues[60],
+            self.issues[61],
             self.issues[77],
-            {"number": 50, "state": "open", "body": marked, "pull_request": {}},
+            {**issue(50, "open", marked), "pull_request": {}},
         ]
         self.calls: list[tuple[str, str, object]] = []
 
@@ -1009,6 +1088,7 @@ def test_write_scope_leg2_labels_each_tracking_issue_before_closing_it(monkeypat
     closed = proactive_ci_live._close_tracking_issues(
         fixture, target, "2026-12-04T13:00:00Z", [41, 77], trigger, outcome
     )
+    # A pre-existing marked issue (60) and a person's (61) are never touched.
     assert closed == {"closed_issues": [40, 41]}
     assert outcome["tracking_issue_comments"] == [{"issue": 40, "comment_id": 9040}]
     writes = [(method, path) for method, path, _ in fixture.calls if method != "GET"]
@@ -1026,6 +1106,38 @@ def test_write_scope_leg2_labels_each_tracking_issue_before_closing_it(monkeypat
         assert f'"{GENUINE_TRIGGER}"' in text
         assert f"original event `schedule`, original cron `{target.cron}`" in text
         assert "substituted" not in text
+
+
+def test_write_scope_leg2_gives_a_genuine_only_issue_the_genuine_note(monkeypatch):
+    from proactive_ci_legs import leg_2_trigger_fields
+
+    target, output = admission_output(load(DISPATCH))
+    trigger = leg_2_trigger_fields(target, output)
+    monkeypatch.setattr(proactive_ci_live, "_app_token", lambda _candidate, _target: "app-token")
+    fixture = _FixtureIssues(target.repository)
+    outcome: dict = {}
+    genuine_run = 47346643470
+    # 40 came from both passes (leg 2 opened it); 42 only from the genuine pass.
+    closed = proactive_ci_live._close_tracking_issues(
+        fixture,
+        target,
+        "2026-12-04T13:00:00Z",
+        [40],
+        trigger,
+        outcome,
+        {40: genuine_run, 42: genuine_run},
+    )
+    assert closed == {"closed_issues": [40, 42]}
+    notes = {
+        int(path.split("/")[-2]): body["body"]
+        for method, path, body in fixture.calls
+        if method == "POST"
+    }
+    assert f'"{SUBSTITUTED_TRIGGER}"' in notes[40]
+    assert str(target.wrapper_run_id) in notes[40]
+    assert f'"{GENUINE_TRIGGER}"' in notes[42]
+    assert str(genuine_run) in notes[42]
+    assert "substituted" not in notes[42]
 
 
 # --- the in-candidate drive's preconditions ------------------------------------------------
@@ -1122,6 +1234,130 @@ def test_leg2_drive_with_a_wired_store_goes_on_to_read_the_repository(monkeypatc
         asyncio.run(proactive_ci_admission.drive(target, 1))
     assert seen == [sessionmaker]
     assert engine.disposed
+
+
+@pytest.mark.parametrize(
+    ("event", "observation", "reason"),
+    [
+        ("workflow_dispatch", None, "genuine_run_not_scheduled"),
+        ("schedule", {"outcome": "admitted", "reason": None}, "genuine_run_already_observed"),
+    ],
+    ids=["manual-run", "already-observed"],
+)
+def test_leg2_production_pass_refuses_a_run_it_cannot_call_genuine(
+    monkeypatch, event, observation, reason
+):
+    # A manual run, or one an earlier (substituted) pass already observed,
+    # is never reported as a genuine schedule admission.
+    import curie_api.forges.github.tracker as tracker
+
+    target, engine, _sessionmaker, _seen = _drive_stubs(
+        monkeypatch, cron=load(DISPATCH)["target"]["cron"], policy=object()
+    )
+
+    async def readable(*_args, **_kwargs):
+        return {"id": target.repository_id, "full_name": target.repository}
+
+    async def wrapper_event(*_args, **_kwargs):
+        return event
+
+    async def facts(*_args):
+        return {"observation": observation, "items": []}
+
+    monkeypatch.setattr(tracker, "read_repository", readable)
+    monkeypatch.setattr(proactive_ci_admission, "_wrapper_event", wrapper_event)
+    monkeypatch.setattr(proactive_ci_admission, "_database_facts", facts)
+    with pytest.raises(proactive_ci_admission.Refused, match=f"^{reason}$"):
+        asyncio.run(proactive_ci_admission.drive(target, 1, production=True))
+    assert engine.disposed
+
+
+@pytest.mark.parametrize(
+    ("record", "production", "label"),
+    [
+        ({"substitution": {"basis": GENUINE_TRIGGER}}, False, GENUINE_TRIGGER),
+        ({"substitution": {"basis": SUBSTITUTED_TRIGGER}}, False, SUBSTITUTED_TRIGGER),
+        ({}, False, SUBSTITUTED_TRIGGER),
+        ({"substitution": {"basis": "something else"}}, False, SUBSTITUTED_TRIGGER),
+        ({}, True, GENUINE_TRIGGER),
+    ],
+    ids=["observed-genuine", "observed-substituted", "unobserved", "unknown-basis", "production"],
+)
+def test_leg2_drive_output_label_follows_the_observed_basis(record, production, label):
+    assert proactive_ci_admission.trigger_label(record, production=production) == label
+
+
+def test_leg2_refuses_a_genuine_pass_on_its_own_run(tmp_path, monkeypatch):
+    def untouched(*_args, **_kwargs):
+        raise AssertionError("no candidate may be installed")
+
+    monkeypatch.setattr(proactive_ci_live, "_fixture_owned", lambda _config: None)
+    monkeypatch.setattr(proactive_ci_live, "_run_candidate", untouched)
+    fixture = load(DISPATCH)["target"]
+    config = {"fixture": fixture, "genuine_wrapper_run_id": fixture["wrapper_run_id"]}
+    with pytest.raises(Unverified, match="^genuine_run_is_leg_2_run$"):
+        proactive_ci_live.live_substituted_admission(
+            config, FixtureTarget(**fixture), "a" * 40, tmp_path
+        )
+
+
+def test_leg2_install_evidence_has_its_own_directory(tmp_path, monkeypatch):
+    # The settings case writes candidate-install.json and the resource journal
+    # at the evidence root; leg 2's install keeps its own.
+    seen: list = []
+
+    def run_candidate(_config, _target, _sha, evidence, _work):
+        seen.append(evidence)
+        return {"status": "fail", "reason": "stubbed"}
+
+    monkeypatch.setattr(proactive_ci_live, "_fixture_owned", lambda _config: None)
+    monkeypatch.setattr(proactive_ci_live, "_run_candidate", run_candidate)
+    fixture = load(DISPATCH)["target"]
+    report, _ = proactive_ci_live.live_substituted_admission(
+        {"fixture": fixture}, FixtureTarget(**fixture), "a" * 40, tmp_path
+    )
+    assert seen == [tmp_path / proactive_ci_live.LEG_2_INSTALL]
+    assert seen[0] != tmp_path and seen[0].is_dir()
+    assert report["install_evidence"] == proactive_ci_live.LEG_2_INSTALL
+
+
+def test_leg2_drive_lists_every_issue_carrying_the_item_marker():
+    # The database links issue 40; issue 41 carries the same marker and 12 is
+    # an open issue with the same title. Both must show in the pod's facts.
+    from curie_api.factory_scheduled_intake import issue_title, marker
+
+    item_id = "00000000-0000-4000-8000-000000000040"
+    assertion = "tests/conversion.test.js > one hundred centimeters is one meter"
+    tag = marker(uuid.UUID(item_id))
+    title = issue_title(assertion)
+    listing = [
+        {"number": 40, "state": "open", "title": title, "body": f"x {tag}"},
+        {"number": 41, "state": "closed", "title": "other", "body": f"y {tag}"},
+        {"number": 12, "state": "open", "title": title, "body": "unmarked"},
+        {"number": 13, "state": "closed", "title": title, "body": "closed earlier"},
+        {"number": 50, "state": "open", "title": title, "body": tag, "pull_request": {}},
+    ]
+
+    def handler(request):
+        if request.url.path.endswith("/issues"):
+            assert request.url.params["state"] == "all"
+            return httpx.Response(200, json=listing)
+        return httpx.Response(200, json=listing[0])
+
+    async def collect():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            return await proactive_ci_admission._issues(
+                client,
+                api="https://api.github.test",
+                token="t",
+                repo="acme-corp/acme-fixture",
+                items=[{"item_id": item_id, "issue_number": 40, "assertion": assertion}],
+            )
+
+    (issue,) = asyncio.run(collect())
+    assert issue["number"] == 40 and issue["carries_marker"] is True
+    assert issue["marker_numbers"] == [40, 41]
+    assert issue["open_title_numbers"] == [12, 40]
 
 
 def test_leg2_drive_reports_structured_intake_reasons_only():
