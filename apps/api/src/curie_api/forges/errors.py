@@ -23,6 +23,22 @@ class Unavailable(ForgeError):
     whose pages could not all be read. Retry later and advance no cursor."""
 
 
+class IssuePostUnknown(Unavailable):
+    """An issue POST whose result is unknown: it may have created the issue
+    (transport failure, timeout, 408 or 5xx, or a 201 whose body is unreadable).
+    GitHub's create-issue call takes no idempotency key."""
+
+
+class IssuePostRefused(ForgeError):
+    """An issue POST GitHub definitively refused: a 4xx other than 401, 403,
+    404, 408 or 429 (those may be a credential, permission or rate limit that
+    clears). It created nothing and repeating it gives the same answer."""
+
+    def __init__(self, what: str, status: int) -> None:
+        super().__init__(what)
+        self.status = status
+
+
 class CredentialUnreadable(Unavailable):
     """The configured credential file cannot be sent now: missing, unreadable,
     empty or malformed (#4630). Nothing was sent. ``problem`` is fixed text that

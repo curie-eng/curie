@@ -1,53 +1,243 @@
-name: Scheduled fixture CI
+# Mirrors .github/workflows/nightly-kind.yaml: the same job names, step names,
+# step env keys, dispatch inputs and verify rule, so the scheduled resolver reads
+# this wrapper exactly as it reads the real nightly. tests/test_proactive_ci.py
+# holds the two files together. The fixture adds only the window job, and
+# '7,22,37,52 * * * *' stands in for the real main nightly cron '15 6 * * *'.
+name: Scheduled kind CI
+
 on:
   schedule:
-    - cron: '7,22,37,52 * * * *'
+    - cron: "30 9 * * *"
+    - cron: "7,22,37,52 * * * *"
+    - cron: "15 0 * * *"
   workflow_dispatch:
+    inputs:
+      ref:
+        description: Release train ref
+        required: true
+        type: choice
+        options: [main, next]
+        default: next
+      nightly:
+        description: Run the nightly kind jobs
+        required: false
+        type: boolean
+        default: true
+
 permissions:
   contents: read
+
 jobs:
+  # A scheduled run does nothing unless the repository variable SCHEDULE_UNTIL
+  # holds a future Unix time. Campaign teardown deletes it and disables this
+  # workflow. A manual dispatch is a rehearsal and always proceeds.
+  window:
+    name: Check the schedule window
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions: {}
+    outputs:
+      open: ${{ steps.window.outputs.open }}
+    steps:
+      - name: Compare the window with the clock
+        id: window
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          WINDOW_END: ${{ vars.SCHEDULE_UNTIL }}
+        run: |
+          set -euo pipefail
+          open=false
+          if [[ "$EVENT_NAME" != schedule ]]; then
+            open=true
+          elif [[ "$WINDOW_END" =~ ^[1-9][0-9]{0,11}$ ]] && (( $(date +%s) < WINDOW_END )); then
+            open=true
+          fi
+          printf 'open=%s\n' "$open" >> "$GITHUB_OUTPUT"
+
   dispatch:
+    name: Dispatch scheduled kind CI
+    # The fixture's only addition: a scheduled run outside the window
+    # dispatches nothing. The steps below stay identical to the real wrapper.
+    needs: window
+    if: ${{ needs.window.outputs.open == 'true' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions:
       actions: write
       contents: read
+    outputs:
+      target_ref: ${{ steps.target.outputs.ref }}
+      run_id: ${{ steps.dispatch_ci.outputs.run_id }}
+      run_url: ${{ steps.dispatch_ci.outputs.run_url }}
+      error: ${{ steps.dispatch_ci.outputs.error }}
     env:
-      GH_TOKEN: ${{ github.token }}
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       GH_REPO: ${{ github.repository }}
-      EVENT: ${{ github.event_name }}
-      CRON: ${{ github.event.schedule }}
-      WINDOW_END: ${{ vars.SCHEDULE_UNTIL }}
-      TARGET: ${{ github.event_name == 'schedule' && github.ref_name || github.event.repository.default_branch }}
-      WRAPPER_ID: ${{ github.run_id }}
-      WRAPPER_ATTEMPT: ${{ github.run_attempt }}
-      REPOSITORY_ID: ${{ github.repository_id }}
     steps:
-      - name: Dispatch and record the exact child
-        id: dispatch
+      - name: Select the target ref
+        id: target
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          SCHEDULE: ${{ github.event.schedule }}
+          INPUT_REF: ${{ inputs.ref }}
+          INPUT_NIGHTLY: ${{ inputs.nightly }}
         run: |
           set -euo pipefail
-          if [[ "$EVENT" == schedule ]]; then
-            if [[ ! "$WINDOW_END" =~ ^[0-9]+$ ]] || (( $(date +%s) >= WINDOW_END )); then
-              echo 'dispatched=false' >> "$GITHUB_OUTPUT"
-              exit 0
-            fi
+          case "$EVENT_NAME" in
+            schedule)
+              case "$SCHEDULE" in
+                '30 9 * * *') target_ref=next ;;
+                '7,22,37,52 * * * *') target_ref=main ;;
+                '15 0 * * *') target_ref=main ;;
+                *) echo "Unknown kind schedule" >&2; exit 1 ;;
+              esac
+              case "$SCHEDULE" in
+                '30 9 * * *'|'7,22,37,52 * * * *') nightly=true ;;
+                *) nightly=false ;;
+              esac
+              ;;
+            workflow_dispatch)
+              case "$INPUT_REF" in
+                main|next) target_ref="$INPUT_REF" ;;
+                *) echo "Invalid kind target ref" >&2; exit 1 ;;
+              esac
+              case "$INPUT_NIGHTLY" in
+                true|false) nightly="$INPUT_NIGHTLY" ;;
+                *) echo "Invalid nightly input" >&2; exit 1 ;;
+              esac
+              ;;
+            *) echo "Unsupported kind trigger" >&2; exit 1 ;;
+          esac
+          printf 'ref=%s\nnightly=%s\n' "$target_ref" "$nightly" >> "$GITHUB_OUTPUT"
+      - name: Dispatch the CI workflow
+        id: dispatch_ci
+        env:
+          TARGET_REF: ${{ steps.target.outputs.ref }}
+          NIGHTLY: ${{ steps.target.outputs.nightly }}
+        run: |
+          set -euo pipefail
+          error_file=$(mktemp "${RUNNER_TEMP:-/tmp}/dispatch-error.XXXXXX")
+          if ! dispatch=$(gh api --method POST "repos/$GH_REPO/actions/workflows/ui.yml/dispatches" \
+            -f "ref=$TARGET_REF" -f "inputs[nightly]=$NIGHTLY" -F return_run_details=true 2> "$error_file"); then
+            error=$(tr -s '[:space:]' ' ' < "$error_file" | sed -e 's/^ //')
+            error=${error:0:500}
+            error=${error% }
+            echo "::error title=CI dispatch failed::Dispatch to $TARGET_REF failed: $error"
+            printf 'error=%s\n' "$error" >> "$GITHUB_OUTPUT"
+            exit 1
           fi
-          child=$(gh api --method POST "repos/$GH_REPO/actions/workflows/ui.yml/dispatches" \
-            -f "ref=$TARGET" -f "inputs[wrapper_id]=$WRAPPER_ID" \
-            -f "inputs[wrapper_attempt]=$WRAPPER_ATTEMPT" -F return_run_details=true \
-            --jq '.workflow_run_id')
-          [[ "$child" =~ ^[1-9][0-9]*$ ]]
-          jq -n --arg event "$EVENT" --arg cron "$CRON" --arg ref "$TARGET" \
-            --argjson repo "$REPOSITORY_ID" --argjson wrapper "$WRAPPER_ID" \
-            --argjson attempt "$WRAPPER_ATTEMPT" --argjson child "$child" \
-            '{repository_id:$repo, wrapper_id:$wrapper, wrapper_attempt:$attempt,
-              event:$event, cron:$cron, target_ref:$ref, child_id:$child}' > dispatch.json
-          echo 'dispatched=true' >> "$GITHUB_OUTPUT"
-      - if: steps.dispatch.outputs.dispatched == 'true'
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: dispatch-${{ github.run_attempt }}
-          path: dispatch.json
-          if-no-files-found: error
-          retention-days: 2
+          run_id=$(jq -er '.workflow_run_id | select(type == "number" and . > 0 and . == floor)' <<< "$dispatch")
+          run_url=$(jq -er '.html_url | select(type == "string" and length > 0)' <<< "$dispatch")
+          printf 'run_id=%s\nrun_url=%s\n' "$run_id" "$run_url" >> "$GITHUB_OUTPUT"
+
+  verify:
+    name: Verify scheduled kind CI
+    needs: dispatch
+    runs-on: ubuntu-24.04
+    timeout-minutes: 350
+    permissions:
+      actions: read
+      contents: read
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - name: Wait for the dispatched CI result
+        env:
+          CI_RUN_ID: ${{ needs.dispatch.outputs.run_id }}
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          import re
+          import subprocess
+          import time
+
+          POLL_SECONDS = int(os.environ.get("KIND_POLL_INTERVAL_SECONDS", "120"))
+          FALLBACK_WAIT = int(os.environ.get("KIND_RATE_LIMIT_FALLBACK_SECONDS", "60"))
+
+
+          def split_response(stdout):
+              text = stdout.replace("\r\n", "\n")
+              status = 0
+              headers = {}
+              body = text
+              head, separator, rest = text.partition("\n\n")
+              pieces = head.split()
+              if text.startswith("HTTP/") and separator and len(pieces) > 1 and pieces[1].isdigit():
+                  status = int(pieces[1])
+                  body = rest
+                  for line in head.splitlines()[1:]:
+                      name, colon, value = line.partition(":")
+                      if colon:
+                          headers[name.strip().lower()] = value.strip()
+              return status, headers, body
+
+
+          def rate_limited(status, body, stderr):
+              # GitHub documents a primary or secondary limit as HTTP 403 or 429
+              # with a message, and the GraphQL API as HTTP 200 whose errors
+              # text says the rate limit was exceeded. gh prints that text on
+              # stderr and often omits the status code.
+              # https://docs.github.com/en/rest/using-the-rest-api/rate-limits-for-the-rest-api
+              # https://docs.github.com/en/graphql/overview/rate-limits-and-node-limits-for-the-graphql-api
+              texts = [stderr]
+              parsed = json.loads(body) if body.lstrip().startswith("{") else None
+              if isinstance(parsed, dict):
+                  message = parsed.get("message")
+                  if isinstance(message, str):
+                      texts.append(message)
+                  for error in parsed.get("errors") or []:
+                      if isinstance(error, dict) and isinstance(error.get("message"), str):
+                          texts.append(error["message"])
+              blob = "\n".join(texts).lower()
+              if "rate limit" not in blob:
+                  return False
+              if status in (0, 200, 403, 429):
+                  return True
+              return "403" in blob or "429" in blob
+
+
+          def wait_seconds(headers, stderr):
+              retry_after = headers.get("retry-after", "")
+              if retry_after.isdigit():
+                  return int(retry_after)
+              reset = headers.get("x-ratelimit-reset", "")
+              if reset.isdigit():
+                  delay = int(reset) - int(time.time())
+                  if delay > 0:
+                      return delay
+              match = re.search(r"retry-after:\s*(\d+)", stderr, re.IGNORECASE)
+              if match:
+                  return int(match.group(1))
+              return FALLBACK_WAIT
+
+
+          def get_json(endpoint):
+              while True:
+                  proc = subprocess.run(
+                      ["gh", "api", "--include", endpoint],
+                      capture_output=True,
+                      text=True,
+                      check=False,
+                  )
+                  status, headers, body = split_response(proc.stdout)
+                  if rate_limited(status, body, proc.stderr):
+                      time.sleep(wait_seconds(headers, proc.stderr))
+                      continue
+                  if proc.returncode != 0 or status >= 400:
+                      detail = (proc.stderr or body).strip()
+                      raise SystemExit(detail or f"GitHub API failed ({status or proc.returncode})")
+                  return json.loads(body)
+
+
+          run_id = os.environ["CI_RUN_ID"]
+          if not run_id.isdigit() or int(run_id) <= 0:
+              raise SystemExit("Missing dispatched run id")
+          endpoint = f"repos/{os.environ['GH_REPO']}/actions/runs/{run_id}"
+          while True:
+              run = get_json(endpoint)
+              if run.get("status") == "completed":
+                  raise SystemExit(0 if run.get("conclusion") == "success" else 1)
+              time.sleep(POLL_SECONDS)
+          PY

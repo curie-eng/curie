@@ -37,6 +37,7 @@ import logging
 import re
 from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass
+from datetime import datetime
 from typing import Any
 from urllib.parse import parse_qs, quote, urlsplit
 
@@ -44,6 +45,8 @@ import httpx
 
 from curie_api.forges.capabilities import TRACKER_OPERATIONS, Operation, Support
 from curie_api.forges.errors import (
+    IssuePostRefused,
+    IssuePostUnknown,
     NotFound,
     Unauthorized,
     Unavailable,
@@ -70,6 +73,7 @@ from curie_api.forges.types import (
     MarkedNotice,
     NoticePage,
     PullRequest,
+    ReplyTarget,
     RepositoryRef,
     SourceContent,
     TicketLabels,
@@ -93,6 +97,14 @@ _ISSUE_READ_COMMENTS_PER_PAGE = 100
 _ISSUE_READ_MAX_COMMENT_PAGES = 10
 # A port listing longer than this many pages is not trusted to be complete.
 _MAX_PAGES = 50
+# The bound on one created-since issue listing: a longer one is refused.
+_CREATED_SINCE_MAX_PAGES = 10
+# The marker of the comment that explains a duplicate issue's closing.
+DUPLICATE_MARKER = "curie-duplicate-issue"
+
+
+# 4xx answers to an issue POST that may clear on a later attempt.
+_ISSUE_POST_RETRYABLE = frozenset({401, 403, 404, 408, 429})
 
 
 _LINK_LAST = re.compile(r'<([^>]*)>\s*;\s*rel="last"')
@@ -1184,6 +1196,114 @@ class GitHubTracker:
         return await self._conditional_list(
             f"{self._repo_path}/issues", {"state": "open", "labels": self.label}, etag
         )
+
+    async def open_issue(self, title: str, body: str) -> int:
+        """Create an issue and answer its number.
+
+        https://docs.github.com/en/rest/issues/issues#create-an-issue answers 201.
+        A result that may still have created the issue raises `IssuePostUnknown`;
+        a definitive refusal (400, 410, 422 and any other 4xx but 401, 403, 404,
+        408 and 429) raises `IssuePostRefused`; any other refusal created
+        nothing and may clear.
+        """
+
+        path = f"{self._repo_path}/issues"
+        try:
+            response = await github_request(
+                self._client,
+                "POST",
+                f"{self._api}{path}",
+                path_template="/repos/{owner}/{repo}/issues",
+                headers=github_headers(await self._token()),
+                json={"title": title, "body": body},
+                follow_redirects=False,
+            )
+        except httpx.HTTPError:
+            raise IssuePostUnknown(path) from None
+        if response.status_code == 408 or response.status_code >= 500:
+            raise IssuePostUnknown(path)
+        if 400 <= response.status_code < 500 and (
+            response.status_code not in _ISSUE_POST_RETRYABLE
+        ):
+            raise IssuePostRefused(path, response.status_code)
+        if response.status_code != 201:
+            raise _status_error(response.status_code, path)
+        try:
+            number = _positive_int(response.json().get("number"))
+        except (ValueError, AttributeError):
+            number = None
+        if number is None:
+            raise IssuePostUnknown(path)
+        return number
+
+    async def issues_created_since(self, since: datetime, *, creator: str) -> list[dict[str, Any]]:
+        """Issues (never pull requests) ``creator`` opened at or after ``since``,
+        oldest first, in any state.
+
+        https://docs.github.com/en/rest/issues/issues#list-repository-issues:
+        ``since`` filters by update time, which every issue created after it
+        passes, so creation is checked here. Bounded at ten pages; a longer
+        listing raises `Unavailable` rather than answer an incomplete set.
+        """
+
+        path = f"{self._repo_path}/issues"
+        params = {
+            "state": "all",
+            "creator": creator,
+            "sort": "created",
+            "direction": "asc",
+            "since": since.isoformat(),
+        }
+        found: list[dict[str, Any]] = []
+        for page in range(1, _CREATED_SINCE_MAX_PAGES + 1):
+            batch = await self._get(path, {**params, "per_page": self._page_size, "page": page})
+            if not isinstance(batch, list):
+                raise Unavailable(path)
+            for issue in batch:
+                if not isinstance(issue, dict) or "pull_request" in issue:
+                    continue
+                created = parse_time(issue.get("created_at"))
+                user = issue.get("user")
+                if (
+                    created is None
+                    or _positive_int(issue.get("number")) is None
+                    or not isinstance(user, dict)
+                    or user.get("login") != creator
+                ):
+                    continue
+                if created >= since:
+                    found.append(issue)
+            if len(batch) < self._page_size:
+                return found
+        raise Unavailable(path)
+
+    async def close_issue(
+        self, number: int, comment: str, *, marker: str = DUPLICATE_MARKER
+    ) -> None:
+        """Explain with one marked comment, then close the issue as not planned.
+
+        The comment is edited in place on a retry, never duplicated.
+        https://docs.github.com/en/rest/issues/issues#update-an-issue
+        """
+
+        await self._comments.upsert_marked(
+            ReplyTarget.on_issue(self.issue(number)), marker, comment
+        )
+        path = f"{self._repo_path}/issues/{number}"
+        try:
+            response = await github_request(
+                self._client,
+                "PATCH",
+                f"{self._api}{path}",
+                path_template="/repos/{owner}/{repo}/issues/{issue_number}",
+                headers=github_headers(await self._token()),
+                json={"state": "closed", "state_reason": "not_planned"},
+                follow_redirects=False,
+            )
+        except httpx.HTTPError:
+            raise Unavailable(path) from None
+        if response.status_code != 200:
+            raise _status_error(response.status_code, path)
 
     async def issue_comments_since(
         self, since: str, etag: str | None

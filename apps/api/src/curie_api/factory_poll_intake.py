@@ -64,6 +64,7 @@ from . import (
     factory_notices,
     factory_questions,
     factory_rediscovery,
+    factory_scheduled_intake,
     github_factory,
 )
 from .code_host_trust import code_host_verify
@@ -144,6 +145,7 @@ class Cadence:
     interval: float
     due: float = 0.0
     next_repository: str | None = None
+    next_scheduled: str | None = None
     last_clean: dict[str, float] = field(default_factory=dict)
 
 
@@ -295,6 +297,7 @@ async def _poll_locked(
         bound = await bound_repositories(session)
         open_items = await open_work_item_repositories(session)
         tracker_items = await tracker_work_item_repositories(session)
+        scheduled_owed = await factory_scheduled_intake.scheduled_repositories(session, settings)
     served: dict[str, bool] = {}
     for repository, serves in [*((r, True) for r in bound), *((r, False) for r in open_items)]:
         try:
@@ -312,10 +315,19 @@ async def _poll_locked(
             continue
         feedback_only.add(repo)
         served.setdefault(repo, False)
+    # A repository still owing scheduled work keeps its pass with no binding
+    # or WorkItem left, so every scheduled row settles (#6065).
+    for repository in scheduled_owed:
+        try:
+            repo = normalize_repo_full_name(repository)
+        except InvalidRepoFullName:
+            continue
+        served.setdefault(repo, False)
     clock = cadence.clock if cadence else IntakeClock.production()
     last_clean = cadence.last_clean if cadence else {}
     limit = asyncio.Semaphore(REPOSITORY_CONCURRENCY)
     traffic: dict[str, Callable[[], Awaitable[None]]] = {}
+    scheduled: dict[str, Callable[[], Awaitable[None]]] = {}
 
     async def labels(repo: str, serves: bool) -> None:
         if not repository_is_allowed(repo, settings.github_repo_allowlist):
@@ -324,7 +336,7 @@ async def _poll_locked(
         clean = False
         async with limit:
             try:
-                traffic[repo], clean = await _poll_repository(
+                traffic[repo], clean, step = await _poll_repository(
                     sessionmaker,
                     settings,
                     client,
@@ -332,6 +344,8 @@ async def _poll_locked(
                     serves=serves,
                     feedback=serves or repo in feedback_only,
                 )
+                if step is not None:
+                    scheduled[repo] = step
             except (
                 Unavailable,
                 PollUnavailable,
@@ -380,6 +394,40 @@ async def _poll_locked(
             if clock.time() >= cadence.due:
                 break
             cadence.next_repository = order[(index + 1) % len(order)]
+    await _poll_scheduled(scheduled, cadence)
+
+
+async def _poll_scheduled(
+    steps: dict[str, Callable[[], Awaitable[None]]], cadence: Cadence | None
+) -> None:
+    """Scheduled CI intake, after every repository's ordinary pass (#6065).
+
+    It takes only what is left of the pass budget, starting where the last
+    pass stopped; a failure or an overrun ends that repository's step alone.
+    """
+
+    order = list(steps)
+    if cadence and cadence.next_scheduled in order:
+        start = order.index(cadence.next_scheduled)
+        order = order[start:] + order[:start]
+    for index, repo in enumerate(order):
+        if cadence:
+            cadence.next_scheduled = repo
+            if cadence.clock.time() >= cadence.due:
+                logger.info(
+                    "factory scheduled intake deferred for %s repositories: pass budget spent",
+                    len(order) - index,
+                )
+                return
+        try:
+            if cadence:
+                await _until_due(steps[repo](), cadence)
+            else:
+                await steps[repo]()
+        except Exception:
+            logger.exception("factory scheduled intake for %s failed", repo)
+        if cadence:
+            cadence.next_scheduled = order[(index + 1) % len(order)]
 
 
 async def _poll_repository(
@@ -390,11 +438,13 @@ async def _poll_repository(
     *,
     serves: bool,
     feedback: bool,
-) -> tuple[Callable[[], Awaitable[None]], bool]:
-    """One repository's pass. ``serves`` is False for a repository no surface
-    binds any more: it gets the cancellation pass alone, plus the review
-    feedback pass when ``feedback`` (it hosts another tracker's open pull
-    requests, #4358 plan D10). Feedback includes pull request conversation
+) -> tuple[Callable[[], Awaitable[None]], bool, Callable[[], Awaitable[None]] | None]:
+    """One repository's pass, plus its scheduled CI step when a configured
+    source names it (run by the caller after every repository's pass).
+    ``serves`` is False for a repository no surface binds any more: it gets
+    the cancellation pass alone, plus the review feedback pass when
+    ``feedback`` (it hosts another tracker's open pull requests, #4358 plan
+    D10). Feedback includes pull request conversation
     comments; issue mentions are admitted only when ``serves`` (#4910)."""
 
     now = datetime.now(UTC)
@@ -417,6 +467,23 @@ async def _poll_repository(
         raise Unavailable(repo_path)
     if not isinstance(repository.get("full_name"), str):
         raise Unavailable(repo_path)
+    scheduled: Callable[[], Awaitable[None]] | None = None
+    if factory_scheduled_intake.sources_for(settings, repository_id):
+        # A configured scheduled source names this repository by its id
+        # (#6065): its step reuses this pass's token, client and read.
+        async def scheduled_step() -> None:
+            await factory_scheduled_intake.poll_scheduled(
+                sessionmaker,
+                settings,
+                client,
+                repo=repo,
+                api=api,
+                token=token,
+                installation_id=installation_id,
+                repository=repository,
+            )
+
+        scheduled = scheduled_step
     # Review feedback reuses this pass's installation check and repository
     # read; each piece still reads its pull request and author permission.
     verified = VerifiedRepository(api, token, installation_id, repository)
@@ -485,7 +552,7 @@ async def _poll_repository(
         finally:
             await _save_cursor(sessionmaker, scope, cursor, labels=False)
 
-    return traffic, clean
+    return traffic, clean, scheduled
 
 
 async def _poll_traffic(
