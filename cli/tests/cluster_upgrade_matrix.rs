@@ -190,7 +190,7 @@ fn candidate_image_setup_derives_every_n1_tag_from_local_n_before_exclusive_load
         .map(|(_, rest)| rest.split_once("\n}\n").map_or(rest, |(body, _)| body))
         .expect("prepare_candidate_images function");
     let load_n = prepare
-        .find("load_tag_images \"0.10.0\"")
+        .find("load_candidate_kind_images \"0.10.0\"")
         .expect("candidate setup must ensure every local 0.10.0 image");
     let derive_n1 = prepare
         .find("retag_candidate_versions \"0.10.0\" \"0.10.1\" required")
@@ -899,7 +899,7 @@ fn migration_crash_bounds_the_interrupted_upgrade_wait() {
         body.find(needle)
             .unwrap_or_else(|| panic!("run_migration_crash must contain `{needle}`\n{body}"))
     };
-    let interrupt = pos("interrupt_schema_migrate");
+    let interrupt = pos("migration_crash_interrupt_once \"$pid\"");
     let bound = pos("SECONDS + 120");
     let kill = pos("terminate_tree \"$pid\"");
     let ownership = pos("recover_killed_upgrade_ownership");
