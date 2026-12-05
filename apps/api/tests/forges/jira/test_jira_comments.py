@@ -112,7 +112,7 @@ async def test_jira_comments_a_rendered_final_handoff_keeps_its_marks_and_list()
         card_url=None,
         pill_label="FAILED",
         phase_view=None,
-        result=result_section("no_pull_request", pr_url=None, detail=message),
+        result=result_section("no_pull_request", pr_url=None, detail=message, workspace_recovery_enabled=False, work_item_id=uuid.UUID("00000000-0000-0000-0000-000000000001")),
     )
 
     result = await tracker.marked_comments.upsert_marked(target, MARKER, body)
@@ -153,7 +153,7 @@ async def test_jira_comments_handoff_keeps_inert_prose_and_encoded_code(
         card_url=None,
         pill_label="FAILED",
         phase_view=None,
-        result=result_section("no_pull_request", pr_url=None, detail=message),
+        result=result_section("no_pull_request", pr_url=None, detail=message, workspace_recovery_enabled=False, work_item_id=uuid.UUID("00000000-0000-0000-0000-000000000001")),
     )
     written = await tracker.marked_comments.upsert_marked(target, MARKER, body)
     assert written.written is True
@@ -213,7 +213,7 @@ async def test_jira_comments_handoff_links_stay_inert_and_visible(url: str) -> N
         card_url=card_url,
         pill_label="FAILED",
         phase_view=None,
-        result=result_section("no_pull_request", pr_url=None, detail=f"[query]({url})"),
+        result=result_section("no_pull_request", pr_url=None, detail=f"[query]({url})", workspace_recovery_enabled=False, work_item_id=uuid.UUID("00000000-0000-0000-0000-000000000001")),
     )
     written = await tracker.marked_comments.upsert_marked(target, MARKER, body)
     assert written.written is True
@@ -246,7 +246,7 @@ async def test_jira_comments_handoff_uses_only_schema_valid_quote_children(
         card_url=None,
         pill_label="FAILED",
         phase_view=None,
-        result=result_section("no_pull_request", pr_url=None, detail=message),
+        result=result_section("no_pull_request", pr_url=None, detail=message, workspace_recovery_enabled=False, work_item_id=uuid.UUID("00000000-0000-0000-0000-000000000001")),
     )
     written = await tracker.marked_comments.upsert_marked(target, MARKER, body)
     assert written.written is True

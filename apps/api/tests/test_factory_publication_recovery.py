@@ -802,7 +802,7 @@ def test_retry_notice_names_the_candidate_and_the_recovery_slot(
     assert successor is not None
     assert (successor.publication_recovery, successor.slot) == (True, 1)
     assert successor.candidate_id == uuid.UUID(reservation["candidate_id"])
-    body = result_section("publication_failed", pr_url=None, successor=successor)
+    body = result_section("publication_failed", pr_url=None, successor=successor, workspace_recovery_enabled=False, work_item_id=uuid.UUID("00000000-0000-0000-0000-000000000001"))
     assert body.startswith(
         "Recovering publication: this run's finished change is retained as candidate "
         f"`{reservation['candidate_id']}`, so Curie admitted publication recovery 1 of 2 "
@@ -823,7 +823,7 @@ def test_retry_notice_names_the_candidate_and_the_recovery_slot(
     plain = _notice_successor(ordinary.request_id)
     assert plain is not None
     assert (plain.publication_recovery, plain.candidate_id) == (False, None)
-    text_ = result_section("model_unreachable", pr_url=None, successor=plain)
+    text_ = result_section("model_unreachable", pr_url=None, successor=plain, workspace_recovery_enabled=False, work_item_id=uuid.UUID("00000000-0000-0000-0000-000000000001"))
     assert text_.startswith("Retrying: this run failed with no side effects")
 
     # A refused recovery reads as its own cause, never as an unknown one.
@@ -836,7 +836,7 @@ def test_retry_notice_names_the_candidate_and_the_recovery_slot(
         "publication_recovery_refused",
         pr_url=None,
         detail="publication_candidates.recovery_base_changed",
-    )
+     workspace_recovery_enabled=False, work_item_id=uuid.UUID("00000000-0000-0000-0000-000000000001"))
     assert refused.startswith(f"Could not complete: {sentence}\n")
     assert "Details: publication_candidates.recovery_base_changed\n" in refused
     assert "Cause: publication_recovery_refused\n" in refused

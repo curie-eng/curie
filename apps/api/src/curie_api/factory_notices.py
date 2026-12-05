@@ -405,6 +405,8 @@ def result_section(
     cause: str,
     *,
     pr_url: str | None,
+    workspace_recovery_enabled: bool,
+    work_item_id: uuid.UUID,
     feedback_url: str | None = None,
     detail: str | None = None,
     unchanged: bool = False,
@@ -431,7 +433,13 @@ def result_section(
     """
 
     if successor is not None:
-        return _retrying_section(cause, successor, feedback_url=feedback_url)
+        return _retrying_section(
+            cause,
+            successor,
+            feedback_url=feedback_url,
+            workspace_recovery_enabled=workspace_recovery_enabled,
+            work_item_id=work_item_id,
+        )
 
     if cause == "completed":
         if unchanged:
@@ -569,6 +577,17 @@ def result_section(
         failure_class = _FAILURE_CLASS_BY_CAUSE.get(cause)
         if failure_class is not None:
             text += f"Failure class: {failure_class}\n"
+        if workspace_recovery_enabled:
+            text += (
+                "Unpublished edits are kept only if this run's recovery checkpoint was "
+                f"captured, for 24 hours; an operator can list it with GET /work-items/{work_item_id}/recovery. "
+                "A new run still starts again from the base.\n"
+            )
+        else:
+            text += (
+                "Unpublished edits from this run were not kept. "
+                "A new run starts again from the base.\n"
+            )
     if feedback_url is not None:
         text += f"In response to {feedback_url}\n"
     return text
@@ -627,7 +646,14 @@ def retry_state_time(row: ExecutionRequest) -> datetime:
     return row.dispatch_due
 
 
-def _retrying_section(cause: str, successor: RetrySuccessor, *, feedback_url: str | None) -> str:
+def _retrying_section(
+    cause: str,
+    successor: RetrySuccessor,
+    *,
+    feedback_url: str | None,
+    workspace_recovery_enabled: bool,
+    work_item_id: uuid.UUID,
+) -> str:
     retry = f"automatic retry {successor.slot} of {AUTOMATIC_RETRY_LIMIT}"
     if successor.owner_loss:
         # ADR 0206: the teardown is proven, the absence of earlier effects is not.
@@ -652,6 +678,18 @@ def _retrying_section(cause: str, successor: RetrySuccessor, *, feedback_url: st
     failure_class = _FAILURE_CLASS_BY_CAUSE.get(cause)
     if failure_class is not None:
         text += f"Failure class: {failure_class}\n"
+    if not successor.publication_recovery:
+        if workspace_recovery_enabled:
+            text += (
+                "Unpublished edits are kept only if this run's recovery checkpoint was "
+                f"captured, for 24 hours; an operator can list it with GET /work-items/{work_item_id}/recovery. "
+                "A new run still starts again from the base.\n"
+            )
+        else:
+            text += (
+                "Unpublished edits from this run were not kept. "
+                "A new run starts again from the base.\n"
+            )
     if feedback_url is not None:
         text += f"In response to {feedback_url}\n"
     return text
@@ -1512,6 +1550,8 @@ async def _render(
                     else None
                 ),
                 work_item_cancelled=work_item.cancelled_at is not None,
+                workspace_recovery_enabled=settings.workspace_recovery_enabled,
+                work_item_id=work_item.id,
             )
             if cause != QUESTIONS_ASKED and await question_unrecorded(
                 session, work_item.id, request.id
