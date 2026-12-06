@@ -118,6 +118,8 @@ class GithubStub:
         self._thread: threading.Thread | None = None
         self._real_start: float | None = None
         self._closed = False
+        self.handshake_timeout_s = 10.0
+        self.request_timeout_s: float | None = 60.0
         # When set, GET rules/branches answers the plan-gated 403 GitHub Free
         # returns for a private repository, and the repository row is private.
         # https://docs.github.com/en/rest/repos/rules#get-rules-for-a-branch
@@ -307,14 +309,36 @@ class GithubStub:
             def do_DELETE(self) -> None:
                 stub._request(self)
 
-        class Server(ThreadingHTTPServer):
-            address_family = socket.AF_INET6 if ":" in stub.bind else socket.AF_INET
-
-        server = Server((self.bind, self.port), Handler)
         context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         context.minimum_version = ssl.TLSVersion.TLSv1_2
         context.load_cert_chain(self.root / "server.pem", self.root / "server.key")
-        server.socket = context.wrap_socket(server.socket, server_side=True)
+
+        # Keep the listening socket plain TCP and run TLS handshakes on each
+        # connection's worker thread with a bounded timeout so a stalled TCP
+        # peer (such as a cancelled async TLS connect) never freezes accept()
+        # or blocks shutdown().
+        class Server(ThreadingHTTPServer):
+            address_family = socket.AF_INET6 if ":" in stub.bind else socket.AF_INET
+            request_queue_size = 64
+
+            def process_request_thread(self, request: Any, client_address: Any) -> None:
+                if stub._closed:
+                    self.shutdown_request(request)
+                    return
+                active: Any = request
+                try:
+                    active.settimeout(stub.handshake_timeout_s)
+                    active = context.wrap_socket(request, server_side=True)
+                    active.settimeout(stub.request_timeout_s)
+                except OSError:
+                    self.shutdown_request(active)
+                    return
+                if stub._closed:
+                    self.shutdown_request(active)
+                    return
+                super().process_request_thread(active, client_address)
+
+        server = Server((self.bind, self.port), Handler)
         self.port = server.server_port
         self._server = server
         self._put(
