@@ -1936,7 +1936,7 @@ The config is a JSON object. A live config uses these fields.
 | Field | Contents |
 |---|---|
 | `mode` | `live` for the dedicated fixture. |
-| `fixture` | Path and numeric ID of a public repository owned by the fixture administrator's user account, target `ref` and `head_sha`, `wrapper_workflow_id`, `child_workflow_id`, exact `cron`, `wrapper_run_id`, expected `job`, and original Vitest `assertion` name. |
+| `fixture` | Path and numeric ID of a public repository owned by the fixture administrator's user account, target `ref` and `head_sha`, `wrapper_workflow_id`, `child_workflow_id`, exact `cron`, `wrapper_run_id`, the required `job` name, its Vitest `test_step` name, and the original `assertion` as its failure annotation title (`<file> > <test name>`). |
 | `github` | `app_dir` as accepted by the factory harness, engineer `engineer_token_ref` file and numeric `engineer_id`, and the fixture owner's authenticated `admin_login`. |
 | `install` | Explicit Kubernetes `context`, unused test `namespace`, unique `priority_classes` for platform and sandbox in that order, `docker_context`, `builder`, unused loopback `registry_port`, and candidate `curie` executable. |
 | `ledger` | Path to the existing private session reservation database. |
@@ -1944,21 +1944,50 @@ The config is a JSON object. A live config uses these fields.
 | `browser` | For the `settings` case: `argv`, the command that runs `tools/factory-e2e/proactive_ci_settings_browser.py` with Python and Playwright's Chromium available and the `CURIE_SETTINGS_BROWSER_INPUT` variable passed through, `console_address`, the local address the console port-forward listens on, reachable from wherever `argv` runs the browser, and `console_network`. The browser's TLS ends on its own host, so the hop to `console_address` carries login codes and the session cookie unencrypted: a non-loopback address is refused unless `console_network` is `encrypted`, the operator's statement that the network between the two hosts encrypts that hop. |
 
 The fixture sources live in `fixtures/proactive-ci`. Install the two workflow
-templates under `.github/workflows` in a dedicated fixture. Bind the child job
-as a required check and open a bounded cron window with the fixture's
-`SCHEDULE_UNTIL` variable, an expiry in Unix seconds. Select the completed
-first attempt of a scheduled wrapper on the fixture seed commit. The wrapper
-artifact identifies the exact child. The child job and assertion artifacts identify the failure.
-The installed candidate reads those facts as its App. A manual wrapper
-dispatch supports rehearsal and is refused by the scheduled smoke.
+templates under `.github/workflows` in a dedicated fixture: `nightly.yml`
+mirrors the real `nightly-kind.yaml` wrapper and `ui.yml` mirrors the `ui` job
+of the real `ci.yaml`. For the wrapper, the `dispatch` and `verify` jobs
+mirror the real job names, step names, step env keys and dispatch inputs; the
+`window` job is the fixture's own, and the real wrapper's optional report job
+is not mirrored (the fixture writes no report). `ui.yml` mirrors the real
+UI job name and the subset of the real step names it keeps, in the real order
+(install, lint, the Vitest step, build, Playwright); the real job's other steps
+are omitted. `tests/test_proactive_ci.py` fails when any mirrored
+part drifts. Bind the
+child job, `UI (lint + vitest + build + Playwright)`, as a required check and
+open a bounded cron window with the fixture's `SCHEDULE_UNTIL` variable, an
+expiry in Unix seconds; outside the window a scheduled wrapper dispatches
+nothing. Select the completed first attempt of a scheduled wrapper on the
+fixture seed commit. The wrapper turns red when its child does, as the real
+nightly does.
 
-Scripted mode supplies `fixture` and a local `recording` matching the
-synthetic GitHub response shapes in the tests. Its smoke executes the same
-evidence judgments with recorded responses. The live smoke installs the
-candidate with release-owned PriorityClasses and verifies its running image digests and
-revision labels. Cleanup verifies the PriorityClasses are absent. Downstream
-product cases report pending until their paths exist. A pending verification
-or an unverified cleanup exits nonzero.
+The smoke hands that wrapper run to the candidate's production scheduled-run
+resolver, which reads what it reads on the real nightly: the wrapper's attempt-1
+jobs, the step env echo in their logs, the bot-dispatched child, the required
+job's steps, and Vitest's failure annotations on that job's check run. The smoke
+passes only when the target ref's required checks, read separately, include the
+job, and exactly one admission carries the seeded assertion with the
+configured cron, ref and head. The fixture also seeds a second failure in a
+shared module, so a second admission is expected and reported. A pending
+wrapper, a retryable read and every exclusion fail with a stable reason; a
+manual wrapper dispatch, handed to the resolver directly, resolves to
+`not_scheduled`; the poller's discovery never lists one.
+
+The live smoke installs the candidate and runs that resolver inside it as its
+App. It rehearses the resolver only. The acceptance proof for scheduled intake
+is the installed poller producing one issue, one work item and one execution
+request from the scheduled run; that live leg runs separately.
+
+Scripted mode supplies `fixture` and a local `recording` in the resolver's
+recording format (`source`, `repository` and `exchanges`), plus
+`required_checks`, the target ref's required check names. Its smoke replays the
+recording at the HTTP boundary through the same resolver and judgment, and
+refuses a request the recording does not hold. It imports the API package, so
+run it from the workspace environment (`uv run`). The live smoke installs the
+candidate with release-owned PriorityClasses and verifies its running image
+digests and revision labels. Cleanup verifies the PriorityClasses are absent.
+Downstream product cases report pending until their paths exist. A pending
+verification or an unverified cleanup exits nonzero.
 
 The `settings` case installs the candidate with no model provider, binds the
 fixture repository in the forges configuration, creates a factory agent and

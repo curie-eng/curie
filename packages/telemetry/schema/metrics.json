@@ -27,6 +27,36 @@
       "attributes": {},
       "cardinality_bound": 1
     },
+    "curie.factory.scheduled.observations": {
+      "type": "counter",
+      "unit": "{run}",
+      "description": "Scheduled CI wrapper runs settled by factory intake, by outcome and reason.",
+      "monotonic": true,
+      "attributes": {
+        "outcome": [
+          "admitted",
+          "excluded",
+          "refused"
+        ],
+        "reason": [
+          "admitted",
+          "personal_owner_required",
+          "lookback_expired",
+          "not_scheduled",
+          "wrapper_rerun",
+          "cron_not_selected",
+          "wrong_branch",
+          "no_child",
+          "job_not_failed",
+          "failed_before_tests",
+          "no_assertion",
+          "too_many_failures",
+          "already_fixed",
+          "unresolved"
+        ]
+      },
+      "cardinality_bound": 42
+    },
     "curie.turn.accepted": {
       "type": "counter",
       "unit": "{turn}",

@@ -2172,6 +2172,252 @@ class FactoryCiObservation(Base):
     version: Mapped[int] = mapped_column(default=1, server_default="1")
 
 
+# What a settled scheduled wrapper run came to (ADR 0299 decision 2, #6065):
+# admitted, refused by intake (``reason`` says why), or the resolver's
+# exclusion reason. Migration 0205 pins the list.
+SCHEDULED_OBSERVATION_OUTCOMES = (
+    "admitted",
+    "refused",
+    "not_scheduled",
+    "wrapper_rerun",
+    "cron_not_selected",
+    "wrong_branch",
+    "no_child",
+    "job_not_failed",
+    "failed_before_tests",
+    "no_assertion",
+    "too_many_failures",
+    "already_fixed",
+    "unresolved",
+)
+_SCHEDULED_OUTCOME_LIST = ", ".join(repr(outcome) for outcome in SCHEDULED_OBSERVATION_OUTCOMES)
+
+
+class FactoryScheduledObservation(Base):
+    """One scheduled wrapper run the factory has seen (#6065).
+
+    ``outcome`` is NULL while the run is unsettled (its resolution was pending
+    or unreadable); a pass resolves it again while ``first_seen_at`` is inside
+    the lookback and records ``unresolved`` once it is not. A settled row is
+    never resolved again.
+    """
+
+    __tablename__ = "factory_scheduled_observations"
+    __table_args__ = (
+        UniqueConstraint(
+            "code_host_kind",
+            "code_host_host",
+            "repository_project_id",
+            "wrapper_run_id",
+            name="factory_scheduled_observations_run_key",
+        ),
+        CheckConstraint(
+            f"outcome IS NULL OR outcome IN ({_SCHEDULED_OUTCOME_LIST})",
+            name="factory_scheduled_observations_outcome_ck",
+        ),
+        CheckConstraint(
+            "(outcome IS NULL) = (settled_at IS NULL)",
+            name="factory_scheduled_observations_settled_ck",
+        ),
+        CheckConstraint(
+            "(outcome = 'refused') = (reason IS NOT NULL)",
+            name="factory_scheduled_observations_reason_ck",
+        ),
+        CheckConstraint(
+            "wrapper_run_id > 0 AND wrapper_workflow_id > 0",
+            name="factory_scheduled_observations_ids_ck",
+        ),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), primary_key=True, default=uuid.uuid4
+    )
+    code_host_kind: Mapped[str] = mapped_column(Text)
+    code_host_host: Mapped[str] = mapped_column(Text)
+    repository_project_id: Mapped[str] = mapped_column(Text)
+    wrapper_workflow_id: Mapped[int] = mapped_column(BigInteger)
+    wrapper_run_id: Mapped[int] = mapped_column(BigInteger)
+    cron: Mapped[str] = mapped_column(Text)
+    outcome: Mapped[str | None] = mapped_column(Text, default=None)
+    reason: Mapped[str | None] = mapped_column(Text, default=None)
+    first_seen_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now()
+    )
+    settled_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), default=None)
+
+
+class FactoryScheduledItem(Base):
+    """One generation of a logical scheduled repair: a repository, its
+    ``work_item_key`` and a ``generation`` (#6065).
+
+    Committed with its pre-minted ``request_id``, the agent and binding that
+    serve it, its policy and its first origin before any tracking issue is
+    posted. ``issue_post_started_at`` is committed before each issue POST and
+    ``issue_post_ambiguous_at`` records the last POST whose result is unknown;
+    ``issue_number`` is the one linked issue and ``work_item_id`` the WorkItem
+    admitted with ``request_id``. ``terminal_reason`` ends the item:
+    ``binding_changed`` before dispatch, ``tracker_cancelled`` when the issue
+    it adopted or linked is closed before dispatch, ``issue_refused`` when
+    GitHub definitively refuses the issue POST, ``base_not_allowed`` when the
+    target ref is not an allowed base for the repository's binding,
+    ``personal_owner_required`` when model auth is personal before dispatch, or
+    ``already_fixed`` (before or after dispatch). The
+    origin columns keep the FIRST signal; later signals add receipts.
+
+    ``settled_at`` is when the item stopped being able to repair: its
+    ``terminal_at``, its WorkItem's cancellation, or its pull request's merge.
+    At most one item per key is unsettled. A wrapper run created
+    after the latest generation settled starts the next generation; one
+    created before only adds a receipt to it.
+    """
+
+    __tablename__ = "factory_scheduled_items"
+    __table_args__ = (
+        UniqueConstraint(
+            "code_host_kind",
+            "code_host_host",
+            "repository_project_id",
+            "work_item_key",
+            "generation",
+            name="factory_scheduled_items_key",
+        ),
+        # At most one unsettled generation per logical key.
+        Index(
+            "factory_scheduled_items_unsettled_key",
+            "code_host_kind",
+            "code_host_host",
+            "repository_project_id",
+            "work_item_key",
+            unique=True,
+            postgresql_where=text("settled_at IS NULL"),
+        ),
+        CheckConstraint("generation >= 1", name="factory_scheduled_items_generation_ck"),
+        CheckConstraint(
+            "terminal_reason IS NULL OR settled_at IS NOT NULL",
+            name="factory_scheduled_items_settled_ck",
+        ),
+        UniqueConstraint("request_id", name="factory_scheduled_items_request_key"),
+        UniqueConstraint("work_item_id", name="factory_scheduled_items_work_item_key"),
+        CheckConstraint(
+            "policy_source IN ('default', 'override') AND policy_level BETWEEN 0 AND 4 "
+            "AND policy_version >= 0",
+            name="factory_scheduled_items_policy_ck",
+        ),
+        CheckConstraint(
+            "issue_number IS NULL OR issue_number > 0",
+            name="factory_scheduled_items_issue_ck",
+        ),
+        CheckConstraint(
+            "work_item_id IS NULL OR issue_number IS NOT NULL",
+            name="factory_scheduled_items_order_ck",
+        ),
+        CheckConstraint(
+            "(terminal_reason IS NULL OR terminal_reason IN ('binding_changed', 'already_fixed',"
+            " 'tracker_cancelled', 'issue_refused', 'base_not_allowed',"
+            " 'personal_owner_required'))"
+            " AND (terminal_reason IS NULL) = (terminal_at IS NULL)",
+            name="factory_scheduled_items_terminal_ck",
+        ),
+        CheckConstraint(
+            "length(work_item_key) > 0 AND length(assertion) > 0 AND length(head_sha) > 0"
+            " AND length(failed_head_sha) > 0",
+            name="factory_scheduled_items_text_ck",
+        ),
+        Index(
+            "factory_scheduled_items_incomplete_idx",
+            "code_host_kind",
+            "code_host_host",
+            "repository_project_id",
+            postgresql_where=text("terminal_reason IS NULL"),
+        ),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), primary_key=True, default=uuid.uuid4
+    )
+    code_host_kind: Mapped[str] = mapped_column(Text)
+    code_host_host: Mapped[str] = mapped_column(Text)
+    repository_project_id: Mapped[str] = mapped_column(Text)
+    repository_path: Mapped[str] = mapped_column(Text)
+    work_item_key: Mapped[str] = mapped_column(Text)
+    generation: Mapped[int] = mapped_column(Integer)
+    agent_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey(f"{SCHEMA}.agents.id", ondelete="CASCADE")
+    )
+    binding_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True))
+    request_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True))
+    policy_level: Mapped[int] = mapped_column(Integer)
+    policy_version: Mapped[int] = mapped_column(BigInteger)
+    policy_source: Mapped[str] = mapped_column(Text)
+    wrapper_workflow_id: Mapped[int] = mapped_column(BigInteger)
+    wrapper_run_id: Mapped[int] = mapped_column(BigInteger)
+    wrapper_attempt: Mapped[int] = mapped_column(Integer)
+    cron: Mapped[str] = mapped_column(Text)
+    target_ref: Mapped[str] = mapped_column(Text)
+    child_workflow_id: Mapped[int] = mapped_column(BigInteger)
+    child_run_id: Mapped[int] = mapped_column(BigInteger)
+    child_attempt: Mapped[int] = mapped_column(Integer)
+    job: Mapped[str] = mapped_column(Text)
+    assertion: Mapped[str] = mapped_column(Text)
+    head_sha: Mapped[str] = mapped_column(Text)
+    # GitHub's created time of the newest wrapper run whose failure this item
+    # holds a receipt for, and that failure's child head SHA: together the
+    # freshness evidence (a green run must be newer and at a head ahead of
+    # it). ``head_sha`` keeps the first failure, where the repair starts.
+    failed_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    failed_head_sha: Mapped[str] = mapped_column(Text)
+    # When the freshness check found the target green. The WorkItem is
+    # cancelled in the same transaction; the issue is closed after it and
+    # only then is ``terminal_reason`` ``already_fixed`` recorded.
+    fixed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), default=None)
+    issue_post_started_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), default=None
+    )
+    issue_post_ambiguous_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), default=None
+    )
+    issue_number: Mapped[int | None] = mapped_column(BigInteger, default=None)
+    work_item_id: Mapped[uuid.UUID | None] = mapped_column(
+        ForeignKey(f"{SCHEMA}.work_items.id", ondelete="SET NULL"), default=None
+    )
+    # The learned rule pin the WorkItem recorded at admission (#5798).
+    memory_rules_state: Mapped[str | None] = mapped_column(Text, default=None)
+    memory_rules_sha256: Mapped[str | None] = mapped_column(String(64), default=None)
+    terminal_reason: Mapped[str | None] = mapped_column(Text, default=None)
+    terminal_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), default=None)
+    settled_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), default=None)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now()
+    )
+
+
+class FactoryScheduledSignal(Base):
+    """One receipt: a scheduled wrapper run that reported its item's failure (#6065).
+
+    Keyed by (item, wrapper run), so a repeated poll or a restart adds nothing.
+    """
+
+    __tablename__ = "factory_scheduled_signals"
+
+    item_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey(f"{SCHEMA}.factory_scheduled_items.id", ondelete="CASCADE"),
+        primary_key=True,
+    )
+    wrapper_run_id: Mapped[int] = mapped_column(BigInteger, primary_key=True)
+    wrapper_workflow_id: Mapped[int] = mapped_column(BigInteger)
+    wrapper_attempt: Mapped[int] = mapped_column(Integer)
+    cron: Mapped[str] = mapped_column(Text)
+    child_workflow_id: Mapped[int] = mapped_column(BigInteger)
+    child_run_id: Mapped[int] = mapped_column(BigInteger)
+    child_attempt: Mapped[int] = mapped_column(Integer)
+    job: Mapped[str] = mapped_column(Text)
+    assertion: Mapped[str] = mapped_column(Text)
+    head_sha: Mapped[str] = mapped_column(Text)
+    observed_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now()
+    )
+
+
 class FactoryStatusComment(Base):
     """One bot-authored GitHub status comment per factory execution request.
 

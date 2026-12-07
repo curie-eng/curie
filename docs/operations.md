@@ -1902,6 +1902,107 @@ When a publication request is refused, the issue's `Could not complete:`
 notice (cause `approval_create_failed`) carries the refusal code and message
 on its `Details:` line.
 
+### Scheduled CI failures
+
+A failing test in a scheduled CI run can start a factory repair with no
+trigger label
+([ADR 0299](adr/0299-factory-autonomy-governs-work-item-decisions.md) decision 2). The API reads
+its sources from `FACTORY_SCHEDULED_SOURCES`, a JSON list. Each source has
+exactly these fields, all required; an unknown field is refused:
+
+1. `repository`: the `owner/name` path, for display.
+2. `repository_id`: GitHub's immutable numeric repository id. The poll pass
+   matches sources by this id, not by the path.
+3. `wrapper_workflow_id`: the id of the scheduled wrapper workflow.
+4. `cron`: the one schedule expression that may admit, exactly as the
+   workflow's `schedule` lists it. Runs fired by any other cron are excluded.
+5. `target_ref`: the branch the wrapper dispatches the child workflow on.
+   The repair starts from that branch and its base labels never move it.
+6. `child_workflow_id`: the id of the child workflow the wrapper dispatches.
+7. `job`: the child job whose test failure is the signal.
+8. `test_step`: the step in that job that runs the tests.
+
+An empty value or `[]` is the default and turns scheduled intake off; the
+poll pass then makes no Actions request. A malformed value, or two sources with
+the same repository id and wrapper workflow, refuses boot, whatever their
+crons: one source settles every run of its wrapper, so a second source on the
+same wrapper would have its runs recorded as `cron_not_selected` by the first.
+`FACTORY_SCHEDULED_PILOT` is a separate JSON object defining the allowed
+`target_ref`, `job` and `test_step`, plus the wrapper's `dispatch_job` and
+`verify_job` names. It is required when sources are configured. Every source
+must match the pilot's ref, job and step or boot is refused; the resolver also
+refuses a source outside that scope when called directly. For the initial
+pilot these values select a Vitest assertion failure in the required UI job
+of the nightly child run on `main`.
+`FACTORY_SCHEDULED_LOOKBACK_S` (default `172800`, two days) bounds discovery:
+each pass reads the wrapper's completed schedule runs created within it, and a
+run still unresolved when it leaves the window is recorded `unresolved`.
+
+Scheduled intake runs only in `poll` intake mode. The repository needs exactly
+one GitHub agent binding; with none or several, the pass logs
+`scheduled_binding_unavailable` and retries the runs on later passes. That
+binding's agent is the factory, and its autonomy policy for the wrapper
+workflow decides next: until the wrapper workflow is enrolled in that factory
+the pass logs `scheduled_workflow_not_enrolled`, and while the workflow's level
+is Off it logs `scheduled_policy_off`. Either way it lists, records and admits
+nothing, so a run is read only once the workflow is enrolled at a level above
+Off. An admitted item records the effective level and policy version. In `personal` model auth mode an admitting run is recorded `refused`
+with reason `personal_owner_required`.
+
+The chart has no key for these settings. Set them on the API through
+`api.extraEnv`:
+
+```yaml
+api:
+  extraEnv:
+    - name: FACTORY_SCHEDULED_PILOT
+      value: >-
+        {"target_ref": "main", "job": "UI (lint + vitest + build + Playwright)",
+        "test_step": "Unit tests (vitest)", "dispatch_job": "Dispatch scheduled kind CI",
+        "verify_job": "Verify scheduled kind CI"}
+    - name: FACTORY_SCHEDULED_SOURCES
+      value: >-
+        [{"repository": "acme/app", "repository_id": 123456789,
+        "wrapper_workflow_id": 1111, "cron": "15 6 * * *", "target_ref": "main",
+        "child_workflow_id": 2222, "job": "UI (lint + vitest + build + Playwright)",
+        "test_step": "Unit tests (vitest)"}]
+    - name: FACTORY_SCHEDULED_LOOKBACK_S
+      value: "172800"
+```
+
+Discovery lists only the wrapper's completed runs whose event is `schedule`,
+created within the lookback. Only those runs get an observation row, each
+recorded once, as `admitted`, `refused` or one of these exclusion reasons. A
+manual dispatch of the wrapper is never listed, so it leaves no row;
+`not_scheduled` is reachable only for a run handed to the resolver directly.
+An admission is built only from the wrapper's first attempt; a rerun is
+`wrapper_rerun`.
+
+1. `not_scheduled`: the run was not started by the schedule (resolver input only, see above).
+2. `wrapper_rerun`: a rerun attempt of the wrapper.
+3. `cron_not_selected`: another cron fired it, or it was not a nightly run.
+4. `wrong_branch`: the wrapper targeted a ref other than `target_ref`.
+5. `no_child`: the dispatch failed, or no child run matching the source
+   could be confirmed.
+6. `job_not_failed`: the configured job did not fail.
+7. `failed_before_tests`: a step before the test step failed.
+8. `no_assertion`: some failure is not a test assertion, or none is.
+9. `too_many_failures`: ten or more failure annotations, which GitHub may
+   have truncated.
+10. `already_fixed`: a newer green run on `target_ref` already passes.
+11. `unresolved`: the evidence is missing or inconsistent, or the run left
+    the lookback before it could be read.
+
+Each recorded run adds one to the counter `curie.factory.scheduled.observations`
+with attributes `outcome` (`admitted`, `refused` or `excluded`) and `reason`.
+
+One failing test is one repair: the admission opens one tracking issue and one
+WorkItem, and a later nightly failing the same test on the same job and target
+adds a receipt to it. Once that repair has ended (its issue closed, its pull
+request merged, or Curie saw the target pass again), a later nightly whose
+wrapper run started after the end opens a new issue and WorkItem. A run that
+started before the end only adds a receipt.
+
 ### Model credit facts
 
 The worker reads model credit with its own model credential and records one model_credit fact per factory agent. A factory agent is an agent with a GitHub channel binding. The worker ticks when it starts and then every 300 seconds. One replica holds a Postgres advisory lock for the tick, so only one replica reads the provider at a time. Each row expires 900 seconds after it was observed. A later tick refreshes the row even when the comparison is unchanged.

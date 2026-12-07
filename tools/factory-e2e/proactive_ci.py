@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import asyncio
 import json
 import subprocess
 import sys
@@ -13,8 +14,8 @@ from typing import Any
 from proactive_ci_observation import (
     FixtureTarget,
     Unverified,
-    judge_fixture,
     read_object,
+    replay_observation,
     write_observation,
 )
 from proactive_ci_settings import scripted_settings
@@ -38,15 +39,7 @@ ROOT = Path(__file__).resolve().parents[2]
 
 def scripted_smoke(config: dict[str, Any], fixture: FixtureTarget) -> dict[str, Any]:
     recorded = read_object(Path(config["recording"]))
-    result = judge_fixture(
-        fixture,
-        recorded["wrapper"],
-        recorded["dispatch"],
-        recorded["child"],
-        recorded["jobs"],
-        recorded["vitest"],
-        recorded["checks"],
-    )
+    result = asyncio.run(replay_observation(fixture, recorded))
     return {"status": "pass", "scope": "scripted_scheduled_observation", **result}
 
 

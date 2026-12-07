@@ -54,6 +54,17 @@ def _selection_fingerprint(choice: factory_base.BaseChoice | factory_base.BaseRe
     return hashlib.sha256(intent.encode()).hexdigest()
 
 
+async def _scheduled_pin(session: AsyncSession, item: WorkItem) -> bool:
+    """Whether ``item`` is a scheduled repair no label started, whose base is
+    pinned to its target ref (#6065)."""
+
+    from .factory_scheduled_intake import scheduled_work_items
+
+    return item.trigger_label is None and item.id in await scheduled_work_items(
+        session, [item.id]
+    )
+
+
 async def base_selection_unchanged(
     session: AsyncSession,
     item: WorkItem,
@@ -62,6 +73,10 @@ async def base_selection_unchanged(
     default_branch: str | None,
     settings: Settings,
 ) -> bool:
+    if await _scheduled_pin(session, item):
+        # A scheduled repair keeps the base it was admitted on whatever base
+        # labels its issue gets (#6065): its selection never changes.
+        return item.base_branch is not None and item.readmit_request_id is None
     if (
         item.readmit_request_id is not None
         or item.readmit_base_settle_until is not None
@@ -604,6 +619,9 @@ async def observe_base_labels(
     settings: Settings,
     client: httpx.AsyncClient,
 ) -> None:
+    if await _scheduled_pin(session, item):
+        # A scheduled repair's base is the target ref it was admitted on (#6065).
+        return
     read_deadline = asyncio.get_running_loop().time() + _READ_SECONDS
     for attempt in range(_OBSERVE_ATTEMPTS):
         changed_item = await _observe_base_labels_once(

@@ -869,6 +869,31 @@ _METRICS: dict[str, dict[str, Any]] = {
     "curie.factory.intake.notice.oldest_owed_age_seconds": _definition(
         "gauge", "s", "Age of the oldest refused trigger-label notice awaiting delivery.", False, {}
     ),
+    "curie.factory.scheduled.observations": _definition(
+        "counter",
+        "{run}",
+        "Scheduled CI wrapper runs settled by factory intake, by outcome and reason.",
+        True,
+        {
+            "outcome": ["admitted", "excluded", "refused"],
+            "reason": [
+                "admitted",
+                "personal_owner_required",
+                "lookback_expired",
+                "not_scheduled",
+                "wrapper_rerun",
+                "cron_not_selected",
+                "wrong_branch",
+                "no_child",
+                "job_not_failed",
+                "failed_before_tests",
+                "no_assertion",
+                "too_many_failures",
+                "already_fixed",
+                "unresolved",
+            ],
+        },
+    ),
     "curie.turn.accepted": _definition(
         "counter", "{turn}", "Turns accepted for processing.", True, _TURN_ATTRIBUTES
     ),

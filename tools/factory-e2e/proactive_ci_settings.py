@@ -155,6 +155,20 @@ def settings_values(target: FixtureTarget) -> Any:
 
     def transform(values: dict[str, Any]) -> dict[str, Any]:
         values = _priority_values(values)
+        values.setdefault("api", {}).setdefault("extraEnv", []).append(
+            {
+                "name": "FACTORY_SCHEDULED_PILOT",
+                "value": json.dumps(
+                    {
+                        "target_ref": target.ref,
+                        "job": target.job,
+                        "test_step": target.test_step,
+                        "dispatch_job": "Dispatch scheduled kind CI",
+                        "verify_job": "Verify scheduled kind CI",
+                    }
+                ),
+            }
+        )
         values["factory"]["bindings"] = [
             {
                 "name": BINDING,

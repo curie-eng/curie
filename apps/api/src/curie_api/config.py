@@ -14,7 +14,7 @@ import json
 import re
 from functools import lru_cache
 from pathlib import Path
-from typing import Annotated, Any, Literal
+from typing import Annotated, Any, Literal, Self
 from urllib.parse import quote, unquote, urlsplit, urlunsplit
 
 from aci_protocol import (
@@ -41,7 +41,16 @@ from curie_internal.driver_declaration import (
 from curie_internal.keyspace import SANDBOX_KEY_PREFIX_DEFAULT, WORKER_KEY_PREFIX_DEFAULT
 from curie_upgrade_pause import authoritative_key
 from plugin_format.connector_render import ConnectorProxy, GrantStore, is_service_account_name
-from pydantic import AliasChoices, Field, SecretStr, field_validator, model_validator
+from pydantic import (
+    AliasChoices,
+    BaseModel,
+    ConfigDict,
+    Field,
+    SecretStr,
+    ValidationError,
+    field_validator,
+    model_validator,
+)
 from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 
 from .e2e_connector import E2EInstall
@@ -63,6 +72,93 @@ _DNS_LABEL = re.compile(r"[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?")
 # The key of the chart Secret that holds the Valkey password, the same key the
 # API, worker and dispatcher read VALKEY_PASSWORD from (#5550).
 GRANT_STORE_SECRET_KEY = "valkeyPassword"
+
+
+class ScheduledPilot(BaseModel):
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    target_ref: str = Field(min_length=1)
+    job: str = Field(min_length=1)
+    test_step: str = Field(min_length=1)
+    dispatch_job: str = Field(min_length=1)
+    verify_job: str = Field(min_length=1)
+
+    @field_validator("target_ref", "job", "test_step", "dispatch_job", "verify_job")
+    @classmethod
+    def _text(cls, value: str) -> str:
+        if not value.strip() or value != value.strip():
+            raise ValueError("must be non-empty text without surrounding whitespace")
+        return value
+
+
+class ScheduledSourceSetting(BaseModel):
+    """One configured scheduled CI source (ADR 0299 decision 2, #6065).
+
+    The wrapper workflow fires on ``cron`` in ``repository`` (its immutable id
+    is ``repository_id``; the path is for display) and dispatches the child
+    workflow on ``target_ref``; a failure of ``test_step`` in ``job`` is the
+    signal. Every field is required and unknown fields are refused.
+    """
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    repository: str = Field(min_length=3)
+    repository_id: int = Field(gt=0)
+    wrapper_workflow_id: int = Field(gt=0)
+    cron: str = Field(min_length=1)
+    target_ref: str = Field(min_length=1)
+    child_workflow_id: int = Field(gt=0)
+    job: str = Field(min_length=1)
+    test_step: str = Field(min_length=1)
+
+    @field_validator("repository")
+    @classmethod
+    def _repository(cls, value: str) -> str:
+        return normalize_repo_full_name(value)
+
+    @field_validator("cron", "target_ref", "job", "test_step")
+    @classmethod
+    def _text(cls, value: str) -> str:
+        if not value.strip() or value != value.strip():
+            raise ValueError("must be non-empty text without surrounding whitespace")
+        return value
+
+
+def parse_scheduled_sources(value: object) -> tuple[ScheduledSourceSetting, ...]:
+    """FACTORY_SCHEDULED_SOURCES: a JSON list of sources; empty turns intake off.
+
+    A malformed value refuses boot. Two sources with the same repository id,
+    wrapper workflow would settle each other's runs (one source decides every run
+    of its wrapper, whatever the cron), so they are refused.
+    """
+
+    if isinstance(value, str):
+        try:
+            value = json.loads(value) if value.strip() else []
+        except ValueError:
+            raise ValueError("FACTORY_SCHEDULED_SOURCES must be a JSON list") from None
+    if isinstance(value, tuple):
+        value = list(value)
+    if not isinstance(value, list):
+        raise ValueError("FACTORY_SCHEDULED_SOURCES must be a JSON list")
+    sources: list[ScheduledSourceSetting] = []
+    for index, entry in enumerate(value):
+        if isinstance(entry, ScheduledSourceSetting):
+            sources.append(entry)
+            continue
+        try:
+            sources.append(ScheduledSourceSetting.model_validate(entry))
+        except ValidationError as exc:
+            fields = sorted({".".join(str(p) for p in error["loc"]) for error in exc.errors()})
+            raise ValueError(
+                f"FACTORY_SCHEDULED_SOURCES[{index}] is invalid: {', '.join(fields) or 'entry'}"
+            ) from None
+    keys = [(s.repository_id, s.wrapper_workflow_id) for s in sources]
+    if len(set(keys)) != len(keys):
+        raise ValueError(
+            "FACTORY_SCHEDULED_SOURCES names one repository and wrapper workflow twice"
+        )
+    return tuple(sources)
 
 
 class Settings(BaseSettings):
@@ -409,6 +505,16 @@ class Settings(BaseSettings):
         validation_alias=AliasChoices("CURIE_REQUESTER_CODING_INSTRUCTIONS_APPLY"),
     )
     factory_base_label_settle_s: int = Field(default=60, ge=0)
+    # Scheduled CI intake (ADR 0299 decision 2, #6065): the configured wrapper
+    # workflows whose scheduled failures admit work without a label. Empty is
+    # off. Each poll pass reads completed wrapper runs created within the
+    # lookback; a run still unsettled when it leaves it is recorded unresolved.
+    factory_scheduled_sources: Annotated[tuple[ScheduledSourceSetting, ...], NoDecode] = Field(
+        default=(),
+        validation_alias=AliasChoices("FACTORY_SCHEDULED_SOURCES", "factory_scheduled_sources"),
+    )
+    factory_scheduled_pilot: ScheduledPilot | None = None
+    factory_scheduled_lookback_s: float = Field(default=172800.0, ge=0, allow_inf_nan=False)
     # A failed label delivery is never redelivered by GitHub (#3081). The work
     # item reconciler lists labeled open issues this often and admits any with
     # no WorkItem once its label is older than the grace, so a delivery still
@@ -1668,6 +1774,26 @@ class Settings(BaseSettings):
             raise ValueError(
                 "CURIE_FORGES factory.cardBaseUrl must be an https:// URL outside ENVIRONMENT=dev"
             )
+        return self
+
+    @field_validator("factory_scheduled_sources", mode="before")
+    @classmethod
+    def _parse_factory_scheduled_sources(cls, value: object) -> object:
+        return parse_scheduled_sources(value)
+
+    @model_validator(mode="after")
+    def _check_scheduled_pilot(self) -> Self:
+        if self.factory_scheduled_sources and self.factory_scheduled_pilot is None:
+            raise ValueError("FACTORY_SCHEDULED_PILOT is required for scheduled sources")
+        pilot = self.factory_scheduled_pilot
+        if pilot is not None:
+            for source in self.factory_scheduled_sources:
+                if (source.target_ref, source.job, source.test_step) != (
+                    pilot.target_ref,
+                    pilot.job,
+                    pilot.test_step,
+                ):
+                    raise ValueError("scheduled source is outside the configured pilot")
         return self
 
     @field_validator("test_installation_drivers", mode="before")

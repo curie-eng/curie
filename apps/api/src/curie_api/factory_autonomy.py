@@ -121,6 +121,14 @@ class ScheduledExclusion:
     reason: ExclusionReason
 
 
+class ScheduledRunPending(Exception):
+    """The wrapper run is not completed yet: decide nothing."""
+
+
+class ScheduledRunUnavailable(Exception):
+    """GitHub could not answer a read the decision needs: try this run again later."""
+
+
 @dataclass(frozen=True)
 class ScheduledAdmission:
     repository: RepositoryRef
