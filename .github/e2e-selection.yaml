@@ -118,6 +118,7 @@ pytest_scopes:
 # selection. A shard should hold at least 1/min_shard_share of the suite.
 pytest_impact:
   everything:
+    - apps/api/alembic/versions
     - uv.lock
     - pyproject.toml
     - conftest.py

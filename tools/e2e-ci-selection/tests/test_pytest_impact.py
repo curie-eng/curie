@@ -817,6 +817,14 @@ def test_everything_triggers_select_everything(
     assert selection.targets == ()
 
 
+def test_new_migration_selects_everything(real_graph: Any, real_config: Any) -> None:
+    path = "apps/api/alembic/versions/9999_new_migration.py"
+    selection = _select(real_graph, real_config, path)
+
+    assert selection.everything
+    assert selection.reason == path
+
+
 def test_no_impact_carve_out_contributes_nothing(real_graph: Any, real_config: Any) -> None:
     selection = _select(
         real_graph, real_config, "tools/e2e-ci-selection/tests/test_pytest_impact.py"
