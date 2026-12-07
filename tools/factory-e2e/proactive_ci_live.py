@@ -12,11 +12,13 @@ import uuid
 from collections.abc import Callable
 from contextlib import closing
 from dataclasses import asdict, replace
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 from urllib.parse import quote
 
 import factory_e2e as fe
+from proactive_ci_admission import GENUINE_TRIGGER, SUBSTITUTED_TRIGGER
 from proactive_ci_budget import BudgetRefusal, reserve_session
 from proactive_ci_observation import FixtureTarget, Unverified, read_object, write_observation
 from proactive_ci_relay_live import Rehearsal, probe_model, relay_source, running_relay
@@ -27,6 +29,11 @@ _GIT_PATH = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+")
 _REGISTRY_OWNER = "curie.dev/candidate-observation"
 _RELAY_POD = "repair-model-relay"
 _RELAY_PORT = 8080
+# The body marker scheduled intake writes on every tracking issue it opens.
+_SCHEDULED_MARKER = "<!-- curie-scheduled-item:"
+ADMISSION_PASSES = 3
+LEG_2_INSTALL = "leg-2-install"
+_ISSUE_PAGES = 10
 
 
 class Candidate(fe.Preflight):
@@ -150,20 +157,27 @@ def _candidate(
     return candidate
 
 
+def _app_token(candidate: Candidate, target: FixtureTarget) -> str:
+    """An installation token of the factory App for the fixture repository only."""
+
+    status, grant = candidate.as_app(
+        "POST",
+        f"/app/installations/{candidate.config.installation_id}/access_tokens",
+        {"repository_ids": [target.repository_id]},
+    )
+    token = grant.get("token") if status == 201 and isinstance(grant, dict) else None
+    if not isinstance(token, str) or not token:
+        raise Unverified("fixture_app_installation_unavailable")
+    return token
+
+
 def _checks(candidate: Candidate, config: dict[str, Any], target: FixtureTarget) -> dict[str, Any]:
     try:
         candidate.check_app()
         _, account = candidate.as_actor("GET", "/user")
         if not isinstance(account, dict) or account.get("id") != config["github"]["engineer_id"]:
             raise Unverified("fixture_engineer_identity_mismatch")
-        status, grant = candidate.as_app(
-            "POST",
-            f"/app/installations/{candidate.config.installation_id}/access_tokens",
-            {"repository_ids": [target.repository_id]},
-        )
-        token = grant.get("token") if status == 201 and isinstance(grant, dict) else None
-        if not token:
-            raise Unverified("fixture_app_installation_unavailable")
+        token = _app_token(candidate, target)
         status, repositories = candidate.github(
             "GET",
             "/installation/repositories",
@@ -267,14 +281,18 @@ def _remove_image(config: dict[str, Any], reference: str) -> dict[str, Any]:
     return {"image_absent": True}
 
 
-def _observe(
+def _run_in_api(
     candidate: Candidate,
-    target: FixtureTarget,
+    program: str,
+    payload: dict[str, Any],
+    *,
+    unavailable: str,
+    timeout: int = 180,
 ) -> tuple[dict[str, Any], list[str]]:
+    """Run one harness program from the candidate commit inside the API pod."""
+
     source = subprocess.check_output(
-        [
-            "git", "show", f"{candidate.candidate}:tools/factory-e2e/proactive_ci_observation.py",
-        ],
+        ["git", "show", f"{candidate.candidate}:tools/factory-e2e/{program}"],
         cwd=ROOT,
         text=True,
         stderr=subprocess.DEVNULL,
@@ -298,19 +316,31 @@ def _observe(
     completed = subprocess.run(
         command,
         text=True,
-        input=json.dumps(asdict(target)),
+        input=json.dumps(payload),
         capture_output=True,
-        timeout=180,
+        timeout=timeout,
     )
     try:
         result = json.loads(completed.stdout)
     except ValueError:
-        raise Unverified("candidate_observation_unavailable") from None
+        raise Unverified(unavailable) from None
     if not isinstance(result, dict) or (completed.returncode == 0) != (
         result.get("status") == "pass"
     ):
-        raise Unverified("candidate_observation_unavailable")
-    return result, command[:-1] + ["<installed observation program>"]
+        raise Unverified(unavailable)
+    return result, command[:-1] + [f"<installed {program}>"]
+
+
+def _observe(
+    candidate: Candidate,
+    target: FixtureTarget,
+) -> tuple[dict[str, Any], list[str]]:
+    return _run_in_api(
+        candidate,
+        "proactive_ci_observation.py",
+        asdict(target),
+        unavailable="candidate_observation_unavailable",
+    )
 
 
 def live_smoke(
@@ -739,6 +769,356 @@ def live_repair(
     return _run_candidate(config, target, sha, evidence, repair)
 
 
+def _scheduled_values(
+    target: FixtureTarget,
+) -> Callable[[dict[str, Any]], dict[str, Any]]:
+    """Release values naming the fixture as the API's one scheduled source."""
+
+    source = {
+        "repository": target.repository,
+        "repository_id": target.repository_id,
+        "wrapper_workflow_id": target.wrapper_workflow_id,
+        "cron": target.cron,
+        "target_ref": target.ref,
+        "child_workflow_id": target.child_workflow_id,
+        "job": target.job,
+        "test_step": target.test_step,
+    }
+
+    from proactive_ci_settings import settings_values
+
+    # The deployment binding the fixture repository, for enrollment to accept it.
+    bound = settings_values(target)
+
+    def values(release: dict[str, Any]) -> dict[str, Any]:
+        release = bound(release)
+        release.setdefault("api", {}).setdefault("extraEnv", []).append(
+            {"name": "FACTORY_SCHEDULED_SOURCES", "value": json.dumps([source])}
+        )
+        # No timer poll pass: only the harness runs the scheduled step, so the
+        # substituted run and a genuine run are each admitted by a known pass.
+        release["factory"]["intake"] = "webhook"
+        return release
+
+    return values
+
+
+def _enroll(candidate: Candidate, target: FixtureTarget) -> dict[str, Any]:
+    """Enroll the fixture's wrapper workflow in the bound agent's autonomy
+    policy, the explicit administrative call scheduled intake waits for, and
+    return the workflow's readback."""
+
+    agent_id = candidate.evidence.get("agent_id")
+    headers = {"X-API-Key": candidate.api_key}
+    status, _ = candidate.api(
+        "POST",
+        f"/agents/{agent_id}/factory-autonomy/workflows",
+        headers=headers,
+        body={
+            "repository": {
+                "kind": "github",
+                "host": "github.com",
+                "project_id": str(target.repository_id),
+                "path": target.repository,
+            },
+            "workflow_id": target.wrapper_workflow_id,
+        },
+    )
+    if status != 201:
+        raise Unverified(f"candidate_enrollment_http_{status}")
+    status, policy = candidate.api("GET", f"/agents/{agent_id}/factory-autonomy", headers=headers)
+    workflows = policy.get("workflows") if status == 200 and isinstance(policy, dict) else None
+    enrolled = [
+        workflow
+        for workflow in workflows or ()
+        if isinstance(workflow, dict) and workflow.get("workflow_id") == target.wrapper_workflow_id
+    ]
+    if len(enrolled) != 1:
+        raise Unverified("candidate_enrollment_unread")
+    return enrolled[0]
+
+
+def harness_comment(
+    target: FixtureTarget, trigger: dict[str, Any], wrapper_run_id: int | None = None
+) -> str:
+    """The note a leg 2 tracking issue gets before the harness closes it.
+    ``wrapper_run_id`` names the run that admitted it, leg 2's by default."""
+
+    basis = trigger.get("trigger")
+    event = trigger.get("original_event")
+    cron = trigger.get("original_cron")
+    facts = f"original event `{event or 'none'}`, original cron `{cron or 'none'}`"
+    if basis == SUBSTITUTED_TRIGGER:
+        how = f'with "{SUBSTITUTED_TRIGGER}" ({facts})'
+        scope = "not a production schedule admission"
+    elif basis == GENUINE_TRIGGER:
+        how = f'from a "{GENUINE_TRIGGER}" ({facts})'
+        scope = "a real schedule event on the fixture"
+    else:
+        how = "with a trigger the harness did not record"
+        scope = "not a production schedule admission"
+    return (
+        "The scheduled CI acceptance harness admitted this issue from fixture wrapper run "
+        f"{wrapper_run_id or target.wrapper_run_id} {how}. It is test evidence on a "
+        f"dedicated fixture, {scope}, and the harness closes it now."
+    )
+
+
+def _genuine_fields(target: FixtureTarget) -> dict[str, Any]:
+    return {"trigger": GENUINE_TRIGGER, "original_event": "schedule", "original_cron": target.cron}
+
+
+def _opened_by_bot_since(issue: dict[str, Any], since: str) -> bool:
+    """Whether a bot (the candidate's App) opened ``issue`` at or after ``since``."""
+
+    user = issue.get("user")
+    created = issue.get("created_at")
+    return (
+        isinstance(user, dict)
+        and user.get("type") == "Bot"
+        and isinstance(created, str)
+        # Both are GitHub's fixed-width UTC form, so they order as strings.
+        and created >= since
+    )
+
+
+def _close_tracking_issues(
+    candidate: Candidate,
+    target: FixtureTarget,
+    since: str,
+    known: list[int],
+    trigger: dict[str, Any],
+    outcome: dict[str, Any],
+    genuine: dict[int, int] | None = None,
+) -> dict[str, Any]:
+    """Label and close every scheduled tracking issue this run opened on the fixture.
+
+    Only issues on the dedicated fixture whose body carries the scheduled item
+    marker are touched: those the candidate reported, and any a bot opened
+    after the leg started (an admission the candidate never reported). Each
+    open one first gets `harness_comment` (``trigger`` is filled once the
+    candidate answers); an issue only the genuine pass reported (``genuine``
+    maps its number to that run) gets the genuine run's note. The comment ids
+    land in ``outcome``.
+    """
+
+    token = _app_token(candidate, target)
+    repo = f"/repos/{target.repository}"
+    numbers: set[int] = set()
+    for page in range(1, _ISSUE_PAGES + 1):
+        status, listing = candidate.github(
+            "GET",
+            f"{repo}/issues?state=open&since={quote(since)}&per_page=100&page={page}",
+            token=token,
+        )
+        if status != 200 or not isinstance(listing, list):
+            raise Unverified("fixture_issue_listing_unavailable")
+        numbers.update(
+            issue["number"]
+            for issue in listing
+            if isinstance(issue, dict)
+            and "pull_request" not in issue
+            and type(issue.get("number")) is int
+            and _SCHEDULED_MARKER in (issue.get("body") or "")
+            and _opened_by_bot_since(issue, since)
+        )
+        if len(listing) < 100:
+            break
+    else:
+        raise Unverified("fixture_issue_listing_too_long")
+    numbers.update(number for number in known if type(number) is int and number > 0)
+    genuine = {
+        number: run
+        for number, run in (genuine or {}).items()
+        if number not in known and type(number) is int and number > 0
+    }
+    numbers.update(genuine)
+    closed: list[int] = []
+    comments = outcome.setdefault("tracking_issue_comments", [])
+    for number in sorted(numbers):
+        status, issue = candidate.github("GET", f"{repo}/issues/{number}", token=token)
+        if status != 200 or not isinstance(issue, dict):
+            raise Unverified("fixture_issue_unreadable")
+        if _SCHEDULED_MARKER not in (issue.get("body") or ""):
+            continue
+        if issue.get("state") != "closed":
+            status, comment = candidate.github(
+                "POST",
+                f"{repo}/issues/{number}/comments",
+                token=token,
+                body={
+                    "body": (
+                        harness_comment(target, _genuine_fields(target), genuine[number])
+                        if number in genuine
+                        else harness_comment(target, trigger)
+                    )
+                },
+            )
+            comment_id = comment.get("id") if isinstance(comment, dict) else None
+            if status != 201 or type(comment_id) is not int:
+                raise Unverified("fixture_issue_comment_failed")
+            comments.append({"issue": number, "comment_id": comment_id})
+            status, _ = candidate.github(
+                "PATCH", f"{repo}/issues/{number}", token=token, body={"state": "closed"}
+            )
+            if status != 200:
+                raise Unverified("fixture_issue_close_failed")
+            status, issue = candidate.github("GET", f"{repo}/issues/{number}", token=token)
+            if status != 200 or not isinstance(issue, dict) or issue.get("state") != "closed":
+                raise Unverified("fixture_issue_close_unverified")
+        closed.append(number)
+    outcome["closed_issues"] = closed
+    return {"closed_issues": closed}
+
+
+def _fixture_branches(candidate: Candidate, target: FixtureTarget) -> set[str]:
+    token = _app_token(candidate, target)
+    names: set[str] = set()
+    for page in range(1, _ISSUE_PAGES + 1):
+        status, listing = candidate.github(
+            "GET", f"/repos/{target.repository}/branches?per_page=100&page={page}", token=token
+        )
+        if status != 200 or not isinstance(listing, list):
+            raise Unverified("fixture_branch_listing_unavailable")
+        names.update(b["name"] for b in listing if isinstance(b, dict) and "name" in b)
+        if len(listing) < 100:
+            return names
+    raise Unverified("fixture_branch_listing_too_long")
+
+
+def _delete_new_branches(
+    candidate: Candidate, target: FixtureTarget, before: set[str], outcome: dict[str, Any]
+) -> dict[str, Any]:
+    """Delete every factory branch (``curie/``) that appeared on the fixture
+    during the leg; other new branches are reported, never touched."""
+
+    token = _app_token(candidate, target)
+    new = sorted(_fixture_branches(candidate, target) - before)
+    deleted = []
+    for name in new:
+        if not name.startswith("curie/"):
+            continue
+        status, _ = candidate.github(
+            "DELETE",
+            f"/repos/{target.repository}/git/refs/heads/{quote(name, safe='/')}",
+            token=token,
+        )
+        if status != 204:
+            raise Unverified("fixture_branch_delete_failed")
+        deleted.append(name)
+    outcome["deleted_branches"] = deleted
+    outcome["new_branches"] = new
+    return {"deleted_branches": deleted, "new_branches": new}
+
+
+def live_substituted_admission(
+    config: dict[str, Any],
+    target: FixtureTarget,
+    sha: str,
+    evidence: Path,
+) -> tuple[dict[str, Any], dict[str, Any] | None]:
+    """Leg 2 live: the candidate's own scheduled intake admits a manual
+    fixture run with its event and cron substituted, judged here.
+
+    Returns the leg report and the pod's raw output (None when it never ran).
+    """
+
+    from proactive_ci_legs import leg_2_report, leg_2_trigger_fields
+
+    # Every write this leg makes lands on the dedicated fixture only.
+    _fixture_owned(config)
+    passes = config.get("admission_passes", ADMISSION_PASSES)
+    if type(passes) is not int or not 1 <= passes <= 20:
+        raise Unverified("admission_passes_invalid")
+    if config.get("genuine_wrapper_run_id") == target.wrapper_run_id:
+        # The genuine pass would read leg 2's own admission row.
+        raise Unverified("genuine_run_is_leg_2_run")
+    outputs: dict[str, Any] = {}
+    trigger: dict[str, Any] = {}
+    issue_outcome: dict[str, Any] = {}
+
+    def work(candidate: Candidate) -> dict[str, Any]:
+        if candidate.config.model_api_key:
+            raise Unverified("candidate_model_key_present")
+        candidate.install(egress_cidrs=(), extra_values=_scheduled_values(target))
+        since = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+        known: list[int] = []
+        genuine_issues: dict[int, int] = {}
+        # Pushed after the namespace step, so it runs before the namespace goes.
+        candidate.teardown.push(
+            "close tracking issues",
+            lambda: _close_tracking_issues(
+                candidate, target, since, known, trigger, issue_outcome, genuine_issues
+            ),
+        )
+        candidate.port_forward()
+        # Scheduled intake reads only the agent's GitHub binding. No execution
+        # starts (an admitted WorkItem waits, and no branch is pushed), so no
+        # bundle is deployed.
+        candidate.bind_agent(github_token=False, bundle=False)
+        enrollment = _enroll(candidate, target)
+        _workers(candidate, 0)
+        branches_before = _fixture_branches(candidate, target)
+        candidate.teardown.push(
+            "delete candidate branches",
+            lambda: _delete_new_branches(candidate, target, branches_before, issue_outcome),
+        )
+        output, command = _run_in_api(
+            candidate,
+            "proactive_ci_admission.py",
+            {**asdict(target), "passes": passes},
+            unavailable="candidate_admission_unavailable",
+            timeout=900,
+        )
+        outputs["output"] = output
+        trigger.update(leg_2_trigger_fields(target, output))
+        for issue in output.get("issues") or ():
+            if isinstance(issue, dict) and type(issue.get("number")) is int:
+                known.append(issue["number"])
+        report = {
+            **leg_2_report(target, output),
+            "enrollment": enrollment,
+            "external_command": command,
+            "actor_role": "factory_app",
+            "scope": "installed_substituted_admission",
+        }
+        genuine = config.get("genuine_wrapper_run_id")
+        if genuine is not None:
+            # A bonus, never a gate: the unpatched production step on a genuine
+            # schedule run of the fixture, reported apart from the substituted leg.
+            bonus, _ = _run_in_api(
+                candidate,
+                "proactive_ci_admission.py",
+                {
+                    **asdict(target),
+                    "wrapper_run_id": genuine,
+                    "passes": passes,
+                    "mode": "production",
+                },
+                unavailable="candidate_admission_unavailable",
+                timeout=900,
+            )
+            for issue in bonus.get("issues") or ():
+                if isinstance(issue, dict) and type(issue.get("number")) is int:
+                    genuine_issues[issue["number"]] = genuine
+            report["genuine_admission"] = bonus
+        return report
+
+    # Its own directory: the settings case installs a candidate too and would
+    # otherwise overwrite this install's evidence and resource journal.
+    install = evidence / LEG_2_INSTALL
+    install.mkdir(parents=True, exist_ok=True)
+    report = _run_candidate(config, target, sha, install, work)
+    report["install_evidence"] = LEG_2_INSTALL
+    output = outputs.get("output")
+    # A failure before the pod answered still reports the trigger fields (as None).
+    report = {**leg_2_trigger_fields(target, output or {}), **report}
+    report["tracking_issue_comments"] = issue_outcome.get("tracking_issue_comments", [])
+    report["closed_issues"] = issue_outcome.get("closed_issues", [])
+    report["deleted_branches"] = issue_outcome.get("deleted_branches", [])
+    return report, output
+
+
 def _admin(method: str, path: str) -> Any:
     cmd = ["gh", "api", "--method", method, path]
     completed = subprocess.run(cmd, capture_output=True, text=True, timeout=30, check=False)
@@ -749,7 +1129,10 @@ def _admin(method: str, path: str) -> Any:
     return json.loads(completed.stdout) if completed.stdout else None
 
 
-def _restore_fixture(config: dict[str, Any]) -> None:
+def _fixture_owned(config: dict[str, Any]) -> tuple[dict[str, Any], str, str]:
+    """The read-only ownership checks: the cleanup manifest names this fixture
+    and records creating it, and the fixture administrator owns it."""
+
     manifest = read_object(Path(config["fixture_cleanup_manifest"]))
     fixture = config["fixture"]
     path = fixture["repository"]
@@ -776,6 +1159,12 @@ def _restore_fixture(config: dict[str, Any]) -> None:
     wrapper = f"{repo}/actions/workflows/{int(fixture['wrapper_workflow_id'])}"
     if (_admin("GET", wrapper) or {}).get("path") != manifest["plan"]["workflow"]:
         raise Unverified("fixture_workflow_ownership_unverified")
+    return manifest, repo, wrapper
+
+
+def _restore_fixture(config: dict[str, Any]) -> None:
+    manifest, repo, wrapper = _fixture_owned(config)
+    fixture = config["fixture"]
     variable = f"{repo}/actions/variables/{quote(manifest['plan']['window_variable'], safe='')}"
     _admin("PUT", wrapper + "/disable")
     if _admin("GET", variable) is not None:
@@ -802,39 +1191,75 @@ def _restore_fixture(config: dict[str, Any]) -> None:
         raise Unverified("fixture_baseline_head_changed")
 
 
-def _clean_candidate(config: dict[str, Any], sha: str, evidence: Path) -> None:
-    candidate = _candidate(config, FixtureTarget(**config["fixture"]), sha, evidence)
-    journal_path = evidence / "candidate-resources.json"
+def _clean_journal(config: dict[str, Any], sha: str, directory: Path) -> None:
+    """Tear down what one candidate install's resource journal records."""
+
+    candidate = _candidate(config, FixtureTarget(**config["fixture"]), sha, directory)
+    journal_path = directory / "candidate-resources.json"
     try:
-        if journal_path.exists():
-            journal = read_object(journal_path)
-            if (
-                journal.get("namespace") != candidate.namespace
-                or journal.get("context") != candidate.config.kube_context
-                or journal.get("registry") != candidate.namespace + "-registry"
-                or journal.get("priority_classes") != _priority_names(config)
-            ):
-                raise Unverified("candidate_cleanup_target_mismatch")
-            candidate.run_id = journal["run_id"]
-            references = journal.get("image_refs", [])
-            for reference in references:
-                if not reference.startswith(f"localhost:{config['install']['registry_port']}/"):
-                    raise Unverified("candidate_image_ownership_unverified")
+        journal = read_object(journal_path)
+        if (
+            journal.get("namespace") != candidate.namespace
+            or journal.get("context") != candidate.config.kube_context
+            or journal.get("registry") != candidate.namespace + "-registry"
+            or journal.get("priority_classes") != _priority_names(config)
+        ):
+            raise Unverified("candidate_cleanup_target_mismatch")
+        candidate.run_id = journal["run_id"]
+        references = journal.get("image_refs", [])
+        for reference in references:
+            if not reference.startswith(f"localhost:{config['install']['registry_port']}/"):
+                raise Unverified("candidate_image_ownership_unverified")
+        candidate.teardown.push(
+            "registry", lambda: _delete_registry(config, journal["registry"], candidate.run_id)
+        )
+        for reference in references:
             candidate.teardown.push(
-                "registry", lambda: _delete_registry(config, journal["registry"], candidate.run_id)
+                "candidate image", lambda ref=reference: _remove_image(config, ref)
             )
-            for reference in references:
-                candidate.teardown.push(
-                    "candidate image", lambda ref=reference: _remove_image(config, ref)
-                )
-            candidate.teardown.push(
-                "priority classes",
-                lambda: _delete_priorities(candidate, journal["priority_classes"]),
-            )
-            if not journal.get("cleanup_verified"):
-                candidate.teardown.push("delete namespaces", candidate.delete_namespaces)
-            if not all(step["ok"] for step in candidate.teardown.run()):
-                raise Unverified("candidate_cluster_cleanup_unverified")
+        candidate.teardown.push(
+            "priority classes",
+            lambda: _delete_priorities(candidate, journal["priority_classes"]),
+        )
+        if not journal.get("cleanup_verified"):
+            candidate.teardown.push("delete namespaces", candidate.delete_namespaces)
+        if not all(step["ok"] for step in candidate.teardown.run()):
+            raise Unverified("candidate_cluster_cleanup_unverified")
+    except (fe.ConfigError, fe.PreflightFailed):
+        raise Unverified("candidate_cleanup_unverified") from None
+    finally:
+        shutil.rmtree(candidate.workdir)
+    journal["cleanup_verified"] = True
+    write_observation(journal_path, journal)
+
+
+def _clean_candidate(config: dict[str, Any], sha: str, evidence: Path) -> None:
+    """Recover every candidate install the evidence directory journals: the
+    root one (settings, smoke) and leg 2's own, then verify the cluster holds
+    none of the owned namespaces or PriorityClasses."""
+
+    directories = [
+        directory
+        for directory in (evidence, evidence / LEG_2_INSTALL)
+        if (directory / "candidate-resources.json").exists()
+    ]
+    # Unfinished installs first: two installs share the registry name, and a
+    # finished install's ownership check refuses the registry another run
+    # still holds until that run's own journal removes it. Every journal is
+    # tried before the first failure is raised.
+    directories.sort(
+        key=lambda d: read_object(d / "candidate-resources.json").get("cleanup_verified") is True
+    )
+    failure: Unverified | None = None
+    for directory in directories:
+        try:
+            _clean_journal(config, sha, directory)
+        except Unverified as error:
+            failure = failure or error
+    if failure is not None:
+        raise failure
+    candidate = _candidate(config, FixtureTarget(**config["fixture"]), sha, evidence)
+    try:
         if _priority_objects(candidate, _priority_names(config)):
             raise Unverified("candidate_priority_classes_remain")
         if not all(
@@ -849,9 +1274,6 @@ def _clean_candidate(config: dict[str, Any], sha: str, evidence: Path) -> None:
         raise Unverified("candidate_cleanup_unverified") from None
     finally:
         shutil.rmtree(candidate.workdir)
-    if journal_path.exists():
-        journal["cleanup_verified"] = True
-        write_observation(journal_path, journal)
 
 
 def clean_fixture(config: dict[str, Any], sha: str, evidence: Path) -> dict[str, Any]:
