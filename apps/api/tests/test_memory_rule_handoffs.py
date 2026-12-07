@@ -175,7 +175,8 @@ def test_the_real_contract_answer_is_the_three_keys_the_runner_reads(
     assert answer.status_code == 200, answer.text
     body = answer.json()
     # The producer's answer is exactly what the runner's parser reads.
-    assert set(body) == {"completion_contract", "execution", "rule_proposal"}
+    assert set(body) == {"completion_contract", "execution", "rule_proposal", "scope_check"}
+    assert parse_contract(body).scope_check is body["scope_check"] is False
     parsed = parse_contract(body)
     assert parsed.kind == "implementation"
     assert parsed.execution is not None
