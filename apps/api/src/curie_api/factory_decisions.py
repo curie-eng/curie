@@ -86,12 +86,14 @@ from .models import (
     FactoryScheduledItem,
     FactoryWorkItemDecision,
     FactoryWorkItemDecisionReceipt,
+    Publication,
     WorkItem,
 )
 
 __all__ = [
     "GITHUB_RETRY_INTERVAL",
     "ApplyOutcome",
+    "AskingRequestClosed",
     "AuthorityUnavailable",
     "ContinuationUnavailable",
     "DecisionClosed",
@@ -353,7 +355,8 @@ class DecisionClosed:
     """The decision can no longer be answered; nothing was written.
 
     ``work_item_cancelled``: its WorkItem was cancelled. ``not_governed``: the
-    governed item settled or its binding no longer serves the repository.
+    governed item settled, its binding no longer serves the repository, or
+    its asking request is gone or has published.
     Surfaces render it as "no longer open".
     """
 
@@ -374,6 +377,10 @@ class ApplyOutcome:
 
 class DecisionNotFound(LookupError):
     """No decision with this id on this work item (or its agent or WorkItem is gone)."""
+
+
+class AskingRequestClosed(Exception):
+    """The asking request is gone or has published, so it may not hold a decision."""
 
 
 class ContinuationUnavailable(Exception):
@@ -876,14 +883,21 @@ async def _lock_work_item(session: AsyncSession, work_item_id: uuid.UUID) -> Wor
     return await lock_work_item(session, work_item_id)
 
 
-async def _lock_request(session: AsyncSession, request_id: uuid.UUID) -> None:
+async def _asking_request_open(session: AsyncSession, request_id: uuid.UUID) -> bool:
     """Lock the asking request row ``FOR UPDATE``, the row publication creation
-    locks before its decision fence. A request id with no row locks nothing:
-    no publication can name it."""
+    locks before its decision fence, and answer whether it may still hold a
+    decision: the row exists and no publication names it. A request that
+    ended on its question stays open; one that published, or is gone, can
+    never be continued by an answer."""
 
     from .workitems.lifecycle import lock_request_by_id
 
-    await lock_request_by_id(session, request_id)
+    if await lock_request_by_id(session, request_id) is None:
+        return False
+    published = await session.scalar(
+        select(exists().where(Publication.execution_request_id == request_id))
+    )
+    return not published
 
 
 async def propose_scope(
@@ -909,7 +923,9 @@ async def propose_scope(
     request row, in that order, before deciding 2 and 3. The request lock
     serializes the stop with publication creation, which locks the same row
     before it checks the decision fence: a publication either sees the
-    decision this stop records or waits until the stop has committed. Never
+    decision this stop records or waits until the stop has committed. A
+    request that is gone, or that a publication already names, raises
+    `AskingRequestClosed` with nothing written. Never
     commits: the caller commits, then does its post-commit work with the
     returned view.
     """
@@ -920,7 +936,8 @@ async def propose_scope(
         raise DecisionNotFound(f"agent {item.factory}")
     if await _lock_work_item(session, item.work_item_id) is None:
         raise DecisionNotFound(f"work item {item.work_item_id}")
-    await _lock_request(session, request_id)
+    if not await _asking_request_open(session, request_id):
+        raise AskingRequestClosed(f"request {request_id}")
     if await _covered(session, item.work_item_id, base_sha, patch, classification):
         return Proceed(reason="allowed_once", effective=effective)
     existing = await _existing_for(session, item.work_item_id, request_id)
@@ -1104,7 +1121,9 @@ async def apply_decision(
     returns rolls back and is answered with nothing written. Then: the
     agent row ``FOR KEY SHARE``, ``governed.recheck`` (False:
     ``DecisionClosed("not_governed")``), the WorkItem lock (cancelled:
-    ``DecisionClosed("work_item_cancelled")``) and the decision row
+    ``DecisionClosed("work_item_cancelled")``), the asking request row (gone,
+    or named by a publication: ``DecisionClosed("not_governed")``; a request
+    that ended on its question stays answerable) and the decision row
     ``FOR UPDATE``. First rule wins:
 
     1. A receipt for (decision, surface, source): its recorded result, no write.
@@ -1165,6 +1184,8 @@ async def _apply(
         raise DecisionNotFound(f"work item {row.work_item_id}")
     if work_item.cancelled_at is not None:
         return ApplyOutcome(result=DecisionClosed(reason="work_item_cancelled"), view=_view(row))
+    if not await _asking_request_open(session, row.asking_request_id):
+        return ApplyOutcome(result=DecisionClosed(reason="not_governed"), view=_view(row))
     row = await _decision_row(session, decision.question_id, lock=True)
     if row is None:
         raise DecisionNotFound(str(decision.question_id))

@@ -764,7 +764,7 @@ async def post_scope(
     except runtime.RuntimeRefused as refused:
         await session.rollback()
         raise _scope_refused(refused.code) from None
-    except decisions_core.DecisionNotFound:
+    except (decisions_core.DecisionNotFound, decisions_core.AskingRequestClosed):
         await session.rollback()
         raise _scope_refused(runtime.INVALID_CONTEXT) from None
     except (SQLAlchemyError, OSError):

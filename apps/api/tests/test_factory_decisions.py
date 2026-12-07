@@ -231,6 +231,93 @@ def _case() -> _Case:
     return case
 
 
+def _other_request(case: _Case) -> uuid.UUID:
+    """Another request of the case's WorkItem, ended (as one that asked would be)."""
+
+    request_id = uuid.uuid4()
+    now = datetime.now(UTC)
+    tr._exec(
+        "WITH taken AS (UPDATE curie.work_items SET next_sequence = next_sequence + 1 "
+        "WHERE id = :item RETURNING next_sequence - 1 AS sequence) "
+        "INSERT INTO curie.execution_requests "
+        "(id, work_item_id, sequence, status, wait_deadline, started_at, "
+        "execution_deadline, terminal_at, terminal_cause, execution_attempts) "
+        "SELECT :id, :item, sequence, 'completed', :wait, :started, :deadline, :ended, "
+        "'completed', 1 FROM taken",
+        {
+            "id": request_id,
+            "item": case.job.work_item_id,
+            "wait": now + timedelta(minutes=5),
+            "started": now - timedelta(minutes=2),
+            "deadline": now + timedelta(hours=2),
+            "ended": now - timedelta(minutes=1),
+        },
+    )
+    return request_id
+
+
+def _end_request(case: _Case) -> None:
+    """The asking request ends on its question, as the runner leaves it."""
+
+    tr._exec(
+        "UPDATE curie.execution_requests SET status = 'completed', "
+        "terminal_at = clock_timestamp(), terminal_cause = 'completed', "
+        "runtime_owner = NULL, runtime_heartbeat_expires_at = NULL, "
+        "version = version + 1 WHERE id = :id",
+        {"id": case.job.request_id},
+    )
+
+
+def _publish(case: _Case, request_id: uuid.UUID) -> uuid.UUID:
+    """A publication of ``request_id``, committed as publication creation leaves it."""
+
+    publication_id, approval_id = uuid.uuid4(), uuid.uuid4()
+    version_id, deployment_id = uuid.uuid4(), uuid.uuid4()
+    conversation = f"decisions-{case.job.work_item_id.hex}"
+    tr._exec(
+        "INSERT INTO curie.agent_versions (id, agent_id, version_label, created_by) "
+        "VALUES (:id, :agent, 'v1', 'fixture')",
+        {"id": version_id, "agent": case.factory},
+    )
+    tr._exec(
+        "INSERT INTO curie.deployments (id, agent_id, version_id, environment, status) "
+        "VALUES (:id, :agent, :version, CAST('dev' AS curie.environment), 'active')",
+        {"id": deployment_id, "agent": case.factory, "version": version_id},
+    )
+    tr._exec(
+        "INSERT INTO curie.approvals "
+        "(id, agent_id, conversation_id, author, summary, reply_kind, reply_channel, "
+        "dedupe_key, status, purpose) VALUES (:id, :agent, :conversation, 'U0REQUEST1', "
+        "'Publish repository changes', 'github', :repo, :dedupe, 'approved', 'publication')",
+        {
+            "id": approval_id,
+            "agent": case.factory,
+            "conversation": conversation,
+            "repo": REPO,
+            "dedupe": f"decisions-{publication_id.hex}",
+        },
+    )
+    tr._exec(
+        "INSERT INTO curie.publications "
+        "(id, approval_id, deployment_id, workspace_conversation_id, execution_request_id, "
+        "revision_number, repo_full_name, status, base_sha, changed_paths, title, body, "
+        "reply_kind, reply_channel, terminal_at) "
+        "VALUES (:id, :approval, :deployment, :conversation, :request, 1, :repo, "
+        "'succeeded', :base, CAST('[\"services/api/handler.py\"]' AS jsonb), "
+        "'Repair', 'Approved platform publication.', 'github', :repo, clock_timestamp())",
+        {
+            "id": publication_id,
+            "approval": approval_id,
+            "deployment": deployment_id,
+            "conversation": conversation,
+            "request": request_id,
+            "repo": REPO,
+            "base": BASE,
+        },
+    )
+    return publication_id
+
+
 def _enroll(case: _Case, factory: uuid.UUID) -> None:
     async def go() -> None:
         async with case.sessions.begin() as session:
@@ -467,7 +554,7 @@ def test_another_request_gets_the_outstanding_decision(
 ) -> None:
     case = _case()
     view = _pending(case, SHARED)
-    assert _pending(case, UNKNOWN, request_id=uuid.uuid4()).id == view.id
+    assert _pending(case, UNKNOWN, request_id=_other_request(case)).id == view.id
     assert [row["id"] for row in _decisions(case)] == [view.id]
 
 
@@ -577,7 +664,7 @@ def test_the_cover_rule_binds_base_paths_category_and_level(
 
     assert case.call(go) == [expected for *_, expected in cases]
     # A scope it does not cover asks again: a new outstanding decision.
-    wider = _propose(case, SHARED, _diff("services/web/app.py"), request_id=uuid.uuid4())
+    wider = _propose(case, SHARED, _diff("services/web/app.py"), request_id=_other_request(case))
     assert isinstance(wider, fd.DecisionPending) and wider.view.id != view.id
 
 
@@ -932,6 +1019,50 @@ def test_a_cancelled_work_item_closes_the_decision_with_no_write(
     assert _snapshot(case) == before
 
 
+def test_a_request_that_published_or_is_gone_never_records_a_decision(
+    factory_db: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    case = _case()
+    _publish(case, case.job.request_id)
+    before = _snapshot(case)
+    with pytest.raises(fd.AskingRequestClosed):
+        _propose(case, SHARED)
+    with pytest.raises(fd.AskingRequestClosed):
+        _propose(case, SHARED, request_id=uuid.uuid4())
+    assert _snapshot(case) == before
+
+
+@pytest.mark.parametrize("closed_by", ["published", "gone"])
+@pytest.mark.parametrize("choice", ["once", "always"])
+def test_an_answer_after_the_asking_request_published_or_vanished_closes_with_no_write(
+    factory_db: None, monkeypatch: pytest.MonkeyPatch, closed_by: str, choice: str
+) -> None:
+    case = _case()
+    view = _pending(case, SHARED)
+    _end_request(case)
+    if closed_by == "published":
+        _publish(case, case.job.request_id)
+    else:
+        tr._exec("DELETE FROM curie.execution_requests WHERE id = :id", {"id": case.job.request_id})
+    before = _snapshot(case)
+    applied = _apply(case, _decision(view, choice))
+    assert applied.result == fd.DecisionClosed(reason="not_governed")
+    assert _snapshot(case) == before
+
+
+def test_a_request_that_ended_on_its_question_stays_answerable(
+    factory_db: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    case = _case()
+    view = _pending(case, SHARED)
+    _end_request(case)
+    decision = _decision(view, "always")
+    applied = _apply(case, decision)
+    assert isinstance(applied.result, AlwaysAllowed), applied.result
+    assert _row(view)["state"] == "always_allowed"
+    assert fd.continuation_request_id(view.id) in [row["id"] for row in _requests(case)]
+
+
 def test_a_recorded_answer_replays_after_its_work_item_closed(
     factory_db: None, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1059,7 +1190,9 @@ def test_resolve_reference_maps_a_displayed_reference_to_its_decision(
     case = _case()
     view = _pending(case, SHARED)
     _apply(case, _decision(view, "once"))
-    second = _pending(case, SHARED, patch=_diff("services/web/app.py"), request_id=uuid.uuid4())
+    second = _pending(
+        case, SHARED, patch=_diff("services/web/app.py"), request_id=_other_request(case)
+    )
 
     async def resolve(work_item_id: uuid.UUID, reference: str) -> uuid.UUID | None:
         async with case.sessions() as session:
@@ -1205,7 +1338,7 @@ def test_cancellation_ends_the_outstanding_decision_and_keeps_resolved_ones(
         "UPDATE curie.work_items SET cancelled_at = NULL WHERE id = :id",
         {"id": case.job.work_item_id},
     )
-    readmitted = _pending(case, SHARED, patch=wider, request_id=uuid.uuid4())
+    readmitted = _pending(case, SHARED, patch=wider, request_id=_other_request(case))
     assert readmitted.id not in {answered.id, open_view.id}
     assert readmitted.question_version == 1
 
