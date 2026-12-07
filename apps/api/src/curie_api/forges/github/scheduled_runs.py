@@ -81,6 +81,7 @@ from curie_api.factory_autonomy import (
     ChildRun,
     ExclusionReason,
     FailingTest,
+    FullNightly,
     ScheduledAdmission,
     ScheduledExclusion,
     ScheduledRunPending,
@@ -116,6 +117,10 @@ _TIMESTAMP = re.compile(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z ")
 _ENV_ENTRY = re.compile(r"  ([A-Z_][A-Z0-9_]*): (.*)")
 _RUN_ID = re.compile(r"[1-9][0-9]{0,19}")
 _SHA = re.compile(r"[0-9a-f]{40}")
+_FAILED_JOB_CONCLUSIONS = frozenset(
+    {"failure", "cancelled", "timed_out", "startup_failure", "action_required", "stale"}
+)
+_JOB_CONCLUSIONS = _FAILED_JOB_CONCLUSIONS | {"success", "skipped", "neutral"}
 
 type ObservationStep = Literal[
     "wrapper_run",
@@ -127,6 +132,7 @@ type ObservationStep = Literal[
     "child_jobs",
     "annotations",
     "already_fixed",
+    "repair_nightly",
 ]
 
 
@@ -476,6 +482,95 @@ class GitHubScheduledRuns:
         self._api = api.rstrip("/")
         self._repo = f"{quote(owner, safe='')}/{quote(name, safe='')}"
         self._base = f"{self._api}/repos/{self._repo}"
+
+    async def dispatch_nightly(
+        self, source: ScheduledSource, branch: str, head_sha: str
+    ) -> int | None:
+        if source.workflow.repository != self._repository or not _SHA.fullmatch(head_sha):
+            return None
+        try:
+            ref = await self._json("repair_nightly", f"/branches/{quote(branch, safe='')}")
+            commit = ref.get("commit")
+            if not isinstance(commit, dict) or commit.get("sha") != head_sha:
+                return None
+            # Admission requires the wrapper's NIGHTLY=true. GitHub can move
+            # the branch between this read and dispatch, so verify the run SHA.
+            response = await self._client.post(
+                f"{self._base}/actions/workflows/{source.child_workflow_id}/dispatches",
+                headers=github_headers(self._token),
+                json={"ref": branch, "inputs": {"nightly": "true"}, "return_run_details": True},
+                follow_redirects=False,
+            )
+            body = response.json() if response.status_code == 200 else None
+        except (_Stop, httpx.HTTPError, ValueError):
+            raise ScheduledRunUnavailable("nightly_dispatch_unconfirmed") from None
+        run_id = _int(body.get("workflow_run_id")) if isinstance(body, dict) else None
+        if run_id is None or run_id <= 0:
+            raise ScheduledRunUnavailable("nightly_dispatch_unconfirmed")
+        return run_id
+
+    async def read_full_nightly(
+        self, source: ScheduledSource, run_id: int, branch: str, head_sha: str
+    ) -> FullNightly | None:
+        if source.workflow.repository != self._repository or not _SHA.fullmatch(head_sha):
+            return None
+        try:
+            run = await self._json("repair_nightly", f"/actions/runs/{run_id}")
+            attempt = _int(run.get("run_attempt"))
+            conclusion = _str(run.get("conclusion"))
+            if (
+                _int(run.get("id")) != run_id
+                or _int(run.get("workflow_id")) != source.child_workflow_id
+                or _repository_id(run) != self._repository_id
+                or run.get("event") != "workflow_dispatch"
+                or run.get("head_sha") != head_sha
+                or run.get("head_branch") != branch
+                or attempt is None
+                or attempt < 1
+                or run.get("status") != "completed"
+                or conclusion not in _JOB_CONCLUSIONS
+            ):
+                return None
+            jobs = await self._attempt_jobs("repair_nightly", run_id, attempt)
+        except _Stop as stop:
+            raise ScheduledRunUnavailable(stop.reason) from None
+        if any(
+            job.get("run_id") != run_id
+            or job.get("run_attempt") != attempt
+            or job.get("head_sha") != head_sha
+            or job.get("status") != "completed"
+            or _str(job.get("conclusion")) not in _JOB_CONCLUSIONS
+            or not _str(job.get("name"))
+            for job in jobs
+        ):
+            return None
+        required = _one_job(jobs, source.job)
+        required_result: Literal["success", "failure", "skipped", "missing"] = "missing"
+        if required is not None:
+            required_conclusion = required.get("conclusion")
+            if required_conclusion == "success" or required_conclusion == "skipped":
+                required_result = required_conclusion
+            else:
+                required_result = "failure"
+        return FullNightly(
+            workflow_id=source.child_workflow_id,
+            run_id=run_id,
+            attempt=attempt,
+            head_sha=head_sha,
+            origin="factory_dispatch",
+            conclusion="success" if conclusion == "success" else "failure",
+            required_job=required_result,
+            failed_jobs=tuple(
+                sorted(
+                    {
+                        job["name"]
+                        for job in jobs
+                        if job["name"] != source.job
+                        and job["conclusion"] in _FAILED_JOB_CONCLUSIONS
+                    }
+                )
+            ),
+        )
 
     async def __call__(
         self, source: ScheduledSource, wrapper_run_id: int
