@@ -255,7 +255,7 @@ def execute(
             from proactive_ci_live import live_repair
 
             return live_repair(config, FixtureTarget(**config["fixture"]), candidate, evidence)
-        if case in ("repair", "false-success"):
+        if mode == "scripted" and case in ("repair", "false-success"):
             from proactive_ci_verification import verification_case
 
             row = verification_case(mode, config, candidate, evidence, case)
