@@ -349,7 +349,28 @@ def stack(clean_db: None, monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> It
             closing = app.state.http_client
             app.state.http_client = original
             asyncio.run(closing.aclose())
+            # The console owners are principals of the default tenant: leave
+            # none behind for a later test on this worker's database.
+            assert _drop_console_owners() == 0
     _RESOLVERS.clear()
+
+
+def _drop_console_owners() -> int:
+    """Delete the console owners `enrollment.seed_owner` created and every row
+    that references them; return how many survived."""
+
+    mark = {"mark": f"{enrollment.pe.MARK}%"}
+    owned = "SELECT id FROM curie.principals WHERE idp_subject LIKE :mark"
+    references = _rows(
+        "SELECT k.conrelid::regclass::text AS tab, a.attname AS col FROM pg_constraint k "
+        "JOIN pg_attribute a ON a.attrelid = k.conrelid AND a.attnum = ANY (k.conkey) "
+        "WHERE k.contype = 'f' AND k.confrelid = 'curie.principals'::regclass"
+    )
+    for reference in references:
+        _sql(f"DELETE FROM {reference['tab']} WHERE {reference['col']} IN ({owned})", mark)
+    _sql("DELETE FROM curie.principals WHERE idp_subject LIKE :mark", mark)
+    (left,) = _rows("SELECT count(*) AS n FROM curie.principals WHERE idp_subject LIKE :mark", mark)
+    return int(left["n"])
 
 
 # --- one stopped run -------------------------------------------------------------------
