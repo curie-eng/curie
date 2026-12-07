@@ -40,8 +40,8 @@ import hashlib
 import logging
 import re
 import uuid
-from collections.abc import Awaitable, Callable, Mapping
-from typing import Any, Final, Literal
+from collections.abc import Awaitable, Callable
+from typing import Final, Literal
 
 import httpx
 from sqlalchemy import select, text
@@ -75,14 +75,11 @@ from .factory_decisions import (
     parse_reply,
 )
 from .forges.errors import ForgeError, NotFound
-from .forges.github.review_polling import trailing_id
-from .forges.github.tracker import GitHubTracker
-from .forges.github.transport import parse_time
-from .forges.ports import MarkedComments, Tracker
+from .forges.ports import DecisionTracker, MarkedComments, RepositoryBound, Tracker
 from .forges.registry import forges_registry
-from .forges.types import Actor, ReplyTarget, RepositoryRef, TrackerIssueRef
+from .forges.types import Actor, ReplyTarget, RepositoryRef, TrackerComment, TrackerIssueRef
 from .github_app import GitHubAppError
-from .github_review_events import FeedbackIgnored, FeedbackUnavailable, label_actor
+from .github_review_events import FeedbackUnavailable
 from .models import FactoryWorkItemDecision, FactoryWorkItemDecisionReceipt, WorkItem
 from .schemas.deployments import WebhookResult
 from .workitems.lifecycle import for_tracker_issue
@@ -146,7 +143,7 @@ _EVIDENCE_ITEMS: Final = 10
 _EVIDENCE_CHARS: Final = 300
 
 type Delivery = Literal["posted", "current", "busy", "deferred", "gone"]
-type TrackerSource = GitHubTracker | Callable[[], Awaitable[GitHubTracker]]
+type TrackerSource = DecisionTracker | Callable[[], Awaitable[DecisionTracker]]
 
 
 def decision_marker(decision_id: uuid.UUID) -> str:
@@ -349,8 +346,8 @@ def _tracker_for(
     settings: Settings,
     client: httpx.AsyncClient,
     work_item: WorkItem,
-    tracker: GitHubTracker | None,
-) -> Tracker:
+    tracker: DecisionTracker | None,
+) -> Tracker | DecisionTracker:
     """The poll pass's own tracker when the issue is on its repository, else the
     WorkItem's tracker under its recorded installation."""
 
@@ -359,7 +356,7 @@ def _tracker_for(
         tracker is not None
         and issue.kind == tracker.kind
         and issue.host == tracker.host
-        and issue.scope_id == str(tracker.repository_id)
+        and issue.scope_id == tracker.repository.project_id
     ):
         return tracker
     return completion_contract.work_item_tracker(settings, client, work_item)
@@ -389,7 +386,7 @@ async def publish_decision(
     client: httpx.AsyncClient,
     decision_id: uuid.UUID,
     *,
-    tracker: GitHubTracker | None = None,
+    tracker: DecisionTracker | None = None,
 ) -> Delivery:
     """Bring the decision's one marked comment up to date; call after commit.
 
@@ -421,7 +418,7 @@ async def publish_decision(
                 return "current"
             target = _tracker_for(settings, client, work_item, tracker)
             # A renamed repository's reused name must not receive the comment.
-            if isinstance(target, GitHubTracker) and not await target.repository_is_bound():
+            if isinstance(target, RepositoryBound) and not await target.repository_is_bound():
                 await session.rollback()
                 logger.info(
                     "factory decision comment deferred decision=%s reason=repository_not_bound",
@@ -462,7 +459,7 @@ async def reconcile_decisions(
     client: httpx.AsyncClient,
     repository: RepositoryRef,
     *,
-    tracker: GitHubTracker | None = None,
+    tracker: DecisionTracker | None = None,
 ) -> None:
     """Deliver every decision comment of ``repository`` still owed: never
     posted, or rendered differently now (refreshed or resolved)."""
@@ -475,7 +472,7 @@ async def reconcile_decisions(
 
 
 async def decision_issue_numbers(
-    sessionmaker: async_sessionmaker[AsyncSession], tracker: GitHubTracker
+    sessionmaker: async_sessionmaker[AsyncSession], tracker: DecisionTracker
 ) -> set[int]:
     """The issues of ``tracker``'s repository whose WorkItem has a decision."""
 
@@ -486,7 +483,7 @@ async def decision_issue_numbers(
             .where(
                 WorkItem.tracker_kind == tracker.kind,
                 WorkItem.tracker_host == tracker.host,
-                WorkItem.tracker_scope_id == str(tracker.repository_id),
+                WorkItem.tracker_scope_id == tracker.repository.project_id,
             )
             .distinct()
         )
@@ -538,43 +535,33 @@ async def _acknowledge(
 
 
 def _read_back_refusal(
-    current: Mapping[str, Any],
+    current: TrackerComment,
     *,
     comment_id: int,
     issue_number: int,
     claimed_body: str,
     claimed_author_id: int | None,
     parsed: ParsedReply,
-    app_id: str,
 ) -> str | Actor:
-    """The actor GitHub says wrote the reply now, or the refusal code."""
+    """The actor the tracker says wrote the reply now, or the refusal code."""
 
-    if current.get("id") != comment_id or trailing_id(current.get("issue_url")) != issue_number:
+    if current.id != comment_id or current.issue.issue_id != str(issue_number):
         return TARGET_MISMATCH
-    created = parse_time(current.get("created_at"))
-    updated = parse_time(current.get("updated_at"))
-    body = current.get("body")
+    created, updated = current.created_at, current.updated_at
     if (
         created is None
         or (updated is not None and updated > created)
-        or body != claimed_body
-        or not isinstance(body, str)
-        or parse_reply(body) != parsed
+        or current.body != claimed_body
+        or parse_reply(current.body) != parsed
     ):
         return COMMENT_CHANGED
-    user = current.get("user")
-    if not isinstance(user, dict) or user.get("type") != "User":
+    if current.actor_refusal in {"actor_bot", "actor_own_app"}:
         return FROM_BOT
-    try:
-        author_id, login = label_actor(
-            {"actor": user, "performed_via_github_app": current.get("performed_via_github_app")},
-            app_id=app_id,
-        )
-    except FeedbackIgnored as exc:
-        return FROM_BOT if exc.code in {"actor_bot", "actor_own_app"} else NOT_ELIGIBLE
-    if claimed_author_id is not None and claimed_author_id != author_id:
+    if current.actor is None or current.actor_refusal is not None:
+        return NOT_ELIGIBLE
+    if claimed_author_id is not None and str(claimed_author_id) != current.actor.id:
         return COMMENT_CHANGED
-    return Actor(id=str(author_id), login=login)
+    return current.actor
 
 
 async def admit_decision_reply(
@@ -626,9 +613,9 @@ async def admit_decision_reply(
             return WebhookResult(status="factory_duplicate")
         item = await governed.lookup(session, work_item.id)
 
-    github = tracker if isinstance(tracker, GitHubTracker) else await tracker()
+    github = await tracker() if callable(tracker) else tracker
     try:
-        read = await github.issue_comment(comment_id)
+        read = await github.read_comment(comment_id)
     except NotFound:
         return _refuse(COMMENT_UNAVAILABLE, comment_id)
     except ForgeError:
@@ -640,7 +627,6 @@ async def admit_decision_reply(
         claimed_body=claimed_body,
         claimed_author_id=claimed_author_id,
         parsed=parsed,
-        app_id=github.app_id,
     )
     if not isinstance(checked, Actor):
         return _refuse(checked, comment_id)
@@ -690,7 +676,7 @@ async def _settled(
     sessionmaker: async_sessionmaker[AsyncSession],
     settings: Settings,
     client: httpx.AsyncClient,
-    github: GitHubTracker,
+    github: DecisionTracker,
     outcome: ApplyOutcome,
     issue: TrackerIssueRef,
     comment_id: int,

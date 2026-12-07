@@ -359,8 +359,12 @@ class GitHubTracker:
                 app_id=self.app_id,
             )
             actor = Actor(str(actor_id), login)
-        except FeedbackIgnored:
-            actor = None
+            refusal = None
+        except FeedbackIgnored as exc:
+            actor, refusal = None, exc.code
+        user = value.get("user")
+        if not isinstance(user, dict) or user.get("type") != "User":
+            refusal = "actor_bot"
         return TrackerComment(
             comment_id,
             self.issue(number),
@@ -368,6 +372,8 @@ class GitHubTracker:
             actor,
             value.get("performed_via_github_app") is not None,
             parse_time(value.get("updated_at")),
+            created_at=parse_time(value.get("created_at")),
+            actor_refusal=refusal,
         )
 
     async def read_comment(self, comment_id: int) -> TrackerComment:

@@ -10,7 +10,7 @@ from __future__ import annotations
 
 from collections.abc import Collection, Mapping, Sequence
 from datetime import datetime
-from typing import Protocol
+from typing import Protocol, runtime_checkable
 
 from curie_api.forges.capabilities import Operation, Support
 from curie_api.forges.types import (
@@ -103,6 +103,36 @@ class TrackerFacts(Protocol):
     async def facts_writer(self, comment: TrackerComment) -> Actor | None:
         """A current writer, or None; an unreadable permission raises Unavailable."""
         ...
+
+
+@runtime_checkable
+class RepositoryBound(Protocol):
+    """Optional tracker capability: whether the repository the tracker was
+    built for still answers to its bound immutable id, so a renamed
+    repository's reused name never receives or answers for it."""
+
+    async def repository_is_bound(self) -> bool: ...
+
+
+class DecisionTracker(Protocol):
+    """What factory work-item decisions need of an issue tracker (ADR 0299):
+    its marked comments, a fresh read of one reply and the bound check."""
+
+    @property
+    def kind(self) -> str: ...
+
+    @property
+    def host(self) -> str: ...
+
+    @property
+    def repository(self) -> RepositoryRef: ...
+
+    @property
+    def marked_comments(self) -> MarkedComments: ...
+
+    async def read_comment(self, comment_id: int) -> TrackerComment: ...
+
+    async def repository_is_bound(self) -> bool: ...
 
 
 class Tracker(Protocol):

@@ -72,7 +72,7 @@ from .factory_autonomy_store import compare_and_set_in
 from .factory_scope import UnparseablePatch, admits, changed_paths
 from .forges.authority import may_start_with
 from .forges.errors import ForgeError
-from .forges.github.tracker import GitHubTracker
+from .forges.ports import RepositoryBound
 from .forges.registry import ForgeRegistry, forges_registry
 from .forges.surfaces import SURFACE_KIND
 from .forges.trackers import binding_for_scope, issue_link, reply_route, tracker_for_work_item
@@ -761,7 +761,7 @@ async def decision_authority(
             registry, client, item.issue, item.repository, item.installation_id
         )
         # A renamed repository's reused name must not answer for the bound one.
-        if isinstance(tracker, GitHubTracker) and not await tracker.repository_is_bound():
+        if isinstance(tracker, RepositoryBound) and not await tracker.repository_is_bound():
             return False
         return await may_start_with(binding.start_authority, item.issue, actor, tracker=tracker)
     except (ForgeError, GitHubAppError, httpx.HTTPError) as exc:

@@ -32,6 +32,7 @@ from curie_api.forges.types import PullRequest, PullRequestRef, RepositoryRef, T
 from curie_api.github_app import GitHubAuth, GitHubCredentials, credentials_for_auth
 
 if TYPE_CHECKING:
+    from curie_api.factory_scope import BaseFilesAt
     from curie_api.forges.github.scheduled_runs import GitHubScheduledRuns
     from curie_api.forges.github.tracker import GitHubTracker
 
@@ -276,3 +277,30 @@ async def resolve_stored(code_host: CodeHost, repository: RepositoryRef) -> Repo
     if not stored.startswith(PATH_ID_PREFIX) and resolved.project_id != stored:
         raise NotFound("repository_mismatch")
     return resolved
+
+
+def governed_base_files(
+    settings: Settings,
+    client: httpx.AsyncClient,
+    repository: RepositoryRef,
+    installation_id: int | None,
+    *,
+    timeout_s: float,
+) -> BaseFilesAt:
+    """A governed repair's base reader (ADR 0299): the repository's contents
+    at a commit, with a token minted only for the recorded installation.
+
+    Only a GitHub repository with a recorded installation can be read; any
+    other is `Unavailable`.
+    """
+
+    from curie_api.forges.github.base_files import github_base_files_at
+
+    if repository.kind != "github" or installation_id is None:
+        raise Unavailable("base_files")
+    connection = forges_registry(settings).code_host_for(repository.kind, repository.host)
+
+    async def token(target: RepositoryRef) -> str:
+        return await connection.installation_token(target, installation_id, timeout_s=timeout_s)
+
+    return github_base_files_at(client, api_url=connection.config.api_url, installation_token=token)

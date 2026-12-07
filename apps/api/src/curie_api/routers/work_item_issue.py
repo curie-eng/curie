@@ -62,11 +62,10 @@ from ..deps import SessionDep
 from ..factory_autonomy import AutonomyLevel, ScopeClassification
 from ..factory_scope import BaseFilesAt, BoundaryClassifier, combine
 from ..forges.errors import ForgeError
-from ..forges.errors import Unavailable as ForgeUnavailable
-from ..forges.github.base_files import github_base_files_at
+from ..forges.hosts import governed_base_files
 from ..forges.registry import forges_registry
 from ..forges.trackers import display_reference, issue_link
-from ..forges.types import RepositoryRef, TrackerIssueRef
+from ..forges.types import TrackerIssueRef
 from ..github_app import GitHubAppError
 from ..issue_read import (
     CAPABILITY_TTL_SECONDS,
@@ -629,18 +628,13 @@ def scope_base_files(
     a recorded installation cannot be read and is unavailable.
     """
 
-    repository = item.repository
-    installation_id = item.installation_id
-    if repository.kind != "github" or installation_id is None:
-        raise ForgeUnavailable("base_files")
-    connection = forges_registry(settings).code_host_for(repository.kind, repository.host)
-
-    async def token(target: RepositoryRef) -> str:
-        return await connection.installation_token(
-            target, installation_id, timeout_s=_SCOPE_CLASSIFY_TIMEOUT_S
-        )
-
-    return github_base_files_at(client, api_url=connection.config.api_url, installation_token=token)
+    return governed_base_files(
+        settings,
+        client,
+        item.repository,
+        item.installation_id,
+        timeout_s=_SCOPE_CLASSIFY_TIMEOUT_S,
+    )
 
 
 def _scope_answer(result: decisions_core.Proceed | decisions_core.DecisionPending) -> ScopeOut:

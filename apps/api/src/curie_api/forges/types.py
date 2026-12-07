@@ -114,6 +114,11 @@ class TrackerComment:
     actor: Actor | None
     via_app: bool
     updated_at: datetime | None
+    # When the tracker says the comment was written, and, when it names no
+    # eligible person, the tracker's reason (``actor_bot``, ``actor_own_app``
+    # or ``actor_unverifiable``); trackers that cannot say leave them None.
+    created_at: datetime | None = None
+    actor_refusal: str | None = None
 
 
 class PullRequestState(enum.StrEnum):
