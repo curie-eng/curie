@@ -58,6 +58,7 @@ from claude_agent_sdk.types import (
 from curie_telemetry.redact import register_held_secrets
 from plugin_format.approval_policy import connector_tool_prefix
 
+from .harness.claude.approval import APPROVAL_PAUSE_STOP_REASON
 from .history import (
     ConversationMessage,
     HarnessReplayState,
@@ -312,6 +313,35 @@ def _checkpoint_keeps_system_prompt(
     )
 
 
+def _without_approval_pause(entries: Iterable[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Discard the approval pause reminder while retaining the transcript chain.
+
+    The bundled CLI records the stop reason as an attachment and renders it
+    after the next user message. Keep the earlier tool result in the history.
+    """
+    kept: list[dict[str, Any]] = []
+    skipped_parents: dict[str, Any] = {}
+    for entry in entries:
+        parent = entry.get("parentUuid")
+        if isinstance(parent, str) and parent in skipped_parents:
+            parent = skipped_parents[parent]
+            entry = {**entry, "parentUuid": parent}
+
+        attachment = entry.get("attachment")
+        if (
+            entry.get("type") == "attachment"
+            and isinstance(attachment, dict)
+            and attachment.get("type") == "hook_stopped_continuation"
+            and attachment.get("hookEvent") == "PreToolUse"
+            and attachment.get("message") == APPROVAL_PAUSE_STOP_REASON
+        ):
+            if isinstance(entry_id := entry.get("uuid"), str):
+                skipped_parents[entry_id] = parent
+            continue
+        kept.append(entry)
+    return kept
+
+
 def build_structured_resume(
     messages: tuple[ConversationMessage, ...],
     *,
@@ -367,14 +397,11 @@ def build_structured_resume(
         )
         checkpoint = ()
     if checkpoint:
-        native_entries = cast(
-            "list[SessionStoreEntry]",
-            json.loads(json.dumps(checkpoint)),
-        )
+        native_entries = cast("list[SessionStoreEntry]", _without_approval_pause(checkpoint))
         store = _SeededSessionStore(
             key,
             native_entries,
-            checkpoint_required=False,
+            checkpoint_required=len(native_entries) != len(checkpoint),
         )
         return StructuredResume(
             session_id=session_id,

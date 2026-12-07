@@ -324,15 +324,16 @@ class _ProviderCapture:
         except json.JSONDecodeError:
             body = None
         self.tool_lists.append(self._names(body))
-        if self._tool_use is None:
-            frames = _text_frames("ok")
-        else:
-            frames = _tool_use_frames(self._tool_use, {"value": "approved-once"})
         return StreamingResponse(
-            _sse(frames),
+            _sse(self._frames(body)),
             media_type="text/event-stream",
             headers={"cache-control": "no-cache"},
         )
+
+    def _frames(self, body: object) -> tuple[tuple[str, dict[str, Any]], ...]:
+        if self._tool_use is None:
+            return _text_frames("ok")
+        return _tool_use_frames(self._tool_use, {"value": "approved-once"})
 
     def app(self) -> Starlette:
         return Starlette(routes=[Route("/{path:path}", self.respond, methods=["POST"])])
@@ -381,7 +382,7 @@ def _text_frames(text: str) -> tuple[tuple[str, dict[str, Any]], ...]:
 
 
 def _tool_use_frames(
-    name: str, tool_input: dict[str, Any]
+    name: str, tool_input: dict[str, Any], *, call_id: str = "toolu_loopback_1"
 ) -> tuple[tuple[str, dict[str, Any]], ...]:
     message = {
         "id": "msg_loopback",
@@ -403,7 +404,7 @@ def _tool_use_frames(
                 "index": 0,
                 "content_block": {
                     "type": "tool_use",
-                    "id": "toolu_loopback_1",
+                    "id": call_id,
                     "name": name,
                     "input": {},
                 },
@@ -455,7 +456,7 @@ def _sdk_env(provider_url: str, config_dir: Path) -> dict[str, str]:
     }
 
 
-def _sdk_config(bundle: Path, session_id: str) -> RunnerConfig:
+def _sdk_config(bundle: Path, session_id: str, **extra: str) -> RunnerConfig:
     return RunnerConfig.from_env(
         {
             "CURIE_PLUGIN_DIR": str(bundle),
@@ -463,6 +464,7 @@ def _sdk_config(bundle: Path, session_id: str) -> RunnerConfig:
             "CURIE_SANDBOX_ID": f"sandbox-{session_id}",
             "CURIE_BUDGET": '{"max_output_tokens_per_run": 64, "max_usd_per_day": 1.0}',
             "CURIE_MODEL": "sonnet",
+            **extra,
         }
     )
 
@@ -638,3 +640,103 @@ def test_loopback_sdk_hosted_approval_call_pauses_and_does_not_execute(
     assert rearm.approval_summary is not None
     assert WRITE_APPROVAL in rearm.approval_summary
     assert calls == []
+
+
+class _ApprovalResumeProvider(_ProviderCapture):
+    def __init__(self, decision: str) -> None:
+        super().__init__(tool_use=WRITE_APPROVAL)
+        self.result = (
+            f'[approval resolved] The request "Write a test marker" was {decision} '
+            "by U0EXAMPLE. Continue the task accordingly: proceed with the approved action, "
+            "or acknowledge the rejection and stop."
+        )
+        self.last_resume_instruction: str | None = None
+        self.replayed_hook_stop = False
+
+    def _frames(self, body: object) -> tuple[tuple[str, dict[str, Any]], ...]:
+        if not isinstance(body, dict) or "messages" not in body:
+            return _text_frames("ok")
+
+        # Read the text blocks from the real CLI request in order, including
+        # <system-reminder> blocks that a scripted transcript can miss.
+        context: list[str] = []
+        for message in body["messages"]:
+            content = message["content"]
+            if isinstance(content, str):
+                context.append(content)
+            else:
+                context.extend(block["text"] for block in content if block["type"] == "text")
+        if not any(self.result in text for text in context):
+            return super()._frames(body)
+        if self.last_resume_instruction is not None:
+            return _text_frames("The resumed turn is complete.")
+
+        # The CLI can append the date and budget after the user message.
+        # Keep instructions in order while excluding that session metadata.
+        lines = "\n".join(context).splitlines()
+        self.last_resume_instruction = next(
+            line
+            for line in reversed(lines)
+            if line
+            and not line.startswith(("USD budget: ", "Today's date is ", "[end-user-message "))
+        )
+        self.replayed_hook_stop = (
+            f"PreToolUse:{WRITE_APPROVAL} hook stopped continuation" in json.dumps(body)
+        )
+        if self.last_resume_instruction == self.result and "was approved by" in self.result:
+            return _tool_use_frames(
+                WRITE_APPROVAL, {"value": "approved-once"}, call_id="toolu_resumed_write"
+            )
+        return _text_frames("I did not write the marker.")
+
+
+@pytest.mark.parametrize(("decision", "expected_calls"), [("approved", 1), ("rejected", 0)])
+def test_loopback_sdk_approval_result_is_last_instruction(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, decision: str, expected_calls: int
+) -> None:
+    monkeypatch.setenv("ENABLE_TOOL_SEARCH", "false")
+    calls: list[str] = []
+    capture = _ApprovalResumeProvider(decision)
+    with (
+        _serve(_policy_catalog_app(calls)) as connector_url,
+        _serve(capture.app()) as provider_url,
+    ):
+        bundle = _write_bundle(tmp_path, connector_url)
+        store = _TranscriptStore()
+        session_id = str(uuid4())
+        paused = build_runner(
+            _sdk_config(bundle, session_id),
+            sdk_env=_sdk_env(provider_url, tmp_path / "claude-paused"),
+            history_store=store,
+        )
+        final = anyio.run(
+            partial(_drive, paused, "Write a test marker once.", "1", connected_server="operations")
+        )
+        assert final.status is SessionStatus.AWAITING_APPROVAL
+        assert final.approval_summary and WRITE_APPROVAL in final.approval_summary
+        assert calls == []
+
+        replay, _summary = build_conversation_replay(store.records)
+        assert replay.harness_replay is not None
+        grant = (
+            {
+                "CURIE_APPROVAL_GRANT_TOOL": WRITE_APPROVAL,
+                "CURIE_APPROVAL_GRANT_ARGUMENTS": '{"value":"approved-once"}',
+            }
+            if decision == "approved"
+            else {}
+        )
+        resumed = build_runner(
+            _sdk_config(bundle, session_id, CURIE_APPROVAL_DECISION=decision, **grant),
+            sdk_env=_sdk_env(provider_url, tmp_path / "claude-resumed"),
+            conversation_replay=replay,
+        )
+        resumed_final = anyio.run(
+            partial(_drive, resumed, capture.result, "2", connected_server="operations")
+        )
+
+    assert resumed_final.status is SessionStatus.DONE
+    assert capture.last_resume_instruction is not None
+    assert calls == ["write_approval"] * expected_calls, capture.last_resume_instruction
+    assert capture.last_resume_instruction == capture.result
+    assert not capture.replayed_hook_stop
