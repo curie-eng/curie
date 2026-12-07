@@ -32,6 +32,7 @@ import personal_enrollment_support as enrollment
 from curie_api import factory_decisions as fd
 from curie_api import workitem_dispatch
 from curie_api.config import get_settings
+from curie_api.crud.channels import _pair_lock_keys
 from curie_api.factory_autonomy import (
     AllowedOnce,
     AlwaysAllowed,
@@ -65,7 +66,7 @@ from curie_internal.factory_scope import BoundaryCatalog, load_catalog
 from forge_fakes.github import REPO, REPO_ID, factory_env, github_repository_binding
 from forge_fakes.github_comments import _rows
 from sqlalchemy import text
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy.exc import DBAPIError, IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
 ADMIN = Actor(id="platform-key", login="platform key")
@@ -1559,24 +1560,182 @@ def test_parse_reply_accepts_exactly_the_reply_grammar(text: str, expected: Any)
         assert parsed.version == int(expected[1].split("v")[1])
 
 
-def test_the_production_port_governs_nothing() -> None:
+def _admit_scheduled(case: _Case) -> uuid.UUID:
+    """The case's WorkItem as scheduled intake leaves it admitted: the factory's
+    sole GitHub binding on the repository and an unsettled scheduled item
+    naming that binding, the WorkItem and its issue. Returns the binding id."""
+
+    binding_id = uuid.uuid4()
+    tr._exec(
+        "INSERT INTO curie.agent_channels (id, agent_id, kind, address) "
+        "VALUES (:id, :agent, 'github', :repo)",
+        {"id": binding_id, "agent": case.factory, "repo": REPO},
+    )
+    tr._exec(
+        "INSERT INTO curie.factory_scheduled_items "
+        "(id, code_host_kind, code_host_host, repository_project_id, repository_path, "
+        "work_item_key, generation, agent_id, binding_id, request_id, policy_level, "
+        "policy_version, policy_source, wrapper_workflow_id, wrapper_run_id, "
+        "wrapper_attempt, cron, target_ref, child_workflow_id, child_run_id, "
+        "child_attempt, job, assertion, head_sha, failed_at, failed_head_sha, "
+        "issue_number, work_item_id) "
+        "VALUES (:id, 'github', 'github.com', :scope, :repo, 'nightly/test::shared', 1, "
+        ":agent, :binding, :request, 2, 1, 'default', :workflow, 9100, 1, '0 3 * * *', "
+        "'main', 77, 9101, 1, 'test', 'shared contract holds', :base, now(), :base, "
+        ":issue, :item)",
+        {
+            "id": uuid.uuid4(),
+            "scope": str(REPO_ID),
+            "repo": REPO,
+            "agent": case.factory,
+            "binding": binding_id,
+            "request": case.job.request_id,
+            "workflow": WORKFLOW_ID,
+            "base": BASE,
+            "issue": ISSUE,
+            "item": case.job.work_item_id,
+        },
+    )
+    return binding_id
+
+
+def _port_answers(case: _Case) -> tuple[fd.GovernedItem | None, bool]:
     port = fd.governed_work_items(get_settings())
 
-    async def go() -> tuple[Any, bool]:
-        item = fd.GovernedItem(
-            work_item_id=uuid.uuid4(),
-            factory=uuid.uuid4(),
-            workflow=BoundWorkflow(
-                repository=RepositoryRef(
-                    kind="github", host="github.com", project_id="1", path="o/r"
-                ),
-                workflow_id=1,
-            ),
-            base_sha=BASE,
-            issue=TrackerIssueRef(kind="github", host="github.com", scope_id="1", issue_id="1"),
-            repository=RepositoryRef(kind="github", host="github.com", project_id="1", path="o/r"),
-            installation_id=None,
-        )
-        return await port.lookup(None, item.work_item_id), await port.recheck(None, item)  # type: ignore[arg-type]
+    async def go() -> tuple[fd.GovernedItem | None, bool]:
+        async with case.sessions.begin() as session:
+            found = await port.lookup(session, case.job.work_item_id)
+            return found, await port.recheck(session, case.item)
 
-    assert asyncio.run(go()) == (None, False)
+    return case.call(go)  # type: ignore[no-any-return]
+
+
+@pytest.mark.parametrize(
+    "settle",
+    [
+        "UPDATE curie.factory_scheduled_items SET terminal_reason = 'already_fixed', "
+        "terminal_at = now(), settled_at = now()",
+        "UPDATE curie.factory_scheduled_items SET fixed_at = now()",
+        "UPDATE curie.factory_scheduled_items SET settled_at = now()",
+        "INSERT INTO curie.agent_channels (id, agent_id, kind, address, trigger_label) "
+        "VALUES (gen_random_uuid(), :other, 'github', :repo, 'other-factory')",
+        "DELETE FROM curie.agent_channels WHERE kind = 'github'",
+    ],
+    ids=["terminal", "fixed", "settled", "second_binding", "binding_removed"],
+)
+def test_the_production_port_governs_an_unsettled_scheduled_item_only(
+    factory_db: None, settle: str
+) -> None:
+    """@spec FACTORY-DECISION-GOVERNED: the production port reads scheduled
+    intake's admitted item; a WorkItem it did not admit, a settled item and an
+    item whose binding no longer solely serves it are not governed."""
+
+    case = _case()
+    assert _port_answers(case) == (None, False)
+    _admit_scheduled(case)
+    found, rechecked = _port_answers(case)
+    assert found == case.item
+    assert (found.issue, found.installation_id, found.base_sha) == (
+        case.item.issue,
+        INSTALLATION,
+        BASE,
+    )
+    assert rechecked is True
+
+    tr._exec(settle, {"other": _second_factory(case), "repo": REPO})
+    found, rechecked = _port_answers(case)
+    assert rechecked is False
+    if "agent_channels" not in settle:
+        assert found is None
+
+
+def test_the_production_recheck_holds_the_item_and_binding_pair_to_the_save(
+    factory_db: None,
+) -> None:
+    """@spec FACTORY-DECISION-GOVERNED: between the recheck and the commit no
+    settlement of the scheduled item and no binding write on the repository can
+    land: both wait for the save."""
+
+    case = _case()
+    _admit_scheduled(case)
+    port = fd.governed_work_items(get_settings())
+    classid, objid = _pair_lock_keys("github", REPO)
+
+    async def go() -> tuple[bool, list[str], bool]:
+        async with case.sessions.begin() as holder:
+            assert await port.recheck(holder, case.item) is True
+            refused: list[str] = []
+            async with case.sessions.begin() as other:
+                await other.execute(text("SET LOCAL lock_timeout = '100ms'"))
+                try:
+                    async with other.begin_nested():
+                        await other.execute(
+                            text("UPDATE curie.factory_scheduled_items SET settled_at = now()")
+                        )
+                except DBAPIError as exc:
+                    refused.append(str(getattr(exc.orig, "sqlstate", "")))
+                pair = await other.scalar(
+                    text("SELECT pg_try_advisory_xact_lock(:c, :o)"),
+                    {"c": classid, "o": objid},
+                )
+        async with case.sessions.begin() as after:
+            await after.execute(text("UPDATE curie.factory_scheduled_items SET settled_at = now()"))
+            free = await after.scalar(
+                text("SELECT pg_try_advisory_xact_lock(:c, :o)"), {"c": classid, "o": objid}
+            )
+        return bool(pair), refused, bool(free)
+
+    pair, refused, free = case.call(go)
+    assert refused == ["55P03"], refused  # lock_not_available
+    assert pair is False
+    assert free is True
+
+
+def test_an_answer_racing_a_settlement_closes_not_governed_and_writes_nothing(
+    factory_db: None,
+) -> None:
+    """@spec FACTORY-DECISION-GOVERNED: an always-allow answer that reaches the
+    save while scheduled intake settles the item waits on the item row, then
+    reads it settled: no policy write, no continuation, the decision stays
+    outstanding."""
+
+    case = _case()
+    _admit_scheduled(case)
+    port = fd.governed_work_items(get_settings())
+    view = _pending(case)
+    before = _snapshot(case)
+
+    async def go() -> Any:
+        async with case.sessions.begin() as settling:
+            await settling.execute(
+                text(
+                    "SELECT 1 FROM curie.factory_scheduled_items "
+                    "WHERE work_item_id = :item FOR UPDATE"
+                ),
+                {"item": case.job.work_item_id},
+            )
+            await settling.execute(
+                text("UPDATE curie.factory_scheduled_items SET fixed_at = now()")
+            )
+            answer = asyncio.create_task(
+                fd.apply_decision(case.sessions, _decision(view, "always"), governed=port)
+            )
+            deadline = time.monotonic() + 30.0
+            while True:
+                async with case.sessions() as probe:
+                    waiting = await probe.scalar(
+                        text(
+                            "SELECT count(*) FROM pg_stat_activity WHERE datname = "
+                            "current_database() AND wait_event_type = 'Lock'"
+                        )
+                    )
+                if waiting or answer.done() or time.monotonic() > deadline:
+                    break
+                await asyncio.sleep(0)
+            assert not answer.done(), "the answer did not wait on the settling item row"
+        return await answer
+
+    applied = case.call(go)
+    assert applied.result == fd.DecisionClosed(reason="not_governed")
+    assert _snapshot(case) == before
+    assert _decisions(case)[0]["state"] == fd.OUTSTANDING

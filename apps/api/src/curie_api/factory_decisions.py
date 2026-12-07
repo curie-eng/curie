@@ -27,9 +27,10 @@ deterministic continuation request id, the receipt per (decision, surface,
 source) and the decision row lock. A replayed answer returns its recorded
 result and writes nothing.
 
-The governed item comes through the `GovernedWorkItems` port. Production has
-no admitted source yet, so `governed_work_items` answers "not governed" for
-every work item and the policy is never consulted.
+The governed item comes through the `GovernedWorkItems` port. In production
+that is `ScheduledGovernedWorkItems`: only a WorkItem a scheduled source
+admitted, while its scheduled item is unsettled and its binding still serves
+it, consults the policy; every other WorkItem is not governed.
 """
 
 from __future__ import annotations
@@ -73,13 +74,16 @@ from .forges.authority import may_start_with
 from .forges.errors import ForgeError
 from .forges.github.tracker import GitHubTracker
 from .forges.registry import ForgeRegistry, forges_registry
+from .forges.surfaces import SURFACE_KIND
 from .forges.trackers import binding_for_scope, issue_link, reply_route, tracker_for_work_item
-from .forges.types import Actor, RepositoryRef, TrackerIssueRef
+from .forges.types import GITHUB, Actor, RepositoryRef, TrackerIssueRef
 from .github_app import GitHubAppError
 from .models import (
     Agent,
+    AgentChannel,
     FactoryAutonomyPolicy,
     FactoryAutonomyWorkflow,
+    FactoryScheduledItem,
     FactoryWorkItemDecision,
     FactoryWorkItemDecisionReceipt,
     WorkItem,
@@ -98,6 +102,7 @@ __all__ = [
     "GovernedItem",
     "GovernedWorkItems",
     "InMemoryGovernedWorkItems",
+    "ScheduledGovernedWorkItems",
     "ParsedReply",
     "Proceed",
     "apply_decision",
@@ -184,23 +189,89 @@ class InMemoryGovernedWorkItems:
         return self.governed and item.work_item_id in self.items
 
 
-class _NoAdmittedSource:
+class ScheduledGovernedWorkItems:
+    """The production port: a WorkItem a scheduled source admitted (#6065).
+
+    Governed means the `FactoryScheduledItem` that admitted the WorkItem has
+    not settled (no terminal reason, no freshness stop, no settlement) and its
+    binding is still the repository's sole binding for the item's agent, the
+    rule scheduled intake ends an item ``binding_changed`` by.
+    """
+
     async def lookup(self, session: AsyncSession, work_item_id: uuid.UUID) -> GovernedItem | None:
-        return None
+        row = (
+            await session.execute(
+                select(FactoryScheduledItem, WorkItem)
+                .join(WorkItem, WorkItem.id == FactoryScheduledItem.work_item_id)
+                .where(FactoryScheduledItem.work_item_id == work_item_id)
+            )
+        ).one_or_none()
+        if row is None:
+            return None
+        item, work_item = row
+        if not _unsettled(item) or item.issue_number is None:
+            return None
+        repository = RepositoryRef(
+            kind=item.code_host_kind,
+            host=item.code_host_host,
+            project_id=item.repository_project_id,
+            path=item.repository_path,
+        )
+        return GovernedItem(
+            work_item_id=work_item.id,
+            factory=item.agent_id,
+            workflow=BoundWorkflow(repository=repository, workflow_id=item.wrapper_workflow_id),
+            base_sha=item.head_sha,
+            issue=TrackerIssueRef(
+                kind=work_item.tracker_kind,
+                host=work_item.tracker_host,
+                scope_id=work_item.tracker_scope_id,
+                issue_id=work_item.tracker_issue_id,
+            ),
+            repository=repository,
+            installation_id=work_item.code_host_installation_id,
+        )
 
     async def recheck(self, session: AsyncSession, item: GovernedItem) -> bool:
-        return False
+        """Under the agent lock and before the WorkItem lock: the scheduled
+        item row ``FOR UPDATE``, then the repository's binding rows held
+        against deletion and the binding pair lock, the order scheduled
+        admission and the binding writers take, and the bindings read again
+        under it. Each lock is held to the caller's commit, so no settlement
+        or binding change lands between this answer and the save."""
+
+        from .crud.channels import lock_pair
+
+        locked = await session.scalar(
+            select(FactoryScheduledItem)
+            .where(FactoryScheduledItem.work_item_id == item.work_item_id)
+            .with_for_update()
+            .execution_options(populate_existing=True)
+        )
+        if locked is None or not _unsettled(locked) or locked.agent_id != item.factory:
+            return False
+        surface = SURFACE_KIND[GITHUB]
+        bindings = select(AgentChannel.id, AgentChannel.agent_id).where(
+            AgentChannel.kind == surface, AgentChannel.address == locked.repository_path
+        )
+        await session.execute(bindings.with_for_update(read=True, key_share=True))
+        await lock_pair(session, surface, locked.repository_path)
+        current = (await session.execute(bindings)).all()
+        return len(current) == 1 and (current[0].id, current[0].agent_id) == (
+            locked.binding_id,
+            locked.agent_id,
+        )
+
+
+def _unsettled(item: FactoryScheduledItem) -> bool:
+    return item.terminal_reason is None and item.fixed_at is None and item.settled_at is None
 
 
 def governed_work_items(settings: Settings) -> GovernedWorkItems:
-    """The production port: no admitted source yet, so no work item is governed.
-
-    Every lookup answers None and every recheck False, so the policy is never
-    consulted and no decision is offered or applied.
-    """
+    """The production port over scheduled intake's admitted work items."""
 
     del settings
-    return _NoAdmittedSource()
+    return ScheduledGovernedWorkItems()
 
 
 # Views and results --------------------------------------------------------------

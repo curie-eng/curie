@@ -22,12 +22,13 @@ GitHub authority answers the same wherever they reply:
    a one-shot 502 on the permission read, as GitHub answers a server error
    (https://docs.github.com/en/rest/using-the-rest-api/troubleshooting-the-rest-api).
 2. Slack Web API: ``FakeSlack`` of test_factory_slack_runtime.py.
-3. The governed item port: the in-memory adapter, since production has no
-   admitted source on this base; the base commit read: test_factory_scope.py's
-   catalog files.
+3. The base commit read: test_factory_scope.py's catalog files.
 
-Every work item here is stored the way a scheduled run leaves it, with no
-trigger label on the WorkItem or its issue.
+The governed item port is the production one (`fd.ScheduledGovernedWorkItems`):
+every work item here is stored the way scheduled intake leaves it admitted, an
+unsettled ``factory_scheduled_items`` row naming the WorkItem, its issue and the
+factory's sole GitHub binding, with no trigger label on the WorkItem or its
+issue.
 """
 
 from __future__ import annotations
@@ -184,8 +185,52 @@ class Stack:
     slack: FakeSlack = field(default_factory=FakeSlack)
 
     @property
-    def governed(self) -> fd.InMemoryGovernedWorkItems:
-        return self.site.governed
+    def governed(self) -> ScheduledRows:
+        return self.site.governed  # type: ignore[return-value]
+
+
+class ScheduledRows:
+    """What `gh._scheduled` adds, stored as scheduled intake admits it, and
+    read back only through the production port."""
+
+    def __init__(self) -> None:
+        self.items: dict[uuid.UUID, fd.GovernedItem] = {}
+        self.port = fd.ScheduledGovernedWorkItems()
+
+    def add(self, item: fd.GovernedItem) -> None:
+        (binding,) = _rows(
+            "SELECT id FROM curie.agent_channels WHERE agent_id = :agent AND kind = 'github'",
+            {"agent": item.factory},
+        )
+        _sql(
+            "INSERT INTO curie.factory_scheduled_items "
+            "(id, code_host_kind, code_host_host, repository_project_id, repository_path, "
+            "work_item_key, generation, agent_id, binding_id, request_id, policy_level, "
+            "policy_version, policy_source, wrapper_workflow_id, wrapper_run_id, "
+            "wrapper_attempt, cron, target_ref, child_workflow_id, child_run_id, "
+            "child_attempt, job, assertion, head_sha, failed_at, failed_head_sha, "
+            "issue_number, work_item_id) "
+            "VALUES (:id, :kind, :host, :scope, :path, :key, 1, :agent, :binding, :request, "
+            "2, 1, 'default', :workflow, :run, 1, '0 3 * * *', 'main', 77, :run, 1, 'test', "
+            "'shared contract holds', :base, now(), :base, :issue, :item)",
+            {
+                "id": uuid.uuid4(),
+                "kind": item.repository.kind,
+                "host": item.repository.host,
+                "scope": item.repository.project_id,
+                "path": item.repository.path,
+                "key": f"nightly/{item.issue.issue_id}",
+                "agent": item.factory,
+                "binding": binding["id"],
+                "request": uuid.uuid4(),
+                "workflow": item.workflow.workflow_id,
+                "run": int(item.issue.issue_id),
+                "base": item.base_sha,
+                "issue": int(item.issue.issue_id),
+                "item": item.work_item_id,
+            },
+        )
+        self.items[item.work_item_id] = item
 
 
 def _sql(statement: str, params: dict[str, Any]) -> None:
@@ -242,10 +287,9 @@ def stack(clean_db: None, monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> It
         (CONSOLE_READER, "read"),
     ):
         hub.grant(user, role)
-    governed = fd.InMemoryGovernedWorkItems()
-    # One composition for every surface: the scope route, GitHub, Slack and the
-    # console all read the port through this function.
-    monkeypatch.setattr(fd, "governed_work_items", lambda _settings: governed)
+    # Every surface (the scope route, GitHub, Slack and the console) reads the
+    # production port through `fd.governed_work_items`, left unpatched.
+    governed = ScheduledRows()
     opener = Opener(DictFiles(CATALOG))
     monkeypatch.setattr(work_item_issue, "scope_base_files", lambda *_args: opener)
     _RESOLVERS.clear()
@@ -264,7 +308,7 @@ def stack(clean_db: None, monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> It
         _insert_agent(other_agent_id, slack_identity=None)
         repository = repository_ref(get_settings(), path=REPO, project_id=REPO_ID)
         workflow = BoundWorkflow(repository=repository, workflow_id=WORKFLOW_ID)
-        site = Site(hub, gh.Faults(), agent_id, governed, workflow, hub.handle_async)
+        site = Site(hub, gh.Faults(), agent_id, governed, workflow, hub.handle_async)  # type: ignore[arg-type]
 
         async def setup() -> None:
             forges = forges_registry(get_settings()).config
