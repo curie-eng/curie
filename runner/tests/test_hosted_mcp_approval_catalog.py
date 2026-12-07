@@ -690,6 +690,10 @@ class _ApprovalResumeProvider(_ProviderCapture):
         return _text_frames("I did not write the marker.")
 
 
+@pytest.mark.skipif(
+    not _HAS_CLAUDE_CLI,
+    reason="claude CLI is required for real SDK approval evidence",
+)
 @pytest.mark.parametrize(("decision", "expected_calls"), [("approved", 1), ("rejected", 0)])
 def test_loopback_sdk_approval_result_is_last_instruction(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, decision: str, expected_calls: int
