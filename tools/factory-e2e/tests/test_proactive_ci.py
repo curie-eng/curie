@@ -720,6 +720,25 @@ def test_repair_verification_acceptance_records_the_result_of_every_control(
         assert len(entry["fixture_head_sha"]) == 40
 
 
+def test_repair_verification_changes_the_vitest_count_with_colour(
+    tmp_path, candidate, monkeypatch
+):
+    monkeypatch.delenv("NO_COLOR", raising=False)
+    monkeypatch.setenv("FORCE_COLOR", "1")
+    result, observed = run_phase(
+        tmp_path, candidate, "verify", synthetic_recording(), case="repair"
+    )
+    assert result == 0, observed
+    (row,) = observed["cases"]
+    count_control = next(
+        entry for entry in row["observations"] if entry["scenario"] == "count_changed"
+    )
+    assert (count_control["outcome"], count_control["reason"]) == (
+        "withheld",
+        "test_file_counts_changed",
+    )
+
+
 # The settings case, recorded in the shapes the factory autonomy API returns
 # (apps/api/src/curie_api/schemas/factory_autonomy.py) and the browser program
 # prints (tools/factory-e2e/proactive_ci_settings_browser.py). Two console

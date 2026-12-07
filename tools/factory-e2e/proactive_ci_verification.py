@@ -36,6 +36,7 @@ _PULL = 91
 _TEST = "tests/conversion.test.js"
 _LOG_ORIGIN = "https://example.blob.core.windows.net"
 _ANNOTATION = re.compile(r"^::error .*?,title=([^,]+).*?::(AssertionError:.*)$", re.M)
+_ANSI_COLOUR = re.compile(r"\x1b\[[0-9;]*m")
 
 
 def _git(root: Path, *args: str) -> bytes:
@@ -378,12 +379,13 @@ async def _scripted(
             "failure" if tested.returncode else "success",
         )
         if scenario == "effective":
+            plain_output = _ANSI_COLOUR.sub("", tested.stdout)
             for control, output, base, foreign in (
                 ("head_line_missing", "", baseline.stdout, False),
                 ("base_line_missing", tested.stdout, "", False),
                 (
                     "count_changed",
-                    tested.stdout.replace("(2 tests)", "(3 tests)"),
+                    plain_output.replace(f"{_TEST} (2 tests)", f"{_TEST} (3 tests)", 1),
                     baseline.stdout,
                     False,
                 ),
