@@ -6,9 +6,11 @@ import asyncio
 import contextlib
 import importlib.util
 import json
+import socket
 import ssl
 import subprocess
 import sys
+import threading
 from collections.abc import Iterator
 from contextlib import ExitStack
 from datetime import UTC, datetime, timedelta
@@ -657,3 +659,44 @@ def test_dynamic_native_ci_rerun_distinguishes_permission_refusal_from_provider_
             "30" if unavailable else None,
         )
     ]
+
+
+def test_stalled_tls_peer_does_not_block_dynamic_ci_reads_or_shutdown(
+    dynamic_github: Any,
+) -> None:
+    """An open TCP peer that never starts TLS must not stall CI polls or stub teardown."""
+    stub = dynamic_github
+    head = stub.heads()["next"]
+    stub.check(head, "queued", target="next")
+    closer: threading.Thread | None = None
+    closed_while_stalled = False
+    try:
+        with socket.create_connection((stub.host, stub.port), timeout=2.0):
+            with httpx.Client(
+                base_url=stub.base_url,
+                verify=ssl.create_default_context(cafile=str(stub.ca_file)),
+                trust_env=False,
+                timeout=2.0,
+            ) as client:
+                for _ in range(2):
+                    response = client.get(
+                        f"/api/v3/repos/acme-corp/acme-bot/commits/{head}/check-runs"
+                    )
+                    assert response.status_code == 200, response.text
+                    payload = response.json()
+                    assert payload["total_count"] == 1
+                    assert payload["check_runs"][0]["status"] == "queued"
+            reads = [
+                event
+                for event in stub.events("ci_read")
+                if event["head"] == head and event["detail"] == "queued"
+            ]
+            assert len(reads) == 2
+            closer = threading.Thread(target=stub.close, daemon=True)
+            closer.start()
+            closer.join(timeout=3.0)
+            closed_while_stalled = not closer.is_alive()
+    finally:
+        if closer is not None:
+            closer.join(timeout=5.0)
+    assert closed_while_stalled, "stalled TLS peer blocked DynamicGitHub.close()"
