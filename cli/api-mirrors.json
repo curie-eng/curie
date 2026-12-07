@@ -63,6 +63,10 @@
       "schema": "WorkItemOutcomeOut",
       "omissions": [
         {
+          "field": "decision",
+          "why": "The console Factory view and the GitHub and Slack surfaces render and answer an outstanding work-item decision (ADR 0299); the work-items verbs render state, cause and PR only, and their --json output is unchanged."
+        },
+        {
           "field": "progress",
           "why": "The console Factory view reads the stage progress; the work-items verbs render state, cause and PR only, and #4102 keeps their --json output unchanged."
         },
