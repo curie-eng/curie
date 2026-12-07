@@ -1,0 +1,215 @@
+"""Verify scheduled work on the exact published repair head."""
+
+from __future__ import annotations
+
+import re
+from dataclasses import dataclass
+from typing import Protocol
+from uuid import UUID
+
+import httpx
+import redis.asyncio as redis
+from redis.exceptions import RedisError
+
+from .config import Settings
+from .factory_autonomy import (
+    BoundWorkflow,
+    ChildRun,
+    FailingTest,
+    ScheduledAdmission,
+    ScheduledRunUnavailable,
+    ScheduledSource,
+    Verification,
+    WrapperRun,
+)
+from .factory_run_handoff import safe_tracker_line
+from .forges.errors import ForgeError
+from .forges.hosts import factory_repair_runs
+from .forges.ports import CodeHost
+from .forges.registry import forges_registry
+from .forges.types import PullRequestRef, ReplyTarget, RepositoryRef
+from .models import FactoryScheduledItem
+
+_SHA = re.compile(r"[0-9a-f]{40}")
+_DISPATCH_TTL_S = 86_400
+_RECEIPT = re.compile(r"[1-9][0-9]{0,19}")
+_PENDING = "dispatching"
+
+
+class NightlyDispatcher(Protocol):
+    async def dispatch_nightly(
+        self, source: ScheduledSource, branch: str, head_sha: str
+    ) -> int | None: ...
+
+
+@dataclass(frozen=True)
+class RepairVerdict:
+    reason: str | None
+    verification: Verification | None = None
+    pending: bool = False
+
+    @property
+    def verified(self) -> bool:
+        return self.reason is None and self.verification is not None
+
+    def summary(self, head_sha: str) -> str:
+        state = "Verified" if self.verified else "Unverified"
+        lines = [f"{state} scheduled repair at `{head_sha}`."]
+        if self.reason is not None:
+            lines.append(f"Reason: `{self.reason}`.")
+        nightly = self.verification.full_nightly if self.verification is not None else None
+        if nightly is not None:
+            lines.append(f"Full nightly run {nightly.run_id}, attempt {nightly.attempt}.")
+            if nightly.failed_jobs:
+                names = ", ".join(safe_tracker_line(name) for name in nightly.failed_jobs)
+                lines.append(f"Other failed jobs: {names}.")
+        return "\n".join(lines)
+
+
+def judge_repair(
+    head_sha: str,
+    verification: Verification | None,
+    reason: str | None,
+    *,
+    published_job_green: bool,
+) -> RepairVerdict:
+    if verification is None or verification.head_sha != head_sha:
+        return RepairVerdict(reason or "nightly_run_unconfirmed")
+    evidence = verification.full_nightly
+    if reason is not None or verification.original_assertion != "passed":
+        return RepairVerdict(reason or "original_assertion_unverified", verification)
+    if (
+        evidence is None
+        or evidence.origin != "factory_dispatch"
+        or evidence.conclusion == "incomplete"
+        or evidence.required_job != "success"
+    ):
+        return RepairVerdict("full_nightly_unverified", verification)
+    if not published_job_green:
+        return RepairVerdict("published_required_job_unverified", verification)
+    return RepairVerdict(None, verification)
+
+
+def _dispatch_key(request_id: UUID, workflow_id: int, head_sha: str) -> str:
+    return f"curie:work-item:nightly-dispatch:{request_id}:{workflow_id}:{head_sha}"
+
+
+async def read_recorded_dispatch(
+    valkey: redis.Redis, request_id: UUID, workflow_id: int, head_sha: str
+) -> int | None:
+    raw = await valkey.get(_dispatch_key(request_id, workflow_id, head_sha))
+    if isinstance(raw, bytes):
+        raw = raw.decode("ascii", errors="replace")
+    return int(raw) if isinstance(raw, str) and _RECEIPT.fullmatch(raw) else None
+
+
+async def recorded_dispatch(
+    valkey: redis.Redis,
+    runs: NightlyDispatcher,
+    *,
+    request_id: UUID,
+    source: ScheduledSource,
+    branch: str,
+    head_sha: str,
+    may_dispatch: bool,
+) -> int | None:
+    key = _dispatch_key(request_id, source.child_workflow_id, head_sha)
+    if may_dispatch and await valkey.set(key, _PENDING, nx=True, ex=_DISPATCH_TTL_S):
+        # A missing response cannot identify a run or safely authorize a second POST.
+        run_id = await runs.dispatch_nightly(source, branch, head_sha)
+        if run_id is None or not await valkey.set(key, str(run_id), xx=True, keepttl=True):
+            return None
+        return run_id
+    return await read_recorded_dispatch(valkey, request_id, source.child_workflow_id, head_sha)
+
+
+async def observe(
+    valkey: redis.Redis,
+    settings: Settings,
+    client: httpx.AsyncClient,
+    item: FactoryScheduledItem,
+    *,
+    request_id: UUID,
+    repository: RepositoryRef,
+    installation_id: int | None,
+    pull_number: int,
+    branch: str,
+    head_sha: str,
+    before_deadline: bool,
+) -> RepairVerdict:
+    pilot = settings.factory_scheduled_pilot
+    if (
+        pilot is None
+        or not installation_id
+        or _SHA.fullmatch(head_sha) is None
+        or item.head_sha == head_sha
+        or item.repository_project_id != repository.project_id
+        or item.code_host_kind != repository.kind
+        or item.code_host_host != repository.host
+        or (item.job, item.target_ref) != (pilot.job, pilot.target_ref)
+    ):
+        return RepairVerdict("scheduled_repair_source_unavailable")
+    source = ScheduledSource(
+        BoundWorkflow(repository, item.wrapper_workflow_id),
+        item.cron,
+        item.target_ref,
+        item.child_workflow_id,
+        item.job,
+        pilot.test_step,
+    )
+    admission = ScheduledAdmission(
+        repository,
+        WrapperRun(item.wrapper_workflow_id, item.wrapper_run_id, item.wrapper_attempt, item.cron),
+        item.target_ref,
+        ChildRun(item.child_workflow_id, item.child_run_id, item.child_attempt),
+        item.head_sha,
+        FailingTest(item.job, item.assertion),
+        item.work_item_key,
+    )
+    try:
+        runs = await factory_repair_runs(
+            forges_registry(settings),
+            client,
+            repository=repository,
+            installation_id=installation_id,
+            pilot=pilot,
+        )
+        run_id = await recorded_dispatch(
+            valkey,
+            runs,
+            request_id=request_id,
+            source=source,
+            branch=branch,
+            head_sha=head_sha,
+            may_dispatch=before_deadline,
+        )
+        if run_id is None:
+            return RepairVerdict("nightly_dispatch_unconfirmed", pending=before_deadline)
+        verification, reason = await runs.observe_repair(
+            source, admission, run_id, branch, head_sha
+        )
+        if verification is None:
+            return RepairVerdict(
+                reason or "nightly_run_unconfirmed",
+                pending=before_deadline and reason == "nightly_run_unconfirmed",
+            )
+        published_job_green = (
+            verification.original_assertion == "passed"
+            and await runs.read_repair_job(source, pull_number, branch, head_sha)
+        )
+    except (ForgeError, ScheduledRunUnavailable, RedisError):
+        return RepairVerdict("scheduled_verification_unavailable", pending=before_deadline)
+    verdict = judge_repair(head_sha, verification, reason, published_job_green=published_job_green)
+    if before_deadline and verdict.reason == "published_required_job_unverified":
+        return RepairVerdict(verdict.reason, verdict.verification, pending=True)
+    return verdict
+
+
+async def post_verdict(
+    code_host: CodeHost, pull: PullRequestRef, head_sha: str, verdict: RepairVerdict
+) -> None:
+    await code_host.marked_comments.upsert_marked(
+        ReplyTarget.on_pull_request(pull),
+        f"curie-scheduled-verification:{head_sha}",
+        verdict.summary(head_sha),
+    )

@@ -686,6 +686,40 @@ def test_downstream_cases_are_incomplete(tmp_path, candidate):
         ]
 
 
+@pytest.mark.parametrize(
+    ("case", "outcomes"),
+    [
+        ("repair", {
+            "effective": "verified",
+            "head_line_missing": "withheld",
+            "base_line_missing": "withheld",
+            "count_changed": "withheld",
+            "head_changed": "withheld",
+        }),
+        ("false-success", {
+            "ineffective": "withheld",
+            "skipped": "withheld",
+            "weakened": "withheld",
+            "stale-input": "excluded",
+        }),
+    ],
+)
+def test_repair_verification_acceptance_records_the_result_of_every_control(
+    tmp_path, candidate, case, outcomes
+):
+    result, observed = run_phase(tmp_path, candidate, "verify", synthetic_recording(), case=case)
+    assert result == 0, observed
+    row, = observed["cases"]
+    assert row["candidate_sha"] == candidate
+    rows = row["observations"]
+    assert {entry["scenario"]: entry["outcome"] for entry in rows} == outcomes
+    for entry in rows:
+        assert entry["command"] == ["npm", "test"]
+        assert entry["run_ids"]
+        assert entry["actor_role"] == "factory"
+        assert len(entry["fixture_head_sha"]) == 40
+
+
 # The settings case, recorded in the shapes the factory autonomy API returns
 # (apps/api/src/curie_api/schemas/factory_autonomy.py) and the browser program
 # prints (tools/factory-e2e/proactive_ci_settings_browser.py). Two console

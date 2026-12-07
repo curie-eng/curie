@@ -150,6 +150,32 @@ def factory_scheduled_runs(
     return GitHubScheduledRuns(client, api=api, token=token, repository=repository, pilot=pilot)
 
 
+async def factory_repair_runs(
+    registry: ForgeRegistry,
+    client: httpx.AsyncClient,
+    *,
+    repository: RepositoryRef,
+    installation_id: int,
+    pilot: ScheduledPilot,
+) -> GitHubScheduledRuns:
+    entry = factory_code_host_entry(registry)
+    if repository.kind != types.GITHUB or repository.host != entry.config.host:
+        raise Unavailable("scheduled_repository_unavailable")
+    token = await entry.installation_token(repository, installation_id)
+    return factory_scheduled_runs(
+        client, api=entry.config.api_url, token=token, repository=repository, pilot=pilot
+    )
+
+
+def github_actions_run_id(url: str | None) -> int | None:
+    from curie_api.forges.github.ci import run_id_from_details
+
+    try:
+        return run_id_from_details(urlsplit(url).path) if url else None
+    except ValueError:
+        return None
+
+
 # The GitHub transport failures a factory caller retries on its next pass.
 FACTORY_TRANSPORT_RETRYABLE: tuple[type[BaseException], ...] = (TransportUnavailable,)
 

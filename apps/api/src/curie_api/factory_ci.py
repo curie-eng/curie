@@ -82,12 +82,12 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from curie_api.workitems import lifecycle
 
-from . import factory_progress
+from . import factory_progress, factory_scheduled_verification
 from .config import Settings
 from .forges.capabilities import Operation, Support, supports
 from .forges.config import CiPolicyConfig, RepositoryBindingConfig
 from .forges.errors import ForgeError
-from .forges.hosts import issue_url
+from .forges.hosts import github_actions_run_id, issue_url
 from .forges.ports import CodeHost
 from .forges.registry import forges_registry
 from .forges.trackers import code_host_for_repository, stored_repository, work_item_policy
@@ -109,6 +109,7 @@ from .models import (
     ExecutionRequest,
     FactoryBaseTransition,
     FactoryMaintenanceAdmission,
+    FactoryScheduledItem,
     Publication,
     ThreadPublicationLineage,
     WorkItem,
@@ -1270,6 +1271,7 @@ async def inspect_ci(
     *,
     may_observe: Callable[[], bool],
     require_complete_evidence: bool = False,
+    nightly_run_id: int | None = None,
 ) -> tuple[Verdict | None, CiView | None, datetime | None, MetadataCiPolicy | None, datetime]:
     """Read current CI policy and evidence without execution or publication effects."""
 
@@ -1356,6 +1358,17 @@ async def inspect_ci(
                 else None
             ),
         )
+        if nightly_run_id is not None:
+            # These jobs belong to the separate full-nightly verdict, where
+            # failures are recorded. They cannot substitute for PR checks.
+            view = replace(
+                view,
+                checks=tuple(
+                    check
+                    for check in view.checks
+                    if not check.native or github_actions_run_id(check.url) != nightly_run_id
+                ),
+            )
         latest = facts.publications[-1] if facts.publications else None
         metadata_only = (
             subject.kind == "publication"
@@ -1454,6 +1467,11 @@ async def gate(
                 FactoryMaintenanceAdmission.repair_request_id == settlement.request_id
             )
         )
+        scheduled = await session.scalar(
+            select(FactoryScheduledItem).where(
+                FactoryScheduledItem.work_item_id == settlement.work_item_id
+            )
+        )
         now = await lifecycle.database_now(session)
         # Keep the loaded snapshots; nothing is locked or written here.
         session.expunge_all()
@@ -1500,6 +1518,13 @@ async def gate(
     if due is not None and now < due:
         return "waiting"
     subject = facts.subject
+    nightly_run_id = (
+        await factory_scheduled_verification.read_recorded_dispatch(
+            valkey, request.id, scheduled.child_workflow_id, subject.head_sha
+        )
+        if scheduled is not None
+        else None
+    )
     verdict, view, fresh_after, metadata_ci, now = await inspect_ci(
         sessionmaker,
         valkey,
@@ -1509,10 +1534,72 @@ async def gate(
         facts,
         now,
         may_observe=lambda: may_observe(request.id),
+        nightly_run_id=nightly_run_id,
     )
     if verdict is None:
         return "waiting"
     head_sha = (view.head_sha if view is not None else subject.head_sha) or ""
+    if scheduled is not None and verdict.kind not in ("merge_conflict", "pr_closed"):
+        before_deadline = now < _ci_deadline(facts.published_at, request, settings)
+        if (
+            view is not None
+            and view.reason is None
+            and view.pull_head_sha == subject.head_sha
+            and view.head_sha == subject.head_sha
+            and view.closed_unmerged is False
+            and view.merged is False
+            and lineage.pr_number is not None
+        ):
+            repair = await factory_scheduled_verification.observe(
+                valkey,
+                settings,
+                client,
+                scheduled,
+                request_id=request.id,
+                repository=repository,
+                installation_id=stored_installation(lineage, work_item).get(repository.path),
+                pull_number=lineage.pr_number,
+                branch=lineage.branch,
+                head_sha=subject.head_sha,
+                before_deadline=before_deadline,
+            )
+            if repair.pending or (
+                before_deadline and repair.verified and verdict.kind == "pending"
+            ):
+                next_poll[request.id] = now + timedelta(seconds=CI_POLL_SECONDS)
+                return "waiting"
+            if repair.verified and verdict.kind not in ("green", "failing"):
+                repair = factory_scheduled_verification.RepairVerdict(
+                    "published_ci_unverified", repair.verification
+                )
+            pull = PullRequestRef(repository, str(lineage.pr_number))
+            try:
+                current = await code_host.read_pull_request(pull)
+                if (
+                    current.state is not PullRequestState.OPEN
+                    or current.head_sha != subject.head_sha
+                    or current.head_ref != lineage.branch
+                    or current.base_ref != scheduled.target_ref
+                ):
+                    repair = factory_scheduled_verification.RepairVerdict("repair_pull_changed")
+                else:
+                    await factory_scheduled_verification.post_verdict(
+                        code_host, pull, subject.head_sha, repair
+                    )
+            except ForgeError:
+                if before_deadline:
+                    next_poll[request.id] = now + timedelta(seconds=CI_POLL_SECONDS)
+                    return "waiting"
+                repair = factory_scheduled_verification.RepairVerdict(
+                    "scheduled_verdict_comment_unavailable", repair.verification
+                )
+            summary = repair.summary(subject.head_sha)
+            if repair.verified:
+                verdict = replace(verdict, note=summary)
+            else:
+                verdict = Verdict(kind="unverified", reason=repair.reason, note=summary)
+        elif verdict.kind in ("green", "no_ci"):
+            verdict = Verdict(kind="unverified", reason="scheduled_repair_head_unverified")
     if verdict.kind == "pending":
         next_poll[request.id] = now + timedelta(seconds=CI_POLL_SECONDS)
         return "waiting"

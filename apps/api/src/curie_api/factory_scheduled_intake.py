@@ -380,6 +380,8 @@ def issue_body(item: FactoryScheduledItem, *, test_step: str) -> str:
             "4. If the failure does not reproduce on an unchanged rerun, apply the flake rule"
             " as AGENTS.md states it at that SHA.",
             f"5. If it reproduces, fix it on a branch from `{target}` and open a pull request.",
+            "6. Leave the failing test file, its snapshots and test configuration unchanged. "
+            "Put any new test in a new file.",
             "",
             "Curie checks the target ref on every poll and closes this issue when a newer"
             " head passes the test.",
