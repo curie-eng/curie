@@ -10,6 +10,7 @@ import shutil
 import subprocess
 import tempfile
 from dataclasses import replace
+from datetime import UTC, datetime
 from pathlib import Path
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
@@ -197,6 +198,7 @@ class _FixtureCI:
             if fixed is not None:
                 if path == f"/actions/workflows/{self.target.child_workflow_id}/runs":
                     run = _run(self.target, 991, fixed, "push", "success", branch=self.target.ref)
+                    run["created_at"] = datetime.now(UTC).isoformat()
                     return httpx.Response(200, json={"workflow_runs": [run]})
                 if path == "/actions/runs/991/attempts/1/jobs":
                     job = _job(self.target, 991, 9911, fixed, "success")
@@ -286,7 +288,11 @@ class _FixtureCI:
 
         async with httpx.AsyncClient(transport=httpx.MockTransport(github)) as client:
             adapter = self.adapter(client)
-            receipt = await adapter.dispatch_nightly(self.source, _BRANCH, head)
+
+            async def claim() -> bool:
+                return True
+
+            receipt = await adapter.dispatch_nightly(self.source, _BRANCH, head, claim=claim)
             if receipt is None:
                 raise Unverified("fixture_dispatch_unconfirmed")
             observation, reason = await adapter.observe_repair(

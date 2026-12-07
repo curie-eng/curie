@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from typing import Protocol
 from uuid import UUID
@@ -27,7 +28,7 @@ from .forges.errors import ForgeError
 from .forges.hosts import factory_repair_runs
 from .forges.ports import CodeHost
 from .forges.registry import forges_registry
-from .forges.types import PullRequestRef, ReplyTarget, RepositoryRef
+from .forges.types import PullRequestRef, PullRequestState, ReplyTarget, RepositoryRef
 from .models import FactoryScheduledItem
 
 _SHA = re.compile(r"[0-9a-f]{40}")
@@ -38,7 +39,12 @@ _PENDING = "dispatching"
 
 class NightlyDispatcher(Protocol):
     async def dispatch_nightly(
-        self, source: ScheduledSource, branch: str, head_sha: str
+        self,
+        source: ScheduledSource,
+        branch: str,
+        head_sha: str,
+        *,
+        claim: Callable[[], Awaitable[bool]],
     ) -> int | None: ...
 
 
@@ -94,13 +100,16 @@ def _dispatch_key(request_id: UUID, workflow_id: int, head_sha: str) -> str:
     return f"curie:work-item:nightly-dispatch:{request_id}:{workflow_id}:{head_sha}"
 
 
-async def read_recorded_dispatch(
-    valkey: redis.Redis, request_id: UUID, workflow_id: int, head_sha: str
-) -> int | None:
-    raw = await valkey.get(_dispatch_key(request_id, workflow_id, head_sha))
+def _receipt_id(raw: object) -> int | None:
     if isinstance(raw, bytes):
         raw = raw.decode("ascii", errors="replace")
     return int(raw) if isinstance(raw, str) and _RECEIPT.fullmatch(raw) else None
+
+
+async def read_recorded_dispatch(
+    valkey: redis.Redis, request_id: UUID, workflow_id: int, head_sha: str
+) -> int | None:
+    return _receipt_id(await valkey.get(_dispatch_key(request_id, workflow_id, head_sha)))
 
 
 async def recorded_dispatch(
@@ -114,13 +123,19 @@ async def recorded_dispatch(
     may_dispatch: bool,
 ) -> int | None:
     key = _dispatch_key(request_id, source.child_workflow_id, head_sha)
-    if may_dispatch and await valkey.set(key, _PENDING, nx=True, ex=_DISPATCH_TTL_S):
-        # A missing response cannot identify a run or safely authorize a second POST.
-        run_id = await runs.dispatch_nightly(source, branch, head_sha)
-        if run_id is None or not await valkey.set(key, str(run_id), xx=True, keepttl=True):
-            return None
-        return run_id
-    return await read_recorded_dispatch(valkey, request_id, source.child_workflow_id, head_sha)
+    raw = await valkey.get(key)
+    if raw is None and may_dispatch:
+
+        async def claim() -> bool:
+            return bool(await valkey.set(key, _PENDING, nx=True, ex=_DISPATCH_TTL_S))
+
+        # The adapter claims just before the POST, after checking the branch.
+        # A lost POST response leaves the claim to prevent another dispatch.
+        run_id = await runs.dispatch_nightly(source, branch, head_sha, claim=claim)
+        if run_id is not None and await valkey.set(key, str(run_id), xx=True, keepttl=True):
+            return run_id
+        raw = await valkey.get(key)
+    return _receipt_id(raw)
 
 
 async def observe(
@@ -174,6 +189,8 @@ async def observe(
             installation_id=installation_id,
             pilot=pilot,
         )
+        if not await runs.read_repair_job(source, pull_number, branch, head_sha):
+            return RepairVerdict("published_required_job_unverified", pending=before_deadline)
         run_id = await recorded_dispatch(
             valkey,
             runs,
@@ -193,23 +210,33 @@ async def observe(
                 reason or "nightly_run_unconfirmed",
                 pending=before_deadline and reason == "nightly_run_unconfirmed",
             )
-        published_job_green = (
-            verification.original_assertion == "passed"
-            and await runs.read_repair_job(source, pull_number, branch, head_sha)
-        )
-    except (ForgeError, ScheduledRunUnavailable, RedisError):
+    except ScheduledRunUnavailable as unavailable:
+        return RepairVerdict(str(unavailable), pending=before_deadline)
+    except (ForgeError, RedisError):
         return RepairVerdict("scheduled_verification_unavailable", pending=before_deadline)
-    verdict = judge_repair(head_sha, verification, reason, published_job_green=published_job_green)
-    if before_deadline and verdict.reason == "published_required_job_unverified":
-        return RepairVerdict(verdict.reason, verdict.verification, pending=True)
-    return verdict
+    return judge_repair(head_sha, verification, reason, published_job_green=True)
 
 
 async def post_verdict(
-    code_host: CodeHost, pull: PullRequestRef, head_sha: str, verdict: RepairVerdict
-) -> None:
+    code_host: CodeHost,
+    pull: PullRequestRef,
+    *,
+    branch: str,
+    base_ref: str,
+    head_sha: str,
+    verdict: RepairVerdict,
+) -> bool:
+    current = await code_host.read_pull_request(pull)
+    if (
+        current.state is not PullRequestState.OPEN
+        or current.head_sha != head_sha
+        or current.head_ref != branch
+        or current.base_ref != base_ref
+    ):
+        return False
     await code_host.marked_comments.upsert_marked(
         ReplyTarget.on_pull_request(pull),
         f"curie-scheduled-verification:{head_sha}",
         verdict.summary(head_sha),
     )
+    return True

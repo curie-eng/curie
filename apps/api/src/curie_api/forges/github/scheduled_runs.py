@@ -68,7 +68,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
-from collections.abc import Callable, Mapping
+from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass, replace
 from datetime import datetime
 from typing import Any, Literal
@@ -567,7 +567,12 @@ class GitHubScheduledRuns:
         return job_id is not None and job_id > 0 and tests == ["success"]
 
     async def dispatch_nightly(
-        self, source: ScheduledSource, branch: str, head_sha: str
+        self,
+        source: ScheduledSource,
+        branch: str,
+        head_sha: str,
+        *,
+        claim: Callable[[], Awaitable[bool]],
     ) -> int | None:
         if source.workflow.repository != self._repository or not _SHA.fullmatch(head_sha):
             return None
@@ -575,6 +580,8 @@ class GitHubScheduledRuns:
             ref = await self._json("repair_nightly", f"/branches/{quote(branch, safe='')}")
             commit = ref.get("commit")
             if not isinstance(commit, dict) or commit.get("sha") != head_sha:
+                return None
+            if not await claim():
                 return None
             # Admission requires the wrapper's NIGHTLY=true. GitHub can move
             # the branch between this read and dispatch, so verify the run SHA.
@@ -679,6 +686,8 @@ class GitHubScheduledRuns:
                 source, admission, job_id=job_id, job=job, head_sha=head_sha
             )
         except _Stop as stop:
+            if stop.retryable:
+                raise ScheduledRunUnavailable(f"{stop.step}_{stop.reason}") from None
             state, reason = "unverified", f"{stop.step}_{stop.reason}"
         return Verification(head_sha, run_id, job_id, evidence.attempt, state, evidence), reason
 

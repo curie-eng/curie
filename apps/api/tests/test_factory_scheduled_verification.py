@@ -14,6 +14,7 @@ from curie_api.factory_autonomy import (
     FailingTest,
     FullNightly,
     ScheduledAdmission,
+    ScheduledRunUnavailable,
     Verification,
     WrapperRun,
 )
@@ -59,6 +60,10 @@ def _actions[Result](
 SOURCE = _source(_load("case1-main-nightly"))
 
 
+async def _claim_test_dispatch() -> bool:
+    return True
+
+
 @pytest.mark.parametrize("branch_head", [HEAD, "a" * 40])
 def test_dispatch_requires_the_published_branch_head(branch_head: str) -> None:
     paths: list[str] = []
@@ -80,7 +85,9 @@ def test_dispatch_requires_the_published_branch_head(branch_head: str) -> None:
         }
         return httpx.Response(200, json={"workflow_run_id": RUN_ID})
 
-    result = _actions(github, lambda runs: runs.dispatch_nightly(SOURCE, BRANCH, HEAD))
+    result = _actions(
+        github, lambda runs: runs.dispatch_nightly(SOURCE, BRANCH, HEAD, claim=_claim_test_dispatch)
+    )
     assert result == (RUN_ID if branch_head == HEAD else None)
     assert len(paths) == (2 if branch_head == HEAD else 1)
 
@@ -89,17 +96,23 @@ def test_recorded_dispatch_survives_a_new_poller_and_binds_to_one_head() -> None
     connect_or_skip().close()
     request_id = uuid4()
     posted = 0
-    branch_head = HEAD
+    branch_head = BASE
+    branch_unavailable = True
+    dispatch_response_lost = False
 
     def github(request: httpx.Request) -> httpx.Response:
         nonlocal posted
         if request.method == "GET":
+            if branch_unavailable:
+                return httpx.Response(503, json={"message": "Try again"})
             return httpx.Response(200, json={"commit": {"sha": branch_head}})
         posted += 1
+        if dispatch_response_lost:
+            raise httpx.ReadError("response lost")
         return httpx.Response(200, json={"workflow_run_id": RUN_ID + posted})
 
     async def go() -> None:
-        nonlocal branch_head
+        nonlocal branch_head, branch_unavailable, dispatch_response_lost
         async with (
             redis.Redis(host=VALKEY_HOST, port=VALKEY_PORT, password=VALKEY_PW or None) as cache,
             httpx.AsyncClient(transport=httpx.MockTransport(github)) as http,
@@ -124,13 +137,23 @@ def test_recorded_dispatch_survives_a_new_poller_and_binds_to_one_head() -> None
                         may_dispatch=may_dispatch,
                     )
 
+                with pytest.raises(ScheduledRunUnavailable, match="nightly_dispatch_unconfirmed"):
+                    await poll(HEAD, may_dispatch=True)
+                branch_unavailable = False
+                assert await poll(HEAD, may_dispatch=True) is None
+                branch_head = HEAD
                 assert await poll(HEAD, may_dispatch=True) == RUN_ID + 1
                 assert await poll(HEAD, may_dispatch=True) == RUN_ID + 1
                 branch_head = BASE
                 assert await poll(BASE, may_dispatch=False) is None
                 assert await poll(BASE, may_dispatch=True) == RUN_ID + 2
                 assert await poll(HEAD, may_dispatch=False) == RUN_ID + 1
-                assert posted == 2
+                branch_head = "e" * 40
+                dispatch_response_lost = True
+                with pytest.raises(ScheduledRunUnavailable, match="nightly_dispatch_unconfirmed"):
+                    await poll(branch_head, may_dispatch=True)
+                assert await poll(branch_head, may_dispatch=True) is None
+                assert posted == 3
             finally:
                 async for key in cache.scan_iter(
                     match=f"curie:work-item:nightly-dispatch:{request_id}:*"
@@ -380,6 +403,7 @@ def test_compare_checks_both_path_names(file: str, status: str) -> None:
             "repair_test_file_counts_unconfirmed",
         ),
         (REAL_GREEN_LINE, RED_LINE, "src/repair.ts", BASE, None, "nightly_run_unconfirmed"),
+        ("transient", RED_LINE, "src/repair.ts", HEAD, None, "repair_test_log_log_http_503"),
     ],
 )
 def test_assertion_verdict_requires_both_logs_and_the_admitted_inputs(
@@ -417,7 +441,10 @@ def test_assertion_verdict_requires_both_logs_and_the_admitted_inputs(
         path = request.url.path
         if hostname == "example.blob.core.windows.net":
             assert "authorization" not in request.headers
-            return httpx.Response(200, text=logs[int(path.removeprefix("/"))])
+            log = logs[int(path.removeprefix("/"))]
+            if log == "transient":
+                return httpx.Response(503)
+            return httpx.Response(200, text=log)
         if path.endswith("/logs"):
             job_id = path.split("/")[-2]
             return httpx.Response(
@@ -426,6 +453,12 @@ def test_assertion_verdict_requires_both_logs_and_the_admitted_inputs(
         prefix = "/repos/" + SOURCE.workflow.repository.path
         return httpx.Response(200, json=responses[path.removeprefix(prefix)])
 
+    if head_line == "transient":
+        with pytest.raises(ScheduledRunUnavailable, match=reason):
+            _actions(
+                github, lambda api: api.observe_repair(SOURCE, admission, RUN_ID, BRANCH, HEAD)
+            )
+        return
     result, actual_reason = _actions(
         github, lambda api: api.observe_repair(SOURCE, admission, RUN_ID, BRANCH, HEAD)
     )

@@ -1539,8 +1539,11 @@ async def gate(
     if verdict is None:
         return "waiting"
     head_sha = (view.head_sha if view is not None else subject.head_sha) or ""
-    if scheduled is not None and verdict.kind not in ("merge_conflict", "pr_closed"):
-        before_deadline = now < _ci_deadline(facts.published_at, request, settings)
+    repair: factory_scheduled_verification.RepairVerdict | None = None
+    before_deadline = now < _ci_deadline(facts.published_at, request, settings)
+    if scheduled is not None and verdict.kind in ("no_ci", "timed_out"):
+        verdict = Verdict(kind="unverified", reason="published_ci_unverified")
+    if scheduled is not None and verdict.kind == "green":
         if (
             view is not None
             and view.reason is None
@@ -1563,42 +1566,12 @@ async def gate(
                 head_sha=subject.head_sha,
                 before_deadline=before_deadline,
             )
-            if repair.pending or (
-                before_deadline and repair.verified and verdict.kind == "pending"
-            ):
+            if repair.pending:
                 next_poll[request.id] = now + timedelta(seconds=CI_POLL_SECONDS)
                 return "waiting"
-            if repair.verified and verdict.kind not in ("green", "failing"):
-                repair = factory_scheduled_verification.RepairVerdict(
-                    "published_ci_unverified", repair.verification
-                )
-            pull = PullRequestRef(repository, str(lineage.pr_number))
-            try:
-                current = await code_host.read_pull_request(pull)
-                if (
-                    current.state is not PullRequestState.OPEN
-                    or current.head_sha != subject.head_sha
-                    or current.head_ref != lineage.branch
-                    or current.base_ref != scheduled.target_ref
-                ):
-                    repair = factory_scheduled_verification.RepairVerdict("repair_pull_changed")
-                else:
-                    await factory_scheduled_verification.post_verdict(
-                        code_host, pull, subject.head_sha, repair
-                    )
-            except ForgeError:
-                if before_deadline:
-                    next_poll[request.id] = now + timedelta(seconds=CI_POLL_SECONDS)
-                    return "waiting"
-                repair = factory_scheduled_verification.RepairVerdict(
-                    "scheduled_verdict_comment_unavailable", repair.verification
-                )
-            summary = repair.summary(subject.head_sha)
-            if repair.verified:
-                verdict = replace(verdict, note=summary)
-            else:
-                verdict = Verdict(kind="unverified", reason=repair.reason, note=summary)
-        elif verdict.kind in ("green", "no_ci"):
+            if not repair.verified:
+                verdict = Verdict(kind="unverified", reason=repair.reason)
+        else:
             verdict = Verdict(kind="unverified", reason="scheduled_repair_head_unverified")
     if verdict.kind == "pending":
         next_poll[request.id] = now + timedelta(seconds=CI_POLL_SECONDS)
@@ -1685,6 +1658,38 @@ async def gate(
             dispatch=dispatch,
             failing_keys=verdict.failing_keys,
         )
+    if (
+        scheduled is not None
+        and lineage.pr_number is not None
+        and view is not None
+        and view.pull_head_sha == subject.head_sha
+        and verdict.kind not in ("merge_conflict", "pr_closed")
+    ):
+        repair = repair or factory_scheduled_verification.RepairVerdict(
+            verdict.reason or "published_ci_unverified"
+        )
+        try:
+            posted = await factory_scheduled_verification.post_verdict(
+                code_host,
+                PullRequestRef(repository, str(lineage.pr_number)),
+                branch=lineage.branch,
+                base_ref=scheduled.target_ref,
+                head_sha=subject.head_sha,
+                verdict=repair,
+            )
+            if not posted and repair.verified:
+                repair = factory_scheduled_verification.RepairVerdict("repair_pull_changed")
+        except ForgeError:
+            if before_deadline:
+                next_poll[request.id] = now + timedelta(seconds=CI_POLL_SECONDS)
+                return "waiting"
+            if repair.verified:
+                repair = factory_scheduled_verification.RepairVerdict(
+                    "scheduled_verdict_comment_unavailable", repair.verification
+                )
+        if verdict.kind == "green" and not repair.verified:
+            verdict = Verdict(kind="unverified", reason=repair.reason)
+        verdict = replace(verdict, note=repair.summary(subject.head_sha))
     if verdict.kind in ("green", "no_ci"):
         status: Literal["completed", "failed"] = "completed"
         cause, text = "completed", verdict.note
