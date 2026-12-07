@@ -1411,3 +1411,28 @@ def test_stalled_tls_handshake_times_out_and_malformed_peers_do_not_break_servin
         assert server.unknown_requests == []
     finally:
         server.close()
+
+
+def test_close_ends_a_stalled_tls_handshake_at_once(
+    tmp_path: Path, recording: dict[str, Any], issue_file: Path
+) -> None:
+    """Liveness: close() releases a peer stalled before ClientHello, not after the timeout."""
+    server = _stub_type()(tmp_path, recording, seed_tree=SEED_TREE, issue_file=issue_file)
+    server.handshake_timeout_s = 30.0
+    server.start()
+    try:
+        with socket.create_connection((server.host, server.port), timeout=2.0) as stalled:
+            # The accept loop starts the stalled peer's worker before it accepts
+            # this request, so a served request means that worker is running.
+            with httpx.Client(
+                base_url=server.base_url,
+                verify=ssl.create_default_context(cafile=str(server.ca_file)),
+                trust_env=False,
+                timeout=2.0,
+            ) as client:
+                assert client.get(f"/repos/{REPO}").status_code == 200
+            server.close()
+            stalled.settimeout(2.0)
+            assert stalled.recv(1) == b""
+    finally:
+        server.close()
