@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import importlib.util
 import json
 import socket
@@ -23,6 +24,7 @@ import httpx  # noqa: E402
 import pytest  # noqa: E402
 from c4_dynamic_base import (  # noqa: E402
     CHANGE,
+    HOLD_COMMAND,
     DynamicKind,
     assert_ci_still_owns_request,
     configure_dynamic,
@@ -177,7 +179,7 @@ def test_scripted_modes_require_successful_actual_tool_output(model: Any, mode: 
     verified = reply(model, messages)
     if mode == "hold":
         assert verified["stop_reason"] == "tool_use"
-        assert verified["content"][0]["input"]["command"] == "sleep 300"
+        assert verified["content"][0]["input"]["command"] == HOLD_COMMAND
     else:
         assert verified["stop_reason"] == "end_turn"
         assert verified["content"][0]["text"].startswith("No changes needed:")
@@ -187,6 +189,119 @@ def test_scripted_modes_require_successful_actual_tool_output(model: Any, mode: 
     messages[-1]["content"][0]["is_error"] = True
     failed = reply(model, messages)
     assert failed["content"][0]["text"].startswith("Could not complete:")
+
+
+def test_hold_mode_keeps_real_cli_turn_running_until_interrupted(
+    model: Any, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from curie_runner.adapter import ClaudeAgentSession, StreamedToolUseBoundary, build_options
+
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path / "claude-config"))
+    monkeypatch.setenv("ANTHROPIC_CONFIG_DIR", str(tmp_path / "anthropic-config"))
+    monkeypatch.delenv("CLAUDE_CODE_OAUTH_TOKEN", raising=False)
+    monkeypatch.delenv("ANTHROPIC_AUTH_TOKEN", raising=False)
+    monkeypatch.delenv("CURIE_AUTH_MODE", raising=False)
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    (repo / "dynamic-target.txt").write_text("next\n")
+    (repo / CHANGE).write_text('VALUE = "initial"\n')
+    tests_dir = repo / "unitconv" / "tests"
+    tests_dir.mkdir(parents=True)
+    (tests_dir / "test_ok.py").write_text(
+        "import unittest\n\n"
+        "class OkTest(unittest.TestCase):\n"
+        "    def test_ok(self) -> None:\n"
+        "        pass\n"
+    )
+    for git_args in (
+        ("init", "-q"),
+        ("config", "user.email", "acme-bot@example.com"),
+        ("config", "user.name", "Acme Bot"),
+        ("add", "."),
+        ("commit", "-q", "-m", "initial fixture"),
+    ):
+        subprocess.run(["git", *git_args], cwd=repo, check=True, capture_output=True)
+    expected_head = subprocess.run(
+        ["git", "rev-parse", "HEAD"], cwd=repo, check=True, capture_output=True, text=True
+    ).stdout.strip()
+
+    model.mode("hold")
+    model.start()
+
+    async def exercise_hold() -> tuple[bool, list[str]]:
+        options = build_options(
+            plugins=[],
+            model="claude-sonnet-4-6",
+            system_prompt="Verify the example repository.",
+            max_turns=6,
+            max_budget_usd=None,
+            resume=None,
+            cwd=str(repo),
+            env={
+                "ANTHROPIC_API_KEY": "sk-ant-PLACEHOLDER",
+                "ANTHROPIC_BASE_URL": model.base_url,
+                "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",
+                "DISABLE_TELEMETRY": "1",
+            },
+        )
+        session = ClaudeAgentSession(options)
+        hold_dispatched = asyncio.Event()
+        turn_done = asyncio.Event()
+        tool_errors: list[str] = []
+
+        async def drain_turn() -> None:
+            try:
+                async for message in session.receive_turn():
+                    if isinstance(message, StreamedToolUseBoundary) and model.observations():
+                        hold_dispatched.set()
+                    content = getattr(message, "content", None)
+                    if isinstance(content, list):
+                        for block in content:
+                            if getattr(block, "is_error", None) is True:
+                                tool_errors.append(str(getattr(block, "content", "")))
+            finally:
+                turn_done.set()
+
+        await session.connect()
+        turn_task: asyncio.Task[None] | None = None
+        try:
+            await session.query("Verify the example repository.")
+            turn_task = asyncio.create_task(drain_turn())
+            await asyncio.wait_for(hold_dispatched.wait(), timeout=20.0)
+            with contextlib.suppress(TimeoutError):
+                await asyncio.wait_for(turn_done.wait(), timeout=2.0)
+            stayed_live = not turn_done.is_set()
+            if stayed_live:
+                await session.interrupt()
+            await asyncio.wait_for(turn_task, timeout=15.0)
+            return stayed_live, tool_errors
+        finally:
+            if turn_task is not None and not turn_task.done():
+                turn_task.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await turn_task
+            await session.close()
+
+    stayed_live, tool_errors = asyncio.run(exercise_hold())
+    assert stayed_live, (
+        f"hold mode terminated before interrupt; tool_errors={tool_errors!r}, "
+        f"calls={model.call_evidence()!r}"
+    )
+    assert model.observations() == [
+        {
+            "tool": model.observations()[0]["tool"],
+            "head": expected_head,
+            "target": "next",
+            "value": 'VALUE = "initial"',
+        }
+    ]
+    calls = model.call_evidence()
+    assert len(calls) == 2, calls
+    assert all(call["failed"] == 0 for call in calls), calls
 
 
 @pytest.mark.parametrize("prior_mode", ["publish", "nochange"])
