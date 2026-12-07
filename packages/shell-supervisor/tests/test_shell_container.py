@@ -479,10 +479,13 @@ Path(os.environ["HOME"], "upload-probe.json").write_text(json.dumps(result))
         assert result["enabled"] is enabled
         if enabled:
             assert result["owner"] == 1000 and result["mode"] == 0o400
-            assert set(result["claims"]) == {"reviewer"}
+            assert set(result["claims"]) == {"reviewer", "attachment_upload:reviewer"}
             claims = result["claims"]["reviewer"]
+            assert set(claims) == {"agent", "connector", "exp"}
             assert claims["agent"] == "acme-dev" and claims["connector"] == "reviewer"
             assert before + 3600 <= claims["exp"] <= int(time.time()) + 3600
+            attachment = result["claims"]["attachment_upload:reviewer"]
+            assert attachment == {**claims, "claim": "upload-proof"}
         client.delete_claim("upload-proof", request_timeout_seconds=15)
         assert (
             _docker(
