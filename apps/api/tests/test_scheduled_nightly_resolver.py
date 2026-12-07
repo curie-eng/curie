@@ -34,6 +34,7 @@ from urllib.parse import urlsplit
 
 import httpx
 import pytest
+from curie_api.config import ScheduledPilot
 from curie_api.factory_autonomy import (
     BoundWorkflow,
     ScheduledAdmission,
@@ -47,8 +48,10 @@ from curie_api.forges.github.scheduled_runs import (
     GitHubScheduledRuns,
     ScheduledObservation,
     env_echo,
-    judge,
     work_item_key,
+)
+from curie_api.forges.github.scheduled_runs import (
+    judge as judge_pilot,
 )
 from curie_api.forges.types import RepositoryRef
 
@@ -67,6 +70,20 @@ TEST_FILE = "src/lib/claude_plan_token.test.ts"
 ASSERTION = (
     f"{TEST_FILE} > claude_plan token check > claude_plan token check agrees with the shared vector"
 )
+
+PILOT = ScheduledPilot(
+    target_ref="main",
+    job="UI (lint + vitest + build + Playwright)",
+    test_step="Unit tests (vitest)",
+    dispatch_job="Dispatch scheduled kind CI",
+    verify_job="Verify scheduled kind CI",
+)
+
+
+def judge(
+    source: ScheduledSource, repository: RepositoryRef, observation: ScheduledObservation
+) -> Any:
+    return judge_pilot(source, repository, observation, PILOT)
 
 
 def _load(name: str) -> dict[str, Any]:
@@ -144,7 +161,9 @@ def _run(
             transport=httpx.MockTransport(replay.handler(repository.path)),
             headers=client_headers,
         ) as client:
-            runs = GitHubScheduledRuns(client, api=API, token=TOKEN, repository=repository)
+            runs = GitHubScheduledRuns(
+                client, api=API, token=TOKEN, repository=repository, pilot=PILOT
+            )
             return await call(runs)
 
     return asyncio.run(go()), replay

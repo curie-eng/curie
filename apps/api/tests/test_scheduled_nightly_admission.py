@@ -349,6 +349,18 @@ def _configure(
         bindings=[github_repository_binding(bases=bases[0], default_base=bases[1])],
     )
     monkeypatch.setenv("FACTORY_SCHEDULED_SOURCES", _sources_env() if sources else "[]")
+    monkeypatch.setenv(
+        "FACTORY_SCHEDULED_PILOT",
+        json.dumps(
+            {
+                "target_ref": "main",
+                "job": JOB,
+                "test_step": STEP,
+                "dispatch_job": "Dispatch scheduled kind CI",
+                "verify_job": "Verify scheduled kind CI",
+            }
+        ),
+    )
     for key, value in env.items():
         monkeypatch.setenv(key, value)
     get_settings.cache_clear()

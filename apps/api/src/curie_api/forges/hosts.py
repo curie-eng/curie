@@ -19,7 +19,7 @@ from urllib.parse import urlsplit
 
 import httpx
 
-from curie_api.config import Settings
+from curie_api.config import ScheduledPilot, Settings
 from curie_api.forges import types
 from curie_api.forges.errors import NotFound, Unavailable
 from curie_api.forges.github.code_host import PATH_ID_PREFIX, GitHubCodeHost
@@ -136,13 +136,18 @@ def factory_scheduled_tracker(
 
 
 def factory_scheduled_runs(
-    client: httpx.AsyncClient, *, api: str, token: str, repository: RepositoryRef
+    client: httpx.AsyncClient,
+    *,
+    api: str,
+    token: str,
+    repository: RepositoryRef,
+    pilot: ScheduledPilot,
 ) -> GitHubScheduledRuns:
     """The scheduled CI resolver on one repository's GitHub Actions."""
 
     from curie_api.forges.github.scheduled_runs import GitHubScheduledRuns
 
-    return GitHubScheduledRuns(client, api=api, token=token, repository=repository)
+    return GitHubScheduledRuns(client, api=api, token=token, repository=repository, pilot=pilot)
 
 
 # The GitHub transport failures a factory caller retries on its next pass.

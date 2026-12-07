@@ -6,11 +6,14 @@ import json
 from typing import Any
 
 import pytest
-from curie_api.config import (
-    PILOT_JOB,
-    PILOT_TARGET_REF,
-    PILOT_TEST_STEP,
-    parse_scheduled_sources,
+from curie_api.config import ScheduledPilot, Settings, parse_scheduled_sources
+
+PILOT = ScheduledPilot(
+    target_ref="main",
+    job="UI (lint + vitest + build + Playwright)",
+    test_step="Unit tests (vitest)",
+    dispatch_job="Dispatch scheduled kind CI",
+    verify_job="Verify scheduled kind CI",
 )
 
 
@@ -20,10 +23,10 @@ def _source(**changes: Any) -> dict[str, Any]:
         "repository_id": 1290031396,
         "wrapper_workflow_id": 364994617,
         "cron": "15 6 * * *",
-        "target_ref": PILOT_TARGET_REF,
+        "target_ref": PILOT.target_ref,
         "child_workflow_id": 307513450,
-        "job": PILOT_JOB,
-        "test_step": PILOT_TEST_STEP,
+        "job": PILOT.job,
+        "test_step": PILOT.test_step,
         **changes,
     }
 
@@ -42,8 +45,13 @@ def test_the_pilot_source_parses() -> None:
     [{"target_ref": "next"}, {"job": "API (lint + pytest)"}, {"test_step": "Run tests"}],
 )
 def test_a_source_outside_the_pilot_refuses_boot(changes: dict[str, str]) -> None:
-    with pytest.raises(ValueError, match=r"FACTORY_SCHEDULED_SOURCES\[0\] is invalid"):
-        parse_scheduled_sources(json.dumps([_source(**changes)]))
+    with pytest.raises(ValueError, match="outside the configured pilot"):
+        Settings(factory_scheduled_sources=[_source(**changes)], factory_scheduled_pilot=PILOT)
+
+
+def test_sources_without_pilot_refuse_boot() -> None:
+    with pytest.raises(ValueError, match="FACTORY_SCHEDULED_PILOT is required"):
+        Settings(factory_scheduled_sources=[_source()])
 
 
 @pytest.mark.parametrize("cron", ["15 6 * * *", "30 9 * * *"])

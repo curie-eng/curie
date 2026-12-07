@@ -103,7 +103,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from sqlalchemy.orm import InstrumentedAttribute
 from sqlalchemy.sql.elements import ColumnElement
 
-from .config import ScheduledSourceSetting, Settings
+from .config import ScheduledPilot, ScheduledSourceSetting, Settings
 from .factory_autonomy import (
     AutonomyLevel,
     BoundWorkflow,
@@ -234,11 +234,16 @@ def policy_settings(
 
 
 def scheduled_runs(
-    client: httpx.AsyncClient, *, api: str, token: str, repository: RepositoryRef
+    client: httpx.AsyncClient,
+    *,
+    api: str,
+    token: str,
+    repository: RepositoryRef,
+    pilot: ScheduledPilot,
 ) -> ScheduledRuns:
     from .forges.hosts import factory_scheduled_runs
 
-    return factory_scheduled_runs(client, api=api, token=token, repository=repository)
+    return factory_scheduled_runs(client, api=api, token=token, repository=repository, pilot=pilot)
 
 
 def _retryable() -> tuple[type[BaseException], ...]:
@@ -482,6 +487,7 @@ async def _poll(
 
     registry = forges_registry(settings)
     repository = factory_repository(registry, path=repo, project_id=repository_id)
+    assert settings.factory_scheduled_pilot is not None
     tracker = factory_scheduled_tracker(
         registry, client, repo=repo, repository_id=repository_id, token=token
     )
@@ -492,7 +498,13 @@ async def _poll(
         repo,
         repository,
         installation_id,
-        scheduled_runs(client, api=api, token=token, repository=repository),
+        scheduled_runs(
+            client,
+            api=api,
+            token=token,
+            repository=repository,
+            pilot=settings.factory_scheduled_pilot,
+        ),
         policy,
         tracker,
         default_branch,

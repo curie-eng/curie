@@ -76,7 +76,7 @@ from urllib.parse import quote, urlsplit
 
 import httpx
 
-from curie_api.config import PILOT_JOB, PILOT_TARGET_REF, PILOT_TEST_STEP
+from curie_api.config import ScheduledPilot
 from curie_api.factory_autonomy import (
     ChildRun,
     ExclusionReason,
@@ -93,8 +93,6 @@ from curie_api.github_review_events import FeedbackIgnored
 
 from .transport import get_github_json, github_headers, parse_time
 
-WRAPPER_DISPATCH_JOB = "Dispatch scheduled kind CI"
-WRAPPER_VERIFY_JOB = "Verify scheduled kind CI"
 ACTIONS_BOT_LOGIN = "github-actions[bot]"
 WORK_ITEM_KEY_PREFIX = "scheduled-ci:v1:"
 UNHANDLED_ERROR_TITLE = "Unhandled error"
@@ -314,7 +312,10 @@ def _assertions(annotations: tuple[FailureAnnotation, ...]) -> tuple[str, ...] |
 
 
 def judge(
-    source: ScheduledSource, repository: RepositoryRef, observation: ScheduledObservation
+    source: ScheduledSource,
+    repository: RepositoryRef,
+    observation: ScheduledObservation,
+    pilot: ScheduledPilot,
 ) -> tuple[ScheduledAdmission, ...] | ScheduledExclusion:
     """Map observed facts to admissions or exactly one exclusion (module docstring)."""
 
@@ -326,12 +327,10 @@ def judge(
         )
 
     if (source.target_ref, source.job, source.test_step) != (
-        PILOT_TARGET_REF,
-        PILOT_JOB,
-        PILOT_TEST_STEP,
+        pilot.target_ref,
+        pilot.job,
+        pilot.test_step,
     ):
-        # Defense in depth: settings refuse this at boot; a source built any other
-        # way still never admits outside the pilot (main, the UI job, the vitest step).
         return exclude("unresolved")
     if (
         source.workflow.repository != repository
@@ -458,12 +457,19 @@ class GitHubScheduledRuns:
     """The production `ResolveScheduledRun` over GitHub's REST API."""
 
     def __init__(
-        self, client: httpx.AsyncClient, *, api: str, token: str, repository: RepositoryRef
+        self,
+        client: httpx.AsyncClient,
+        *,
+        api: str,
+        token: str,
+        repository: RepositoryRef,
+        pilot: ScheduledPilot,
     ) -> None:
         owner, slash, name = repository.path.partition("/")
         if not slash or not owner or not name or "/" in name:
             raise ValueError("repository.path must be owner/name")
         self._client = client
+        self._pilot = pilot
         self._token = token
         self._repository = repository
         self._repository_id = int(repository.project_id)
@@ -475,7 +481,7 @@ class GitHubScheduledRuns:
         self, source: ScheduledSource, wrapper_run_id: int
     ) -> tuple[ScheduledAdmission, ...] | ScheduledExclusion:
         observation = await self.observe(source, wrapper_run_id)
-        result = judge(source, self._repository, observation)
+        result = judge(source, self._repository, observation, self._pilot)
         if isinstance(result, tuple) and not result:
             # The contract never returns an empty tuple: no admission needs an exclusion.
             return ScheduledExclusion(
@@ -691,8 +697,8 @@ class GitHubScheduledRuns:
 
         # 2. The wrapper's attempt 1 jobs.
         jobs = await self._attempt_jobs("wrapper_jobs", wrapper_run_id, 1)
-        dispatch = _one_job(jobs, WRAPPER_DISPATCH_JOB)
-        verify = _one_job(jobs, WRAPPER_VERIFY_JOB)
+        dispatch = _one_job(jobs, self._pilot.dispatch_job)
+        verify = _one_job(jobs, self._pilot.verify_job)
         if dispatch is None or verify is None:
             raise _Stop("wrapper_jobs", "wrapper_jobs_not_found")
         dispatch_id, verify_id = _int(dispatch.get("id")), _int(verify.get("id"))

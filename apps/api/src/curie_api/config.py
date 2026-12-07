@@ -74,12 +74,21 @@ _DNS_LABEL = re.compile(r"[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?")
 GRANT_STORE_SECRET_KEY = "valkeyPassword"
 
 
-# The scheduled CI pilot admits one signal only: a Vitest assertion failure in
-# the required UI job of the nightly child run on main (ADR 0299). Settings and
-# the resolver both hold to it, so a misconfigured source cannot widen it.
-PILOT_TARGET_REF = "main"
-PILOT_JOB = "UI (lint + vitest + build + Playwright)"
-PILOT_TEST_STEP = "Unit tests (vitest)"
+class ScheduledPilot(BaseModel):
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    target_ref: str = Field(min_length=1)
+    job: str = Field(min_length=1)
+    test_step: str = Field(min_length=1)
+    dispatch_job: str = Field(min_length=1)
+    verify_job: str = Field(min_length=1)
+
+    @field_validator("target_ref", "job", "test_step", "dispatch_job", "verify_job")
+    @classmethod
+    def _text(cls, value: str) -> str:
+        if not value.strip() or value != value.strip():
+            raise ValueError("must be non-empty text without surrounding whitespace")
+        return value
 
 
 class ScheduledSourceSetting(BaseModel):
@@ -88,8 +97,7 @@ class ScheduledSourceSetting(BaseModel):
     The wrapper workflow fires on ``cron`` in ``repository`` (its immutable id
     is ``repository_id``; the path is for display) and dispatches the child
     workflow on ``target_ref``; a failure of ``test_step`` in ``job`` is the
-    signal. Every field is required and unknown fields are refused. The pilot
-    admits only ``PILOT_TARGET_REF``, ``PILOT_JOB`` and ``PILOT_TEST_STEP``.
+    signal. Every field is required and unknown fields are refused.
     """
 
     model_config = ConfigDict(frozen=True, extra="forbid")
@@ -114,16 +122,6 @@ class ScheduledSourceSetting(BaseModel):
         if not value.strip() or value != value.strip():
             raise ValueError("must be non-empty text without surrounding whitespace")
         return value
-
-    @model_validator(mode="after")
-    def _pilot_scope(self) -> Self:
-        if (self.target_ref, self.job, self.test_step) != (
-            PILOT_TARGET_REF,
-            PILOT_JOB,
-            PILOT_TEST_STEP,
-        ):
-            raise ValueError("target_ref, job and test_step are outside the scheduled CI pilot")
-        return self
 
 
 def parse_scheduled_sources(value: object) -> tuple[ScheduledSourceSetting, ...]:
@@ -515,6 +513,7 @@ class Settings(BaseSettings):
         default=(),
         validation_alias=AliasChoices("FACTORY_SCHEDULED_SOURCES", "factory_scheduled_sources"),
     )
+    factory_scheduled_pilot: ScheduledPilot | None = None
     factory_scheduled_lookback_s: float = Field(default=172800.0, ge=0, allow_inf_nan=False)
     # A failed label delivery is never redelivered by GitHub (#3081). The work
     # item reconciler lists labeled open issues this often and admits any with
@@ -1781,6 +1780,21 @@ class Settings(BaseSettings):
     @classmethod
     def _parse_factory_scheduled_sources(cls, value: object) -> object:
         return parse_scheduled_sources(value)
+
+    @model_validator(mode="after")
+    def _check_scheduled_pilot(self) -> Self:
+        if self.factory_scheduled_sources and self.factory_scheduled_pilot is None:
+            raise ValueError("FACTORY_SCHEDULED_PILOT is required for scheduled sources")
+        pilot = self.factory_scheduled_pilot
+        if pilot is not None:
+            for source in self.factory_scheduled_sources:
+                if (source.target_ref, source.job, source.test_step) != (
+                    pilot.target_ref,
+                    pilot.job,
+                    pilot.test_step,
+                ):
+                    raise ValueError("scheduled source is outside the configured pilot")
+        return self
 
     @field_validator("test_installation_drivers", mode="before")
     @classmethod

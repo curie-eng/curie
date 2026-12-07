@@ -114,10 +114,18 @@ async def resolve(
     target: FixtureTarget, http: Any, *, api: str, token: str, repository: Any
 ) -> Any:
     """Ask the production resolver what the wrapper run admits."""
+    from curie_api.config import ScheduledPilot
     from curie_api.factory_autonomy import ScheduledRunPending, ScheduledRunUnavailable
     from curie_api.forges.github.scheduled_runs import GitHubScheduledRuns
 
-    runs = GitHubScheduledRuns(http, api=api, token=token, repository=repository)
+    pilot = ScheduledPilot(
+        target_ref=target.ref,
+        job=target.job,
+        test_step=target.test_step,
+        dispatch_job="Dispatch scheduled kind CI",
+        verify_job="Verify scheduled kind CI",
+    )
+    runs = GitHubScheduledRuns(http, api=api, token=token, repository=repository, pilot=pilot)
     try:
         return await runs(scheduled_source(target, repository), target.wrapper_run_id)
     except ScheduledRunPending:

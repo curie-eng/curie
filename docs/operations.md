@@ -1927,11 +1927,13 @@ poll pass then makes no Actions request. A malformed value, or two sources with
 the same repository id and wrapper workflow, refuses boot, whatever their
 crons: one source settles every run of its wrapper, so a second source on the
 same wrapper would have its runs recorded as `cron_not_selected` by the first.
-The pilot admits one signal only: a Vitest assertion failure in the required UI
-job of the nightly child run on `main`. A source must set `target_ref` to
-`main`, `job` to `UI (lint + vitest + build + Playwright)` and `test_step` to
-`Unit tests (vitest)`; any other value refuses boot, and the resolver refuses
-to admit for a source outside that scope even if one is built directly.
+`FACTORY_SCHEDULED_PILOT` is a separate JSON object defining the allowed
+`target_ref`, `job` and `test_step`, plus the wrapper's `dispatch_job` and
+`verify_job` names. It is required when sources are configured. Every source
+must match the pilot's ref, job and step or boot is refused; the resolver also
+refuses a source outside that scope when called directly. For the initial
+pilot these values select a Vitest assertion failure in the required UI job
+of the nightly child run on `main`.
 `FACTORY_SCHEDULED_LOOKBACK_S` (default `172800`, two days) bounds discovery:
 each pass reads the wrapper's completed schedule runs created within it, and a
 run still unresolved when it leaves the window is recorded `unresolved`.
@@ -1953,6 +1955,11 @@ The chart has no key for these settings. Set them on the API through
 ```yaml
 api:
   extraEnv:
+    - name: FACTORY_SCHEDULED_PILOT
+      value: >-
+        {"target_ref": "main", "job": "UI (lint + vitest + build + Playwright)",
+        "test_step": "Unit tests (vitest)", "dispatch_job": "Dispatch scheduled kind CI",
+        "verify_job": "Verify scheduled kind CI"}
     - name: FACTORY_SCHEDULED_SOURCES
       value: >-
         [{"repository": "acme/app", "repository_id": 123456789,
