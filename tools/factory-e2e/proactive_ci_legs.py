@@ -29,11 +29,14 @@ from urllib.parse import quote, unquote, urlsplit, urlunsplit
 from proactive_ci_admission import (
     GENUINE_TRIGGER,
     SUBSTITUTED_TRIGGER,
+    WRAPPER_DISPATCH_JOB,
+    WRAPPER_VERIFY_JOB,
     Refused,
     judge_with_post_rules,
     observation_facts,
     resolution_facts,
     resolve_substituted,
+    scheduled_pilot,
 )
 from proactive_ci_observation import (
     REPLAY_API,
@@ -455,8 +458,6 @@ def _repository_record(repository: Any) -> dict[str, Any]:
 
 
 def _tracked_jobs(job: str) -> set[str]:
-    from curie_api.forges.github.scheduled_runs import WRAPPER_DISPATCH_JOB, WRAPPER_VERIFY_JOB
-
     return {WRAPPER_DISPATCH_JOB, WRAPPER_VERIFY_JOB, job}
 
 
@@ -466,7 +467,8 @@ async def assert_faithful(
     """Refuse unless the trimmed recording replays to the live observation's facts."""
 
     import httpx
-    from curie_api.forges.github.scheduled_runs import GitHubScheduledRuns, ScheduledRunPending
+    from curie_api.factory_autonomy import ScheduledRunPending
+    from curie_api.forges.github.scheduled_runs import GitHubScheduledRuns
 
     expected = raw_observation
     if not isinstance(expected, dict):
@@ -474,7 +476,11 @@ async def assert_faithful(
     replay = _Replay(trimmed_recording, repository.path)
     async with httpx.AsyncClient(transport=httpx.MockTransport(replay)) as http:
         resolver = GitHubScheduledRuns(
-            http, api=REPLAY_API, token="recorded", repository=repository
+            http,
+            api=REPLAY_API,
+            token="recorded",
+            repository=repository,
+            pilot=scheduled_pilot(source),
         )
         try:
             replayed = await resolver.observe(source, expected["wrapper_run_id"])
@@ -602,19 +608,19 @@ async def schedule_read(
     """
 
     import httpx
-    from curie_api.forges.github.scheduled_runs import (
-        GitHubScheduledRuns,
-        ScheduledRunPending,
-        ScheduledRunUnavailable,
-    )
+    from curie_api.factory_autonomy import ScheduledRunPending, ScheduledRunUnavailable
+    from curie_api.forges.github.scheduled_runs import GitHubScheduledRuns
 
     nightly = _nightly(nightly)
     source, repository = _nightly_source(nightly)
+    pilot = scheduled_pilot(source)
     if since is None:
         since = datetime.now(UTC) - timedelta(hours=nightly["lookback_hours"])
     recorder = RecordingTransport(http, read_only=True, repository=nightly["repository"], api=api)
     async with httpx.AsyncClient(transport=recorder, timeout=30) as client:
-        resolver = GitHubScheduledRuns(client, api=api, token=token, repository=repository)
+        resolver = GitHubScheduledRuns(
+            client, api=api, token=token, repository=repository, pilot=pilot
+        )
         try:
             listed = await resolver.completed_schedule_runs(source, since=since)
         except ScheduledRunUnavailable:
@@ -627,7 +633,7 @@ async def schedule_read(
         except ScheduledRunPending:
             raise Unverified("wrapper_pending") from None
         try:
-            result = judge_with_post_rules(source, repository, wrapper_run_id, observation)
+            result = judge_with_post_rules(source, repository, wrapper_run_id, observation, pilot)
         except ScheduledRunUnavailable:
             raise Unverified("observation_retryable") from None
         runs_api = await _runs_api(
@@ -1009,24 +1015,24 @@ async def replay_substituted_resolution(
 
     try:
         import httpx
-        from curie_api.forges.github.scheduled_runs import (
-            GitHubScheduledRuns,
-            ScheduledRunPending,
-            ScheduledRunUnavailable,
-        )
+        from curie_api.factory_autonomy import ScheduledRunPending, ScheduledRunUnavailable
+        from curie_api.forges.github.scheduled_runs import GitHubScheduledRuns
     except ImportError:
         raise Unverified("scheduled_resolver_unavailable") from None
 
     replay = _Replay(recording, target.repository)
     repository = _repository_ref(target.repository, target.repository_id)
     source = scheduled_source(target, repository)
+    pilot = scheduled_pilot(source)
     record: dict[str, Any] = {}
     async with httpx.AsyncClient(transport=httpx.MockTransport(replay)) as http:
         resolver = GitHubScheduledRuns(
-            http, api=REPLAY_API, token="recorded", repository=repository
+            http, api=REPLAY_API, token="recorded", repository=repository, pilot=pilot
         )
         try:
-            await resolve_substituted(resolver, source, repository, target.wrapper_run_id, record)
+            await resolve_substituted(
+                resolver, source, repository, target.wrapper_run_id, record, pilot
+            )
         except ScheduledRunPending:
             raise Unverified("wrapper_pending") from None
         except ScheduledRunUnavailable:
@@ -1110,7 +1116,8 @@ def live_schedule_read(config: dict[str, Any]) -> tuple[dict[str, Any], dict[str
 
 async def _observe_fixture(target: FixtureTarget, token: str) -> tuple[Any, dict[str, Any]]:
     import httpx
-    from curie_api.forges.github.scheduled_runs import GitHubScheduledRuns, ScheduledRunPending
+    from curie_api.factory_autonomy import ScheduledRunPending
+    from curie_api.forges.github.scheduled_runs import GitHubScheduledRuns
 
     repository = _repository_ref(target.repository, target.repository_id)
     source = scheduled_source(target, repository)
@@ -1118,7 +1125,13 @@ async def _observe_fixture(target: FixtureTarget, token: str) -> tuple[Any, dict
         httpx.AsyncHTTPTransport(), read_only=True, repository=target.repository
     )
     async with httpx.AsyncClient(transport=recorder, timeout=30) as client:
-        resolver = GitHubScheduledRuns(client, api=GITHUB_API, token=token, repository=repository)
+        resolver = GitHubScheduledRuns(
+            client,
+            api=GITHUB_API,
+            token=token,
+            repository=repository,
+            pilot=scheduled_pilot(source),
+        )
         try:
             observation = await resolver.observe(source, target.wrapper_run_id)
         except ScheduledRunPending:

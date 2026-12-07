@@ -36,6 +36,9 @@ SUBSTITUTED_TRIGGER = "substituted trigger: event and cron"
 GENUINE_TRIGGER = "genuine schedule"
 SELECTION = "named by harness"
 MAX_PASSES = 20
+# The nightly wrapper's two jobs; a pilot names them (FACTORY_SCHEDULED_PILOT).
+WRAPPER_DISPATCH_JOB = "Dispatch scheduled kind CI"
+WRAPPER_VERIFY_JOB = "Verify scheduled kind CI"
 _SHA = re.compile(r"[0-9a-f]{40}")
 _REPOSITORY = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+")
 
@@ -161,18 +164,33 @@ def resolution_facts(result: Any) -> dict[str, Any]:
 # --- production judgment ----------------------------------------------------------------
 
 
+def scheduled_pilot(source: Any) -> Any:
+    """The pilot scope a deployment configures for ``source``: its target ref,
+    job and test step, and the nightly wrapper's two jobs."""
+
+    from curie_api.config import ScheduledPilot
+
+    return ScheduledPilot(
+        target_ref=source.target_ref,
+        job=source.job,
+        test_step=source.test_step,
+        dispatch_job=WRAPPER_DISPATCH_JOB,
+        verify_job=WRAPPER_VERIFY_JOB,
+    )
+
+
 def judge_with_post_rules(
-    source: Any, repository: Any, wrapper_run_id: int, observation: Any
+    source: Any, repository: Any, wrapper_run_id: int, observation: Any, pilot: Any
 ) -> Any:
     """The production `judge`, then exactly the two post rules of
     `GitHubScheduledRuns.__call__`: an empty tuple is the ``unresolved``
     exclusion, and ``unresolved`` after a read GitHub did not answer raises
     `ScheduledRunUnavailable`."""
 
-    from curie_api.factory_autonomy import ScheduledExclusion
-    from curie_api.forges.github.scheduled_runs import ScheduledRunUnavailable, judge
+    from curie_api.factory_autonomy import ScheduledExclusion, ScheduledRunUnavailable
+    from curie_api.forges.github.scheduled_runs import judge
 
-    result = judge(source, repository, observation)
+    result = judge(source, repository, observation, pilot)
     if isinstance(result, tuple) and not result:
         return ScheduledExclusion(
             repository=repository, wrapper_run_id=wrapper_run_id, reason="unresolved"
@@ -192,17 +210,16 @@ async def resolve_substituted(
     repository: Any,
     wrapper_run_id: int,
     record: dict[str, Any],
+    pilot: Any,
 ) -> Any:
-    """Observe once, substitute the trigger, judge, apply the post rules.
+    """Observe once, substitute the trigger, judge under ``pilot``, apply the
+    post rules.
 
     ``record`` receives the original and substituted facts, the substitution
     and the resolution before anything is raised.
     """
 
-    from curie_api.forges.github.scheduled_runs import (
-        ScheduledRunPending,
-        ScheduledRunUnavailable,
-    )
+    from curie_api.factory_autonomy import ScheduledRunPending, ScheduledRunUnavailable
 
     try:
         observation = await resolver.observe(source, wrapper_run_id)
@@ -214,7 +231,7 @@ async def resolve_substituted(
     record["substitution"] = substitution
     record["substituted"] = observation_facts(substituted)
     try:
-        result = judge_with_post_rules(source, repository, wrapper_run_id, substituted)
+        result = judge_with_post_rules(source, repository, wrapper_run_id, substituted, pilot)
     except ScheduledRunUnavailable:
         record["resolution"] = {"retryable": True}
         raise
@@ -228,8 +245,9 @@ class SubstitutedRuns:
     The listing asks the production listing too and records whether it lists
     the run (a manual run never is), then returns only the named run. Resolving
     observes through the production resolver and substitutes the trigger
-    (`resolve_substituted`). ``already_fixed`` and ``wrapper_created_at``
-    delegate to the production object unchanged.
+    (`resolve_substituted`) under the deployment's configured ``pilot``.
+    ``already_fixed`` and ``wrapper_created_at`` delegate to the production
+    object unchanged.
     """
 
     def __init__(
@@ -238,17 +256,19 @@ class SubstitutedRuns:
         resolver: Any,
         *,
         repository: Any,
+        pilot: Any,
         wrapper_run_id: int,
         record: dict[str, Any],
     ) -> None:
         self._production = production
         self._resolver = resolver
         self._repository = repository
+        self._pilot = pilot
         self._wrapper_run_id = wrapper_run_id
         self._record = record
 
     async def completed_schedule_runs(self, source: Any, *, since: datetime) -> list[int]:
-        from curie_api.forges.github.scheduled_runs import ScheduledRunUnavailable
+        from curie_api.factory_autonomy import ScheduledRunUnavailable
 
         try:
             listed = await self._production.completed_schedule_runs(source, since=since)
@@ -262,7 +282,7 @@ class SubstitutedRuns:
         return [self._wrapper_run_id]
 
     async def __call__(self, source: Any, wrapper_run_id: int) -> Any:
-        from curie_api.forges.github.scheduled_runs import ScheduledRunUnavailable
+        from curie_api.factory_autonomy import ScheduledRunUnavailable
 
         if wrapper_run_id != self._wrapper_run_id:
             # Left unsettled for the production poller; never judged here.
@@ -273,7 +293,12 @@ class SubstitutedRuns:
         self._record["calls"] = self._record.get("calls", 0) + 1
         try:
             return await resolve_substituted(
-                self._resolver, source, self._repository, wrapper_run_id, self._record
+                self._resolver,
+                source,
+                self._repository,
+                wrapper_run_id,
+                self._record,
+                self._pilot,
             )
         except Refused as refusal:
             self._record["refusal"] = str(refusal)
@@ -636,11 +661,16 @@ async def drive(
     record: dict[str, Any] = {}
     original = intake.scheduled_runs
 
-    def substituted(client: Any, *, api: str, token: str, repository: Any) -> SubstitutedRuns:
+    def substituted(
+        client: Any, *, api: str, token: str, repository: Any, pilot: Any
+    ) -> SubstitutedRuns:
+        # ``pilot`` is the installed settings' FACTORY_SCHEDULED_PILOT, as
+        # production intake passes it.
         return SubstitutedRuns(
-            original(client, api=api, token=token, repository=repository),
-            GitHubScheduledRuns(client, api=api, token=token, repository=repository),
+            original(client, api=api, token=token, repository=repository, pilot=pilot),
+            GitHubScheduledRuns(client, api=api, token=token, repository=repository, pilot=pilot),
             repository=repository,
+            pilot=pilot,
             wrapper_run_id=target.wrapper_run_id,
             record=record,
         )

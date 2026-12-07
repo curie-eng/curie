@@ -24,9 +24,12 @@ from proactive_ci_admission import (
     GENUINE_TRIGGER,
     SELECTION,
     SUBSTITUTED_TRIGGER,
+    WRAPPER_DISPATCH_JOB,
+    WRAPPER_VERIFY_JOB,
     Refused,
     observation_facts,
     resolve_substituted,
+    scheduled_pilot,
     substitute_trigger,
 )
 from proactive_ci_legs import (
@@ -296,16 +299,14 @@ async def _record(recording: dict) -> tuple[FixtureTarget, dict]:
         types.GITHUB, "github.com", str(target.repository_id), target.repository
     )
     record: dict = {}
+    source = scheduled_source(target, repository)
+    pilot = scheduled_pilot(source)
     async with httpx.AsyncClient(transport=httpx.MockTransport(replay)) as http:
         resolver = GitHubScheduledRuns(
-            http, api=REPLAY_API, token="recorded", repository=repository
+            http, api=REPLAY_API, token="recorded", repository=repository, pilot=pilot
         )
         await resolve_substituted(
-            resolver,
-            scheduled_source(target, repository),
-            repository,
-            target.wrapper_run_id,
-            record,
+            resolver, source, repository, target.wrapper_run_id, record, pilot
         )
     assert replay.unmatched == 0
     return target, record
@@ -927,8 +928,6 @@ def test_leg2_binding_deploys_no_bundle(bundle, deployed):
 
 
 def _tracked_jobs() -> set[str]:
-    from curie_api.forges.github.scheduled_runs import WRAPPER_DISPATCH_JOB, WRAPPER_VERIFY_JOB
-
     return {WRAPPER_DISPATCH_JOB, WRAPPER_VERIFY_JOB, "UI (lint + vitest + build + Playwright)"}
 
 
@@ -1481,6 +1480,72 @@ def test_leg2_drive_with_a_wired_store_goes_on_to_read_the_repository(monkeypatc
     assert engine.disposed
 
 
+def test_leg2_drive_patch_takes_production_wiring_and_the_configured_pilot(monkeypatch):
+    # Production intake calls `scheduled_runs` with the configured pilot; the
+    # substituted patch must take exactly those arguments and judge under it.
+    import contextlib
+    import inspect
+
+    import curie_api.config as config
+    import curie_api.forges.github.tracker as tracker
+    from curie_api import factory_scheduled_intake as intake
+    from curie_api.forges import types
+
+    target, engine, _sessionmaker, _seen = _drive_stubs(
+        monkeypatch, cron=load(DISPATCH)["target"]["cron"], policy=object()
+    )
+    production = inspect.signature(intake.scheduled_runs)
+    pilot = scheduled_pilot(config.get_settings().factory_scheduled_sources[0])
+    repository = types.RepositoryRef(
+        types.GITHUB, "github.com", str(target.repository_id), target.repository
+    )
+    built = []
+
+    async def readable(*_args, **_kwargs):
+        return {"id": target.repository_id, "full_name": target.repository}
+
+    async def poll(_sessionmaker, _settings, client, **_kwargs):
+        patch = intake.scheduled_runs
+        assert inspect.signature(patch).parameters.keys() == production.parameters.keys()
+        built.append(
+            patch(
+                client,
+                api="https://api.github.com",
+                token="t",
+                repository=repository,
+                pilot=pilot,
+            )
+        )
+
+    async def facts(*_args):
+        return {"observation": None, "items": []}
+
+    async def bindings(*_args):
+        return []
+
+    async def no_issues(*_args, **_kwargs):
+        return []
+
+    @contextlib.asynccontextmanager
+    async def unlocked(*_args):
+        yield
+
+    monkeypatch.setattr(tracker, "read_repository", readable)
+    monkeypatch.setattr(intake, "poll_scheduled", poll)
+    monkeypatch.setattr(intake, "_bindings", bindings)
+    monkeypatch.setattr(proactive_ci_admission, "_database_facts", facts)
+    monkeypatch.setattr(proactive_ci_admission, "_issues", no_issues)
+    monkeypatch.setattr(proactive_ci_admission, "_poll_lock", unlocked)
+    asyncio.run(proactive_ci_admission.drive(target, 1))
+    (runs,) = built
+    assert isinstance(runs, proactive_ci_admission.SubstitutedRuns)
+    assert runs._pilot is pilot
+    assert runs._resolver._pilot is pilot and runs._production._pilot is pilot
+    # The patch is this process's only, and is undone after the passes.
+    assert intake.scheduled_runs.__name__ == "scheduled_runs"
+    assert engine.disposed
+
+
 @pytest.mark.parametrize(
     ("event", "observation", "reason"),
     [
@@ -1712,9 +1777,22 @@ def test_leg2_release_binds_the_fixture_and_names_it_the_only_source():
     (binding,) = values["factory"]["bindings"]
     (repo,) = binding["repos"]
     assert (repo["projectId"], repo["path"]) == (str(target.repository_id), target.repository)
-    (env,) = values["api"]["extraEnv"]
-    (source,) = json.loads(env["value"])
+    env = {entry["name"]: entry["value"] for entry in values["api"]["extraEnv"]}
+    assert len(env) == len(values["api"]["extraEnv"])
+    assert set(env) == {"FACTORY_SCHEDULED_SOURCES", "FACTORY_SCHEDULED_PILOT"}
+    (source,) = json.loads(env["FACTORY_SCHEDULED_SOURCES"])
     assert source["repository_id"] == target.repository_id
+    # Settings refuse a source outside the pilot at boot.
+    pilot = json.loads(env["FACTORY_SCHEDULED_PILOT"])
+    assert (pilot["target_ref"], pilot["job"], pilot["test_step"]) == (
+        source["target_ref"],
+        source["job"],
+        source["test_step"],
+    )
+    assert (pilot["dispatch_job"], pilot["verify_job"]) == (
+        WRAPPER_DISPATCH_JOB,
+        WRAPPER_VERIFY_JOB,
+    )
 
 
 class _FixtureBranches:

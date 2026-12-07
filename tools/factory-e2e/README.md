@@ -2043,7 +2043,9 @@ and neither a production code path:
    admission. The fixture's `wrapper_run_id` is a manual (`workflow_dispatch`)
    wrapper run whose child has a real red Vitest assertion. The live leg
    installs the candidate with `FACTORY_SCHEDULED_SOURCES` naming the fixture
-   as its one source, the default service model auth mode and no model key,
+   as its one source and `FACTORY_SCHEDULED_PILOT` covering it (the drive's
+   substituted resolver judges under that configured pilot, as production
+   intake does), the default service model auth mode and no model key,
    webhook intake (so no timer poll pass runs) and a deployment binding naming
    the fixture. It binds the factory agent to the fixture with no bundle,
    enrolls the fixture wrapper workflow in the agent's autonomy policy (intake
