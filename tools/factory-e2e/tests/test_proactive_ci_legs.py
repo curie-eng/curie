@@ -14,6 +14,7 @@ import subprocess
 import sys
 import uuid
 from pathlib import Path
+from urllib.parse import urlsplit
 
 import httpx
 import proactive_ci_admission
@@ -952,12 +953,19 @@ def test_leg2_trim_drops_human_actors_and_keeps_the_bot():
     assert "octo-person" not in serialized and "octo-trigger" not in serialized
 
 
+_SYNTHETIC_LOG_HOST = "recorded.blob.core.windows.net"
+
+
+def _host(url: str) -> str | None:
+    return urlsplit(url).hostname
+
+
 def _with_real_log_urls(recording: dict) -> dict:
     raw = copy.deepcopy(recording)
     for exchange in raw["exchanges"]:
         for holder, field in ((exchange, "url"), (exchange.get("headers") or {}, "location")):
             value = holder.get(field)
-            if isinstance(value, str) and "recorded.blob.core.windows.net" in value:
+            if isinstance(value, str) and _host(value) == _SYNTHETIC_LOG_HOST:
                 holder[field] = value.replace(
                     "recorded.blob.core.windows.net/actions-results/recorded/job-",
                     "examplestorage.blob.core.windows.net/actions-results/"
@@ -973,7 +981,7 @@ def test_leg2_trim_replaces_private_log_storage_paths():
     text = json.dumps(trimmed)
     assert "examplestorage" not in text and "00000000-0000-4000-8000-00000000abcd" not in text
     redirects = [e for e in trimmed["exchanges"] if e["status"] == 302]
-    blobs = [e for e in trimmed["exchanges"] if "blob.core.windows.net" in e["url"]]
+    blobs = [e for e in trimmed["exchanges"] if _host(e["url"]) == _SYNTHETIC_LOG_HOST]
     assert redirects and len(blobs) == len(redirects)
     # Each redirect points at exactly the URL its recorded GET was made to.
     assert [e["headers"]["location"] for e in redirects] == [e["url"] for e in blobs]
@@ -1018,7 +1026,7 @@ def test_leg2_trim_redacts_signed_log_queries():
         location = (exchange.get("headers") or {}).get("location")
         if location:
             exchange["headers"]["location"] = location.split("?")[0] + "?sig=s3cr3t&se=1"
-        if exchange["url"].startswith("https://"):
+        if urlsplit(exchange["url"]).scheme == "https":
             exchange["url"] = exchange["url"].split("?")[0] + "?sig=s3cr3t&se=1"
     trimmed = trim_recording(raw, jobs=_tracked_jobs(), anonymize={})
     assert "s3cr3t" not in json.dumps(trimmed)
