@@ -55,12 +55,12 @@ from .factory_autonomy import (
     DecisionSuperseded,
 )
 from .factory_slack import (
-    _linked_code_host,
-    _links,
-    _mapping,
-    _receiving_team,
-    _resolve,
-    _Source,
+    SlackSource,
+    code_host_links,
+    linked_code_host,
+    receiving_team,
+    resolve_slack_principal,
+    thread_mapping,
 )
 from .forges.errors import ForgeError
 from .forges.registry import forges_registry
@@ -116,7 +116,7 @@ def _result(
 async def decide(
     session: AsyncSession,
     receipt: SlackMentionReceipt,
-    source: _Source,
+    source: SlackSource,
     *,
     settings: Settings,
     client: httpx.AsyncClient,
@@ -131,7 +131,7 @@ async def decide(
     governed = governed_items(settings)
     registry = forges_registry(settings)
     async with AsyncSession(bind=session.bind) as reader:
-        mapping = await _mapping(reader, source)
+        mapping = await thread_mapping(reader, source)
         if mapping is None:
             return _answer("not_mapped", reference)
         work_item_id = mapping[0]
@@ -141,7 +141,7 @@ async def decide(
         item = await governed.lookup(reader, work_item_id)
         if item is None:
             return _answer("decision_not_eligible", reference, reason="not_governed")
-        resolution = await _resolve(reader, source, evidence)
+        resolution = await resolve_slack_principal(reader, source, evidence)
         if resolution.status != "resolved" or resolution.principal_id is None:
             return _answer("sender_unverified", reference)
         principal_id = resolution.principal_id
@@ -149,10 +149,10 @@ async def decide(
         # the team it arrived on must be this identity's installation.
         if (
             source.team_id is not None
-            and await _receiving_team(reader, resolution) != source.team_id
+            and await receiving_team(reader, resolution) != source.team_id
         ):
             return _answer("receipt_mismatch", reference)
-        linked = await _linked_code_host(
+        linked = await linked_code_host(
             reader, registry, client, principal_id, item.repository, item.installation_id
         )
         if isinstance(linked, FactorySlackSteerOut):
@@ -179,9 +179,9 @@ async def decide(
             principal is None
             or principal.tenant_id != DEFAULT_TENANT_ID
             or not await principal_is_active(fenced, principal)
-            or await _resolve(fenced, source, evidence) != resolution
-            or await _links(fenced, principal_id, item.repository) != [link]
-            or await _mapping(fenced, source) != mapping
+            or await resolve_slack_principal(fenced, source, evidence) != resolution
+            or await code_host_links(fenced, principal_id, item.repository) != [link]
+            or await thread_mapping(fenced, source) != mapping
         ):
             return fd.refused("actor_not_eligible")
         return None

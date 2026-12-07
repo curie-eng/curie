@@ -92,7 +92,7 @@ class _Link:
 
 
 @dataclass(frozen=True, kw_only=True, repr=False)
-class _Source:
+class SlackSource:
     delivery_id: str
     channel_identity: str
     team_id: str | None
@@ -128,7 +128,7 @@ class SlackVoiceAuthorization:
 
     work_item_id: uuid.UUID
     principal_id: uuid.UUID
-    source: _Source
+    source: SlackSource
     resolution: Resolution
     link: _Link
     login: str
@@ -200,7 +200,7 @@ def _receipt(data: FactorySlackSteerIn) -> tuple[SlackMentionReceipt, SlackEvide
     return receipt, evidence
 
 
-def _voice_source(data: FactorySlackSteerIn, evidence: SlackEvidence) -> _Source | None:
+def _voice_source(data: FactorySlackSteerIn, evidence: SlackEvidence) -> SlackSource | None:
     """Bind the adapter's verified file receipt to this delivery and its sender evidence."""
 
     receipt = data.receipt
@@ -234,7 +234,7 @@ def _voice_source(data: FactorySlackSteerIn, evidence: SlackEvidence) -> _Source
         and re.fullmatch(r"[0-9]+\.[0-9]+", receipt["message_ts"])
     ):
         return None
-    return _Source(
+    return SlackSource(
         delivery_id=data.delivery_id,
         channel_identity=data.channel_identity,
         channel=data.channel,
@@ -249,8 +249,8 @@ def _voice_source(data: FactorySlackSteerIn, evidence: SlackEvidence) -> _Source
     )
 
 
-async def _resolve(
-    session: AsyncSession, data: _Source, evidence: SlackEvidence
+async def resolve_slack_principal(
+    session: AsyncSession, data: SlackSource, evidence: SlackEvidence
 ) -> Resolution:
     return await resolve_principal(
         session,
@@ -261,7 +261,7 @@ async def _resolve(
     )
 
 
-async def _links(
+async def code_host_links(
     session: AsyncSession, principal_id: uuid.UUID, repository: RepositoryRef
 ) -> list[_Link]:
     """The principal's active links in the namespace of ``repository``'s host."""
@@ -366,7 +366,7 @@ def _allowlist(
     return feedback_allowlist(binding, repo)
 
 
-async def _linked_code_host(
+async def linked_code_host(
     session: AsyncSession,
     registry: ForgeRegistry,
     client: httpx.AsyncClient,
@@ -381,7 +381,7 @@ async def _linked_code_host(
         return code_host
     if not supports(code_host.capabilities, Operation.ACCOUNT_LOGIN):
         return _refused("code_host_identity_unsupported")
-    links = await _links(session, principal_id, repository)
+    links = await code_host_links(session, principal_id, repository)
     if not links:
         return _refused("code_host_identity_missing")
     if len(links) != 1:
@@ -404,7 +404,9 @@ async def mapped_slack_root(
     return None if row is None else (row.work_item_id, row.destination_role)
 
 
-async def _mapping(session: AsyncSession, source: _Source) -> tuple[uuid.UUID, str] | None:
+async def thread_mapping(
+    session: AsyncSession, source: SlackSource
+) -> tuple[uuid.UUID, str] | None:
     return await mapped_slack_root(session, source.channel_identity, source.channel, source.root_ts)
 
 
@@ -542,7 +544,7 @@ async def authorize_voice_source(
     return await _authorize(session, source, settings=settings, client=client)
 
 
-async def _receiving_team(session: AsyncSession, resolution: Resolution) -> str | None:
+async def receiving_team(session: AsyncSession, resolution: Resolution) -> str | None:
     team: str | None = await session.scalar(
         select(ProviderInstallation.external_account_id)
         .join(ChannelIdentity, ChannelIdentity.provider_installation_id == ProviderInstallation.id)
@@ -553,7 +555,7 @@ async def _receiving_team(session: AsyncSession, resolution: Resolution) -> str 
 
 async def _authorize(
     session: AsyncSession,
-    source: _Source,
+    source: SlackSource,
     *,
     settings: Settings,
     client: httpx.AsyncClient,
@@ -561,7 +563,7 @@ async def _authorize(
 ) -> SlackVoiceAuthorization | RefusedSteering:
     evidence = SlackEvidence.model_validate_json(source.evidence_json)
     async with AsyncSession(bind=session.bind) as reader:
-        mapping = await _mapping(reader, source)
+        mapping = await thread_mapping(reader, source)
         if mapping is None:
             return RefusedSteering(reason="not_mapped")
         work_item_id, role = mapping
@@ -570,13 +572,13 @@ async def _authorize(
             return RefusedSteering(reason="not_mapped")
         if item.cancelled_at is not None:
             return RefusedSteering(reason="work_item_cancelled")
-        resolution = await _resolve(reader, source, evidence)
+        resolution = await resolve_slack_principal(reader, source, evidence)
         if resolution.status != "resolved" or resolution.principal_id is None:
             return RefusedSteering(reason="sender_unverified")
         principal_id = resolution.principal_id
         if (
             source.team_id is not None
-            and await _receiving_team(reader, resolution) != source.team_id
+            and await receiving_team(reader, resolution) != source.team_id
         ):
             return RefusedSteering(reason="receipt_mismatch")
         mode = settings.factory_model_auth_mode
@@ -593,7 +595,7 @@ async def _authorize(
         if run.public_channel and not repository_allowed(settings, run.repository):
             return RefusedSteering(reason="repository_mismatch")
         registry = forges_registry(settings)
-        linked = await _linked_code_host(
+        linked = await linked_code_host(
             reader, registry, client, principal_id, run.repository, run.installation_id
         )
         if isinstance(linked, FactorySlackSteerOut):
@@ -684,7 +686,7 @@ async def _owner_facts(
 ) -> tuple[ModelAuthMode, OwnerContext | None]:
     """The mode and owner a steer of the locked ``item`` admits under (#5378).
 
-    A personal WorkItem names the sender as its owner, in the tenant `_resolve`
+    A personal WorkItem names the sender as its owner, in the tenant `resolve_slack_principal`
     resolved the sender in, at the generation the sender is enrolled at now
     (a snapshot until admission locks and checks the enrollment). Admission
     refuses another principal whatever its code host access (``owner_mismatch``),
@@ -767,21 +769,21 @@ async def _lock_authority(
     item = await session.get(
         WorkItem, authority.work_item_id, with_for_update=True, populate_existing=True
     )
-    mapping = await _mapping(session, source)
+    mapping = await thread_mapping(session, source)
     if item is None or mapping is None or mapping[0] != authority.work_item_id:
         return RefusedSteering(reason="target_mismatch")
     evidence = SlackEvidence.model_validate_json(source.evidence_json)
-    current = await _resolve(session, source, evidence)
+    current = await resolve_slack_principal(session, source, evidence)
     if current != authority.resolution or (mapping[1] == "public") != authority.public_source:
         return RefusedSteering(reason="authority_changed")
     if (
         confirmation_evidence is not None
-        and await _resolve(session, source, confirmation_evidence) != current
+        and await resolve_slack_principal(session, source, confirmation_evidence) != current
     ):
         return RefusedSteering(reason="authority_changed")
-    if source.team_id is not None and await _receiving_team(session, current) != source.team_id:
+    if source.team_id is not None and await receiving_team(session, current) != source.team_id:
         return RefusedSteering(reason="authority_changed")
-    if await _links(session, authority.principal_id, item.repository) != [authority.link]:
+    if await code_host_links(session, authority.principal_id, item.repository) != [authority.link]:
         return RefusedSteering(reason="authority_changed")
     if item.cancelled_at is not None:
         return RefusedSteering(reason="authority_changed")
@@ -1059,7 +1061,7 @@ async def admit_confirmed_text(
     """Bind a freshly authenticated confirmation to the caller's locked draft and transaction."""
     if command.work_item_id != authority.work_item_id:
         return RefusedSteering(reason="target_mismatch")
-    mapping = await _mapping(session, authority.source)
+    mapping = await thread_mapping(session, authority.source)
     if mapping is None or mapping[0] != command.work_item_id:
         return RefusedSteering(reason="target_mismatch")
     evidence = _confirmation_evidence(command, authority, confirmation)
@@ -1106,7 +1108,7 @@ async def steer(
     if checked is None:
         return _refused("receipt_mismatch")
     receipt, evidence = checked
-    source = _Source(
+    source = SlackSource(
         delivery_id=data.delivery_id,
         channel_identity=data.channel_identity,
         channel=data.channel,
@@ -1165,7 +1167,7 @@ async def redrive_pending(
 ) -> SteeringDecision:
     """Reread the original actor and current repository before locking and assigning a follow-up."""
     facts = entry.source_facts
-    source = _Source(
+    source = SlackSource(
         delivery_id=facts["original_delivery_id"],
         channel_identity=entry.source_identity,
         channel=entry.source_channel,
