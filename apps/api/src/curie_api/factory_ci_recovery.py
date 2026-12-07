@@ -30,6 +30,7 @@ from .models import (
     ExecutionRequest,
     FactoryBaseTransition,
     FactoryCiObservation,
+    FactoryScheduledItem,
     Publication,
     ThreadPublicationLineage,
     WorkItem,
@@ -124,6 +125,7 @@ async def _seed(session: AsyncSession, limit: int) -> None:
                     newer.work_item_id == WorkItem.id, newer.sequence > ExecutionRequest.sequence
                 ),
                 ~exists().where(FactoryCiObservation.request_id == ExecutionRequest.id),
+                ~exists().where(FactoryScheduledItem.work_item_id == WorkItem.id),
             )
             .order_by(ExecutionRequest.terminal_at)
             .limit(limit)
@@ -322,6 +324,8 @@ async def _read(
             and view.merged is False
             and verdict.kind == "green"
         ):
+            if scheduled:
+                return "invalidated", "scheduled_repair_requires_original_assertion"
             return "completed", None
         return "observing", verdict.reason or verdict.kind
     except ForgeError as exc:

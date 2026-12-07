@@ -68,7 +68,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
-from collections.abc import Callable, Mapping
+from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass, replace
 from datetime import datetime
 from typing import Any, Literal
@@ -81,16 +81,19 @@ from curie_api.factory_autonomy import (
     ChildRun,
     ExclusionReason,
     FailingTest,
+    FullNightly,
     ScheduledAdmission,
     ScheduledExclusion,
     ScheduledRunPending,
     ScheduledRunUnavailable,
     ScheduledSource,
+    Verification,
     WrapperRun,
 )
 from curie_api.forges.types import RepositoryRef
 from curie_api.github_review_events import FeedbackIgnored
 
+from .scheduled_test_evidence import assertion_file, file_counts, unchanged_test_inputs
 from .transport import get_github_json, github_headers, parse_time
 
 ACTIONS_BOT_LOGIN = "github-actions[bot]"
@@ -116,6 +119,10 @@ _TIMESTAMP = re.compile(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z ")
 _ENV_ENTRY = re.compile(r"  ([A-Z_][A-Z0-9_]*): (.*)")
 _RUN_ID = re.compile(r"[1-9][0-9]{0,19}")
 _SHA = re.compile(r"[0-9a-f]{40}")
+_FAILED_JOB_CONCLUSIONS = frozenset(
+    {"failure", "cancelled", "timed_out", "startup_failure", "action_required", "stale"}
+)
+_JOB_CONCLUSIONS = _FAILED_JOB_CONCLUSIONS | {"success", "skipped", "neutral"}
 
 type ObservationStep = Literal[
     "wrapper_run",
@@ -127,6 +134,11 @@ type ObservationStep = Literal[
     "child_jobs",
     "annotations",
     "already_fixed",
+    "repair_nightly",
+    "repair_job",
+    "repair_test_log",
+    "base_test_log",
+    "repair_compare",
 ]
 
 
@@ -152,6 +164,12 @@ class FailureAnnotation:
             and self.title != UNHANDLED_ERROR_TITLE
             and self.message.startswith("AssertionError")
         )
+
+
+@dataclass(frozen=True)
+class NightlyRun:
+    evidence: FullNightly
+    required_job: dict[str, Any] | None
 
 
 @dataclass(frozen=True)
@@ -453,6 +471,15 @@ def _one_job(jobs: list[dict[str, Any]], name: str) -> dict[str, Any] | None:
     return found[0] if len(found) == 1 else None
 
 
+def _job_is_current(job: dict[str, Any], run_id: int, attempt: int, head_sha: str) -> bool:
+    return (
+        _int(job.get("run_id")) == run_id
+        and _int(job.get("run_attempt")) == attempt
+        and job.get("head_sha") == head_sha
+        and job.get("status") == "completed"
+    )
+
+
 class GitHubScheduledRuns:
     """The production `ResolveScheduledRun` over GitHub's REST API."""
 
@@ -476,6 +503,254 @@ class GitHubScheduledRuns:
         self._api = api.rstrip("/")
         self._repo = f"{quote(owner, safe='')}/{quote(name, safe='')}"
         self._base = f"{self._api}/repos/{self._repo}"
+
+    async def read_repair_job(
+        self, source: ScheduledSource, pull_number: int, branch: str, head_sha: str
+    ) -> bool:
+        if source.workflow.repository != self._repository or not _SHA.fullmatch(head_sha):
+            return False
+        try:
+            body = await self._json(
+                "repair_job",
+                f"/actions/workflows/{source.child_workflow_id}/runs",
+                {"event": "pull_request", "branch": branch, "head_sha": head_sha, "per_page": 30},
+            )
+            runs = body.get("workflow_runs")
+            if (
+                not isinstance(runs, list)
+                or len(runs) != _int(body.get("total_count"))
+                or not all(isinstance(run, dict) for run in runs)
+            ):
+                return False
+            candidates: list[tuple[datetime, int, int]] = []
+            for run in runs:
+                pulls = run.get("pull_requests")
+                if (
+                    run.get("event") != "pull_request"
+                    or _int(run.get("workflow_id")) != source.child_workflow_id
+                    or _repository_id(run) != self._repository_id
+                    or run.get("head_sha") != head_sha
+                    or run.get("head_branch") != branch
+                    or not isinstance(pulls, list)
+                    or not any(
+                        isinstance(pull, dict) and pull.get("number") == pull_number
+                        for pull in pulls
+                    )
+                ):
+                    continue
+                created = parse_time(run.get("created_at"))
+                run_id, attempt = _int(run.get("id")), _int(run.get("run_attempt"))
+                if (
+                    created is None
+                    or run_id is None
+                    or run_id <= 0
+                    or attempt is None
+                    or attempt < 1
+                ):
+                    return False
+                candidates.append((created, run_id, attempt))
+            if not candidates:
+                return False
+            _, run_id, attempt = max(candidates)
+            jobs = await self._attempt_jobs("repair_job", run_id, attempt)
+        except _Stop as stop:
+            raise ScheduledRunUnavailable(stop.reason) from None
+        job = _one_job(jobs, source.job)
+        if (
+            job is None
+            or not _job_is_current(job, run_id, attempt, head_sha)
+            or job.get("conclusion") != "success"
+        ):
+            return False
+        job_id, steps = _int(job.get("id")), _steps(job)
+        tests = [step.conclusion for step in steps or () if step.name == source.test_step]
+        return job_id is not None and job_id > 0 and tests == ["success"]
+
+    async def dispatch_nightly(
+        self,
+        source: ScheduledSource,
+        branch: str,
+        head_sha: str,
+        *,
+        claim: Callable[[], Awaitable[bool]],
+    ) -> int | None:
+        if source.workflow.repository != self._repository or not _SHA.fullmatch(head_sha):
+            return None
+        try:
+            ref = await self._json("repair_nightly", f"/branches/{quote(branch, safe='')}")
+            commit = ref.get("commit")
+            if not isinstance(commit, dict) or commit.get("sha") != head_sha:
+                return None
+            if not await claim():
+                return None
+            # Admission requires the wrapper's NIGHTLY=true. GitHub can move
+            # the branch between this read and dispatch, so verify the run SHA.
+            response = await self._client.post(
+                f"{self._base}/actions/workflows/{source.child_workflow_id}/dispatches",
+                headers=github_headers(self._token),
+                json={"ref": branch, "inputs": {"nightly": "true"}, "return_run_details": True},
+                follow_redirects=False,
+            )
+            body = response.json() if response.status_code == 200 else None
+        except (_Stop, httpx.HTTPError, ValueError):
+            raise ScheduledRunUnavailable("nightly_dispatch_unconfirmed") from None
+        run_id = _int(body.get("workflow_run_id")) if isinstance(body, dict) else None
+        if run_id is None or run_id <= 0:
+            raise ScheduledRunUnavailable("nightly_dispatch_unconfirmed")
+        return run_id
+
+    async def read_full_nightly(
+        self, source: ScheduledSource, run_id: int, branch: str, head_sha: str
+    ) -> NightlyRun | None:
+        if source.workflow.repository != self._repository or not _SHA.fullmatch(head_sha):
+            return None
+        try:
+            run = await self._json("repair_nightly", f"/actions/runs/{run_id}")
+            attempt = _int(run.get("run_attempt"))
+            conclusion = _str(run.get("conclusion"))
+            if (
+                _int(run.get("id")) != run_id
+                or _int(run.get("workflow_id")) != source.child_workflow_id
+                or _repository_id(run) != self._repository_id
+                or run.get("event") != "workflow_dispatch"
+                or run.get("head_sha") != head_sha
+                or run.get("head_branch") != branch
+                or attempt is None
+                or attempt < 1
+                or run.get("status") != "completed"
+                or conclusion not in _JOB_CONCLUSIONS
+            ):
+                return None
+            jobs = await self._attempt_jobs("repair_nightly", run_id, attempt)
+        except _Stop as stop:
+            raise ScheduledRunUnavailable(stop.reason) from None
+        if any(
+            not _job_is_current(job, run_id, attempt, head_sha)
+            or _str(job.get("conclusion")) not in _JOB_CONCLUSIONS
+            or not _str(job.get("name"))
+            for job in jobs
+        ):
+            return None
+        required = _one_job(jobs, source.job)
+        required_result: Literal["success", "failure", "skipped", "missing"] = "missing"
+        if required is not None:
+            required_conclusion = required.get("conclusion")
+            if required_conclusion == "success" or required_conclusion == "skipped":
+                required_result = required_conclusion
+            else:
+                required_result = "failure"
+        result: Literal["success", "failure", "incomplete"] = "incomplete"
+        if conclusion == "success":
+            result = "success"
+        elif conclusion == "failure":
+            result = "failure"
+        evidence = FullNightly(
+            workflow_id=source.child_workflow_id,
+            run_id=run_id,
+            attempt=attempt,
+            head_sha=head_sha,
+            origin="factory_dispatch",
+            conclusion=result,
+            required_job=required_result,
+            failed_jobs=tuple(
+                sorted(
+                    {
+                        job["name"]
+                        for job in jobs
+                        if job["name"] != source.job
+                        and job["conclusion"] in _FAILED_JOB_CONCLUSIONS
+                    }
+                )
+            ),
+        )
+        return NightlyRun(evidence, required)
+
+    async def observe_repair(
+        self,
+        source: ScheduledSource,
+        admission: ScheduledAdmission,
+        run_id: int,
+        branch: str,
+        head_sha: str,
+    ) -> tuple[Verification | None, str | None]:
+        nightly = await self.read_full_nightly(source, run_id, branch, head_sha)
+        if nightly is None:
+            return None, "nightly_run_unconfirmed"
+        job = nightly.required_job
+        job_id = _int(job.get("id")) if job is not None else None
+        if job is None or job_id is None or job_id <= 0:
+            return None, "nightly_required_job_missing"
+        evidence = nightly.evidence
+        try:
+            state, reason = await self._observe_assertion(
+                source, admission, job_id=job_id, job=job, head_sha=head_sha
+            )
+        except _Stop as stop:
+            if stop.retryable:
+                raise ScheduledRunUnavailable(f"{stop.step}_{stop.reason}") from None
+            state, reason = "unverified", f"{stop.step}_{stop.reason}"
+        return Verification(head_sha, run_id, job_id, evidence.attempt, state, evidence), reason
+
+    async def _observe_assertion(
+        self,
+        source: ScheduledSource,
+        admission: ScheduledAdmission,
+        *,
+        job_id: int,
+        job: dict[str, Any],
+        head_sha: str,
+    ) -> tuple[Literal["passed", "failed", "unverified"], str | None]:
+        if (
+            admission.repository != self._repository
+            or admission.child.workflow_id != source.child_workflow_id
+            or admission.failing_test.job != source.job
+            or not _SHA.fullmatch(admission.head_sha)
+        ):
+            return "unverified", "admitted_test_mismatch"
+        title = admission.failing_test.assertion
+        steps = _steps(job)
+        if job.get("conclusion") == "failure" and steps is not None:
+            if failed_at_test_step(steps, source.test_step):
+                annotations = await self._failure_annotations(job_id)
+                if any(annotation.title == title for annotation in annotations):
+                    return "failed", "original_assertion_failed"
+            return "unverified", "nightly_failed_without_admitted_assertion"
+        if job.get("conclusion") != "success" or [
+            step.conclusion for step in steps or () if step.name == source.test_step
+        ] != ["success"]:
+            return "unverified", "nightly_test_step_unconfirmed"
+
+        file = assertion_file(title)
+        if file is None:
+            return "unverified", "admitted_assertion_file_unreadable"
+        current = file_counts(await self._job_log("repair_test_log", job_id), file)
+        if current is None or current.failed:
+            return "unverified", "repair_test_file_counts_unconfirmed"
+
+        base_jobs = await self._attempt_jobs("base_test_log", admission.child.run_id, 1)
+        base_job = _one_job(base_jobs, source.job)
+        base_id = _int(base_job.get("id")) if base_job is not None else None
+        if (
+            base_job is None
+            or base_id is None
+            or base_id <= 0
+            or not _job_is_current(base_job, admission.child.run_id, 1, admission.head_sha)
+            or base_job.get("conclusion") != "failure"
+        ):
+            return "unverified", "admitted_job_unconfirmed"
+        base = file_counts(await self._job_log("base_test_log", base_id), file)
+        if base is None or not base.failed:
+            return "unverified", "admitted_test_file_counts_unconfirmed"
+        if (current.tests, current.skipped, current.todo) != (base.tests, base.skipped, base.todo):
+            return "unverified", "test_file_counts_changed"
+
+        compare = await self._json("repair_compare", f"/compare/{admission.head_sha}...{head_sha}")
+        unchanged = unchanged_test_inputs(compare, admission.head_sha, file)
+        if unchanged is None:
+            return "unverified", "test_input_comparison_unconfirmed"
+        if not unchanged:
+            return "unverified", "test_inputs_changed"
+        return "passed", None
 
     async def __call__(
         self, source: ScheduledSource, wrapper_run_id: int

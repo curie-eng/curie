@@ -142,6 +142,10 @@
       "value": "curie:needs-human",
       "reason": "Accepted legacy factory state label, not a Valkey key"
     },
+    "apps/api/src/curie_api/factory_scheduled_verification.py:_dispatch_key:1": {
+      "value": "f'curie:work-item:nightly-dispatch:{request_id}:{workflow_id}:{head_sha}'",
+      "reason": "Nightly dispatch claim and run receipt scoped to the execution request, workflow and exact repair head"
+    },
     "apps/api/src/curie_api/hook_wake_signing.py:module:1": {
       "value": "curie:hook-wake:v1",
       "reason": "Webhook wake delivery reservation namespace, written with SET NX EX and a bounded TTL to dedupe signed deliveries"
