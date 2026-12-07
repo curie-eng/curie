@@ -428,8 +428,9 @@ DECISION_LEVELS: Final[tuple[tuple[str, str], ...]] = (
         "adding a service or a new public API.",
     ),
 )
-# The ordinal of a decision's resolved reply: after every offer of it.
-_RESOLVED_ORDINAL: Final = 2**31 - 1
+# The ordinal of a decision's resolved reply, after every offer of it: the
+# largest integer, as a string so the worker SQL contract can read the statement.
+_RESOLVED_ORDINAL: Final = "2147483647"
 
 
 def decision_reference(decision_id: uuid.UUID, question_version: int) -> str:
