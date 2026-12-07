@@ -2663,7 +2663,9 @@ def test_shape_transcript_query_reads_columns_that_exist_now(
 
 
 def _rules_vector() -> dict[str, Any]:
-    return json.loads((PENDING / "memory-rules-responses.json").read_text())
+    return json.loads(
+        (REPO_ROOT / "tests" / "vectors" / "memory-rules-responses.json").read_text()
+    )
 
 
 def _promoted_list(state: str = "proposed") -> dict[str, Any]:
