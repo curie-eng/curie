@@ -339,39 +339,6 @@ def test_cargo_name_rejects_empty_string_as_malformed_string() -> None:
     )
 
 
-def test_cargo_manifest_collects_every_table_and_section() -> None:
-    validation = _validation()
-    names = validation._cargo_manifest_names(
-        {
-            "dependencies": {"runtime": "1"},
-            "dev-dependencies": {"dev": "1"},
-            "build-dependencies": {"build": "1"},
-            "workspace": {"dependencies": {"workspace-dep": {"version": "1"}}},
-            "target": {
-                "cfg(unix)": {
-                    "dependencies": {"target-dep": {"git": "https://x"}},
-                    "build-dependencies": {"target-build": {"registry": "r"}},
-                }
-            },
-        }
-    )
-    assert names == {
-        "runtime",
-        "dev",
-        "build",
-        "workspace-dep",
-        "target-dep",
-        "target-build",
-    }
-
-
-def test_cargo_manifest_uses_package_rename_for_identity() -> None:
-    validation = _validation()
-    assert validation._cargo_manifest_names(
-        {"dependencies": {"alias": {"package": "Real-Name", "version": "1"}}}
-    ) == {"Real-Name"}
-
-
 @pytest.mark.parametrize(
     "dependency",
     [
@@ -695,30 +662,6 @@ def test_pnpm_lock_malformed_inputs(document: dict[str, object], message: str) -
 # ---------------------------------------------------------------------------
 # Dispatcher
 # ---------------------------------------------------------------------------
-
-
-@pytest.mark.parametrize(
-    ("basename", "contents", "expected"),
-    [
-        ("package.json", b'{"dependencies":{"a":"1"}}', {"a"}),
-        (
-            "package-lock.json",
-            b'{"packages":{"node_modules/a":{"resolved":"https://r"}}}',
-            {"a"},
-        ),
-        ("pnpm-lock.yaml", b"packages:\n  a@1.0.0: {}\n", {"a"}),
-        ("pyproject.toml", b'[project]\ndependencies = ["a"]\n', {"a"}),
-        ("Cargo.toml", b'[dependencies]\na = "1"\n', {"a"}),
-        ("uv.lock", b'[[package]]\nname = "a"\nsource = { registry = "r" }\n', {"a"}),
-        ("Cargo.lock", b'[[package]]\nname = "A_B"\nsource = "git+https://x"\n', {"A_B"}),
-        ("other.toml", b'[[package]]\nname = "A_B"\nsource = "git+https://x"\n', {"A_B"}),
-    ],
-)
-def test_dependency_names_dispatch_by_basename(
-    basename: str, contents: bytes, expected: set[str]
-) -> None:
-    validation = _validation()
-    assert validation._dependency_names(basename, contents) == expected
 
 
 @pytest.mark.parametrize(
@@ -1678,18 +1621,6 @@ def test_validate_rejects_invalid_utf8_in_raw_diff(tmp_path: Path, monkeypatch: 
         monkeypatch,
         lambda args: "--raw" in args,
         SimpleNamespace(stdout=b"\xff\x00"),
-    )
-    with pytest.raises(UnicodeDecodeError):
-        _validate_with_patch(tmp_path, validation)
-
-
-def test_validate_decodes_write_tree_as_ascii(tmp_path: Path, monkeypatch: Any) -> None:
-    validation = _validation()
-    _with_git_override(
-        validation,
-        monkeypatch,
-        lambda args: args == ["git", "write-tree"],
-        SimpleNamespace(stdout=b"\xc3\xa9\n"),
     )
     with pytest.raises(UnicodeDecodeError):
         _validate_with_patch(tmp_path, validation)

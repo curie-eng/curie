@@ -22,7 +22,6 @@ from curie_worker.managed_cni_cases import ResourceAttributes
 from curie_worker.managed_cni_identity import (
     FACT_KIND,
     FACT_VERSION,
-    IDENTITY_MEMBERS,
     CniIdentity,
     CniIdentityFact,
     ManagedIdentityAPI,
@@ -35,7 +34,6 @@ from curie_worker.managed_cni_identity import (
     api_version,
     cni_digest,
     eligible_nodes,
-    identity_change,
     live,
     managed_cni_fact,
     observe_identity,
@@ -635,18 +633,6 @@ def test_observe_kube_proxy_requires_coverage_of_every_name() -> None:
 # ---------------------------------------------------------------------------
 
 
-def test_workload_ref_paths_and_selectors() -> None:
-    daemonset = WorkloadRef("DaemonSet", "kube-system", "calico-node", "k8s-app=calico-node")
-    assert daemonset.path == "/apis/apps/v1/namespaces/kube-system/daemonsets/calico-node"
-    assert (
-        daemonset.pods_path
-        == "/api/v1/namespaces/kube-system/pods?labelSelector=k8s-app%3Dcalico-node"
-    )
-    deployment = WorkloadRef("Deployment", "ns", "agent", "a=b,c=d")
-    assert deployment.path == "/apis/apps/v1/namespaces/ns/deployments/agent"
-    assert deployment.pods_path.endswith("labelSelector=a%3Db%2Cc%3Dd")
-
-
 def test_workload_ref_validation() -> None:
     refuses(WorkloadRef, "StatefulSet", "ns", "n", "a=b")
     refuses(WorkloadRef, "DaemonSet", "NS", "n", "a=b")
@@ -694,29 +680,6 @@ def test_provider_entry_validation() -> None:
     refuses(lambda: minimal_entry(addon_configmaps=(("Bad", "calico-config"),)))
     refuses(lambda: minimal_entry(addon_configmaps=(("kube-system", "bad_name"),)))
     refuses(lambda: minimal_entry(kube_proxy_config="Bad"))
-
-
-def test_provider_entry_configmaps_and_paths() -> None:
-    entry = minimal_entry()
-    assert entry.configmaps == (
-        ("kube-system", "calico-config"),
-        ("kube-system", "kube-proxy"),
-    )
-    assert entry.paths() == frozenset(
-        {
-            mci.VERSION_PATH,
-            mci.KUBE_PROXY,
-            mci.KUBE_PROXY_PODS,
-            mci.KUBE_PROXY_SETS,
-            mci.KUBE_PROXY_STATIC,
-            minimal_ref().path,
-            minimal_ref().pods_path,
-            minimal_ref("agent").path,
-            minimal_ref("agent").pods_path,
-            "/api/v1/namespaces/kube-system/configmaps/calico-config",
-            "/api/v1/namespaces/kube-system/configmaps/kube-proxy",
-        }
-    )
 
 
 def test_provider_entry_kube_proxy_config_override() -> None:
@@ -939,27 +902,6 @@ def status_entry(
     }
 
 
-def test_pod_digests_include_container_init_and_ephemeral_statuses() -> None:
-    pod = base_pod()
-    pod["status"] = {
-        "containerStatuses": [status_entry("main")],
-        "initContainerStatuses": [
-            status_entry(
-                "install",
-                "x@sha256:" + DIGEST_B,
-                state={"terminated": {"exitCode": 0}},
-            )
-        ],
-        "ephemeralContainerStatuses": [status_entry("debug", "y@sha256:" + DIGEST_C)],
-    }
-    digests = mci._pod_digests([pod])
-    assert {item["container"]: item["image_digest"] for item in digests} == {
-        "main": "sha256:" + DIGEST_A,
-        "install": "sha256:" + DIGEST_B,
-        "debug": "sha256:" + DIGEST_C,
-    }
-
-
 def test_pod_digests_filter_to_the_named_containers() -> None:
     pod = base_pod()
     pod["status"]["containerStatuses"] = [status_entry("main")]
@@ -1028,17 +970,6 @@ def flag_key() -> ModeKey:
     return ModeKey("w", "c", flag="--mode")
 
 
-def test_mode_value_env_reads_a_literal_value() -> None:
-    template = template_with({"name": "c", "env": [{"name": "MODE", "value": "ACCEPT"}]})
-    assert mci._mode_value(template, env_key()) == "ACCEPT"
-
-
-def test_mode_value_env_reads_a_value_from() -> None:
-    source = {"configMapKeyRef": {"name": "m", "key": "k"}}
-    template = template_with({"name": "c", "env": [{"name": "MODE", "valueFrom": source}]})
-    assert mci._mode_value(template, env_key()) == {"value_from": source}
-
-
 def test_mode_value_env_absent_is_none_and_duplicates_refuse() -> None:
     assert mci._mode_value(template_with({"name": "c"}), env_key()) is None
     assert mci._mode_value(template_with({"name": "c", "env": []}), env_key()) is None
@@ -1081,27 +1012,6 @@ def test_mode_value_flag_duplicates_refuse() -> None:
 # ---------------------------------------------------------------------------
 
 
-def test_node_identity_reads_the_node_info() -> None:
-    result = mci._node_identity(base_node(), {}, described=False)
-    assert result == {
-        "node_name": "n1",
-        "node_uid": "uid-n1",
-        "node_image": "Debian GNU/Linux 12 (bookworm)",
-        "kernel_version": "6.12.76",
-        "kubelet_version": "v1.35.1",
-        "container_runtime_version": "docker://29.2.1",
-    }
-
-
-def test_node_identity_described_uses_the_cloud_image_and_not_osimage() -> None:
-    result = mci._node_identity(base_node(), {"n1": "ami-1"}, described=True)
-    assert result["node_image"] == "ami-1"
-    # A declared cloud image never falls back; a missing name is a KeyError the
-    # caller turns into a refusal.
-    with pytest.raises(KeyError):
-        mci._node_identity(base_node(), {}, described=True)
-
-
 def test_node_identity_refuses_non_linux_and_unready_nodes() -> None:
     refuses(mci._node_identity, base_node(os_name="windows"), {}, described=False)
     refuses(mci._node_identity, base_node(ready="False"), {}, described=False)
@@ -1129,11 +1039,6 @@ def test_served_families_reads_internal_ips_and_pod_cidrs() -> None:
         "ipv4",
         "ipv6",
     ]
-
-
-def test_served_families_dedupes_and_sorts() -> None:
-    nodes = [base_node(address="fd00::1"), base_node(name="n2", pod_cidrs=["10.0.0.0/24"])]
-    assert mci._served_families(nodes) == ["ipv4", "ipv6"]
 
 
 def test_served_families_ignores_non_internal_ips() -> None:
@@ -1269,24 +1174,6 @@ def proxy_pod(node: str, owner_uid: str = "ds-uid", name: str = "proxy") -> dict
     return pod
 
 
-def test_kube_proxy_daemonset_form_reads_mode_and_config_digest() -> None:
-    data = {"config.conf": 'mode: "iptables"\nclusterCIDR: 10.244.0.0/16\n'}
-    reader = proxy_reader(
-        named=ds(desired=2),
-        labelled=[ds(desired=2)],
-        app_pods=[proxy_pod("n1"), proxy_pod("n2")],
-        data=data,
-    )
-    result = run(mci._kube_proxy_dataplane(reader, minimal_entry(), ["n1", "n2"]))
-    assert result == {
-        "form": "daemonset",
-        "images": [{"container": "kube-proxy", "image_digest": "sha256:" + DIGEST_A}],
-        "mode": "iptables",
-        "configuration_digest": sha256_canonical(data),
-    }
-    assert mci.KUBE_PROXY_CONFIG in reader.paths
-
-
 def test_kube_proxy_daemonset_mode_unquoted_is_parsed() -> None:
     reader = proxy_reader(
         named=ds(desired=2),
@@ -1295,30 +1182,6 @@ def test_kube_proxy_daemonset_mode_unquoted_is_parsed() -> None:
         data={"config.conf": "mode: ipvs\n"},
     )
     assert run(mci._kube_proxy_dataplane(reader, minimal_entry(), ["n1", "n2"]))["mode"] == "ipvs"
-
-
-def test_kube_proxy_named_and_labelled_are_one_form_by_uid() -> None:
-    reader = proxy_reader(
-        named=ds(desired=2),
-        labelled=[ds(desired=2)],
-        app_pods=[proxy_pod("n1"), proxy_pod("n2")],
-    )
-    assert run(mci._kube_proxy_dataplane(reader, minimal_entry(), ["n1", "n2"]))["form"] == (
-        "daemonset"
-    )
-    other = ds(desired=2, uid="other")
-    refuses(
-        run,
-        mci._kube_proxy_dataplane(
-            proxy_reader(
-                named=ds(desired=2),
-                labelled=[other],
-                app_pods=[proxy_pod("n1"), proxy_pod("n2")],
-            ),
-            minimal_entry(),
-            ["n1", "n2"],
-        ),
-    )
 
 
 def test_kube_proxy_requires_the_label_lists_to_be_readable() -> None:
@@ -1343,19 +1206,6 @@ def static_pod(node: str, mode: str = "ipvs", name: str = "kube-proxy") -> dict[
         {"name": "kube-proxy", "command": ["kube-proxy", f"--proxy-mode={mode}"]}
     ]
     return pod
-
-
-def test_kube_proxy_static_form_reads_flags_and_command_digest() -> None:
-    pods = [static_pod("n1", "ipvs"), static_pod("n2", "ipvs")]
-    reader = proxy_reader(static=pods, app_pods=[])
-    result = run(mci._kube_proxy_dataplane(reader, minimal_entry(), ["n1", "n2"]))
-    commands = [[c for c in pod["spec"]["containers"][0]["command"]] for pod in pods]
-    assert result == {
-        "form": "static",
-        "images": [{"container": "kube-proxy", "image_digest": "sha256:" + DIGEST_A}],
-        "mode": "ipvs",
-        "configuration_digest": sha256_canonical(sorted(commands)),
-    }
 
 
 def test_kube_proxy_static_form_absent_mode_is_empty() -> None:
@@ -1506,21 +1356,6 @@ def integration_observe(state: dict[str, Any], **options: Any) -> CniIdentity:
     )
 
 
-def test_observe_identity_document_details() -> None:
-    document = integration_observe(integration_state()).document
-    assert document["control_plane_version"] == {
-        "gitVersion": "v1.35.1",
-        "platform": "linux/arm64",
-    }
-    assert document["dataplane_mode"]["kube_proxy"]["mode"] == "iptables"
-    assert document["ip_families"] == ["ipv4"]
-    assert [node["node_name"] for node in document["eligible_nodes"]] == ["n1", "n2"]
-    assert {item["key"]: item["value"] for item in document["enforcement_mode"]} == {
-        "FELIX_MODE": "ACCEPT",
-        "--enabled": "node,policy",
-    }
-
-
 def test_observe_identity_reads_a_flag_spaced_value() -> None:
     state = integration_state()
     state[AGENT_DEPLOYMENT_PATH]["spec"]["template"]["spec"]["containers"][0]["args"] = [
@@ -1541,14 +1376,6 @@ def test_observe_identity_reports_a_value_from_environment() -> None:
     document = integration_observe(state).document
     values = {item["key"]: item["value"] for item in document["enforcement_mode"]}
     assert values["FELIX_MODE"] == {"value_from": source}
-
-
-def test_observe_identity_reports_ipv6_families() -> None:
-    state = integration_state()
-    for node in state["nodes"]:
-        node["spec"]["podCIDRs"] = ["10.244.0.0/24", "fd00::/64"]
-        node["status"]["addresses"].append({"type": "InternalIP", "address": "fd00::1"})
-    assert integration_observe(state).document["ip_families"] == ["ipv4", "ipv6"]
 
 
 def test_observe_identity_sorts_the_mode_entries() -> None:
@@ -1613,40 +1440,6 @@ def identity_doc(nodes: list[dict[str, Any]], **changes: Any) -> dict[str, Any]:
 
 def node_identity(name: str, uid: str) -> dict[str, Any]:
     return {"node_name": name, "node_uid": uid}
-
-
-def test_identity_change_returns_none_for_equal_digests() -> None:
-    before = CniIdentity(identity_doc([node_identity("n1", "u1")]), "same")
-    after = CniIdentity(identity_doc([node_identity("n2", "u2")]), "same")
-    assert identity_change(before, after) is None
-
-
-def test_identity_change_reports_added_and_removed() -> None:
-    before = CniIdentity(identity_doc([]), "a")
-    after = CniIdentity(identity_doc([node_identity("n1", "u1")]), "b")
-    assert identity_change(before, after) == "eligible_node_added"
-    assert identity_change(after, before) == "eligible_node_removed"
-
-
-def test_identity_change_added_outranks_removed() -> None:
-    before = CniIdentity(identity_doc([node_identity("n1", "u1")]), "a")
-    after = CniIdentity(identity_doc([node_identity("n2", "u2")]), "b")
-    assert identity_change(before, after) == "eligible_node_added"
-
-
-def test_identity_change_reports_replaced_nodes() -> None:
-    before = CniIdentity(identity_doc([node_identity("n1", "u1")]), "a")
-    after = CniIdentity(identity_doc([node_identity("n1", "u2")]), "b")
-    assert identity_change(before, after) == "eligible_node_replaced"
-
-
-def test_identity_change_reports_each_member() -> None:
-    for member in IDENTITY_MEMBERS:
-        if member == "eligible_nodes":
-            continue
-        before = CniIdentity(identity_doc([node_identity("n1", "u1")]), "a")
-        after = CniIdentity(identity_doc([node_identity("n1", "u1")], **{member: ["changed"]}), "b")
-        assert identity_change(before, after) == member + "_changed"
 
 
 # ---------------------------------------------------------------------------

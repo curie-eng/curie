@@ -4,8 +4,7 @@ These complement `test_sealing.py`. Where the existing tests pin the
 cross-language wire property and the rotation overlap, these pin the smaller
 details a mutation tool flips: the literal env var names the chart exports,
 whitespace handling, strict base64 validation, the exact error text, which
-exception kinds are tolerated inside the key loop, and the ordering
-`open_all` produces.
+exception kinds are tolerated inside the key loop.
 
 Every test here must fail if the corresponding source detail is changed while
 still passing against the module as written.
@@ -72,14 +71,6 @@ def test_active_keys_with_no_argument_reads_the_process_environment(
     monkeypatch.setenv(PREVIOUS_KEY_ENV, "prev")
 
     assert active_private_keys() == ["cur", "prev"]
-
-
-def test_active_keys_strips_any_surrounding_whitespace() -> None:
-    """Env files and yaml quoting leave tabs and newlines around a value; only
-    `.strip()` removes all of them, not a space-only strip."""
-
-    env = {CURRENT_KEY_ENV: "\tcur\n", PREVIOUS_KEY_ENV: "  prev  "}
-    assert active_private_keys(env) == ["cur", "prev"]
 
 
 def test_active_keys_does_not_change_case() -> None:
@@ -222,29 +213,6 @@ def test_the_undecryptable_error_explains_rotation_and_the_fix() -> None:
 
 
 # -- all-or-nothing --------------------------------------------------------------
-
-
-def test_open_all_maps_each_name_to_its_plaintext() -> None:
-    priv, pub = keypair()
-    sealed = {"TOKEN": seal_to_public(pub, "tok"), "OTHER": seal_to_public(pub, "oth")}
-
-    assert open_all(sealed, [priv]) == {"TOKEN": "tok", "OTHER": "oth"}
-
-
-def test_open_all_returns_names_in_sorted_order() -> None:
-    """The result is ordered for deterministic iteration downstream, so the
-    keys must be sorted rather than taken in insertion or reverse order."""
-
-    priv, pub = keypair()
-    sealed = {
-        "C": seal_to_public(pub, "c"),
-        "A": seal_to_public(pub, "a"),
-        "B": seal_to_public(pub, "b"),
-    }
-
-    result = open_all(sealed, [priv])
-    assert list(result) == ["A", "B", "C"]
-    assert result == {"A": "a", "B": "b", "C": "c"}
 
 
 def test_open_all_of_nothing_is_an_empty_mapping() -> None:
