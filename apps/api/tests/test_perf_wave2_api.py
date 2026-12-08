@@ -610,6 +610,7 @@ def test_clone_and_archive_shallow_tip_unshallow_ancestor_and_reject_pull_only(
         tip_tar = gitflow.clone_and_archive(
             url, sha_tip, settings, repo_full_name=repo, ref="refs/heads/dev"
         )
+    assert len(tip_calls) == 3
     assert "--depth=1" in tip_calls[0]
     assert "--single-branch" in tip_calls[0]
     assert "--branch=dev" in tip_calls[0]

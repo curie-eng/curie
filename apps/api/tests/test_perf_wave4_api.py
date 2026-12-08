@@ -191,7 +191,7 @@ def _fake_approval(
     )
 
 
-def test_sweeper_labels_each_expired_approval_with_its_agent(
+def test_sweeper_batches_agent_lookups_once_per_page(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     now = datetime(2026, 12, 3, 12, 0, 0)
@@ -208,6 +208,7 @@ def test_sweeper_labels_each_expired_approval_with_its_agent(
     ]
     by_id = {record.id: record for record in records}
 
+    batch_calls: list[list[uuid.UUID]] = []
     recorded_lifecycle_agents: list[str] = []
 
     async def fail_single_get(_session: Any, _agent_id: uuid.UUID) -> Any:
@@ -216,6 +217,7 @@ def test_sweeper_labels_each_expired_approval_with_its_agent(
     async def fake_get_agents_by_ids(
         _session: Any, agent_ids: list[uuid.UUID]
     ) -> dict[uuid.UUID, Agent]:
+        batch_calls.append(list(agent_ids))
         known = {agent_a.id: agent_a, agent_b.id: agent_b}
         return {aid: known[aid] for aid in agent_ids if aid in known}
 
@@ -276,6 +278,8 @@ def test_sweeper_labels_each_expired_approval_with_its_agent(
     )
 
     assert flipped == 5
+    # Exactly one batched query with deduplicated non-null agent IDs for the entire page.
+    assert batch_calls == [[agent_a.id, agent_b.id, missing_agent_id]]
     assert recorded_lifecycle_agents == [
         agent_metric_label("acme-alpha"),
         agent_metric_label("acme-alpha"),
@@ -285,7 +289,7 @@ def test_sweeper_labels_each_expired_approval_with_its_agent(
     ]
 
 
-def test_sweeper_stops_classifying_at_the_limit_across_pages(
+def test_sweeper_reuses_fetched_agents_across_pages_and_stops_at_limit(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     now = datetime(2026, 12, 3, 12, 0, 0)
@@ -303,6 +307,7 @@ def test_sweeper_stops_classifying_at_the_limit_across_pages(
     ]
     by_id = {r.id: r for p in pages for r in p}
     page_idx = 0
+    batch_calls: list[list[uuid.UUID]] = []
     selected_checks: list[uuid.UUID] = []
 
     async def fake_list_expired(_session: Any, **_kwargs: Any) -> list[Approval]:
@@ -314,6 +319,7 @@ def test_sweeper_stops_classifying_at_the_limit_across_pages(
     async def fake_get_agents_by_ids(
         _session: Any, agent_ids: list[uuid.UUID]
     ) -> dict[uuid.UUID, Agent]:
+        batch_calls.append(list(agent_ids))
         known = {agent_a.id: agent_a, agent_b.id: agent_b}
         return {aid: known[aid] for aid in agent_ids if aid in known}
 
@@ -362,6 +368,8 @@ def test_sweeper_stops_classifying_at_the_limit_across_pages(
     )
 
     assert flipped == 2
+    # Page 1 fetches agent_a; page 2 fetches only the newly seen agent_b (never re-fetches agent_a).
+    assert batch_calls == [[agent_a.id], [agent_b.id]]
     # Page 2 stops classifying once limit=2 legacy items are collected (never classifies overflow).
     assert page2_overflow_b.id not in selected_checks
 
