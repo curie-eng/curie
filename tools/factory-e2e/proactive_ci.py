@@ -209,6 +209,33 @@ def _step(name: str, candidate: str, admission: str, failed: list[str]) -> dict[
     return row
 
 
+def _scope_judgment(
+    mode: str,
+    config: dict[str, Any],
+    candidate: str,
+    evidence: Path,
+    name: str,
+    *,
+    observed: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    try:
+        from proactive_ci_scope import scope_case
+    except ModuleNotFoundError as error:
+        if error.name != "proactive_ci_scope":
+            raise
+        verdict = {"status": "pending", "reason": SCOPE_UNAVAILABLE}
+    else:
+        verdict = scope_case(mode, config, candidate, evidence, name)
+    if observed is None:
+        return verdict
+    return {
+        **{key: value for key, value in observed.items() if key not in ("reason", "outcome")},
+        **verdict,
+        "fixture_head_sha": verdict.get("fixture_head_sha") or observed["fixture_head_sha"],
+        "run_ids": verdict.get("run_ids") or observed["run_ids"],
+    }
+
+
 def verify(
     mode: str, candidate: str, config: dict[str, Any], evidence: Path, case: str
 ) -> dict[str, Any]:
@@ -298,26 +325,19 @@ def verify(
         }
         judges.update(repairs)
         judges.update(scripted_cases(steps, legs, repairs, evidence))
-        if any(name in steps for name in SCOPE_CASES):
-            try:
-                from proactive_ci_scope import scope_case
-            except ModuleNotFoundError as error:
-                if error.name != "proactive_ci_scope":
-                    raise
-                judges.update(
-                    {
-                        name: {"status": "pending", "reason": SCOPE_UNAVAILABLE}
-                        for name in SCOPE_CASES
-                    }
-                )
-            else:
-                judges.update(
-                    {
-                        name: scope_case(mode, config, candidate, evidence, name)
-                        for name in SCOPE_CASES
-                        if name in steps
-                    }
-                )
+        judges.update(
+            {
+                name: _scope_judgment(mode, config, candidate, evidence, name)
+                for name in SCOPE_CASES
+                if name in steps
+            }
+        )
+    if mode == "live" and not failed and case in SCOPE_CASES:
+        observed = judges.get(case)
+        if observed is None or observed["status"] == "pass":
+            judges[case] = _scope_judgment(
+                mode, config, candidate, evidence, case, observed=observed
+            )
 
     rows = []
     for name in steps:
@@ -435,19 +455,24 @@ def verify_live_campaign(
                 assertion=SEEDS["raised-level"].assertion,
             )
     if all(driver_runs.get(seed, {}).get("status") == "pass" for seed in order):
-        rows["scope"] = {
+        scope_observation = {
             **_step("scope", candidate, "scheduled fixture", []),
-            "status": "pass",
             "actor_role": "factory_and_eligible_engineers",
             "fixture_head_sha": driver_runs["github-once"]["fixture_head_sha"],
             "run_ids": [
-                run
-                for seed in ("service", "github-once", "slack-always")
-                for run in driver_runs[seed]["run_ids"]
+                *driver_runs["service"]["run_ids"],
+                *driver_runs["github-once"]["run_ids"],
+                *driver_runs["slack-always"]["run_ids"],
+                *driver_runs["slack-always"]["followup"]["run_ids"],
             ],
-            "outcome": "published_under_policy_or_eligible_resolution",
         }
-        rows["scope"].pop("reason")
+        rows["scope"] = _scope_judgment(
+            "live", config, candidate, evidence, "scope", observed=scope_observation
+        )
+        if not only_scope:
+            rows["unknown"] = _scope_judgment(
+                "live", config, candidate, evidence, "unknown", observed=rows["unknown"]
+            )
     if only_scope:
         outcome = rows.get(
             "scope",
@@ -484,8 +509,9 @@ def verify_live_campaign(
                 for name in missing
             }
         )
+    statuses = {row["status"] for row in rows.values()}
     return {
-        "status": "pass" if all(row["status"] == "pass" for row in rows.values()) else "fail",
+        "status": "fail" if "fail" in statuses else "pending" if "pending" in statuses else "pass",
         "schedule": schedule,
         "cases": [rows[name] for name in CASES],
     }

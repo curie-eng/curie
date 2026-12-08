@@ -1422,7 +1422,10 @@ def clean_fixture(config: dict[str, Any], sha: str, evidence: Path) -> dict[str,
 def _scheduled_session(config: dict[str, Any], target: FixtureTarget, sha: str) -> SessionRelay:
     spec = config["scheduled_repair"]
     slot, limit = spec["slot"], spec["token_limit"]
-    route = RelayRoute.from_config(spec["route"], secrets.token_urlsafe(32))
+    try:
+        route = RelayRoute.from_config(spec["route"], secrets.token_urlsafe(32))
+    except BudgetRefusal as error:
+        raise Unverified(str(error)) from None
     if (
         type(slot) is not int
         or slot < 1

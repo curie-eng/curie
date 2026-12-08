@@ -2273,10 +2273,12 @@ def test_live_fixture_reset_only_advances_the_owned_registered_seed(monkeypatch,
         ]
 
 
-def test_live_matrix_reuses_the_seed_proofs_for_every_case(tmp_path, monkeypatch):
+@pytest.mark.parametrize("case", ["all", "scope"])
+def test_live_matrix_records_seed_proofs_without_a_scope_judge(tmp_path, monkeypatch, case):
     import proactive_ci
     import proactive_ci_live
 
+    monkeypatch.setitem(sys.modules, "proactive_ci_scope", None)
     advances = []
     observed = []
 
@@ -2323,10 +2325,24 @@ def test_live_matrix_reuses_the_seed_proofs_for_every_case(tmp_path, monkeypatch
             "unknown": {"head_sha": "f" * 40},
         },
     }
-    report = proactive_ci.execute("verify", "c" * 40, config, tmp_path, "all")
-    assert report["status"] == "pass"
-    assert [row["case"] for row in report["cases"]] == list(proactive_ci.CASES)
-    assert all(row["status"] == "pass" for row in report["cases"])
+    report = proactive_ci.execute("verify", "c" * 40, config, tmp_path, case)
+    assert report["status"] == "pending"
+    rows = {row["case"]: row for row in report["cases"]}
+    assert rows["scope"]["status"] == "pending"
+    assert rows["scope"]["reason"] == "scope_publication_judge_unavailable"
+    assert rows["scope"]["run_ids"] == [7, 8, 7, 8, 7, 8, 10, 11]
+    if case == "scope":
+        assert list(rows) == ["scope"]
+        assert observed == ["service", "github-once", "slack-always"]
+        return
+    assert list(rows) == list(proactive_ci.CASES)
+    assert {
+        name
+        for name, row in rows.items()
+        if row["status"] == "pending" and row["reason"] == "scope_publication_judge_unavailable"
+    } == {"scope", "unknown"}
+    assert sum(row["status"] == "pass" for row in rows.values()) == 9
+    assert rows["unknown"]["run_ids"] == [7, 8]
     assert observed == [
         "service",
         "github-once",
@@ -2336,6 +2352,94 @@ def test_live_matrix_reuses_the_seed_proofs_for_every_case(tmp_path, monkeypatch
         "false-success",
     ]
     assert advances[-1] == ("1" * 40, "unknown", "f" * 40)
+
+
+def test_live_cli_records_an_invalid_route_after_a_consumed_slot(tmp_path, monkeypatch, candidate):
+    import proactive_ci
+    from proactive_ci_observation import write_observation
+
+    staged_head = "a" * 40
+    slots = []
+    advances = []
+    scheduled_repair = proactive_ci_live.live_scheduled_repair
+
+    def repair(config, target, sha, evidence):
+        if config["scheduled_repair"]["seed"] == "service":
+            slots.append(1)
+            return {
+                "status": "pass",
+                "model_slot": 1,
+                "run_ids": [7, 8],
+                "fixture_head_sha": target.head_sha,
+            }
+        return scheduled_repair(config, target, sha, evidence)
+
+    def stage(_config, fixture, before, name, head, assertion):
+        advances.append((before, name, head))
+        return dataclasses.replace(fixture, head_sha=head, wrapper_run_id=9, assertion=assertion)
+
+    def external_effect(*_args, **_kwargs):
+        pytest.fail("The invalid route reached install or model reservation")
+
+    monkeypatch.setattr(proactive_ci, "run_leg", lambda *_: {"status": "pass"})
+    monkeypatch.setattr(
+        proactive_ci, "_verify_settings", lambda *_: {"status": "pass", "case": "settings"}
+    )
+    monkeypatch.setattr(proactive_ci_live, "staged_fixture", stage)
+    monkeypatch.setattr(proactive_ci_live, "live_scheduled_repair", repair)
+    monkeypatch.setattr(proactive_ci_live, "_fixture_owned", lambda *_: None)
+    monkeypatch.setattr(proactive_ci_live, "_run_candidate", external_effect)
+    monkeypatch.setattr(proactive_ci_live, "reserve_session", external_effect)
+    config = tmp_path / "config.json"
+    evidence = tmp_path / "evidence"
+    write_observation(
+        config,
+        {
+            "mode": "live",
+            "fixture": TARGET,
+            "campaign_seeds": {
+                "service": {},
+                "github-once": {
+                    "head_sha": staged_head,
+                    "model_mode": "live",
+                    "slot": 2,
+                    "token_limit": 8192,
+                    "route": {"allowed_models": ["claude-x-high"]},
+                },
+                "slack-always": {},
+                "unknown": {},
+            },
+        },
+    )
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "proactive_ci.py",
+            "verify",
+            "--case",
+            "all",
+            "--candidate",
+            candidate,
+            "--config",
+            str(config),
+            "--evidence-dir",
+            str(evidence),
+        ],
+    )
+
+    assert proactive_ci.main() == 1
+    report = read_object(evidence / "verify.json")
+    assert report["status"] == "fail"
+    rows = {row["case"]: row for row in report["cases"]}
+    assert (rows["github-once"]["status"], rows["github-once"]["reason"]) == (
+        "fail",
+        "invalid_model_allowlist",
+    )
+    assert rows["repair"]["model_slot"] == 1
+    assert rows["repair"]["run_ids"] == [7, 8]
+    assert slots == [1]
+    assert advances == [(TARGET["head_sha"], "github-once", staged_head)]
 
 
 @pytest.mark.parametrize("step_result", ["failure", "skipped"])
