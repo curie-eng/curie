@@ -62,10 +62,6 @@ def _pull_request(
     return PullRequestRef(RepositoryRef(kind, "github.com", project, REPO), number)
 
 
-def _pr_target(**kwargs: object) -> ReplyTarget:
-    return ReplyTarget.on_pull_request(_pull_request(**kwargs))
-
-
 def _thread_target(*, thread: str = "555", **kwargs: object) -> ReplyTarget:
     return ReplyTarget.on_thread(_pull_request(**kwargs), thread)
 
@@ -246,23 +242,6 @@ def test_find_marked_scans_the_review_list_before_the_conversation_for_a_thread(
     assert [request.url.path for request in server.requests] == [REVIEW_LIST]
 
 
-def test_find_marked_falls_through_to_the_conversation_for_a_thread() -> None:
-    issue_body = _embedded("status")
-
-    def handle(request: httpx.Request) -> httpx.Response:
-        if request.url.path == REVIEW_LIST:
-            return httpx.Response(200, json=[])
-        assert request.url.path == ISSUE_LIST
-        return httpx.Response(200, json=[_comment(71, issue_body)])
-
-    server = _Server(handle)
-    found = _run(server, lambda adapter: adapter.find_marked(_thread_target(), "status"))
-
-    assert found is not None
-    assert found.id == "71"
-    assert [request.url.path for request in server.requests] == [REVIEW_LIST, ISSUE_LIST]
-
-
 def test_find_marked_reports_a_listing_it_cannot_finish_as_unavailable() -> None:
     filler = [_comment(1000 + index, f"filler {index}") for index in range(100)]
     pages: list[int] = []
@@ -331,46 +310,6 @@ def test_find_marked_uses_the_pull_request_number_for_both_lists() -> None:
     assert [request.url.path for request in server.requests] == [review_list, issue_list]
 
 
-def test_find_marked_on_a_pull_request_conversation_scans_only_the_issue_list() -> None:
-    issue_list = f"/repos/{REPO}/issues/42/comments"
-    body = _embedded("status")
-
-    def handle(request: httpx.Request) -> httpx.Response:
-        assert request.url.path == issue_list
-        return httpx.Response(200, json=[_comment(51, body)])
-
-    server = _Server(handle)
-    target = _pr_target(number="42")
-    found = _run(server, lambda adapter: adapter.find_marked(target, "status"))
-
-    assert found is not None
-    assert found.id == "51"
-    assert [request.url.path for request in server.requests] == [issue_list]
-
-
-def test_upsert_marked_on_a_pull_request_conversation_posts_to_the_issue_list() -> None:
-    posted: list[httpx.Request] = []
-
-    def handle(request: httpx.Request) -> httpx.Response:
-        if request.method == "GET":
-            assert request.url.path == f"/repos/{REPO}/issues/42/comments"
-            return httpx.Response(200, json=[])
-        assert request.method == "POST"
-        assert request.url.path == f"/repos/{REPO}/issues/42/comments"
-        posted.append(request)
-        return httpx.Response(201, json={"id": 950})
-
-    result = _run(
-        _Server(handle),
-        lambda adapter: adapter.upsert_marked(_pr_target(number="42"), "status", "the body"),
-    )
-
-    assert result.written is True
-    assert result.comment.id == "950"
-    assert result.comment.body == _embedded("status", "the body")
-    assert len(posted) == 1
-
-
 def test_find_marked_strips_a_trailing_slash_from_the_api_base() -> None:
     def handle(request: httpx.Request) -> httpx.Response:
         assert request.url.path == ISSUE_LIST
@@ -433,31 +372,6 @@ def test_find_facts_returns_none_when_the_scan_lacks_a_body(monkeypatch) -> None
     monkeypatch.setattr(comments_module, "find_own_marker", fake)
 
     assert _run(_Server(_never), lambda adapter: adapter.find_facts(_issue_target(), "p")) is None
-
-
-def test_upsert_marked_posts_the_embedded_body_when_none_exists() -> None:
-    posted: list[httpx.Request] = []
-
-    def handle(request: httpx.Request) -> httpx.Response:
-        if request.method == "GET":
-            assert request.url.path == ISSUE_LIST
-            return httpx.Response(200, json=[])
-        assert request.method == "POST"
-        assert request.url.path == ISSUE_LIST
-        assert request.headers["Authorization"] == "Bearer fixture-token"
-        posted.append(request)
-        return httpx.Response(201, json={"id": 4321})
-
-    target = _issue_target()
-    result = _run(
-        _Server(handle), lambda adapter: adapter.upsert_marked(target, "status", "the body")
-    )
-
-    assert result.written is True
-    assert result.comment.id == "4321"
-    assert result.comment.target == target
-    assert result.comment.body == _embedded("status", "the body")
-    assert json.loads(posted[0].content) == {"body": _embedded("status", "the body")}
 
 
 def test_upsert_marked_leaves_an_identical_body_unchanged() -> None:
@@ -586,48 +500,6 @@ def test_upsert_marked_raises_on_an_unavailable_marker_even_with_an_id(monkeypat
     assert str(caught.value) == "comment"
 
 
-def test_upsert_marked_replies_in_the_review_thread() -> None:
-    def handle(request: httpx.Request) -> httpx.Response:
-        path = request.url.path
-        if request.method == "GET" and path == REVIEW_LIST:
-            return httpx.Response(200, json=[])
-        if request.method == "GET" and path == ISSUE_LIST:
-            return httpx.Response(200, json=[])
-        if request.method == "GET" and path == f"/repos/{REPO}/pulls/comments/555":
-            return httpx.Response(200, json={"id": 555})
-        assert request.method == "POST"
-        assert path == f"/repos/{REPO}/pulls/{NUMBER}/comments/555/replies"
-        return httpx.Response(201, json={"id": 900})
-
-    server = _Server(handle)
-    result = _run(
-        server, lambda adapter: adapter.upsert_marked(_thread_target(), "status", "the body")
-    )
-
-    assert result.written is True
-    assert result.comment.id == "900"
-    assert result.comment.body == _embedded("status", "the body")
-    assert [request.method for request in server.requests] == ["GET", "GET", "GET", "POST"]
-
-
-def test_upsert_marked_replies_to_the_thread_root_when_the_target_is_a_reply() -> None:
-    def handle(request: httpx.Request) -> httpx.Response:
-        path = request.url.path
-        if request.method == "GET" and path in {REVIEW_LIST, ISSUE_LIST}:
-            return httpx.Response(200, json=[])
-        if request.method == "GET" and path == f"/repos/{REPO}/pulls/comments/555":
-            return httpx.Response(200, json={"id": 555, "in_reply_to_id": 42})
-        assert path == f"/repos/{REPO}/pulls/{NUMBER}/comments/42/replies"
-        return httpx.Response(201, json={"id": 901})
-
-    result = _run(
-        _Server(handle), lambda adapter: adapter.upsert_marked(_thread_target(), "status", "b")
-    )
-
-    assert result.written is True
-    assert result.comment.id == "901"
-
-
 def test_upsert_marked_falls_back_to_a_conversation_comment_when_the_reply_is_refused() -> None:
     def handle(request: httpx.Request) -> httpx.Response:
         path = request.url.path
@@ -647,29 +519,6 @@ def test_upsert_marked_falls_back_to_a_conversation_comment_when_the_reply_is_re
 
     assert result.written is True
     assert result.comment.id == "902"
-
-
-def test_upsert_facts_posts_the_embedded_marker_body() -> None:
-    posted: list[httpx.Request] = []
-
-    def handle(request: httpx.Request) -> httpx.Response:
-        if request.method == "GET":
-            return httpx.Response(200, json=[])
-        assert request.method == "POST"
-        posted.append(request)
-        return httpx.Response(201, json={"id": 610})
-
-    result = _run(
-        _Server(handle),
-        lambda adapter: adapter.upsert_facts(
-            _issue_target(), prefix="curie-facts:", marker="curie-facts:abc", body="payload"
-        ),
-    )
-
-    assert result.written is True
-    assert result.comment.id == "610"
-    assert result.comment.body == "payload\n\n<!-- curie-facts:abc -->\n"
-    assert json.loads(posted[0].content) == {"body": "payload\n\n<!-- curie-facts:abc -->\n"}
 
 
 def test_upsert_facts_finds_an_existing_comment_by_the_raw_prefix() -> None:

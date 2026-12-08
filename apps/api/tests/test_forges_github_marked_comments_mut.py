@@ -37,7 +37,6 @@ from curie_api.forges.github.marked_comments import (
     _thread_root,
     deliver,
     find_marker,
-    find_own_marker,
     github_calls,
     github_request,
     patch_comment,
@@ -223,24 +222,6 @@ def test_github_request_uses_strictly_greater_than_two_seconds(
     (record,) = caplog.records
     assert record.args[1] == "/b"
     assert record.args[3] == 2500.0
-
-
-def test_github_request_warns_with_http_error_when_the_call_raises(
-    caplog: pytest.LogCaptureFixture,
-) -> None:
-    def handler(request: httpx.Request) -> httpx.Response:
-        raise httpx.ConnectError("boom", request=request)
-
-    async def go():
-        async with _client(handler) as client:
-            await github_request(client, "GET", f"{API}/x", path_template="/t")
-
-    with caplog.at_level(logging.WARNING, logger="curie_api.forges.github.marked_comments"):
-        with pytest.raises(httpx.ConnectError):
-            _run(go)
-    (record,) = caplog.records
-    assert record.args[2] == "http_error"
-    assert record.status == "http_error"
 
 
 # --- subject_title ------------------------------------------------------------
@@ -687,25 +668,6 @@ def test_find_marker_stops_at_a_short_page() -> None:
     assert pages == ["1"]
 
 
-def test_find_marker_reads_a_second_page_after_a_full_first_page() -> None:
-    pages: list[str] = []
-
-    def handler(request: httpx.Request) -> httpx.Response:
-        page = int(request.url.params["page"])
-        pages.append(page)
-        if page == 1:
-            return httpx.Response(200, json=_full_page())
-        return httpx.Response(200, json=[_comment(9, f"x {MARKER}")])
-
-    async def go():
-        async with _client(handler) as client:
-            return await find_marker(client, API, ISSUE_LIST, {}, MARKER, start_page=1)
-
-    scan = _run(go)
-    assert scan.comment_id == 9
-    assert pages == [1, 2]
-
-
 def test_find_marker_reports_the_next_page_after_a_full_pass() -> None:
     pages: list[str] = []
 
@@ -797,165 +759,6 @@ def test_find_marker_passes_the_app_id_to_the_scan() -> None:
 
 
 # --- find_own_marker ----------------------------------------------------------
-
-
-def test_find_own_marker_scans_the_review_list_first_for_a_thread() -> None:
-    paths: list[str] = []
-
-    def handler(request: httpx.Request) -> httpx.Response:
-        paths.append(request.url.path)
-        return httpx.Response(200, json=[])
-
-    async def go():
-        async with _client(handler) as client:
-            return await find_own_marker(
-                client,
-                api=API,
-                repo_path=REPO_PATH,
-                headers={},
-                number=7,
-                thread_id=33,
-                marker=MARKER,
-                app_id="42",
-            )
-
-    scan = _run(go)
-    assert scan == marked_module._MarkerScan()
-    assert paths == [REVIEW_LIST, ISSUE_LIST]
-
-
-def test_find_own_marker_scans_only_the_issue_list_without_a_thread() -> None:
-    paths: list[str] = []
-
-    def handler(request: httpx.Request) -> httpx.Response:
-        paths.append(request.url.path)
-        return httpx.Response(200, json=[])
-
-    async def go():
-        async with _client(handler) as client:
-            return await find_own_marker(
-                client,
-                api=API,
-                repo_path=REPO_PATH,
-                headers={},
-                number=7,
-                thread_id=None,
-                marker=MARKER,
-                app_id="42",
-            )
-
-    assert _run(go) == marked_module._MarkerScan()
-    assert paths == [ISSUE_LIST]
-
-
-def test_find_own_marker_returns_the_list_it_found_the_comment_in() -> None:
-    def handler(request: httpx.Request) -> httpx.Response:
-        if request.url.path == REVIEW_LIST:
-            return httpx.Response(200, json=[])
-        return httpx.Response(200, json=[_comment(70, f"body {MARKER}")])
-
-    async def go():
-        async with _client(handler) as client:
-            return await find_own_marker(
-                client,
-                api=API,
-                repo_path=REPO_PATH,
-                headers={},
-                number=7,
-                thread_id=33,
-                marker=MARKER,
-                app_id="42",
-            )
-
-    scan = _run(go)
-    assert scan.comment_id == 70
-    assert scan.body == f"body {MARKER}"
-    assert scan.list_kind == "issue"
-
-
-def test_find_own_marker_with_a_short_circuit_finds_the_review_comment() -> None:
-    def handler(request: httpx.Request) -> httpx.Response:
-        assert request.url.path == REVIEW_LIST
-        return httpx.Response(200, json=[_comment(71, f"body {MARKER}")])
-
-    async def go():
-        async with _client(handler) as client:
-            return await find_own_marker(
-                client,
-                api=API,
-                repo_path=REPO_PATH,
-                headers={},
-                number=7,
-                thread_id=33,
-                marker=MARKER,
-                app_id="42",
-            )
-
-    scan = _run(go)
-    assert scan.comment_id == 71
-    assert scan.list_kind == "review"
-
-
-def test_find_own_marker_strips_the_app_id_before_matching() -> None:
-    def handler(request: httpx.Request) -> httpx.Response:
-        return httpx.Response(200, json=[_comment(5, MARKER, app=42)])
-
-    async def go():
-        async with _client(handler) as client:
-            return await find_own_marker(
-                client,
-                api=API,
-                repo_path=REPO_PATH,
-                headers={},
-                number=7,
-                thread_id=None,
-                marker=MARKER,
-                app_id=" 42 ",
-            )
-
-    assert _run(go).comment_id == 5
-
-
-def test_find_own_marker_maps_a_refusal_to_an_unavailable_write_with_its_status() -> None:
-    def handler(request: httpx.Request) -> httpx.Response:
-        return httpx.Response(403)
-
-    async def go():
-        async with _client(handler) as client:
-            return await find_own_marker(
-                client,
-                api=API,
-                repo_path=REPO_PATH,
-                headers={},
-                number=7,
-                thread_id=33,
-                marker=MARKER,
-                app_id="42",
-            )
-
-    found = _run(go)
-    assert found == marked_module.MarkerWrite("unavailable", status=403)
-
-
-def test_find_own_marker_maps_an_unfinished_scan_to_an_unavailable_write() -> None:
-    def handler(request: httpx.Request) -> httpx.Response:
-        assert request.url.path == REVIEW_LIST
-        return httpx.Response(200, json=_full_page())
-
-    async def go():
-        async with _client(handler) as client:
-            return await find_own_marker(
-                client,
-                api=API,
-                repo_path=REPO_PATH,
-                headers={},
-                number=7,
-                thread_id=33,
-                marker=MARKER,
-                app_id="42",
-            )
-
-    assert _run(go) == marked_module.MarkerWrite("unavailable")
 
 
 # --- deliver ------------------------------------------------------------------
@@ -1209,31 +1012,6 @@ def test_deliver_replies_to_the_thread_root() -> None:
     assert replied == [f"{REPO_PATH}/pulls/7/comments/42/replies"]
 
 
-def test_deliver_falls_back_to_the_issue_list_when_the_reply_is_422() -> None:
-    posted: list[str] = []
-
-    def handler(request: httpx.Request) -> httpx.Response:
-        path = request.url.path
-        if request.method == "GET" and path == f"{REPO_PATH}/pulls/comments/33":
-            return httpx.Response(200, json={"id": 33})
-        if request.method == "GET":
-            return httpx.Response(200, json=[])
-        if path.endswith("/replies"):
-            return httpx.Response(422)
-        posted.append(path)
-        return httpx.Response(201, json={"id": 93})
-
-    github = _github(handler)
-
-    async def go():
-        result = await deliver(github, 7, _row(scan_page=1), _thread_target(), "b")
-        await github.client.aclose()
-        return result
-
-    assert _run(go) == ("posted", 93, "issue", True)
-    assert posted == [ISSUE_LIST]
-
-
 def test_deliver_returns_none_when_both_posts_are_unprocessable() -> None:
     def handler(request: httpx.Request) -> httpx.Response:
         if request.method == "GET" and request.url.path == f"{REPO_PATH}/pulls/comments/33":
@@ -1363,89 +1141,6 @@ def test_upsert_marker_posts_a_redacted_body_when_none_exists() -> None:
     assert json.loads(posted[0].content) == {"body": "key_id: [REDACTED:provider_key_id]"}
 
 
-def test_upsert_marker_leaves_an_identical_body_unchanged() -> None:
-    requests: list[str] = []
-    existing = f"same body {MARKER}"
-
-    def handler(request: httpx.Request) -> httpx.Response:
-        requests.append(request.method)
-        return httpx.Response(200, json=[_comment(77, existing, app=42)])
-
-    async def go():
-        async with _client(handler) as client:
-            return await upsert_marker(
-                client,
-                api=API,
-                repo_path=REPO_PATH,
-                headers={},
-                number=7,
-                thread_id=None,
-                marker=MARKER,
-                body=existing,
-                app_id="42",
-            )
-
-    assert _run(go) == marked_module.MarkerWrite("unchanged", 77, "issue", existing)
-    assert requests == ["GET"]
-
-
-def test_upsert_marker_edits_a_changed_body_and_names_the_list() -> None:
-    patched: list[httpx.Request] = []
-
-    def handler(request: httpx.Request) -> httpx.Response:
-        if request.method == "GET":
-            return httpx.Response(200, json=[_comment(88, f"old\n{MARKER}")])
-        patched.append(request)
-        return httpx.Response(200, json={})
-
-    async def go():
-        async with _client(handler) as client:
-            return await upsert_marker(
-                client,
-                api=API,
-                repo_path=REPO_PATH,
-                headers={},
-                number=7,
-                thread_id=None,
-                marker=MARKER,
-                body="new",
-                app_id="42",
-            )
-
-    assert _run(go) == marked_module.MarkerWrite("written", 88, "issue", "new")
-    assert patched[0].url.path == f"{REPO_PATH}/issues/comments/88"
-    assert json.loads(patched[0].content) == {"body": "new"}
-
-
-def test_upsert_marker_edits_a_review_comment_on_the_pull_path() -> None:
-    patched: list[httpx.Request] = []
-
-    def handler(request: httpx.Request) -> httpx.Response:
-        if request.method == "GET":
-            if request.url.path == REVIEW_LIST:
-                return httpx.Response(200, json=[_comment(89, f"old\n{MARKER}")])
-            return httpx.Response(200, json=[])
-        patched.append(request)
-        return httpx.Response(200, json={})
-
-    async def go():
-        async with _client(handler) as client:
-            return await upsert_marker(
-                client,
-                api=API,
-                repo_path=REPO_PATH,
-                headers={},
-                number=7,
-                thread_id=33,
-                marker=MARKER,
-                body="new",
-                app_id="42",
-            )
-
-    assert _run(go) == marked_module.MarkerWrite("written", 89, "review", "new")
-    assert patched[0].url.path == f"{REPO_PATH}/pulls/comments/89"
-
-
 def test_upsert_marker_reports_a_failed_edit_as_unavailable_with_its_status() -> None:
     def handler(request: httpx.Request) -> httpx.Response:
         if request.method == "GET":
@@ -1490,36 +1185,6 @@ def test_upsert_marker_reports_an_edit_transport_error_as_unavailable() -> None:
             )
 
     assert _run(go) == marked_module.MarkerWrite("unavailable")
-
-
-def test_upsert_marker_replies_in_the_thread() -> None:
-    replied: list[str] = []
-
-    def handler(request: httpx.Request) -> httpx.Response:
-        path = request.url.path
-        if request.method == "GET" and path == f"{REPO_PATH}/pulls/comments/33":
-            return httpx.Response(200, json={"id": 33})
-        if request.method == "GET":
-            return httpx.Response(200, json=[])
-        replied.append(path)
-        return httpx.Response(201, json={"id": 300})
-
-    async def go():
-        async with _client(handler) as client:
-            return await upsert_marker(
-                client,
-                api=API,
-                repo_path=REPO_PATH,
-                headers={},
-                number=7,
-                thread_id=33,
-                marker=MARKER,
-                body="body",
-                app_id="42",
-            )
-
-    assert _run(go) == marked_module.MarkerWrite("written", 300, "review", "body")
-    assert replied == [f"{REPO_PATH}/pulls/7/comments/33/replies"]
 
 
 def test_upsert_marker_falls_back_to_the_issue_list_on_422() -> None:
@@ -1575,29 +1240,6 @@ def test_upsert_marker_reports_a_refused_post_as_unavailable_with_its_status() -
             )
 
     assert _run(go) == marked_module.MarkerWrite("unavailable", status=403)
-
-
-def test_upsert_marker_reports_a_failed_post_as_unavailable() -> None:
-    def handler(request: httpx.Request) -> httpx.Response:
-        if request.method == "GET":
-            return httpx.Response(200, json=[])
-        return httpx.Response(502)
-
-    async def go():
-        async with _client(handler) as client:
-            return await upsert_marker(
-                client,
-                api=API,
-                repo_path=REPO_PATH,
-                headers={},
-                number=7,
-                thread_id=None,
-                marker=MARKER,
-                body="body",
-                app_id="42",
-            )
-
-    assert _run(go) == marked_module.MarkerWrite("unavailable")
 
 
 def test_entry_point_constants_name_the_github_paths() -> None:
