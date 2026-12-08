@@ -1,10 +1,4 @@
-"""Mutation-focused assertions for the worker-only attachment API client.
-
-These tests pin the observable contract of ``AttachmentAccessClient``: the exact
-URL, method, headers, timeout and JSON body of each control-plane call, the
-success value of every operation, and every validation and transport failure
-branch. They deliberately avoid sleeping, networking and any real service.
-"""
+"""Additional mutation coverage for the worker-only attachment API client."""
 
 import asyncio
 import json
