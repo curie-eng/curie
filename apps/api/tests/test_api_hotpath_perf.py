@@ -40,7 +40,6 @@ from starlette.requests import Request
 def _make_bundle_bytes(
     *,
     connectors_yaml: str | None = None,
-    deploy_yaml: str | None = None,
     approval_policy: dict[str, Any] | None = None,
     extra_files: dict[str, bytes] | None = None,
 ) -> bytes:
@@ -59,8 +58,6 @@ def _make_bundle_bytes(
     }
     if connectors_yaml is not None:
         files["connectors.yaml"] = connectors_yaml.encode("utf-8")
-    if deploy_yaml is not None:
-        files["deploy.yaml"] = deploy_yaml.encode("utf-8")
     if extra_files:
         files.update(extra_files)
     buf = io.BytesIO()
@@ -173,9 +170,7 @@ def test_sealing_custody_cache_evicts_lru_entries(monkeypatch: pytest.MonkeyPatc
 # --------------------------------------------------------------------------- #
 
 
-def test_check_stored_bundle_for_deploy_keeps_its_refusal_order(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+def test_check_stored_bundle_for_deploy_keeps_its_refusal_order() -> None:
     version_id = uuid.uuid4()
     bundle_ref = f"bundles/{uuid.uuid4()}/{version_id}.tar.gz"
     archive = _make_bundle_bytes(
@@ -650,6 +645,7 @@ def test_kubernetes_pod_lister_is_runner_pod_uses_field_selector() -> None:
         }
     ]
     assert not lister.is_runner_pod("curie", "app=runner", "bad,pod=1")
+    assert len(recorded) == 1
 
     # LazyPodLister delegates to is_runner_pod when available.
     lazy = LazyPodLister(lambda: lister)

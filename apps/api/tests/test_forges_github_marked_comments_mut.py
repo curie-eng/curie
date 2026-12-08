@@ -224,6 +224,24 @@ def test_github_request_uses_strictly_greater_than_two_seconds(
     assert record.args[3] == 2500.0
 
 
+def test_github_request_warns_with_http_error_when_the_call_raises(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectError("boom", request=request)
+
+    async def go():
+        async with _client(handler) as client:
+            await github_request(client, "GET", f"{API}/x", path_template="/t")
+
+    with caplog.at_level(logging.WARNING, logger="curie_api.forges.github.marked_comments"):
+        with pytest.raises(httpx.ConnectError):
+            _run(go)
+    (record,) = caplog.records
+    assert record.args[2] == "http_error"
+    assert record.status == "http_error"
+
+
 # --- subject_title ------------------------------------------------------------
 
 

@@ -16,7 +16,7 @@ from curie_api.config import get_settings
 from curie_api.crud import agents as crud_agents
 from curie_api.crud import approvals as crud_approvals
 from curie_api.deps import get_pod_lister, get_pod_log_reader
-from curie_api.k8s import KubernetesPodLister, PodLogError
+from curie_api.k8s import KubernetesPodLister, LazyPodLister, PodLogError
 from curie_api.models import Agent, Approval, ApprovalStatus
 from curie_api.resumequeue import resume_event_id
 from curie_api.resumereconciler import ResumeReconciler
@@ -115,6 +115,27 @@ def test_runner_logs_targeted_check_handles_match_wrong_label_404_and_cluster_er
         err_resp = client.get("/observability/runners/curie/runner-boom/logs", headers=headers)
     assert err_resp.status_code == 502
     assert err_reader.calls == []
+
+
+def test_runner_logs_and_lazy_lister_fall_back_to_list_runner_pods() -> None:
+    class _LegacyDouble:
+        def list_runner_pods(self, namespace: str, label_selector: str) -> list[str]:
+            return ["runner-legacy"]
+
+    headers = {"X-API-Key": get_settings().api_key}
+    reader = _SpyReader()
+    with _observability_client(_LegacyDouble(), reader) as client:
+        ok = client.get("/observability/runners/curie/runner-legacy/logs", headers=headers)
+        denied = client.get("/observability/runners/curie/other-pod/logs", headers=headers)
+
+    assert ok.status_code == 200
+    assert ok.json()["logs"] == "logs:curie/runner-legacy"
+    assert denied.status_code == 403
+
+    # LazyPodLister.is_runner_pod falls back cleanly when the wrapped lister lacks is_runner_pod.
+    lazy = LazyPodLister(_LegacyDouble)
+    assert lazy.is_runner_pod("curie", "app=runner", "runner-legacy") is True
+    assert lazy.is_runner_pod("curie", "app=runner", "other-pod") is False
 
 
 # --------------------------------------------------------------------------- #
