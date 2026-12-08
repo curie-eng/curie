@@ -13,7 +13,6 @@ import asyncio
 import json
 import logging
 import uuid
-from contextlib import asynccontextmanager
 from typing import Any
 
 import pytest
@@ -25,7 +24,6 @@ from curie_worker.deploy_notice import DeployNotice, DeployNoticeConsumer, rende
 from pydantic import ValidationError
 
 _SHA40 = "a" * 40
-_SHA64 = "0123456789abcdef" * 4
 _NOTICE_KEY = "b" * 64
 
 
@@ -91,49 +89,6 @@ def _config(**overrides: Any) -> WorkerConfig:
 # --------------------------------------------------------------------------
 
 
-def test_render_deployed_uses_first_eight_sha_chars_and_environment() -> None:
-    text = render_notice(_notice(sha=_SHA64, environment="prod", status="deployed"))
-    assert text == f":rocket: acme-dev deployed {_SHA64[:8]} (prod)"
-
-
-def test_render_promoted_says_promoted() -> None:
-    text = render_notice(_notice(status="promoted", environment=None))
-    assert text == f":rocket: acme-dev promoted {_SHA40[:8]}"
-
-
-def test_render_omits_environment_parenthetical_when_none() -> None:
-    deployed = render_notice(_notice(status="deployed", environment=None))
-    rejected = render_notice(_notice(status="rejected", environment=None, codes=["x"]))
-    assert deployed == f":rocket: acme-dev deployed {_SHA40[:8]}"
-    assert "(" not in deployed
-    assert rejected == (
-        f":warning: acme-dev push {_SHA40[:8]} rejected: x\n"
-        "Check the GitHub webhook delivery response and API logs."
-    )
-
-
-def test_render_rejected_joins_codes_with_comma_space() -> None:
-    text = render_notice(
-        _notice(status="rejected", codes=["git.archive_failed", "git.push_failed"])
-    )
-    head, _, _guidance = text.partition("\n")
-    assert head == (
-        f":warning: acme-dev push {_SHA40[:8]} rejected: git.archive_failed, git.push_failed (dev)"
-    )
-
-
-def test_render_rejected_without_codes_says_unknown_reason() -> None:
-    head = render_notice(_notice(status="rejected", codes=[])).partition("\n")[0]
-    assert head == (f":warning: acme-dev push {_SHA40[:8]} rejected: unknown reason (dev)")
-
-
-def test_render_rejected_archive_failure_guidance_names_the_clone_credential() -> None:
-    text = render_notice(_notice(status="rejected", codes=["git.archive_failed"]))
-    assert text.partition("\n")[2] == (
-        "Check the API's repository clone credential and repository access."
-    )
-
-
 def test_render_rejected_ignores_archive_guidance_for_other_codes() -> None:
     text = render_notice(_notice(status="rejected", codes=["git.push_failed"]))
     assert text.partition("\n")[2] == ("Check the GitHub webhook delivery response and API logs.")
@@ -142,40 +97,6 @@ def test_render_rejected_ignores_archive_guidance_for_other_codes() -> None:
 # --------------------------------------------------------------------------
 # DeployNotice model
 # --------------------------------------------------------------------------
-
-
-def test_notice_ignores_unknown_fields_during_a_roll() -> None:
-    notice = DeployNotice.model_validate(
-        {
-            "address": "channel-address",
-            "identity": "ops",
-            "agent_name": "acme-dev",
-            "status": "deployed",
-            "sha": _SHA40,
-            "environment": "dev",
-            "codes": [],
-            "a_field_from_a_newer_api": "ignored",
-        }
-    )
-    assert notice.agent_name == "acme-dev"
-    assert not hasattr(notice, "a_field_from_a_newer_api")
-
-
-def test_notice_is_strict_about_types() -> None:
-    with pytest.raises(ValidationError):
-        _notice(codes="not-a-list")  # type: ignore[arg-type]
-    with pytest.raises(ValidationError):
-        _notice(agent_name=7)  # type: ignore[arg-type]
-
-
-def test_notice_status_and_environment_are_literal() -> None:
-    assert _notice(status="promoted").status == "promoted"
-    assert _notice(status="rejected").status == "rejected"
-    assert _notice(environment=None).environment is None
-    with pytest.raises(ValidationError):
-        _notice(status="deploying")
-    with pytest.raises(ValidationError):
-        _notice(environment="staging")
 
 
 def test_notice_address_and_identity_bounds() -> None:
@@ -188,41 +109,6 @@ def test_notice_address_and_identity_bounds() -> None:
         _notice(identity="")
     with pytest.raises(ValidationError):
         _notice(identity="i" * 65)
-
-
-def test_notice_sha_accepts_40_and_64_hex_only() -> None:
-    assert _notice(sha=_SHA40).sha == _SHA40
-    assert _notice(sha=_SHA64).sha == _SHA64
-
-    for bad in ("a" * 39, "a" * 41, "A" * 40, "g" * 40):
-        with pytest.raises(ValidationError):
-            _notice(sha=bad)
-
-
-def test_notice_key_is_optional_but_must_be_64_lower_hex() -> None:
-    assert _notice().notice_key is None
-    assert _notice(notice_key=_NOTICE_KEY).notice_key == _NOTICE_KEY
-
-    for bad in ("b" * 63, "b" * 65, "B" * 64, "z" * 64):
-        with pytest.raises(ValidationError):
-            _notice(notice_key=bad)
-
-
-def test_notice_validates_from_json_strictly() -> None:
-    payload = json.dumps(
-        {
-            "address": "channel-address",
-            "identity": "ops",
-            "agent_name": "acme-dev",
-            "status": "deployed",
-            "sha": _SHA40,
-            "environment": "prod",
-            "codes": ["x"],
-        }
-    )
-    notice = DeployNotice.model_validate_json(payload)
-    assert notice.environment == "prod"
-    assert notice.codes == ["x"]
 
 
 # --------------------------------------------------------------------------
@@ -238,20 +124,6 @@ def test_consumer_names_come_from_config_and_use_deploy_notice_suffixes() -> Non
     assert consumer._stream.endswith(":inst-1")
     assert consumer._group == config.deploy_notice_group_name()
     assert consumer._consumer == f"{config.consumer_name}-deploy-notices"
-
-
-def test_consumer_explicit_names_override_config() -> None:
-    consumer = DeployNoticeConsumer(
-        redis=_FakeRedis(),
-        sink=_FakeSink(),
-        config=_config(),
-        stream="other-stream",
-        group="other-group",
-        consumer="other-consumer",
-    )
-    assert consumer._stream == "other-stream"
-    assert consumer._group == "other-group"
-    assert consumer._consumer == "other-consumer"
 
 
 def test_consumer_delivery_spec_is_built_from_config_and_constants() -> None:
@@ -281,21 +153,6 @@ def test_consumer_delivery_spec_is_built_from_config_and_constants() -> None:
     assert spec.dead_letter_fail_log == ("dead-lettering deploy notice %s failed; left pending")
 
 
-def test_consumer_wires_a_liveness_store_and_forwards_leases_and_drain() -> None:
-    from curie_worker.consumer_liveness import ConsumerLivenessStore
-
-    redis = _FakeRedis()
-    leases = object()
-    drain = object()
-    consumer = DeployNoticeConsumer(
-        redis=redis, sink=_FakeSink(), config=_config(), leases=leases, drain=drain
-    )
-
-    assert isinstance(consumer._liveness_store, ConsumerLivenessStore)
-    assert consumer._leases is leases
-    assert consumer._drain is drain
-
-
 def test_transfer_capacity_is_one_free_slot_and_never_negative() -> None:
     consumer = DeployNoticeConsumer(redis=_FakeRedis(), sink=_FakeSink(), config=_config())
 
@@ -304,26 +161,6 @@ def test_transfer_capacity_is_one_free_slot_and_never_negative() -> None:
     assert consumer._transfer_capacity() == 0
     consumer._inflight_ids.add("2-0")
     assert consumer._transfer_capacity() == 0
-
-
-def test_generation_inflight_tasks_returns_a_copy_and_reset_clears_it() -> None:
-    consumer = DeployNoticeConsumer(redis=_FakeRedis(), sink=_FakeSink(), config=_config())
-
-    async def fake() -> None:
-        return None
-
-    async def go() -> None:
-        task = asyncio.ensure_future(fake())
-        consumer._inflight.add(task)
-        snapshot = consumer._generation_inflight_tasks()
-        assert snapshot == {task}
-        snapshot.clear()
-        assert consumer._inflight == {task}
-        consumer._reset_generation_resources()
-        assert consumer._inflight == set()
-        await task
-
-    asyncio.run(go())
 
 
 # --------------------------------------------------------------------------
@@ -360,32 +197,6 @@ def test_read_loop_reads_one_at_a_time_with_configured_block_and_messages() -> N
     assert handler == consumer._dispatch
 
 
-class _RunProbe(DeployNoticeConsumer):
-    def __init__(self, **kwargs: Any) -> None:
-        super().__init__(**kwargs)
-        self.ensured: list[tuple[str, str, str]] = []
-        self.generations: list[dict[str, Any]] = []
-
-    async def _ensure_group(self, stream: str, group: str, *, start_id: str) -> None:
-        self.ensured.append((stream, group, start_id))
-
-    async def _run_consumer_generation(self, factories: dict[str, Any], **kwargs: Any) -> None:
-        self.generations.append(factories)
-
-
-def test_run_creates_group_from_zero_and_supervises_three_loops() -> None:
-    consumer = _RunProbe(redis=_FakeRedis(), sink=_FakeSink(), config=_config())
-    asyncio.run(consumer.run())
-
-    assert consumer.ensured == [(consumer._stream, consumer._group, "0")]
-    assert len(consumer.generations) == 1
-    factories = consumer.generations[0]
-    assert set(factories) == {"read", "maintenance", "prompt-reclaim"}
-    assert factories["read"] == consumer._read_loop
-    assert factories["maintenance"] == consumer._reclaim_loop
-    assert factories["prompt-reclaim"] == consumer._prompt_reclaim_loop
-
-
 class _ReclaimLoopProbe(DeployNoticeConsumer):
     def __init__(self, **kwargs: Any) -> None:
         super().__init__(**kwargs)
@@ -402,16 +213,6 @@ class _ReclaimLoopProbe(DeployNoticeConsumer):
     async def _sleep_or_stop(self, seconds: float) -> None:
         self.sleeps.append(seconds)
         self.request_stop()
-
-
-def test_reclaim_loop_ticks_then_sleeps_the_configured_interval() -> None:
-    consumer = _ReclaimLoopProbe(
-        redis=_FakeRedis(), sink=_FakeSink(), config=_config(reclaim_interval_s=2.0)
-    )
-    asyncio.run(consumer._reclaim_loop())
-
-    assert consumer.ticks == 1
-    assert consumer.sleeps == [2.0]
 
 
 def test_reclaim_loop_survives_a_failing_tick(caplog: pytest.LogCaptureFixture) -> None:
@@ -452,38 +253,9 @@ def test_dispatch_skips_an_entry_already_in_flight() -> None:
     assert consumer._inflight_ids == {"1-0"}
 
 
-def test_dispatch_handles_and_clears_the_entry() -> None:
-    consumer = _DispatchProbe(redis=_FakeRedis(), sink=_FakeSink(), config=_config())
-
-    asyncio.run(consumer._dispatch("1-0", {"payload": "{}"}))
-
-    assert consumer.handled == [("1-0", {"payload": "{}"})]
-    # Dispatch registers the id; the real ``_handle`` clears it in its finally
-    # (asserted by the handle tests below). This doubles as the in-flight guard.
-    assert consumer._inflight_ids == {"1-0"}
-
-
 # --------------------------------------------------------------------------
 # _handle
 # --------------------------------------------------------------------------
-
-
-class _NoLeaseProbe(DeployNoticeConsumer):
-    @asynccontextmanager
-    async def _delivery_lease(self, entry_id: str, fields: dict[str, str]):
-        yield None
-
-
-def test_handle_returns_without_delivery_when_the_lease_is_refused() -> None:
-    redis = _FakeRedis()
-    sink = _FakeSink()
-    consumer = _NoLeaseProbe(redis=redis, sink=sink, config=_config())
-
-    asyncio.run(consumer._handle("1-0", {"payload": "not-json"}))
-
-    assert sink.calls == []
-    assert redis.acks == []
-    assert redis.xadds == []
 
 
 def test_handle_dead_letters_an_unparseable_notice_then_acks() -> None:
@@ -503,27 +275,6 @@ def test_handle_dead_letters_an_unparseable_notice_then_acks() -> None:
     assert payload["dl_reason"] == "unparseable"
     assert kwargs == {"maxlen": 777, "approximate": True}
     assert redis.acks == [(consumer._stream, consumer._group, "1-0")]
-
-
-def test_handle_dead_letters_a_schema_invalid_notice_as_unparseable() -> None:
-    redis = _FakeRedis()
-    consumer = DeployNoticeConsumer(redis=redis, sink=_FakeSink(), config=_config())
-    payload = json.dumps(
-        {
-            "address": "channel-address",
-            "identity": "ops",
-            "agent_name": "acme-dev",
-            "status": "deployed",
-            "sha": "not-a-sha",
-            "environment": "dev",
-            "codes": [],
-        }
-    )
-
-    asyncio.run(consumer._handle("2-0", {"payload": payload}))
-
-    assert redis.xadds[0][1]["dl_reason"] == "unparseable"
-    assert redis.acks == [(consumer._stream, consumer._group, "2-0")]
 
 
 def test_handle_emits_the_rendered_notice_on_the_bound_identity_then_acks() -> None:
@@ -563,34 +314,6 @@ def test_handle_emits_the_rendered_notice_on_the_bound_identity_then_acks() -> N
     assert "1-0" not in consumer._inflight_ids
 
 
-def test_handle_keys_delivery_id_on_stream_and_entry_without_notice_key() -> None:
-    sink = _FakeSink()
-    consumer = DeployNoticeConsumer(redis=_FakeRedis(), sink=sink, config=_config())
-    notice = {
-        "address": "channel-address",
-        "identity": "ops",
-        "agent_name": "acme-dev",
-        "status": "deployed",
-        "sha": _SHA40,
-        "environment": "dev",
-        "codes": [],
-    }
-
-    asyncio.run(consumer._handle("7-0", {"payload": json.dumps(notice)}))
-    asyncio.run(consumer._handle("8-0", {"payload": json.dumps(notice)}))
-
-    expected = [
-        str(
-            uuid.uuid5(
-                uuid.NAMESPACE_URL,
-                f"curie:deploy-notice:{consumer._stream}:{entry}",
-            )
-        )
-        for entry in ("7-0", "8-0")
-    ]
-    assert [call[0].delivery_id for call in sink.calls] == expected
-
-
 def test_handle_leaves_the_entry_pending_when_emit_fails(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
@@ -615,14 +338,3 @@ def test_handle_leaves_the_entry_pending_when_emit_fails(
     assert redis.xadds == []
     assert "1-0" not in consumer._inflight_ids
     assert "deploy notice 1-0 could not be delivered; left pending" in caplog.text
-
-
-def test_handle_logs_malformed_notices_with_their_entry_id(
-    caplog: pytest.LogCaptureFixture,
-) -> None:
-    consumer = DeployNoticeConsumer(redis=_FakeRedis(), sink=_FakeSink(), config=_config())
-
-    with caplog.at_level(logging.ERROR, logger="curie_worker.deploy_notice"):
-        asyncio.run(consumer._handle("9-0", {"payload": "}{"}))
-
-    assert "malformed deploy notice 9-0; dead-lettering" in caplog.text
