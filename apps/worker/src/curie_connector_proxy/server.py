@@ -1437,8 +1437,7 @@ async def _peer_decide_and_forward(
 ) -> web.StreamResponse:
     """Admit, refuse or forward one peer call (ADR 0297 hosted peer calls).
 
-    The token is verified before anything else is decided about the call. A
-    peer reaches only ``/mcp`` on the main listener and the upload path on the
+    A peer reaches only ``/mcp`` on the main listener and the upload path on the
     upload listener. A ``tools/call`` of any gated tool is refused
     ``peer_gated_tool`` before redemption or forwarding, whatever grant or
     approval header the request carries, since a peer cannot hold a grant
@@ -1461,12 +1460,6 @@ async def _peer_decide_and_forward(
         if not _identity_encoded(request.headers):
             return _peer_refused(request, "malformed")
         if _declared_too_large(request, route.max_body_bytes):
-            return _too_large(request, None, route)
-        spool = _UploadSpool(route.max_body_bytes)
-        spools.append(spool)
-        try:
-            await spool.fill(request)
-        except _BodyTooLarge:
             return _too_large(request, None, route)
     else:
         upload = config.upload_path is not None and _spelling(
@@ -1493,24 +1486,36 @@ async def _peer_decide_and_forward(
                 calls = _tool_calls(body, inspect_mcp=True).calls
             except (ValueError, RecursionError):
                 return _peer_refused(request, "malformed")
+    workload_headers = [(proof.WORKLOAD_HEADER, token)]
     try:
-        workload = await asyncio.to_thread(
-            peer.verifier.verify_workload,
-            [(proof.WORKLOAD_HEADER, token)],
-            "upload" if spool is not None else "mcp",
-            spool.sha256 if spool is not None else None,
-        )
+        if config.upload_only:
+            workload = await asyncio.to_thread(peer.verifier.verify_upload_token, workload_headers)
+        else:
+            workload = await asyncio.to_thread(
+                peer.verifier.verify_workload, workload_headers, "mcp"
+            )
+        # A direct agent token reaches the server only through this proxy's own
+        # exchange; presented here without a caller token it is no peer call.
+        if (
+            workload.act is None
+            or workload.sub not in peer.callers
+            or workload.act.sub not in peer.admits
+        ):
+            return _peer_refused(request, "binding_mismatch")
+        if config.upload_only:
+            assert route is not None
+            spool = _UploadSpool(route.max_body_bytes)
+            spools.append(spool)
+            await spool.fill(request)
+            # The token can expire during spooling, so reverify it with the body digest.
+            await asyncio.to_thread(
+                peer.verifier.verify_workload, workload_headers, "upload", spool.sha256
+            )
+    except _BodyTooLarge:
+        return _too_large(request, None, route)
     except ProofRefused as exc:
         status = 503 if exc.code == "authority_unavailable" else REFUSAL_STATUS
         return _peer_refused(request, exc.code, status)
-    # A direct agent token reaches the server only through this proxy's own
-    # exchange; presented here without a caller token it is no peer call.
-    if (
-        workload.act is None
-        or workload.sub not in peer.callers
-        or workload.act.sub not in peer.admits
-    ):
-        return _peer_refused(request, "binding_mismatch")
     if any(_is_gated(config, call.name) for call in calls):
         return _peer_refused(request, "peer_gated_tool")
     logger.info(
