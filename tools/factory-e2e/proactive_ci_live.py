@@ -182,7 +182,7 @@ def _app_token(candidate: Candidate, target: FixtureTarget) -> str:
 
 def _checks(candidate: Candidate, config: dict[str, Any], target: FixtureTarget) -> dict[str, Any]:
     try:
-        candidate.check_app()
+        candidate.check_app(scheduled_repair=True)
         _, account = candidate.as_actor("GET", "/user")
         if not isinstance(account, dict) or account.get("id") != config["github"]["engineer_id"]:
             raise Unverified("fixture_engineer_identity_mismatch")
@@ -199,6 +199,14 @@ def _checks(candidate: Candidate, config: dict[str, Any], target: FixtureTarget)
             for entry in entries
         ):
             raise Unverified("fixture_app_repository_unavailable")
+    except fe.InstallationPermissionMissing as missing:
+        # The operator needs to know which permission to raise, so this is not
+        # folded into the generic identity code.
+        raise Unverified(
+            "fixture_app_actions_write_missing"
+            if fe.ACTIONS_WRITE_LABEL in missing.missing
+            else "fixture_app_ci_permission_missing"
+        ) from None
     except (fe.ConfigError, fe.PreflightFailed):
         raise Unverified("fixture_identity_unverified") from None
 

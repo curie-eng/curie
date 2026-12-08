@@ -123,7 +123,16 @@ CI_CLAIM_SECONDS = 60
 # they may land after the execution deadline. ``ci_fix_unpublished`` is written
 # by the worker and stays bounded by the deadline. ``workitems`` keeps an equal
 # literal set (importing this one there would be circular).
-CI_CAUSES = frozenset({"ci_failed", "ci_timeout", "ci_unverified", "merge_conflict", "pr_closed"})
+CI_CAUSES = frozenset(
+    {
+        "ci_failed",
+        "ci_timeout",
+        "ci_unverified",
+        "merge_conflict",
+        factory_scheduled_verification.NIGHTLY_DISPATCH_REFUSED,
+        "pr_closed",
+    }
+)
 PYTHON_AGGREGATE_WAITING_ON_SHARDS = "required_python_aggregate_waiting_on_shards"
 
 # Reason codes that can never become readable by waiting.
@@ -517,6 +526,22 @@ class Verdict:
     pending: list[dict[str, Any]] = field(default_factory=list)
     reason: str | None = None
     note: str | None = None
+
+
+def terminal_cause(verdict: Verdict) -> str:
+    """The terminal cause a failed CI verdict ends its request with."""
+    refused = factory_scheduled_verification.NIGHTLY_DISPATCH_REFUSED
+    if verdict.kind == "unverified" and verdict.reason == refused:
+        # A refused nightly dispatch is a configuration fault an operator
+        # fixes, not CI that could not be read; it has its own cause.
+        return refused
+    return {
+        "failing": "ci_failed",
+        "timed_out": "ci_timeout",
+        "unverified": "ci_unverified",
+        "merge_conflict": "merge_conflict",
+        "pr_closed": "pr_closed",
+    }[verdict.kind]
 
 
 def continuation_event_id(request_id: uuid.UUID, round_: int) -> str:
@@ -1680,7 +1705,9 @@ async def gate(
             if not posted and repair.verified:
                 repair = factory_scheduled_verification.RepairVerdict("repair_pull_changed")
         except ForgeError:
-            if before_deadline:
+            # A recorded refusal is final: an unpostable comment never holds it.
+            refused = repair.reason == factory_scheduled_verification.NIGHTLY_DISPATCH_REFUSED
+            if before_deadline and not refused:
                 next_poll[request.id] = now + timedelta(seconds=CI_POLL_SECONDS)
                 return "waiting"
             if repair.verified:
@@ -1695,13 +1722,7 @@ async def gate(
         cause, text = "completed", verdict.note
     else:
         status = "failed"
-        cause = {
-            "failing": "ci_failed",
-            "timed_out": "ci_timeout",
-            "unverified": "ci_unverified",
-            "merge_conflict": "merge_conflict",
-            "pr_closed": "pr_closed",
-        }[verdict.kind]
+        cause = terminal_cause(verdict)
         text = tried_summary(facts.publications, verdict, pr_url, baseline_rounds=baseline_rounds)
     async with sessionmaker() as session:
         result = await lifecycle.settle_ci_verdict(

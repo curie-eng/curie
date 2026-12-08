@@ -2106,6 +2106,7 @@ async def terminalize_execution(
         "ci_timeout",
         "ci_unverified",
         "merge_conflict",
+        "nightly_dispatch_refused",
         "pr_closed",
     }
     is_maintenance = (

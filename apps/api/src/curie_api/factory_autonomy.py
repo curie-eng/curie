@@ -129,6 +129,14 @@ class ScheduledRunUnavailable(Exception):
     """GitHub could not answer a read the decision needs: try this run again later."""
 
 
+class ScheduledDispatchRefused(Exception):
+    """GitHub definitely refused the nightly dispatch: retrying cannot help.
+
+    Not a `ScheduledRunUnavailable`: a refusal ends the repair now, while an
+    unavailable answer waits for its deadline.
+    """
+
+
 @dataclass(frozen=True)
 class ScheduledAdmission:
     repository: RepositoryRef

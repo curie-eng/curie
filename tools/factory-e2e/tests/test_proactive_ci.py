@@ -1471,3 +1471,25 @@ def test_matrix_refuses_a_missing_observation(tmp_path, monkeypatch, removed):
     assert report["status"] == "fail"
     assert cases[removed]["status"] == "fail"
     assert cases["settings" if removed != "settings" else "repair"]["status"] == "pass"
+
+
+def test_scheduled_repair_checks_name_the_missing_actions_write_permission():
+    from types import SimpleNamespace
+
+    import factory_e2e as fe
+    import proactive_ci_live as live
+
+    granted = {"checks": "read", "statuses": "read", "actions": "read"}
+    candidate = SimpleNamespace(
+        config=SimpleNamespace(installation_id=1),
+        as_app=lambda method, path, body=None: (200, {"permissions": granted}),
+    )
+    candidate.check_app = lambda **kwargs: fe.Preflight.check_app(candidate, **kwargs)
+    # The operator-facing code names the permission to raise, not a generic
+    # identity failure.
+    with pytest.raises(Unverified, match="fixture_app_actions_write_missing"):
+        live._checks(candidate, {}, None)
+    granted.pop("statuses")
+    granted["actions"] = "write"
+    with pytest.raises(Unverified, match="fixture_app_ci_permission_missing"):
+        live._checks(candidate, {}, None)

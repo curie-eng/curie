@@ -83,6 +83,7 @@ from curie_api.factory_autonomy import (
     FailingTest,
     FullNightly,
     ScheduledAdmission,
+    ScheduledDispatchRefused,
     ScheduledExclusion,
     ScheduledRunPending,
     ScheduledRunUnavailable,
@@ -97,6 +98,27 @@ from .scheduled_test_evidence import assertion_file, file_counts, unchanged_test
 from .transport import get_github_json, github_headers, parse_time
 
 ACTIONS_BOT_LOGIN = "github-actions[bot]"
+# A dispatch answer in this range is GitHub's definite refusal, except a
+# request timeout and a rate limit, which can succeed when sent again.
+_TRANSIENT_CLIENT_ERRORS = frozenset({408, 429})
+
+
+def _dispatch_refused(response: httpx.Response) -> bool:
+    """Whether GitHub definitely refused the dispatch, not merely throttled it.
+
+    GitHub signals an exhausted primary budget as a 403 with
+    ``x-ratelimit-remaining: 0`` and a secondary limit as a 403 or 429 with
+    ``retry-after``. Both pass when sent again, so they stay ambiguous.
+    """
+
+    if not 400 <= response.status_code < 500 or response.status_code in _TRANSIENT_CLIENT_ERRORS:
+        return False
+    return (
+        response.headers.get("x-ratelimit-remaining") != "0"
+        and "retry-after" not in response.headers
+    )
+
+
 WORK_ITEM_KEY_PREFIX = "scheduled-ci:v1:"
 UNHANDLED_ERROR_TITLE = "Unhandled error"
 
@@ -594,6 +616,11 @@ class GitHubScheduledRuns:
             body = response.json() if response.status_code == 200 else None
         except (_Stop, httpx.HTTPError, ValueError):
             raise ScheduledRunUnavailable("nightly_dispatch_unconfirmed") from None
+        if _dispatch_refused(response):
+            # GitHub answered and refused; no run exists, and repeating the
+            # same request cannot succeed until the App is fixed.
+            raise ScheduledDispatchRefused
+
         run_id = _int(body.get("workflow_run_id")) if isinstance(body, dict) else None
         if run_id is None or run_id <= 0:
             raise ScheduledRunUnavailable("nightly_dispatch_unconfirmed")

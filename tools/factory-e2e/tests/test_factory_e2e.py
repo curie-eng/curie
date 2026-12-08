@@ -2806,6 +2806,53 @@ def test_check_app_names_a_missing_ci_permission(
     assert "accept the permission update" in message
 
 
+@pytest.mark.parametrize("actions", ["read", None], ids=["actions_read", "actions_absent"])
+def test_check_app_scheduled_repair_names_missing_actions_write(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, actions: str | None
+) -> None:
+    env = _env(_app_dir(tmp_path))
+    env["CURIE_FACTORY_OPERATOR_LOGIN"] = "operator"
+    preflight = _preflight(tmp_path, env)
+    granted = {"checks": "read", "statuses": "read"}
+    if actions is not None:
+        granted["actions"] = actions
+    monkeypatch.setattr(
+        preflight, "as_app", lambda method, path, body=None: (200, {"permissions": granted})
+    )
+
+    def refuse_actor(method: str, path: str, body: Any = None) -> tuple[int, Any]:
+        raise AssertionError("actor checks run only after CI permissions pass")
+
+    monkeypatch.setattr(preflight, "as_actor", refuse_actor)
+    with pytest.raises(fe.PreflightFailed, match="Actions: Read and write") as raised:
+        preflight.check_app(scheduled_repair=True)
+    message = str(raised.value)
+    assert "Checks: read" not in message
+    assert "Commit statuses: read" not in message
+    assert "set Actions to Read and write" in message
+    assert "accept the permission update" in message
+
+    # Without the flag the same installation passes the CI permission check:
+    # Actions write is required only for scheduled repair.
+    actor_calls: list[str] = []
+
+    def actor(method: str, path: str, body: Any = None) -> tuple[int, Any]:
+        actor_calls.append(path)
+        if path == "/user":
+            return 200, {"login": "factory-actor"}
+        return 200, {"id": 7, "default_branch": "main", "permissions": {"push": True}}
+
+    monkeypatch.setattr(preflight, "as_actor", actor)
+    preflight.check_app()
+    assert actor_calls[:2] == [f"/repos/{preflight.config.repo}", "/user"]
+
+    # With Actions write, the scheduled repair preflight passes too.
+    granted["actions"] = "write"
+    actor_calls.clear()
+    preflight.check_app(scheduled_repair=True)
+    assert actor_calls[:2] == [f"/repos/{preflight.config.repo}", "/user"]
+
+
 def test_only_the_default_model_gets_a_context_window_by_default(tmp_path: Path) -> None:
     config = fe.FactoryConfig(
         kube_context="scratch-cluster",
