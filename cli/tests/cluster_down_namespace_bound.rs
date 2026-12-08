@@ -124,8 +124,12 @@ const HELM_FORBIDDEN: &str = "#!/bin/sh\necho 'Error: uninstall: namespaces is f
 
 const EMPTY_LIST: &str = r#"{"apiVersion":"v1","kind":"List","items":[]}"#;
 
-/// A delete whose wait expires. The message also lands in the argv log.
-const DELETE_TIMED_OUT: &str = "echo 'error: timed out waiting for the condition on namespaces/agent-ns' | tee -a \"$argv\" >&2\nexit 1";
+/// A delete whose wait expires.
+const DELETE_TIMED_OUT: &str =
+    "echo 'error: timed out waiting for the condition on namespaces/agent-ns' >&2\nexit 1";
+
+/// The same expiry, with the message also appended to the argv log.
+const DELETE_TIMED_OUT_LOGGED: &str = "echo 'error: timed out waiting for the condition on namespaces/agent-ns' | tee -a \"$argv\" >&2\nexit 1";
 
 const STANDARD_API: &str = "printf '%s\\n' events endpoints endpointslices configmaps\nexit 0";
 
@@ -164,6 +168,11 @@ fn gets(dir: &Path, view: &str, items: &[(&str, &str)]) -> String {
         .collect()
 }
 
+/// `get` handler for any namespace read, labeled or not.
+fn any_namespace(body: &str) -> String {
+    format!("if [ \"$1\" = get ] && [ \"$2\" = namespace ]; then\n  {body}\nfi\n")
+}
+
 /// Shell that sets `$n` to the number of earlier labeled namespace lists, then runs `rules`.
 fn counted(dir: &Path, rules: &str) -> String {
     let count = dir.join("list-count").display().to_string();
@@ -171,11 +180,13 @@ fn counted(dir: &Path, rules: &str) -> String {
 }
 
 /// Installs the helm and kubectl stubs shared by every case and returns the
-/// kubectl argv log. `delete`, `ns_list` and `api` are shell bodies for the
+/// kubectl argv log, which holds each call's arguments only when `log` is set.
+/// `delete`, `ns_list` and `api` are shell bodies for the
 /// namespace delete, the labeled namespace list and `api-resources`; `gets`
 /// holds the per-resource `get` handlers.
 fn install_stubs(
     dir: &Path,
+    log: bool,
     helm: &str,
     delete: &str,
     ns_list: &str,
@@ -191,7 +202,7 @@ fn install_stubs(
         &format!(
             r#"#!/bin/sh
 argv='{argv}'
-printf '%s\n' "$*" >> "$argv"
+{log_line}
 ns=""
 prev=""
 for arg in "$@"; do
@@ -225,6 +236,11 @@ fi
 exit 1
 "#,
             argv = argv_log.display(),
+            log_line = if log {
+                r#"printf '%s\n' "$*" >> "$argv""#
+            } else {
+                ":"
+            },
         ),
     );
     argv_log
@@ -244,8 +260,9 @@ fn install_qualifying_kubectl(dir: &Path, empty_on_fourth: bool) -> std::path::P
     };
     install_stubs(
         dir,
+        true,
         HELM_OK,
-        DELETE_TIMED_OUT,
+        DELETE_TIMED_OUT_LOGGED,
         &ns_list,
         STANDARD_API,
         &gets(dir, "cat", &STANDARD_RESOURCES),
@@ -298,6 +315,7 @@ async fn cluster_down_names_a_remaining_configmap_and_exits_transient() {
     let dir_a = tempfile::tempdir().expect("tempdir");
     let argv_log = install_stubs(
         dir_a.path(),
+        true,
         HELM_OK,
         DELETE_TIMED_OUT,
         &serve(dir_a.path(), "terminating.json", TERMINATING_NAMESPACE_LIST),
@@ -363,6 +381,7 @@ async fn cluster_down_names_a_remaining_configmap_and_exits_transient() {
     let marker = dir_b.path().join("api-resources-called");
     install_stubs(
         dir_b.path(),
+        false,
         HELM_OK,
         "printf '%s\\n' 'namespace \"agent-ns\" deleted'\nexit 0",
         ":",
@@ -385,11 +404,16 @@ async fn cluster_down_names_a_remaining_configmap_and_exits_transient() {
     let dir_c = tempfile::tempdir().expect("tempdir");
     install_stubs(
         dir_c.path(),
+        false,
         HELM_OK,
         "echo 'Error: namespaces is forbidden: User \"x\" cannot delete resource \"namespaces\"' >&2\nexit 1",
-        &serve(dir_c.path(), "terminating.json", TERMINATING_NAMESPACE_LIST),
         ":",
-        "",
+        ":",
+        &any_namespace(&serve(
+            dir_c.path(),
+            "terminating.json",
+            TERMINATING_NAMESPACE_LIST,
+        )),
     );
     prepend_path(dir_c.path());
     let err = down(down_opts())
@@ -414,11 +438,12 @@ async fn cluster_down_names_a_remaining_configmap_and_exits_transient() {
     let dir_d = tempfile::tempdir().expect("tempdir");
     install_stubs(
         dir_d.path(),
+        false,
         HELM_OK,
         DELETE_TIMED_OUT,
-        &format!("printf '%s\\n' '{EMPTY_LIST}'\nexit 0"),
         ":",
-        "",
+        ":",
+        &any_namespace(&format!("printf '%s\\n' '{EMPTY_LIST}'\nexit 0")),
     );
     prepend_path(dir_d.path());
     down(down_opts())
@@ -431,6 +456,7 @@ async fn cluster_down_names_a_remaining_configmap_and_exits_transient() {
     let dir_e = tempfile::tempdir().expect("tempdir");
     install_stubs(
         dir_e.path(),
+        false,
         HELM_FORBIDDEN,
         DELETE_TIMED_OUT,
         &serve(dir_e.path(), "terminating.json", TERMINATING_NAMESPACE_LIST),
@@ -756,6 +782,7 @@ async fn cluster_down_extension_refuses_a_mixed_namespace() {
     );
     let argv_log = install_stubs(
         dir.path(),
+        true,
         HELM_OK,
         DELETE_TIMED_OUT,
         &serve(dir.path(), "mixed.json", MIXED_NAMESPACE_LIST),
@@ -793,6 +820,7 @@ async fn cluster_down_extension_refuses_incomplete_inventory() {
     ];
     let argv_log = install_stubs(
         dir.path(),
+        true,
         HELM_OK,
         DELETE_TIMED_OUT,
         &serve(dir.path(), "qualifying.json", QUALIFYING_NAMESPACE_LIST),
@@ -820,6 +848,7 @@ async fn cluster_down_extension_refuses_incomplete_inventory() {
     .concat();
     let argv_log = install_stubs(
         dir.path(),
+        true,
         HELM_OK,
         DELETE_TIMED_OUT,
         &serve(dir.path(), "qualifying.json", QUALIFYING_NAMESPACE_LIST),
@@ -843,11 +872,12 @@ async fn cluster_down_extension_refuses_incomplete_inventory() {
     let dir = tempfile::tempdir().expect("tempdir");
     install_stubs(
         dir.path(),
+        false,
         HELM_OK,
         DELETE_TIMED_OUT,
-        "printf '%s\\n' '{'\nexit 0",
         ":",
-        "",
+        ":",
+        &any_namespace("printf '%s\\n' '{'\nexit 0"),
     );
     prepend_path(dir.path());
     let err = down(down_opts())
@@ -891,6 +921,7 @@ async fn cluster_down_extension_kills_a_stalled_child() {
     let child_pid = dir.path().join("child.pid");
     let argv_log = install_stubs(
         dir.path(),
+        true,
         HELM_OK,
         DELETE_TIMED_OUT,
         &serve(dir.path(), "qualifying.json", QUALIFYING_NAMESPACE_LIST),
@@ -979,6 +1010,7 @@ async fn cluster_down_extension_failed_list_keeps_the_last_namespaces() {
     let qualifying = serve(dir.path(), "qualifying.json", QUALIFYING_NAMESPACE_LIST);
     let argv_log = install_stubs(
         dir.path(),
+        true,
         HELM_OK,
         DELETE_TIMED_OUT,
         &counted(
@@ -1031,6 +1063,7 @@ async fn cluster_down_extension_stops_a_pipe_holder_after_the_leader_exits() {
     let child_ready = dir.path().join("child.ready");
     let argv_log = install_stubs(
         dir.path(),
+        true,
         HELM_OK,
         DELETE_TIMED_OUT,
         &serve(dir.path(), "qualifying.json", QUALIFYING_NAMESPACE_LIST),
@@ -1212,6 +1245,7 @@ async fn cluster_down_extension_expiry_names_the_updated_namespace_set() {
     );
     let argv_log = install_stubs(
         dir.path(),
+        true,
         HELM_OK,
         DELETE_TIMED_OUT,
         &counted(
