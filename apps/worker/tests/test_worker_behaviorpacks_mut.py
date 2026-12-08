@@ -1,11 +1,11 @@
 """Mutation-killing coverage for the behavior-pack substrate (pure, no stack).
 
 The existing suite pins the headline behavior (bare greeting matching, seeded
-sampling, pack resolution). This file pins the parts a mutation would otherwise
-slip through: the normalization/de-elongation helpers, the exact seeded pick
-(including the salt), every error message and boundary in ``coerce_setting``,
-the ``from_config`` totality warnings, the frozen model defaults, and the
-``ensure_hub_button`` delegation details.
+sampling, pack resolution, error messages, from_config warnings). This file
+pins the parts a mutation would otherwise slip through: the normalization and
+de-elongation helpers, empty-seed sampling, canonical integer coercion,
+override-key handling, the ``ensure_hub_button`` details, nested-list
+normalization in ``from_config`` and the frozen model defaults.
 """
 
 from __future__ import annotations
