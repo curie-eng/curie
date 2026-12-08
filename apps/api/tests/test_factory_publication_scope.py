@@ -29,13 +29,16 @@ from curie_api.forges import hosts
 from curie_api.forges.errors import Unavailable
 from curie_api.forges.registry import forges_registry
 from curie_api.forges.types import Actor, RepositoryRef
+from curie_api.models import Publication, ThreadPublicationLineage, WorkItem
 from curie_api.routers import work_item_issue
 from curie_worker.publication_validation import validate_snapshot_against_base
 from curie_worker.runner_client import RunnerWorkspaceSnapshot
 from forge_fakes.github import forges_document, forges_env_json, github_repository_binding
 from forge_fakes.github_comments import admitted as admitted
+from forge_fakes.github_comments import ci_failing
 from forge_fakes.github_comments import comments as comments
-from sqlalchemy import text
+from sqlalchemy import func, text
+from test_factory_ci_wait import _ci_turns, _reconcile
 from test_factory_decisions import WORKFLOW_ID
 from test_factory_terminus import _finish_unpublished, _label, _request, _start_running
 from test_publications import (
@@ -45,6 +48,7 @@ from test_publications import (
     _factory_rows,
     _post_factory_publication,
     _record_factory_verification,
+    _set_publication_policy,
 )
 from test_publications import (
     _factory_publication_case as _factory_publication_case,
@@ -73,11 +77,14 @@ def candidate(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, admitted: Any) ->
     base_files = {
         "AGENTS.md": "## Directory map\n\n| Path | Role |\n| --- | --- |\n| `src` | Service |\n",
         "docs/interfaces.md": "| [Contract](interfaces/units/INTERFACE.md) |\n",
-        "docs/interfaces/units/INTERFACE.md": "Defined in `shared/units.js`.\n",
+        "docs/interfaces/units/INTERFACE.md": (
+            "Defined in `shared/units.js` and `shared/format.js`.\n"
+        ),
         "docs/parity-seams.md": "The shared boundary is `shared/units.js`.\n",
         "src/conversion.js": "export const scale = 2;\n",
         "src/display.js": "export const offset = 3;\n",
         "shared/units.js": "export const unit = 4;\n",
+        "shared/format.js": "export const format = 6;\n",
         "unknown.js": "export const value = 5;\n",
     }
     for name, value in base_files.items():
@@ -96,7 +103,6 @@ def candidate(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, admitted: Any) ->
         "Seed publication scope fixture",
     )
     base_sha = _git(repo, "rev-parse", "HEAD").decode().strip()
-    archive = _git(repo, "archive", "--format=tar.gz", "HEAD")
     provider = SimpleNamespace(unavailable=False)
 
     def base_files_at(
@@ -125,22 +131,37 @@ def candidate(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, admitted: Any) ->
             item.installation_id,
         ),
     )
-    coordinator = SimpleNamespace(
-        current=lambda _thread: SimpleNamespace(repo_full_name=FACTORY_REPO, base_sha=base_sha),
-        stream_current_base=lambda _thread: iter([archive]),
-        preparer=SimpleNamespace(limits=SimpleNamespace(max_archive_bytes=len(archive))),
-    )
+
+    def commit() -> str:
+        _git(
+            repo,
+            "-c",
+            "user.name=Fixture",
+            "-c",
+            "user.email=fixture@example.com",
+            "commit",
+            "-qm",
+            "Publish fixture revision",
+        )
+        return _git(repo, "rev-parse", "HEAD").decode().strip()
 
     def build(paths: tuple[str, ...]) -> tuple[bytes, list[dict[str, Any]]]:
         _git(repo, "reset", "--hard", "HEAD")
+        head = _git(repo, "rev-parse", "HEAD").decode().strip()
+        archive = _git(repo, "archive", "--format=tar.gz", head)
+        coordinator = SimpleNamespace(
+            current=lambda _thread: SimpleNamespace(repo_full_name=FACTORY_REPO, base_sha=head),
+            stream_current_base=lambda _thread: iter([archive]),
+            preparer=SimpleNamespace(limits=SimpleNamespace(max_archive_bytes=len(archive))),
+        )
         for path in paths:
             with (repo / path).open("a", encoding="utf-8") as file:
-                file.write("export const repair = true;\n")
+                file.write("// Repair the conversion.\n")
         _git(repo, "add", ".")
         patch = _git(repo, "diff", "--cached", "--binary", "--full-index")
         snapshot = RunnerWorkspaceSnapshot(
             repo_full_name=FACTORY_REPO,
-            base_sha=base_sha,
+            base_sha=head,
             patch=patch,
             changed_paths=paths,
             contains_workflow_files=False,
@@ -156,7 +177,7 @@ def candidate(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, admitted: Any) ->
         )
         return patch, [{"path": change.path, "status": change.status} for change in changes]
 
-    return SimpleNamespace(build=build, base_sha=base_sha, provider=provider)
+    return SimpleNamespace(build=build, base_sha=base_sha, provider=provider, commit=commit)
 
 
 def _scheduled(client: Any, request_id: uuid.UUID, base_sha: str) -> uuid.UUID:
@@ -252,6 +273,41 @@ def _publications(item_id: uuid.UUID) -> list[dict[str, Any]]:
         "JOIN curie.execution_requests r ON r.id=p.execution_request_id WHERE r.work_item_id=:id",
         {"id": item_id},
     )
+
+
+def _record_published_head(
+    client: Any, item_id: uuid.UUID, publication_id: str, head_sha: str, pr_number: int
+) -> str:
+    async def persist() -> str:
+        async with client.app.state.sessionmaker.begin() as session:
+            item = await session.get(WorkItem, item_id)
+            publication = await session.get(Publication, uuid.UUID(publication_id))
+            assert item is not None and publication is not None
+            lineage = await session.get(ThreadPublicationLineage, publication.lineage_id)
+            assert lineage is not None
+            now = await session.scalar(func.now())
+            assert now is not None
+            lineage.head_sha = head_sha
+            lineage.pr_number = pr_number
+            lineage.pr_url = f"https://github.com/{FACTORY_REPO}/pull/{pr_number}"
+            lineage.code_host_kind = item.code_host_kind
+            lineage.code_host_host = item.code_host_host
+            lineage.repository_project_id = item.repository_project_id
+            lineage.code_host_installation_id = item.code_host_installation_id
+            lineage.code_host_pr_id = f"fixture-pr-{pr_number}"
+            lineage.base_ref = item.base_branch
+            lineage.version += 1
+            publication.status = "succeeded"
+            publication.result_url = lineage.pr_url
+            publication.patch_bytes = None
+            publication.terminal_at = now
+            publication.outcome_history_ready_at = now
+            publication.version += 1
+            item.publication_lineage_id = lineage.id
+            item.version += 1
+            return lineage.branch
+
+    return client.portal.call(persist)
 
 
 def _record(record_property: Any, case: str, candidate: Any, *runs: uuid.UUID) -> None:
@@ -406,6 +462,120 @@ def test_local_patch_publishes_at_trusted(
     _record(record_property, "local_multi_file", candidate, request_id)
 
 
+@pytest.mark.parametrize(
+    ("first_path", "fix_path", "allow_once", "expected_code"),
+    [
+        ("src/conversion.js", "src/display.js", False, None),
+        ("shared/units.js", "shared/units.js", True, None),
+        ("shared/units.js", "shared/format.js", True, "publication.scope_widened_after_decision"),
+    ],
+    ids=["local", "covered-by-allow-once", "widens-after-allow-once"],
+)
+def test_scheduled_ci_fix_publication_enforces_cumulative_scope(
+    _factory_publication_case: Any,
+    candidate: Any,
+    admitted: Any,
+    first_path: str,
+    fix_path: str,
+    allow_once: bool,
+    expected_code: str | None,
+) -> None:
+    client, request_id, raw = _factory_publication_case
+    _, _, sink = admitted
+    item_id = _scheduled(client, request_id, candidate.base_sha)
+    [item] = _factory_rows("SELECT agent_id FROM curie.work_items WHERE id=:id", {"id": item_id})
+    _set_publication_policy(
+        client,
+        {"X-API-Key": get_settings().api_key},
+        str(item["agent_id"]),
+        {"publication_policy": "auto"},
+    )
+    payload = _payload(raw, candidate, (first_path,))
+    _verify(client, request_id)
+    if allow_once:
+        stopped = _post_factory_publication(client, payload)
+        assert stopped.status_code == 409, stopped.text
+        assert stopped.json()["detail"]["code"] == "publication.scope_decision_required"
+        offered = _view(client, item_id)
+        assert offered is not None and offered.outstanding
+        request_id = _answer(client, offered, "once")
+        payload.update(
+            work_item_request_id=str(request_id),
+            work_item_runtime_epoch=_start_running(client, request_id),
+            dedupe_key=str(request_id),
+        )
+        _verify(client, request_id)
+    first = _post_factory_publication(client, payload)
+    assert first.status_code == 201, first.text
+    first_publication = first.json()
+    head = candidate.commit()
+    pr_number = 401
+    branch = _record_published_head(client, item_id, first_publication["id"], head, pr_number)
+    sink.ci_script = [ci_failing()]
+    sink.issue_overrides[pr_number] = {
+        "head": {
+            "ref": branch,
+            "sha": head,
+            "repo": {"id": FACTORY_REPO_ID, "full_name": FACTORY_REPO},
+        },
+    }
+    _reconcile()
+    event_id = f"work-item-{request_id}-ci-2"
+    assert [turn["event_id"] for turn in _ci_turns(request_id)] == [event_id]
+
+    fix = _payload(payload, candidate, (fix_path,))
+    fix.update(base_sha=head, dedupe_key=event_id)
+
+    def publish() -> Any:
+        return client.post("/v1/internal/publications", json=fix, headers=FACTORY_WORKER_HEADERS)
+
+    revision = publish()
+    if expected_code is not None:
+        assert revision.status_code == 409, revision.text
+        assert revision.json()["detail"]["code"] == expected_code
+        replay = publish()
+        assert replay.status_code == 409, replay.text
+        assert replay.json()["detail"]["code"] == expected_code
+        _reconcile()
+        runs = _factory_rows(
+            "SELECT id, status, terminal_cause FROM curie.execution_requests "
+            "WHERE work_item_id=:item ORDER BY sequence",
+            {"item": item_id},
+        )
+        assert len(runs) == 2
+        assert runs[-1] == {
+            "id": request_id,
+            "status": "failed",
+            "terminal_cause": "scope_widened_after_decision",
+        }
+        assert [turn["event_id"] for turn in _ci_turns(request_id)] == [event_id]
+        assert _publications(item_id) == [
+            {"id": uuid.UUID(first_publication["id"]), "status": "succeeded"}
+        ]
+    else:
+        assert revision.status_code == 201, revision.text
+        second = revision.json()
+        assert second["revision_number"] == 2
+        assert second["lineage_id"] == first_publication["lineage_id"]
+        assert second["base_sha"] == second["expected_prior_head"] == head
+        replay = publish()
+        assert replay.status_code == 200, replay.text
+        assert replay.json()["id"] == second["id"]
+        assert len(_publications(item_id)) == 2
+        [row] = _factory_rows(
+            "SELECT publication_scope_verdict FROM curie.execution_requests WHERE id=:id",
+            {"id": request_id},
+        )
+        assert row["publication_scope_verdict"]["reason"] == (
+            "allowed_once" if allow_once else "policy"
+        )
+    decisions = _factory_rows(
+        "SELECT state FROM curie.factory_work_item_decisions WHERE work_item_id=:id",
+        {"id": item_id},
+    )
+    assert decisions == ([{"state": "allowed_once"}] if allow_once else [])
+
+
 def test_shared_scope_waits_then_once_and_always_take_effect(
     _factory_publication_case: Any, candidate: Any, admitted: Any, record_property: Any
 ) -> None:
@@ -518,6 +688,26 @@ def test_unavailable_scope_refuses_without_publication(
     assert resumed.status_code == 201, resumed.text
     assert len(_publications(item_id)) == 1
     _record(record_property, "classification_unavailable", candidate, request_id)
+
+
+def test_publication_refuses_when_validated_paths_do_not_match_the_patch(
+    _factory_publication_case: Any, candidate: Any
+) -> None:
+    client, request_id, raw = _factory_publication_case
+    item_id = _scheduled(client, request_id, candidate.base_sha)
+    _verify(client, request_id)
+    payload = _payload(raw, candidate, ("shared/units.js",))
+    payload.update(
+        changed_paths=["src/conversion.js"],
+        validated_changes=[{"path": "src/conversion.js", "status": "modified"}],
+    )
+
+    refused = _post_factory_publication(client, payload)
+
+    assert refused.status_code == 409, refused.text
+    assert refused.json()["detail"]["code"] == "publication.scope_verdict_required"
+    assert _publications(item_id) == []
+    assert _view(client, item_id) is None
 
 
 @pytest.mark.parametrize("mismatch", ["missing", "patch", "base", "runtime"])

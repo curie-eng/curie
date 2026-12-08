@@ -5,9 +5,11 @@ from __future__ import annotations
 import asyncio
 import uuid
 from collections.abc import Sequence
+from typing import Literal
 
 import httpx
 from curie_internal.factory_scope import ChangedPath, classify_changes, load_catalog
+from pydantic import TypeAdapter
 from sqlalchemy import exists, select
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -15,18 +17,30 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from . import completion_contract, factory_decisions
 from .config import Settings
 from .crud.errors import PublicationLineageConflict
-from .factory_autonomy import ScopeClassification
+from .factory_autonomy import AutonomyLevel, ScopeClassification
 from .factory_autonomy_store import PostgresPolicySettings, WorkflowNotEnrolled
-from .factory_scope import combine, from_scope
+from .factory_scope import UnparseablePatch, admits, changed_paths, combine, from_scope
 from .forges import hosts
 from .forges.errors import ForgeError
 from .github_app import GitHubAppError
-from .models import Agent, ExecutionRequest, FactoryAutonomyPolicy, FactoryScheduledItem, WorkItem
-from .schemas.publications import PublicationCreate
+from .models import (
+    Agent,
+    ExecutionRequest,
+    FactoryAutonomyPolicy,
+    FactoryScheduledItem,
+    FactoryWorkItemDecision,
+    Publication,
+    ThreadPublicationLineage,
+    WorkItem,
+)
+from .schemas.publications import PublicationCreate, ValidatedPublicationChange
 
 DECISION_REQUIRED = "publication.scope_decision_required"
 VERDICT_REQUIRED = "publication.scope_verdict_required"
+SCOPE_WIDENED = "scope_widened_after_decision"
 _READ_TIMEOUT_S = 20.0
+_VERDICT_CHANGES = TypeAdapter(list[ValidatedPublicationChange])
+_TERMINAL_DETAIL = "The cumulative CI repair scope could not be authorized at the admitted base."
 
 
 class ScopeUnavailable(RuntimeError):
@@ -44,6 +58,141 @@ def _refusal() -> PublicationLineageConflict:
     return PublicationLineageConflict(
         VERDICT_REQUIRED, "The scheduled repair needs a passing scope check for this patch."
     )
+
+
+def _widened() -> PublicationLineageConflict:
+    return PublicationLineageConflict(f"publication.{SCOPE_WIDENED}", _TERMINAL_DETAIL)
+
+
+async def _revision_lineage(
+    session: AsyncSession, work_item: WorkItem, base_sha: str
+) -> ThreadPublicationLineage | None:
+    if work_item.publication_lineage_id is None:
+        return None
+    lineage = await session.get(
+        ThreadPublicationLineage, work_item.publication_lineage_id, with_for_update={"read": True}
+    )
+    if (
+        lineage is None
+        or lineage.status != "open"
+        or lineage.pr_number is None
+        or lineage.head_sha != base_sha
+        or lineage.agent_id != work_item.agent_id
+        or lineage.conversation_id != work_item.conversation_id
+        or lineage.repo_full_name.casefold() != work_item.repository_path.casefold()
+    ):
+        raise PublicationLineageConflict(
+            "publication.lineage_stale",
+            "the managed checkout is not at the current pull request head",
+        )
+    if await session.scalar(
+        select(
+            exists().where(
+                Publication.lineage_id == lineage.id,
+                Publication.status.in_(("pending", "approved", "launching", "running")),
+            )
+        )
+    ):
+        raise PublicationLineageConflict(
+            "publication.revision_conflict",
+            "another publication revision is still in progress for this thread",
+        )
+    return lineage
+
+
+async def _cumulative_changes(
+    session: AsyncSession,
+    item: factory_decisions.GovernedItem,
+    lineage: ThreadPublicationLineage,
+    current: list[ChangedPath],
+) -> tuple[list[ChangedPath], set[ScopeClassification]] | None:
+    history = (
+        await session.execute(
+            select(Publication.changed_paths, ExecutionRequest.publication_scope_verdict)
+            .join(ExecutionRequest, ExecutionRequest.id == Publication.execution_request_id)
+            .where(
+                Publication.lineage_id == lineage.id,
+                Publication.status == "succeeded",
+                ExecutionRequest.work_item_id == item.work_item_id,
+            )
+        )
+    ).all()
+    if not history:
+        return None
+    changes = set(current)
+    classifications: set[ScopeClassification] = set()
+    for paths, verdict in history:
+        if not isinstance(verdict, dict) or verdict.get("admitted_base_sha") != item.base_sha:
+            return None
+        try:
+            recorded = _VERDICT_CHANGES.validate_python(verdict.get("changes"))
+            category = verdict.get("category")
+            stored_level = verdict.get("required_level")
+            if not isinstance(category, str) or (
+                stored_level != "unknown" and type(stored_level) is not int
+            ):
+                return None
+            level: AutonomyLevel | Literal["unknown"] = (
+                "unknown" if stored_level == "unknown" else AutonomyLevel(stored_level)
+            )
+        except ValueError:
+            return None
+        if not set(paths) <= {change.path for change in recorded}:
+            return None
+        changes.update(ChangedPath(change.path, change.status) for change in recorded)
+        classifications.add(ScopeClassification(category, (), level))
+    return sorted(changes, key=lambda change: (change.path, change.status)), classifications
+
+
+async def _decision_covers_revision(
+    session: AsyncSession,
+    item: factory_decisions.GovernedItem,
+    changes: Sequence[ChangedPath],
+    classification: ScopeClassification,
+) -> bool:
+    decision = FactoryWorkItemDecision
+    level = classification.required_level
+    return bool(
+        await session.scalar(
+            select(
+                exists().where(
+                    decision.work_item_id == item.work_item_id,
+                    decision.state == factory_decisions.ALLOWED_ONCE,
+                    decision.base_sha == item.base_sha,
+                    decision.category == classification.category,
+                    decision.required_level.is_not_distinct_from(
+                        None if level == "unknown" else int(level)
+                    ),
+                    decision.paths_known.is_(True),
+                    decision.approved_paths.contains(sorted({change.path for change in changes})),
+                )
+            )
+        )
+    )
+
+
+async def _scope_widening_conflict(
+    session: AsyncSession, pair: completion_contract.RuntimePair
+) -> PublicationLineageConflict:
+    from .workitems.lifecycle import WorkItemOutcome, terminalize_execution
+
+    ended = await terminalize_execution(
+        session,
+        work_item_id=pair.work_item.id,
+        request_id=pair.request.id,
+        expected_work_item_version=pair.work_item.version,
+        expected_request_version=pair.request.version,
+        status="failed",
+        cause=SCOPE_WIDENED,
+        detail=_TERMINAL_DETAIL,
+        ci_fix_round=None,
+        extra_where=(),
+        retry_safety=None,
+        retry_condition=None,
+        exhausted_volume=None,
+        finisher="control_plane",
+    )
+    return _widened() if isinstance(ended, WorkItemOutcome) else _refusal()
 
 
 async def require_scope_verdict(
@@ -130,8 +279,15 @@ async def record_scope_verdict(
                 or pair.work_item.agent_id != agent_id
                 or pair.work_item.conversation_id != conversation_id
                 or pair.work_item.repository_path.casefold() != data.repo_full_name.casefold()
-                or not await _running_at_epoch(session, pair, epoch)
             ):
+                return
+            if (
+                pair.request.runtime_epoch == epoch
+                and pair.request.status == "failed"
+                and pair.request.terminal_cause == SCOPE_WIDENED
+            ):
+                raise _widened()
+            if not await _running_at_epoch(session, pair, epoch):
                 return
             item = await governed.lookup(session, pair.work_item.id)
             if item is None:
@@ -139,10 +295,14 @@ async def record_scope_verdict(
             prior = await factory_decisions.decision_view(session, pair.work_item.id)
         if prior is not None and prior.asking_request_id == request_id:
             raise ScopeDecisionRequired(prior, created=False)
+        try:
+            paths = set(changed_paths(patch)) if patch else set()
+        except UnparseablePatch:
+            raise _refusal() from None
         if (
-            data.base_sha != item.base_sha
-            or len(validated) != len(data.changed_paths)
-            or {change.path for change in validated} != set(data.changed_paths)
+            len(validated) != len(data.changed_paths)
+            or paths != {change.path for change in validated}
+            or paths != set(data.changed_paths)
         ):
             raise _refusal()
         changes = [ChangedPath(change.path, change.status) for change in validated]
@@ -154,7 +314,7 @@ async def record_scope_verdict(
                 item.installation_id,
                 timeout_s=_READ_TIMEOUT_S,
             )(item.repository, item.base_sha)
-            classification = from_scope(classify_changes(await load_catalog(files.read), changes))
+            catalog = await load_catalog(files.read)
         created = False
 
         async def note_created(
@@ -182,37 +342,61 @@ async def record_scope_verdict(
                 raise ScopeDecisionRequired(prior, created=False)
             if prior is not None and prior.outstanding:
                 return
-            if (
-                prior is not None
-                and prior.continuation_request_id == request_id
-                and prior.base_sha == data.base_sha
-                and prior.paths_known
-                and set(data.changed_paths) <= set(prior.approved_paths)
-            ):
-                classification = combine(
-                    classification,
-                    ScopeClassification(prior.category, prior.evidence, prior.required_level),
-                )
+            lineage = await _revision_lineage(session, pair.work_item, data.base_sha)
             effective = await PostgresPolicySettings(sessions).resolve_in(
                 session, item.factory, item.workflow
             )
-            result = await factory_decisions.propose_scope(
-                session,
-                request_id=request_id,
-                item=item,
-                classification=classification,
-                effective=effective,
-                patch=patch,
-                base_sha=data.base_sha,
-                on_change=(note_created,),
-            )
+            if lineage is None:
+                if data.base_sha != item.base_sha:
+                    raise _refusal()
+                classification = from_scope(classify_changes(catalog, changes))
+                if (
+                    prior is not None
+                    and prior.continuation_request_id == request_id
+                    and prior.base_sha == data.base_sha
+                    and prior.paths_known
+                    and paths <= set(prior.approved_paths)
+                ):
+                    classification = combine(
+                        classification,
+                        ScopeClassification(prior.category, prior.evidence, prior.required_level),
+                    )
+                result = await factory_decisions.propose_scope(
+                    session,
+                    request_id=request_id,
+                    item=item,
+                    classification=classification,
+                    effective=effective,
+                    patch=patch,
+                    base_sha=data.base_sha,
+                    on_change=(note_created,),
+                )
+            else:
+                cumulative = await _cumulative_changes(session, item, lineage, changes)
+                if cumulative is None:
+                    raise await _scope_widening_conflict(session, pair)
+                changes, prior_classifications = cumulative
+                classification = from_scope(classify_changes(catalog, changes))
+                for prior_scope in prior_classifications:
+                    classification = combine(classification, prior_scope)
+                if admits(effective.level, classification):
+                    result = factory_decisions.Proceed(reason="policy", effective=effective)
+                elif await _decision_covers_revision(session, item, changes, classification):
+                    result = factory_decisions.Proceed(reason="allowed_once", effective=effective)
+                else:
+                    raise await _scope_widening_conflict(session, pair)
             if isinstance(result, factory_decisions.Proceed):
                 pair.request.publication_scope_verdict = {
                     "base_sha": data.base_sha,
+                    "admitted_base_sha": item.base_sha,
+                    "changes": [
+                        {"path": change.path, "status": change.status} for change in changes
+                    ],
                     "patch_sha256": factory_decisions.patch_sha256(patch),
                     "runtime_epoch": epoch,
                     "reason": result.reason,
                     "category": classification.category,
+                    "required_level": classification.required_level,
                     "policy_version": effective.version,
                 }
         if isinstance(result, factory_decisions.DecisionPending):

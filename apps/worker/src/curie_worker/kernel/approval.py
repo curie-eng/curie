@@ -1098,6 +1098,10 @@ async def _pause_for_approval(
             return _ApprovalPause(
                 created=False, failure_detail=refusal, scope_decision_pending=True
             )
+        if refusal is not None and refusal.startswith("publication.scope_widened_after_decision:"):
+            if publication_run is not None:
+                publication_run.finished = True
+            return _ApprovalPause(created=False, abandoned=True)
         if refusal is not None and refusal.startswith("publication.work_item_cancelled:"):
             logger.info("approval create refused for cancelled work item %s", qevent.event_id)
             return _ApprovalPause.refused(refusal)

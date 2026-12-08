@@ -106,19 +106,27 @@ def test_the_kernel_requests_the_snapshot_at_the_retained_prepared_base(
     asyncio.run(exercise())
 
 
-def test_a_publication_scope_decision_ends_the_asking_execution(
-    make_harness, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize(
+    ("refusal_code", "expected_finish"),
+    [
+        ("publication.scope_decision_required", "no_pull_request"),
+        ("publication.scope_widened_after_decision", None),
+    ],
+    ids=["decision-pending", "already-settled"],
+)
+def test_a_publication_scope_refusal_ends_the_execution(
+    make_harness, monkeypatch: pytest.MonkeyPatch, refusal_code: str, expected_finish: str | None
 ) -> None:
-    class PendingPublication(_PublicationApi):
+    class RefusedPublication(_PublicationApi):
         async def create_publication(self, request: object, *, budget_s: float = 120) -> object:
             self.creates.append(request)
             raise ApprovalBackendError(
-                "publication is waiting for a human decision",
-                refusal="publication.scope_decision_required: A factory decision is required.",
+                "publication scope refused",
+                refusal=f"{refusal_code}: Publication stopped.",
             )
 
     async def exercise() -> None:
-        publications = PendingPublication()
+        publications = RefusedPublication()
         async with make_harness(
             binding=_Binding(),
             workspace_factory=_RetainedBaseWorkspace,
@@ -142,9 +150,12 @@ def test_a_publication_scope_decision_ends_the_asking_execution(
 
             [proposal] = publications.creates
             assert proposal.validated_changes == changes
-            [finish] = items.finishes
-            assert finish["cause"] == "no_pull_request"
-            assert "scope_decision_required" in finish["detail"]
+            if expected_finish is None:
+                assert items.finishes == []
+            else:
+                [finish] = items.finishes
+                assert finish["cause"] == expected_finish
+                assert refusal_code in finish["detail"]
             assert "hold_for_approval" not in items.calls
 
     asyncio.run(exercise())
