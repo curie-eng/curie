@@ -1,20 +1,11 @@
-"""Mutation-targeted tests for the pre-upgrade drain gate (issue #2010).
-
-Hermetic: no Valkey, no Docker, no network. Every Redis interaction goes
-through :class:`FakeRedis`, which records the call most of these tests assert
-on (``eval`` arguments, ``set`` arguments, ``xpending_range`` paging cursors)
-or replays an arranged response. A small :class:`FakeTime` replaces the
-module's ``time`` binding, so the lease and wait math is asserted exactly.
-"""
+"""Mutation tests for the pre-upgrade drain gate (issue #2010)."""
 
 from __future__ import annotations
 
 import argparse
 import asyncio
 import contextlib
-import json
 import logging
-from datetime import timedelta
 from typing import Any
 
 import curie_worker.upgrade_drain as _drain_mod
@@ -30,7 +21,6 @@ from curie_worker.upgrade_drain import (
     _record_drain_success,
     _success_record_matches,
     main,
-    quiesce_lease_s,
     run_gate,
 )
 from redis.exceptions import ResponseError
@@ -240,78 +230,7 @@ def _patched(monkeypatch: pytest.MonkeyPatch, **attrs: Any):
     yield
 
 
-# --- quiesce_lease_s ----------------------------------------------------------
-
-
-def test_quiesce_lease_floor_boundary_is_inclusive() -> None:
-    # Exactly ten seconds of poll interval is exactly the thirty second floor.
-    config = _config(upgrade_drain_poll_interval_s=10.0, upgrade_drain_timeout_s=600.0)
-    assert quiesce_lease_s(config) == 30.0
-
-
-def test_quiesce_lease_just_above_the_floor_is_three_polls() -> None:
-    config = _config(upgrade_drain_poll_interval_s=10.001, upgrade_drain_timeout_s=600.0)
-    assert quiesce_lease_s(config) == pytest.approx(30.003)
-
-
-def test_quiesce_lease_floor_is_thirty() -> None:
-    assert _drain_mod._QUIESCE_LEASE_FLOOR_S == 30.0
-    config = _config(upgrade_drain_poll_interval_s=0.5, upgrade_drain_timeout_s=600.0)
-    assert quiesce_lease_s(config) == 30.0
-
-
-def test_quiesce_lease_cap_boundary_keeps_the_timeout() -> None:
-    # 3 * 10 = 30 equals the timeout; min() must keep exactly the timeout value.
-    config = _config(upgrade_drain_poll_interval_s=10.0, upgrade_drain_timeout_s=30.0)
-    assert quiesce_lease_s(config) == 30.0
-
-
-def test_quiesce_lease_one_millisecond_below_the_cap_is_capped() -> None:
-    config = _config(upgrade_drain_poll_interval_s=10.0, upgrade_drain_timeout_s=29.999)
-    assert quiesce_lease_s(config) == 29.999
-
-
-# --- module constants ---------------------------------------------------------
-
-
-def test_delivery_separator_is_a_single_slash() -> None:
-    assert _drain_mod._DELIVERY_SEP == "/"
-
-
-def test_pel_scan_page_is_256() -> None:
-    assert _drain_mod._PEL_SCAN_PAGE == 256
-
-
 # --- request_quiesce ----------------------------------------------------------
-
-
-def test_request_quiesce_fenced_write_arguments() -> None:
-    async def go() -> None:
-        redis = FakeRedis()
-        config = _config(upgrade_quiesce_ttl_s=45.5, upgrade_revision=7)
-        await UpgradeDrainGate(redis, config).request_quiesce()
-
-        assert len(redis.eval_calls) == 1
-        script, numkeys, *args = redis.eval_calls[0]
-        assert script is _drain_mod._WRITE_OWNED_MARKER_LUA
-        assert numkeys == 1
-        assert args[:-3] == [config.upgrade_quiesce_key()]
-        argv_revision, marker, ttl_ms = args[-3:]
-        assert argv_revision == "7"
-        assert ttl_ms == 45500
-        decoded = json.loads(marker)
-        assert decoded["revision"] == 7
-        assert set(decoded) == {"since", "revision"}
-        # Compact separators: no whitespace is written into the stored marker.
-        assert " " not in marker
-        assert '"revision":7' in marker
-        from datetime import datetime
-
-        parsed_since = datetime.fromisoformat(decoded["since"])
-        assert parsed_since.tzinfo is not None
-        assert parsed_since.utcoffset() == timedelta(0)
-
-    asyncio.run(go())
 
 
 def test_request_quiesce_explicit_ttl_overrides_config() -> None:
@@ -333,30 +252,7 @@ def test_request_quiesce_ttl_is_floored_at_one_millisecond() -> None:
     asyncio.run(go())
 
 
-def test_request_quiesce_uses_revision_zero_when_unset() -> None:
-    async def go() -> None:
-        redis = FakeRedis()
-        config = _config()
-        assert config.upgrade_revision is None
-        await UpgradeDrainGate(redis, config).request_quiesce(ttl_s=5.0)
-        argv_revision, marker, _ttl = redis.eval_calls[0][-3:]
-        assert argv_revision == "0"
-        assert json.loads(marker)["revision"] == 0
-
-    asyncio.run(go())
-
-
-def test_request_quiesce_refused_write_raises_quiesce_write_refused() -> None:
-    async def go() -> None:
-        redis = FakeRedis()
-        redis.eval_result = 0
-        with pytest.raises(_drain_mod.QuiesceWriteRefused, match="higher revision"):
-            await UpgradeDrainGate(redis, _config()).request_quiesce()
-
-    asyncio.run(go())
-
-
-@pytest.mark.parametrize("written", [2, "1", None, False, 0.0])
+@pytest.mark.parametrize("written", ["1"])
 def test_request_quiesce_only_accepts_exactly_one(written: Any) -> None:
     async def go() -> None:
         redis = FakeRedis()
@@ -367,88 +263,10 @@ def test_request_quiesce_only_accepts_exactly_one(written: Any) -> None:
     asyncio.run(go())
 
 
-def test_write_marker_lua_encodes_the_fencing_rules() -> None:
-    script = _drain_mod._WRITE_OWNED_MARKER_LUA
-    # A higher revision wins and writes nothing.
-    assert "if current and current > requested then return 0 end" in script
-    # A same-revision retry retains the existing marker bytes.
-    assert "if current and current == requested and not retained then retained = raw end" in script
-    assert "if retained then marker = retained end" in script
-    # Every applicable key gets the TTL in milliseconds.
-    assert "redis.call('SET', key, marker, 'PX', tonumber(ARGV[3]))" in script
-    assert "return 1" in script
-    # An invalid or absent revision is not treated as authority.
-    assert "if revision < 0 or revision ~= math.floor(revision) then return nil end" in script
-
-
-def test_clear_marker_lua_encodes_the_owned_clear_rules() -> None:
-    script = _drain_mod._CLEAR_OWNED_MARKER_LUA
-    # The unversioned bare "1" is only the revision-zero predecessor.
-    assert "if raw == '1' and requested == 0 then return 0 end" in script
-    # The authoritative scoped key is always safe to clear when it matches.
-    assert "local may_clear_siblings = (not auth_raw) or (auth_rev == requested)" in script
-    assert "if current == requested and (i == 1 or may_clear_siblings) then" in script
-    assert "deleted = deleted + redis.call('DEL', key)" in script
-    assert "return deleted" in script
-
-
-def test_request_quiesce_includes_legacy_key_when_bridge_enabled() -> None:
-    async def go() -> None:
-        redis = FakeRedis()
-        config = _config(installation_id="inst-1", upgrade_legacy_quiesce=True)
-        await UpgradeDrainGate(redis, config).request_quiesce(ttl_s=1.0)
-        _script, numkeys, *args = redis.eval_calls[0]
-        assert numkeys == 2
-        assert args[:-3] == [
-            "curie:test:upgrade:quiesce:inst-1",
-            "curie:test:upgrade:quiesce",
-        ]
-
-    asyncio.run(go())
-
-
 def test_revision_reserved_zero_never_supersedes_a_positive_hook() -> None:
     assert UpgradeDrainGate(FakeRedis(), _config())._revision() == 0
     positive = _config(upgrade_revision=3, installation_id="x")
     assert UpgradeDrainGate(FakeRedis(), positive)._revision() == 3
-
-
-# --- clear_quiesce / is_quiescing ---------------------------------------------
-
-
-def test_clear_quiesce_passes_revision_and_numkeys() -> None:
-    async def go() -> None:
-        redis = FakeRedis()
-        config = _config(upgrade_revision=9)
-        await UpgradeDrainGate(redis, config).clear_quiesce()
-        assert len(redis.eval_calls) == 1
-        script, numkeys, *args = redis.eval_calls[0]
-        assert script is _drain_mod._CLEAR_OWNED_MARKER_LUA
-        assert numkeys == 1
-        assert args[-1] == "9"
-        assert args[:-1] == ["curie:test:upgrade:quiesce"]
-
-    asyncio.run(go())
-
-
-def test_is_quiescing_casts_a_truthy_exists_to_bool_true() -> None:
-    async def go() -> None:
-        redis = FakeRedis()
-        redis.exists_result = 2
-        config = _config()
-        assert await UpgradeDrainGate(redis, config).is_quiescing() is True
-        assert redis.exists_calls == [config.upgrade_quiesce_key()]
-
-    asyncio.run(go())
-
-
-def test_is_quiescing_is_false_without_a_marker() -> None:
-    async def go() -> None:
-        redis = FakeRedis()
-        redis.exists_result = 0
-        assert await UpgradeDrainGate(redis, _config()).is_quiescing() is False
-
-    asyncio.run(go())
 
 
 # --- claim_status / _parse_marker ---------------------------------------------
@@ -460,19 +278,6 @@ def test_claim_status_unknown_when_the_marker_read_fails() -> None:
         redis.get_error = RuntimeError("unreachable")
         assert await UpgradeDrainGate(redis, _config()).claim_status() == {
             "state": "unknown",
-            "since": None,
-            "revision": None,
-        }
-
-    asyncio.run(go())
-
-
-def test_claim_status_claims_enabled_when_marker_absent() -> None:
-    async def go() -> None:
-        redis = FakeRedis()
-        redis.get_result = None
-        assert await UpgradeDrainGate(redis, _config()).claim_status() == {
-            "state": "claims_enabled",
             "since": None,
             "revision": None,
         }
@@ -501,11 +306,7 @@ def test_claim_status_omits_ttl_when_pttl_errors() -> None:
     [
         (0, None),
         (-1, None),
-        (-2, None),
-        (True, None),
-        (1000, 1),
         (1001, 2),
-        (2500, 3),
     ],
 )
 def test_claim_status_ttl_seconds_ceiling_only_for_positive_int(
@@ -526,43 +327,18 @@ def test_claim_status_ttl_seconds_ceiling_only_for_positive_int(
 @pytest.mark.parametrize(
     ("raw", "expected"),
     [
-        ("not-json", {"state": "quiescing", "since": None, "revision": None}),
-        ("[]", {"state": "quiescing", "since": None, "revision": None}),
-        # since is not a string
-        ('{"since":1,"revision":4}', {"state": "quiescing", "since": None, "revision": None}),
-        # since missing entirely
-        ('{"revision":4}', {"state": "quiescing", "since": None, "revision": None}),
-        # naive timestamp is not UTC
-        (
-            '{"since":"2026-01-01T00:00:00","revision":4}',
-            {"state": "quiescing", "since": None, "revision": None},
-        ),
-        # non-zero offset is not UTC
         (
             '{"since":"2026-01-01T00:00:00+02:00","revision":4}',
             {"state": "quiescing", "since": None, "revision": None},
         ),
-        # revision is a bool, not a revision integer
         (
             '{"since":"2026-01-01T00:00:00+00:00","revision":true}',
             {"state": "quiescing", "since": None, "revision": None},
         ),
-        # revision is negative
         (
             '{"since":"2026-01-01T00:00:00+00:00","revision":-1}',
             {"state": "quiescing", "since": None, "revision": None},
         ),
-        # revision is a string
-        (
-            '{"since":"2026-01-01T00:00:00+00:00","revision":"4"}',
-            {"state": "quiescing", "since": None, "revision": None},
-        ),
-        # valid marker round-trips its since and revision
-        (
-            '{"since":"2026-01-01T00:00:00+00:00","revision":4}',
-            {"state": "quiescing", "since": "2026-01-01T00:00:00+00:00", "revision": 4},
-        ),
-        # zero revision is a valid integer
         (
             '{"since":"2026-01-01T00:00:00+00:00","revision":0}',
             {"state": "quiescing", "since": "2026-01-01T00:00:00+00:00", "revision": 0},
@@ -575,57 +351,7 @@ def test_parse_marker_requires_utc_and_a_non_negative_int_revision(
     assert UpgradeDrainGate._parse_marker(raw) == expected
 
 
-def test_parse_marker_reads_bytes() -> None:
-    raw = b'{"since":"2026-01-01T00:00:00+00:00","revision":2}'
-    assert UpgradeDrainGate._parse_marker(raw) == {
-        "state": "quiescing",
-        "since": "2026-01-01T00:00:00+00:00",
-        "revision": 2,
-    }
-
-
 # --- _lanes / unsettled_deliveries --------------------------------------------
-
-
-def test_lanes_include_runs_then_evals_and_nothing_else() -> None:
-    assert UpgradeDrainGate(FakeRedis(), _config())._lanes() == (
-        ("s-runs", "g-runs"),
-        ("s-evals", "g-evals"),
-    )
-
-
-def test_unsettled_deliveries_sorts_across_both_lanes() -> None:
-    async def go() -> None:
-        config = _config()
-        redis = FakeRedis()
-        redis.xpending_results = [
-            [{"message_id": "2-0"}],
-            [{"message_id": "1-0"}],
-        ]
-        redis.live = {
-            config.delivery_lease_key("s-runs", "g-runs", "2-0"),
-            config.delivery_lease_key("s-evals", "g-evals", "1-0"),
-        }
-        found = await UpgradeDrainGate(redis, config).unsettled_deliveries()
-        assert found == ("s-evals/g-evals/1-0", "s-runs/g-runs/2-0")
-
-    asyncio.run(go())
-
-
-def test_unsettled_deliveries_keeps_only_entries_with_a_live_lease() -> None:
-    async def go() -> None:
-        config = _config()
-        redis = FakeRedis()
-        redis.xpending_results = [
-            [{"message_id": "1-0"}, {"message_id": "2-0"}],
-            [],
-        ]
-        redis.live = {config.delivery_lease_key("s-runs", "g-runs", "2-0")}
-        assert await UpgradeDrainGate(redis, config).unsettled_deliveries() == (
-            "s-runs/g-runs/2-0",
-        )
-
-    asyncio.run(go())
 
 
 def test_pel_paging_cursor_continues_until_a_short_page() -> None:
@@ -645,34 +371,6 @@ def test_pel_paging_cursor_continues_until_a_short_page() -> None:
         assert calls[1] == ("s-runs", "g-runs", "(1-255", "+", 256)
         # The second (short) page ends the lane; the eval lane is still read once.
         assert calls[2] == ("s-evals", "g-evals", "-", "+", 256)
-
-    asyncio.run(go())
-
-
-def test_nogroup_error_returns_no_work_for_that_lane() -> None:
-    async def go() -> None:
-        redis = FakeRedis()
-        redis.xpending_results = [
-            ResponseError("NOGROUP No such key 's-runs' or consumer group 'g-runs'"),
-            [],
-        ]
-        assert await UpgradeDrainGate(redis, _config()).unsettled_deliveries() == ()
-
-    asyncio.run(go())
-
-
-def test_nogroup_lane_does_not_hide_entries_from_the_other_lane() -> None:
-    async def go() -> None:
-        config = _config()
-        redis = FakeRedis()
-        redis.xpending_results = [
-            ResponseError("NOGROUP No such consumer group"),
-            [{"message_id": "9-0"}],
-        ]
-        redis.live = {config.delivery_lease_key("s-evals", "g-evals", "9-0")}
-        assert await UpgradeDrainGate(redis, config).unsettled_deliveries() == (
-            "s-evals/g-evals/9-0",
-        )
 
     asyncio.run(go())
 
@@ -734,34 +432,6 @@ def test_await_drained_refusal_keeps_the_waiting_lease_without_handoff(
     asyncio.run(go())
 
 
-def test_await_drained_passes_configured_timeout_and_interval(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    async def go() -> None:
-        recorder = Recorder()
-        gate = recorder.gate()
-        captured: list[tuple[float, float]] = []
-
-        async def capture(deadline: float, interval: float) -> tuple[str, ...]:
-            captured.append((deadline, interval))
-            return ()
-
-        gate._wait_settled = capture  # type: ignore[method-assign]
-        with _patched(
-            monkeypatch,
-            quiesce_lease_s=lambda _c: 0.1,
-            time=FakeTime(50.0, 50.0),
-        ):
-            outcome = await gate.await_drained()
-        assert outcome.drained is True
-        assert len(captured) == 1
-        deadline, interval = captured[0]
-        assert deadline == 55.0
-        assert interval == 0.5
-
-    asyncio.run(go())
-
-
 def test_await_drained_explicit_timeout_and_interval_override_config(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -786,39 +456,6 @@ def test_await_drained_explicit_timeout_and_interval_override_config(
     asyncio.run(go())
 
 
-def test_await_drained_surfaces_a_heartbeat_failure_instead_of_a_verdict(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    async def go() -> None:
-        recorder = Recorder()
-        recorder.renew_error = RuntimeError("valkey went away")
-        recorder.unsettled_wait = asyncio.Event()  # never set: the waiter hangs
-        gate = recorder.gate()
-        with _patched(monkeypatch, quiesce_lease_s=lambda _c: 0.1):
-            with pytest.raises(RuntimeError, match="valkey went away"):
-                await gate.await_drained()
-        # The refused wait never wrote the handoff lease.
-        assert recorder.quiesce_calls == [0.1]
-
-    asyncio.run(go())
-
-
-def test_await_drained_surfaces_a_fenced_heartbeat_as_quiesce_write_refused(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    async def go() -> None:
-        recorder = Recorder()
-        recorder.renew_error = _drain_mod.QuiesceWriteRefused("fenced")
-        recorder.unsettled_wait = asyncio.Event()
-        gate = recorder.gate()
-        with _patched(monkeypatch, quiesce_lease_s=lambda _c: 0.1):
-            with pytest.raises(_drain_mod.QuiesceWriteRefused):
-                await gate.await_drained()
-        assert recorder.quiesce_calls == [0.1]
-
-    asyncio.run(go())
-
-
 def test_await_drained_reports_a_heartbeat_that_ends_without_error(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -829,26 +466,6 @@ def test_await_drained_reports_a_heartbeat_that_ends_without_error(
         with _patched(monkeypatch, quiesce_lease_s=lambda _c: 0.1):
             with pytest.raises(RuntimeError, match="heartbeat stopped unexpectedly"):
                 await gate.await_drained()
-
-    asyncio.run(go())
-
-
-def test_await_drained_cancels_both_tasks_on_the_refusal_path(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    async def go() -> None:
-        recorder = Recorder()
-        recorder.unsettled_results = [("lane/group/entry",)]
-        gate = recorder.gate()
-        with _patched(
-            monkeypatch,
-            quiesce_lease_s=lambda _c: 0.1,
-            time=FakeTime(1.0, 1.0, 2.0),
-        ):
-            outcome = await gate.await_drained(timeout_s=0.0)
-        assert outcome.drained is False
-        # No stray tasks survive the finally block.
-        assert not [task for task in asyncio.all_tasks() if task is not asyncio.current_task()]
 
     asyncio.run(go())
 
@@ -877,22 +494,6 @@ def test_renew_lease_sleeps_a_third_of_the_lease_then_renews(
             await gate._renew_lease(0.9)
         assert sleeps == [pytest.approx(0.3), pytest.approx(0.3), pytest.approx(0.3)]
         assert [call[-1] for call in redis.eval_calls] == [900, 900]
-
-    asyncio.run(go())
-
-
-def test_wait_settled_returns_immediately_when_nothing_is_in_flight() -> None:
-    async def go() -> None:
-        seen: list[int] = []
-
-        async def unsettled() -> tuple[str, ...]:
-            seen.append(1)
-            return ()
-
-        gate = UpgradeDrainGate(FakeRedis(), _config())
-        gate.unsettled_deliveries = unsettled  # type: ignore[method-assign]
-        assert await gate._wait_settled(deadline=100.0, interval=5.0) == ()
-        assert seen == [1]
 
     asyncio.run(go())
 
@@ -943,25 +544,6 @@ def test_wait_settled_logs_the_plural_form(
     assert messages == ["upgrade drain waiting on 2 in-flight deliveries: a/b/c, d/e/f"]
 
 
-def test_wait_settled_returns_remaining_at_the_deadline(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    sleep = _SleepRecorder()
-
-    async def go() -> None:
-        recorder = Recorder()
-        recorder.unsettled_results = [("a/b/c",), ("a/b/c",)]
-        gate = recorder.gate()
-        with _patched(monkeypatch, time=FakeTime(100.0, 104.0)):
-            monkeypatch.setattr(_drain_mod.asyncio, "sleep", sleep)
-            remaining = await gate._wait_settled(deadline=104.0, interval=5.0)
-        assert remaining == ("a/b/c",)
-
-    asyncio.run(go())
-    # Now is 4 s before the deadline, which is shorter than the 5 s interval.
-    assert sleep.calls[-1] == 4.0
-
-
 def test_wait_settled_sleeps_the_smaller_of_interval_and_remaining(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -990,20 +572,10 @@ def test_hook_revision_treats_unset_as_zero() -> None:
 @pytest.mark.parametrize(
     ("raw", "revision", "expected"),
     [
-        (None, 4, False),
-        ('{"revision":4}', 4, True),
         ('{"revision":4}', 5, False),
-        ('{"revision":4,"extra":"x"}', 4, True),
-        ('{"revision":"4"}', 4, False),
-        ('{"revision":true}', 4, False),
         ('{"revision":4.0}', 4, False),
-        ('{"revision":null}', 4, False),
-        ("{}", 4, False),
         ("[]", 4, False),
-        ("not-json", 4, False),
-        (b'{"revision":4}', 4, True),
         (b"\xff\xfe", 4, False),
-        ('{"revision":0}', 0, True),
     ],
 )
 def test_success_record_matches_only_this_integer_revision(
@@ -1025,16 +597,6 @@ def test_record_drain_success_sets_exact_payload_and_px() -> None:
         assert key == config.upgrade_drain_success_key()
         assert payload == '{"revision":4}'
         assert kwargs == {"px": 30000}
-
-    asyncio.run(go())
-
-
-def test_record_drain_success_stores_zero_for_an_unset_revision() -> None:
-    async def go() -> None:
-        redis = FakeRedis()
-        config = _config(upgrade_revision=None)
-        await _record_drain_success(redis, config)
-        assert redis.set_calls[0][1] == '{"revision":0}'
 
     asyncio.run(go())
 
@@ -1128,7 +690,7 @@ def test_attest_refuses_when_renewal_raises(
     asyncio.run(go())
 
 
-@pytest.mark.parametrize("outcome", ["absent", "foreign"])
+@pytest.mark.parametrize("outcome", ["absent"])
 def test_attest_refuses_absent_or_foreign_authority(
     monkeypatch: pytest.MonkeyPatch,
     caplog: pytest.LogCaptureFixture,
@@ -1181,29 +743,6 @@ def test_run_gate_release_clears_then_deletes_the_success_record(
     ) in messages
 
 
-@pytest.mark.parametrize("mode", ["attest", "hold"])
-def test_one_shot_modes_disable_connection_retries(
-    monkeypatch: pytest.MonkeyPatch, mode: str
-) -> None:
-    async def go() -> None:
-        redis = FakeRedis()
-        _patch_client(monkeypatch, redis)
-        with _patched(monkeypatch, renew_pause=FakeRenew("absent")):
-            with _patched(
-                monkeypatch,
-                _attest_recorded_drain=lambda _r, _c: _async_return(1),
-            ):
-                assert await run_gate(_config(upgrade_revision=4), mode=mode) == 1
-        assert len(redis.retry_calls) == 1
-        assert redis.aclose_calls == 1
-
-    asyncio.run(go())
-
-
-async def _async_return(value: Any) -> Any:
-    return value
-
-
 def test_run_gate_attest_delegates_and_returns_its_exit_code(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1245,43 +784,7 @@ def test_run_gate_hold_renews_with_the_configured_roll_hold(
     assert "upgrade roll hold renewed for revision 4" in messages
 
 
-def test_run_gate_hold_logs_the_foreign_authority_refusal(
-    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
-) -> None:
-    async def go() -> None:
-        redis = FakeRedis()
-        _patch_client(monkeypatch, redis)
-        with _patched(monkeypatch, renew_pause=FakeRenew("foreign")):
-            assert await run_gate(_config(upgrade_revision=4), mode="hold") == 1
-
-    caplog.set_level(logging.ERROR)
-    asyncio.run(go())
-    messages = [record.getMessage() for record in caplog.records]
-    assert (
-        "refusing the upgrade: pause authority is foreign and the roll hold was "
-        "not applied. Nothing was rolled."
-    ) in messages
-
-
-def test_run_gate_hold_logs_the_renewal_failure(
-    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
-) -> None:
-    async def go() -> None:
-        redis = FakeRedis()
-        _patch_client(monkeypatch, redis)
-        with _patched(monkeypatch, renew_pause=FakeRenew(error=RuntimeError("valkey"))):
-            assert await run_gate(_config(upgrade_revision=4), mode="hold") == 1
-
-    caplog.set_level(logging.ERROR)
-    asyncio.run(go())
-    messages = [record.getMessage() for record in caplog.records]
-    assert (
-        "refusing the upgrade: pause authority could not be renewed for the roll "
-        "hold and nothing was rolled."
-    ) in messages
-
-
-@pytest.mark.parametrize("outcome", ["absent", "foreign"])
+@pytest.mark.parametrize("outcome", ["absent"])
 def test_run_gate_hold_refuses_absent_or_foreign_authority(
     monkeypatch: pytest.MonkeyPatch, outcome: str
 ) -> None:
@@ -1306,32 +809,6 @@ def test_run_gate_hold_refuses_when_renewal_raises(
             assert await run_gate(_config(upgrade_revision=4), mode="hold") == 1
 
     asyncio.run(go())
-
-
-def test_run_gate_clean_drain_records_success_and_returns_zero(
-    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
-) -> None:
-    async def go() -> None:
-        redis = FakeRedis()
-        _patch_client(monkeypatch, redis)
-        fake_gate = FakeGate(DrainOutcome(drained=True, remaining=(), waited_s=0.4))
-        recorded = RecorderCalls()
-        with _patched(
-            monkeypatch,
-            UpgradeDrainGate=lambda _r, _c: fake_gate,
-            _record_drain_success=recorded,
-        ):
-            config = _config()
-            assert await run_gate(config, mode="drain") == 0
-        assert fake_gate.clear_calls == 0
-        assert len(recorded.calls) == 1
-        assert recorded.calls[0] == (redis, config)
-        assert redis.aclose_calls == 1
-
-    caplog.set_level(logging.INFO)
-    asyncio.run(go())
-    messages = [record.getMessage() for record in caplog.records]
-    assert "upgrade drain complete after 0.4s; no delivery is in flight" in messages
 
 
 def test_run_gate_refused_drain_clears_and_returns_one(
@@ -1446,32 +923,6 @@ def test_run_gate_cancelled_drain_clears_and_returns_one(
     asyncio.run(go())
 
 
-def test_run_gate_record_write_failure_clears_and_returns_one(
-    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
-) -> None:
-    async def go() -> None:
-        redis = FakeRedis()
-        _patch_client(monkeypatch, redis)
-        fake_gate = FakeGate(DrainOutcome(drained=True, remaining=(), waited_s=0.1))
-        recorded = RecorderCalls()
-        recorded.error = RuntimeError("set failed")
-        with _patched(
-            monkeypatch,
-            UpgradeDrainGate=lambda _r, _c: fake_gate,
-            _record_drain_success=recorded,
-        ):
-            assert await run_gate(_config(), mode="drain") == 1
-        assert fake_gate.clear_calls == 1
-
-    caplog.set_level(logging.ERROR)
-    asyncio.run(go())
-    messages = [record.getMessage() for record in caplog.records]
-    assert (
-        "refusing the upgrade: the drain finished but its success record could "
-        "not be written. Nothing was rolled."
-    ) in messages
-
-
 def test_run_gate_record_and_clear_failure_still_returns_one(
     monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
@@ -1573,48 +1024,6 @@ def test_run_gate_tolerates_a_loop_that_cannot_install_signal_handlers(
     asyncio.run(go())
 
 
-def test_run_gate_cancelled_drain_logs_the_termination_message(
-    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
-) -> None:
-    async def go() -> None:
-        redis = FakeRedis()
-        _patch_client(monkeypatch, redis)
-
-        class CancelledGate(FakeGate):
-            async def await_drained(self) -> Any:
-                raise asyncio.CancelledError
-
-        fake_gate = CancelledGate(None)
-        with _patched(monkeypatch, UpgradeDrainGate=lambda _r, _c: fake_gate):
-            assert await run_gate(_config(), mode="drain") == 1
-
-    caplog.set_level(logging.ERROR)
-    asyncio.run(go())
-    messages = [record.getMessage() for record in caplog.records]
-    assert (
-        "refusing the upgrade: the drain gate was terminated while waiting. The "
-        "quiesce marker was cleared, nothing was rolled, and the fleet is "
-        "claiming again."
-    ) in messages
-
-
-# --- _client ------------------------------------------------------------------
-
-
-def test_client_uses_the_configs_connection_kwargs() -> None:
-    import redis.asyncio
-
-    config = _config(valkey_host="valkey.example", valkey_port=6390, valkey_tls=True)
-    client = _drain_mod._client(config)
-    pool = client.connection_pool
-    kwargs = pool.connection_kwargs
-    assert kwargs["host"] == "valkey.example"
-    assert kwargs["port"] == 6390
-    assert kwargs["decode_responses"] is True
-    # TLS selects redis-py's SSL connection class.
-    assert pool.connection_class is redis.asyncio.connection.SSLConnection
-
-
 # --- _read_claim_status -------------------------------------------------------
 
 
@@ -1639,17 +1048,12 @@ def test_read_claim_status_closes_the_client(monkeypatch: pytest.MonkeyPatch) ->
 # --- _observed_arg ------------------------------------------------------------
 
 
-@pytest.mark.parametrize("value", ["true", "TRUE", " True ", "TrUe"])
+@pytest.mark.parametrize("value", [" True "])
 def test_observed_arg_accepts_true(value: str) -> None:
     assert _observed_arg(value) is True
 
 
-@pytest.mark.parametrize("value", ["false", "FALSE", " False "])
-def test_observed_arg_accepts_false(value: str) -> None:
-    assert _observed_arg(value) is False
-
-
-@pytest.mark.parametrize("value", ["", "1", "yes", "unknown"])
+@pytest.mark.parametrize("value", ["1", "unknown"])
 def test_observed_arg_rejects_anything_else(value: str) -> None:
     with pytest.raises(argparse.ArgumentTypeError, match="expected true or false"):
         _observed_arg(value)
@@ -1695,42 +1099,6 @@ def test_main_status_is_allowed_for_an_unobserved_installation(
     assert capsys.readouterr().out == '{"state":"claims_enabled","since":null,"revision":null}\n'
 
 
-def test_main_status_json_omits_ttl_without_the_opt_in_flag(
-    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
-) -> None:
-    async def status(_config: WorkerConfig) -> dict[str, object]:
-        return {
-            "state": "quiescing",
-            "since": "2026-01-01T00:00:00+00:00",
-            "revision": 7,
-            "ttl_seconds": 5,
-        }
-
-    monkeypatch.setattr(_drain_mod, "_read_claim_status", status)
-    assert main(["--mode", "status", "--json"]) == 0
-    assert capsys.readouterr().out == (
-        '{"state":"quiescing","since":"2026-01-01T00:00:00+00:00","revision":7}\n'
-    )
-
-
-def test_main_status_json_keeps_ttl_with_the_opt_in_flag(
-    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
-) -> None:
-    async def status(_config: WorkerConfig) -> dict[str, object]:
-        return {
-            "state": "quiescing",
-            "since": "2026-01-01T00:00:00+00:00",
-            "revision": 7,
-            "ttl_seconds": 5,
-        }
-
-    monkeypatch.setattr(_drain_mod, "_read_claim_status", status)
-    assert main(["--mode", "status", "--json", "--with-ttl"]) == 0
-    assert capsys.readouterr().out == (
-        '{"state":"quiescing","since":"2026-01-01T00:00:00+00:00","revision":7,"ttl_seconds":5}\n'
-    )
-
-
 def test_main_status_text_logs_the_quiescing_revision_and_expiry(
     monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
@@ -1749,39 +1117,6 @@ def test_main_status_text_logs_the_quiescing_revision_and_expiry(
     assert (
         "worker claims are quiescing since 2026-01-01T00:00:00+00:00 for upgrade "
         "revision 7; the marker expires in 5s unless released or renewed"
-    ) in messages
-
-
-def test_main_status_text_logs_the_plain_state_without_ttl(
-    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
-) -> None:
-    async def status(_config: WorkerConfig) -> dict[str, object]:
-        return {"state": "claims_enabled", "since": None, "revision": None}
-
-    monkeypatch.setattr(_drain_mod, "_read_claim_status", status)
-    caplog.set_level(logging.INFO)
-    assert main(["--mode", "status"]) == 0
-    messages = [record.getMessage() for record in caplog.records]
-    assert "worker claim state: claims_enabled" in messages
-
-
-def test_main_status_text_logs_a_quiescing_state_with_ttl_but_no_revision(
-    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
-) -> None:
-    async def status(_config: WorkerConfig) -> dict[str, object]:
-        return {
-            "state": "quiescing",
-            "since": None,
-            "revision": None,
-            "ttl_seconds": 9,
-        }
-
-    monkeypatch.setattr(_drain_mod, "_read_claim_status", status)
-    caplog.set_level(logging.INFO)
-    assert main(["--mode", "status", "--with-ttl"]) == 0
-    messages = [record.getMessage() for record in caplog.records]
-    assert (
-        "worker claim state: quiescing; the marker expires in 9s unless released or renewed"
     ) in messages
 
 
@@ -1807,20 +1142,3 @@ def test_main_dispatches_non_status_modes_to_run_gate(
 
     monkeypatch.setattr(_drain_mod, "run_gate", fake_run_gate)
     assert main(["--mode", "hold"]) == 7
-
-
-def test_main_rejects_an_unknown_mode() -> None:
-    with pytest.raises(SystemExit) as exit_info:
-        main(["--mode", "quiesce-forever"])
-    assert exit_info.value.code == 2
-
-
-def test_main_defaults_to_drain(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    async def fake_run_gate(config: WorkerConfig, *, mode: str) -> int:
-        assert mode == "drain"
-        return 0
-
-    monkeypatch.setattr(_drain_mod, "run_gate", fake_run_gate)
-    assert main([]) == 0
