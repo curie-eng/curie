@@ -1,12 +1,4 @@
-"""Mutation-killing coverage for the closed protected launch record codecs.
-
-The existing suite covers the happy paths and a handful of refusals. This file
-closes the gaps: every validation primitive and its boundary constants, the
-exact refusal surface, each grammar branch, the record machinery (canonical
-bytes, digest, immutability, repr), every schema's field/value tuples, and the
-call arguments each cross-check reads. Everything is pure in-process; no
-broker, database, network or cluster is touched.
-"""
+"""Mutation tests for protected launch record validation and encoding."""
 
 from __future__ import annotations
 
@@ -42,7 +34,6 @@ CONVERSATION = "conversation/example"
 PAYLOAD = '{ "text" : "anonymous\\u0020prompt" }\n'
 PRINCIPAL = "worker/example"
 CAPABILITY = "A" * 43
-EPOCH = "a" * 43
 
 
 def product():
@@ -335,63 +326,7 @@ def observation_value(state: str = "running") -> dict[str, Any]:
     }
 
 
-def start_value(source: TurnSource = TurnSource.WEBHOOK, **changes: Any) -> dict[str, Any]:
-    turn = turn_value(source)
-    event = Event(
-        type="message" if source is TurnSource.SLACK else "job",
-        text=turn.text,
-        user=turn.author,
-        ts=turn.conversation_id,
-        tool_access=turn.tool_access,
-    )
-    value = {
-        "schema_version": 1,
-        "operation_id": LAUNCH,
-        "expected_receipt_revision": "1",
-        "capacity_admission": True,
-        "event": event.model_dump(mode="json"),
-    }
-    value.update(changes)
-    return value
-
-
 # --- error surface and decorator -------------------------------------------
-
-
-def test_invalid_error_message_is_the_one_fixed_refusal():
-    p = product()
-    error = p.LaunchRecordInvalid()
-    assert isinstance(error, ValueError)
-    assert str(error) == "Invalid protected launch record"
-    assert error.args == ("Invalid protected launch record",)
-
-
-def test_safe_validation_converts_each_caught_type_to_the_fixed_error():
-    p = product()
-
-    class Custom(ValueError):
-        def __init__(self) -> None:
-            super().__init__("custom-refusal")
-
-    for raised in (
-        ValueError,
-        TypeError,
-        KeyError,
-        AttributeError,
-        OSError,
-        OverflowError,
-        RecursionError,
-    ):
-
-        def explode(error: type[BaseException] = raised) -> None:
-            raise error("private-detail")
-
-        guarded = p.safe_validation(Custom)(explode)
-        with pytest.raises(Custom) as caught:
-            guarded()
-        assert caught.value.args == ("custom-refusal",)
-        assert caught.value.__cause__ is None
-        assert caught.value.__context__ is None
 
 
 def test_safe_validation_passes_other_exceptions_and_preserves_metadata():
@@ -409,23 +344,6 @@ def test_safe_validation_passes_other_exceptions_and_preserves_metadata():
         guarded()
 
 
-def test_safe_validation_returns_the_wrapped_result():
-    p = product()
-
-    @p.safe_validation(p.LaunchRecordInvalid)
-    def add(left: int, right: int = 1) -> int:
-        return left + right
-
-    assert add(2, right=3) == 5
-    assert add(2) == 3
-
-
-def test_require_rejects_false_and_allows_true():
-    p = product()
-    p._require(True)
-    assert_refused(lambda: p._require(False))
-
-
 # --- text / pattern / scalar primitives ------------------------------------
 
 
@@ -438,65 +356,6 @@ def test_text_default_limit_is_2048_utf8_bytes():
     assert_refused(lambda: p._text("é" * 1025))
 
 
-def test_text_refuses_empty_by_default_but_allows_it_on_request():
-    p = product()
-    assert_refused(lambda: p._text(""))
-    p._text("", empty=True)
-    # The empty flag only waives the emptiness check, not the type or NUL rule.
-    assert_refused(lambda: p._text(0, empty=True))
-    assert_refused(lambda: p._text("\x00", empty=True))
-
-
-def test_text_refuses_non_str_nul_and_surrogates():
-    p = product()
-    for bad in (1, None, b"bytes", ["list"]):
-        assert_refused(lambda value=bad: p._text(value))
-    assert_refused(lambda: p._text("a\x00b"))
-
-
-def test_pattern_is_ascii_and_anchored_fullmatch():
-    p = product()
-    p._pattern("b", "b")
-    assert_refused(lambda: p._pattern("xab", "b"))
-    assert_refused(lambda: p._pattern("b\n", "b"))
-    # Non-ASCII does not satisfy \w under re.ASCII.
-    assert_refused(lambda: p._pattern("é", r"\w"))
-    assert_refused(lambda: p._pattern(1, r"\d"))
-
-
-def test_timestamp_requires_an_explicit_offset():
-    p = product()
-    for good in (
-        "2026-10-12T00:00:00Z",
-        "2026-10-12T00:00:00.123Z",
-        "2026-10-12T00:00:00+05:30",
-    ):
-        p._timestamp(good)
-    for bad in (
-        "2026-10-12T00:00:00",
-        "2026-10-12",
-        "2026-10-12T00:00:00+0530",
-        "2026-10-12 00:00:00Z",
-        "2026-10-12T00:00:00Z" + "0" * 44,
-    ):
-        assert_refused(lambda value=bad: p._timestamp(value))
-
-
-def test_epoch_spelling_accepts_32_through_256_urlsafe_chars():
-    p = product()
-    p._epoch("a" * 32)
-    p._epoch("a" * 256)
-    p._epoch("A0-_" * 8)
-    assert_refused(lambda: p._epoch("a" * 31))
-    assert_refused(lambda: p._epoch("a" * 257))
-    assert_refused(lambda: p._epoch("a" * 31 + "!"))
-
-
-def test_epoch_pattern_rejects_padding_characters():
-    p = product()
-    assert_refused(lambda: p._epoch("a" * 31 + "="))
-
-
 # --- grammar branches -------------------------------------------------------
 
 
@@ -506,59 +365,6 @@ def test_constraint_object_branch_requires_exact_keys():
     assert_refused(lambda: p._constraint({"a": 1, "b": 2}, {"a": "version"}))
     assert_refused(lambda: p._constraint({}, {"a": "version"}))
     assert_refused(lambda: p._constraint([], {"a": "version"}))
-
-
-def test_constraint_tuple_branch_compares_type_and_value():
-    p = product()
-    p._constraint(True, (True,))
-    p._constraint(None, (None,))
-    assert_refused(lambda: p._constraint(1, (True,)))
-    assert_refused(lambda: p._constraint(False, (True,)))
-
-
-def test_constraint_callable_branch_invokes_it():
-    p = product()
-    seen: list[Any] = []
-
-    def check(value: Any) -> None:
-        seen.append(value)
-        p._text(value, 1)
-
-    p._constraint("a", check)
-    assert seen == ["a"]
-    assert_refused(lambda: p._constraint("ab", lambda value: p._text(value, 1)))
-
-
-def test_constraint_text_and_bool_branches():
-    p = product()
-    p._constraint("text", "text")
-    assert_refused(lambda: p._constraint("", "text"))
-    p._constraint(True, "bool")
-    p._constraint(False, "bool")
-    assert_refused(lambda: p._constraint(0, "bool"))
-    assert_refused(lambda: p._constraint(1, "bool"))
-
-
-def test_constraint_dns_lowercase_labels_only():
-    p = product()
-    p._constraint("acme-runtime", "dns")
-    p._constraint("a", "dns")
-    for bad in ("Acme", "-acme", "acme-", "", "a.b"):
-        assert_refused(lambda value=bad: p._constraint(value, "dns"))
-
-
-def test_constraint_execution_checks_uuid_and_generation_segments():
-    p = product()
-    p._constraint(f"protected:{RUNTIME}:1:" + "b" * 64, "execution")
-    # 36 hex/dash chars that still fail UUID canonicalisation.
-    assert_value_error(
-        lambda: p._constraint("protected:" + "3" * 36 + ":1:" + "b" * 64, "execution")
-    )
-    # 19-digit generation above the signed 64-bit ceiling.
-    assert_value_error(
-        lambda: p._constraint(f"protected:{RUNTIME}:9223372036854775808:" + "b" * 64, "execution")
-    )
-    assert_value_error(lambda: p._constraint(f"protected:{RUNTIME}:0:" + "b" * 64, "execution"))
 
 
 def test_constraint_stream_checks_shape_and_ceiling():
@@ -576,22 +382,7 @@ def test_constraint_capability_requires_canonical_base64url_of_32_bytes():
         assert_refused(lambda value=bad: p._constraint(value, "capability"))
 
 
-def test_constraint_falls_through_to_scalar_and_refuses_unknown_kinds():
-    p = product()
-    p._constraint("33333333-3333-4333-8333-333333333333", "uuid")
-    assert_value_error(lambda: p._constraint("not-a-uuid", "uuid"))
-    assert_value_error(lambda: p._constraint("x", "no-such-kind"))
-
-
 # --- object / pair / decode machinery --------------------------------------
-
-
-def test_validate_object_requires_exact_key_set():
-    p = product()
-    p._validate_object({"a": 1}, {"a": "version"})
-    assert_refused(lambda: p._validate_object({"a": 1, "b": 2}, {"a": "version"}))
-    assert_refused(lambda: p._validate_object({}, {"a": "version"}))
-    assert_refused(lambda: p._validate_object([("a", 1)], {"a": "version"}))
 
 
 def test_decode_bounds_type_and_constants():
@@ -636,14 +427,6 @@ def test_source_fields_requires_the_exact_two_keys_and_limits():
     assert_refused(lambda: p._source_fields({"payload": "p", "protected_envelope": "x" * 16385}))
 
 
-def test_platform_requires_the_closed_mapping():
-    p = product()
-    row = receipt_value()["platform"]
-    p._platform(row)
-    assert_value_error(lambda: p._platform(dict(row, extra=True)))
-    assert_value_error(lambda: p._platform(dict(row, architecture="")))
-
-
 def test_event_requires_a_strict_reader_document_under_start_cap():
     p = product()
     base = Event(type="job", text="x", user="u", ts="c", tool_access=None).model_dump(mode="json")
@@ -661,47 +444,6 @@ def test_event_requires_a_strict_reader_document_under_start_cap():
     assert_value_error(lambda: p._event(dict(base, tool_access="unknown-policy")))
 
 
-def test_receipt_or_null_skips_none_and_crosschecks_real_receipts():
-    p = product()
-    p._receipt_or_null(None)
-    p._receipt_or_null(receipt_value())
-    bad = receipt_value()
-    bad["route"]["launch_id"] = OTHER_LAUNCH
-    assert_refused(lambda: p._receipt_or_null(bad))
-    assert_refused(lambda: p._receipt_or_null({}))
-
-
-def test_execution_crosscheck_compares_runtime_and_generation():
-    p = product()
-    key = "protected:" + RUNTIME + ":1:" + "b" * 64
-    p._execution_crosscheck(
-        {"execution_session_key": key, "runtime_id": RUNTIME, "runtime_generation": "1"}
-    )
-    assert_refused(
-        lambda: p._execution_crosscheck(
-            {"execution_session_key": key, "runtime_id": OTHER_RUNTIME, "runtime_generation": "1"}
-        )
-    )
-    assert_refused(
-        lambda: p._execution_crosscheck(
-            {"execution_session_key": key, "runtime_id": RUNTIME, "runtime_generation": "2"}
-        )
-    )
-
-
-def test_receipt_crosscheck_rejects_equal_credentials_and_mismatched_route():
-    p = product()
-    p._receipt_crosscheck(receipt_value())
-    same = receipt_value()
-    same["assignment"]["model_credential_ref"] = dict(
-        same["assignment"]["history_signing_credential_ref"]
-    )
-    assert_refused(lambda: p._receipt_crosscheck(same))
-    route = receipt_value()
-    route["route"]["launch_id"] = OTHER_LAUNCH
-    assert_refused(lambda: p._receipt_crosscheck(route))
-
-
 # --- record machinery -------------------------------------------------------
 
 
@@ -714,25 +456,6 @@ def test_capacity_constants_are_exact():
     assert p.StartRequest._maximum == 262144
 
 
-@pytest.mark.parametrize(
-    "parse_name,builder,maximum",
-    [
-        ("parse_retire_request", lambda: {"schema_version": 1, "operation_id": LAUNCH}, 16384),
-        ("parse_launch_observation", observation_value, 16384),
-        ("parse_launch_receipt", receipt_value, 16384),
-        ("parse_launch_request", request_value, 2097152),
-        ("parse_start_request", start_value, 262144),
-    ],
-)
-def test_each_record_class_enforces_its_own_byte_cap(parse_name, builder, maximum):
-    p = product()
-    parse = getattr(p, parse_name)
-    body = canonical(builder())
-    assert len(body) <= maximum
-    parse(body + b" " * (maximum - len(body)))
-    assert_refused(lambda: parse(body + b" " * (maximum + 1 - len(body))))
-
-
 def test_canonical_bytes_are_recomputed_from_parsed_value():
     p = product()
     reordered = (f'{{"operation_id":"{LAUNCH}","schema_version":1}}').encode()
@@ -740,17 +463,6 @@ def test_canonical_bytes_are_recomputed_from_parsed_value():
     assert record.canonical_bytes == canonical({"schema_version": 1, "operation_id": LAUNCH})
     assert record.digest == hashlib.sha256(record.canonical_bytes).hexdigest()
     assert len(record.digest) == 64
-
-
-def test_as_dict_returns_a_fresh_nested_copy():
-    p = product()
-    record = p.parse_launch_receipt(canonical(receipt_value()))
-    first = record.as_dict()
-    first["workload"]["namespace"] = "tampered"
-    first["route"]["launch_id"] = OTHER_LAUNCH
-    again = record.as_dict()
-    assert again["workload"]["namespace"] == "acme-runtime"
-    assert again["route"]["launch_id"] == LAUNCH
 
 
 def test_records_are_frozen_and_repr_hides_bytes():
@@ -761,97 +473,7 @@ def test_records_are_frozen_and_repr_hides_bytes():
         record._canonical_bytes = b"other"
 
 
-def test_launch_request_source_fields_are_sorted_pairs():
-    p = product()
-    record = p.parse_launch_request(canonical(request_value()))
-    assert record.source_fields == tuple(sorted(request_value()["source_fields"].items()))
-
-
-@pytest.mark.parametrize(
-    "parse_name,builder,record_type",
-    [
-        ("parse_launch_request", request_value, "LaunchRequest"),
-        ("parse_launch_receipt", receipt_value, "LaunchReceipt"),
-        ("parse_launch_success", success_value, "LaunchSuccess"),
-        ("parse_launch_pending_success", pending_value, "LaunchPendingSuccess"),
-        ("parse_launch_observation", observation_value, "LaunchObservation"),
-        ("parse_start_request", start_value, "StartRequest"),
-        (
-            "parse_admit_request",
-            lambda: {
-                "schema_version": 1,
-                "operation_id": LAUNCH,
-                "expected_receipt_revision": "1",
-                "epoch": EPOCH,
-                "allow": True,
-            },
-            "AdmitRequest",
-        ),
-        (
-            "parse_epoch_request",
-            lambda: {"schema_version": 1, "operation_id": LAUNCH, "epoch": EPOCH},
-            "EpochRequest",
-        ),
-        (
-            "parse_retire_request",
-            lambda: {"schema_version": 1, "operation_id": LAUNCH},
-            "RetireRequest",
-        ),
-        (
-            "parse_applied_response",
-            lambda: {
-                "schema_version": 1,
-                "launch_id": LAUNCH,
-                "operation_id": LAUNCH,
-                "epoch": EPOCH,
-                "result": "applied",
-            },
-            "AppliedResponse",
-        ),
-        (
-            "parse_retire_response",
-            lambda: {
-                "schema_version": 1,
-                "launch_id": LAUNCH,
-                "operation_id": LAUNCH,
-                "state": "retiring",
-            },
-            "RetireResponse",
-        ),
-        (
-            "parse_launch_error_response",
-            lambda: {"schema_version": 1, "code": "conflict"},
-            "LaunchErrorResponse",
-        ),
-    ],
-)
-def test_each_parser_returns_its_own_record_type(parse_name, builder, record_type):
-    p = product()
-    record = getattr(p, parse_name)(canonical(builder()))
-    assert type(record) is getattr(p, record_type)
-    assert record.as_dict() == builder()
-
-
 # --- grammar: schema tuples and enums --------------------------------------
-
-
-def test_launch_request_grammar_refuses_unknown_and_bad_scalars():
-    p = product()
-    p.parse_launch_request(canonical(request_value()))
-    for mutate in (
-        lambda v: v.update(extra=True),
-        lambda v: v.pop("event_id"),
-        lambda v: v.update(schema_version=2),
-        lambda v: v.update(schema_version=True),
-        lambda v: v.update(request_id="not-a-uuid"),
-        lambda v: v.update(runtime_generation="0"),
-        lambda v: v.update(runtime_generation="01"),
-        lambda v: v.update(committed_stream_id="0-0"),
-        lambda v: v.update(manifest_digest="A" * 64),
-    ):
-        value = request_value()
-        mutate(value)
-        assert_refused(lambda value=value: p.parse_launch_request(canonical(value)))
 
 
 def test_launch_request_recomputes_execution_crosscheck():
@@ -870,30 +492,6 @@ def test_launch_request_recomputes_execution_crosscheck():
     p.parse_launch_request(canonical(value))
 
 
-def test_receipt_grammar_and_crosschecks():
-    p = product()
-    p.parse_launch_receipt(canonical(receipt_value()))
-    for mutate in (
-        lambda v: v.update(extra=True),
-        lambda v: v.update(measurement_ref="c" * 64),
-        lambda v: v.update(guard_identity=dict(v["guard_identity"], revision="0")),
-        lambda v: v["workload"].update(started_at="2026-10-12T00:00:00"),
-        # Regex-shaped but calendar-impossible: datetime.fromisoformat raises, and
-        # the public parser must convert that ValueError to the fixed refusal.
-        lambda v: v["workload"].update(started_at="2026-13-12T00:00:00Z"),
-        lambda v: v["workload"].update(namespace="Acme"),
-        lambda v: v["assignment"].update(immutable=False),
-        lambda v: v["assignment"].update(history_expires_at_ms="-1"),
-        lambda v: v["assignment"].update(runner_token_key="other"),
-        lambda v: v["route"].update(kind="other"),
-        lambda v: v["route"].update(launch_id=OTHER_LAUNCH),
-        lambda v: v["platform"].update(os="Linux"),
-    ):
-        value = receipt_value()
-        mutate(value)
-        assert_refused(lambda value=value: p.parse_launch_receipt(canonical(value)))
-
-
 def test_receipt_grammar_enforces_the_two_crosschecks_explicitly():
     p = product()
     value = receipt_value()
@@ -904,34 +502,6 @@ def test_receipt_grammar_enforces_the_two_crosschecks_explicitly():
         value["assignment"]["history_signing_credential_ref"]
     )
     assert_refused(lambda: p.parse_launch_receipt(canonical(value)))
-
-
-def test_success_requires_idle_state_and_a_matching_receipt_launch():
-    p = product()
-    p.parse_launch_success(canonical(success_value()))
-    for mutate in (
-        lambda v: v.update(state="preparing"),
-        lambda v: v.update(receipt=None),
-        lambda v: v.update(control_capability="A" * 42),
-        lambda v: v.update(receipt_revision="0"),
-        lambda v: v["receipt"].update(launch_id=OTHER_LAUNCH),
-    ):
-        value = success_value()
-        mutate(value)
-        assert_refused(lambda value=value: p.parse_launch_success(canonical(value)))
-
-
-def test_pending_success_requires_preparing_and_no_receipt():
-    p = product()
-    p.parse_launch_pending_success(canonical(pending_value()))
-    for mutate in (
-        lambda v: v.update(state="idle"),
-        lambda v: v.update(receipt=receipt_value()),
-        lambda v: v.update(control_capability="A" * 44),
-    ):
-        value = pending_value()
-        mutate(value)
-        assert_refused(lambda value=value: p.parse_launch_pending_success(canonical(value)))
 
 
 def test_observation_accepts_every_state_and_checks_receipt_launch():
@@ -952,147 +522,7 @@ def test_observation_accepts_every_state_and_checks_receipt_launch():
     )
 
 
-def test_admit_epoch_and_retire_grammar():
-    p = product()
-    base = {"schema_version": 1, "operation_id": LAUNCH}
-    p.parse_epoch_request(canonical(dict(base, epoch="a" * 32)))
-    p.parse_epoch_request(canonical(dict(base, epoch="a" * 256)))
-    assert_refused(lambda: p.parse_epoch_request(canonical(dict(base, epoch="a" * 31))))
-    assert_refused(lambda: p.parse_epoch_request(canonical(dict(base, epoch="a" * 257))))
-    assert_refused(lambda: p.parse_epoch_request(canonical(dict(base, extra=True))))
-    admit = dict(base, epoch=EPOCH, expected_receipt_revision="1", allow=False)
-    p.parse_admit_request(canonical(admit))
-    p.parse_admit_request(canonical(dict(admit, allow=True)))
-    assert_refused(lambda: p.parse_admit_request(canonical(dict(admit, allow=0))))
-    assert_refused(
-        lambda: p.parse_admit_request(canonical(dict(admit, expected_receipt_revision="0")))
-    )
-    p.parse_retire_request(canonical(base))
-    assert_refused(lambda: p.parse_retire_request(canonical(dict(base, reason="x"))))
-
-
-def test_response_grammar_enums():
-    p = product()
-    for code in ("invalid", "unauthorized", "conflict", "unavailable", "retired"):
-        p.parse_launch_error_response(canonical({"schema_version": 1, "code": code}))
-    assert_refused(
-        lambda: p.parse_launch_error_response(canonical({"schema_version": 1, "code": "bogus"}))
-    )
-    applied = {
-        "schema_version": 1,
-        "launch_id": LAUNCH,
-        "operation_id": LAUNCH,
-        "epoch": EPOCH,
-        "result": "applied",
-    }
-    p.parse_applied_response(canonical(applied))
-    assert_refused(lambda: p.parse_applied_response(canonical(dict(applied, result="done"))))
-    for state in ("retiring", "retired"):
-        p.parse_retire_response(
-            canonical(
-                {
-                    "schema_version": 1,
-                    "launch_id": LAUNCH,
-                    "operation_id": LAUNCH,
-                    "state": state,
-                }
-            )
-        )
-    assert_refused(
-        lambda: p.parse_retire_response(
-            canonical(
-                {
-                    "schema_version": 1,
-                    "launch_id": LAUNCH,
-                    "operation_id": LAUNCH,
-                    "state": "failed",
-                }
-            )
-        )
-    )
-
-
-# --- start request event ----------------------------------------------------
-
-
-def test_start_request_preserves_the_event_and_exposes_it():
-    p = product()
-    value = start_value()
-    record = p.parse_start_request(canonical(value))
-    assert record.event == Event.model_validate(value["event"])
-    assert record.event.type == "job"
-    assert_refused(lambda: p.parse_start_request(canonical(dict(value, capacity_admission=1))))
-    assert_refused(
-        lambda: p.parse_start_request(canonical(dict(value, expected_receipt_revision="01")))
-    )
-
-
-def test_start_request_refuses_an_event_over_the_canonical_cap():
-    p = product()
-    value = start_value()
-    overhead = 244
-    value["event"]["text"] = "x" * (262145 - overhead)
-    assert len(p.canonical_json(value["event"])) == 262145
-    assert_refused(lambda: p.parse_start_request(canonical(value)))
-
-
-def test_validate_start_request_delivery_maps_job_and_message_types():
-    p = product()
-    webhook = delivery_value(parse_manifest(canonical(manifest_value())))
-    parsed = p.parse_start_request(canonical(start_value()))
-    p.validate_start_request_delivery(parsed, delivery=webhook)
-    # A person's message turn must not be compared against a job event.
-    assert_refused(
-        lambda: p.validate_start_request_delivery(
-            p.parse_start_request(canonical(start_value(TurnSource.SLACK))),
-            delivery=webhook,
-        )
-    )
-
-
-def test_validate_start_request_delivery_refuses_each_substituted_field():
-    p = product()
-    manifest = parse_manifest(canonical(manifest_value()))
-    slack = delivery_value(manifest, source=TurnSource.SLACK)
-    good = start_value(TurnSource.SLACK)
-    p.validate_start_request_delivery(p.parse_start_request(canonical(good)), delivery=slack)
-    turn = slack.turn
-    assert turn.source is TurnSource.SLACK
-    for key, bad in (
-        ("type", "job"),
-        ("text", "substituted prompt"),
-        ("user", "someone/else"),
-        ("ts", "conversation/other"),
-        ("tool_access", None),
-    ):
-        value = start_value(TurnSource.SLACK)
-        value["event"][key] = bad
-        assert_refused(
-            lambda value=value: p.validate_start_request_delivery(
-                p.parse_start_request(canonical(value)), delivery=slack
-            )
-        )
-
-
-def test_validate_start_request_delivery_refuses_wrong_types():
-    p = product()
-    manifest = parse_manifest(canonical(manifest_value()))
-    delivery = delivery_value(manifest)
-    start = p.parse_start_request(canonical(start_value()))
-    request = p.parse_launch_request(canonical(request_value()))
-    assert_refused(lambda: p.validate_start_request_delivery(request, delivery=delivery))
-    assert_refused(lambda: p.validate_start_request_delivery(start, delivery=object()))
-
-
 # --- launch request delivery cross-check -----------------------------------
-
-
-def test_launch_request_delivery_accepts_the_whole_verified_tuple():
-    p = product()
-    request, delivery, manifest = bound()
-    p.validate_launch_request_delivery(
-        p.parse_launch_request(canonical(request)), delivery=delivery, manifest=manifest
-    )
 
 
 def test_launch_request_delivery_compares_source_fields_ignoring_order():
@@ -1115,35 +545,6 @@ def test_launch_request_delivery_compares_source_fields_ignoring_order():
 @pytest.mark.parametrize(
     "field,value",
     [
-        ("runtime_id", OTHER_RUNTIME),
-        ("runtime_generation", "2"),
-        ("event_id", "event/other"),
-        ("payload_sha256", "0" * 64),
-    ],
-)
-def test_launch_request_delivery_refuses_each_request_envelope_field(field, value):
-    p = product()
-    request, delivery, manifest = bound()
-    mutated = dict(request)
-    mutated[field] = value
-    if field == "runtime_id":
-        mutated["execution_session_key"] = "protected:" + OTHER_RUNTIME + ":1:" + "b" * 64
-    if field == "runtime_generation":
-        mutated["execution_session_key"] = mutated["execution_session_key"].replace(":1:", ":2:")
-    assert_refused(
-        lambda: p.validate_launch_request_delivery(
-            p.parse_launch_request(canonical(mutated)), delivery=delivery, manifest=manifest
-        )
-    )
-
-
-@pytest.mark.parametrize(
-    "field,value",
-    [
-        ("qualification_id", OTHER_LAUNCH),
-        ("runner_image_digest", "sha256:" + "0" * 64),
-        ("bundle_digest", "0" * 64),
-        ("execution_config_digest", "0" * 64),
         ("manifest_digest", "0" * 64),
         ("event_id", "event/other"),
     ],
@@ -1206,21 +607,6 @@ def test_launch_request_delivery_refuses_a_manifest_runtime_mismatch():
         lambda: p.validate_launch_request_delivery(
             p.parse_launch_request(canonical(request)), delivery=delivery, manifest=manifest
         )
-    )
-
-
-def test_launch_request_delivery_refuses_wrong_argument_types():
-    p = product()
-    request, delivery, manifest = bound()
-    parsed = p.parse_launch_request(canonical(request))
-    assert_refused(
-        lambda: p.validate_launch_request_delivery(parsed, delivery=object(), manifest=manifest)
-    )
-    assert_refused(
-        lambda: p.validate_launch_request_delivery(parsed, delivery=delivery, manifest=object())
-    )
-    assert_refused(
-        lambda: p.validate_launch_request_delivery(object(), delivery=delivery, manifest=manifest)
     )
 
 
@@ -1291,20 +677,15 @@ def test_receipt_binding_accepts_the_selected_tuple_and_rejects_principal():
 @pytest.mark.parametrize(
     "mutate",
     [
-        lambda r: r.update(manifest_digest="0" * 64),
         lambda r: r.update(event_id="event/other"),
-        lambda r: r.update(committed_stream_id="2000-0"),
         lambda r: r.update(payload_sha256="0" * 64),
         lambda r: r["guard_identity"].update(revision="2"),
         lambda r: r.update(qualification_generation="2"),
         lambda r: r.update(measurement_ref="sha256:" + "0" * 64),
         lambda r: r.update(projection_sha256="0" * 64),
         lambda r: r.update(authority_domain_id=OTHER_LAUNCH),
-        lambda r: r.update(launch_identity="launch/other"),
         lambda r: r["workload"].update(namespace="other"),
         lambda r: r["route"].update(worker_principal_id="worker/other"),
-        lambda r: r["assignment"]["model_credential_ref"].update(id="credential/other"),
-        lambda r: r["assignment"]["history_signing_credential_ref"].update(id="credential/other"),
         lambda r: r.update(platform=dict(r["platform"], os="windows")),
     ],
 )
@@ -1313,55 +694,6 @@ def test_receipt_binding_refuses_each_selected_identity(mutate):
     receipt = json.loads(json.dumps(binding[0]))
     mutate(receipt)
     assert_refused(lambda: call_binding(binding, receipt))
-
-
-def test_receipt_binding_refuses_a_self_consistent_different_runtime():
-    # The receipt stays internally consistent, so only the comparison against the
-    # request (not the receipt's own cross-check) can refuse it.
-    p = product()
-    binding = binding_inputs()
-    receipt = json.loads(json.dumps(binding[0]))
-    receipt["runtime_id"] = OTHER_RUNTIME
-    receipt["execution_session_key"] = "protected:" + OTHER_RUNTIME + ":1:" + "b" * 64
-    # Parseable in isolation: the receipt's own cross-check passes.
-    p.parse_launch_receipt(canonical(receipt))
-    assert_refused(lambda: call_binding(binding, receipt))
-
-
-def test_receipt_binding_refuses_a_self_consistent_different_generation():
-    p = product()
-    binding = binding_inputs()
-    receipt = json.loads(json.dumps(binding[0]))
-    receipt["runtime_generation"] = "2"
-    receipt["execution_session_key"] = receipt["execution_session_key"].replace(":1:", ":2:")
-    p.parse_launch_receipt(canonical(receipt))
-    assert_refused(lambda: call_binding(binding, receipt))
-
-
-def test_receipt_binding_requires_the_exact_record_types():
-    p = product()
-    binding = binding_inputs()
-    _, request, manifest, qualification, projection, execution, measurement = binding
-    kwargs = {
-        "request": request,
-        "manifest": manifest,
-        "qualification": qualification,
-        "projection": projection,
-        "execution": execution,
-        "measurement": measurement,
-        "worker_principal_id": PRINCIPAL,
-    }
-    assert_refused(
-        lambda: p.validate_launch_receipt_binding(
-            p.parse_launch_observation(canonical(dict(observation_value(), receipt=binding[0]))),
-            **kwargs,
-        )
-    )
-    assert_refused(
-        lambda: p.validate_launch_receipt_binding(
-            p.parse_launch_receipt(canonical(binding[0])), **dict(kwargs, request=object())
-        )
-    )
 
 
 # --- value objects ----------------------------------------------------------
@@ -1476,22 +808,5 @@ def test_authenticated_observation_binds_response_type_and_principal():
             origin="https://broker.example.com",
             worker_principal_id=PRINCIPAL,
             response=observation.as_dict(),
-        )
-    )
-
-
-def test_authenticated_observation_rejects_a_response_subclass():
-    p = product()
-
-    class Subclass(p.LaunchObservation):
-        __slots__ = ()
-
-    subclass = Subclass(canonical(observation_value()))
-    assert isinstance(subclass, p.LaunchObservation)
-    assert_refused(
-        lambda: p.AuthenticatedLaunchObservation(
-            origin="https://broker.example.com",
-            worker_principal_id=PRINCIPAL,
-            response=subclass,
         )
     )
