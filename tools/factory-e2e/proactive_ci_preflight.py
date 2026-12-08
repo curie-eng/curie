@@ -411,10 +411,16 @@ def _identities(config: dict[str, Any], repo: str) -> None:
     )
     if response.status_code != 200 or response.json().get("id") != github["engineer_id"]:
         raise Unverified("campaign_github_engineer_identity_unverified")
-    expires = datetime.strptime(
-        response.headers.get("github-authentication-token-expiration", ""), "%Y-%m-%d %H:%M:%S %z"
-    )
+    expiration = response.headers.get("github-authentication-token-expiration", "")
+    if expiration.endswith(" UTC"):
+        expiration = expiration.removesuffix(" UTC") + "+00:00"
+    try:
+        expires = datetime.fromisoformat(expiration)
+    except ValueError:
+        raise Unverified("campaign_github_engineer_token_expiration_unverified") from None
     end = datetime.fromisoformat(config["campaign_preflight"]["campaign_end_utc"])
+    if expires.tzinfo is None:
+        raise Unverified("campaign_github_engineer_token_expiration_unverified")
     if not datetime.now(UTC) < end < expires:
         raise Unverified("campaign_github_engineer_token_expires_during_campaign")
 

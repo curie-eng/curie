@@ -338,7 +338,7 @@ def prepared_campaign(tmp_path, monkeypatch):
             json={"id": 43},
             headers={
                 "github-authentication-token-expiration": replies["engineer_expiration"].strftime(
-                    "%Y-%m-%d %H:%M:%S %z"
+                    "%Y-%m-%d %H:%M:%S UTC"
                 )
             },
         )

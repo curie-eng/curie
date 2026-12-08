@@ -2804,7 +2804,7 @@ def test_live_campaign_resume(tmp_path, monkeypatch, product_change):
     ledger = tmp_path / "ledger.db"
     with sqlite3.connect(ledger) as db:
         db.executescript(
-            _TABLE.replace("BETWEEN 1 AND 3", "BETWEEN 1 AND 12") + _UPDATE_GUARD + _DELETE_GUARD
+            _TABLE.replace("BETWEEN 1 AND 3", "BETWEEN 1 AND 20") + _UPDATE_GUARD + _DELETE_GUARD
         )
         db.execute(
             "INSERT INTO reservation(slot,purpose,candidate,token_limit) VALUES (2,?,?,?)",
