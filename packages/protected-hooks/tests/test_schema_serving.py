@@ -145,7 +145,8 @@ def graph_payload() -> dict[str, Any]:
         ("0204", False),
         ("0205", False),
         ("0206", False),
-        ("0207", True),
+        ("0207", False),
+        ("0208", True),
         ("0000", True),
         ("future-expand", True),
     ],
@@ -168,7 +169,7 @@ def test_installed_candidate_decision_preserves_unknown_revision_policy(
     )
 
 
-def test_candidate_window_raises_the_floor_to_0174() -> None:
+def test_candidate_window_requires_schema_for_decision_closure() -> None:
     """@spec CONNECTOR-REQUESTER-1: agent ORM reads require the 0151 requester columns.
 
     Approval ORM reads require the 0154 reminder cursor, and dynamic approval
@@ -207,11 +208,12 @@ def test_candidate_window_raises_the_floor_to_0174() -> None:
     The 0203 merge revision joins both chains.
     Factory autonomy policy (ADR 0299) requires 0204.
     Scheduled CI intake (ADR 0299) requires 0205.
-    Publication scope verdicts (ADR 0299) require 0207, the floor.
+    Publication scope verdicts (ADR 0299) require 0207.
+    Closure of decisions after binding removal requires 0208.
     """
     window = shared().load_metadata().window
-    assert window.schema_min == "0207"
-    assert window.schema_head == "0207"
+    assert window.schema_min == "0208"
+    assert window.schema_head == "0208"
 
 
 @pytest.mark.parametrize("mutation", ["bounds", "parent", "cycle", "duplicate", "type"])
