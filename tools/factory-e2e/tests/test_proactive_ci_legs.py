@@ -2147,8 +2147,8 @@ def test_live_decisions_use_each_actor_surface_and_continue_once(
         def refuse_revoked_writer(self, item_id, offer):
             assert item_id == "item" and offer == decision
 
-        def root(self, issue):
-            return "fixture-root" if issue == 51 else None
+        def root(self, work_item):
+            return "fixture-root" if work_item == "item" else None
 
         def read_slack(self, root):
             assert root == "fixture-root"
@@ -2686,3 +2686,50 @@ def test_live_actor_slack_calls_send_form_encoded_arguments(monkeypatch, method,
     actors.tokens = {"writer": "xoxp-fixture"}
 
     assert actors.slack("writer", method, **fields) == {"ok": True, "method": method}
+
+
+def test_live_actor_finds_and_cleans_the_public_role_factory_root(monkeypatch):
+    """A public factory channel posts the root as "Factory run <work item id>",
+    with no repository or issue link, so the harness finds and cleans the
+    thread by work item."""
+    import proactive_ci_live_actors
+
+    item, other = "7f7c1ba3-cfd2-41a4-95bd-3067177298ec", "0d3e3a1e-0000-4000-8000-000000000001"
+    history = [
+        {"ts": "3.0", "bot_id": "fixture-bot", "text": f"Factory run {other}"},
+        {"ts": "2.0", "bot_id": "fixture-bot", "text": f"Factory run {item}"},
+        {"ts": "1.0", "user": "fixture-writer", "text": f"Factory run {item}"},
+    ]
+    replies = [
+        {"ts": "2.0", "bot_id": "fixture-bot", "text": f"Factory run {item}"},
+        {"ts": "2.1", "bot_id": "fixture-bot", "text": "needs a decision (D-b9d754aev1)."},
+    ]
+    deleted = []
+
+    def slack(role, method, **fields):
+        if method == "conversations.history":
+            return {"ok": True, "messages": history, "has_more": False}
+        if method == "conversations.replies":
+            assert fields["ts"] == "2.0"
+            return {"ok": True, "messages": replies, "has_more": False}
+        assert (role, method) == ("bot", "chat.delete")
+        deleted.append(fields["ts"])
+        return {"ok": True}
+
+    def wait(_label, _timeout, probe, _interval):
+        found = probe()
+        assert found
+        return found
+
+    monkeypatch.setattr(proactive_ci_live_actors.fe, "_wait", wait)
+    actors = object.__new__(proactive_ci_live_actors.LiveActors)
+    actors.bot_id = "fixture-bot"
+    actors.target = FixtureTarget(**TARGET)
+    actors.channel = "fixture-channel"
+    actors.roots, actors.messages, actors.owned_items = set(), set(), {item}
+    actors.slack = slack
+
+    assert actors.root(item) == "2.0"
+    actors.roots.clear()
+    assert actors.cleanup() == {"deleted_messages": 2}
+    assert deleted == ["2.1", "2.0"]

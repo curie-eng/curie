@@ -1856,8 +1856,8 @@ def _decision_turn(
     ):
         raise Unverified("scheduled_decision_offer_invalid")
     issue = admission["admission"]["issue_number"]
-    root = actors.root(issue)
     item_id = item["id"]
+    root = actors.root(item_id)
     token = _app_token(candidate, target)
     issue_path = f"/repos/{target.repository}/issues/{issue}"
     status, ticket = candidate.github("GET", issue_path, token=token)
@@ -2028,7 +2028,7 @@ def _raised_level_repair(
             if admitted["status"] != "pass":
                 raise Unverified(admitted["reason"])
             known.append(admitted["admission"]["issue_number"])
-            actors.owned_issues.update(known)
+            actors.owned_items.add(admitted["admission"]["work_item_id"])
             if admitted["admission"].get("other_items") != []:
                 raise Unverified("scheduled_raised_level_multiple_items")
             _scheduled_wait_for_turn(candidate, admitted, needs_decision=False)
@@ -2173,7 +2173,11 @@ def live_scheduled_repair(
                         if type(row.get("issue_number")) is int
                     )
                     if actors is not None:
-                        actors.owned_issues.update(known)
+                        actors.owned_items.update(
+                            row["work_item_id"]
+                            for row in output.get("items") or ()
+                            if isinstance(row.get("work_item_id"), str)
+                        )
                     admission = leg_2_report(target, output)
                     write_observation(evidence / "scheduled-admission.json", admission)
                     if admission["status"] != "pass":
@@ -2196,7 +2200,7 @@ def live_scheduled_repair(
                         candidate, admission, needs_decision=needs_decision
                     )
                     if actors is not None:
-                        root = actors.root(observed["issue_number"])
+                        root = actors.root(observed["work_item_id"])
                         reference = stopped["decision"]["reference"]
                         fe._wait(
                             "the Slack offer before pausing the workers",
