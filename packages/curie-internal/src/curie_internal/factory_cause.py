@@ -164,6 +164,13 @@ _CAUSE_TEXT = {
         "no pull request checks. The pull request stays open; resolve the conflicts "
         "to continue."
     ),
+    "nightly_dispatch_refused": (
+        "GitHub refused the nightly dispatch for this scheduled repair, so the repair "
+        "could not be verified and the run did not complete. The factory GitHub App "
+        "most likely lacks Actions: Read and write. Raise that permission in the App "
+        "settings, accept it on the installation, then retry. The pull request stays "
+        "open; check it yourself."
+    ),
     "pr_closed": "a person closed the pull request without merging it during the CI wait.",
     "ci_fix_unpublished": (
         "a CI fix round ended without pushing a fix. The pull request stays open."

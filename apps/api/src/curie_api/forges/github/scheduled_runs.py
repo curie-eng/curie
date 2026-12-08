@@ -83,6 +83,7 @@ from curie_api.factory_autonomy import (
     FailingTest,
     FullNightly,
     ScheduledAdmission,
+    ScheduledDispatchRefused,
     ScheduledExclusion,
     ScheduledRunPending,
     ScheduledRunUnavailable,
@@ -97,6 +98,15 @@ from .scheduled_test_evidence import assertion_file, file_counts, unchanged_test
 from .transport import get_github_json, github_headers, parse_time
 
 ACTIONS_BOT_LOGIN = "github-actions[bot]"
+# A dispatch answer in this range is GitHub's definite refusal, except a
+# request timeout and a rate limit, which can succeed when sent again.
+_TRANSIENT_CLIENT_ERRORS = frozenset({408, 429})
+
+
+def _dispatch_refused(status: int) -> bool:
+    return 400 <= status < 500 and status not in _TRANSIENT_CLIENT_ERRORS
+
+
 WORK_ITEM_KEY_PREFIX = "scheduled-ci:v1:"
 UNHANDLED_ERROR_TITLE = "Unhandled error"
 
@@ -594,6 +604,11 @@ class GitHubScheduledRuns:
             body = response.json() if response.status_code == 200 else None
         except (_Stop, httpx.HTTPError, ValueError):
             raise ScheduledRunUnavailable("nightly_dispatch_unconfirmed") from None
+        if _dispatch_refused(response.status_code):
+            # GitHub answered and refused; no run exists, and repeating the
+            # same request cannot succeed until the App is fixed.
+            raise ScheduledDispatchRefused
+
         run_id = _int(body.get("workflow_run_id")) if isinstance(body, dict) else None
         if run_id is None or run_id <= 0:
             raise ScheduledRunUnavailable("nightly_dispatch_unconfirmed")

@@ -421,7 +421,8 @@ def test_cancellation_during_green_read_cannot_commit_completion(admitted: Any) 
 
 
 @pytest.mark.parametrize(
-    "cause", ["ci_failed", "ci_fix_unpublished", "merge_conflict", "pr_closed"]
+    "cause",
+    ["ci_failed", "ci_fix_unpublished", "merge_conflict", "nightly_dispatch_refused", "pr_closed"],
 )
 def test_other_terminal_causes_never_start_recovery(admitted: Any, cause: str) -> None:
     client, github, sink = admitted

@@ -1674,7 +1674,18 @@ Give the App **Checks: Read** and **Commit statuses: Read** (the factory
 preflight names whichever of those two the installation does not grant), and
 **Actions: Read and write**.
 The Actions permission lets the factory rerun failed jobs once before entering
-a repair round and include the failing job's log tail.
+a repair round and include the failing job's log tail. When a scheduled pilot
+is configured, it is also required for scheduled repair: after a repair pull
+request is green, the CI gate dispatches the exact-head nightly on the repair
+branch, and that dispatch needs Actions write. When GitHub refuses the
+dispatch, the request ends at once, without waiting for the CI deadline, as not
+verified with cause `nightly_dispatch_refused`. Its notice says the nightly
+dispatch was refused and names the likely missing **Actions: Read and write**,
+and the Reason line on the pull request comment reads
+`nightly_dispatch_refused`. The refusal is recorded, so the same request never
+dispatches that nightly again. A dispatch whose answer is lost, times out, is
+rate limited or is a server error is not a refusal: the request keeps waiting
+and ends not verified at the CI deadline, with no second dispatch.
 Existing App owners must raise Actions to **Read and write** in the App's
 permissions settings, then have the updated permissions accepted on every
 installation.
@@ -1730,7 +1741,8 @@ uses no repair allowance. The status comment retains the failure and adds the
 watch deadline. Observed completion adds the head and observation time and moves
 the state label from `curie-factory:needs-human` to `curie-factory:pr-open`.
 Expiry says the checks were not verified within 24 hours and keeps the human
-handoff label. Other terminal causes do not start this observation.
+handoff label. Other terminal causes do not start this observation, including
+`nightly_dispatch_refused`, which needs the App permission fixed first.
 
 #### Late CI on an open factory pull request
 

@@ -285,3 +285,83 @@ def test_recorded_nightly_failure_is_reported_but_kept_out_of_the_pr_gate(
     receipt = _repair_comment(sink)
     assert "Verified scheduled repair" in receipt and HEAD_A in receipt
     assert "Other failed jobs: Nightly integration." in receipt
+
+
+def test_refused_nightly_dispatch_ends_the_scheduled_repair_on_the_first_pass(
+    admitted,
+    monkeypatch,
+) -> None:
+    client, github, sink = admitted
+    monkeypatch.setenv("FACTORY_SCHEDULED_PILOT", PILOT.model_dump_json())
+    get_settings.cache_clear()
+    published = _published(client, github, sink, 9854)
+    _scheduled_origin(published, number=9854)
+    branch = _serve_published_head(sink, published)
+    sink.ci_script = [ci_entry(check_run(PILOT.job), check_run("PR lint"))]
+    repo = {"id": REPO_ID, "full_name": REPO}
+    replies = {
+        "/actions/workflows/12/runs": {
+            "total_count": 1,
+            "workflow_runs": [
+                {
+                    "id": PULL_RUN,
+                    "event": "pull_request",
+                    "workflow_id": 12,
+                    "repository": repo,
+                    "head_sha": HEAD_A,
+                    "head_branch": branch,
+                    "pull_requests": [{"number": published["pr"]}],
+                    "run_attempt": 1,
+                    "created_at": "2026-12-07T12:00:00Z",
+                }
+            ],
+        },
+        f"/actions/runs/{PULL_RUN}/attempts/1/jobs": {
+            "total_count": 1,
+            "jobs": [
+                {
+                    "id": 401,
+                    "name": PILOT.job,
+                    "run_id": PULL_RUN,
+                    "run_attempt": 1,
+                    "head_sha": HEAD_A,
+                    "status": "completed",
+                    "conclusion": "success",
+                    "steps": [{"number": 1, "name": PILOT.test_step, "conclusion": "success"}],
+                }
+            ],
+        },
+        f"/branches/{branch}": {"commit": {"sha": HEAD_A}},
+    }
+    posts: list[str] = []
+
+    def actions(request: httpx.Request) -> httpx.Response:
+        path = request.url.path.removeprefix(f"/repos/{REPO}")
+        if request.method == "POST":
+            posts.append(path)
+            # The App lacks Actions write, so GitHub refuses the dispatch.
+            return httpx.Response(403, json={"message": "Resource not accessible by integration"})
+        return httpx.Response(200, json=replies[path])
+
+    external = httpx.AsyncClient(transport=httpx.MockTransport(actions))
+
+    async def runs(_registry, _client, *, repository, installation_id, pilot):
+        return GitHubScheduledRuns(
+            external, api=API, token=TOKEN, repository=repository, pilot=pilot
+        )
+
+    monkeypatch.setattr(factory_scheduled_verification, "factory_repair_runs", runs)
+    key = f"curie:work-item:nightly-dispatch:{published['id']}:12:{HEAD_A}"
+    with redis.Redis(host=VALKEY_HOST, port=VALKEY_PORT, password=VALKEY_PW or None) as cache:
+        try:
+            _reconcile()
+            assert cache.get(key) == b"refused"
+        finally:
+            cache.delete(key)
+            asyncio.run(external.aclose())
+    assert posts == ["/actions/workflows/12/dispatches"]
+    assert _terminal(9854) == ("failed", "nightly_dispatch_refused")
+    body = _body(sink, published["id"])
+    assert "refused the nightly dispatch" in body
+    assert "Actions: Read and write" in body
+    assert "Reason: `nightly_dispatch_refused`." in _repair_comment(sink)

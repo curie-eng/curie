@@ -182,7 +182,7 @@ def _app_token(candidate: Candidate, target: FixtureTarget) -> str:
 
 def _checks(candidate: Candidate, config: dict[str, Any], target: FixtureTarget) -> dict[str, Any]:
     try:
-        candidate.check_app()
+        candidate.check_app(scheduled_repair=True)
         _, account = candidate.as_actor("GET", "/user")
         if not isinstance(account, dict) or account.get("id") != config["github"]["engineer_id"]:
             raise Unverified("fixture_engineer_identity_mismatch")

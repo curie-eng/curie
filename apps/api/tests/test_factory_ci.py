@@ -228,7 +228,14 @@ def test_bounds_are_the_planned_constants() -> None:
 
 def test_ci_causes_match_the_literal_set_in_workitems() -> None:
     assert factory_ci.CI_CAUSES == frozenset(
-        {"ci_failed", "ci_timeout", "ci_unverified", "merge_conflict", "pr_closed"}
+        {
+            "ci_failed",
+            "ci_timeout",
+            "ci_unverified",
+            "merge_conflict",
+            "nightly_dispatch_refused",
+            "pr_closed",
+        }
     )
     assert "ci_fix_unpublished" not in factory_ci.CI_CAUSES
     source = ast.parse(inspect.getsource(lifecycle.terminalize_execution))

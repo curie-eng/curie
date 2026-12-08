@@ -669,8 +669,16 @@ _CI_READ_PERMISSIONS = (
 )
 
 
-def missing_ci_read_permissions(installation: Any) -> list[str]:
-    """Labels for Checks and Commit statuses reads the installation lacks."""
+# Scheduled repair dispatches the exact-head nightly, which needs Actions write.
+ACTIONS_WRITE_LABEL = "Actions: Read and write"
+
+
+def missing_ci_read_permissions(installation: Any, *, scheduled_repair: bool = False) -> list[str]:
+    """Labels for the CI permissions the installation lacks.
+
+    Checks and Commit statuses need at least read. With ``scheduled_repair``,
+    Actions must be write, because only write lets the nightly be dispatched.
+    """
 
     granted = installation.get("permissions") if isinstance(installation, dict) else None
     if not isinstance(granted, dict):
@@ -679,6 +687,8 @@ def missing_ci_read_permissions(installation: Any) -> list[str]:
     for key, label in _CI_READ_PERMISSIONS:
         if granted.get(key) not in ("read", "write"):
             missing.append(label)
+    if scheduled_repair and granted.get("actions") != "write":
+        missing.append(ACTIONS_WRITE_LABEL)
     return missing
 
 
@@ -2480,7 +2490,12 @@ class Preflight:
             )
         self.step("candidate images published", tag=tag)
 
-    def check_app(self) -> None:
+    def check_app(self, *, scheduled_repair: bool = False) -> None:
+        """Check the App installation and the actor before any admission.
+
+        ``scheduled_repair`` also requires Actions: Read and write, which the
+        scheduled repair needs to dispatch the exact-head nightly.
+        """
         status, installation = self.as_app(
             "GET", f"/app/installations/{self.config.installation_id}"
         )
@@ -2489,14 +2504,19 @@ class Preflight:
                 f"the App JWT could not read installation {self.config.installation_id} "
                 f"(HTTP {status}); check CURIE_FACTORY_APP_ID and the private key"
             )
-        missing = missing_ci_read_permissions(installation)
+        missing = missing_ci_read_permissions(installation, scheduled_repair=scheduled_repair)
         if missing:
             named = " and ".join(missing)
+            reads = [label for label in missing if label != ACTIONS_WRITE_LABEL]
+            steps = []
+            if reads:
+                steps.append("set the missing permission to Read")
+            if ACTIONS_WRITE_LABEL in missing:
+                steps.append("set Actions to Read and write")
             raise PreflightFailed(
                 f"the GitHub App installation is missing {named}. "
-                "On the GitHub App, open Permissions and events, set the missing "
-                "permission to Read, save, then accept the permission update on "
-                "the installation."
+                f"On the GitHub App, open Permissions and events, {' and '.join(steps)}, "
+                "save, then accept the permission update on the installation."
             )
         status, body = self.as_actor("GET", f"/repos/{self.config.repo}")
         if status != 200 or not isinstance(body, dict):

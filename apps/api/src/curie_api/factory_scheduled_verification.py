@@ -18,6 +18,7 @@ from .factory_autonomy import (
     ChildRun,
     FailingTest,
     ScheduledAdmission,
+    ScheduledDispatchRefused,
     ScheduledRunUnavailable,
     ScheduledSource,
     Verification,
@@ -35,6 +36,9 @@ _SHA = re.compile(r"[0-9a-f]{40}")
 _DISPATCH_TTL_S = 86_400
 _RECEIPT = re.compile(r"[1-9][0-9]{0,19}")
 _PENDING = "dispatching"
+_REFUSED = "refused"
+# The terminal cause and verdict reason for a nightly dispatch GitHub refused.
+NIGHTLY_DISPATCH_REFUSED = "nightly_dispatch_refused"
 
 
 class NightlyDispatcher(Protocol):
@@ -100,9 +104,12 @@ def _dispatch_key(request_id: UUID, workflow_id: int, head_sha: str) -> str:
     return f"curie:work-item:nightly-dispatch:{request_id}:{workflow_id}:{head_sha}"
 
 
+def _claim_value(raw: object) -> object:
+    return raw.decode("ascii", errors="replace") if isinstance(raw, bytes) else raw
+
+
 def _receipt_id(raw: object) -> int | None:
-    if isinstance(raw, bytes):
-        raw = raw.decode("ascii", errors="replace")
+    raw = _claim_value(raw)
     return int(raw) if isinstance(raw, str) and _RECEIPT.fullmatch(raw) else None
 
 
@@ -122,6 +129,12 @@ async def recorded_dispatch(
     head_sha: str,
     may_dispatch: bool,
 ) -> int | None:
+    """Dispatch the nightly at most once per request, workflow and head.
+
+    Raises `ScheduledDispatchRefused` when GitHub refused the dispatch, on this
+    pass or an earlier one: the claim then records the refusal and keeps
+    preventing another dispatch.
+    """
     key = _dispatch_key(request_id, source.child_workflow_id, head_sha)
     raw = await valkey.get(key)
     if raw is None and may_dispatch:
@@ -131,10 +144,21 @@ async def recorded_dispatch(
 
         # The adapter claims just before the POST, after checking the branch.
         # A lost POST response leaves the claim to prevent another dispatch.
-        run_id = await runs.dispatch_nightly(source, branch, head_sha, claim=claim)
+        try:
+            run_id = await runs.dispatch_nightly(source, branch, head_sha, claim=claim)
+        except ScheduledDispatchRefused:
+            try:
+                await valkey.set(key, _REFUSED, xx=True, keepttl=True)
+            except RedisError:
+                # The claim still blocks another dispatch; this pass ends the
+                # repair, and a later pass waits for the deadline instead.
+                pass
+            raise
         if run_id is not None and await valkey.set(key, str(run_id), xx=True, keepttl=True):
             return run_id
         raw = await valkey.get(key)
+    if _claim_value(raw) == _REFUSED:
+        raise ScheduledDispatchRefused
     return _receipt_id(raw)
 
 
@@ -210,6 +234,8 @@ async def observe(
                 reason or "nightly_run_unconfirmed",
                 pending=before_deadline and reason == "nightly_run_unconfirmed",
             )
+    except ScheduledDispatchRefused:
+        return RepairVerdict(NIGHTLY_DISPATCH_REFUSED)
     except ScheduledRunUnavailable as unavailable:
         return RepairVerdict(str(unavailable), pending=before_deadline)
     except (ForgeError, RedisError):
