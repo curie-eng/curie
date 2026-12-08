@@ -65,7 +65,12 @@ PERMANENT = [
     "no_head_sha",
 ]
 TRANSIENT = [
-    "timeout", "observation_busy", "github_rate_limited", "github_error", "listing_incomplete"
+    "timeout",
+    "observation_busy",
+    "github_rate_limited",
+    "github_error",
+    "listing_incomplete",
+    "nightly_dispatch_checks_unavailable",
 ]
 
 
