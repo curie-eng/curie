@@ -489,6 +489,7 @@ def verify_live_campaign(
     evidence: Path,
     *,
     only_scope: bool = False,
+    row_case: str | None = None,
 ) -> dict[str, Any]:
     from proactive_ci_fixture import SEEDS
     from proactive_ci_live import (
@@ -592,9 +593,17 @@ def verify_live_campaign(
 
     rows["scope"] = _scope_judgment("live", config, candidate, evidence, "scope")
     if only_scope:
+        # A seed case reports its own row beside the scope row it feeds.
+        cases = [rows[row_case], rows["scope"]] if row_case else [rows["scope"]]
         return {
-            "status": rows["scope"]["status"],
-            "cases": [rows["scope"]],
+            "status": (
+                rows["scope"]["status"]
+                if row_case is None
+                else "fail"
+                if any(row["status"] != "pass" for row in cases)
+                else "pass"
+            ),
+            "cases": cases,
             "schedule": schedule,
             "preflight": preflight,
         }
@@ -637,8 +646,20 @@ def execute(
     if mode not in ("scripted", "live"):
         raise Unverified("invalid_fixture_mode")
     if phase == "verify":
-        if mode == "live" and case in ("all", "scope") and "campaign_seeds" in config:
-            return verify_live_campaign(candidate, config, evidence, only_scope=case == "scope")
+        if (
+            mode == "live"
+            and case in ("all", "scope", "slack-always")
+            and "campaign_seeds" in config
+        ):
+            # slack-always is judged with the recorded seeds before it, which are
+            # reused, and with the scope row that needs them.
+            return verify_live_campaign(
+                candidate,
+                config,
+                evidence,
+                only_scope=case != "all",
+                row_case="slack-always" if case == "slack-always" else None,
+            )
         if mode == "live" and case == "false-success" and "false_success_runs" in config:
             from proactive_ci_live import live_false_success
 

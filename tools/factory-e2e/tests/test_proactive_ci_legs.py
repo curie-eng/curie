@@ -2978,6 +2978,30 @@ def test_slack_always_evidence_needs_the_substitution_label_and_its_own_follow_u
         scope.read_followup(tmp_path, candidate, config, fixture)
 
 
+def test_live_slack_always_case_runs_only_that_seed_and_reports_it_with_the_scope_row(
+    tmp_path, monkeypatch
+):
+    import shutil
+
+    import proactive_ci
+
+    timeline = stub_campaign(monkeypatch)
+    first = proactive_ci.execute("verify", "c" * 40, campaign_config(), tmp_path, "scope")
+    assert first["status"] == "pass"
+    for stage in ("slack-always", "raised-level"):
+        shutil.rmtree(tmp_path / stage)
+    timeline.clear()
+    config = campaign_config()
+    config["fixture"]["head_sha"] = "a" * 40
+
+    report = proactive_ci.execute("verify", "c" * 40, config, tmp_path, "slack-always")
+
+    assert [row["case"] for row in report["cases"]] == ["slack-always", "scope"]
+    assert report["status"] == "pass"
+    assert [name for name, _ in timeline] == ["slack-always"]
+    assert (tmp_path / "raised-level" / "scheduled-repair.json").exists()
+
+
 def test_live_campaign_records_the_seed_before_a_failing_raised_level_follow_up(
     tmp_path, monkeypatch
 ):
