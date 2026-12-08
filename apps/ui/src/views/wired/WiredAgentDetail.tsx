@@ -15,6 +15,7 @@ import {
   createVersion,
   uploadBundle,
   createDeployment,
+  getExpectedPrincipal,
   updateAgent,
   patchAgentChannel,
   addAgentSurface,
@@ -331,16 +332,17 @@ export function WiredAgentDetail() {
 
   const deploy = async () => {
     if (!agentId || !agent || deploying || !files.files) return;
+    const expectedPrincipal = getExpectedPrincipal();
     setDeploying(true);
     setDeployError(null);
     setIssues([]);
     const label = nextVersionLabel(versions.versions.map((v) => v.version_label));
     const merged: BundleFile[] = files.files.map((f) => ({ path: f.path, content: edited[f.path] ?? f.content }));
     try {
-      const version = await createVersion(agentId, { version_label: label, created_by: "ui" });
+      const version = await createVersion(agentId, { version_label: label, created_by: "ui" }, expectedPrincipal);
       const archive = await buildBundleZipFromFiles(agent.name, merged);
-      await uploadBundle(agentId, version.id, archive);
-      await createDeployment({ agent_id: agentId, version_id: version.id, environment: state.env });
+      await uploadBundle(agentId, version.id, archive, expectedPrincipal);
+      await createDeployment({ agent_id: agentId, version_id: version.id, environment: state.env }, expectedPrincipal);
       setDeployedLabel(label);
       dispatch({ type: "toast", message: `Deployed ${label}` });
       versions.reload(); // refetch versions + deployments -> active version flips to the new one

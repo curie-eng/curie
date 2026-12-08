@@ -1,11 +1,4 @@
-"""Mutation-killing coverage for Slack's approver sets and the selector.
-
-Each test pins one observable detail (a branch, a constant, a reason string, an
-evidence field or a call argument) that a small source mutation would otherwise
-change silently. No database, network or external service is used: the gateway
-client is constructed but never asked to call Slack, and every membership source
-is an in-memory fake.
-"""
+"""Slack approver selection and membership verdicts."""
 
 import asyncio
 from datetime import UTC, datetime
@@ -17,13 +10,10 @@ from curie_api.approver_dm import DmCard
 from curie_api.config import Settings
 from curie_api.models import Approval
 from curie_api.slack_approvers import (
-    _NO_GATEWAY,
     SlackApproverSetSelector,
     SlackChannelMembers,
     SlackUserGroupMembers,
-    _FreshMembers,
     _GroupMembershipPolicy,
-    _parse_approvers,
     approval_token_identity,
     build_approver_set_selector,
 )
@@ -92,11 +82,6 @@ class _Source:
         return answer
 
 
-# ---------------------------------------------------------------------------
-# SlackChannelMembers
-# ---------------------------------------------------------------------------
-
-
 def test_channel_members_pins_the_audit_vocabulary_and_eligibility() -> None:
     assert SlackChannelMembers.audit_name == "ChannelMembershipAuthorizer"
     assert SlackChannelMembers.operator_eligible is False
@@ -149,11 +134,6 @@ def test_channel_members_keeps_the_approvers_channel_it_was_built_with() -> None
     assert set_._approvers_channel == _CARD_CHANNEL
 
 
-# ---------------------------------------------------------------------------
-# SlackUserGroupMembers
-# ---------------------------------------------------------------------------
-
-
 def test_user_group_set_pins_the_audit_vocabulary_and_eligibility() -> None:
     assert SlackUserGroupMembers.audit_name == "UserGroupAuthorizer"
     assert SlackUserGroupMembers.operator_eligible is False
@@ -162,11 +142,6 @@ def test_user_group_set_pins_the_audit_vocabulary_and_eligibility() -> None:
     assert SlackUserGroupMembers.test_driver_eligible is False
     assert SlackUserGroupMembers.chat_eligible is True
     assert SlackUserGroupMembers.ineligible_reason is None
-
-
-def test_missing_gateway_defaults_to_the_module_reason() -> None:
-    assert _NO_GATEWAY == "no channel gateway is configured for the API"
-    assert SlackUserGroupMembers(_GROUP, None)._missing_source_reason == _NO_GATEWAY
 
 
 def test_contains_looks_up_the_configured_group_and_admits_a_member() -> None:
@@ -233,7 +208,7 @@ def test_a_missing_source_is_undetermined_carrying_its_reason() -> None:
         "kind": "user_group",
         "group": _GROUP,
         "lookup_failed": True,
-        "error": _NO_GATEWAY,
+        "error": "no channel gateway is configured for the API",
     }
 
 
@@ -280,21 +255,24 @@ def test_an_empty_group_is_a_verdict_not_an_undetermined() -> None:
     assert verdict.evidence["member_count"] == 0
 
 
-def test_fresh_wraps_the_uncached_fetch_and_preserves_the_group() -> None:
-    source = _Source()
+def test_fresh_reads_the_group_without_using_cached_membership() -> None:
+    source = _Source([_membership(cache_age_s=0.0)])
+    selected = SlackUserGroupMembers(_GROUP, source).fresh().fresh()
 
-    rebuilt = SlackUserGroupMembers(_GROUP, source).fresh()
+    verdict = asyncio.run(selected.contains(_ACTOR, None))
 
-    assert rebuilt._group_id == _GROUP
-    assert isinstance(rebuilt._source, _FreshMembers)
-    assert rebuilt._missing_source_reason == "fresh membership lookup unavailable"
+    assert verdict.member
+    assert source.calls == [("fresh_members", _GROUP)]
 
 
-def test_fresh_without_a_source_keeps_the_missing_gateway_reason() -> None:
-    rebuilt = SlackUserGroupMembers(_GROUP, None).fresh()
+def test_fresh_without_a_source_is_undetermined() -> None:
+    selected = SlackUserGroupMembers(_GROUP, None).fresh()
 
-    assert rebuilt._source is None
-    assert rebuilt._missing_source_reason == _NO_GATEWAY
+    verdict = asyncio.run(selected.contains(_ACTOR, None))
+
+    assert not verdict.member and verdict.undetermined
+    assert verdict.evidence is not None
+    assert verdict.evidence["error"] == "no channel gateway is configured for the API"
 
 
 def test_fresh_without_fresh_members_becomes_undetermined() -> None:
@@ -304,43 +282,13 @@ def test_fresh_without_fresh_members_becomes_undetermined() -> None:
         async def members(self, group_id: str) -> UserGroupMembership:
             raise AssertionError("cached read must not be used for freshness")
 
-    rebuilt = SlackUserGroupMembers(_GROUP, CachedOnly()).fresh()
+    selected = SlackUserGroupMembers(_GROUP, CachedOnly()).fresh()
 
-    assert rebuilt._source is None
-    assert rebuilt._missing_source_reason == "fresh membership lookup unavailable"
+    verdict = asyncio.run(selected.contains(_ACTOR, None))
 
-
-# ---------------------------------------------------------------------------
-# _FreshMembers
-# ---------------------------------------------------------------------------
-
-
-def test_fresh_members_adapter_forwards_the_group_and_returns_the_answer() -> None:
-    seen: list[str] = []
-    answer = _membership(cache_age_s=0.0)
-
-    async def fetch(group_id: str) -> UserGroupMembership:
-        seen.append(group_id)
-        return answer
-
-    adapter = _FreshMembers(fetch)
-
-    assert asyncio.run(adapter.members(_GROUP)) is answer
-    assert seen == [_GROUP]
-
-
-def test_fresh_members_adapter_delegates_fresh_to_members() -> None:
-    seen: list[str] = []
-    answer = _membership(cache_age_s=0.0)
-
-    async def fetch(group_id: str) -> UserGroupMembership:
-        seen.append(group_id)
-        return answer
-
-    adapter = _FreshMembers(fetch)
-
-    assert asyncio.run(adapter.fresh_members(_GROUP)) is answer
-    assert seen == [_GROUP]
+    assert not verdict.member and verdict.undetermined
+    assert verdict.evidence is not None
+    assert verdict.evidence["error"] == "fresh membership lookup unavailable"
 
 
 # ---------------------------------------------------------------------------
@@ -360,81 +308,10 @@ def test_a_registered_dm_card_identity_wins_over_the_reply_route() -> None:
     assert approval_token_identity(_approval(reply_kind="email"), dm) == "ops-bot"
 
 
-def test_a_registered_dm_card_identity_wins_with_the_default_route() -> None:
-    dm = DmCard(
-        identity="ops-bot",
-        provider_installation_id="T1",
-        namespace_id="ns",
-        recipient="U0RECIP01",
-        channel="D0DM0001",
-    )
+def test_a_missing_reply_kind_uses_the_default_identity() -> None:
+    approval = _approval(reply_kind=None, reply_adapter="ops-bot")
 
-    assert approval_token_identity(_approval(), dm) == "ops-bot"
-
-
-@pytest.mark.parametrize(
-    ("kind", "adapter", "expected"),
-    [
-        ("slack", None, "default"),
-        ("slack", "ops-bot", "ops-bot"),
-        ("slack", "curie-cluster-message", "default"),
-        ("email", "ops-bot", "default"),
-        (None, "ops-bot", "default"),
-    ],
-)
-def test_reply_route_identity_uses_the_shared_speaking_identity(
-    kind: str | None, adapter: str | None, expected: str
-) -> None:
-    assert approval_token_identity(_approval(reply_kind=kind, reply_adapter=adapter)) == expected
-
-
-# ---------------------------------------------------------------------------
-# _parse_approvers
-# ---------------------------------------------------------------------------
-
-
-def test_parse_absent_binding_and_absent_block_are_both_nothing() -> None:
-    assert _parse_approvers(None) == (None, None)
-    assert _parse_approvers({}) == (None, None)
-    assert _parse_approvers({"approvers": None}) == (None, None)
-
-
-@pytest.mark.parametrize("binding", [["approvers"], "approvers", 7, True])
-def test_parse_a_non_object_binding_fails_closed(binding: Any) -> None:
-    assert _parse_approvers(binding) == (None, "route binding is not a JSON object")
-
-
-def test_parse_a_declared_block_returns_the_spec() -> None:
-    spec, error = _parse_approvers({"approvers": {"group": _GROUP, "users": ["U0123ABCD"]}})
-
-    assert error is None
-    assert spec is not None
-    assert spec.group == _GROUP
-    assert spec.users == ["U0123ABCD"]
-
-
-def test_parse_validates_an_email_block_into_lowercase() -> None:
-    spec, error = _parse_approvers({"approvers": {"emails": ["Approver@Example.COM"]}})
-
-    assert error is None
-    assert spec is not None
-    assert spec.emails == ["approver@example.com"]
-
-
-@pytest.mark.parametrize(
-    "block",
-    [
-        {"group": "not-a-group"},
-        {"users": []},
-        {"emails": []},
-        {"approver": {"group": _GROUP}},
-        {"users": ["U0123ABCD", "bad user"]},
-    ],
-)
-def test_parse_an_unreadable_block_reports_the_validation_error_class(
-    block: dict[str, Any],
-) -> None:
-    assert _parse_approvers({"approvers": block}) == (None, "ValidationError")
+    assert approval_token_identity(approval) == "default"
 
 
 # ---------------------------------------------------------------------------
@@ -442,43 +319,29 @@ def test_parse_an_unreadable_block_reports_the_validation_error_class(
 # ---------------------------------------------------------------------------
 
 
-def test_selector_copies_the_identity_clients_and_defaults_to_empty() -> None:
-    clients: dict[str, Any] = {"ops-bot": object()}
+@pytest.mark.parametrize(
+    "binding,error",
+    [
+        (["approvers"], "route binding is not a JSON object"),
+        ("approvers", "route binding is not a JSON object"),
+        (7, "route binding is not a JSON object"),
+        (True, "route binding is not a JSON object"),
+        ({"approvers": {"group": "not-a-group"}}, "ValidationError"),
+        ({"approvers": {"users": []}}, "ValidationError"),
+        ({"approvers": {"emails": []}}, "ValidationError"),
+        ({"approvers": {"approver": {"group": _GROUP}}}, "ValidationError"),
+        ({"approvers": {"users": ["U0123ABCD", "bad user"]}}, "ValidationError"),
+    ],
+)
+def test_unreadable_binding_refuses_even_with_channel_membership(binding: Any, error: str) -> None:
+    selected = SlackApproverSetSelector(None)(_approval(), binding)
 
-    selector = SlackApproverSetSelector(None, identity_clients=clients)
-    clients.clear()
+    verdict = asyncio.run(selected.contains(_ACTOR, _CARD_CHANNEL))
 
-    assert selector._identity_clients.keys() == {"ops-bot"}
-
-
-def test_selector_with_no_identity_clients_has_an_empty_mapping() -> None:
-    selector = SlackApproverSetSelector(None)
-    assert selector._identity_clients == {}
-    assert selector._group_client is None
-
-
-def test_a_selector_construction_keeps_the_group_client() -> None:
-    client = object()
-    selector = SlackApproverSetSelector(client)  # type: ignore[arg-type]
-    assert selector._group_client is client
-
-
-def test_an_unreadable_binding_is_invalid_approvers_with_the_error() -> None:
-    from curie_api.approvers import InvalidApprovers
-
-    set_ = SlackApproverSetSelector(None)(_approval(), ["not-an-object"])
-
-    assert isinstance(set_, InvalidApprovers)
-    assert set_._error == "route binding is not a JSON object"
-
-
-def test_a_declared_but_unreadable_approvers_block_is_invalid() -> None:
-    from curie_api.approvers import InvalidApprovers
-
-    set_ = SlackApproverSetSelector(None)(_approval(), {"approvers": {"group": "bad-group"}})
-
-    assert isinstance(set_, InvalidApprovers)
-    assert set_._error == "ValidationError"
+    assert not verdict.member and verdict.undetermined
+    assert verdict.evidence is not None
+    assert verdict.evidence["kind"] == "approvers_config"
+    assert verdict.evidence["error"] == error
 
 
 def test_a_dynamic_row_with_no_approvers_block_uses_its_stored_selection() -> None:
@@ -516,60 +379,39 @@ def test_an_ordinary_row_with_no_approvers_block_keeps_channel_membership() -> N
 
 
 def test_an_email_card_with_route_emails_uses_the_email_list() -> None:
-    from curie_api.approvers import EmailApprovers
-
     approval = _approval(reply_kind="email", reply_channel="asker@example.com", card_channel=None)
     binding = {
         "resolution": {"mode": "requesting_surface"},
         "approvers": {"emails": ["Approver@Example.com"]},
     }
 
-    set_ = SlackApproverSetSelector(None)(approval, binding)
+    selected = SlackApproverSetSelector(None)(approval, binding)
 
-    assert isinstance(set_, EmailApprovers)
-    assert set_._emails == ("approver@example.com",)
-
-
-def test_an_email_card_with_only_slack_approvers_admits_nobody() -> None:
-    from curie_api.approvers import NoVerifiableApprovers
-
-    approval = _approval(reply_kind="email", reply_channel="asker@example.com", card_channel=None)
-    binding = {
-        "resolution": {"mode": "requesting_surface"},
-        "approvers": {"users": ["U0123ABCD"]},
-    }
-
-    set_ = SlackApproverSetSelector(None)(approval, binding)
-
-    assert isinstance(set_, NoVerifiableApprovers)
-    assert set_._surface_kind == "email"
-    assert set_._slack_declared is True
+    assert asyncio.run(selected.contains("approver@example.com", None)).member
+    assert not asyncio.run(selected.contains("asker@example.com", None)).member
 
 
-def test_an_email_card_with_no_approvers_has_nothing_to_verify() -> None:
-    from curie_api.approvers import NoVerifiableApprovers
+@pytest.mark.parametrize(
+    "kind, approvers, slack_declared",
+    [
+        ("email", {"users": ["U0123ABCD"]}, True),
+        ("email", None, False),
+        ("webhook", None, False),
+    ],
+)
+def test_non_slack_card_without_email_approvers_admits_nobody(
+    kind: str, approvers: dict | None, slack_declared: bool
+) -> None:
+    approval = _approval(reply_kind=kind, reply_channel="example-address", card_channel=None)
+    binding = {"resolution": {"mode": "requesting_surface"}, "approvers": approvers}
+    selected = SlackApproverSetSelector(None)(approval, binding)
 
-    approval = _approval(reply_kind="email", reply_channel="asker@example.com", card_channel=None)
-    binding = {"resolution": {"mode": "requesting_surface"}}
+    verdict = asyncio.run(selected.contains("approver@example.com", None))
 
-    set_ = SlackApproverSetSelector(None)(approval, binding)
-
-    assert isinstance(set_, NoVerifiableApprovers)
-    assert set_._surface_kind == "email"
-    assert set_._slack_declared is False
-
-
-def test_another_non_slack_card_takes_no_verifiable_approvers() -> None:
-    from curie_api.approvers import NoVerifiableApprovers
-
-    approval = _approval(reply_kind="webhook", reply_channel="hook-1", card_channel=None)
-    binding = {"resolution": {"mode": "requesting_surface"}}
-
-    set_ = SlackApproverSetSelector(None)(approval, binding)
-
-    assert isinstance(set_, NoVerifiableApprovers)
-    assert set_._surface_kind == "webhook"
-    assert set_._slack_declared is False
+    assert not verdict.member and verdict.undetermined
+    assert verdict.evidence is not None
+    assert verdict.evidence["surface_kind"] == kind
+    assert verdict.evidence["slack_approvers_declared"] is slack_declared
 
 
 def test_a_slack_card_never_takes_the_off_slack_sets() -> None:
@@ -590,25 +432,22 @@ def test_a_named_route_with_no_binding_is_unbound_and_names_the_route() -> None:
     assert set_._route == "managers"
 
 
-def test_an_empty_route_name_is_routeless_and_keeps_channel_membership() -> None:
-    set_ = SlackApproverSetSelector(None)(_approval(route=""), None)
+@pytest.mark.parametrize(
+    "route,binding,card_channel,expected_channel",
+    [
+        ("", None, _CARD_CHANNEL, _CARD_CHANNEL),
+        ("managers", {}, _CARD_CHANNEL, _CARD_CHANNEL),
+        ("managers", {"approvers": None}, _CARD_CHANNEL, _CARD_CHANNEL),
+        ("managers", {"channel": _CARD_CHANNEL}, None, _REPLY_CHANNEL),
+    ],
+)
+def test_channel_membership_uses_card_channel_then_reply_channel(
+    route: str, binding: dict | None, card_channel: str | None, expected_channel: str
+) -> None:
+    approval = _approval(route=route, card_channel=card_channel)
+    selected = SlackApproverSetSelector(None)(approval, binding)
 
-    assert isinstance(set_, SlackChannelMembers)
-    assert set_._approvers_channel == _CARD_CHANNEL
-
-
-def test_a_binding_with_no_approvers_uses_the_card_channel() -> None:
-    set_ = SlackApproverSetSelector(None)(_approval(), {"channel": _CARD_CHANNEL})
-
-    assert isinstance(set_, SlackChannelMembers)
-    assert set_._approvers_channel == _CARD_CHANNEL
-
-
-def test_channel_membership_falls_back_to_the_reply_channel() -> None:
-    set_ = SlackApproverSetSelector(None)(_approval(card_channel=None), {"channel": _CARD_CHANNEL})
-
-    assert isinstance(set_, SlackChannelMembers)
-    assert set_._approvers_channel == _REPLY_CHANNEL
+    assert asyncio.run(selected.contains(_ACTOR, expected_channel)).member
 
 
 def test_explicit_users_take_precedence_over_a_group() -> None:
@@ -640,58 +479,40 @@ def test_an_approvers_block_with_no_group_refuses_instead_of_widening() -> None:
     assert set_._error == "approvers block declares neither users nor group"
 
 
-def test_a_group_on_the_default_identity_uses_the_selector_group_client() -> None:
-    client = object()
-    selector = SlackApproverSetSelector(client)  # type: ignore[arg-type]
-
-    set_ = selector(
-        _approval(reply_kind="slack", reply_adapter=None), {"approvers": {"group": _GROUP}}
+def test_an_unknown_identity_fails_closed_without_reading_the_default_group() -> None:
+    default = _Source([_membership()])
+    selected = SlackApproverSetSelector(default)(
+        _approval(reply_adapter="unknown"), {"approvers": {"group": _GROUP}},
     )
 
-    assert isinstance(set_, SlackUserGroupMembers)
-    assert set_._group_id == _GROUP
-    assert set_._source is client
-    assert set_._missing_source_reason == _NO_GATEWAY
+    verdict = asyncio.run(selected.contains(_ACTOR, _CARD_CHANNEL))
+
+    assert not verdict.member and verdict.undetermined
+    assert verdict.evidence == {
+        "kind": "user_group",
+        "group": _GROUP,
+        "lookup_failed": True,
+        "error": "no channel gateway is configured for the API for identity 'unknown'",
+    }
+    assert default.calls == []
 
 
-def test_a_group_on_a_named_identity_uses_that_identitys_client() -> None:
-    named = object()
-    default = object()
-    selector = SlackApproverSetSelector(
-        default,
-        identity_clients={"ops-bot": named},  # type: ignore[arg-type]
-    )
+def test_selector_keeps_identity_clients_after_the_caller_clears_its_mapping() -> None:
+    named = _Source([_membership()])
+    clients = {"ops-bot": named}
+    selector = SlackApproverSetSelector(None, identity_clients=clients)
+    clients.clear()
 
-    set_ = selector(
-        _approval(reply_kind="slack", reply_adapter="ops-bot"),
-        {"approvers": {"group": _GROUP}},
-    )
+    selected = selector(_approval(reply_adapter="ops-bot"), {"approvers": {"group": _GROUP}})
 
-    assert isinstance(set_, SlackUserGroupMembers)
-    assert set_._source is named
-    assert set_._missing_source_reason == f"{_NO_GATEWAY} for identity 'ops-bot'"
-
-
-def test_an_unknown_identity_fails_closed_with_its_own_reason() -> None:
-    selector = SlackApproverSetSelector(object())  # type: ignore[arg-type]
-
-    set_ = selector(
-        _approval(reply_kind="slack", reply_adapter="unknown"),
-        {"approvers": {"group": _GROUP}},
-    )
-
-    assert isinstance(set_, SlackUserGroupMembers)
-    assert set_._source is None
-    assert set_._missing_source_reason == f"{_NO_GATEWAY} for identity 'unknown'"
+    assert asyncio.run(selected.contains(_ACTOR, None)).member
+    assert named.calls == [("members", _GROUP)]
 
 
 def test_a_dm_card_identity_reads_the_group_through_that_client() -> None:
-    named = object()
-    default = object()
-    selector = SlackApproverSetSelector(
-        default,
-        identity_clients={"ops-bot": named},  # type: ignore[arg-type]
-    )
+    named = _Source([_membership()])
+    default = _Source([_membership(users=frozenset())])
+    selector = SlackApproverSetSelector(default, identity_clients={"ops-bot": named})
     dm = DmCard(
         identity="ops-bot",
         provider_installation_id="T1",
@@ -706,32 +527,20 @@ def test_a_dm_card_identity_reads_the_group_through_that_client() -> None:
         dm,
     )
 
-    assert isinstance(set_, SlackUserGroupMembers)
-    assert set_._source is named
+    assert asyncio.run(set_.contains(_ACTOR, None)).member
+    assert named.calls == [("members", _GROUP)]
+    assert default.calls == []
 
 
-# ---------------------------------------------------------------------------
-# _GroupMembershipPolicy
-# ---------------------------------------------------------------------------
-
-
-def test_policy_with_zero_max_age_always_fetches_fresh() -> None:
+@pytest.mark.parametrize("max_age", [0.0, -1.0])
+def test_policy_with_nonpositive_max_age_always_fetches_fresh(max_age: float) -> None:
     source = _Source([_membership(cache_age_s=0.0)])
-    policy = _GroupMembershipPolicy(source, 0)
+    policy = _GroupMembershipPolicy(source, max_age)
 
     result = asyncio.run(policy.members(_GROUP))
 
     assert source.calls == [("fresh_members", _GROUP)]
     assert result.cache_age_s == 0.0
-
-
-def test_policy_with_negative_max_age_fetches_fresh() -> None:
-    source = _Source([_membership(cache_age_s=0.0)])
-    policy = _GroupMembershipPolicy(source, -1.0)
-
-    asyncio.run(policy.members(_GROUP))
-
-    assert source.calls == [("fresh_members", _GROUP)]
 
 
 def test_policy_returns_a_fresh_cached_answer() -> None:
@@ -743,18 +552,10 @@ def test_policy_returns_a_fresh_cached_answer() -> None:
     assert source.calls == [("members", _GROUP)]
 
 
-def test_policy_refetches_at_the_max_age_boundary() -> None:
+@pytest.mark.parametrize("cache_age", [5.0, 6.0])
+def test_policy_refetches_at_or_above_the_max_age(cache_age: float) -> None:
     fresh = _membership(cache_age_s=0.0)
-    source = _Source([_membership(cache_age_s=5.0), fresh])
-    policy = _GroupMembershipPolicy(source, 5.0)
-
-    assert asyncio.run(policy.members(_GROUP)) is fresh
-    assert source.calls == [("members", _GROUP), ("fresh_members", _GROUP)]
-
-
-def test_policy_refetches_a_stale_answer() -> None:
-    fresh = _membership(cache_age_s=0.0)
-    source = _Source([_membership(cache_age_s=6.0), fresh])
+    source = _Source([_membership(cache_age_s=cache_age), fresh])
     policy = _GroupMembershipPolicy(source, 5.0)
 
     assert asyncio.run(policy.members(_GROUP)) is fresh
@@ -768,24 +569,6 @@ def test_policy_fresh_members_delegates_directly() -> None:
 
     assert asyncio.run(policy.fresh_members(_GROUP)) is answer
     assert source.calls == [("fresh_members", _GROUP)]
-
-
-# ---------------------------------------------------------------------------
-# build_approver_set_selector
-# ---------------------------------------------------------------------------
-
-
-def test_build_without_a_gateway_has_no_group_client() -> None:
-    settings = Settings(CURIE_CHANNEL_GATEWAY_URL="", CURIE_CHANNEL_GATEWAY_TOKEN="")
-
-    async def scenario() -> SlackApproverSetSelector:
-        async with httpx.AsyncClient() as http:
-            return build_approver_set_selector(http, settings)
-
-    selector = asyncio.run(scenario())
-
-    assert selector._group_client is None
-    assert selector._identity_clients == {}
 
 
 def test_build_with_a_gateway_gives_each_identity_its_own_policy() -> None:

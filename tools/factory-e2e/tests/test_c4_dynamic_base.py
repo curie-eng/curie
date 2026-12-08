@@ -463,6 +463,7 @@ def test_delayed_label_and_pre_pr_change_replace_real_checkout(
     old_sandbox = first["runtime_sandbox_name"]
     assert old_sandbox
     assert run.stub._rows("pull") == []
+    assert request_by_id(run, ticket, first["id"])["status"] == "running"
 
     run.label(ticket, "base:next", present=False)
     run.label(ticket, "base:main")
@@ -489,6 +490,7 @@ def test_delayed_label_and_pre_pr_change_replace_real_checkout(
     assert [row["id"] for row in run.requests(ticket)] == request_ids, (
         "same-branch provenance change restarted execution"
     )
+    assert request_by_id(run, ticket, successor["id"])["status"] == "running"
 
 
 def test_conflict_writes_nothing_and_requires_fresh_factory_marking(
