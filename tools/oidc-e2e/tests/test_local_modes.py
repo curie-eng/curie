@@ -102,6 +102,14 @@ def values(env_file: Path) -> dict[str, str]:
     return oidc_e2e.read_env_file(env_file)
 
 
+@pytest.fixture(scope="module")
+def fresh_env_run(
+    tmp_path_factory: pytest.TempPathFactory,
+) -> tuple[Path, subprocess.CompletedProcess[str]]:
+    path = tmp_path_factory.mktemp("local-oidc") / "again.env"
+    return path, run_local_env(path, "--project", "curie-local-oidc-b")
+
+
 def port_of(url: str) -> int | None:
     return urllib.parse.urlsplit(url).port
 
@@ -173,10 +181,12 @@ def test_local_env_dex_config_has_one_user_and_the_api_callback(values: dict[str
     assert "$" not in values["CURIE_LOCAL_OIDC_DEX_CONFIG"]
 
 
-def test_local_env_secret_is_per_run(tmp_path: Path, values: dict[str, str]) -> None:
-    proc = run_local_env(tmp_path / "again.env", "--project", "curie-local-oidc-b")
+def test_local_env_secret_is_per_run(
+    fresh_env_run: tuple[Path, subprocess.CompletedProcess[str]], values: dict[str, str]
+) -> None:
+    path, proc = fresh_env_run
     assert proc.returncode == 0, proc.stderr
-    again = oidc_e2e.read_env_file(tmp_path / "again.env")
+    again = oidc_e2e.read_env_file(path)
     assert again["CURIE_LOCAL_OIDC_CLIENT_SECRET"] != values["CURIE_LOCAL_OIDC_CLIENT_SECRET"]
     assert again["COMPOSE_PROJECT_NAME"] == "curie-local-oidc-b"
     assert again["CURIE_DOCKER_NETWORK"] == "curie-local-oidc-b_runner"
@@ -188,15 +198,15 @@ TOKEN_VARIABLES = ("CURIE_CHANNEL_GATEWAY_API_TOKEN", "CURIE_CHANNEL_GATEWAY_WOR
 
 
 def test_local_env_gateway_tokens_are_fresh_and_distinct(
-    tmp_path: Path, values: dict[str, str]
+    fresh_env_run: tuple[Path, subprocess.CompletedProcess[str]], values: dict[str, str]
 ) -> None:
     api, worker = (values[name] for name in TOKEN_VARIABLES)
     assert api != worker
     assert not {api, worker} & set(DEV_TOKENS)
     assert len(api) >= 32 and len(worker) >= 32
-    proc = run_local_env(tmp_path / "again.env", "--project", "curie-local-oidc-c")
+    path, proc = fresh_env_run
     assert proc.returncode == 0, proc.stderr
-    again = oidc_e2e.read_env_file(tmp_path / "again.env")
+    again = oidc_e2e.read_env_file(path)
     assert again[TOKEN_VARIABLES[0]] != api
     assert again[TOKEN_VARIABLES[1]] != worker
 
@@ -386,12 +396,17 @@ def assert_isolated(config: Mapping[str, Any], values: Mapping[str, str]) -> Non
     require(json.loads(content) == dex_config(values), "Dex reads a different config")
 
 
+@pytest.fixture
+def config(env_file: Path, request: pytest.FixtureRequest) -> dict[str, Any]:
+    return render(env_file, getattr(request, "param", ("core",)))
+
+
 @needs_compose
-@pytest.mark.parametrize("profiles", [("core",), ("full", "slack")], ids=["core", "full-slack"])
-def test_merged_config_is_isolated(
-    env_file: Path, values: dict[str, str], profiles: Sequence[str]
-) -> None:
-    assert_isolated(render(env_file, profiles), values)
+@pytest.mark.parametrize(
+    "config", [("core",), ("full", "slack")], ids=["core", "full-slack"], indirect=True
+)
+def test_merged_config_is_isolated(config: dict[str, Any], values: dict[str, str]) -> None:
+    assert_isolated(config, values)
 
 
 @needs_compose
@@ -407,8 +422,9 @@ def test_a_missing_isolation_variable_fails_the_render(
 
 
 @needs_compose
-def test_gateway_tokens_reach_the_three_services(env_file: Path, values: dict[str, str]) -> None:
-    config = render(env_file, ("core",))
+def test_gateway_tokens_reach_the_three_services(
+    config: dict[str, Any], values: dict[str, str]
+) -> None:
     api_token, worker_token = (values[name] for name in TOKEN_VARIABLES)
     gateway = environment(config, "curie-channel-gateway")
     assert gateway["CURIE_CHANNEL_GATEWAY_API_TOKEN"] == api_token
