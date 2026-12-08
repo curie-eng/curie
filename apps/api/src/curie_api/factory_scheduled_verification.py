@@ -5,7 +5,7 @@ from __future__ import annotations
 import re
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
-from typing import Protocol
+from typing import Final, Literal, Protocol
 from uuid import UUID
 
 import httpx
@@ -35,7 +35,16 @@ from .models import FactoryScheduledItem
 _SHA = re.compile(r"[0-9a-f]{40}")
 _DISPATCH_TTL_S = 86_400
 _RECEIPT = re.compile(r"[1-9][0-9]{0,19}")
-_PENDING = "dispatching"
+DISPATCHING: Final = "dispatching"
+_RETRY = "retry"
+_REDISPATCHING = "redispatching"
+_CLAIM_RETRY = """
+if redis.call('GET', KEYS[1]) == ARGV[1] then
+  redis.call('SET', KEYS[1], ARGV[2], 'KEEPTTL')
+  return 1
+end
+return 0
+"""
 _REFUSED = "refused"
 # The terminal cause and verdict reason for a nightly dispatch GitHub refused.
 NIGHTLY_DISPATCH_REFUSED = "nightly_dispatch_refused"
@@ -115,8 +124,11 @@ def _receipt_id(raw: object) -> int | None:
 
 async def read_recorded_dispatch(
     valkey: redis.Redis, request_id: UUID, workflow_id: int, head_sha: str
-) -> int | None:
-    return _receipt_id(await valkey.get(_dispatch_key(request_id, workflow_id, head_sha)))
+) -> int | Literal["dispatching"] | None:
+    raw = _claim_value(await valkey.get(_dispatch_key(request_id, workflow_id, head_sha)))
+    if raw in (DISPATCHING, _REDISPATCHING):
+        return DISPATCHING
+    return _receipt_id(raw)
 
 
 async def recorded_dispatch(
@@ -129,37 +141,57 @@ async def recorded_dispatch(
     head_sha: str,
     may_dispatch: bool,
 ) -> int | None:
-    """Dispatch the nightly at most once per request, workflow and head.
-
-    Raises `ScheduledDispatchRefused` when GitHub refused the dispatch, on this
-    pass or an earlier one: the claim then records the refusal and keeps
-    preventing another dispatch.
-    """
+    """Dispatch once per head, with one retry after a definite failure."""
     key = _dispatch_key(request_id, source.child_workflow_id, head_sha)
     raw = await valkey.get(key)
-    if raw is None and may_dispatch:
+    retry = _claim_value(raw) == _RETRY
+    if (raw is None or retry) and may_dispatch:
 
         async def claim() -> bool:
-            return bool(await valkey.set(key, _PENDING, nx=True, ex=_DISPATCH_TTL_S))
+            if retry:
+                return bool(await valkey.eval(_CLAIM_RETRY, 1, key, _RETRY, _REDISPATCHING))
+            return bool(await valkey.set(key, DISPATCHING, nx=True, ex=_DISPATCH_TTL_S))
 
-        # The adapter claims just before the POST, after checking the branch.
-        # A lost POST response leaves the claim to prevent another dispatch.
         try:
             run_id = await runs.dispatch_nightly(source, branch, head_sha, claim=claim)
         except ScheduledDispatchRefused:
             try:
-                await valkey.set(key, _REFUSED, xx=True, keepttl=True)
+                await valkey.set(key, _REFUSED if retry else _RETRY, xx=True, keepttl=True)
             except RedisError:
-                # The claim still blocks another dispatch; this pass ends the
-                # repair, and a later pass waits for the deadline instead.
+                # Keep the dispatching claim when the refusal cannot be saved.
                 pass
-            raise
+            if retry:
+                raise
+            return None
         if run_id is not None and await valkey.set(key, str(run_id), xx=True, keepttl=True):
             return run_id
         raw = await valkey.get(key)
-    if _claim_value(raw) == _REFUSED:
+    if _claim_value(raw) == _REFUSED or (retry and not may_dispatch):
         raise ScheduledDispatchRefused
     return _receipt_id(raw)
+
+
+async def unconfirmed_run_ids(
+    settings: Settings,
+    client: httpx.AsyncClient,
+    repository: RepositoryRef,
+    installation_id: int | None,
+    workflow_id: int,
+    branch: str,
+    head_sha: str,
+    candidates: frozenset[int],
+) -> frozenset[int]:
+    pilot = settings.factory_scheduled_pilot
+    if pilot is None or not installation_id:
+        raise ScheduledRunUnavailable("scheduled_verification_unavailable")
+    runs = await factory_repair_runs(
+        forges_registry(settings),
+        client,
+        repository=repository,
+        installation_id=installation_id,
+        pilot=pilot,
+    )
+    return await runs.unconfirmed_dispatch_run_ids(workflow_id, branch, head_sha, candidates)
 
 
 async def observe(

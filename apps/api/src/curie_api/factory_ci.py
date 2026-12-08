@@ -84,6 +84,7 @@ from curie_api.workitems import lifecycle
 
 from . import factory_progress, factory_scheduled_verification
 from .config import Settings
+from .factory_autonomy import ScheduledRunUnavailable
 from .forges.capabilities import Operation, Support, supports
 from .forges.config import CiPolicyConfig, RepositoryBindingConfig
 from .forges.errors import ForgeError
@@ -154,7 +155,14 @@ PERMANENT_UNREADABLE = frozenset(
 )
 # Reason codes that count as pending until the CI deadline.
 TRANSIENT = frozenset(
-    {"timeout", "observation_busy", "github_rate_limited", "github_error", "listing_incomplete"}
+    {
+        "timeout",
+        "observation_busy",
+        "github_rate_limited",
+        "github_error",
+        "listing_incomplete",
+        "nightly_dispatch_checks_unavailable",
+    }
 )
 
 # Which GitHub read each attributed 403 refused (#5222). The notice names the
@@ -1297,6 +1305,7 @@ async def inspect_ci(
     may_observe: Callable[[], bool],
     require_complete_evidence: bool = False,
     nightly_run_id: int | None = None,
+    pending_nightly_runs: Callable[[frozenset[int]], Awaitable[frozenset[int]]] | None = None,
 ) -> tuple[Verdict | None, CiView | None, datetime | None, MetadataCiPolicy | None, datetime]:
     """Read current CI policy and evidence without execution or publication effects."""
 
@@ -1383,15 +1392,27 @@ async def inspect_ci(
                 else None
             ),
         )
-        if nightly_run_id is not None:
-            # These jobs belong to the separate full-nightly verdict, where
-            # failures are recorded. They cannot substitute for PR checks.
+        excluded_runs = frozenset() if nightly_run_id is None else frozenset({nightly_run_id})
+        if pending_nightly_runs is not None and view.reason is None:
+            candidates = frozenset(
+                run_id
+                for check in view.checks
+                if check.native and (run_id := github_actions_run_id(check.url)) is not None
+            )
+            if candidates:
+                try:
+                    excluded_runs = await pending_nightly_runs(candidates)
+                except (ScheduledRunUnavailable, ForgeError):
+                    view = replace(view, reason="nightly_dispatch_checks_unavailable")
+        if excluded_runs:
+            # Dispatch jobs belong to the separate nightly verdict and cannot
+            # substitute for PR checks.
             view = replace(
                 view,
                 checks=tuple(
                     check
                     for check in view.checks
-                    if not check.native or github_actions_run_id(check.url) != nightly_run_id
+                    if not check.native or github_actions_run_id(check.url) not in excluded_runs
                 ),
             )
         latest = facts.publications[-1] if facts.publications else None
@@ -1543,13 +1564,27 @@ async def gate(
     if due is not None and now < due:
         return "waiting"
     subject = facts.subject
-    nightly_run_id = (
+    nightly_dispatch = (
         await factory_scheduled_verification.read_recorded_dispatch(
             valkey, request.id, scheduled.child_workflow_id, subject.head_sha
         )
         if scheduled is not None
         else None
     )
+
+    async def pending_nightly_runs(candidates: frozenset[int]) -> frozenset[int]:
+        assert scheduled is not None
+        return await factory_scheduled_verification.unconfirmed_run_ids(
+            settings,
+            client,
+            repository,
+            stored_installation(lineage, work_item).get(repository.path),
+            scheduled.child_workflow_id,
+            lineage.branch,
+            subject.head_sha,
+            candidates,
+        )
+
     verdict, view, fresh_after, metadata_ci, now = await inspect_ci(
         sessionmaker,
         valkey,
@@ -1559,7 +1594,12 @@ async def gate(
         facts,
         now,
         may_observe=lambda: may_observe(request.id),
-        nightly_run_id=nightly_run_id,
+        nightly_run_id=nightly_dispatch if isinstance(nightly_dispatch, int) else None,
+        pending_nightly_runs=(
+            pending_nightly_runs
+            if nightly_dispatch == factory_scheduled_verification.DISPATCHING
+            else None
+        ),
     )
     if verdict is None:
         return "waiting"

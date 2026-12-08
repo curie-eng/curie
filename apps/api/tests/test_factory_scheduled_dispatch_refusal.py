@@ -183,7 +183,7 @@ def _claim_key(request_id: UUID) -> str:
 
 
 @pytest.mark.parametrize("status", [403, 404, 422])
-def test_refused_dispatch_ends_the_repair_once_without_waiting(
+def test_second_definite_refusal_ends_the_repair(
     gate: Callable[..., RepairVerdict], cache: redis.Redis, status: int
 ) -> None:
     github = FakeGitHub(
@@ -192,19 +192,46 @@ def test_refused_dispatch_ends_the_repair_once_without_waiting(
     request_id = uuid4()
 
     first = gate(github, request_id, before_deadline=True)
-    assert first == RepairVerdict(NIGHTLY_DISPATCH_REFUSED)
-    assert first.pending is False and not first.verified
-    assert "Reason: `nightly_dispatch_refused`." in first.summary(HEAD)
+    assert first.pending and not first.verified
     assert github.posts == 1
-    assert cache.get(_claim_key(request_id)) == "refused"
-    # The refusal keeps the claim's expiry rather than making it permanent.
-    assert 0 < cache.ttl(_claim_key(request_id)) <= 86_400
 
-    # A later pass (settlement retry or another poller) ends the same way and
-    # never dispatches again, although it may still dispatch by the clock.
     second = gate(github, request_id, before_deadline=True)
     assert second == RepairVerdict(NIGHTLY_DISPATCH_REFUSED)
+    assert "Reason: `nightly_dispatch_refused`." in second.summary(HEAD)
+    assert github.posts == 2
+    assert cache.get(_claim_key(request_id)) == "refused"
+    assert 0 < cache.ttl(_claim_key(request_id)) <= 86_400
+
+    assert gate(github, request_id, before_deadline=True) == second
+    assert github.posts == 2
+
+
+@pytest.mark.parametrize("unsent", [False, True], ids=["definite-response", "unsent"])
+def test_definite_failed_dispatch_retries_and_records_the_new_run(
+    gate: Callable[..., RepairVerdict], cache: redis.Redis, unsent: bool
+) -> None:
+    def dispatch() -> httpx.Response:
+        if github.posts == 1:
+            if unsent:
+                raise httpx.ConnectTimeout("could not establish a connection")
+            return httpx.Response(422, json={"message": "Validation failed"})
+        return httpx.Response(200, json={"workflow_run_id": 5304})
+
+    class WithPendingNightly(FakeGitHub):
+        def __call__(self, request: httpx.Request) -> httpx.Response:
+            if request.url.path.endswith("/actions/runs/5304"):
+                return httpx.Response(404, json={"message": "Not Found"})
+            return super().__call__(request)
+
+    github = WithPendingNightly(dispatch)
+    request_id = uuid4()
+    assert gate(github, request_id, before_deadline=True).pending
     assert github.posts == 1
+    assert gate(github, request_id, before_deadline=True).pending
+    assert github.posts == 2
+    assert cache.get(_claim_key(request_id)) == "5304"
+    assert gate(github, request_id, before_deadline=True).pending
+    assert github.posts == 2
 
 
 def test_terminal_cause_names_a_refused_nightly_dispatch() -> None:

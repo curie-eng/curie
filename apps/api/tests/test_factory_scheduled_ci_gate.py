@@ -288,8 +288,117 @@ def test_recorded_nightly_failure_is_reported_but_kept_out_of_the_pr_gate(
     assert "Other failed jobs: Nightly integration." in receipt
 
 
+@pytest.mark.parametrize("pr_result", ["success", "failure"])
+def test_unconfirmed_nightly_checks_stay_out_of_the_pr_gate(
+    admitted, monkeypatch, pr_result: str
+) -> None:
+    client, github, sink = admitted
+    monkeypatch.setenv("FACTORY_SCHEDULED_PILOT", PILOT.model_dump_json())
+    get_settings.cache_clear()
+    number = 9856
+    published = _published(client, github, sink, number)
+    _scheduled_origin(published, number=number)
+    branch = _serve_published_head(sink, published)
+
+    def native(name: str, run_id: int, conclusion: str) -> dict[str, Any]:
+        row = check_run(name, conclusion=conclusion)
+        return {
+            **row,
+            "app": {"slug": "github-actions"},
+            "details_url": f"https://github.com/{REPO}/actions/runs/{run_id}/job/{row['id']}",
+        }
+
+    sink.ci_script = [
+        ci_entry(
+            native(PILOT.job, PULL_RUN, pr_result), native("Nightly integration", RUN, "failure")
+        )
+    ]
+    repo = {"id": REPO_ID, "full_name": REPO}
+    run = {
+        "head_sha": HEAD_A,
+        "head_branch": branch,
+        "repository": repo,
+        "workflow_id": 12,
+        "run_attempt": 1,
+        "status": "completed",
+        "created_at": "2026-12-07T12:00:00Z",
+    }
+
+    # GitHub reports the run's event and workflow independently of check-run names.
+    # https://docs.github.com/en/rest/actions/workflow-runs#get-a-workflow-run
+    def actions(request: httpx.Request) -> httpx.Response:
+        path = request.url.path.removeprefix(f"/repos/{REPO}")
+        assert request.method == "GET", "an ambiguous POST must never be retried"
+        if path == f"/actions/runs/{RUN}":
+            return httpx.Response(
+                200, json={**run, "id": RUN, "event": "workflow_dispatch", "conclusion": "failure"}
+            )
+        pr_run = {
+            **run,
+            "id": PULL_RUN,
+            "event": "pull_request",
+            "conclusion": pr_result,
+            "pull_requests": [{"number": published["pr"]}],
+        }
+        if path == f"/actions/runs/{PULL_RUN}":
+            return httpx.Response(200, json=pr_run)
+        if path == "/actions/workflows/12/runs":
+            assert request.url.params["event"] == "pull_request"
+            assert request.url.params["branch"] == branch
+            assert request.url.params["head_sha"] == HEAD_A
+            row = pr_run
+            return httpx.Response(200, json={"total_count": 1, "workflow_runs": [row]})
+        assert path == f"/actions/runs/{PULL_RUN}/attempts/1/jobs"
+        return httpx.Response(
+            200,
+            json={
+                "total_count": 1,
+                "jobs": [
+                    {
+                        "id": 401,
+                        "name": PILOT.job,
+                        "run_id": PULL_RUN,
+                        "run_attempt": 1,
+                        "head_sha": HEAD_A,
+                        "status": "completed",
+                        "conclusion": pr_result,
+                        "steps": [{"number": 1, "name": PILOT.test_step, "conclusion": pr_result}],
+                    }
+                ],
+            },
+        )
+
+    external = httpx.AsyncClient(transport=httpx.MockTransport(actions))
+
+    async def runs(_registry, _client, *, repository, installation_id, pilot):
+        return GitHubScheduledRuns(
+            external, api=API, token=TOKEN, repository=repository, pilot=pilot
+        )
+
+    monkeypatch.setattr(factory_scheduled_verification, "factory_repair_runs", runs)
+    key = f"curie:work-item:nightly-dispatch:{published['id']}:12:{HEAD_A}"
+    with redis.Redis(host=VALKEY_HOST, port=VALKEY_PORT, password=VALKEY_PW or None) as cache:
+        cache.set(key, "dispatching")
+        try:
+            _reconcile()
+            assert _terminal(number) == ("running", None)
+            continuations = _ci_turns(published["id"])
+            assert len(continuations) == (0 if pr_result == "success" else 1)
+            if continuations:
+                assert "Nightly integration" not in str(continuations[0])
+            if pr_result == "success":
+                with _clock_offset(3700):
+                    _reconcile()
+                assert _terminal(number) == ("failed", "ci_unverified")
+                assert "nightly_dispatch_unconfirmed" in _repair_comment(sink)
+                assert cache.get(key) == b"dispatching"
+        finally:
+            cache.delete(key)
+            asyncio.run(external.aclose())
+
+
 @pytest.mark.parametrize("comment_fails", [False, True], ids=["comment_posts", "comment_fails"])
-def test_refused_nightly_dispatch_ends_the_scheduled_repair_on_the_first_pass(
+def test_refused_nightly_dispatch_ends_the_scheduled_repair_after_one_retry(
     admitted,
     monkeypatch,
     comment_fails,
@@ -367,11 +476,14 @@ def test_refused_nightly_dispatch_ends_the_scheduled_repair_on_the_first_pass(
     with redis.Redis(host=VALKEY_HOST, port=VALKEY_PORT, password=VALKEY_PW or None) as cache:
         try:
             _reconcile()
+            assert _terminal(number) == ("running", None)
+            with _clock_offset(90):
+                _reconcile()
             assert cache.get(key) == b"refused"
         finally:
             cache.delete(key)
             asyncio.run(external.aclose())
-    assert posts == ["/actions/workflows/12/dispatches"]
+    assert posts == ["/actions/workflows/12/dispatches"] * 2
     assert _terminal(number) == ("failed", "nightly_dispatch_refused")
     body = _body(sink, published["id"])
     assert "refused the nightly dispatch" in body
