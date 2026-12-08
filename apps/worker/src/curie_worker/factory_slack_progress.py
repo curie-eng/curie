@@ -1027,7 +1027,7 @@ class PostgresFactorySlackStore:
                     await connection.execute(
                         text(f"""
                     SELECT d.question_version, d.required_level, d.offered_always,
-                           d.choice, {category} AS category
+                           d.choice, d.state, {category} AS category
                       FROM {self._decisions} d
                      WHERE d.work_item_id = :item AND d.id = :decision
                 """),
@@ -1039,6 +1039,9 @@ class PostgresFactorySlackStore:
             )
         if row is None:
             return f"A decision for factory run {work.work_item_id} is no longer open."
+        if row["state"] == "binding_removed":
+            reference = decision_reference(decision_id, int(row["question_version"]))
+            return f"Decision {reference} closed because its repository binding was removed."
         if work.kind == "decision":
             version = int(key[2].removeprefix("v"))
             return render_decision(

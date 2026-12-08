@@ -667,20 +667,15 @@ class WorkItemReconciler:
             )
 
     async def _deliver_decision_comments(self) -> None:
-        """Post the factory decision comments GitHub refused, on every tick.
-
-        Webhook mode has no other retry of a decision comment; poll mode's pass
-        reconciles its repositories itself.
-        """
-
+        """Settle removed bindings and deliver the decision comments still owed."""
         settings = self._settings
-        if not settings.factory_enabled or settings.factory_intake == "poll":
+        if not settings.factory_enabled:
             return
         async with httpx.AsyncClient(
             timeout=settings.github_app_timeout_seconds, verify=code_host_verify(settings)
         ) as client:
             await factory_decision_github.deliver_owed_decisions(
-                self._sessionmaker, settings, client
+                self._sessionmaker, settings, client, closed_only=settings.factory_intake == "poll"
             )
 
     async def _reconcile_missed_labels(self) -> None:

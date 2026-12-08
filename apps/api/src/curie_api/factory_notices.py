@@ -920,6 +920,7 @@ class DecisionLine:
     offered_always: bool
     outstanding: bool
     choice: str | None
+    binding_removed: bool
 
     def result_text(self, *, work_item_cancelled: bool, waiting: bool) -> str:
         reference = self.reference
@@ -928,6 +929,8 @@ class DecisionLine:
                 f"Decision {reference} asked. The factory label was removed, "
                 "so an answer starts nothing.\n"
             )
+        if self.binding_removed:
+            return f"Decision {reference} closed because its repository binding was removed.\n"
         if self.outstanding and waiting:
             forms = code_span(f"allow once {reference} level {self.level}")
             if self.offered_always:
@@ -960,6 +963,7 @@ async def asked_decision(session: AsyncSession, request_id: uuid.UUID) -> Decisi
         offered_always=row.offered_always,
         outstanding=row.state == factory_decisions.OUTSTANDING,
         choice=row.choice,
+        binding_removed=row.state == factory_decisions.BINDING_REMOVED,
     )
 
 

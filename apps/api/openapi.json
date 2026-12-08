@@ -22578,7 +22578,8 @@
             "enum": [
               "outstanding",
               "allowed_once",
-              "always_allowed"
+              "always_allowed",
+              "binding_removed"
             ],
             "title": "State",
             "type": "string"

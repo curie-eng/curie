@@ -415,7 +415,7 @@ export interface WorkItemDecision {
   id: string;
   reference: string;
   question_version: number;
-  state: "outstanding" | "allowed_once" | "always_allowed";
+  state: "outstanding" | "allowed_once" | "always_allowed" | "binding_removed";
   category: string;
   required_level: number | "unknown";
   offered: WorkItemDecisionChoice[];

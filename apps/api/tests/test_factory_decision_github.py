@@ -563,6 +563,81 @@ def test_decision_comment_offers_both_replies_and_mentions_no_one(site: Site) ->
     assert _decision_comments(site, job, view) == [posted]
 
 
+@pytest.mark.parametrize("rebind", [False, True], ids=["removed", "replaced"])
+def test_reconciliation_closes_question_after_binding_removal(
+    site: Site, monkeypatch: pytest.MonkeyPatch, rebind: bool
+) -> None:
+    number = 7020
+    job, view = _decided(site, number)
+    tr._exec(
+        """
+        INSERT INTO curie.factory_scheduled_items (
+            id, code_host_kind, code_host_host, repository_project_id, repository_path,
+            work_item_key, generation, agent_id, binding_id, request_id, policy_level,
+            policy_version, policy_source, wrapper_workflow_id, wrapper_run_id, wrapper_attempt,
+            cron, target_ref, child_workflow_id, child_run_id, child_attempt, job, assertion,
+            head_sha, failed_head_sha, failed_at, issue_number, work_item_id
+        )
+        SELECT gen_random_uuid(), 'github', :host, :scope, :repo, 'fixture-scheduled', 1,
+            binding.agent_id, binding.id, :request, 2, 1, 'default', :workflow, 1, 1,
+            '0 3 * * *', 'main', 77, 2, 1, 'test', 'shared contract holds', :sha, :sha,
+            now(), :number, :work_item
+        FROM curie.agent_channels AS binding
+        WHERE binding.agent_id = :agent AND binding.kind = 'github' AND binding.address = :repo
+        """,
+        {
+            "host": site.workflow.repository.host,
+            "scope": str(REPO_ID),
+            "repo": REPO,
+            "request": job.request_id,
+            "workflow": WORKFLOW_ID,
+            "sha": BASE,
+            "number": number,
+            "work_item": job.work_item_id,
+            "agent": site.agent_id,
+        },
+    )
+    monkeypatch.setattr(
+        fd, "governed_work_items", lambda _settings: fd.ScheduledGovernedWorkItems()
+    )
+
+    async def delivery_tick() -> None:
+        await fdg.deliver_owed_decisions(site.sessions, get_settings(), site.http)
+
+    site.call(delivery_tick)
+    [initial] = _decision_comments(site, job, view)
+    assert _decision(view)["state"] == "outstanding"
+    assert _once(view) in initial["body"]
+
+    tr._exec(
+        "DELETE FROM curie.agent_channels WHERE agent_id = :agent AND kind = 'github'",
+        {"agent": site.agent_id},
+    )
+    if rebind:
+        tr._exec(
+            "INSERT INTO curie.agent_channels (id, agent_id, kind, address) "
+            "VALUES (gen_random_uuid(), :agent, 'github', :repo)",
+            {"agent": site.agent_id, "repo": REPO},
+        )
+
+    site.call(delivery_tick)
+    closed = _decision(view)
+    assert closed["state"] == "binding_removed"
+    assert closed["resolved_at"] is not None and closed["continuation_request_id"] is None
+    [updated] = _decision_comments(site, job, view)
+    assert updated["id"] == initial["id"]
+    assert "repository binding was removed" in updated["body"]
+    assert _once(view) not in updated["body"]
+    site.call(delivery_tick)
+    assert _decision(view)["resolved_at"] == closed["resolved_at"]
+
+    answer = site.github.add_comment(number, _always(view), user=MAINTAINER)
+    response = _deliver(site, "webhook", answer, number)
+    assert _code(response) == fdg.CLOSED
+    assert _requests(job) == [job.request_id]
+    assert _receipts(view) == []
+
+
 def test_unknown_scope_offers_only_allow_once(site: Site) -> None:
     job, view = _decided(site, 7002, UNKNOWN)
 
