@@ -4359,14 +4359,18 @@ def test_only_the_ineffective_control_installs_a_short_ci_wait(variant, wait):
     values = live._false_success_values({"factory": {"intake": "webhook"}}, variant)
 
     assert values["factory"].get("ciWaitSeconds") == wait
-    assert live.INEFFECTIVE_CI_WAIT_SECONDS < 1800
+    assert live.INEFFECTIVE_CI_WAIT_SECONDS < live.DEFAULT_VERDICT_TIMEOUT_SECONDS
 
 
 @pytest.mark.parametrize(
-    ("cause", "outcome"),
-    [("ci_unverified", "withheld"), ("ci_failed", "refused"), ("completed", "refused")],
+    ("cause", "refusal"),
+    [
+        ("ci_unverified", None),
+        ("ci_failed", "scheduled_ineffective_repair_not_withheld"),
+        ("completed", "scheduled_service_execution_unexpected_terminal"),
+    ],
 )
-def test_ineffective_verdict_is_the_unverified_ci_the_factory_posts(monkeypatch, cause, outcome):
+def test_ineffective_verdict_is_the_unverified_ci_the_factory_posts(monkeypatch, cause, refusal):
     from types import SimpleNamespace
 
     import proactive_ci_live as live
@@ -4413,7 +4417,7 @@ def test_ineffective_verdict_is_the_unverified_ci_the_factory_posts(monkeypatch,
     monkeypatch.setattr(live.fe, "_wait", lambda _what, _seconds, read, _step: read())
 
     admission = {"admission": {"work_item_id": "item"}}
-    if outcome == "withheld":
+    if refusal is None:
         verdict = live._scheduled_verdict(candidate, target, admission, unverified_reason=reason)
         assert verdict == {
             "repair_head_sha": head,
@@ -4423,7 +4427,7 @@ def test_ineffective_verdict_is_the_unverified_ci_the_factory_posts(monkeypatch,
             "reason": reason,
         }
     else:
-        with pytest.raises(Unverified):
+        with pytest.raises(Unverified, match=refusal):
             live._scheduled_verdict(candidate, target, admission, unverified_reason=reason)
 
 

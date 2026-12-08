@@ -55,6 +55,7 @@ SERVICE_INSTALL = "service"
 # reach that terminal inside the harness's verdict wait.
 INEFFECTIVE_REASON = "published_required_job_unverified"
 INEFFECTIVE_CI_WAIT_SECONDS = 300
+DEFAULT_VERDICT_TIMEOUT_SECONDS = 1800
 _ISSUE_PAGES = 10
 
 
@@ -1681,7 +1682,7 @@ def _scheduled_verdict(
     *,
     continued: bool = False,
     unverified_reason: str | None = None,
-    timeout: int = 1800,
+    timeout: int = DEFAULT_VERDICT_TIMEOUT_SECONDS,
 ) -> dict[str, Any]:
     item_id = admission["admission"]["work_item_id"]
     repo = f"/repos/{target.repository}"
@@ -2123,7 +2124,10 @@ def _raised_level_repair(
         finally:
             _workers(candidate, 0)
     verdict = _scheduled_verdict(
-        candidate, fixture, admitted, timeout=config.get("verdict_timeout_seconds", 1800)
+        candidate,
+        fixture,
+        admitted,
+        timeout=config.get("verdict_timeout_seconds", DEFAULT_VERDICT_TIMEOUT_SECONDS),
     )
     if _policy_readback(candidate) != policy:
         raise Unverified("scheduled_raised_level_policy_changed")
@@ -2213,7 +2217,7 @@ def live_scheduled_repair(
     from proactive_ci_legs import leg_2_report, leg_2_trigger_fields
 
     _fixture_owned(config)
-    verdict_timeout = config.get("verdict_timeout_seconds", 1800)
+    verdict_timeout = config.get("verdict_timeout_seconds", DEFAULT_VERDICT_TIMEOUT_SECONDS)
     if type(verdict_timeout) is not int or verdict_timeout <= 0:
         raise Unverified("scheduled_repair_verdict_timeout_invalid")
     seed = config["scheduled_repair"].get("seed", "service")
