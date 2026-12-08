@@ -263,11 +263,12 @@ def _check_exclusivity(candidate: Candidate, config: dict[str, Any], token: str)
 
 def _slack(candidate: Candidate, fixture: FixtureTarget, config: dict[str, Any]) -> None:
     actors = LiveActors(candidate, fixture, config)
-    slack = config["slack"]
+    expected_app_id = config["campaign_preflight"].get("slack_app_id")
     app = actors.slack("app", "auth.test")
     if (
-        app.get("team_id") != slack["team_id"]
-        or app.get("user_id") != config["campaign_preflight"]["slack_app_user_id"]
+        not isinstance(expected_app_id, str)
+        or not expected_app_id
+        or app.get("app_id") != expected_app_id
     ):
         raise Unverified("campaign_slack_app_identity_unverified")
     info = actors.slack("bot", "conversations.info", channel=actors.channel).get("channel") or {}
