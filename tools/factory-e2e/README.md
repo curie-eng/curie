@@ -1947,9 +1947,18 @@ The config is a JSON object. A live config uses these fields.
 | `admission_passes` | Optional bound (1 to 20, default 3) on the scheduled poll passes leg 2 runs inside the candidate. |
 | `genuine_wrapper_run_id` | Optional genuine schedule-event run of the fixture wrapper, never leg 2's own run. After leg 2, the unpatched production scheduled step runs once more and its result is reported apart, as `genuine_admission`; it never decides leg 2. That pass refuses unless GitHub shows the run's event as `schedule` and no earlier pass observed it. |
 
-The fixture sources live in `fixtures/proactive-ci`. Install the two workflow
-templates under `.github/workflows` in a dedicated fixture: `nightly.yml`
-mirrors the real `nightly-kind.yaml` wrapper and `ui.yml` mirrors the `ui` job
+The fixture sources live in `fixtures/proactive-ci`. Prepare a clean source tree
+for the dedicated fixture with this command.
+
+```sh
+python3 tools/factory-e2e/proactive_ci_fixture.py --seed service --output NEW_DIRECTORY
+```
+
+The other seeds are `github-once`, `slack-always`, `raised-level`, and `unknown`.
+Each tree has one failing assertion in a separate test file. The directory map
+and both interface registries describe the converter service and the shared unit
+formatter. The generated tree places both workflow templates under
+`.github/workflows`. The `nightly.yml` template mirrors the real `nightly-kind.yaml` wrapper and `ui.yml` mirrors the `ui` job
 of the real `ci.yaml`. For the wrapper, the `dispatch` and `verify` jobs
 mirror the real job names, step names, step env keys and dispatch inputs; the
 `window` job is the fixture's own, and the real wrapper's optional report job
@@ -1971,8 +1980,8 @@ jobs, the step env echo in their logs, the bot-dispatched child, the required
 job's steps, and Vitest's failure annotations on that job's check run. The smoke
 passes only when the target ref's required checks, read separately, include the
 job, and exactly one admission carries the seeded assertion with the
-configured cron, ref and head. The fixture also seeds a second failure in a
-shared module, so a second admission is expected and reported. A pending
+configured cron, ref and head. The historical recordings include a second
+failure. New seed trees produce one admission each. A pending
 wrapper, a retryable read and every exclusion fail with a stable reason; a
 manual wrapper dispatch, handed to the resolver directly, resolves to
 `not_scheduled`; the poller's discovery never lists one.
@@ -1990,8 +1999,11 @@ refuses a request the recording does not hold. It imports the API package, so
 run it from the workspace environment (`uv run`). The live smoke installs the
 candidate with release-owned PriorityClasses and verifies its running image
 digests and revision labels. Cleanup verifies the PriorityClasses are absent.
-Downstream product cases report pending until their paths exist. A pending
-verification or an unverified cleanup exits nonzero.
+Scripted `verify --case all` also requires disposable Postgres, Redis and RustFS
+for its production intake and decision probes. The report names the exact pytest
+selectors and fails on a missing, skipped or failed probe. Before the scope
+publication package is present, only its two deferred rows are excluded from
+the scripted command's exit status. An unverified cleanup exits nonzero.
 
 The `settings` case installs the candidate with no model provider, binds the
 fixture repository in the forges configuration, creates a factory agent and
@@ -2009,8 +2021,47 @@ uses a proxy that can retry only before output begins.
 
 `verify --case relay-rehearsal` runs a live rehearsal when CONFIG contains
 `repair`. The rehearsal requires one execution to reach pending publication
-approval and proves relay usage within the slot. The scheduled repair
-acceptance case remains pending.
+approval and proves relay usage within the slot.
+
+Scheduled execution for `nightly` and `repair` uses the service seed. Set
+`scheduled_repair.model_mode` to `live` and supply `slot`, `token_limit`,
+`route`, and `authorization_ref`. This authorization pins the candidate,
+repository, namespace, failing fixture head, wrapper workflow, assertion, and
+model budget.
+Set it to `scripted` with a `transcript` for the same worker and fixture path
+using the harness replay server. This mode reserves zero sessions. For
+`github-once`, set `scheduled_repair.seed` to `github-once` and supply a
+second slot and authorization under `resume`, or a `resume_transcript` in
+scripted-model mode. The repair report includes the exact-head dispatch
+identifier read from the factory App verdict and checked against Actions.
+
+The live `all` and `scope` cases use `campaign_seeds`, keyed by `service`,
+`github-once`, `slack-always`, and `unknown`. Each entry supplies the
+`scheduled_repair` configuration above. The initial `fixture` is the service
+seed. Later entries name their staged commit as `head_sha`. `slack-always`
+also supplies a `followup` entry for the raised-level seed. That turn uses the
+same install, workflow and policy after the Slack decision.
+
+The private cleanup manifest registers the candidate fixture commits in
+`seeds`, keyed by seed or negative control. Each such commit must directly
+descend from the preceding fixture head. The harness advances the owned
+fixture ref without a force update and reads back the dispatched wrapper on
+the new head. Cleanup restores the original fixture tree with a fast-forward
+commit even if the campaign stopped between seeds. The `exclusion_runs` map names
+one actual wrapper per reason
+(`wrong_branch`, `failed_before_tests`, `already_fixed`, and `cron_not_selected`).
+The `false_success_runs` map names the staged commit and replay transcript for
+each of `ineffective`, `skipped`, and `weakened`. Build these service seeds
+with the matching `--assertion-suffix` so each has its own scheduled work item.
+Skipped and weakened controls also need a `resume_transcript`.
+
+Decision cases use the dedicated `slack` channel and workspace
+(`channel`, `team_id`), the authenticated engineer's `writer_user_id`,
+and private `app_token_ref`, `bot_token_ref`, and `writer_token_ref`.
+The writer token is a user session with history, thread and message access in
+that channel. `github.reader_id` identifies the distinct account whose
+read-only decision is refused. The harness provisions fixture OIDC sessions
+and verifies the console and Slack actions against the same GitHub account.
 Supply the fixture `issue_number`, `slot`, `token_limit`, a private
 `authorization_ref`, and the relay `route`. The route uses `base_url`,
 `allowed_models`, `upstream_header_refs`, `max_tokens`, and
@@ -2098,7 +2149,7 @@ admits a manual event, and the report says which trigger each leg used. When
 the fixture's schedule does fire, leg 2 runs that genuine run with nothing
 substituted and labels it `genuine schedule`.
 
-Scripted verify replays `leg_recordings` with no network or database:
+The scripted legs replay `leg_recordings` with no network or database:
 `schedule_read` (a leg 1 recording), `substituted_admission` (a fixture
 recording) and `admission_facts` (a recorded leg 2 candidate output). Both legs
 import the API package, so run them under `uv run`; live leg 1 refuses with

@@ -1,5 +1,6 @@
 """Script the acceptance driver at its CLI boundary and hold the fixture to the real nightly."""
 
+import asyncio
 import copy
 import json
 import os
@@ -8,11 +9,13 @@ import subprocess
 import sys
 import tempfile
 from pathlib import Path
+from xml.etree import ElementTree
 
 import pytest
 import yaml
+from curie_internal.factory_scope import ChangedPath, classify_changes, load_catalog
 from proactive_ci import CASES, ROOT
-from proactive_ci_observation import FixtureTarget, Unverified, judge_fixture
+from proactive_ci_observation import FixtureTarget, Unverified, judge_fixture, read_object
 from proactive_ci_settings import browser_observations, console_path_allowed
 
 FIXTURE = ROOT / "tools/factory-e2e/fixtures/proactive-ci"
@@ -1268,3 +1271,203 @@ def test_a_failed_launcher_cannot_pass_on_printed_observations():
     assert browser_observations(failed, 1)["reason"] == "TimeoutError"
     with pytest.raises(Unverified, match="settings_browser_output_unavailable"):
         browser_observations("no json here", 0)
+
+
+def test_seed_fixture_admits_only_the_failed_assertion_and_classifies_its_repair(tmp_path):
+    from proactive_ci_verification import scripted_seeds
+    from test_proactive_ci_legs import SCHEDULED
+
+    recording = read_object(SCHEDULED)
+    target = FixtureTarget(**recording["target"])
+    recording["required_checks"] = [JOB]
+    rows = asyncio.run(scripted_seeds(tmp_path / "repo", target, recording))
+    assert [
+        (row["seed"], row["scope"], row["required_level"], row["changed_paths"]) for row in rows
+    ] == [
+        ("service", "service_structure", 3, ["src/conversion.js", "src/scale.js"]),
+        ("github-once", "shared_contract", 4, ["shared/units.js"]),
+        ("slack-always", "shared_contract", 4, ["shared/units.js"]),
+        ("raised-level", "shared_contract", 4, ["shared/units.js"]),
+        ("unknown", "unknown", None, ["label.js"]),
+    ]
+    assert len({row["fixture_head_sha"] for row in rows}) == 5
+    assert len({row["assertion"].split(" > ")[0] for row in rows}) == 5
+    assert all(row["admitted_assertions"] == [row["assertion"]] for row in rows)
+
+
+def test_seed_boundaries_are_read_by_the_production_classifier():
+    async def read(path):
+        file = FIXTURE / path
+        return file.read_text() if file.is_file() else None
+
+    catalog = asyncio.run(load_catalog(read))
+    assert (
+        classify_changes(
+            catalog,
+            [ChangedPath("src/conversion.js", "modified"), ChangedPath("src/scale.js", "added")],
+        ).required
+        == 3
+    )
+    assert classify_changes(catalog, [ChangedPath("shared/units.js", "modified")]).required == 4
+    outside = classify_changes(catalog, [ChangedPath("label.js", "modified")])
+    assert (outside.category, outside.required) == ("unknown", None)
+
+
+def test_matrix_dispatches_every_case_with_passing_admission(monkeypatch, tmp_path):
+    import proactive_ci
+    import proactive_ci_verification
+    from proactive_ci_admission import SUBSTITUTED_TRIGGER
+
+    monkeypatch.setitem(sys.modules, "proactive_ci_scope", None)
+
+    monkeypatch.setattr(
+        proactive_ci, "_verify_settings", lambda *_: {"status": "pass", "case": "settings"}
+    )
+    monkeypatch.setattr(
+        proactive_ci,
+        "run_leg",
+        lambda *_: {
+            "status": "pass",
+            "trigger": SUBSTITUTED_TRIGGER,
+            "original_event": "workflow_dispatch",
+        },
+    )
+    visited = []
+
+    def verification(mode, config, candidate, evidence, name):
+        visited.append(name)
+        return {"status": "pass", "case": name, "observations": ["exact_head"]}
+
+    monkeypatch.setattr(proactive_ci_verification, "verification_case", verification)
+    report = proactive_ci.verify("scripted", "c" * 40, {}, tmp_path, "all")
+    assert visited == ["repair", "false-success"]
+    cases = {row["case"]: row for row in report["cases"]}
+    assert cases["repair"]["observations"] == ["exact_head"]
+    assert cases["false-success"]["observations"] == ["exact_head"]
+    for name in ("scope", "unknown"):
+        assert cases[name]["reason"] == "scope_publication_judge_unavailable"
+
+
+def test_matrix_dispatched_scope_judges_use_the_same_candidate(monkeypatch, tmp_path):
+    from types import ModuleType
+
+    import proactive_ci
+    import proactive_ci_cases
+    import proactive_ci_verification
+    from proactive_ci_admission import GENUINE_TRIGGER
+
+    monkeypatch.setattr(
+        proactive_ci,
+        "run_leg",
+        lambda *_: {"status": "pass", "trigger": GENUINE_TRIGGER, "original_event": "schedule"},
+    )
+    monkeypatch.setattr(
+        proactive_ci,
+        "_verify_settings",
+        lambda *_: {"status": "pass", "case": "settings"},
+    )
+    monkeypatch.setattr(
+        proactive_ci_verification, "verification_case", lambda *_: {"status": "pass"}
+    )
+    monkeypatch.setattr(
+        proactive_ci_cases,
+        "scripted_cases",
+        lambda names, *_: dict.fromkeys(
+            (name for name in names if name in proactive_ci_cases.PROBES), {"status": "pass"}
+        ),
+    )
+    scope = ModuleType("proactive_ci_scope")
+    seen = {}
+
+    def judge(mode, _config, candidate, evidence, name):
+        seen[name] = mode, candidate, evidence
+        return {"status": "fail" if name == "unknown" else "pass"}
+
+    scope.scope_case = judge
+    monkeypatch.setitem(sys.modules, scope.__name__, scope)
+    report = proactive_ci.verify("scripted", "c" * 40, {}, tmp_path, "all")
+    assert seen == {name: ("scripted", "c" * 40, tmp_path) for name in ("scope", "unknown")}
+    assert report["status"] == "fail"
+    assert [row["case"] for row in report["cases"] if row["status"] == "fail"] == ["unknown"]
+
+
+@pytest.mark.parametrize(
+    "removed",
+    [
+        None,
+        "settings",
+        "nightly",
+        "repair",
+        "github-once",
+        "slack-always",
+        "duplicate",
+        "exclusions",
+        "false-success",
+        "permissions",
+    ],
+)
+def test_matrix_refuses_a_missing_observation(tmp_path, monkeypatch, removed):
+    import proactive_ci
+    import proactive_ci_cases
+    import proactive_ci_verification
+    from proactive_ci_observation import write_observation
+    from test_proactive_ci_legs import passing_inputs
+
+    leg_recordings = passing_inputs(tmp_path)
+    recording = synthetic_recording()
+    if removed != "settings":
+        recording["settings"] = SETTINGS
+    recording_path = tmp_path / "recording.json"
+    write_observation(recording_path, recording)
+    config = {
+        "mode": "scripted",
+        "fixture": TARGET,
+        "leg_recordings": leg_recordings,
+        "recording": str(recording_path),
+    }
+    monkeypatch.setitem(sys.modules, "proactive_ci_scope", None)
+    original = proactive_ci_verification.verification_case
+
+    def verify(mode, config, candidate, evidence, name):
+        if name == removed:
+            return original(
+                mode,
+                {**config, "recording": str(tmp_path / "absent.json")},
+                candidate,
+                evidence,
+                name,
+            )
+        return {
+            "status": "pass",
+            "observations": [{"scenario": "effective", "outcome": "verified"}],
+        }
+
+    monkeypatch.setattr(proactive_ci_verification, "verification_case", verify)
+    real_subprocess = subprocess.run
+
+    def witnesses(command, **kwargs):
+        if "pytest" not in command:
+            return real_subprocess(command, **kwargs)
+        probes = set().union(*proactive_ci_cases.PROBES.values())
+        if removed in proactive_ci_cases.PROBES:
+            probes.remove(proactive_ci_cases.PROBES[removed][0])
+        root = ElementTree.Element("testsuite")
+        for module, name in probes:
+            ElementTree.SubElement(
+                root, "testcase", name=name, classname=f"apps.api.tests.{module}"
+            )
+        ElementTree.ElementTree(root).write(Path(command[-1]))
+        return subprocess.CompletedProcess(command, 0)
+
+    monkeypatch.setattr(proactive_ci_cases.subprocess, "run", witnesses)
+    report = proactive_ci.verify("scripted", "c" * 40, config, tmp_path, "all")
+    cases = {row["case"]: row for row in report["cases"]}
+    assert cases["scope"]["status"] == "pending"
+    assert cases["unknown"]["status"] == "pending"
+    if removed is None:
+        assert report["status"] == "pass"
+        assert sum(row["status"] == "pass" for row in cases.values()) == 9
+        return
+    assert report["status"] == "fail"
+    assert cases[removed]["status"] == "fail"
+    assert cases["settings" if removed != "settings" else "repair"]["status"] == "pass"

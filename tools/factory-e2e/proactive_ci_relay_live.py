@@ -49,12 +49,16 @@ sys.exit(0 if any(
 
 
 @dataclass(frozen=True)
-class Rehearsal:
-    """Use a streaming upstream that retries only before any output."""
-
+class SessionRelay:
     route: RelayRoute
     token_limit: int
     slot: int
+
+
+@dataclass(frozen=True)
+class Rehearsal(SessionRelay):
+    """Use a streaming upstream that retries only before any output."""
+
     issue_number: int
 
     @classmethod
@@ -133,7 +137,7 @@ def probe_model(route: RelayRoute, python: Sequence[str] = (sys.executable,)) ->
 @contextmanager
 def running_relay(
     command: list[str],
-    rehearsal: Rehearsal,
+    rehearsal: SessionRelay,
     reservation: Reservation,
     evidence: Path,
     *,
@@ -183,3 +187,60 @@ def running_relay(
                     directory / "termination.json",
                     terminal or {"status": "usage_unverified"},
                 )
+
+
+_SCRIPTED = """
+import json
+import sys
+import tempfile
+from pathlib import Path
+payload = json.loads(sys.stdin.readline())
+env = {"__name__": "proactive_scripted_model"}
+exec(compile(payload["source"], "<scripted model>", "exec"), env)
+with tempfile.TemporaryDirectory() as scratch:
+    path = Path(scratch) / "transcript.json"
+    path.write_text(json.dumps(payload["transcript"]))
+    server = env["ModelScript"](path, host="0.0.0.0", port=payload["port"])
+    server.start()
+    try:
+        print(json.dumps({"port": server.port}), flush=True)
+        if sys.stdin.readline().strip() != "stop":
+            raise RuntimeError("model relay input closed")
+    finally:
+        server.close()
+    print(json.dumps({"served": len(server._used)}), flush=True)
+"""
+
+
+@contextmanager
+def running_scripted_model(
+    command: list[str], source: str, transcript: dict[str, Any], port: int
+) -> Iterator[dict[str, Any]]:
+    """Run the harness's replay server with no provider route in the relay pod."""
+    terminal: dict[str, Any] = {}
+    with subprocess.Popen(
+        [*command, "-c", _SCRIPTED],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+    ) as process:
+        assert process.stdin is not None and process.stdout is not None
+        try:
+            payload = {"source": source, "transcript": transcript, "port": port}
+            process.stdin.write(json.dumps(payload).encode() + b"\n")
+            process.stdin.flush()
+            if not select.select([process.stdout], [], [], 30)[0]:
+                raise Unverified("scripted_model_start_timeout")
+            ready = json.loads(process.stdout.readline())
+            if ready != {"port": port}:
+                raise Unverified("scripted_model_start_unverified")
+            yield terminal
+        finally:
+            try:
+                stdout, _ = process.communicate(input=b"stop\n", timeout=75)
+                if process.returncode == 0:
+                    terminal.update(json.loads(stdout))
+            except (OSError, ValueError, subprocess.SubprocessError):
+                if process.poll() is None:
+                    process.kill()
+                process.communicate()

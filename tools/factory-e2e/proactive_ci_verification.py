@@ -15,11 +15,13 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
 
+from proactive_ci_fixture import SEEDS, TEMPLATE, repair_seed, seed_tree
 from proactive_ci_observation import (
     REPLAY_API,
     FixtureTarget,
     Unverified,
     _Replay,
+    judge_fixture,
     read_object,
     scheduled_source,
 )
@@ -29,7 +31,6 @@ if TYPE_CHECKING:
     from curie_api.factory_autonomy import ScheduledAdmission, ScheduledExclusion
     from curie_api.forges.github.scheduled_runs import GitHubScheduledRuns
 
-_FIXTURE = Path(__file__).resolve().parent / "fixtures" / "proactive-ci"
 _BRANCH = "curie/example"
 _TEST_COMMAND = ("npm", "test")
 _PULL = 91
@@ -77,11 +78,11 @@ def _test(root: Path) -> subprocess.CompletedProcess[str]:
 
 
 def _repair(root: Path, scenario: str) -> None:
-    shared = root / "shared/units.js"
-    shared.write_text(shared.read_text().replace("meter: 'cm'", "meter: 'm'"))
     if scenario in {"effective", "stale-input"}:
+        repair_seed(root, "service")
+    if scenario == "ineffective":
         implementation = root / "src/conversion.js"
-        implementation.write_text(implementation.read_text().replace("/ 10", "/ 100"))
+        implementation.write_text(implementation.read_text().replace("/ 10;", "/ 5;"))
     if scenario in {"skipped", "weakened"}:
         test = root / _TEST
         old, new = (
@@ -190,9 +191,10 @@ class _FixtureCI:
             client, api=REPLAY_API, token="fixture-token", repository=self.repo, pilot=self.pilot
         )
 
-    async def admit(self, fixed: str | None = None) -> ScheduledAdmission | ScheduledExclusion:
+    async def resolve(
+        self, fixed: str | None = None
+    ) -> tuple[ScheduledAdmission, ...] | ScheduledExclusion:
         import httpx
-        from curie_api.factory_autonomy import ScheduledExclusion
 
         def github(request: httpx.Request) -> httpx.Response:
             path = request.url.path.removeprefix(f"/repos/{self.target.repository}")
@@ -209,13 +211,18 @@ class _FixtureCI:
             return self.replay(request)
 
         async with httpx.AsyncClient(transport=httpx.MockTransport(github)) as client:
-            admission = await self.adapter(client)(self.source, self.target.wrapper_run_id)
+            return await self.adapter(client)(self.source, self.target.wrapper_run_id)
+
+    async def admit(self, fixed: str | None = None) -> ScheduledAdmission | ScheduledExclusion:
+        from curie_api.factory_autonomy import ScheduledExclusion
+
+        admission = await self.resolve(fixed)
         if isinstance(admission, ScheduledExclusion):
             return admission
-        for item in admission:
-            if item.failing_test.assertion == self.target.assertion:
-                return item
-        raise Unverified("fixture_assertion_unadmitted")
+        (item,) = admission
+        if item.failing_test.assertion != self.target.assertion:
+            raise Unverified("fixture_assertion_unadmitted")
+        return item
 
     async def verify(
         self,
@@ -311,16 +318,10 @@ class _FixtureCI:
         }
 
 
-async def _scripted(
-    root: Path, case: str, target: FixtureTarget, recording: dict[str, Any]
-) -> list[dict[str, Any]]:
-    from curie_api.factory_autonomy import ScheduledExclusion
-
-    shutil.copytree(_FIXTURE, root)
+def _init_fixture(root: Path) -> str:
+    shutil.copytree(TEMPLATE, root)
     _git(root, "init", "--quiet", "--initial-branch=main")
-    base_sha = _commit(root)
-    recording = json.loads(json.dumps(recording).replace(target.head_sha, base_sha))
-    ci = _FixtureCI(replace(target, head_sha=base_sha), recording)
+    template = _commit(root)
     subprocess.run(
         ["npm", "ci", "--prefer-offline", "--no-audit", "--no-fund"],
         cwd=root,
@@ -329,13 +330,88 @@ async def _scripted(
         timeout=40,
         check=True,
     )
-    # Install once, outside the candidate diff.
     (root / ".git/info/exclude").write_text("node_modules/\n")
+    return template
+
+
+def _seed_ci(
+    root: Path, name: str, target: FixtureTarget, recording: dict[str, Any]
+) -> tuple[_FixtureCI, str]:
+    seed_tree(root, name)
+    head = _git(root, "rev-parse", "HEAD").decode().strip()
+    if _git(root, "status", "--porcelain"):
+        head = _commit(root)
+    fixture = replace(target, head_sha=head, assertion=SEEDS[name].assertion)
     baseline = _test(root)
-    if baseline.returncode != 1 or target.assertion not in dict(
-        _ANNOTATION.findall(baseline.stdout)
-    ):
-        raise Unverified("fixture_baseline_did_not_fail")
+    failures = _ANNOTATION.findall(baseline.stdout)
+    if baseline.returncode != 1 or [title for title, _ in failures] != [fixture.assertion]:
+        raise Unverified(f"fixture_seed_did_not_fail_once_{name}")
+    replay = json.loads(json.dumps(recording).replace(target.head_sha, head))
+    path = fixture.assertion.split(" > ", 1)[0]
+    for response in replay["exchanges"]:
+        url = response["url"]
+        if url.split("?", 1)[0].endswith("/annotations"):
+            response["json"] = [
+                {"annotation_level": "failure", "title": title, "message": error, "path": path}
+                for title, error in failures
+            ]
+    return _FixtureCI(fixture, replay), baseline.stdout
+
+
+async def scripted_seeds(
+    root: Path, target: FixtureTarget, recording: dict[str, Any]
+) -> list[dict[str, Any]]:
+    from curie_internal.factory_scope import ChangedPath, classify_changes, load_catalog
+
+    template = _init_fixture(root)
+    rows = []
+    for name in SEEDS:
+        _git(root, "reset", "--hard", template)
+        ci, _ = _seed_ci(root, name, target, recording)
+        admission = await ci.resolve()
+        observation = judge_fixture(ci.target, recording["required_checks"], admission)
+        if observation["admitted_assertions"] != [ci.target.assertion]:
+            raise Unverified(f"fixture_seed_admission_not_singleton_{name}")
+        base = ci.target.head_sha
+
+        async def read(path: str, commit: str = base) -> str | None:
+            try:
+                return _git(root, "show", f"{commit}:{path}").decode()
+            except subprocess.CalledProcessError:
+                return None
+
+        catalog = await load_catalog(read)
+        repair_seed(root, name)
+        head = _commit(root)
+        result = _test(root)
+        if result.returncode or _ANNOTATION.search(result.stdout):
+            raise Unverified(f"fixture_seed_repair_not_green_{name}")
+        files = _validate_proposal(root, ci.target, head)
+        changed = [
+            ChangedPath(file["filename"], "added" if file["status"] == "added" else "modified")
+            for file in files
+        ]
+        scope = classify_changes(catalog, changed)
+        rows.append(
+            {
+                **observation,
+                "seed": name,
+                "scope": scope.category,
+                "required_level": scope.required,
+                "changed_paths": [file.path for file in changed],
+            }
+        )
+    return rows
+
+
+async def _scripted(
+    root: Path, case: str, target: FixtureTarget, recording: dict[str, Any]
+) -> list[dict[str, Any]]:
+    from curie_api.factory_autonomy import ScheduledExclusion
+
+    _init_fixture(root)
+    ci, baseline = _seed_ci(root, "service", target, recording)
+    base_sha = ci.target.head_sha
     admission = await ci.admit()
     if isinstance(admission, ScheduledExclusion):
         raise Unverified("fixture_assertion_unadmitted")
@@ -374,22 +450,22 @@ async def _scripted(
             admission,
             head,
             tested.stdout,
-            baseline.stdout,
+            baseline,
             files,
             "failure" if tested.returncode else "success",
         )
         if scenario == "effective":
             plain_output = _ANSI_COLOUR.sub("", tested.stdout)
             for control, output, base, foreign in (
-                ("head_line_missing", "", baseline.stdout, False),
+                ("head_line_missing", "", baseline, False),
                 ("base_line_missing", tested.stdout, "", False),
                 (
                     "count_changed",
                     plain_output.replace(f"{_TEST} (2 tests)", f"{_TEST} (3 tests)", 1),
-                    baseline.stdout,
+                    baseline,
                     False,
                 ),
-                ("head_changed", tested.stdout, baseline.stdout, True),
+                ("head_changed", tested.stdout, baseline, True),
             ):
                 rejected = await ci.verify(
                     admission, head, output, base, files, "success", foreign_head=foreign
@@ -448,7 +524,16 @@ def verification_case(
             )
     except Unverified as error:
         return {**row, "status": "fail", "reason": str(error)}
-    except (ScheduledRunPending, ScheduledRunUnavailable, WorkspacePreparationError):
+    except (
+        OSError,
+        KeyError,
+        TypeError,
+        ValueError,
+        subprocess.SubprocessError,
+        ScheduledRunPending,
+        ScheduledRunUnavailable,
+        WorkspacePreparationError,
+    ):
         return {**row, "status": "fail", "reason": "scripted_repair_evidence_unavailable"}
     return {
         **row,
