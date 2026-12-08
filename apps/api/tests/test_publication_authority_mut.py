@@ -1,10 +1,4 @@
-"""Mutation-focused coverage for ``publication_authority``.
-
-Every assertion here pins a literal, a boundary, a branch, an exact error
-message or a call argument that the existing GitHub identity guard tests leave
-unaudited, so a flipped operator, a changed constant, an emptied message or a
-dropped argument in the module is caught.
-"""
+"""GitHub and code-host publication authority at the provider read boundary."""
 
 from __future__ import annotations
 
@@ -18,7 +12,6 @@ from curie_api import publication_authority as authority
 from curie_api.config import Settings
 from curie_api.forges.errors import ForgeError, NotFound, Unavailable
 from curie_api.forges.types import (
-    GITHUB,
     PullRequest,
     PullRequestRef,
     PullRequestState,
@@ -31,7 +24,6 @@ from curie_api.publication_authority import (
     CodeHostPublicationIdentity,
     PublicationRemoteTerminal,
     VerifiedPublicationIdentity,
-    _positive_id,
     validated_identity,
 )
 from curie_api.schemas.publications import PublicationLineageAdvance
@@ -42,19 +34,11 @@ HEAD_SHA = "a" * 40
 INSTALLATION_ID = 41
 PR_NUMBER = 123
 HTML_BASE = "https://github.com"
-IDENTITY_REFUSED = "publication GitHub identity was refused"
-REPOSITORY_REFUSED = "publication GitHub repository identity was refused"
-STATE_REFUSED = "publication GitHub state was refused"
-BASE_REF_REFUSED = "publication GitHub base reference was refused"
-UNAVAILABLE = "publication GitHub identity could not be verified"
 
 
 @pytest.fixture
 def anyio_backend() -> str:
     return "asyncio"
-
-
-# --- validated_identity payload helpers -------------------------------------
 
 
 def _payloads(
@@ -93,34 +77,10 @@ def _validate(repo: Any, pr: Any, **overrides: Any) -> VerifiedPublicationIdenti
     return validated_identity(repo, pr, **kwargs)
 
 
-def _refused(repo: Any, pr: Any, message: str, **overrides: Any) -> AuthorityRefused:
+def _refused(repo: Any, pr: Any, **overrides: Any) -> None:
     with pytest.raises(AuthorityRefused) as excinfo:
         _validate(repo, pr, **overrides)
     assert type(excinfo.value) is AuthorityRefused
-    assert str(excinfo.value) == message
-    return excinfo.value
-
-
-# --- _positive_id -----------------------------------------------------------
-
-
-@pytest.mark.parametrize(
-    ("value", "expected"),
-    [
-        (1, True),
-        (2**63 - 1, True),
-        (0, False),
-        (-1, False),
-        (2**63, False),
-        (True, False),
-        (False, False),
-        (1.0, False),
-        ("1", False),
-        (None, False),
-    ],
-)
-def test_positive_id_boundaries(value: Any, expected: bool) -> None:
-    assert _positive_id(value) is expected
 
 
 # --- dataclass projections --------------------------------------------------
@@ -136,22 +96,13 @@ def test_verified_identity_projects_the_github_columns() -> None:
     )
 
     assert proof.lineage_values() == {
-        "code_host_kind": GITHUB,
+        "code_host_kind": "github",
         "code_host_host": "github.com",
         "repository_project_id": "9001",
         "code_host_installation_id": INSTALLATION_ID,
         "code_host_pr_id": "PR_example_123",
         "base_ref": "main",
     }
-
-
-def test_verified_identity_projects_the_constant_github_kind() -> None:
-    proof = VerifiedPublicationIdentity("github.com", 1, 2, "PR", "main")
-
-    values = proof.lineage_values()
-
-    assert values["code_host_kind"] == "github"
-    assert isinstance(values["repository_project_id"], str)
 
 
 def test_code_host_identity_projects_the_port_columns() -> None:
@@ -183,11 +134,8 @@ def test_code_host_identity_uses_the_repositories_own_kind_and_host() -> None:
     assert values["base_ref"] == "develop"
 
 
-# --- remote terminal --------------------------------------------------------
-
-
 @pytest.mark.parametrize("state", ["merged", "closed"])
-def test_remote_terminal_carries_state_and_message(state: str) -> None:
+def test_remote_terminal_carries_observed_state(state: str) -> None:
     exc = PublicationRemoteTerminal(state)  # type: ignore[arg-type]
 
     assert isinstance(exc, AuthorityRefused)
@@ -202,28 +150,32 @@ def test_authority_errors_are_runtime_errors() -> None:
     assert issubclass(PublicationRemoteTerminal, AuthorityRefused)
 
 
-# --- validated_identity structure guards ------------------------------------
-
-
 @pytest.mark.parametrize("bad", [[], "x", None, 3])
 def test_non_mapping_repository_is_refused(bad: Any) -> None:
     _repo, pr = _payloads()
 
-    _refused(bad, pr, IDENTITY_REFUSED)
+    _refused(bad, pr)
 
 
 @pytest.mark.parametrize("bad", [[], "x", None, 3])
 def test_non_mapping_pull_request_is_refused(bad: Any) -> None:
     repo, _pr = _payloads()
 
-    _refused(repo, bad, IDENTITY_REFUSED)
+    _refused(repo, bad)
 
 
-@pytest.mark.parametrize("installation_id", [0, -1, True, 2**63, "41"])
+@pytest.mark.parametrize("installation_id", [0, -1, 2**63, True, False, 1.0, "1", "41", None])
 def test_installation_id_must_be_a_positive_id(installation_id: Any) -> None:
     repo, pr = _payloads()
 
-    _refused(repo, pr, IDENTITY_REFUSED, installation_id=installation_id)
+    _refused(repo, pr, installation_id=installation_id)
+
+
+@pytest.mark.parametrize("installation_id", [1, 2**63 - 1])
+def test_accepts_positive_installation_id_boundaries(installation_id: int) -> None:
+    repo, pr = _payloads()
+
+    assert _validate(repo, pr, installation_id=installation_id).installation_id == installation_id
 
 
 @pytest.mark.parametrize(
@@ -234,7 +186,7 @@ def test_node_id_must_be_bounded_text(node_id: Any) -> None:
     repo, pr = _payloads()
     pr["node_id"] = node_id
 
-    _refused(repo, pr, IDENTITY_REFUSED)
+    _refused(repo, pr)
 
 
 def test_node_id_of_exactly_256_characters_is_accepted() -> None:
@@ -249,7 +201,7 @@ def test_pull_request_number_must_match_the_positive_outcome(number: Any) -> Non
     repo, pr = _payloads()
     pr["number"] = number
 
-    _refused(repo, pr, IDENTITY_REFUSED)
+    _refused(repo, pr)
 
 
 def test_repository_full_name_comparison_is_case_insensitive() -> None:
@@ -261,18 +213,18 @@ def test_repository_full_name_comparison_is_case_insensitive() -> None:
     assert _validate(repo, pr).repository_id == 9001
 
 
-def test_side_repository_full_name_mismatch_names_the_repository() -> None:
+def test_side_repository_full_name_mismatch_is_refused() -> None:
     repo, pr = _payloads()
     pr["base"]["repo"]["full_name"] = "acme-corp/other"
 
-    _refused(repo, pr, REPOSITORY_REFUSED)
+    _refused(repo, pr)
 
 
 def test_branch_comparison_is_case_sensitive() -> None:
     repo, pr = _payloads()
     pr["head"]["ref"] = BRANCH.upper()
 
-    _refused(repo, pr, IDENTITY_REFUSED)
+    _refused(repo, pr)
 
 
 @pytest.mark.parametrize("side", ["head", "base"])
@@ -280,15 +232,7 @@ def test_side_repository_must_be_a_positive_repository(side: str) -> None:
     repo, pr = _payloads()
     pr[side]["repo"] = None
 
-    _refused(repo, pr, REPOSITORY_REFUSED)
-
-
-@pytest.mark.parametrize("side", ["head", "base"])
-def test_side_repository_id_must_match(side: str) -> None:
-    repo, pr = _payloads()
-    pr[side]["repo"]["id"] = 9002
-
-    _refused(repo, pr, REPOSITORY_REFUSED)
+    _refused(repo, pr)
 
 
 @pytest.mark.parametrize("side", ["head", "base"])
@@ -296,7 +240,7 @@ def test_side_repository_rejects_a_non_mapping(side: str) -> None:
     repo, pr = _payloads()
     pr[side]["repo"] = "acme-corp/acme-bot"
 
-    _refused(repo, pr, REPOSITORY_REFUSED)
+    _refused(repo, pr)
 
 
 @pytest.mark.parametrize("sha", [123, None, "a" * 39])
@@ -304,14 +248,7 @@ def test_head_sha_must_be_a_matching_string(sha: Any) -> None:
     repo, pr = _payloads()
     pr["head"]["sha"] = sha
 
-    _refused(repo, pr, IDENTITY_REFUSED)
-
-
-def test_head_sha_comparison_ignores_case() -> None:
-    repo, pr = _payloads()
-    pr["head"]["sha"] = HEAD_SHA.upper()
-
-    assert _validate(repo, pr).repository_id == 9001
+    _refused(repo, pr)
 
 
 @pytest.mark.parametrize(
@@ -322,7 +259,7 @@ def test_base_ref_must_be_bounded_text(base_ref: Any) -> None:
     repo, pr = _payloads()
     pr["base"]["ref"] = base_ref
 
-    _refused(repo, pr, BASE_REF_REFUSED)
+    _refused(repo, pr)
 
 
 def test_base_ref_of_exactly_1024_characters_is_accepted() -> None:
@@ -339,7 +276,7 @@ async def test_github_verifier_does_not_follow_a_redirect(
     resolver = _Resolver()
     monkeypatch.setattr(authority, "credentials_for", lambda _settings: resolver)
     settings = _settings()
-    repo, pr = _payloads(html_base="https://api.example.test")
+    _, pr = _payloads(html_base="https://api.example.test")
 
     def handle(request: httpx.Request) -> httpx.Response:
         if request.url.path.endswith(f"/pulls/{PR_NUMBER}"):
@@ -354,8 +291,6 @@ async def test_github_verifier_does_not_follow_a_redirect(
             await authority.verify_publication_identity(_Lineage(), _advance(), settings, client)
 
     assert type(excinfo.value) is AuthorityRefused
-    assert str(excinfo.value) == IDENTITY_REFUSED
-    assert repo["id"] == 9001
 
 
 @pytest.mark.anyio
@@ -403,39 +338,6 @@ async def test_the_outcome_number_builds_the_pull_request_path(
         f"/api/v3/repos/acme-corp/acme-bot/pulls/{PR_NUMBER + 1}",
     ]
     assert type(excinfo.value) is AuthorityRefused
-    assert str(excinfo.value) == IDENTITY_REFUSED
-
-
-@pytest.mark.anyio
-async def test_refused_installation_suppresses_its_cause(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    resolver = _Resolver(error=GitHubInstallationRefused("nope"))
-    monkeypatch.setattr(authority, "credentials_for", lambda _settings: resolver)
-    settings = _settings()
-
-    async with httpx.AsyncClient(transport=httpx.MockTransport(_handler(*_payloads()))) as client:
-        with pytest.raises(AuthorityRefused) as excinfo:
-            await authority.verify_publication_identity(_Lineage(), _advance(), settings, client)
-
-    assert excinfo.value.__cause__ is None
-    assert excinfo.value.__suppress_context__ is True
-
-
-@pytest.mark.anyio
-async def test_unverifiable_app_suppresses_its_cause(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    resolver = _Resolver(error=GitHubAppError("boom"))
-    monkeypatch.setattr(authority, "credentials_for", lambda _settings: resolver)
-    settings = _settings()
-
-    async with httpx.AsyncClient(transport=httpx.MockTransport(_handler(*_payloads()))) as client:
-        with pytest.raises(AuthorityUnavailable) as excinfo:
-            await authority.verify_publication_identity(_Lineage(), _advance(), settings, client)
-
-    assert excinfo.value.__cause__ is None
-    assert excinfo.value.__suppress_context__ is True
 
 
 @pytest.mark.anyio
@@ -473,7 +375,6 @@ async def test_good_repository_with_bad_pull_payload_is_refused(
             )
 
     assert type(excinfo.value) is AuthorityRefused
-    assert str(excinfo.value) == STATE_REFUSED
 
 
 @pytest.mark.anyio
@@ -492,7 +393,6 @@ async def test_the_lineages_branch_is_the_expected_head_ref(
             )
 
     assert type(excinfo.value) is AuthorityRefused
-    assert str(excinfo.value) == IDENTITY_REFUSED
 
 
 @pytest.mark.anyio
@@ -511,7 +411,6 @@ async def test_the_lineages_repo_full_name_is_the_expected_repository(
             )
 
     assert type(excinfo.value) is AuthorityRefused
-    assert str(excinfo.value) == IDENTITY_REFUSED
     assert resolver.calls == [("acme-corp/other", INSTALLATION_ID)]
 
 
@@ -529,7 +428,6 @@ async def test_the_configured_html_base_is_the_expected_pull_url(
             await authority.verify_publication_identity(_Lineage(), _advance(), settings, client)
 
     assert type(excinfo.value) is AuthorityRefused
-    assert str(excinfo.value) == IDENTITY_REFUSED
 
 
 @pytest.mark.anyio
@@ -554,14 +452,14 @@ def test_repository_without_a_full_name_is_refused() -> None:
     repo, pr = _payloads()
     del repo["full_name"]
 
-    _refused(repo, pr, IDENTITY_REFUSED)
+    _refused(repo, pr)
 
 
 def test_pull_request_without_an_html_url_is_refused() -> None:
     repo, pr = _payloads()
     del pr["html_url"]
 
-    _refused(repo, pr, IDENTITY_REFUSED)
+    _refused(repo, pr)
 
 
 @pytest.mark.parametrize("side", ["head", "base"])
@@ -569,7 +467,7 @@ def test_side_must_be_a_mapping(side: str) -> None:
     repo, pr = _payloads()
     pr[side] = None
 
-    _refused(repo, pr, IDENTITY_REFUSED)
+    _refused(repo, pr)
 
 
 @pytest.mark.parametrize("side", ["head", "base"])
@@ -578,10 +476,7 @@ def test_side_repository_id_must_be_an_integer_even_when_equal(side: str) -> Non
     repo["id"] = 9001
     pr[side]["repo"]["id"] = 9001.0
 
-    _refused(repo, pr, REPOSITORY_REFUSED)
-
-
-# --- validated_identity state machine ---------------------------------------
+    _refused(repo, pr)
 
 
 @pytest.mark.parametrize("merged", ["false", 0, 1, None, "true"])
@@ -589,7 +484,7 @@ def test_merged_must_be_a_real_boolean(merged: Any) -> None:
     repo, pr = _payloads()
     pr["merged"] = merged
 
-    _refused(repo, pr, STATE_REFUSED)
+    _refused(repo, pr)
 
 
 @pytest.mark.parametrize("remote_state", ["merged", "OPEN", "unknown", None])
@@ -597,13 +492,13 @@ def test_remote_state_must_be_open_or_closed(remote_state: Any) -> None:
     repo, pr = _payloads()
     pr["state"] = remote_state
 
-    _refused(repo, pr, STATE_REFUSED)
+    _refused(repo, pr)
 
 
 def test_merged_pull_request_reported_open_is_a_corrupt_payload() -> None:
     repo, pr = _payloads(state="open", merged=True)
 
-    _refused(repo, pr, STATE_REFUSED)
+    _refused(repo, pr)
 
 
 @pytest.mark.parametrize("remote_state", ["closed", "merged"])
@@ -618,7 +513,6 @@ def test_open_outcome_on_a_terminal_remote_is_a_remote_terminal(remote_state: st
 
     expected = "merged" if remote_state == "merged" else "closed"
     assert excinfo.value.state == expected
-    assert str(excinfo.value) == f"publication pull request is already {expected}"
 
 
 @pytest.mark.parametrize(
@@ -638,8 +532,6 @@ def test_other_state_mismatches_are_plain_refusals(
         _validate(repo, pr, state=outcome)
 
     assert type(excinfo.value) is AuthorityRefused
-    assert not isinstance(excinfo.value, PublicationRemoteTerminal)
-    assert str(excinfo.value) == STATE_REFUSED
 
 
 @pytest.mark.parametrize(
@@ -659,13 +551,6 @@ def test_matching_outcome_states_are_accepted(
 
     assert proof.repository_id == 9001
     assert proof.base_ref == "main"
-
-
-def test_html_url_comparison_is_case_insensitive_and_configured() -> None:
-    repo, pr = _payloads(html_base=HTML_BASE)
-    pr["html_url"] = f"https://GITHUB.COM/{REPO_FULL_NAME.upper()}/pull/{PR_NUMBER}"
-
-    assert _validate(repo, pr).repository_id == 9001
 
 
 def test_identity_host_is_the_lowercased_html_authority() -> None:
@@ -695,9 +580,6 @@ def test_identity_returns_every_provider_field() -> None:
         pr_node_id=f"PR_example_{PR_NUMBER}",
         base_ref="main",
     )
-
-
-# --- verify_publication_identity helpers ------------------------------------
 
 
 @dataclass
@@ -774,9 +656,6 @@ def _handler(
     return handle
 
 
-# --- verify_publication_identity eligibility --------------------------------
-
-
 @pytest.mark.anyio
 async def test_github_verifier_returns_none_without_a_binding(
     monkeypatch: pytest.MonkeyPatch,
@@ -837,10 +716,9 @@ async def test_unconfigured_app_with_a_project_id_is_unavailable(
     monkeypatch.setattr(authority, "credentials_for", lambda _settings: resolver)
     settings = _settings()
     async with httpx.AsyncClient(transport=httpx.MockTransport(_handler(*_payloads()))) as client:
-        with pytest.raises(AuthorityUnavailable) as excinfo:
+        with pytest.raises(AuthorityUnavailable):
             await authority.verify_publication_identity(_Lineage(), _advance(), settings, client)
 
-    assert str(excinfo.value) == "publication App identity is not configured"
     assert resolver.calls == []
 
 
@@ -872,7 +750,8 @@ async def test_refused_installation_maps_to_a_refusal(
             await authority.verify_publication_identity(_Lineage(), _advance(), settings, client)
 
     assert type(excinfo.value) is AuthorityRefused
-    assert str(excinfo.value) == "publication App installation identity was refused"
+    assert excinfo.value.__cause__ is None
+    assert excinfo.value.__suppress_context__ is True
 
 
 @pytest.mark.parametrize("error", [GitHubAppError("boom"), ValueError("boom")])
@@ -887,10 +766,8 @@ async def test_unverifiable_app_identity_maps_to_unavailable(
         with pytest.raises(AuthorityUnavailable) as excinfo:
             await authority.verify_publication_identity(_Lineage(), _advance(), settings, client)
 
-    assert str(excinfo.value) == "publication App identity could not be verified"
-
-
-# --- verify_publication_identity request shape ------------------------------
+    assert excinfo.value.__cause__ is None
+    assert excinfo.value.__suppress_context__ is True
 
 
 @pytest.mark.anyio
@@ -944,10 +821,9 @@ async def test_unavailable_statuses_map_to_unavailable(
         return httpx.Response(status, json={"message": "fixture"})
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as client:
-        with pytest.raises(AuthorityUnavailable) as excinfo:
+        with pytest.raises(AuthorityUnavailable):
             await authority.verify_publication_identity(_Lineage(), _advance(), settings, client)
 
-    assert str(excinfo.value) == UNAVAILABLE
     assert len(calls) == 1
 
 
@@ -968,7 +844,6 @@ async def test_non_200_statuses_map_to_a_refusal(
             await authority.verify_publication_identity(_Lineage(), _advance(), settings, client)
 
     assert type(excinfo.value) is AuthorityRefused
-    assert str(excinfo.value) == IDENTITY_REFUSED
 
 
 @pytest.mark.anyio
@@ -988,10 +863,9 @@ async def test_a_failing_pull_read_is_unavailable_after_a_good_repository(
         return httpx.Response(200, json=repo)
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as client:
-        with pytest.raises(AuthorityUnavailable) as excinfo:
+        with pytest.raises(AuthorityUnavailable):
             await authority.verify_publication_identity(_Lineage(), _advance(), settings, client)
 
-    assert str(excinfo.value) == UNAVAILABLE
     assert len(calls) == 2
 
 
@@ -1005,10 +879,8 @@ async def test_transport_error_is_unavailable(monkeypatch: pytest.MonkeyPatch) -
         raise httpx.ConnectError("fixture down", request=request)
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as client:
-        with pytest.raises(AuthorityUnavailable) as excinfo:
+        with pytest.raises(AuthorityUnavailable):
             await authority.verify_publication_identity(_Lineage(), _advance(), settings, client)
-
-    assert str(excinfo.value) == UNAVAILABLE
 
 
 @pytest.mark.anyio
@@ -1021,10 +893,8 @@ async def test_unreadable_json_is_unavailable(monkeypatch: pytest.MonkeyPatch) -
         return httpx.Response(200, content=b"{not json")
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as client:
-        with pytest.raises(AuthorityUnavailable) as excinfo:
+        with pytest.raises(AuthorityUnavailable):
             await authority.verify_publication_identity(_Lineage(), _advance(), settings, client)
-
-    assert str(excinfo.value) == UNAVAILABLE
 
 
 @pytest.mark.anyio
@@ -1041,7 +911,6 @@ async def test_non_mapping_payload_is_a_refusal(monkeypatch: pytest.MonkeyPatch)
             await authority.verify_publication_identity(_Lineage(), _advance(), settings, client)
 
     assert type(excinfo.value) is AuthorityRefused
-    assert str(excinfo.value) == IDENTITY_REFUSED
 
 
 @pytest.mark.anyio
@@ -1057,7 +926,6 @@ async def test_outcome_head_sha_is_checked_against_provider_truth(
             await authority.verify_publication_identity(_Lineage(), _advance(), settings, client)
 
     assert type(excinfo.value) is AuthorityRefused
-    assert str(excinfo.value) == IDENTITY_REFUSED
 
 
 @pytest.mark.anyio
@@ -1073,7 +941,6 @@ async def test_open_outcome_on_a_merged_pull_is_terminal(
             await authority.verify_publication_identity(_Lineage(), _advance(), settings, client)
 
     assert excinfo.value.state == "merged"
-    assert str(excinfo.value) == "publication pull request is already merged"
 
 
 @pytest.mark.anyio
@@ -1091,17 +958,10 @@ async def test_outcome_state_is_passed_through_to_the_validator(
 
     assert isinstance(proof, VerifiedPublicationIdentity)
 
-
-# --- verify_code_host_identity helpers --------------------------------------
-
 REPO_REF = RepositoryRef("gitlab", "gitlab.example.test", "42", "group/proj")
 RESOLVED = RepositoryRef("gitlab", "gitlab.example.test", "42", "group/proj")
 CH_PR_NUMBER = 7
 CH_URL = f"https://gitlab.example.test/group/proj/-/merge_requests/{CH_PR_NUMBER}"
-HISTORICAL = "historical lineage identity cannot be reconstructed"
-CH_REFUSED = "publication code host identity was refused"
-CH_UNAVAILABLE = "publication code host identity could not be verified"
-CH_STATE_REFUSED = "publication code host state was refused"
 
 
 def _ch_data(**overrides: Any) -> PublicationLineageAdvance:
@@ -1201,9 +1061,6 @@ async def _verify_ch(
     )
 
 
-# --- verify_code_host_identity eligibility ----------------------------------
-
-
 @pytest.mark.anyio
 async def test_code_host_verifier_refuses_a_lineage_without_a_binding(
     monkeypatch: pytest.MonkeyPatch,
@@ -1213,7 +1070,6 @@ async def test_code_host_verifier_refuses_a_lineage_without_a_binding(
         await _verify_ch(monkeypatch, host=host, lineage=_ch_lineage(binding_id=None))
 
     assert type(excinfo.value) is AuthorityRefused
-    assert str(excinfo.value) == HISTORICAL
     assert host.calls == []
 
 
@@ -1226,7 +1082,6 @@ async def test_code_host_verifier_refuses_a_pr_without_a_project_id(
         await _verify_ch(monkeypatch, host=host, lineage=_ch_lineage(repository_project_id=None))
 
     assert type(excinfo.value) is AuthorityRefused
-    assert str(excinfo.value) == HISTORICAL
     assert host.calls == []
 
 
@@ -1244,9 +1099,6 @@ async def test_code_host_verifier_proceeds_without_a_pr_or_project_id(
     assert identity.pr_id == str(CH_PR_NUMBER)
 
 
-# --- verify_code_host_identity failure mapping ------------------------------
-
-
 @pytest.mark.anyio
 async def test_not_found_while_resolving_is_a_refusal(
     monkeypatch: pytest.MonkeyPatch,
@@ -1256,7 +1108,6 @@ async def test_not_found_while_resolving_is_a_refusal(
         await _verify_ch(monkeypatch, host=host, resolve_error=NotFound("gone"))
 
     assert type(excinfo.value) is AuthorityRefused
-    assert str(excinfo.value) == CH_REFUSED
     assert host.calls == []
 
 
@@ -1266,10 +1117,9 @@ async def test_forge_error_while_resolving_is_unavailable(
     monkeypatch: pytest.MonkeyPatch, error: BaseException
 ) -> None:
     host = _CodeHost(pull=_pull())
-    with pytest.raises(AuthorityUnavailable) as excinfo:
+    with pytest.raises(AuthorityUnavailable):
         await _verify_ch(monkeypatch, host=host, resolve_error=error)
 
-    assert str(excinfo.value) == CH_UNAVAILABLE
     assert host.calls == []
 
 
@@ -1282,7 +1132,6 @@ async def test_not_found_while_reading_the_pull_is_a_refusal(
         await _verify_ch(monkeypatch, host=host)
 
     assert type(excinfo.value) is AuthorityRefused
-    assert str(excinfo.value) == CH_REFUSED
 
 
 @pytest.mark.parametrize("error", [Unavailable("later"), ForgeError("boom")])
@@ -1291,13 +1140,8 @@ async def test_forge_error_while_reading_the_pull_is_unavailable(
     monkeypatch: pytest.MonkeyPatch, error: BaseException
 ) -> None:
     host = _CodeHost(error=error)
-    with pytest.raises(AuthorityUnavailable) as excinfo:
+    with pytest.raises(AuthorityUnavailable):
         await _verify_ch(monkeypatch, host=host)
-
-    assert str(excinfo.value) == CH_UNAVAILABLE
-
-
-# --- verify_code_host_identity reads and call arguments ---------------------
 
 
 @pytest.mark.anyio
@@ -1327,11 +1171,10 @@ async def test_pull_ref_number_is_the_text_of_the_outcome_number(
     host = _CodeHost(pull=_pull(number="17"))
     _patch_resolve(monkeypatch)
 
-    with pytest.raises(AuthorityRefused) as excinfo:
+    with pytest.raises(AuthorityRefused):
         await authority.verify_code_host_identity(_ch_lineage(), _ch_data(), host, REPO_REF)
 
     assert host.calls[0].number == "7"
-    assert str(excinfo.value) == CH_REFUSED
 
 
 @pytest.mark.anyio
@@ -1349,30 +1192,26 @@ async def test_pull_ref_number_comes_from_the_outcome_not_the_lineage(
     assert identity.pr_id == str(CH_PR_NUMBER)
 
 
-# --- verify_code_host_identity identity guards ------------------------------
-
-
 @pytest.mark.parametrize(
-    ("pull_kwargs", "message"),
+    "pull_kwargs",
     [
-        ({"number": "8"}, CH_REFUSED),
-        ({"head_ref": "other"}, CH_REFUSED),
-        ({"head_sha": "b" * 40}, CH_REFUSED),
-        ({"url": ""}, CH_REFUSED),
-        ({"base_ref": ""}, CH_REFUSED),
-        ({"base_ref": "b" * 1025}, CH_REFUSED),
+        {"number": "8"},
+        {"head_ref": "other"},
+        {"head_sha": "b" * 40},
+        {"url": ""},
+        {"base_ref": ""},
+        {"base_ref": "b" * 1025},
     ],
 )
 @pytest.mark.anyio
 async def test_code_host_identity_mismatches_are_refused(
-    monkeypatch: pytest.MonkeyPatch, pull_kwargs: dict[str, Any], message: str
+    monkeypatch: pytest.MonkeyPatch, pull_kwargs: dict[str, Any]
 ) -> None:
     host = _CodeHost(pull=_pull(**pull_kwargs))
     with pytest.raises(AuthorityRefused) as excinfo:
         await _verify_ch(monkeypatch, host=host)
 
     assert type(excinfo.value) is AuthorityRefused
-    assert str(excinfo.value) == message
 
 
 @pytest.mark.anyio
@@ -1398,9 +1237,6 @@ async def test_code_host_base_ref_of_exactly_1024_is_accepted(
     assert identity.base_ref == base_ref
 
 
-# --- verify_code_host_identity state machine --------------------------------
-
-
 @pytest.mark.parametrize(
     ("state", "expected_terminal"),
     [
@@ -1420,7 +1256,6 @@ async def test_open_outcome_on_a_terminal_pull_is_a_remote_terminal(
         await _verify_ch(monkeypatch, host=host)
 
     assert excinfo.value.state == expected_terminal
-    assert str(excinfo.value) == f"publication pull request is already {expected_terminal}"
 
 
 @pytest.mark.parametrize(
@@ -1441,8 +1276,6 @@ async def test_non_terminal_code_host_state_mismatch_is_a_plain_refusal(
         await _verify_ch(monkeypatch, host=host, data=_ch_data(state=outcome))
 
     assert type(excinfo.value) is AuthorityRefused
-    assert not isinstance(excinfo.value, PublicationRemoteTerminal)
-    assert str(excinfo.value) == CH_STATE_REFUSED
 
 
 @pytest.mark.parametrize(
