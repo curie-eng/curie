@@ -2702,9 +2702,10 @@ fn step_error(
             .collect::<Vec<_>>()
             .join(" ")
     };
-    let fix = redact(&fix.map(str::to_string).unwrap_or_else(|| {
-        format!("rerun curie factory quickstart with --debug to inspect {step}; address the reported cause and rerun; completed steps are safe to repeat")
-    }));
+    let fix = redact(
+        &fix.map(str::to_string)
+            .unwrap_or_else(|| default_step_fix(step)),
+    );
     let cause = redact(&source.to_string().replace("Error:", ""));
     let message = format!("{step} failed: {cause}");
     let source = crate::exit::with_json_payload(
@@ -2712,6 +2713,13 @@ fn step_error(
         serde_json::json!({ "error": message, "fix": fix }),
     );
     crate::exit::operator_context(source, message, Some(fix))
+}
+
+fn default_step_fix(step: &str) -> String {
+    if step == "Creating kind cluster" {
+        return "inspect the failed kind node's Docker logs; on Apple Silicon, follow the pinned-image recovery at https://github.com/curie-eng/curie/blob/main/docs/guides/factory-quickstart-reference.md#kind-node-startup-recovery, then rerun quickstart with --context kind-<cluster-name>".into();
+    }
+    format!("rerun curie factory quickstart with --debug to inspect {step}; address the reported cause and rerun; completed steps are safe to repeat")
 }
 
 async fn run_command(

@@ -136,6 +136,10 @@ curie factory quickstart --repo "$CURIE_REPO" \
   --kind-name "$CURIE_KIND_NAME" --model "$CURIE_MODEL"
 ```
 
+If kind cannot start its node on Apple Silicon, follow the
+[node startup recovery](factory-quickstart-reference.md#kind-node-startup-recovery)
+and rerun with the context of the manually created cluster.
+
 Confirm the printed context equals `$CURIE_CONTEXT`. Create and install the
 App using the printed link, then complete setup:
 
