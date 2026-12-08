@@ -1947,9 +1947,18 @@ The config is a JSON object. A live config uses these fields.
 | `admission_passes` | Optional bound (1 to 20, default 3) on the scheduled poll passes leg 2 runs inside the candidate. |
 | `genuine_wrapper_run_id` | Optional genuine schedule-event run of the fixture wrapper, never leg 2's own run. After leg 2, the unpatched production scheduled step runs once more and its result is reported apart, as `genuine_admission`; it never decides leg 2. That pass refuses unless GitHub shows the run's event as `schedule` and no earlier pass observed it. |
 
-The fixture sources live in `fixtures/proactive-ci`. Install the two workflow
-templates under `.github/workflows` in a dedicated fixture: `nightly.yml`
-mirrors the real `nightly-kind.yaml` wrapper and `ui.yml` mirrors the `ui` job
+The fixture sources live in `fixtures/proactive-ci`. Prepare a clean source tree
+for the dedicated fixture with this command.
+
+```sh
+python3 tools/factory-e2e/proactive_ci_fixture.py --seed service --output NEW_DIRECTORY
+```
+
+The other seeds are `github-once`, `slack-always`, `raised-level`, and `unknown`.
+Each tree has one failing assertion in a separate test file. The directory map
+and both interface registries describe the converter service and the shared unit
+formatter. The generated tree places both workflow templates under
+`.github/workflows`. The `nightly.yml` template mirrors the real `nightly-kind.yaml` wrapper and `ui.yml` mirrors the `ui` job
 of the real `ci.yaml`. For the wrapper, the `dispatch` and `verify` jobs
 mirror the real job names, step names, step env keys and dispatch inputs; the
 `window` job is the fixture's own, and the real wrapper's optional report job
@@ -1971,8 +1980,8 @@ jobs, the step env echo in their logs, the bot-dispatched child, the required
 job's steps, and Vitest's failure annotations on that job's check run. The smoke
 passes only when the target ref's required checks, read separately, include the
 job, and exactly one admission carries the seeded assertion with the
-configured cron, ref and head. The fixture also seeds a second failure in a
-shared module, so a second admission is expected and reported. A pending
+configured cron, ref and head. The historical recordings include a second
+failure. New seed trees produce one admission each. A pending
 wrapper, a retryable read and every exclusion fail with a stable reason; a
 manual wrapper dispatch, handed to the resolver directly, resolves to
 `not_scheduled`; the poller's discovery never lists one.
