@@ -135,6 +135,27 @@ def test_dependency_helpers_accept_valid_values_including_whitespace() -> None:
     assert validation._dependency_string(" ") == " "
 
 
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [
+        ("link:../x", True),
+        ("file:../x", True),
+        ("workspace:*", True),
+        ("./x", True),
+        ("../x", True),
+        ("/abs/x", True),
+        (".", True),
+        ("..", True),
+        ("1.0.0", False),
+        ("github:acme/repo", False),
+        ("https://example.test/x", False),
+    ],
+)
+def test_local_dependency_specifier_prefixes(value: str, expected: bool) -> None:
+    validation = _validation()
+    assert validation._local_dependency_specifier(value) is expected
+
+
 # ---------------------------------------------------------------------------
 # Python source resolution
 # ---------------------------------------------------------------------------
@@ -230,6 +251,13 @@ def test_python_manifest_skips_local_url_but_keeps_remote_url() -> None:
     assert names == {"remote"}
 
 
+def test_python_manifest_canonicalizes_names() -> None:
+    validation = _validation()
+    assert validation._python_manifest_names({"project": {"dependencies": ["Acme_Base>=1"]}}) == {
+        "acme-base"
+    }
+
+
 @pytest.mark.parametrize(
     "document",
     [
@@ -281,6 +309,27 @@ def test_python_manifest_uses_canonical_name_validation_for_sources() -> None:
 # ---------------------------------------------------------------------------
 # Cargo names
 # ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("value", "valid"),
+    [
+        ("a", True),
+        ("1a", True),
+        ("A-1_2", True),
+        ("_a", False),
+        ("-a", False),
+        ("a.b", False),
+    ],
+)
+def test_cargo_name_pattern(value: str, valid: bool) -> None:
+    validation = _validation()
+    if valid:
+        assert validation._cargo_name(value) == value
+    else:
+        assert str(_raises_value_error(validation._cargo_name, value)) == (
+            "dependency name is malformed"
+        )
 
 
 def test_cargo_name_rejects_empty_string_as_malformed_string() -> None:
@@ -341,6 +390,22 @@ def test_cargo_manifest_malformed_root_tables(document: dict[str, object]) -> No
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [
+        ("@scope/pkg", "@scope/pkg"),
+        ("@Scope/Pkg", "@scope/pkg"),
+        ("Plain", "plain"),
+        ("1ok", "1ok"),
+        ("_under", "_under"),
+        ("a.b-c_d", "a.b-c_d"),
+    ],
+)
+def test_js_name_normalizes_valid_names(value: str, expected: str) -> None:
+    validation = _validation()
+    assert validation._js_name(value) == expected
+
+
 @pytest.mark.parametrize("value", ["bad name", "@scope", ".lead", "pkg!"])
 def test_js_name_rejects_invalid_names(value: str) -> None:
     validation = _validation()
@@ -350,6 +415,19 @@ def test_js_name_rejects_invalid_names(value: str) -> None:
 def test_js_name_rejects_empty_string_as_malformed_string() -> None:
     validation = _validation()
     assert str(_raises_value_error(validation._js_name, "")) == ("dependency string is malformed")
+
+
+def test_js_manifest_covers_all_sections_and_skips_local() -> None:
+    validation = _validation()
+    names = validation._js_manifest_names(
+        {
+            "dependencies": {"a": "1.0.0", "local-link": "link:../x"},
+            "devDependencies": {"b": "file:../b"},
+            "optionalDependencies": {"c": "workspace:*"},
+            "peerDependencies": {"d": "../d", "e": "1.0.0"},
+        }
+    )
+    assert names == {"a", "e"}
 
 
 @pytest.mark.parametrize(
@@ -375,6 +453,34 @@ def test_js_manifest_malformed_sections(section_value: object, message: str | No
 # ---------------------------------------------------------------------------
 # TOML lockfiles
 # ---------------------------------------------------------------------------
+
+
+def test_toml_lock_python_canonicalizes_and_cargo_stays_exact() -> None:
+    validation = _validation()
+    document = {"package": [{"name": "Acme_Base", "source": {"registry": "r"}}]}
+    assert validation._toml_lock_names(document, python=True) == {"acme-base"}
+    cargo_document = {"package": [{"name": "Acme_Base", "source": "git+https://x"}]}
+    assert validation._toml_lock_names(cargo_document, python=False) == {"Acme_Base"}
+
+
+@pytest.mark.parametrize(
+    ("document", "python", "expected"),
+    [
+        ({"package": [{"name": "a"}]}, True, set()),
+        ({"package": [{"name": "a", "source": {"path": "../a"}}]}, True, set()),
+        ({"package": [{"name": "a", "source": {"virtual": True}}]}, True, set()),
+        ({"package": [{"name": "a", "source": "path+x"}]}, False, {"a"}),
+        ({"package": [{"name": "a", "source": "./x"}]}, False, set()),
+        ({"package": [{"name": "a", "source": "link:x"}]}, False, set()),
+        ({"package": [{"name": "a", "source": "workspace:*"}]}, False, set()),
+        ({"package": [{"name": "a", "source": "git+https://x"}]}, False, {"a"}),
+    ],
+)
+def test_toml_lock_local_and_sourceless_entries(
+    document: dict[str, object], python: bool, expected: set[str]
+) -> None:
+    validation = _validation()
+    assert validation._toml_lock_names(document, python=python) == expected
 
 
 @pytest.mark.parametrize(
@@ -414,6 +520,28 @@ def test_npm_lock_collects_installed_entries_by_suffix() -> None:
         }
     )
     assert names == {"a", "@s/b", "c", "alias", "real.pkg"}
+
+
+@pytest.mark.parametrize(
+    "package",
+    [
+        {"resolved": "link:../x"},
+        {"resolved": "file:../x"},
+        {"resolved": "./x"},
+        {"resolved": "../x"},
+        {"resolved": "/x"},
+        {"resolved": "."},
+        {"link": True, "resolved": "https://r"},
+    ],
+)
+def test_npm_lock_skips_local_and_linked_entries(package: dict[str, object]) -> None:
+    validation = _validation()
+    assert validation._npm_lock_names({"packages": {"node_modules/a": package}}) == set()
+
+
+def test_npm_lock_entry_without_resolved_is_remote() -> None:
+    validation = _validation()
+    assert validation._npm_lock_names({"packages": {"node_modules/a": {}}}) == {"a"}
 
 
 @pytest.mark.parametrize(
@@ -466,6 +594,14 @@ def test_pnpm_lock_package_key_identities(key: str, expected: set[str]) -> None:
     assert validation._pnpm_lock_names({"packages": {key: {}}}) == expected
 
 
+def test_pnpm_lock_lowercases_metadata_names_and_adds_both() -> None:
+    validation = _validation()
+    assert validation._pnpm_lock_names({"packages": {"alias@1.0.0": {"name": "MixedCase"}}}) == {
+        "alias",
+        "mixedcase",
+    }
+
+
 @pytest.mark.parametrize(
     "resolution",
     [
@@ -481,6 +617,21 @@ def test_pnpm_lock_skips_local_resolutions(resolution: dict[str, object]) -> Non
     assert (
         validation._pnpm_lock_names({"packages": {"a@1.0.0": {"resolution": resolution}}}) == set()
     )
+
+
+@pytest.mark.parametrize(
+    "resolution",
+    [
+        {"type": "git"},
+        {"repo": "https://example.test/x"},
+        {"tarball": "https://registry.test/a"},
+    ],
+)
+def test_pnpm_lock_treats_remote_resolutions_as_packages(resolution: dict[str, object]) -> None:
+    validation = _validation()
+    assert validation._pnpm_lock_names({"packages": {"a@1.0.0": {"resolution": resolution}}}) == {
+        "a"
+    }
 
 
 def test_pnpm_lock_git_locator_needs_explicit_name() -> None:
@@ -860,6 +1011,17 @@ def test_missing_retained_base_is_a_fault_not_a_refusal() -> None:
     )
 
 
+def test_repository_match_is_case_insensitive() -> None:
+    validation = _validation()
+    validation.validate_snapshot_against_base(
+        _coordinator_for(_prepared(repo="ACME-CORP/ACME-BOT")),
+        thread_key="t",
+        snapshot=_snapshot((), b""),
+        protected_paths=(),
+        allow_dependency_additions=False,
+    )
+
+
 def test_repository_mismatch_message() -> None:
     validation = _validation()
     with pytest.raises(validation.PublicationValidationRefused) as raised:
@@ -950,6 +1112,19 @@ def test_paths_without_patch_is_refused() -> None:
             allow_dependency_additions=False,
         )
     _assert_refusal(raised, "snapshot changed paths have no patch")
+
+
+def test_empty_snapshot_returns_without_creating_scratch(tmp_path: Path) -> None:
+    validation = _validation()
+    validation.validate_snapshot_against_base(
+        _coordinator_for(_prepared()),
+        thread_key="t",
+        snapshot=_snapshot((), b""),
+        scratch_root=tmp_path,
+        protected_paths=(),
+        allow_dependency_additions=False,
+    )
+    assert not list(tmp_path.glob("publication-validate-*"))
 
 
 def test_invalid_protected_paths_raise_before_scratch(tmp_path: Path) -> None:
@@ -1309,6 +1484,59 @@ def test_validate_wraps_called_process_error(tmp_path: Path, monkeypatch: Any) -
     _assert_refusal(raised, "patch does not apply to sanitized base")
 
 
+def test_validate_reports_missing_git(tmp_path: Path, monkeypatch: Any) -> None:
+    validation = _validation()
+    repo = _prepared_repo(tmp_path)
+    archive = _archive(repo)
+    (repo / "README.md").write_text("changed\n")
+    patch = _unstaged_patch(repo)
+
+    def fake(args: list[str], **kwargs: Any) -> Any:
+        raise FileNotFoundError("git")
+
+    monkeypatch.setattr(validation.subprocess, "run", fake)
+    with pytest.raises(validation.WorkspacePreparationError) as raised:
+        validation.validate_snapshot_against_base(
+            _git_coordinator(archive),
+            thread_key="t",
+            snapshot=_snapshot(("README.md",), patch),
+            scratch_root=tmp_path,
+            protected_paths=(),
+            allow_dependency_additions=False,
+        )
+    assert not isinstance(raised.value, validation.PublicationValidationRefused)
+    assert str(raised.value) == (
+        "workspace publication-validation failed: worker image does not contain git"
+    )
+
+
+def test_validate_reports_git_timeout_with_seconds(tmp_path: Path, monkeypatch: Any) -> None:
+    validation = _validation()
+    repo = _prepared_repo(tmp_path)
+    archive = _archive(repo)
+    (repo / "README.md").write_text("changed\n")
+    patch = _unstaged_patch(repo)
+
+    def fake(args: list[str], **kwargs: Any) -> Any:
+        raise subprocess.TimeoutExpired(args, kwargs.get("timeout"))
+
+    monkeypatch.setattr(validation.subprocess, "run", fake)
+    with pytest.raises(validation.WorkspacePreparationError) as raised:
+        validation.validate_snapshot_against_base(
+            _git_coordinator(archive),
+            thread_key="t",
+            snapshot=_snapshot(("README.md",), patch),
+            scratch_root=tmp_path,
+            protected_paths=(),
+            allow_dependency_additions=False,
+            git_timeout_seconds=7,
+        )
+    assert not isinstance(raised.value, validation.PublicationValidationRefused)
+    assert str(raised.value) == (
+        "workspace publication-validation failed: publication git validation exceeded 7 seconds"
+    )
+
+
 # ---------------------------------------------------------------------------
 # validate_snapshot_against_base: crafted git output
 # ---------------------------------------------------------------------------
@@ -1396,6 +1624,39 @@ def test_validate_rejects_invalid_utf8_in_raw_diff(tmp_path: Path, monkeypatch: 
     )
     with pytest.raises(UnicodeDecodeError):
         _validate_with_patch(tmp_path, validation)
+
+
+def test_validate_passes_the_written_tree_to_diff(tmp_path: Path, monkeypatch: Any) -> None:
+    validation = _validation()
+    repo = _prepared_repo(tmp_path)
+    archive = _archive(repo)
+    (repo / "README.md").write_text("changed\n")
+    patch = _unstaged_patch(repo)
+
+    real = subprocess.run
+    written_tree: list[str] = []
+    diff_targets: list[str] = []
+
+    def fake(args: list[str], **kwargs: Any) -> Any:
+        result = real(args, **kwargs)
+        if args == ["git", "write-tree"]:
+            written_tree.append(result.stdout.decode("ascii").strip())
+        elif "--raw" in args or "--name-only" in args:
+            diff_targets.append(args[-1])
+        return result
+
+    monkeypatch.setattr(validation.subprocess, "run", fake)
+    validation.validate_snapshot_against_base(
+        _git_coordinator(archive),
+        thread_key="t",
+        snapshot=_snapshot(("README.md",), patch),
+        scratch_root=tmp_path,
+        protected_paths=(),
+        allow_dependency_additions=False,
+    )
+    assert len(written_tree) == 1
+    assert written_tree[0]
+    assert diff_targets == [written_tree[0], written_tree[0]]
 
 
 # ---------------------------------------------------------------------------

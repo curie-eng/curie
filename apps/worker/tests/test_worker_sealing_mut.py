@@ -3,8 +3,8 @@
 These complement `test_sealing.py`. Where the existing tests pin the
 cross-language wire property and the rotation overlap, these pin the smaller
 details a mutation tool flips: the literal env var names the chart exports,
-whitespace handling, strict base64 validation, and which exception kinds are
-tolerated inside the key loop.
+whitespace handling, strict base64 validation, the exact error text, which
+exception kinds are tolerated inside the key loop.
 
 Every test here must fail if the corresponding source detail is changed while
 still passing against the module as written.
@@ -19,6 +19,7 @@ from curie_worker.sealing import (
     CURRENT_KEY_ENV,
     PREVIOUS_KEY_ENV,
     SealedSecretError,
+    active_private_keys,
     open_all,
     open_sealed,
 )
@@ -58,6 +59,41 @@ def test_env_var_names_match_what_the_chart_exports() -> None:
 
     assert CURRENT_KEY_ENV == "CURIE_SEALING_PRIVATE_KEY"
     assert PREVIOUS_KEY_ENV == "CURIE_SEALING_PREVIOUS_PRIVATE_KEY"
+
+
+# -- key discovery --------------------------------------------------------------
+
+
+def test_active_keys_with_no_argument_reads_the_process_environment(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv(CURRENT_KEY_ENV, "cur")
+    monkeypatch.setenv(PREVIOUS_KEY_ENV, "prev")
+
+    assert active_private_keys() == ["cur", "prev"]
+
+
+def test_active_keys_does_not_change_case() -> None:
+    assert active_private_keys({CURRENT_KEY_ENV: " AbC "}) == ["AbC"]
+
+
+def test_an_explicit_empty_env_does_not_fall_back_to_the_process_env(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The sentinel is `env is None`, not truthiness: an explicit empty mapping
+    means "this release has no keys", even when the process env has some."""
+
+    monkeypatch.setenv(CURRENT_KEY_ENV, "from-process-env")
+
+    assert active_private_keys({}) == []
+
+
+def test_an_explicit_env_is_used_instead_of_the_process_env(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv(CURRENT_KEY_ENV, "from-process-env")
+
+    assert active_private_keys({CURRENT_KEY_ENV: "explicit"}) == ["explicit"]
 
 
 # -- opening a blob -------------------------------------------------------------
@@ -125,6 +161,45 @@ def test_a_payload_that_is_not_utf8_is_a_sealed_error_not_a_raw_decode_error() -
 
     with pytest.raises(SealedSecretError, match="does not decrypt"):
         open_sealed(blob, [priv])
+
+
+# -- error text ------------------------------------------------------------------
+
+
+def test_the_no_key_error_names_the_env_var_and_the_fix() -> None:
+    _, pub = keypair()
+    blob = seal_to_public(pub, "v")
+
+    with pytest.raises(SealedSecretError) as caught:
+        open_sealed(blob, [])
+
+    message = str(caught.value)
+    assert "no sealing key" in message
+    assert CURRENT_KEY_ENV in message
+    assert "curie cluster up" in message
+    assert "generate one" in message
+
+
+def test_the_no_key_check_runs_before_the_blob_is_decoded() -> None:
+    """A missing key is the operator error worth reporting, even when the blob
+    is also junk."""
+
+    with pytest.raises(SealedSecretError, match="no sealing key"):
+        open_sealed("!!!not base64", [])
+
+
+def test_the_undecryptable_error_explains_rotation_and_the_fix() -> None:
+    _, ours_pub = keypair()
+    theirs_priv, _ = keypair()
+    blob = seal_to_public(ours_pub, "value")
+
+    with pytest.raises(SealedSecretError) as caught:
+        open_sealed(blob, [theirs_priv])
+
+    message = str(caught.value)
+    assert "active sealing" in message
+    assert "different cluster" in message
+    assert "against this cluster's public key" in message
 
 
 # -- all-or-nothing --------------------------------------------------------------

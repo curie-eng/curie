@@ -363,6 +363,15 @@ def test_endpoint_for_refuses_without_an_internal_worker_token() -> None:
     )
 
 
+def test_endpoint_for_validates_the_ref_before_the_credential() -> None:
+    adapter = _adapter(token="")
+    try:
+        with pytest.raises(InvalidReplyTargetError):
+            adapter._endpoint_for(None)
+    finally:
+        asyncio.run(adapter.aclose())
+
+
 # --- _emit over the wire -----------------------------------------------------
 
 
@@ -537,6 +546,23 @@ def test_router_routes_an_unknown_kind_to_the_default() -> None:
     asyncio.run(go())
 
 
+def test_router_reserved_adapter_uses_the_cluster_sink_without_rewriting() -> None:
+    cluster = _BareSink(ReplyAck(ref="relay"))
+    default = _BareSink()
+    router = ReplySinkRouter(adapters={"slack": default}, default=default, cluster_message=cluster)
+    marked = _update("slack", text="curie-turn-failure: runner-timeout\nthe operator record")
+
+    async def go() -> None:
+        ack = await router.emit(marked, route=TargetRoute(adapter=CLUSTER_MESSAGE_ADAPTER))
+        assert ack.ref == "relay"
+        assert default.calls == []
+        # A relay reader is an API key holder and keeps the marked record.
+        assert cluster.calls[0][0] is marked
+        assert cluster.calls[0][0].text.startswith("curie-turn-failure:")
+
+    asyncio.run(go())
+
+
 def test_router_reserved_adapter_without_a_cluster_sink_refuses() -> None:
     default = _BareSink()
     router = ReplySinkRouter(adapters={"slack": default}, default=default)
@@ -645,6 +671,19 @@ def test_router_aclose_skips_a_sink_without_the_verb() -> None:
         await router.aclose()
 
     asyncio.run(go())
+
+
+def test_router_aclose_without_a_cluster_sink_still_closes_the_rest() -> None:
+    github = _ClosableSink()
+    default = _ClosableSink()
+    router = ReplySinkRouter(adapters={"github": github}, default=default)
+
+    async def go() -> None:
+        await router.aclose()
+
+    asyncio.run(go())
+    assert github.closed == 1
+    assert default.closed == 1
 
 
 # --- build_reply_sink --------------------------------------------------------

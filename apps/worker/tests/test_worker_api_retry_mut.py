@@ -234,6 +234,33 @@ def test_timeout_phases_take_the_smaller_of_remaining_and_ceiling(monkeypatch) -
     asyncio.run(go())
 
 
+def test_timeout_none_ceiling_falls_back_to_remaining(monkeypatch) -> None:
+    from curie_worker import api_retry
+    from curie_worker.api_retry import post_with_retry
+
+    async def go() -> None:
+        calls: list[tuple] = []
+
+        class RecordingClient:
+            timeout = httpx.Timeout(None, read=3.0)
+
+            async def post(self, url: str, **kwargs) -> httpx.Response:
+                calls.append((url, kwargs))
+                return httpx.Response(201)
+
+        monkeypatch.setattr(api_retry, "_clock", lambda: 100.0)
+        await post_with_retry(RecordingClient(), "http://api.example/write", budget_s=5)
+        _url, kwargs = calls[0]
+        assert kwargs["timeout"].as_dict() == {
+            "connect": 5.0,
+            "read": 3.0,
+            "write": 5.0,
+            "pool": 5.0,
+        }
+
+    asyncio.run(go())
+
+
 def test_zero_budget_produces_zero_phase_timeouts(monkeypatch) -> None:
     from curie_worker import api_retry
     from curie_worker.api_retry import post_with_retry

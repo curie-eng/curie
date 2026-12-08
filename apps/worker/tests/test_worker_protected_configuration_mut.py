@@ -509,6 +509,16 @@ def test_first_profile_requires_empty_closed_lists(path):
         _refused(_with(path, bad))
 
 
+def test_substrate_kind_and_identity():
+    assert _parse(_with(("launch", "substrate", "kind"), "kubernetes")).as_dict() is not None
+    assert _parse(_with(("launch", "substrate", "kind"), "docker")).as_dict() is not None
+    for bad in ("Docker", "Kubernetes", "podman", "k8s", ""):
+        _refused(_with(("launch", "substrate", "kind"), bad))
+
+    for bad in (AUTHORITY.upper(), AUTHORITY.replace("-", ""), "nope", 1):
+        _refused(_with(("launch", "substrate", "authority_domain_id"), bad))
+
+
 @pytest.mark.parametrize(
     "path",
     [

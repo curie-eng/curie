@@ -20,6 +20,8 @@ import pytest
 from curie_worker import managed_cni_identity as mci
 from curie_worker.managed_cni_cases import ResourceAttributes
 from curie_worker.managed_cni_identity import (
+    FACT_KIND,
+    FACT_VERSION,
     CniIdentity,
     CniIdentityFact,
     ManagedIdentityAPI,
@@ -219,6 +221,44 @@ def run(coro: Any) -> Any:
 # ---------------------------------------------------------------------------
 
 
+def test_module_constants_are_the_exact_clause_contract() -> None:
+    assert mci.VERSION_PATH == "/version"
+    assert mci.KUBE_PROXY == "/apis/apps/v1/namespaces/kube-system/daemonsets/kube-proxy"
+    assert (
+        mci.KUBE_PROXY_PODS
+        == "/api/v1/namespaces/kube-system/pods?labelSelector=k8s-app%3Dkube-proxy"
+    )
+    assert mci.KUBE_PROXY_CONFIG == "/api/v1/namespaces/kube-system/configmaps/kube-proxy"
+    assert (
+        mci.KUBE_PROXY_SETS
+        == "/apis/apps/v1/namespaces/kube-system/daemonsets?labelSelector=k8s-app%3Dkube-proxy"
+    )
+    assert (
+        mci.KUBE_PROXY_STATIC
+        == "/api/v1/namespaces/kube-system/pods?labelSelector=component%3Dkube-proxy"
+    )
+    assert mci._KUBE_PROXY_CHECKED == [
+        "daemonset:kube-system/kube-proxy",
+        "daemonsets:k8s-app=kube-proxy",
+        "pods:component=kube-proxy",
+        "pods:k8s-app=kube-proxy",
+    ]
+    assert mci._BLOCKING == frozenset({"NoSchedule", "NoExecute"})
+    assert mci._TEMPLATE_HASH == "pod-template-hash"
+    assert FACT_KIND == "managed_cni_fact"
+    assert FACT_VERSION == 2
+    assert mci.IDENTITY_MEMBERS == (
+        "cni_plugin_images",
+        "policy_agent_images",
+        "enforcement_mode",
+        "addon_configuration_digest",
+        "dataplane_mode",
+        "control_plane_version",
+        "ip_families",
+        "eligible_nodes",
+    )
+
+
 def test_digest_image_regex_requires_a_digest() -> None:
     assert mci.DIGEST_IMAGE.fullmatch("docker.io/calico/node@sha256:" + DIGEST_A) is not None
     assert mci.DIGEST_IMAGE.fullmatch(TAG_IMAGE) is None
@@ -271,6 +311,34 @@ def test_rolled_out_daemonset_requires_every_count_at_wanted(key: str) -> None:
     value = ds(desired=2)
     value["status"][key] = 1
     refuses(rolled_out, "kube-proxy", value, None)
+
+
+def test_rolled_out_daemonset_returns_the_identity_fields() -> None:
+    value = ds(uid="u", name="kube-proxy", desired=2)
+    assert rolled_out("kube-proxy", value, None) == {
+        "name": "kube-proxy",
+        "uid": "u",
+        "generation": 3,
+        "images": [IMAGE],
+    }
+
+
+def test_rolled_out_daemonset_includes_init_containers() -> None:
+    value = ds(init=[{"name": "install", "image": "x@sha256:" + DIGEST_B}])
+    assert rolled_out("kube-proxy", value, None)["images"] == [
+        "x@sha256:" + DIGEST_B,
+        IMAGE,
+    ]
+
+
+def test_rolled_out_daemonset_nodes_override_the_desired_count() -> None:
+    value = ds(desired=2)
+    assert rolled_out("kube-proxy", value, 2)["name"] == "kube-proxy"
+    # An explicit count still bounds every status count, including desired.
+    value = ds(desired=3)
+    for key in ("numberReady", "updatedNumberScheduled", "numberAvailable"):
+        value["status"][key] = 2
+    refuses(rolled_out, "kube-proxy", value, 2)
 
 
 def test_rolled_out_daemonset_zero_wanted_refuses() -> None:
@@ -428,6 +496,37 @@ def test_running_pods_container_status_rules() -> None:
     refuses(running_pods, listed(base_pod(containers=[numeric])), "DaemonSet", None, None)
 
 
+def test_running_pods_sorts_containers_and_pods() -> None:
+    first = {
+        "name": "z",
+        "ready": True,
+        "restartCount": 2,
+        "state": {"running": {}},
+        "imageID": "docker://z@sha256:" + DIGEST_B,
+    }
+    second = {
+        "name": "a",
+        "ready": True,
+        "restartCount": 0,
+        "state": {"running": {}},
+        "imageID": "docker://a@sha256:" + DIGEST_C,
+    }
+    pods = running_pods(
+        listed(
+            base_pod(name="p2", node="n2", uid="uid-2", containers=[first, second]),
+            base_pod(name="p1", node="n1", uid="uid-1"),
+        ),
+        "DaemonSet",
+        None,
+        None,
+    )
+    assert [item["node"] for item in pods] == ["n1", "n2"]
+    assert pods[1]["containers"] == [
+        ["a", "docker://a@sha256:" + DIGEST_C, 0],
+        ["z", "docker://z@sha256:" + DIGEST_B, 2],
+    ]
+
+
 def test_running_pods_refuses_an_empty_list() -> None:
     refuses(running_pods, listed(), "DaemonSet", None, None)
     refuses(running_pods, None, "DaemonSet", None, None)
@@ -564,6 +663,13 @@ def test_provider_entry_validation() -> None:
     refuses(lambda: minimal_entry(kube_proxy_config="Bad"))
 
 
+def test_provider_entry_kube_proxy_config_override() -> None:
+    entry = minimal_entry(kube_proxy_config="kube-proxy-config", addon_configmaps=())
+    assert entry.configmaps == (("kube-system", "kube-proxy-config"),)
+    assert "/api/v1/namespaces/kube-system/configmaps/kube-proxy-config" in entry.paths()
+    assert "/api/v1/namespaces/kube-system/configmaps/kube-proxy" not in entry.paths()
+
+
 # ---------------------------------------------------------------------------
 # Toleration, Requirement, Placement, eligibility
 # ---------------------------------------------------------------------------
@@ -596,6 +702,29 @@ def test_requirement_semantics() -> None:
     assert not Requirement("pool", "In", ("other",)).matches(labels)
     assert Requirement("pool", "NotIn", ("other",)).matches(labels)
     assert not Requirement("pool", "NotIn", ("protected",)).matches(labels)
+
+
+def test_placement_of_parses_supported_constraints() -> None:
+    placement = Placement.of(
+        {
+            "nodeSelector": {"kubernetes.io/os": "linux"},
+            "affinity": {
+                "nodeAffinity": {
+                    "requiredDuringSchedulingIgnoredDuringExecution": {
+                        "nodeSelectorTerms": [
+                            {"matchExpressions": [{"key": "a", "operator": "In", "values": ["x"]}]},
+                            {"matchExpressions": [{"key": "a", "operator": "Exists"}]},
+                        ]
+                    }
+                }
+            },
+            "tolerations": [{"key": "t", "operator": "Exists", "effect": "NoSchedule"}],
+        }
+    )
+    assert placement.node_selector == {"kubernetes.io/os": "linux"}
+    assert len(placement.terms) == 2
+    assert placement.terms[0] == (Requirement("a", "In", ("x",)),)
+    assert placement.tolerations == (Toleration("t", "Exists", "", "NoSchedule"),)
 
 
 def test_placement_of_defaults_to_no_constraints() -> None:
@@ -653,6 +782,31 @@ def test_placement_admits_the_node_selector_and_terms() -> None:
     assert not placement.admits(base_node(labels={}))
 
 
+def test_placement_terms_are_or_of_and() -> None:
+    placement = Placement(
+        {},
+        (
+            (Requirement("a", "In", ("1",)), Requirement("b", "In", ("2",))),
+            (Requirement("c", "Exists"),),
+        ),
+        (),
+    )
+    assert placement.admits(base_node(labels={"a": "1", "b": "2"}))
+    assert placement.admits(base_node(labels={"c": "y"}))
+    # one requirement in the first term fails and the second term fails too
+    assert not placement.admits(base_node(labels={"a": "1"}))
+
+
+def test_placement_admits_ignores_unschedulable_and_blocking_taints() -> None:
+    placement = Placement({}, (), ())
+    assert not placement.admits(base_node(unschedulable=True))
+    assert not placement.admits(base_node(taints=[{"key": "k", "effect": "NoSchedule"}]))
+    assert not placement.admits(base_node(taints=[{"key": "k", "effect": "NoExecute"}]))
+    assert placement.admits(base_node(taints=[{"key": "k", "effect": "PreferNoSchedule"}]))
+    tolerating = Placement({}, (), (Toleration(key="k", operator="Exists"),))
+    assert tolerating.admits(base_node(taints=[{"key": "k", "effect": "NoSchedule"}]))
+
+
 def test_eligible_nodes_requires_a_placement_and_uses_admits() -> None:
     refuses(eligible_nodes, [base_node()], [])
     placement = Placement.of({"nodeSelector": {"kubernetes.io/os": "linux"}})
@@ -660,6 +814,14 @@ def test_eligible_nodes_requires_a_placement_and_uses_admits() -> None:
         "n1"
     ]
     assert eligible_nodes([base_node(labels={"kubernetes.io/os": "other"})], [placement]) == []
+
+
+def test_eligible_nodes_uses_any_placement() -> None:
+    first = Placement.of({"nodeSelector": {"pool": "a"}})
+    second = Placement.of({"nodeSelector": {"pool": "b"}})
+    nodes = [base_node(labels={"pool": "b"})]
+    assert len(eligible_nodes(nodes, [first, second])) == 1
+    assert eligible_nodes(nodes, [first]) == []
 
 
 # ---------------------------------------------------------------------------
@@ -993,6 +1155,16 @@ def proxy_pod(node: str, owner_uid: str = "ds-uid", name: str = "proxy") -> dict
     return pod
 
 
+def test_kube_proxy_daemonset_mode_unquoted_is_parsed() -> None:
+    reader = proxy_reader(
+        named=ds(desired=2),
+        labelled=[ds(desired=2)],
+        app_pods=[proxy_pod("n1"), proxy_pod("n2")],
+        data={"config.conf": "mode: ipvs\n"},
+    )
+    assert run(mci._kube_proxy_dataplane(reader, minimal_entry(), ["n1", "n2"]))["mode"] == "ipvs"
+
+
 def test_kube_proxy_requires_the_label_lists_to_be_readable() -> None:
     reader = MapReader({mci.KUBE_PROXY: None, mci.KUBE_PROXY_PODS: {"items": []}})
     refuses(run, mci._kube_proxy_dataplane(reader, minimal_entry(), ["n1"]))
@@ -1015,6 +1187,13 @@ def static_pod(node: str, mode: str = "ipvs", name: str = "kube-proxy") -> dict[
         {"name": "kube-proxy", "command": ["kube-proxy", f"--proxy-mode={mode}"]}
     ]
     return pod
+
+
+def test_kube_proxy_static_form_absent_mode_is_empty() -> None:
+    pod = static_pod("n1")
+    pod["spec"]["containers"][0]["command"] = ["kube-proxy"]
+    result = run(mci._kube_proxy_dataplane(proxy_reader(static=[pod]), minimal_entry(), ["n1"]))
+    assert result["mode"] == ""
 
 
 def test_kube_proxy_static_pods_must_own_the_app_pods_and_cover_nodes() -> None:
@@ -1431,6 +1610,42 @@ def test_cni_identity_fact_rejects_a_bad_guard_digest() -> None:
         )
 
 
+def test_cni_identity_fact_success_returns_the_channel_digest() -> None:
+    state = integration_state()
+    campaign = integration_observe(state)
+    harness = FactHarness(state, campaign)
+    assert harness.producer.fact == "cni"
+    assert harness.observe() == cni_digest(campaign.digest)
+    assert harness.least_calls == 1
+    assert harness.producer.refusal is None
+
+
+def test_cni_identity_fact_guard_mismatch_sets_the_reason() -> None:
+    state = integration_state()
+    harness = FactHarness(state, integration_observe(state), guard_digest="e" * 64)
+    with pytest.raises(ProbeKitRefused):
+        harness.observe()
+    assert harness.producer.refusal == "guard_config_changed"
+
+
+def test_cni_identity_fact_propagates_the_least_privilege_reason() -> None:
+    state = integration_state()
+    harness = FactHarness(state, integration_observe(state))
+    harness.least = "measuring_review_allowed"
+    with pytest.raises(ProbeKitRefused):
+        harness.observe()
+    assert harness.producer.refusal == "measuring_review_allowed"
+
+
+def test_cni_identity_fact_unreadable_identity_is_cni_unavailable() -> None:
+    state = integration_state()
+    harness = FactHarness(state, integration_observe(state))
+    state.pop(ADDON_PATH)
+    with pytest.raises(ProbeKitRefused):
+        harness.observe()
+    assert harness.producer.refusal == "cni_unavailable"
+
+
 def test_cni_identity_fact_unexpected_guard_error_is_cni_unavailable() -> None:
     state = integration_state()
     harness = FactHarness(state, integration_observe(state))
@@ -1460,3 +1675,20 @@ def test_cni_identity_fact_a_changed_identity_refuses() -> None:
         harness.observe()
     assert harness.producer.refusal == "eligible_nodes_changed"
     assert harness.least_calls == 0
+
+
+def test_cni_identity_fact_deadline_uses_the_constant_in_seconds(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    state = integration_state()
+    harness = FactHarness(state, integration_observe(state))
+
+    async def slow() -> str | None:
+        await asyncio.Event().wait()
+        return None
+
+    harness.producer._least_privilege = slow  # type: ignore[assignment]
+    monkeypatch.setitem(mci.PRODUCER_CONSTANTS, "per_call_deadline_ms", 1)
+    with pytest.raises(ProbeKitRefused):
+        harness.observe()
+    assert harness.producer.refusal == "deadline_missed"

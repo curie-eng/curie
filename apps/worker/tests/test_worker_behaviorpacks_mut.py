@@ -28,8 +28,10 @@ from curie_worker.behaviorpacks import (
     _deelongate,
     _matches_bare,
     _normalize,
+    _pick,
     coerce_setting,
     ensure_hub_button,
+    match_greeting,
     resolve_settings,
     sample_load,
     sample_tip,
@@ -60,6 +62,11 @@ def _packs(
 # -- _normalize ---------------------------------------------------------------
 
 
+def test_normalize_folds_case_and_strips_accents() -> None:
+    assert _normalize("CAFÉ") == "cafe"
+    assert _normalize("HeLLo") == "hello"
+
+
 def test_normalize_pure_punctuation_is_empty() -> None:
     assert _normalize("!!!") == ""
     assert _normalize("   ") == ""
@@ -81,7 +88,29 @@ def test_deelongate_leaves_single_and_double_alone() -> None:
     assert _deelongate("hi there") == "hi there"
 
 
+# -- _pick --------------------------------------------------------------------
+
+
+def test_pick_empty_sequence_returns_empty_string() -> None:
+    assert _pick((), "seed") == ""
+    assert _pick((), "", salt="w:") == ""
+
+
+def test_pick_empty_seed_returns_first_item_before_hashing() -> None:
+    # Even with a salt that would hash to a later index, an empty seed is the
+    # literal first item.
+    assert _pick(("a", "b", "c"), "") == "a"
+    assert _pick(("a", "b", "c"), "", salt="w:") == "a"
+    assert _pick(("a", "b", "c"), "", salt="t:") == "a"
+
+
 # -- _matches_bare ------------------------------------------------------------
+
+
+def test_matches_bare_empty_text_is_false() -> None:
+    assert _matches_bare(("hi",), "") is False
+    assert _matches_bare(("hi",), "   ") is False
+    assert _matches_bare(("hi",), "!!!") is False
 
 
 def test_matches_bare_skips_empty_phrases() -> None:
@@ -96,6 +125,14 @@ def test_matches_bare_allows_only_filler_after_phrase() -> None:
     assert _matches_bare(("hi",), "hi there team") is True
     assert _matches_bare(("hi",), "hi everyone folks peeps") is True
     assert _matches_bare(("hi",), "hi cow") is False
+
+
+# -- match_greeting / match_help gates ----------------------------------------
+
+
+def test_match_greeting_enabled_but_no_phrases_is_none() -> None:
+    pack = GreetingPack(enabled=True, phrases=(), reply="r")
+    assert match_greeting(_packs(greeting=pack), "hi") is None
 
 
 # -- sample_load / sample_tip -------------------------------------------------
@@ -116,6 +153,12 @@ def test_sample_load_empty_seed_returns_first_line() -> None:
     assert sample_tip(_samplers(), "") == "T0"
 
 
+def test_sample_load_empty_line_text_is_none() -> None:
+    # A configured-but-blank line collapses to None via ``or None``.
+    assert sample_load(_packs(load=LoadPack(enabled=True, lines=("",))), "s") is None
+    assert sample_tip(_packs(tips=TipsPack(enabled=True, tips=("",))), "s") is None
+
+
 def test_samplers_ignore_the_other_pack_when_disabled() -> None:
     only_tips = _packs(tips=TipsPack(enabled=True, tips=_TIPS))
     only_load = _packs(load=LoadPack(enabled=True, lines=_LINES))
@@ -134,11 +177,25 @@ def test_coerce_int_normalizes_to_canonical_decimal() -> None:
     assert coerce_setting(Setting(key="n", kind="int"), "1") == "1"
 
 
+def test_coerce_choice_membership_and_message() -> None:
+    setting = Setting(key="c", kind="choice", choices=("a", "b"))
+    assert coerce_setting(setting, " b ") == "b"
+    with pytest.raises(SettingError) as excinfo:
+        coerce_setting(setting, "z")
+    assert str(excinfo.value) == "choose one of: a, b"
+
+
 def test_coerce_str_trims_and_rejects_blank() -> None:
     assert coerce_setting(Setting(key="s", kind="str"), "  hi  ") == "hi"
     with pytest.raises(SettingError) as excinfo:
         coerce_setting(Setting(key="s", kind="str"), "   ")
     assert str(excinfo.value) == "cannot be empty"
+
+
+def test_coerce_unknown_kind_falls_back_to_str() -> None:
+    assert coerce_setting(Setting(key="x", kind="weird"), " v ") == "v"
+    with pytest.raises(SettingError):
+        coerce_setting(Setting(key="x", kind="weird"), "")
 
 
 def test_coerce_treats_none_raw_as_empty() -> None:
@@ -163,6 +220,12 @@ _RESOLVE = SettingsPack(
         Setting(key="label", kind="str", default="leaks"),
     ),
 )
+
+
+def test_resolve_settings_override_is_coerced_and_not_overwritten() -> None:
+    resolved = resolve_settings(_packs(settings=_RESOLVE), {"page_size": " 9 ", "notify": "ON"})
+    assert resolved["page_size"] == "9"
+    assert resolved["notify"] == "true"
 
 
 def test_resolve_settings_invalid_override_falls_back_to_default() -> None:
@@ -198,6 +261,11 @@ def test_resolve_settings_keeps_an_empty_str_default() -> None:
 def test_resolve_settings_override_wins_over_an_invalid_default() -> None:
     pack = SettingsPack(enabled=True, settings=(Setting(key="n", kind="int", default="abc"),))
     assert resolve_settings(_packs(settings=pack), {"n": "3"}) == {"n": "3"}
+
+
+def test_resolve_settings_disabled_is_empty_regardless_of_overrides() -> None:
+    pack = SettingsPack(enabled=False, settings=_RESOLVE.settings)
+    assert resolve_settings(_packs(settings=pack), {"page_size": "9"}) == {}
 
 
 # -- ensure_hub_button --------------------------------------------------------
@@ -270,6 +338,28 @@ def _warnings(caplog: pytest.LogCaptureFixture) -> list[str]:
     return [r.getMessage() for r in caplog.records if r.name == _LOGGER]
 
 
+def test_from_config_falsy_inputs_are_all_off_without_warning(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    caplog.set_level(logging.WARNING, logger=_LOGGER)
+    for falsy in (None, {}, "", 0, []):
+        assert BehaviorPacks.from_config(falsy) == BehaviorPacks()  # type: ignore[arg-type]
+    assert _warnings(caplog) == []
+
+
+@pytest.mark.parametrize("bad", ["nav", ["nav"], 42, {1, 2}])
+def test_from_config_non_mapping_warns_with_the_type(
+    caplog: pytest.LogCaptureFixture, bad: object
+) -> None:
+    caplog.set_level(logging.WARNING, logger=_LOGGER)
+    assert BehaviorPacks.from_config(bad) == BehaviorPacks()  # type: ignore[arg-type]
+    messages = _warnings(caplog)
+    assert len(messages) == 1
+    assert "is not a mapping" in messages[0]
+    assert type(bad).__name__ in messages[0]
+    assert "defaulting to all-off" in messages[0]
+
+
 def test_from_config_malformed_nested_pack_warns_and_is_total(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
@@ -293,6 +383,13 @@ def test_from_config_normalizes_nested_lists_to_tuples() -> None:
     assert packs.load.lines == ("a", "b")
     assert isinstance(packs.load.lines, tuple)
     assert packs.tips.enabled is False  # unmentioned packs stay off
+
+
+def test_from_config_ignores_unknown_top_level_keys() -> None:
+    packs = BehaviorPacks.from_config(
+        {"bogus": 1, "greeting": {"enabled": True, "phrases": ["hi"], "reply": "yo"}}
+    )
+    assert packs.greeting.reply == "yo"
 
 
 # -- model defaults and frozen config -----------------------------------------
