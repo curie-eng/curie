@@ -1705,7 +1705,9 @@ async def gate(
             if not posted and repair.verified:
                 repair = factory_scheduled_verification.RepairVerdict("repair_pull_changed")
         except ForgeError:
-            if before_deadline:
+            # A recorded refusal is final: an unpostable comment never holds it.
+            refused = repair.reason == factory_scheduled_verification.NIGHTLY_DISPATCH_REFUSED
+            if before_deadline and not refused:
                 next_poll[request.id] = now + timedelta(seconds=CI_POLL_SECONDS)
                 return "waiting"
             if repair.verified:

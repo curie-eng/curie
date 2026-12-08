@@ -1,8 +1,8 @@
 """A refused nightly dispatch ends a scheduled repair; an ambiguous one waits.
 
 Every test drives the real gate pass (``observe`` and ``recorded_dispatch``)
-over the real GitHub adapter, with GitHub faked at the HTTP boundary and an
-in-memory stand-in for the Valkey calls the claim makes.
+over the real GitHub adapter, with GitHub faked at the HTTP boundary and the
+claim kept in a real Valkey.
 """
 
 import asyncio
@@ -13,6 +13,8 @@ from uuid import UUID, uuid4
 
 import httpx
 import pytest
+import redis
+import redis.asyncio as redis_asyncio
 from curie_api import factory_scheduled_verification
 from curie_api.factory_ci import Verdict, terminal_cause
 from curie_api.factory_scheduled_verification import (
@@ -23,44 +25,13 @@ from curie_api.factory_scheduled_verification import (
 from curie_api.forges.github.scheduled_runs import GitHubScheduledRuns
 from curie_api.models import FactoryScheduledItem
 from curie_internal.factory_cause import cause_text
+from curie_test_support.valkey import VALKEY_HOST, VALKEY_PORT, VALKEY_PW, connect_or_skip
 from test_factory_scheduled_verification import BASE, BRANCH, HEAD, PULL, SOURCE
 from test_scheduled_nightly_resolver import API, PILOT, TEST_FILE, TOKEN
 
 PULL_RUN = 5303
 REPOSITORY = SOURCE.workflow.repository
 DISPATCHES = f"/actions/workflows/{SOURCE.child_workflow_id}/dispatches"
-
-
-class MemoryValkey:
-    """Exactly the Valkey calls the dispatch claim makes, kept in memory.
-
-    Values come back as bytes, as the real client returns them. Expiry is not
-    modelled: no test here outlives the claim.
-    """
-
-    def __init__(self) -> None:
-        self.values: dict[str, bytes] = {}
-
-    async def get(self, key: str) -> bytes | None:
-        return self.values.get(key)
-
-    async def set(
-        self,
-        key: str,
-        value: str,
-        *,
-        nx: bool = False,
-        xx: bool = False,
-        ex: int | None = None,
-        keepttl: bool = False,
-    ) -> bool | None:
-        if (nx and key in self.values) or (xx and key not in self.values):
-            return None
-        self.values[key] = value.encode()
-        return True
-
-    async def delete(self, *keys: str) -> int:
-        return sum(self.values.pop(key, None) is not None for key in keys)
 
 
 def _job() -> dict[str, Any]:
@@ -140,6 +111,26 @@ def _item() -> FactoryScheduledItem:
 
 
 @pytest.fixture
+def cache() -> Any:
+    """A sync client on the real Valkey; claims written under a request are removed."""
+
+    client = connect_or_skip()
+    yield client
+    for key in client.scan_iter(match="curie:work-item:nightly-dispatch:*"):
+        if _claim_owner(key) in _used:
+            client.delete(key)
+    client.close()
+
+
+_used: set[str] = set()
+
+
+def _claim_owner(key: object) -> str:
+    text = key.decode() if isinstance(key, bytes) else str(key)
+    return text.split(":")[3]
+
+
+@pytest.fixture
 def gate(monkeypatch: pytest.MonkeyPatch) -> Callable[..., RepairVerdict]:
     """One gate pass per call; each pass builds a fresh GitHub poller."""
 
@@ -158,13 +149,18 @@ def gate(monkeypatch: pytest.MonkeyPatch) -> Callable[..., RepairVerdict]:
     settings = SimpleNamespace(factory_scheduled_pilot=PILOT)
     item = _item()
 
-    def run(
-        github: FakeGitHub, valkey: MemoryValkey, request_id: UUID, *, before_deadline: bool
-    ) -> RepairVerdict:
+    def run(github: FakeGitHub, request_id: UUID, *, before_deadline: bool) -> RepairVerdict:
+        _used.add(str(request_id))
+
         async def go() -> RepairVerdict:
-            async with httpx.AsyncClient(transport=httpx.MockTransport(github)) as client:
+            async with (
+                redis_asyncio.Redis(
+                    host=VALKEY_HOST, port=VALKEY_PORT, password=VALKEY_PW or None
+                ) as valkey,
+                httpx.AsyncClient(transport=httpx.MockTransport(github)) as client,
+            ):
                 return await observe(
-                    valkey,  # type: ignore[arg-type]
+                    valkey,
                     settings,  # type: ignore[arg-type]
                     client,
                     item,
@@ -188,24 +184,25 @@ def _claim_key(request_id: UUID) -> str:
 
 @pytest.mark.parametrize("status", [403, 404, 422])
 def test_refused_dispatch_ends_the_repair_once_without_waiting(
-    gate: Callable[..., RepairVerdict], status: int
+    gate: Callable[..., RepairVerdict], cache: redis.Redis, status: int
 ) -> None:
     github = FakeGitHub(
         lambda: httpx.Response(status, json={"message": "Resource not accessible by integration"})
     )
-    valkey = MemoryValkey()
     request_id = uuid4()
 
-    first = gate(github, valkey, request_id, before_deadline=True)
+    first = gate(github, request_id, before_deadline=True)
     assert first == RepairVerdict(NIGHTLY_DISPATCH_REFUSED)
     assert first.pending is False and not first.verified
     assert "Reason: `nightly_dispatch_refused`." in first.summary(HEAD)
     assert github.posts == 1
-    assert valkey.values[_claim_key(request_id)] == b"refused"
+    assert cache.get(_claim_key(request_id)) == "refused"
+    # The refusal keeps the claim's expiry rather than making it permanent.
+    assert 0 < cache.ttl(_claim_key(request_id)) <= 86_400
 
     # A later pass (settlement retry or another poller) ends the same way and
     # never dispatches again, although it may still dispatch by the clock.
-    second = gate(github, valkey, request_id, before_deadline=True)
+    second = gate(github, request_id, before_deadline=True)
     assert second == RepairVerdict(NIGHTLY_DISPATCH_REFUSED)
     assert github.posts == 1
 
@@ -245,22 +242,24 @@ def _timeout() -> httpx.Response:
     ids=["timeout", "status_500", "status_503", "status_408", "status_429", "status_200_empty"],
 )
 def test_ambiguous_dispatch_waits_for_the_deadline_without_redispatch(
-    gate: Callable[..., RepairVerdict], dispatch: Callable[[], httpx.Response]
+    gate: Callable[..., RepairVerdict],
+    cache: redis.Redis,
+    dispatch: Callable[[], httpx.Response],
 ) -> None:
     github = FakeGitHub(dispatch)
-    valkey = MemoryValkey()
     request_id = uuid4()
 
-    first = gate(github, valkey, request_id, before_deadline=True)
+    first = gate(github, request_id, before_deadline=True)
     assert first == RepairVerdict("nightly_dispatch_unconfirmed", pending=True)
     assert github.posts == 1
-    assert valkey.values[_claim_key(request_id)] == b"dispatching"
+    assert cache.get(_claim_key(request_id)) == "dispatching"
+    assert 0 < cache.ttl(_claim_key(request_id)) <= 86_400
 
-    second = gate(github, valkey, request_id, before_deadline=True)
+    second = gate(github, request_id, before_deadline=True)
     assert second == RepairVerdict("nightly_dispatch_unconfirmed", pending=True)
     assert github.posts == 1
 
-    late = gate(github, valkey, request_id, before_deadline=False)
+    late = gate(github, request_id, before_deadline=False)
     assert late == RepairVerdict("nightly_dispatch_unconfirmed", pending=False)
     assert not late.verified
     assert github.posts == 1

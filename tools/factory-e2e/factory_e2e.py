@@ -469,6 +469,14 @@ class PreflightFailed(Exception):
     """A live step did not produce the expected observation."""
 
 
+class InstallationPermissionMissing(PreflightFailed):
+    """The App installation lacks a permission the run needs; ``missing`` names each."""
+
+    def __init__(self, message: str, missing: Sequence[str]) -> None:
+        super().__init__(message)
+        self.missing = tuple(missing)
+
+
 # --------------------------------------------------------------------------
 # Scenario hooks. Each driver receives the live Preflight after its own
 # assertions pass and runs inside the same teardown. None means "not written
@@ -2513,10 +2521,11 @@ class Preflight:
                 steps.append("set the missing permission to Read")
             if ACTIONS_WRITE_LABEL in missing:
                 steps.append("set Actions to Read and write")
-            raise PreflightFailed(
+            raise InstallationPermissionMissing(
                 f"the GitHub App installation is missing {named}. "
                 f"On the GitHub App, open Permissions and events, {' and '.join(steps)}, "
-                "save, then accept the permission update on the installation."
+                "save, then accept the permission update on the installation.",
+                missing,
             )
         status, body = self.as_actor("GET", f"/repos/{self.config.repo}")
         if status != 200 or not isinstance(body, dict):

@@ -12,6 +12,7 @@ import pytest
 import redis
 from curie_api import factory_scheduled_verification
 from curie_api.config import get_settings
+from curie_api.forges.errors import ForgeError
 from curie_api.forges.github.scheduled_runs import GitHubScheduledRuns
 from curie_test_support.valkey import VALKEY_HOST, VALKEY_PORT, VALKEY_PW
 from forge_fakes.github import REPO, REPO_ID
@@ -287,15 +288,26 @@ def test_recorded_nightly_failure_is_reported_but_kept_out_of_the_pr_gate(
     assert "Other failed jobs: Nightly integration." in receipt
 
 
+@pytest.mark.parametrize("comment_fails", [False, True], ids=["comment_posts", "comment_fails"])
 def test_refused_nightly_dispatch_ends_the_scheduled_repair_on_the_first_pass(
     admitted,
     monkeypatch,
+    comment_fails,
 ) -> None:
     client, github, sink = admitted
     monkeypatch.setenv("FACTORY_SCHEDULED_PILOT", PILOT.model_dump_json())
     get_settings.cache_clear()
-    published = _published(client, github, sink, 9854)
-    _scheduled_origin(published, number=9854)
+    number = 9855 if comment_fails else 9854
+    published = _published(client, github, sink, number)
+    _scheduled_origin(published, number=number)
+    if comment_fails:
+
+        async def unavailable(*_args, **_kwargs):
+            raise ForgeError("verdict comment unavailable")
+
+        # A recorded refusal is final: an unpostable verdict comment must not
+        # keep the request running until the CI deadline.
+        monkeypatch.setattr(factory_scheduled_verification, "post_verdict", unavailable)
     branch = _serve_published_head(sink, published)
     sink.ci_script = [ci_entry(check_run(PILOT.job), check_run("PR lint"))]
     repo = {"id": REPO_ID, "full_name": REPO}
@@ -360,8 +372,9 @@ def test_refused_nightly_dispatch_ends_the_scheduled_repair_on_the_first_pass(
             cache.delete(key)
             asyncio.run(external.aclose())
     assert posts == ["/actions/workflows/12/dispatches"]
-    assert _terminal(9854) == ("failed", "nightly_dispatch_refused")
+    assert _terminal(number) == ("failed", "nightly_dispatch_refused")
     body = _body(sink, published["id"])
     assert "refused the nightly dispatch" in body
     assert "Actions: Read and write" in body
-    assert "Reason: `nightly_dispatch_refused`." in _repair_comment(sink)
+    if not comment_fails:
+        assert "Reason: `nightly_dispatch_refused`." in _repair_comment(sink)
