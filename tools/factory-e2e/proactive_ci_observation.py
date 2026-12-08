@@ -23,6 +23,10 @@ _REPOSITORY = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+")
 _REASON = re.compile(r"[a-z_]{1,40}")
 # The scripted replay serves recorded responses as this API origin.
 REPLAY_API = "https://api.github.com"
+# The live Slack decision answer travels over GitHub: an app-issued user token
+# posts bot-tagged messages, which the dispatcher's loop guard refuses by design.
+SLACK_ANSWER_SUBSTITUTION = "slack answer via github"
+SLACK_ANSWER_PENDING = ("slack_answer_transport",)
 
 
 class Unverified(Exception):

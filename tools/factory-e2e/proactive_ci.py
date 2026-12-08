@@ -410,12 +410,77 @@ def _campaign_preflight(
         return {}
 
     from proactive_ci_preflight import campaign_preflight
-    from proactive_ci_scope import LIVE_SEEDS
+    from proactive_ci_scope import FOLLOWUP, LIVE_SEEDS, read_followup
 
     if any(plan.get("model_mode") != "live" for plan in plans.values()):
         raise Unverified("campaign_preflight_slot_authorizations_mixed_models")
-    pending = tuple(seed for seed in LIVE_SEEDS if reused.get(seed) is None)
+    # A recorded slack-always seed whose raised-level stage is missing keeps
+    # that stage pending, in run order, with a slot of its own.
+    pending = tuple(
+        stage
+        for seed in LIVE_SEEDS
+        for stage in (
+            (seed,)
+            if reused.get(seed) is None
+            else (FOLLOWUP,)
+            if seed == "slack-always"
+            and read_followup(evidence, candidate, config, fixture) is None
+            else ()
+        )
+    )
     return campaign_preflight(config, fixture, candidate, evidence, CASES, pending)
+
+
+def _fixture_at_ref(config: dict[str, Any], fixture: FixtureTarget) -> FixtureTarget:
+    """The fixture target at the head its default branch points at now."""
+    from proactive_ci_live import fixture_head
+
+    try:
+        return replace(fixture, head_sha=fixture_head(config))
+    except (Unverified, KeyError, OSError, TypeError, ValueError, subprocess.SubprocessError):
+        return fixture
+
+
+def _after_followup(fixture: FixtureTarget, follow: dict[str, Any]) -> FixtureTarget:
+    from proactive_ci_fixture import SEEDS
+
+    return replace(
+        fixture,
+        head_sha=follow["fixture_head_sha"],
+        wrapper_run_id=follow["run_ids"][0],
+        assertion=SEEDS["raised-level"].assertion,
+    )
+
+
+def _resume_followup(
+    row: dict[str, Any],
+    fixture: FixtureTarget,
+    config: dict[str, Any],
+    plan: dict[str, Any],
+    candidate: str,
+    evidence: Path,
+) -> tuple[dict[str, Any], FixtureTarget]:
+    """Run only the raised-level stage of a recorded slack-always seed when it is missing."""
+    from proactive_ci_live import live_raised_level
+    from proactive_ci_scope import FOLLOWUP, read_followup, record_seed
+
+    try:
+        recorded = read_followup(evidence, candidate, config, fixture)
+        if recorded is not None:
+            return row, fixture
+        at = _fixture_at_ref(config, fixture)
+        follow = live_raised_level(
+            {**config, "fixture": asdict(at), "scheduled_repair": {**plan, "seed": "slack-always"}},
+            at,
+            candidate,
+            evidence / FOLLOWUP,
+        )
+        record_seed(evidence, FOLLOWUP, candidate, at, follow)
+        return row, _after_followup(at, follow)
+    except Unverified as error:
+        return {"status": "fail", "reason": str(error)}, fixture
+    except (KeyError, OSError, TypeError, ValueError, subprocess.SubprocessError):
+        return {"status": "fail", "reason": "scheduled_raised_level_unavailable"}, fixture
 
 
 def verify_live_campaign(
@@ -432,7 +497,7 @@ def verify_live_campaign(
         live_scheduled_repair,
         staged_fixture,
     )
-    from proactive_ci_scope import LIVE_SEEDS, SCOPE_SEEDS, read_seed, record_seed
+    from proactive_ci_scope import FOLLOWUP, LIVE_SEEDS, SCOPE_SEEDS, read_seed, record_seed
 
     fixture = FixtureTarget(**config["fixture"])
     plans = config["campaign_seeds"]
@@ -497,27 +562,33 @@ def verify_live_campaign(
                     fixture,
                     candidate,
                     evidence / seed,
+                    on_seed=lambda seed_row, seed=seed, at=fixture: record_seed(
+                        evidence, seed, candidate, at, seed_row
+                    ),
                 )
+                follow = row.pop("followup", None)
                 if row["status"] == "pass":
                     record_seed(evidence, seed, candidate, fixture, row)
-                    if seed == "slack-always":
-                        follow = row["followup"]
-                        fixture = replace(
-                            fixture,
-                            head_sha=follow["fixture_head_sha"],
-                            wrapper_run_id=follow["run_ids"][0],
-                            assertion=SEEDS["raised-level"].assertion,
+                    if follow is not None:
+                        record_seed(
+                            evidence, FOLLOWUP, candidate, fixture, {"status": "pass", **follow}
                         )
+                        fixture = _after_followup(fixture, follow)
             except Unverified as error:
                 row = {"status": "fail", "reason": str(error)}
             except (KeyError, OSError, TypeError, ValueError, subprocess.SubprocessError):
                 row = {"status": "fail", "reason": "scheduled_seed_environment_unavailable"}
+        if seed == "slack-always" and row["status"] == "pass" and prior is not None:
+            row, fixture = _resume_followup(
+                row, fixture, config, plans["slack-always"], candidate, evidence
+            )
         for name in seed_rows[seed]:
             rows[name] = {**_step(name, candidate, "scheduled fixture", []), **row}
             if row["status"] == "pass":
                 rows[name].pop("reason", None)
         if row["status"] != "pass":
-            break
+            # A later seed is its own stage; a failed one never skips the rest.
+            fixture = _fixture_at_ref(config, fixture)
 
     rows["scope"] = _scope_judgment("live", config, candidate, evidence, "scope")
     if only_scope:

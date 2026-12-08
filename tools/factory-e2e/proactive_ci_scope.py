@@ -14,7 +14,14 @@ from dataclasses import asdict
 from pathlib import Path
 from typing import Any
 
-from proactive_ci_observation import FixtureTarget, Unverified, read_object, write_observation
+from proactive_ci_observation import (
+    SLACK_ANSWER_PENDING,
+    SLACK_ANSWER_SUBSTITUTION,
+    FixtureTarget,
+    Unverified,
+    read_object,
+    write_observation,
+)
 
 ROOT = Path(__file__).resolve().parents[2]
 SCENARIOS = {
@@ -76,10 +83,12 @@ def _observations(report: Path, case: str) -> list[dict[str, Any]]:
 LIVE_SEEDS = {
     "service": ("service_structure", "factory_app", None),
     "github-once": ("shared_contract", "github_collaborator", "allowed_once"),
-    "slack-always": ("shared_contract", "linked_slack_engineer", "always_allowed"),
+    "slack-always": ("shared_contract", "github_collaborator", "always_allowed"),
     "unknown": ("unknown", "linked_console_engineer", "allowed_once"),
 }
 SCOPE_SEEDS = ("service", "github-once", "slack-always")
+# The raised-level follow-up is recorded as its own stage beside its seed.
+FOLLOWUP = "raised-level"
 
 
 def _fixture_identity(fixture: FixtureTarget) -> dict[str, Any]:
@@ -163,15 +172,35 @@ def read_seed(
         )
     ):
         raise Unverified(f"scheduled_seed_evidence_invalid_{seed}")
-    if seed == "slack-always":
-        follow = result.get("followup")
-        if not isinstance(follow, dict) or not _publication_proved(
-            follow,
-            plan.get("followup", {}).get("head_sha"),
-            "shared_contract",
-            "verified_without_another_decision",
-        ):
-            raise Unverified("scheduled_seed_evidence_invalid_raised_level")
+    if seed == "slack-always" and (
+        result.get("substituted") != SLACK_ANSWER_SUBSTITUTION
+        or result.get("pending_observations") != list(SLACK_ANSWER_PENDING)
+    ):
+        raise Unverified("scheduled_seed_evidence_invalid_slack_substitution")
+    return {key: value for key, value in result.items() if key != "fixture"}
+
+
+def read_followup(
+    evidence: Path, candidate: str, config: dict[str, Any], fixture: FixtureTarget
+) -> dict[str, Any] | None:
+    """The recorded raised-level stage of a slack-always seed, or None before it ran."""
+    try:
+        result = read_object(evidence / FOLLOWUP / "scheduled-repair.json")
+    except FileNotFoundError:
+        return None
+    except (Unverified, OSError, ValueError):
+        raise Unverified("scheduled_followup_evidence_unreadable") from None
+    if result.get("seed") != FOLLOWUP or result.get("fixture") != _fixture_identity(fixture):
+        raise Unverified("scheduled_followup_fixture_mismatch")
+    require_same_candidate(result.get("candidate_sha"), candidate, FOLLOWUP)
+    plan = config.get("campaign_seeds", {}).get("slack-always", config.get("scheduled_repair", {}))
+    if result.get("status") != "pass" or not _publication_proved(
+        result,
+        plan.get("followup", {}).get("head_sha"),
+        "shared_contract",
+        "verified_without_another_decision",
+    ):
+        raise Unverified("scheduled_seed_evidence_invalid_raised_level")
     return {key: value for key, value in result.items() if key != "fixture"}
 
 
@@ -184,12 +213,12 @@ def _live_scope(
         result = read_seed(evidence, seed, candidate, config, fixture)
         if result is None:
             raise Unverified(f"scheduled_seed_evidence_missing_{seed}")
-        follow = result.get("followup")
         observations.append(result)
         if seed == "slack-always":
-            observations.append(
-                {**follow, "seed": "raised-level", "candidate_sha": result["candidate_sha"]}
-            )
+            follow = read_followup(evidence, candidate, config, fixture)
+            if follow is None:
+                raise Unverified("scheduled_seed_evidence_missing_raised_level")
+            observations.append(follow)
     return {
         "status": "pass",
         "scope": "scheduled_fixture_publication_gate",
