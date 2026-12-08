@@ -3125,3 +3125,76 @@ def test_a_passed_chain_replaces_no_fixture_when_teardown_or_a_write_fails(
     assert errors
     assert {letter: path.read_text() for letter, path in run.transcripts.items()} == committed
     assert not list(first.parent.glob("*.tmp"))
+
+
+# kind v0.24.0 writes these status lines to stderr when it has no terminal, as
+# the hosted CI logs of `kind create cluster` show.
+KIND_CREATE_STALLS_PULLING = r"""#!/usr/bin/env python3
+import sys, time
+sys.stderr.write('Creating cluster "c4" ...\n')
+sys.stderr.write(" • Ensuring node image (kindest/node:v1.31.0) \U0001f5bc  ...\n")
+sys.stderr.write("pulling with token ghp_" + "a" * 36 + " from /home/example/private\n")
+sys.stderr.flush()
+time.sleep(60)
+"""
+
+KIND_CREATE_FAILS_CONTROL_PLANE = r"""#!/usr/bin/env python3
+import sys
+sys.stderr.write('Creating cluster "c4" ...\n')
+sys.stderr.write(" • Ensuring node image (kindest/node:v1.31.0) \U0001f5bc  ...\n")
+sys.stderr.write(" ✓ Ensuring node image (kindest/node:v1.31.0) \U0001f5bc\n")
+sys.stderr.write(" • Starting control-plane \U0001f579️  ...\n")
+sys.stderr.write(" ✗ Starting control-plane \U0001f579️\n")
+sys.stderr.write("ERROR: failed to create cluster: command output at /home/example/private\n")
+sys.exit(1)
+"""
+
+
+def _fake_kind(tmp_path: Path, body: str) -> Path:
+    directory = tmp_path / "fake-kind"
+    directory.mkdir()
+    kind = directory / "kind"
+    kind.write_text(body)
+    kind.chmod(0o755)
+    return kind
+
+
+def test_kind_create_timeout_names_the_phase_that_stalled(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A killed kind create leaves its last started phase in the job log."""
+
+    kind = _fake_kind(tmp_path, KIND_CREATE_STALLS_PULLING)
+    run = sk.ScriptedRun(_replay_args(tmp_path))
+
+    with pytest.raises(subprocess.TimeoutExpired):
+        run.command(str(kind), "create", "cluster", timeout=2)
+
+    err = capsys.readouterr().err
+    prefix = f"factory-e2e [{run.run_id}]: kind create progress:"
+    progress = [line for line in err.splitlines() if line.startswith(prefix)]
+    assert progress == [f"{prefix}  • Ensuring node image (kindest/node:v1.31.0) \U0001f5bc  ..."]
+    assert "ghp_" not in err
+    assert "/home/example" not in err
+
+
+def test_kind_create_failure_names_its_phases(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A failed kind create lists every phase it reached, and nothing else."""
+
+    kind = _fake_kind(tmp_path, KIND_CREATE_FAILS_CONTROL_PLANE)
+    run = sk.ScriptedRun(_replay_args(tmp_path))
+
+    with pytest.raises(sk.ScriptedScenarioError):
+        run.command(str(kind), "create", "cluster", timeout=30)
+
+    err = capsys.readouterr().err
+    prefix = f"factory-e2e [{run.run_id}]: kind create progress:"
+    assert [line.removeprefix(prefix) for line in err.splitlines() if line.startswith(prefix)] == [
+        "  • Ensuring node image (kindest/node:v1.31.0) \U0001f5bc  ...",
+        "  ✓ Ensuring node image (kindest/node:v1.31.0) \U0001f5bc",
+        "  • Starting control-plane \U0001f579️  ...",
+        "  ✗ Starting control-plane \U0001f579️",
+    ]
+    assert "/home/example" not in err

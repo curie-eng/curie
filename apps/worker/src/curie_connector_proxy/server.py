@@ -623,8 +623,10 @@ def refusal_body(refusal: str) -> dict[str, object]:
     }
 
 
+_REQUIRE_ATTACHMENT_HEADER = "x-curie-require-attachment"
+
 _PROOF_HEADER_CANONICAL = frozenset(
-    {proof.WORKLOAD_HEADER.lower(), proof.APPROVAL_HEADER.lower()}
+    {proof.WORKLOAD_HEADER.lower(), proof.APPROVAL_HEADER.lower(), _REQUIRE_ATTACHMENT_HEADER}
 )
 
 
@@ -1116,18 +1118,24 @@ def _declared_too_large(request: web.Request, limit: int) -> bool:
     return length is not None and length > limit
 
 
-def _decide_route(request: web.Request) -> caller.Decision:
+def _decide_route(request: web.Request, *, require_attachment: bool) -> caller.Decision:
     config = request.app[_CONFIG]
     tokens = request.headers.getall(caller.HEADER, [])
     if len(tokens) > 1:
         return caller.Decision(agent=None, refusal=caller.INVALID)
-    decide = caller.decide_upload if config.upload_only else caller.decide_route
-    return decide(
-        config.public_keys,
-        tokens[0] if tokens else None,
-        connector=config.connector,
-        admits=config.admits,
-        now=int(request.app[_CLOCK]()),
+    token = tokens[0] if tokens else None
+    now = int(request.app[_CLOCK]())
+    if config.upload_only:
+        return caller.decide_upload(
+            config.public_keys,
+            token,
+            connector=config.connector,
+            admits=config.admits,
+            now=now,
+            require_attachment=require_attachment,
+        )
+    return caller.decide_route(
+        config.public_keys, token, connector=config.connector, admits=config.admits, now=now
     )
 
 
@@ -1169,13 +1177,16 @@ def _identity_headers(
     return headers
 
 
-def _proof_refused(request: web.Request, agent: str | None, code: str, status: int) -> web.Response:
+def _proof_refused(
+    request: web.Request, agent: str | None, code: str, status: int, *, route: str | None = None
+) -> web.Response:
     logger.info(
-        "caller=%s outcome=proof_refused code=%s method=%s path=%r",
+        "caller=%s outcome=proof_refused code=%s method=%s path=%r%s",
         agent or "-",
         code,
         request.method,
         request.path,
+        f" route={route!r}" if route is not None else "",
     )
     return web.json_response(proof_refusal_body(code), status=status)
 
@@ -1206,13 +1217,22 @@ async def _decide_and_forward(
     # other path only a ``cct``, so neither token reaches the other's paths.
     # Another spelling of a route is neither: it is refused outright.
     config = request.app[_CONFIG]
+    attachment_headers = [
+        value
+        for name, value in request.headers.items()
+        if _canonical_header_name(name) == _REQUIRE_ATTACHMENT_HEADER
+    ]
+    require_attachment = bool(attachment_headers)
+    if require_attachment and (
+        attachment_headers != ["1"]
+        or not config.upload_only
+        or config.proof is None
+        or route is None
+        or not request.headers.getall(caller.HEADER, [])
+    ):
+        return _proof_refused(request, None, "binding_mismatch", REFUSAL_STATUS)
     if config.proof is not None and _has_ambiguous_proof_headers(request.headers):
-        logger.info(
-            "caller=- outcome=proof_refused code=malformed method=%s path=%r",
-            request.method,
-            request.path,
-        )
-        return web.json_response(proof_refusal_body("malformed"), status=REFUSAL_STATUS)
+        return _proof_refused(request, None, "malformed", REFUSAL_STATUS)
     if (
         config.peer is not None
         and not request.headers.getall(caller.HEADER, [])
@@ -1227,8 +1247,10 @@ async def _decide_and_forward(
         decision = caller.Decision(agent=None, refusal=caller.INVALID)
     elif route is None and _shadows_route(request):
         decision = caller.Decision(agent=None, refusal=caller.INVALID)
+    elif route is not None:
+        decision = _decide_route(request, require_attachment=require_attachment)
     else:
-        decision = _decide_route(request) if route is not None else _decide(request)
+        decision = _decide(request)
     refusal = decision.refusal
     forwarded = _forwardable(request.headers)
     grant_reason: str | None = None
@@ -1245,14 +1267,9 @@ async def _decide_and_forward(
         # route's limit and hashed before the workload exchange, so the
         # signed body_sha256 covers exactly the bytes forwarded below.
         if not _identity_encoded(request.headers):
-            logger.info(
-                "caller=%s outcome=proof_refused code=malformed method=%s path=%r route=%r",
-                decision.agent or "-",
-                request.method,
-                request.path,
-                route.path,
+            return _proof_refused(
+                request, decision.agent, "malformed", REFUSAL_STATUS, route=route.path
             )
-            return web.json_response(proof_refusal_body("malformed"), status=REFUSAL_STATUS)
         if _declared_too_large(request, route.max_body_bytes):
             return _too_large(request, decision.agent, route)
         spool = _UploadSpool(route.max_body_bytes)
@@ -1317,16 +1334,10 @@ async def _decide_and_forward(
                 caller_token=raw_tokens[0],
                 now=now,
                 body_sha256=spool.sha256 if spool is not None else None,
+                require_attachment=require_attachment,
             )
         except proof.ProofExchangeError as exc:
-            logger.info(
-                "caller=%s outcome=proof_refused code=%s method=%s path=%r",
-                decision.agent or "-",
-                exc.code,
-                request.method,
-                request.path,
-            )
-            return web.json_response(proof_refusal_body(exc.code), status=exc.status)
+            return _proof_refused(request, decision.agent, exc.code, exc.status)
         if pending_grant is not None and pending_grant.tool in config.approval_tools:
             # ADR 0297: the API spends this grant at redemption; the grant
             # store is not touched, so a lost answer can be retried.
@@ -1426,8 +1437,7 @@ async def _peer_decide_and_forward(
 ) -> web.StreamResponse:
     """Admit, refuse or forward one peer call (ADR 0297 hosted peer calls).
 
-    The token is verified before anything else is decided about the call. A
-    peer reaches only ``/mcp`` on the main listener and the upload path on the
+    A peer reaches only ``/mcp`` on the main listener and the upload path on the
     upload listener. A ``tools/call`` of any gated tool is refused
     ``peer_gated_tool`` before redemption or forwarding, whatever grant or
     approval header the request carries, since a peer cannot hold a grant
@@ -1450,12 +1460,6 @@ async def _peer_decide_and_forward(
         if not _identity_encoded(request.headers):
             return _peer_refused(request, "malformed")
         if _declared_too_large(request, route.max_body_bytes):
-            return _too_large(request, None, route)
-        spool = _UploadSpool(route.max_body_bytes)
-        spools.append(spool)
-        try:
-            await spool.fill(request)
-        except _BodyTooLarge:
             return _too_large(request, None, route)
     else:
         upload = config.upload_path is not None and _spelling(
@@ -1482,24 +1486,36 @@ async def _peer_decide_and_forward(
                 calls = _tool_calls(body, inspect_mcp=True).calls
             except (ValueError, RecursionError):
                 return _peer_refused(request, "malformed")
+    workload_headers = [(proof.WORKLOAD_HEADER, token)]
     try:
-        workload = await asyncio.to_thread(
-            peer.verifier.verify_workload,
-            [(proof.WORKLOAD_HEADER, token)],
-            "upload" if spool is not None else "mcp",
-            spool.sha256 if spool is not None else None,
-        )
+        if config.upload_only:
+            workload = await asyncio.to_thread(peer.verifier.verify_upload_token, workload_headers)
+        else:
+            workload = await asyncio.to_thread(
+                peer.verifier.verify_workload, workload_headers, "mcp"
+            )
+        # A direct agent token reaches the server only through this proxy's own
+        # exchange; presented here without a caller token it is no peer call.
+        if (
+            workload.act is None
+            or workload.sub not in peer.callers
+            or workload.act.sub not in peer.admits
+        ):
+            return _peer_refused(request, "binding_mismatch")
+        if config.upload_only:
+            assert route is not None
+            spool = _UploadSpool(route.max_body_bytes)
+            spools.append(spool)
+            await spool.fill(request)
+            # The token can expire during spooling, so reverify it with the body digest.
+            await asyncio.to_thread(
+                peer.verifier.verify_workload, workload_headers, "upload", spool.sha256
+            )
+    except _BodyTooLarge:
+        return _too_large(request, None, route)
     except ProofRefused as exc:
         status = 503 if exc.code == "authority_unavailable" else REFUSAL_STATUS
         return _peer_refused(request, exc.code, status)
-    # A direct agent token reaches the server only through this proxy's own
-    # exchange; presented here without a caller token it is no peer call.
-    if (
-        workload.act is None
-        or workload.sub not in peer.callers
-        or workload.act.sub not in peer.admits
-    ):
-        return _peer_refused(request, "binding_mismatch")
     if any(_is_gated(config, call.name) for call in calls):
         return _peer_refused(request, "peer_gated_tool")
     logger.info(

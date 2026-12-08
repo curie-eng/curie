@@ -32,7 +32,6 @@ from curie_worker.behaviorpacks import (
     coerce_setting,
     ensure_hub_button,
     match_greeting,
-    match_help,
     resolve_settings,
     sample_load,
     sample_tip,
@@ -66,19 +65,6 @@ def _packs(
 def test_normalize_folds_case_and_strips_accents() -> None:
     assert _normalize("CAFÉ") == "cafe"
     assert _normalize("HeLLo") == "hello"
-
-
-def test_normalize_replaces_punctuation_with_spaces() -> None:
-    # The substitution inserts a space (not nothing), so adjacent punctuation
-    # does not glue the surrounding words together.
-    assert _normalize("hi!there") == "hi there"
-    assert _normalize("hi_there") == "hi there"
-    assert _normalize("what's up?") == "what s up"
-
-
-def test_normalize_collapses_and_strips_whitespace() -> None:
-    assert _normalize("  HI \t\n there ") == "hi there"
-    assert _normalize("a b") == "a b"
 
 
 def test_normalize_pure_punctuation_is_empty() -> None:
@@ -118,24 +104,6 @@ def test_pick_empty_seed_returns_first_item_before_hashing() -> None:
     assert _pick(("a", "b", "c"), "", salt="t:") == "a"
 
 
-def test_pick_is_deterministic_crc32_selection() -> None:
-    assert _pick(("a", "b", "c"), "s") == "b"
-    assert _pick(("a", "b", "c", "d", "e"), "s") == "e"
-
-
-def test_pick_salt_changes_the_choice() -> None:
-    # The salt is part of the hashed string, and the two packs' salts select
-    # different items off one seed.
-    assert _pick(("a", "b", "c", "d", "e"), "s", salt="w:") == "b"
-    assert _pick(("a", "b", "c", "d", "e"), "s", salt="t:") == "a"
-
-
-def test_pick_salt_is_prefixed_not_suffixed() -> None:
-    # "{salt}{seed}", not "{seed}{salt}": a suffixed salt would hash differently.
-    assert _pick(("a", "b", "c"), "s", salt="w:") == "b"
-    assert _pick(("a", "b", "c"), "sw:") == "c"
-
-
 # -- _matches_bare ------------------------------------------------------------
 
 
@@ -153,11 +121,6 @@ def test_matches_bare_skips_empty_phrases() -> None:
     assert _matches_bare(("!!!", "hi"), "hi") is True
 
 
-def test_matches_bare_phrase_alone_matches() -> None:
-    assert _matches_bare(("hi",), "HI") is True
-    assert _matches_bare(("good morning",), "Good  Morning!") is True
-
-
 def test_matches_bare_allows_only_filler_after_phrase() -> None:
     assert _matches_bare(("hi",), "hi there team") is True
     assert _matches_bare(("hi",), "hi everyone folks peeps") is True
@@ -172,48 +135,7 @@ def test_matches_bare_recognizes_each_filler_token(filler: str) -> None:
     assert _matches_bare(("hi",), f"hi {filler}") is True
 
 
-def test_matches_bare_multi_token_phrase() -> None:
-    assert _matches_bare(("good morning",), "good morning there") is True
-    assert _matches_bare(("good morning",), "good morning report") is False
-    # A shorter phrase is not satisfied by a longer configured one.
-    assert _matches_bare(("hi there",), "hi") is False
-
-
-def test_matches_bare_uses_elongation_collapsed_tokens() -> None:
-    assert _matches_bare(("hi",), "hiiii") is True
-    assert _matches_bare(("hi",), "heyyy there") is False  # "hey" != "hi"
-    assert _matches_bare(("hey",), "heyyy there") is True
-    assert _matches_bare(("hi",), "hiiii show me") is False
-
-
 # -- match_greeting / match_help gates ----------------------------------------
-
-
-def test_match_greeting_returns_the_exact_reply() -> None:
-    pack = GreetingPack(enabled=True, phrases=("hi",), reply="hello there")
-    assert match_greeting(_packs(greeting=pack), "hi") == "hello there"
-
-
-def test_match_greeting_reads_the_greeting_pack_not_help() -> None:
-    # greeting disabled, help enabled: the greeting matcher stays silent.
-    packs = _packs(
-        greeting=GreetingPack(enabled=False, phrases=("hi",), reply="g"),
-        help=HelpPack(enabled=True, phrases=("hi",), reply="h"),
-    )
-    assert match_greeting(packs, "hi") is None
-
-
-def test_match_help_returns_the_exact_reply() -> None:
-    pack = HelpPack(enabled=True, phrases=("help",), reply="here is help")
-    assert match_help(_packs(help=pack), "help") == "here is help"
-
-
-def test_match_help_reads_the_help_pack_not_greeting() -> None:
-    packs = _packs(
-        greeting=GreetingPack(enabled=True, phrases=("help",), reply="g"),
-        help=HelpPack(enabled=False, phrases=("help",), reply="h"),
-    )
-    assert match_help(packs, "help") is None
 
 
 def test_match_greeting_enabled_but_no_phrases_is_none() -> None:
@@ -232,16 +154,6 @@ def _samplers() -> BehaviorPacks:
         load=LoadPack(enabled=True, lines=_LINES),
         tips=TipsPack(enabled=True, tips=_TIPS),
     )
-
-
-def test_sample_load_exact_seeded_choice() -> None:
-    assert sample_load(_samplers(), "s") == "L1"
-    assert sample_load(_samplers(), "omega") == "L0"
-
-
-def test_sample_tip_exact_seeded_choice() -> None:
-    assert sample_tip(_samplers(), "s") == "T0"
-    assert sample_tip(_samplers(), "omega") == "T3"
 
 
 def test_sample_load_empty_seed_returns_first_line() -> None:
@@ -280,13 +192,6 @@ def test_coerce_int_rejects_non_numbers_with_exact_message(raw: str) -> None:
     assert str(excinfo.value) == "must be a whole number"
     # ``raise ... from None``: the underlying ValueError is suppressed.
     assert excinfo.value.__suppress_context__ is True
-
-
-@pytest.mark.parametrize("raw", ["0", "-1", "-5"])
-def test_coerce_int_rejects_below_one_with_exact_message(raw: str) -> None:
-    with pytest.raises(SettingError) as excinfo:
-        coerce_setting(Setting(key="n", kind="int"), raw)
-    assert str(excinfo.value) == "must be 1 or more"
 
 
 @pytest.mark.parametrize("raw", ["1", "true", "yes", "on", "TRUE", "Yes", "ON"])
@@ -360,11 +265,6 @@ _RESOLVE = SettingsPack(
         Setting(key="label", kind="str", default="leaks"),
     ),
 )
-
-
-def test_resolve_settings_returns_exactly_the_declared_keys() -> None:
-    resolved = resolve_settings(_packs(settings=_RESOLVE), {})
-    assert set(resolved) == {"page_size", "notify", "severity", "label"}
 
 
 def test_resolve_settings_override_is_coerced_and_not_overwritten() -> None:

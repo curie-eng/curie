@@ -123,14 +123,26 @@ class Verifier:
             raise ProofRefused("binding_mismatch")
         return proof
 
+    def _workload_claims(self, headers: Sequence[tuple[str, str]], scope: Scope) -> Workload:
+        proof = self._decode(headers, "workload", math.floor(time.time()))
+        assert isinstance(proof, Workload)
+        if scope != proof.scope:
+            raise ProofRefused("binding_mismatch")
+        return proof
+
+    def verify_upload_token(self, headers: Sequence[tuple[str, str]]) -> Workload:
+        """Verify upload token claims before reading the body.
+
+        A receiver must still call verify_workload with the digest of the received body.
+        """
+        with _ingress("workload"):
+            return self._workload_claims(headers, "upload")
+
     def verify_workload(
         self, headers: Sequence[tuple[str, str]], scope: Scope, body_sha256: str | None = None
     ) -> Workload:
         with _ingress("workload"):
-            proof = self._decode(headers, "workload", math.floor(time.time()))
-            assert isinstance(proof, Workload)
-            if scope != proof.scope:
-                raise ProofRefused("binding_mismatch")
+            proof = self._workload_claims(headers, scope)
             if body_sha256 != proof.body_sha256:
                 raise ProofRefused("digest_mismatch")
             return proof

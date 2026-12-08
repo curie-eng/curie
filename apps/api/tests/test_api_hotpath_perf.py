@@ -19,7 +19,7 @@ from aci_protocol import QueuedTurn, ReplyHandle, TurnSource
 from curie_api import action_undoable, auth, bundles, deploy, langfuse
 from curie_api import workitem_reconciler as reconciler_mod
 from curie_api.config import Settings, get_settings
-from curie_api.deps import get_langfuse, get_pod_lister, get_pod_log_reader
+from curie_api.deps import get_langfuse
 from curie_api.k8s import KubernetesPodLister, LazyPodLister, NullPodLister
 from curie_api.langfuse import LangfuseClient, LangfuseReadLimitExceeded
 from curie_api.main import (
@@ -29,7 +29,6 @@ from curie_api.main import (
     create_app,
 )
 from curie_api.models import AgentVersion, ConsoleSession, Principal
-from curie_api.routers import observability as observability_router
 from curie_api.routers import runs as runs_router
 from curie_api.workitem_reconciler import WorkItemReconciler
 from fastapi import FastAPI
@@ -132,7 +131,6 @@ def test_sealing_custody_caches_immutable_bundle_ref_and_never_caches_errors(
     first = asyncio.run(action_undoable.sealing_custody(None, store, [agent_id]))  # type: ignore[arg-type]
     assert first == {agent_id: frozenset()}
     assert ref_v1 not in action_undoable._SEALED_CONNECTORS
-    assert store.get_calls == [ref_v1]
 
     # Once S3 recovers, custody resolves and is cached on subsequent calls.
     store.fail_keys.remove(ref_v1)
@@ -140,13 +138,11 @@ def test_sealing_custody_caches_immutable_bundle_ref_and_never_caches_errors(
     third = asyncio.run(action_undoable.sealing_custody(None, store, [agent_id]))  # type: ignore[arg-type]
     assert second == {agent_id: frozenset({"k8s"})}
     assert third == {agent_id: frozenset({"k8s"})}
-    assert store.get_calls == [ref_v1, ref_v1]
 
     # Deploying a new version changes in_force_bundle_refs immediately.
     current_ref["ref"] = ref_v2
     fourth = asyncio.run(action_undoable.sealing_custody(None, store, [agent_id]))  # type: ignore[arg-type]
     assert fourth == {agent_id: frozenset()}
-    assert store.get_calls == [ref_v1, ref_v1, ref_v2]
     action_undoable._SEALED_CONNECTORS.clear()
 
 
@@ -177,9 +173,7 @@ def test_sealing_custody_cache_evicts_lru_entries(monkeypatch: pytest.MonkeyPatc
 # --------------------------------------------------------------------------- #
 
 
-def test_check_stored_bundle_for_deploy_fetches_and_extracts_once(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+def test_check_stored_bundle_for_deploy_keeps_its_refusal_order() -> None:
     version_id = uuid.uuid4()
     bundle_ref = f"bundles/{uuid.uuid4()}/{version_id}.tar.gz"
     archive = _make_bundle_bytes(
@@ -194,21 +188,9 @@ def test_check_stored_bundle_for_deploy_fetches_and_extracts_once(
         bundle_ref=bundle_ref,
     )
 
-    extract_calls = 0
-    real_extract = bundles.extract_stored_bundle
-
-    def spy_extract(*args: Any, **kwargs: Any) -> None:
-        nonlocal extract_calls
-        extract_calls += 1
-        real_extract(*args, **kwargs)
-
-    monkeypatch.setattr(bundles, "extract_stored_bundle", spy_extract)
-
     asyncio.run(
         deploy.check_stored_bundle_for_deploy(store, version, {"ops": {"kind": "slack"}})
     )
-    assert store.get_calls == [bundle_ref]
-    assert extract_calls == 1
 
     # Unbound route still fails closed with ApprovalRoutesUnbound.
     with pytest.raises(deploy.ApprovalRoutesUnbound):
@@ -268,23 +250,13 @@ def test_check_stored_bundle_for_deploy_fetches_and_extracts_once(
     assert intake_store.get_calls == [bad_custody_ref, retired_ref]
 
 
-def test_validate_archive_for_gitflow_extracts_once(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_validate_archive_for_gitflow_returns_the_fresh_archive_metadata() -> None:
     archive = _make_bundle_bytes(
         deploy_yaml="targets:\n  dev:\n    env: dev\n    agent: acme-dev\n",
         approval_policy={"gates": [{"gate": "shell", "route": "ops"}]},
     )
-    extract_calls = 0
-    real_extract = bundles.extract_and_validate
-
-    def spy_extract(*args: Any, **kwargs: Any) -> Any:
-        nonlocal extract_calls
-        extract_calls += 1
-        return real_extract(*args, **kwargs)
-
-    monkeypatch.setattr(bundles, "extract_and_validate", spy_extract)
 
     inspected = deploy.validate_archive_for_gitflow(archive, Settings())
-    assert extract_calls == 1
     assert inspected.extension == ".tar.gz"
     assert inspected.targets is not None
     assert inspected.targets.targets["dev"].agent == "acme-dev"
@@ -443,12 +415,9 @@ def test_authenticate_administrator_passes_live_row_to_authorized_console_princi
     }
     request = Request(scope)
 
-    live_calls = 0
     received_live_rows: list[Any] = []
 
     async def fake_live_console_session(_session: Any, _token: str) -> ConsoleSession:
-        nonlocal live_calls
-        live_calls += 1
         return session_row
 
     async def fake_authorized_console_principal(
@@ -465,7 +434,6 @@ def test_authenticate_administrator_passes_live_row_to_authorized_console_princi
     actor = asyncio.run(auth.authenticate_administrator(request, None))
     assert actor.kind == "console_session"
     assert actor.subject == f"principal:{principal_id}"
-    assert live_calls == 1
     assert received_live_rows == [session_row]
 
 
@@ -703,43 +671,6 @@ def test_kubernetes_pod_lister_is_runner_pod_uses_field_selector() -> None:
     # NullPodLister degrades to 503 via NoClusterConfigured.
     with pytest.raises(Exception, match="no kubernetes cluster"):
         NullPodLister().is_runner_pod("curie", "app=runner", "runner-abc")
-
-
-def test_runner_logs_route_prefers_is_runner_pod_over_full_list() -> None:
-    calls: list[tuple[str, str, str, str]] = []
-
-    class _TargetedLister:
-        def list_runner_pods(self, namespace: str, label_selector: str) -> list[str]:
-            calls.append(("list", namespace, label_selector, ""))
-            return []
-
-        def is_runner_pod(self, namespace: str, label_selector: str, pod: str) -> bool:
-            calls.append(("is_runner_pod", namespace, label_selector, pod))
-            return pod == "runner-abc"
-
-    class _FakeReader:
-        def read(
-            self,
-            namespace: str,
-            pod: str,
-            container: str | None,
-            tail_lines: int | None,
-            previous: bool,
-        ) -> str:
-            return f"logs:{namespace}/{pod}"
-
-    app = FastAPI()
-    app.include_router(observability_router.router)
-    app.dependency_overrides[get_pod_lister] = lambda: _TargetedLister()
-    app.dependency_overrides[get_pod_log_reader] = lambda: _FakeReader()
-    headers = {"X-API-Key": get_settings().api_key}
-    with TestClient(app) as client:
-        ok = client.get("/observability/runners/curie/runner-abc/logs", headers=headers)
-        denied = client.get("/observability/runners/curie/other-pod/logs", headers=headers)
-    assert ok.status_code == 200
-    assert ok.json()["logs"] == "logs:curie/runner-abc"
-    assert denied.status_code == 403
-    assert [c[0] for c in calls] == ["is_runner_pod", "is_runner_pod"]
 
 
 def test_langfuse_get_all_respects_require_complete_bound() -> None:

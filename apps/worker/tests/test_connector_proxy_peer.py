@@ -11,6 +11,7 @@ from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
+from unittest.mock import Mock
 from urllib.parse import urlsplit
 from uuid import UUID, uuid4
 
@@ -463,6 +464,47 @@ def test_static_host_peer_keys_come_from_its_jwks_origin(
         )
     )
     assert origins == [f"https://{urlsplit(_CLOSED_EXCHANGE).netloc}"]
+
+
+@pytest.mark.parametrize(
+    ("claims", "code"),
+    [
+        (None, "malformed"),
+        ({"sub": _OTHER_PEER}, "binding_mismatch"),
+        ({"act": _OTHER_AGENT}, "binding_mismatch"),
+    ],
+    ids=["invalid-token", "disallowed-peer", "disallowed-originating-agent"],
+)
+def test_peer_upload_refuses_before_opening_a_spool(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    claims: dict[str, str] | None,
+    code: str,
+) -> None:
+    async def run() -> None:
+        _make_tls_bundle(tmp_path)
+        _write_proxy_identity(tmp_path)
+        signer = _Signer()
+        _main, upload = hosting.HostConfig.model_validate(
+            _host_document(tmp_path, upload_proof=True)
+        ).proxy_configs({hosting.PASSWORD_ENV: "test-password"})
+        assert upload is not None
+        upload = dataclasses.replace(upload, peer=_peer(signer))
+        token = (
+            "invalid"
+            if claims is None
+            else signer.token(scope="upload", body_sha256=upload_sha256([b""]), **claims)
+        )
+        create_spool = Mock(side_effect=AssertionError("refused upload opened a spool"))
+        monkeypatch.setattr(server, "_UploadSpool", create_spool)
+
+        async with TestServer(server.make_app(upload)) as proxy:
+            status, payload = await _post(proxy, _UPLOAD_PATH, {"X-Curie-Workload": token}, b"")
+
+        create_spool.assert_not_called()
+        assert status == 403 and _code(payload) == code, payload
+
+    asyncio.run(run())
 
 
 def test_peer_upload_is_bound_to_the_spooled_body(tmp_path: Path) -> None:

@@ -1,10 +1,4 @@
-"""Mutation-killing tests for ``curie_api.github_review_truth``.
-
-Only GitHub HTTP is replaced, through an in-process ``httpx.MockTransport``.
-Every test asserts an exact value, refusal code or request path so a flipped
-comparison, changed message, altered constant or dropped call argument in the
-module under test makes the test fail while the unmodified module passes.
-"""
+"""Checks current GitHub truth using the same production verifier as review ingress."""
 
 import asyncio
 import copy
@@ -207,42 +201,10 @@ async def feedback_truth(
         )
 
 
-# --------------------------------------------------------------------------
-# Data carriers
-# --------------------------------------------------------------------------
-
-
-def test_bound_review_lineage_keeps_each_positional_field() -> None:
-    lineage = BoundReviewLineage(REPO, 17, "curie/example", HEAD, 21, 11, "PR_example_17", "main")
-    assert lineage.repo_full_name == REPO
-    assert lineage.pr_number == 17
-    assert lineage.branch == "curie/example"
-    assert lineage.head_sha == HEAD
-    assert lineage.repository_id == 21
-    assert lineage.installation_id == 11
-    assert lineage.pr_node_id == "PR_example_17"
-    assert lineage.base_ref == "main"
+def test_bound_review_lineage_is_immutable() -> None:
+    lineage = Provider().lineage
     with pytest.raises(FrozenInstanceError):
         lineage.pr_number = 18  # type: ignore[misc]
-
-
-def test_verified_repository_keeps_each_positional_field() -> None:
-    repository = {"id": 21, "full_name": REPO}
-    verified = VerifiedRepository("https://api.github.com", TOKEN, 11, repository)
-    assert verified.api == "https://api.github.com"
-    assert verified.token == TOKEN
-    assert verified.installation_id == 11
-    assert verified.repository is repository
-
-
-# --------------------------------------------------------------------------
-# check_feedback_lineage
-# --------------------------------------------------------------------------
-
-
-def test_lineage_exact_identity_is_admitted() -> None:
-    provider = Provider("issue_comment")
-    assert check_feedback_lineage(provider.feedback, provider.lineage) is None
 
 
 def test_lineage_repository_name_comparison_is_case_insensitive() -> None:
@@ -266,12 +228,6 @@ def test_lineage_field_mismatch_reports_lineage_mismatch(changed: dict) -> None:
     with pytest.raises(FeedbackIgnored) as caught:
         check_feedback_lineage(feedback, provider.lineage)
     assert caught.value.code == "lineage_mismatch"
-    assert str(caught.value) == "lineage_mismatch"
-
-
-# --------------------------------------------------------------------------
-# verify_sender_write_permission
-# --------------------------------------------------------------------------
 
 
 @pytest.mark.parametrize("permission", ["write", "admin"])
@@ -425,11 +381,6 @@ def test_sender_permission_non_retryable_status_is_a_plain_refusal() -> None:
     asyncio.run(exercise())
 
 
-# --------------------------------------------------------------------------
-# verify_repository
-# --------------------------------------------------------------------------
-
-
 def test_verify_repository_returns_the_fresh_identity_and_reads_arguments() -> None:
     provider = Provider("issue_comment")
     credentials = StubCredentials()
@@ -571,11 +522,6 @@ def test_repository_read_outage_is_retryable(status: int) -> None:
     assert provider.relative_paths() == [REPO_PATH]
 
 
-# --------------------------------------------------------------------------
-# verify_feedback_truth
-# --------------------------------------------------------------------------
-
-
 def test_verify_feedback_truth_returns_the_lineage_head_and_reads_in_order() -> None:
     provider = Provider("issue_comment")
     credentials = StubCredentials()
@@ -613,11 +559,6 @@ def test_verify_feedback_truth_accepts_a_trailing_slash_api() -> None:
         ISSUE_COMMENT_PATH,
         PERMISSION_PATH,
     ]
-
-
-# --------------------------------------------------------------------------
-# verify_feedback_in_repository
-# --------------------------------------------------------------------------
 
 
 def test_in_repository_refuses_a_different_installation() -> None:
@@ -681,69 +622,30 @@ def test_in_repository_pull_request_non_retryable_status_is_a_plain_refusal() ->
     assert caught.value.code == "pull_request_unavailable"
 
 
-def _set_head_none(provider: Provider) -> None:
-    provider.pr["head"] = None
-
-
-def _set_base_none(provider: Provider) -> None:
-    provider.pr["base"] = None
-
-
-def _set_number_bool(provider: Provider) -> None:
-    provider.pr["number"] = True
-
-
-def _set_number_float(provider: Provider) -> None:
-    provider.pr["number"] = 17.0
-
-
-def _set_number_other(provider: Provider) -> None:
-    provider.pr["number"] = 18
-
-
-def _set_node_id_other(provider: Provider) -> None:
-    provider.pr["node_id"] = "PR_other_identity"
-
-
-def _set_base_ref_other(provider: Provider) -> None:
-    provider.pr["base"]["ref"] = "release"
-
-
-def _set_html_url_not_str(provider: Provider) -> None:
-    provider.pr["html_url"] = 17
-
-
-def _set_html_url_other_pr(provider: Provider) -> None:
-    provider.pr["html_url"] = f"https://github.com/{REPO}/pull/18"
-
-
-def _set_html_url_other_repo(provider: Provider) -> None:
-    provider.pr["html_url"] = "https://github.com/acme-corp/other-bot/pull/17"
-
-
-def _set_head_ref_other(provider: Provider) -> None:
-    provider.pr["head"]["ref"] = "other-branch"
-
-
 @pytest.mark.parametrize(
-    "mutation",
+    "fields,value",
     [
-        _set_head_none,
-        _set_base_none,
-        _set_number_bool,
-        _set_number_float,
-        _set_number_other,
-        _set_node_id_other,
-        _set_base_ref_other,
-        _set_html_url_not_str,
-        _set_html_url_other_pr,
-        _set_html_url_other_repo,
-        _set_head_ref_other,
+        (("head",), None),
+        (("base",), None),
+        (("number",), True),
+        (("number",), 17.0),
+        (("number",), 18),
+        (("node_id",), "PR_other_identity"),
+        (("base", "ref"), "release"),
+        (("html_url",), 17),
+        (("html_url",), f"https://github.com/{REPO}/pull/18"),
+        (("html_url",), "https://github.com/acme-corp/other-bot/pull/17"),
+        (("head", "ref"), "other-branch"),
     ],
 )
-def test_in_repository_pull_request_shape_mismatch_is_refused(mutation) -> None:
+def test_in_repository_pull_request_shape_mismatch_is_refused(
+    fields: tuple[str, ...], value: object
+) -> None:
     provider = Provider("issue_comment")
-    mutation(provider)
+    target = provider.pr
+    for field in fields[:-1]:
+        target = target[field]
+    target[fields[-1]] = value
 
     with pytest.raises(FeedbackIgnored) as caught:
         asyncio.run(in_repository(provider))

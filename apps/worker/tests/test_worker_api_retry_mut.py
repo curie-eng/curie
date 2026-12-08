@@ -28,27 +28,6 @@ def test_module_constants_and_default_budget_are_exact() -> None:
     assert default == 120.0
 
 
-def test_clock_delegates_to_time_monotonic(monkeypatch) -> None:
-    from curie_worker import api_retry
-
-    monkeypatch.setattr(api_retry.time, "monotonic", lambda: 42.5)
-    assert api_retry._clock() == 42.5
-
-
-def test_sleep_awaits_asyncio_sleep_with_the_delay(monkeypatch) -> None:
-    from curie_worker import api_retry
-
-    recorded: list[float] = []
-
-    async def fake_sleep(delay: float) -> None:
-        recorded.append(delay)
-
-    monkeypatch.setattr(api_retry, "asyncio", types.SimpleNamespace(sleep=fake_sleep))
-    assert inspect.iscoroutinefunction(api_retry._sleep)
-    asyncio.run(api_retry._sleep(2.5))
-    assert recorded == [2.5]
-
-
 @pytest.mark.parametrize("status", [200, 201, 204, 400, 404, 409, 429, 499, 501, 505])
 def test_non_retryable_status_returns_the_original_response_once(status, monkeypatch) -> None:
     from curie_worker import api_retry

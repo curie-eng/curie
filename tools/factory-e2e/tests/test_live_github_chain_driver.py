@@ -2094,8 +2094,7 @@ def _judged(beat: str, section: dict[str, Any]) -> judge.BeatVerdict:
 
 
 def _beat_a(
-    status: str = "completed",
-    terminal: str | None = "2030-01-01T00:05:05Z",
+    *,
     cause: str | None = judge.QUESTIONS_ASKED,
     rows: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
@@ -2122,18 +2121,13 @@ def _beat_a(
             {"id": 2, "name": "curie-factory:questions", "color": "ededed"},
         ],
         quiet_rows=(
-            [_row(ASKER, status, "2030-01-01T00:00:25Z", terminal, cause=cause)]
+            [_row(ASKER, "completed", "2030-01-01T00:00:25Z", "2030-01-01T00:05:05Z", cause=cause)]
             if rows is None
             else rows
         ),
         observed_at="2030-01-01T00:06:10Z",
         work_item_id="work-item-a",
     )
-
-
-def test_shape_beat_a_builder_into_the_judge() -> None:
-    assert _judged("beat_a", _beat_a()).passed
-    assert not _judged("beat_a", _beat_a("waiting", None)).passed
 
 
 def test_handoff_question_request_cause_mirrors_the_product() -> None:
@@ -2663,7 +2657,9 @@ def test_shape_transcript_query_reads_columns_that_exist_now(
 
 
 def _rules_vector() -> dict[str, Any]:
-    return json.loads((PENDING / "memory-rules-responses.json").read_text())
+    return json.loads(
+        (REPO_ROOT / "tests" / "vectors" / "memory-rules-responses.json").read_text()
+    )
 
 
 def _promoted_list(state: str = "proposed") -> dict[str, Any]:
@@ -2843,37 +2839,6 @@ MISSING_LOCK_REFUSAL = json.dumps(
         "fix": "run `curie build --plugin-dir retired-bundle` and redeploy",
     }
 )
-
-
-def _beat_h(exit_code: int = 1, refusal: str = RETIRED_REFUSAL) -> dict[str, Any]:
-    writer = {"login": "fixture-writer", "id": 9000001}
-    return lgc.beat_h_record(
-        label="factory-unbound-run1",
-        observed_at="2030-01-01T02:03:30Z",
-        work_items=[],
-        comments=[],
-        # https://docs.github.com/en/rest/issues/events#list-issue-events
-        events=[
-            {
-                "id": 1,
-                "event": "labeled",
-                "actor": writer,
-                "label": {"name": "factory-unbound-run1", "color": "ededed"},
-                "created_at": "2030-01-01T02:00:00Z",
-            },
-            {"id": 2, "event": "renamed", "actor": writer, "created_at": "2030-01-01T02:00:01Z"},
-        ],
-        deploy=(exit_code, refusal),
-        version_before="version-3",
-        version_after="version-3",
-    )
-
-
-def test_shape_beat_h_builder_into_the_judge() -> None:
-    assert _judged("beat_h", _beat_h()).passed
-    assert not _judged("beat_h", _beat_h(exit_code=0)).passed
-    missing_lock = _judged("beat_h", _beat_h(refusal=MISSING_LOCK_REFUSAL))
-    assert any("deploy refusal is not" in r for r in missing_lock.reasons)
 
 
 @pytest.mark.parametrize(

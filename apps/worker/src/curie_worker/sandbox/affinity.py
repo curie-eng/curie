@@ -17,7 +17,7 @@ from decimal import Decimal
 from typing import Literal
 
 import redis
-from curie_internal.keyspace import SANDBOX_KEY_PREFIX_DEFAULT
+from curie_internal.keyspace import SANDBOX_KEY_PREFIX_DEFAULT, sandbox_route_key
 from redis.asyncio import Redis as AsyncRedis
 
 from .quota import resource_vector
@@ -265,7 +265,7 @@ class AffinityStore:
         return bool(result["accepted"]), result["used"]
 
     def _key(self, thread_key: str) -> str:
-        return f"{self._prefix}:route:{thread_key}"
+        return sandbox_route_key(self._prefix, thread_key)
 
     def _claim_cred_key(self, claim_name: str) -> str:
         return f"{self._prefix}:claim-cred:{claim_name}"

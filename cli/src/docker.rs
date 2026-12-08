@@ -1887,18 +1887,6 @@ fn reap_report(
     }
 }
 
-/// Remove all containers matching a Docker label filter, reporting what was and
-/// was not removed.
-///
-/// Unlike the old best-effort version, neither the list step nor the removal
-/// step is collapsed to a silent zero: a list failure, a nonzero `rm`, or a
-/// confirming re-list failure is surfaced on [`ReapReport::error`] so a caller
-/// (e.g. `local down`) cannot report a clean teardown while runner containers
-/// keep holding ports and credentials (#613).
-pub async fn reap_labeled(label: &str) -> ReapReport {
-    reap_filtered(&[("label", label)]).await
-}
-
 pub async fn reap_filtered(filters: &[(&str, &str)]) -> ReapReport {
     let candidates = match labeled_container_ids_filtered(filters).await {
         Ok(ids) => ids,
