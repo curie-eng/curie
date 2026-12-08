@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import json
 import re
+import time
 import uuid
 from collections.abc import Callable
 from pathlib import Path
@@ -25,6 +26,10 @@ class LiveActors:
         self, candidate: fe.Preflight, target: FixtureTarget, config: dict[str, Any]
     ) -> None:
         self.candidate = candidate
+        # The shared test channel holds more than one page of history, so the
+        # cleanup scan reads only what was posted since these actors started,
+        # with a margin for clock skew against Slack.
+        self.since = f"{time.time() - 300:.6f}"
         self.target = target
         self.config = config
         slack = config["slack"]
@@ -270,7 +275,13 @@ class LiveActors:
 
     def cleanup(self) -> dict[str, int]:
         if self.owned_items:
-            history = self.slack("writer", "conversations.history", channel=self.channel, limit=100)
+            history = self.slack(
+                "writer",
+                "conversations.history",
+                channel=self.channel,
+                oldest=self.since,
+                limit=200,
+            )
             if history.get("has_more") or not isinstance(history.get("messages"), list):
                 raise Unverified("fixture_slack_cleanup_history_unverified")
             self.roots.update(

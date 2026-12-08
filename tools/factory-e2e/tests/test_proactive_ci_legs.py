@@ -2727,9 +2727,41 @@ def test_live_actor_finds_and_cleans_the_public_role_factory_root(monkeypatch):
     actors.target = FixtureTarget(**TARGET)
     actors.channel = "fixture-channel"
     actors.roots, actors.messages, actors.owned_items = set(), set(), {item}
+    actors.since = "0.5"
     actors.slack = slack
 
     assert actors.root(item) == "2.0"
     actors.roots.clear()
     assert actors.cleanup() == {"deleted_messages": 2}
     assert deleted == ["2.1", "2.0"]
+
+
+def test_live_actor_cleanup_reads_only_the_history_since_the_actors_started():
+    """A shared test channel holds more than one page of history, so the
+    cleanup scan is bounded to the messages posted since the actors started."""
+    import proactive_ci_live_actors
+
+    item = "7f7c1ba3-cfd2-41a4-95bd-3067177298ec"
+    root = {"ts": "2.0", "bot_id": "fixture-bot", "text": f"Factory run {item}"}
+    deleted = []
+
+    def slack(role, method, **fields):
+        if method == "conversations.history":
+            if fields.get("oldest") != "1.5":
+                return {"ok": True, "messages": [{"ts": "1.0", "text": "older"}], "has_more": True}
+            return {"ok": True, "messages": [root], "has_more": False}
+        if method == "conversations.replies":
+            return {"ok": True, "messages": [root], "has_more": False}
+        assert (role, method) == ("bot", "chat.delete")
+        deleted.append(fields["ts"])
+        return {"ok": True}
+
+    actors = object.__new__(proactive_ci_live_actors.LiveActors)
+    actors.bot_id = "fixture-bot"
+    actors.channel = "fixture-channel"
+    actors.roots, actors.messages, actors.owned_items = set(), set(), {item}
+    actors.since = "1.5"
+    actors.slack = slack
+
+    assert actors.cleanup() == {"deleted_messages": 1}
+    assert deleted == ["2.0"]
