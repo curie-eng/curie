@@ -417,11 +417,18 @@ def _offered_to_the_answer_intake(
     async def no_retries(*_args: Any, **_kwargs: Any) -> set[int]:
         return set()
 
+    async def no_decisions(*_args: Any) -> set[int]:
+        return set()
+
     monkeypatch.setattr(factory_poll_intake, "FactsExchange", _NoFacts)
     monkeypatch.setattr(factory_poll_intake, "drain_answer_retries", no_retries)
     monkeypatch.setattr(factory_poll_intake, "_issue_numbers", numbers)
     monkeypatch.setattr(factory_poll_intake, "_answering_issue_numbers", numbers)
     monkeypatch.setattr(factory_poll_intake, "open_pulls", nothing)
+    # No issue of this scenario asks a factory decision (ADR 0299).
+    monkeypatch.setattr(
+        factory_poll_intake.factory_decision_github, "decision_issue_numbers", no_decisions
+    )
     monkeypatch.setattr(factory_poll_intake, "_admit_answer", record)
     monkeypatch.setattr(factory_poll_intake, "repository_ref", lambda *_a, **_k: "repository")
 
