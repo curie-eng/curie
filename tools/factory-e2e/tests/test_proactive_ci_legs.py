@@ -2147,8 +2147,8 @@ def test_live_decisions_use_each_actor_surface_and_continue_once(
         def refuse_revoked_writer(self, item_id, offer):
             assert item_id == "item" and offer == decision
 
-        def root(self, issue):
-            return "fixture-root" if issue == 51 else None
+        def root(self, work_item):
+            return "fixture-root" if work_item == "item" else None
 
         def read_slack(self, root):
             assert root == "fixture-root"
@@ -2202,14 +2202,120 @@ def test_live_decisions_use_each_actor_surface_and_continue_once(
     monkeypatch.setattr(
         live, "_answer_github_once", lambda *_: calls.append(("github", "once")) or 12
     )
-    observed = live._decision_turn(
+    observed, settle = live._decision_turn(
         candidate, Actors(), target, {"admission": {"issue_number": 51}}, waiting, seed
     )
+    observed.update(settle())
     assert len(calls) == 1 and calls[0][0] == surface
     assert observed["decision_state"] == expected
     assert observed["reader_refused"]
     if surface != "console":
         assert observed["duplicate"] == "already_decided"
+
+
+@pytest.mark.parametrize("seed", ["github-once", "slack-always", "unknown"])
+def test_live_scripted_decision_plan_requires_a_resume_transcript(tmp_path, monkeypatch, seed):
+    """A scripted decision case resumes on a second script, so a plan without
+    one is refused before any install, not as a KeyError mid-run."""
+    import proactive_ci_live as live
+    from proactive_ci_fixture import SEEDS
+    from proactive_ci_observation import Unverified
+
+    started = []
+    monkeypatch.setattr(live, "_fixture_owned", lambda *_: None)
+    monkeypatch.setattr(live, "_run_candidate", lambda *a: started.append(a) or {"status": "pass"})
+    plan = {"seed": seed, "model_mode": "scripted", "transcript": "first.json"}
+    if seed == "slack-always":
+        plan["followup"] = {"model_mode": "scripted", "transcript": "raised.json"}
+    target = FixtureTarget(**{**TARGET, "assertion": SEEDS[seed].assertion})
+
+    with pytest.raises(Unverified, match="scheduled_resume_transcript_missing"):
+        live.live_scheduled_repair({"scheduled_repair": plan}, target, "c" * 40, tmp_path)
+    assert not started
+
+
+def test_live_slack_decision_settles_only_after_the_workers_resume(monkeypatch):
+    """A Slack answer reaches the decision route only through a worker, so the
+    decision turn answers while the workers are held and settles afterwards."""
+    from types import SimpleNamespace
+
+    import proactive_ci_live as live
+
+    decision = {
+        "id": "offer",
+        "reference": "D-feedfacev1",
+        "question_version": 1,
+        "state": "outstanding",
+        "required_level": 4,
+        "offered": ["once", "always"],
+    }
+    waiting = {"id": "item", "decision": decision, "requests": [{"sequence": 1}]}
+    resolved = {
+        "id": "item",
+        "decision": {
+            **decision,
+            "state": "always_allowed",
+            "outcome": {"surface": "slack", "actor": {"id": "701"}},
+        },
+        "requests": [{"sequence": 1}, {"sequence": 2}],
+    }
+    workers = {"running": False, "answered": False}
+
+    class Actors:
+        bot_id = "fixture-bot"
+        config = {"github": {"engineer_id": 701}}
+
+        def refuse_revoked_writer(self, item_id, offer):
+            pass
+
+        def root(self, work_item):
+            return "fixture-root"
+
+        def read_slack(self, root):
+            return [{"bot_id": self.bot_id, "text": "D-feedfacev1 needs a decision"}]
+
+        def reply_slack(self, root, text):
+            workers["answered"] = True
+            return "fake-reply"
+
+        def console(self, item_id, role, vote=None):
+            if vote is None:
+                return resolved if workers["answered"] and workers["running"] else waiting
+            if role == "reader":
+                return 403, {"detail": {"code": "not_eligible"}}
+            return 409, {"detail": {"code": "already_decided"}}
+
+    def github(method, path, token):
+        if path.endswith("/issues/51"):
+            return 200, {"number": 51, "assignees": []}
+        return 200, [
+            {"body": "D-feedfacev1 needs a decision", "performed_via_github_app": {"id": 1}}
+        ]
+
+    candidate = SimpleNamespace(
+        config=SimpleNamespace(app_id="1"),
+        github=github,
+        work_item_detail=lambda _: waiting,
+    )
+
+    def wait(label, _bound, probe, _interval):
+        result = probe()
+        assert result, f"{label} never settled while the workers were held"
+        return result
+
+    monkeypatch.setattr(live.fe, "_wait", wait)
+    monkeypatch.setattr(live, "_app_token", lambda *_: "fake-token")
+    observed, settle = live._decision_turn(
+        candidate,
+        Actors(),
+        FixtureTarget(**TARGET),
+        {"admission": {"issue_number": 51}},
+        waiting,
+        "slack-always",
+    )
+    assert workers["answered"] and observed["decision_state"] == "always_allowed"
+    workers["running"] = True
+    assert settle() == {"duplicate": "already_decided"}
 
 
 @pytest.mark.parametrize("changed_base", [False, True])
@@ -2273,6 +2379,197 @@ def test_live_fixture_reset_only_advances_the_owned_registered_seed(monkeypatch,
         ]
 
 
+def test_live_fixture_reset_waits_for_a_just_dispatched_run_to_become_readable(monkeypatch):
+    """GitHub can answer 404 for a run it just reported dispatching, so the
+    seed reset keeps polling until the run reads back instead of failing."""
+    import proactive_ci_live as live
+
+    old_head, seed_head = "1" * 40, "2" * 40
+    repo = f"/repos/{TARGET['repository']}"
+    wrapper = f"{repo}/actions/workflows/{TARGET['wrapper_workflow_id']}"
+    monkeypatch.setattr(
+        live,
+        "_fixture_owned",
+        lambda _: ({"default_branch": "main", "seeds": {"raised-level": seed_head}}, repo, wrapper),
+    )
+    run = {
+        "id": 20,
+        "head_sha": seed_head,
+        "head_branch": "main",
+        "event": "workflow_dispatch",
+        "status": "completed",
+        "conclusion": "failure",
+    }
+    run_reads = [None, run]
+    reads = {
+        f"{repo}/git/ref/heads/main": {"object": {"sha": old_head}},
+        f"{repo}/git/commits/{seed_head}": {"sha": seed_head, "parents": [{"sha": old_head}]},
+    }
+
+    def requests(method, path, body=None):
+        if method == "GET":
+            if path == f"{repo}/actions/runs/20":
+                return run_reads.pop(0)
+            return reads[path]
+        if method == "PATCH":
+            return {"object": {"sha": seed_head}}
+        return {"workflow_run_id": 20}
+
+    def wait(label, seconds, probe, interval):
+        while not probe():
+            pass
+
+    monkeypatch.setattr(live, "_admin", requests)
+    monkeypatch.setattr(live.fe, "_wait", wait)
+    assert live._reset_fixture_ref({"fixture": TARGET}, old_head, "raised-level", seed_head) == 20
+    assert run_reads == []
+
+
+@pytest.mark.parametrize(
+    ("reads", "reason"),
+    [
+        ([None] * 3, "fixture_seed_wrapper_unreadable"),
+        (
+            [
+                {
+                    "id": 20,
+                    "head_sha": "2" * 40,
+                    "head_branch": "main",
+                    "event": "workflow_dispatch",
+                    "status": "in_progress",
+                }
+            ]
+            * 3,
+            "fixture_seed_wrapper_incomplete",
+        ),
+    ],
+)
+def test_live_fixture_reset_names_a_wrapper_run_that_never_settles(monkeypatch, reads, reason):
+    """A run that never reads back, or never completes, ends the seed reset
+    with a named stage failure instead of an escaping timeout."""
+    import proactive_ci_live as live
+    from proactive_ci_observation import Unverified
+
+    old_head, seed_head = "1" * 40, "2" * 40
+    repo = f"/repos/{TARGET['repository']}"
+    wrapper = f"{repo}/actions/workflows/{TARGET['wrapper_workflow_id']}"
+    monkeypatch.setattr(
+        live,
+        "_fixture_owned",
+        lambda _: ({"default_branch": "main", "seeds": {"raised-level": seed_head}}, repo, wrapper),
+    )
+    run_reads = list(reads)
+    fixed = {
+        f"{repo}/git/ref/heads/main": {"object": {"sha": old_head}},
+        f"{repo}/git/commits/{seed_head}": {"sha": seed_head, "parents": [{"sha": old_head}]},
+    }
+
+    def requests(method, path, body=None):
+        if method == "GET":
+            return run_reads.pop(0) if path == f"{repo}/actions/runs/20" else fixed[path]
+        if method == "PATCH":
+            return {"object": {"sha": seed_head}}
+        return {"workflow_run_id": 20}
+
+    def wait(label, seconds, probe, interval):
+        while run_reads:
+            assert not probe()
+        raise live.fe.PreflightFailed(f"timed out after {seconds}s waiting for {label}")
+
+    monkeypatch.setattr(live, "_admin", requests)
+    monkeypatch.setattr(live.fe, "_wait", wait)
+    with pytest.raises(Unverified, match=reason):
+        live._reset_fixture_ref({"fixture": TARGET}, old_head, "raised-level", seed_head)
+
+
+def test_live_campaign_records_an_unreadable_seed_run_as_its_rows(tmp_path, monkeypatch):
+    """A seed run that never reads back after the fixture ref advanced ends
+    as named failed rows in the report, not as an escaping timeout."""
+    import proactive_ci
+    import proactive_ci_live as live
+
+    base, service, github_once = TARGET["head_sha"], "e" * 40, "a" * 40
+    repo = f"/repos/{TARGET['repository']}"
+    wrapper = f"{repo}/actions/workflows/{TARGET['wrapper_workflow_id']}"
+    seeds = {"service": service, "github-once": github_once}
+    parents = {service: base, github_once: service}
+    state = {"main": base, "runs": {}}
+
+    def requests(method, path, body=None):
+        if method == "PATCH":
+            state["main"] = body["sha"]
+            return {"object": {"sha": body["sha"]}}
+        if method == "POST":
+            run_id = 30 + len(state["runs"])
+            state["runs"][run_id] = state["main"]
+            return {"workflow_run_id": run_id}
+        if path == f"{repo}/git/ref/heads/main":
+            return {"object": {"sha": state["main"]}}
+        if "/git/commits/" in path:
+            head = path.rsplit("/", 1)[1]
+            return {"sha": head, "parents": [{"sha": parents[head]}]}
+        run_id = int(path.rsplit("/", 1)[1])
+        if state["runs"][run_id] == github_once:
+            return None
+        return {
+            "id": run_id,
+            "head_sha": state["runs"][run_id],
+            "head_branch": "main",
+            "event": "workflow_dispatch",
+            "status": "completed",
+            "conclusion": "failure",
+        }
+
+    def wait(label, seconds, probe, interval):
+        for _ in range(3):
+            if probe():
+                return True
+        raise live.fe.PreflightFailed(f"timed out after {seconds}s waiting for {label}")
+
+    monkeypatch.setitem(sys.modules, "proactive_ci_scope", None)
+    monkeypatch.setattr(
+        live,
+        "_fixture_owned",
+        lambda _: ({"default_branch": "main", "seeds": seeds}, repo, wrapper),
+    )
+    monkeypatch.setattr(live, "_admin", requests)
+    monkeypatch.setattr(live.fe, "_wait", wait)
+    monkeypatch.setattr(proactive_ci, "run_leg", lambda *_: {"status": "pass", "event": "schedule"})
+    monkeypatch.setattr(
+        proactive_ci, "_verify_settings", lambda *_: {"status": "pass", "case": "settings"}
+    )
+    monkeypatch.setattr(
+        live,
+        "live_scheduled_repair",
+        lambda config, target, *_: {
+            "status": "pass",
+            "run_ids": [7],
+            "fixture_head_sha": target.head_sha,
+        },
+    )
+    monkeypatch.setattr(live, "live_scheduled_exclusions", lambda *_: {"status": "pass"})
+    config = {
+        "mode": "live",
+        "fixture": TARGET,
+        "campaign_seeds": {
+            "service": {"head_sha": service},
+            "github-once": {"head_sha": github_once},
+            "slack-always": {"head_sha": "d" * 40},
+            "unknown": {"head_sha": "f" * 40},
+        },
+    }
+
+    report = proactive_ci.execute("verify", "c" * 40, config, tmp_path, "all")
+
+    rows = {row["case"]: row for row in report["cases"]}
+    assert state["main"] == github_once
+    for name in ("github-once", "duplicate", "permissions"):
+        assert (rows[name]["status"], rows[name]["reason"]) == (
+            "fail",
+            "fixture_seed_wrapper_unreadable",
+        )
+
+
 @pytest.mark.parametrize("case", ["all", "scope"])
 def test_live_matrix_records_seed_proofs_without_a_scope_judge(tmp_path, monkeypatch, case):
     import proactive_ci
@@ -2299,9 +2596,9 @@ def test_live_matrix_records_seed_proofs_without_a_scope_judge(tmp_path, monkeyp
             report["followup"] = {"fixture_head_sha": "1" * 40, "run_ids": [10, 11]}
         return report
 
-    def cases(name):
+    def cases(name, head):
         def case(_config, target, _candidate, evidence):
-            assert (target.head_sha, evidence.name) == ("f" * 40, name)
+            assert (target.head_sha, evidence.name) == (head, name)
             observed.append(name)
             return {"status": "pass"}
 
@@ -2313,13 +2610,15 @@ def test_live_matrix_records_seed_proofs_without_a_scope_judge(tmp_path, monkeyp
     )
     monkeypatch.setattr(proactive_ci_live, "staged_fixture", seed)
     monkeypatch.setattr(proactive_ci_live, "live_scheduled_repair", repair)
-    monkeypatch.setattr(proactive_ci_live, "live_scheduled_exclusions", cases("exclusions"))
-    monkeypatch.setattr(proactive_ci_live, "live_false_success", cases("false-success"))
+    monkeypatch.setattr(
+        proactive_ci_live, "live_scheduled_exclusions", cases("exclusions", TARGET["head_sha"])
+    )
+    monkeypatch.setattr(proactive_ci_live, "live_false_success", cases("false-success", "f" * 40))
     config = {
         "mode": "live",
         "fixture": TARGET,
         "campaign_seeds": {
-            "service": {},
+            "service": {"head_sha": "e" * 40},
             "github-once": {"head_sha": "a" * 40},
             "slack-always": {"head_sha": "d" * 40},
             "unknown": {"head_sha": "f" * 40},
@@ -2334,6 +2633,7 @@ def test_live_matrix_records_seed_proofs_without_a_scope_judge(tmp_path, monkeyp
     if case == "scope":
         assert list(rows) == ["scope"]
         assert observed == ["service", "github-once", "slack-always"]
+        assert [name for _, name, _ in advances] == ["service", "github-once", "slack-always"]
         return
     assert list(rows) == list(proactive_ci.CASES)
     assert {
@@ -2344,14 +2644,73 @@ def test_live_matrix_records_seed_proofs_without_a_scope_judge(tmp_path, monkeyp
     assert sum(row["status"] == "pass" for row in rows.values()) == 9
     assert rows["unknown"]["run_ids"] == [7, 8]
     assert observed == [
+        "exclusions",
         "service",
         "github-once",
         "slack-always",
         "unknown",
-        "exclusions",
         "false-success",
     ]
+    assert advances[0] == (TARGET["head_sha"], "service", "e" * 40)
     assert advances[-1] == ("1" * 40, "unknown", "f" * 40)
+
+
+def test_live_campaign_reads_exclusions_before_any_seed_turns_the_target_red(tmp_path, monkeypatch):
+    """already_fixed judges the newest completed child run on the target ref.
+
+    Every staged seed leaves a red run there, so the exclusion replay must
+    observe the green baseline first, and the service seed is staged from it.
+    """
+    import proactive_ci
+    import proactive_ci_live
+
+    timeline = []
+
+    def stage(_config, fixture, before, name, head, assertion):
+        from dataclasses import replace
+
+        assert fixture.head_sha == before
+        timeline.append(("stage", name, before))
+        return replace(fixture, head_sha=head, wrapper_run_id=900, assertion=assertion)
+
+    def repair(config, target, _candidate, _evidence):
+        report = {"status": "pass", "run_ids": [7, 8], "fixture_head_sha": target.head_sha}
+        if config["scheduled_repair"]["seed"] == "slack-always":
+            report["followup"] = {"fixture_head_sha": "1" * 40, "run_ids": [10, 11]}
+        return report
+
+    def exclusions(_config, target, _candidate, _evidence):
+        timeline.append(("exclusions", target.head_sha))
+        return {"status": "pass"}
+
+    monkeypatch.setitem(sys.modules, "proactive_ci_scope", None)
+    monkeypatch.setattr(proactive_ci, "run_leg", lambda *_: {"status": "pass", "event": "schedule"})
+    monkeypatch.setattr(
+        proactive_ci, "_verify_settings", lambda *_: {"status": "pass", "case": "settings"}
+    )
+    monkeypatch.setattr(proactive_ci_live, "staged_fixture", stage)
+    monkeypatch.setattr(proactive_ci_live, "live_scheduled_repair", repair)
+    monkeypatch.setattr(proactive_ci_live, "live_scheduled_exclusions", exclusions)
+    monkeypatch.setattr(proactive_ci_live, "live_false_success", lambda *_: {"status": "pass"})
+    config = {
+        "mode": "live",
+        "fixture": TARGET,
+        "campaign_seeds": {
+            "service": {"head_sha": "e" * 40},
+            "github-once": {"head_sha": "a" * 40},
+            "slack-always": {"head_sha": "d" * 40},
+            "unknown": {"head_sha": "f" * 40},
+        },
+    }
+
+    report = proactive_ci.execute("verify", "c" * 40, config, tmp_path, "all")
+
+    rows = {row["case"]: row for row in report["cases"]}
+    assert rows["exclusions"]["status"] == "pass"
+    assert timeline[:2] == [
+        ("exclusions", TARGET["head_sha"]),
+        ("stage", "service", TARGET["head_sha"]),
+    ]
 
 
 def test_live_cli_records_an_invalid_route_after_a_consumed_slot(tmp_path, monkeypatch, candidate):
@@ -2359,6 +2718,7 @@ def test_live_cli_records_an_invalid_route_after_a_consumed_slot(tmp_path, monke
     from proactive_ci_observation import write_observation
 
     staged_head = "a" * 40
+    service_head = "e" * 40
     slots = []
     advances = []
     scheduled_repair = proactive_ci_live.live_scheduled_repair
@@ -2387,6 +2747,9 @@ def test_live_cli_records_an_invalid_route_after_a_consumed_slot(tmp_path, monke
     )
     monkeypatch.setattr(proactive_ci_live, "staged_fixture", stage)
     monkeypatch.setattr(proactive_ci_live, "live_scheduled_repair", repair)
+    monkeypatch.setattr(
+        proactive_ci_live, "live_scheduled_exclusions", lambda *_: {"status": "pass"}
+    )
     monkeypatch.setattr(proactive_ci_live, "_fixture_owned", lambda *_: None)
     monkeypatch.setattr(proactive_ci_live, "_run_candidate", external_effect)
     monkeypatch.setattr(proactive_ci_live, "reserve_session", external_effect)
@@ -2398,7 +2761,7 @@ def test_live_cli_records_an_invalid_route_after_a_consumed_slot(tmp_path, monke
             "mode": "live",
             "fixture": TARGET,
             "campaign_seeds": {
-                "service": {},
+                "service": {"head_sha": service_head},
                 "github-once": {
                     "head_sha": staged_head,
                     "model_mode": "live",
@@ -2439,7 +2802,10 @@ def test_live_cli_records_an_invalid_route_after_a_consumed_slot(tmp_path, monke
     assert rows["repair"]["model_slot"] == 1
     assert rows["repair"]["run_ids"] == [7, 8]
     assert slots == [1]
-    assert advances == [(TARGET["head_sha"], "github-once", staged_head)]
+    assert advances == [
+        (TARGET["head_sha"], "service", service_head),
+        (service_head, "github-once", staged_head),
+    ]
 
 
 @pytest.mark.parametrize("step_result", ["failure", "skipped"])
@@ -2589,3 +2955,172 @@ def test_live_cleanup_restores_the_original_tree_after_an_early_failure(monkeypa
     live._restore_fixture(fixture)
     assert state["head"] == restored
     live._restore_fixture(fixture)
+
+
+@pytest.mark.parametrize(
+    ("method", "fields"),
+    [
+        ("conversations.info", {"channel": "fixture-channel"}),
+        ("conversations.history", {"channel": "fixture-channel", "limit": 100}),
+        ("conversations.replies", {"channel": "fixture-channel", "ts": "1.2"}),
+        ("chat.delete", {"channel": "fixture-channel", "ts": "1.2"}),
+    ],
+)
+def test_live_actor_slack_calls_send_form_encoded_arguments(monkeypatch, method, fields):
+    """Slack reads arguments of methods such as conversations.info only from a
+    form or query string. A JSON body is answered with invalid_arguments."""
+    import proactive_ci_live_actors
+
+    def fake_post(url, *, headers, timeout, follow_redirects, trust_env, **body):
+        assert url == f"https://slack.com/api/{method}"
+        assert headers == {"Authorization": "Bearer xoxp-fixture"}
+        if "json" in body or body.get("data") != fields:
+            return httpx.Response(200, json={"ok": False, "error": "invalid_arguments"})
+        return httpx.Response(200, json={"ok": True, "method": method})
+
+    monkeypatch.setattr(proactive_ci_live_actors.httpx, "post", fake_post)
+    actors = object.__new__(proactive_ci_live_actors.LiveActors)
+    actors.tokens = {"writer": "xoxp-fixture"}
+
+    assert actors.slack("writer", method, **fields) == {"ok": True, "method": method}
+
+
+def test_live_actor_finds_and_cleans_the_public_role_factory_root(monkeypatch):
+    """A public factory channel posts the root as "Factory run <work item id>",
+    with no repository or issue link, so the harness finds and cleans the
+    thread by work item."""
+    import proactive_ci_live_actors
+
+    item, other = "7f7c1ba3-cfd2-41a4-95bd-3067177298ec", "0d3e3a1e-0000-4000-8000-000000000001"
+    history = [
+        {"ts": "3.0", "bot_id": "fixture-bot", "text": f"Factory run {other}"},
+        {"ts": "2.0", "bot_id": "fixture-bot", "text": f"Factory run {item}"},
+        {"ts": "1.0", "user": "fixture-writer", "text": f"Factory run {item}"},
+    ]
+    replies = [
+        {"ts": "2.0", "bot_id": "fixture-bot", "text": f"Factory run {item}"},
+        {"ts": "2.1", "bot_id": "fixture-bot", "text": "needs a decision (D-b9d754aev1)."},
+    ]
+    deleted = []
+
+    def slack(role, method, **fields):
+        if method == "conversations.history":
+            return {"ok": True, "messages": history, "has_more": False}
+        if method == "conversations.replies":
+            assert fields["ts"] == "2.0"
+            return {"ok": True, "messages": replies, "has_more": False}
+        assert (role, method) == ("bot", "chat.delete")
+        deleted.append(fields["ts"])
+        return {"ok": True}
+
+    def wait(_label, _timeout, probe, _interval):
+        found = probe()
+        assert found
+        return found
+
+    monkeypatch.setattr(proactive_ci_live_actors.fe, "_wait", wait)
+    actors = object.__new__(proactive_ci_live_actors.LiveActors)
+    actors.bot_id = "fixture-bot"
+    actors.target = FixtureTarget(**TARGET)
+    actors.channel = "fixture-channel"
+    actors.roots, actors.messages, actors.owned_items = set(), set(), {item}
+    actors.since = "0.5"
+    actors.slack = slack
+
+    assert actors.root(item) == "2.0"
+    actors.roots.clear()
+    assert actors.cleanup() == {"deleted_messages": 2}
+    assert deleted == ["2.1", "2.0"]
+
+
+def _paged_actors(pages, deleted):
+    import proactive_ci_live_actors
+
+    def slack(role, method, **fields):
+        if method == "conversations.history":
+            assert fields["oldest"] == "1.5"
+            return pages[fields.get("cursor")]
+        if method == "conversations.replies":
+            return {"ok": True, "messages": [{"ts": fields["ts"], "bot_id": "fixture-bot"}]}
+        assert (role, method) == ("bot", "chat.delete") or role == "writer"
+        deleted.append(fields["ts"])
+        return {"ok": True}
+
+    actors = object.__new__(proactive_ci_live_actors.LiveActors)
+    actors.bot_id = "fixture-bot"
+    actors.channel = "fixture-channel"
+    actors.roots, actors.messages = set(), set()
+    actors.owned_items = {"7f7c1ba3-cfd2-41a4-95bd-3067177298ec"}
+    actors.since = "1.5"
+    actors.slack = slack
+    return actors
+
+
+def test_live_actor_cleanup_pages_through_the_window_to_an_owned_root():
+    """A busy channel pushes the owned factory root onto a later page of the
+    bounded history window."""
+    item = "7f7c1ba3-cfd2-41a4-95bd-3067177298ec"
+    unrelated = [{"ts": f"9.{n:03d}", "text": "unrelated"} for n in range(200)]
+    pages = {
+        None: {
+            "ok": True,
+            "messages": unrelated,
+            "has_more": True,
+            "response_metadata": {"next_cursor": "page-2"},
+        },
+        "page-2": {
+            "ok": True,
+            "messages": [{"ts": "2.0", "bot_id": "fixture-bot", "text": f"Factory run {item}"}],
+            "has_more": False,
+        },
+    }
+    deleted = []
+    actors = _paged_actors(pages, deleted)
+
+    assert actors.cleanup() == {"deleted_messages": 1}
+    assert deleted == ["2.0"]
+
+
+def test_live_actor_cleanup_deletes_known_messages_before_refusing_an_unfinished_scan():
+    from proactive_ci_observation import Unverified
+
+    pages = {None: {"ok": True, "messages": [], "has_more": True}}
+    deleted = []
+    actors = _paged_actors(pages, deleted)
+    actors.roots.add("3.0")
+    actors.messages.add(("writer", "3.1"))
+
+    with pytest.raises(Unverified, match="fixture_slack_cleanup_history_unverified"):
+        actors.cleanup()
+    assert deleted == ["3.1", "3.0"]
+
+
+def test_live_actor_cleanup_reads_only_the_history_since_the_actors_started():
+    """A shared test channel holds more than one page of history, so the
+    cleanup scan is bounded to the messages posted since the actors started."""
+    import proactive_ci_live_actors
+
+    item = "7f7c1ba3-cfd2-41a4-95bd-3067177298ec"
+    root = {"ts": "2.0", "bot_id": "fixture-bot", "text": f"Factory run {item}"}
+    deleted = []
+
+    def slack(role, method, **fields):
+        if method == "conversations.history":
+            if fields.get("oldest") != "1.5":
+                return {"ok": True, "messages": [{"ts": "1.0", "text": "older"}], "has_more": True}
+            return {"ok": True, "messages": [root], "has_more": False}
+        if method == "conversations.replies":
+            return {"ok": True, "messages": [root], "has_more": False}
+        assert (role, method) == ("bot", "chat.delete")
+        deleted.append(fields["ts"])
+        return {"ok": True}
+
+    actors = object.__new__(proactive_ci_live_actors.LiveActors)
+    actors.bot_id = "fixture-bot"
+    actors.channel = "fixture-channel"
+    actors.roots, actors.messages, actors.owned_items = set(), set(), {item}
+    actors.since = "1.5"
+    actors.slack = slack
+
+    assert actors.cleanup() == {"deleted_messages": 1}
+    assert deleted == ["2.0"]

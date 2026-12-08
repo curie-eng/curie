@@ -1226,9 +1226,15 @@ def _reset_fixture_ref(
     if not isinstance(run, dict) or type(run.get("workflow_run_id")) is not int:
         raise Unverified("fixture_seed_dispatch_unverified")
     run_id = run["workflow_run_id"]
+    readable = False
 
     def completed() -> bool:
-        observed = _admin("GET", f"{repo}/actions/runs/{run_id}") or {}
+        nonlocal readable
+        observed = _admin("GET", f"{repo}/actions/runs/{run_id}")
+        if observed is None:
+            # GitHub can answer 404 for a run it just reported dispatching.
+            return False
+        readable = True
         if (
             observed.get("id") != run_id
             or observed.get("head_sha") != head
@@ -1242,7 +1248,12 @@ def _reset_fixture_ref(
             raise Unverified("fixture_seed_wrapper_not_red")
         return True
 
-    fe._wait("the fixture seed's exact-head workflow", 1200, completed, 5)
+    try:
+        fe._wait("the fixture seed's exact-head workflow", 1200, completed, 5)
+    except fe.PreflightFailed:
+        raise Unverified(
+            "fixture_seed_wrapper_incomplete" if readable else "fixture_seed_wrapper_unreadable"
+        ) from None
     return run_id
 
 
@@ -1842,7 +1853,13 @@ def _decision_turn(
     admission: dict[str, Any],
     item: dict[str, Any],
     seed: str,
-) -> dict[str, Any]:
+) -> tuple[dict[str, Any], Callable[[], dict[str, Any]]]:
+    """Answer the outstanding decision while the workers are held.
+
+    The answer is settled by the returned callable once the workers resume: a
+    Slack answer reaches the decision route only through a worker, so waiting
+    for it here, with the workers held, can never resolve.
+    """
     from proactive_ci_live_actors import console_vote, unassigned
 
     decision = item["decision"]
@@ -1856,8 +1873,8 @@ def _decision_turn(
     ):
         raise Unverified("scheduled_decision_offer_invalid")
     issue = admission["admission"]["issue_number"]
-    root = actors.root(issue)
     item_id = item["id"]
+    root = actors.root(item_id)
     token = _app_token(candidate, target)
     issue_path = f"/repos/{target.repository}/issues/{issue}"
     status, ticket = candidate.github("GET", issue_path, token=token)
@@ -1938,9 +1955,10 @@ def _decision_turn(
             raise Unverified("scheduled_decision_continuation_unverified")
         return current
 
-    accepted = fe._wait("the same item resolved once", 180, resolved, 3)
-    duplicate = None
-    if surface != "console":
+    def settle() -> dict[str, Any]:
+        accepted = fe._wait("the same item resolved once", 180, resolved, 3)
+        if surface == "console":
+            return {"duplicate": None}
         status, repeated = actors.console(item_id, "writer", console_vote(decision, "once"))
         if status != 409 or repeated.get("detail", {}).get("code") != "already_decided":
             raise Unverified("scheduled_cross_surface_duplicate_unverified")
@@ -1951,17 +1969,17 @@ def _decision_turn(
             or len(after_repeat["requests"]) != len(accepted["requests"])
         ):
             raise Unverified("scheduled_cross_surface_duplicate_changed_state")
-        duplicate = "already_decided"
+        return {"duplicate": "already_decided"}
+
     return {
         "actor_role": actor_role,
         "answer_id": answer,
         "decision_reference": reference,
         "decision_state": expected_state,
-        "duplicate": duplicate,
         "reader_refused": True,
         "revoked_writer_refused": True,
         "slack_root": root,
-    }
+    }, settle
 
 
 def _policy_readback(candidate: Candidate) -> dict[str, Any]:
@@ -2028,7 +2046,7 @@ def _raised_level_repair(
             if admitted["status"] != "pass":
                 raise Unverified(admitted["reason"])
             known.append(admitted["admission"]["issue_number"])
-            actors.owned_issues.update(known)
+            actors.owned_items.add(admitted["admission"]["work_item_id"])
             if admitted["admission"].get("other_items") != []:
                 raise Unverified("scheduled_raised_level_multiple_items")
             _scheduled_wait_for_turn(candidate, admitted, needs_decision=False)
@@ -2081,6 +2099,9 @@ def live_scheduled_repair(
         raise Unverified("scheduled_raised_level_fixture_missing")
     if model not in ("live", "scripted"):
         raise Unverified("scheduled_repair_model_mode_invalid")
+    if model == "scripted" and needs_decision:
+        if not isinstance(config["scheduled_repair"].get("resume_transcript"), str):
+            raise Unverified("scheduled_resume_transcript_missing")
     session = _scheduled_session(config, target, sha) if model == "live" else None
     resume = None
     if session is not None and needs_decision:
@@ -2173,7 +2194,11 @@ def live_scheduled_repair(
                         if type(row.get("issue_number")) is int
                     )
                     if actors is not None:
-                        actors.owned_issues.update(known)
+                        actors.owned_items.update(
+                            row["work_item_id"]
+                            for row in output.get("items") or ()
+                            if isinstance(row.get("work_item_id"), str)
+                        )
                     admission = leg_2_report(target, output)
                     write_observation(evidence / "scheduled-admission.json", admission)
                     if admission["status"] != "pass":
@@ -2196,7 +2221,7 @@ def live_scheduled_repair(
                         candidate, admission, needs_decision=needs_decision
                     )
                     if actors is not None:
-                        root = actors.root(observed["issue_number"])
+                        root = actors.root(observed["work_item_id"])
                         reference = stopped["decision"]["reference"]
                         fe._wait(
                             "the Slack offer before pausing the workers",
@@ -2218,7 +2243,7 @@ def live_scheduled_repair(
             answer: dict[str, Any] = {"actor_role": "factory_app"}
             continuation_usage = None
             if actors is not None:
-                answer = _decision_turn(
+                answer, settle = _decision_turn(
                     candidate,
                     actors,
                     target,
@@ -2231,6 +2256,7 @@ def live_scheduled_repair(
                 ) as continuation_usage:
                     try:
                         _workers(candidate, 1)
+                        answer.update(settle())
                         resolution = (
                             "always allowed"
                             if answer["decision_state"] == "always_allowed"

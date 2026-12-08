@@ -7,6 +7,7 @@ import asyncio
 import json
 import subprocess
 import sys
+from collections.abc import Callable
 from dataclasses import asdict, replace
 from datetime import UTC, datetime
 from pathlib import Path
@@ -371,6 +372,26 @@ def verify(
     }
 
 
+def _campaign_judge(
+    name: str,
+    judge: Callable[[dict[str, Any], FixtureTarget, str, Path], dict[str, Any]],
+    config: dict[str, Any],
+    fixture: FixtureTarget,
+    candidate: str,
+    evidence: Path,
+) -> dict[str, Any]:
+    directory = evidence / name
+    directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+    try:
+        product = judge(config, fixture, candidate, directory)
+    except Unverified as error:
+        product = {"status": "fail", "reason": str(error)}
+    row = {**_step(name, candidate, "scheduled fixture", []), **product}
+    if product["status"] == "pass":
+        row.pop("reason", None)
+    return row
+
+
 def verify_live_campaign(
     candidate: str,
     config: dict[str, Any],
@@ -405,6 +426,12 @@ def verify_live_campaign(
         rows["settings"] = settings
         if settings["status"] != "pass":
             return {"status": "fail", "cases": [settings], "schedule": schedule}
+        # already_fixed judges the newest completed child run on the target ref,
+        # and every staged seed below leaves a red run there. Replay the
+        # exclusions while the fixture still sits on its green baseline.
+        rows["exclusions"] = _campaign_judge(
+            "exclusions", live_scheduled_exclusions, config, fixture, candidate, evidence
+        )
 
     seed_rows = {
         "service": ("nightly", "repair"),
@@ -416,15 +443,14 @@ def verify_live_campaign(
     for seed in order:
         plan = plans[seed]
         try:
-            if seed != "service":
-                fixture = staged_fixture(
-                    config,
-                    fixture,
-                    fixture.head_sha,
-                    seed,
-                    plan["head_sha"],
-                    SEEDS[seed].assertion,
-                )
+            fixture = staged_fixture(
+                config,
+                fixture,
+                fixture.head_sha,
+                seed,
+                plan["head_sha"],
+                SEEDS[seed].assertion,
+            )
             row = live_scheduled_repair(
                 {
                     **config,
@@ -484,19 +510,9 @@ def verify_live_campaign(
         )
         return {"status": outcome["status"], "cases": [outcome], "schedule": schedule}
     if "scope" in rows:
-        for name, judge in (
-            ("exclusions", live_scheduled_exclusions),
-            ("false-success", live_false_success),
-        ):
-            directory = evidence / name
-            directory.mkdir(mode=0o700, parents=True, exist_ok=True)
-            try:
-                product = judge(config, fixture, candidate, directory)
-            except Unverified as error:
-                product = {"status": "fail", "reason": str(error)}
-            rows[name] = {**_step(name, candidate, "scheduled fixture", []), **product}
-            if product["status"] == "pass":
-                rows[name].pop("reason", None)
+        rows["false-success"] = _campaign_judge(
+            "false-success", live_false_success, config, fixture, candidate, evidence
+        )
 
     missing = set(CASES) - rows.keys()
     if missing:

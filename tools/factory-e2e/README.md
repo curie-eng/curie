@@ -2037,8 +2037,11 @@ identifier read from the factory App verdict and checked against Actions.
 
 The live `all` and `scope` cases use `campaign_seeds`, keyed by `service`,
 `github-once`, `slack-always`, and `unknown`. Each entry supplies the
-`scheduled_repair` configuration above. The initial `fixture` is the service
-seed. Later entries name their staged commit as `head_sha`. `slack-always`
+`scheduled_repair` configuration above and names its staged commit as
+`head_sha`. The initial `fixture` is the green baseline, and the newest
+completed child run on its target ref must be green. The `all` case replays
+`exclusion_runs` first, because `already_fixed` reads that newest run and every
+staged seed leaves a red one; it then stages the service seed. `slack-always`
 also supplies a `followup` entry for the raised-level seed. That turn uses the
 same install, workflow and policy after the Slack decision.
 
