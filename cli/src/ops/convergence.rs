@@ -952,6 +952,25 @@ where
     results
 }
 
+/// Read every key with bounded concurrency into a map keyed by that key. Every
+/// read runs to completion; the first failure in key order wins.
+async fn read_each<T, F, Fut>(keys: BTreeSet<String>, read: F) -> Result<BTreeMap<String, T>>
+where
+    F: Fn(String) -> Fut,
+    Fut: std::future::Future<Output = Result<T>>,
+{
+    let read = &read;
+    let keys = keys.into_iter().collect();
+    run_bounded_collect(keys, MAX_CONCURRENT_KUBECTL_READS, |key| async move {
+        let value = read(key.clone()).await?;
+        Ok((key, value))
+    })
+    .await
+    .into_iter()
+    .map(|(_, outcome)| outcome)
+    .collect()
+}
+
 /// Every facet, for a sample in which nothing about the target was observed.
 const UNOBSERVED: [Facet; 8] = [
     Facet::Image,
@@ -1033,12 +1052,10 @@ async fn observe_inner(
         );
         result.terminal = true;
     }
-    let mut namespaces: BTreeMap<String, Vec<Value>> = BTreeMap::new();
-    for object in expected {
-        namespaces
-            .entry(namespace(object, opts).to_owned())
-            .or_default();
-    }
+    let mut namespaces: BTreeSet<String> = expected
+        .iter()
+        .map(|object| namespace(object, opts).to_owned())
+        .collect();
     let mut job_hooks: Vec<(String, String)> = Vec::new();
     for hook in array(&status, "/hooks") {
         if !array(hook, "/events").iter().any(|event| {
@@ -1058,55 +1075,26 @@ async fn observe_inner(
             let hook_manifest: Value = serde_norway::from_str(text(hook, "/manifest"))
                 .context("hook manifest is malformed")?;
             let hook_ns = namespace(&hook_manifest, opts).to_owned();
-            namespaces.entry(hook_ns.clone()).or_default();
+            namespaces.insert(hook_ns.clone());
             job_hooks.push((text(hook, "/name").to_owned(), hook_ns));
         }
     }
-    let namespace_keys: Vec<String> = namespaces.keys().cloned().collect();
-    if namespace_keys.len() <= 1 {
-        for ns in namespace_keys {
-            let raw = capture(
-                workloads_command(&ns),
-                "read target workloads and pods",
-                deadlines,
-            )
-            .await?;
-            let value: Value =
-                serde_json::from_str(&raw).context("target workloads and pods are malformed")?;
-            let items = value
-                .get("items")
-                .and_then(Value::as_array)
-                .context("target workload response has no items")?
-                .clone();
-            namespaces.insert(ns, items);
-        }
-    } else {
-        let fetched = run_bounded_collect(
-            namespace_keys,
-            MAX_CONCURRENT_KUBECTL_READS,
-            |ns| async move {
-                let raw = capture(
-                    workloads_command(&ns),
-                    "read target workloads and pods",
-                    deadlines,
-                )
-                .await?;
-                let value: Value = serde_json::from_str(&raw)
-                    .context("target workloads and pods are malformed")?;
-                let items = value
-                    .get("items")
-                    .and_then(Value::as_array)
-                    .context("target workload response has no items")?
-                    .clone();
-                Ok((ns, items))
-            },
+    let namespaces = read_each(namespaces, |ns| async move {
+        let raw = capture(
+            workloads_command(&ns),
+            "read target workloads and pods",
+            deadlines,
         )
-        .await;
-        for (_, outcome) in fetched {
-            let (ns, items) = outcome?;
-            namespaces.insert(ns, items);
-        }
-    }
+        .await?;
+        let value: Value =
+            serde_json::from_str(&raw).context("target workloads and pods are malformed")?;
+        Ok(value
+            .get("items")
+            .and_then(Value::as_array)
+            .context("target workload response has no items")?
+            .clone())
+    })
+    .await?;
     let mut needed_nodes = BTreeSet::new();
     for object in expected {
         for pod in namespaces[namespace(object, opts)]
@@ -1134,41 +1122,19 @@ async fn observe_inner(
             }
         }
     }
-    let mut nodes = BTreeMap::new();
-    let node_names: Vec<String> = needed_nodes.into_iter().collect();
-    if node_names.len() <= 1 {
-        for name in node_names {
-            let raw = capture(node_images_command(&name), "read serving Node image inventory", deadlines).await
-                .map_err(|error| crate::exit::CliError::failure(format!(
-                    "tagged image alias requires get-node read access for the serving Pod; inspect that access or select a digest-pinned target image: {error}"
-                )).with_fix("allow read access to the serving Node or select a digest-pinned target image, then rerun the same cluster command"))?;
-            let node: Value =
-                serde_json::from_str(&raw).context("serving Node image inventory is malformed")?;
-            if text(&node, "/kind") != "Node" || text(&node, "/metadata/name") != name {
-                bail!("image inventory did not identify the serving Pod's Node; retry with a verifiable node observation");
-            }
-            nodes.insert(name, node);
+    let nodes = read_each(needed_nodes, |name| async move {
+        let raw = capture(node_images_command(&name), "read serving Node image inventory", deadlines).await
+            .map_err(|error| crate::exit::CliError::failure(format!(
+                "tagged image alias requires get-node read access for the serving Pod; inspect that access or select a digest-pinned target image: {error}"
+            )).with_fix("allow read access to the serving Node or select a digest-pinned target image, then rerun the same cluster command"))?;
+        let node: Value =
+            serde_json::from_str(&raw).context("serving Node image inventory is malformed")?;
+        if text(&node, "/kind") != "Node" || text(&node, "/metadata/name") != name {
+            bail!("image inventory did not identify the serving Pod's Node; retry with a verifiable node observation");
         }
-    } else {
-        let fetched =
-            run_bounded_collect(node_names, MAX_CONCURRENT_KUBECTL_READS, |name| async move {
-                let raw = capture(node_images_command(&name), "read serving Node image inventory", deadlines).await
-                    .map_err(|error| crate::exit::CliError::failure(format!(
-                        "tagged image alias requires get-node read access for the serving Pod; inspect that access or select a digest-pinned target image: {error}"
-                    )).with_fix("allow read access to the serving Node or select a digest-pinned target image, then rerun the same cluster command"))?;
-                let node: Value = serde_json::from_str(&raw)
-                    .context("serving Node image inventory is malformed")?;
-                if text(&node, "/kind") != "Node" || text(&node, "/metadata/name") != name {
-                    bail!("image inventory did not identify the serving Pod's Node; retry with a verifiable node observation");
-                }
-                Ok((name, node))
-            })
-            .await;
-        for (_, outcome) in fetched {
-            let (name, node) = outcome?;
-            nodes.insert(name, node);
-        }
-    }
+        Ok(node)
+    })
+    .await?;
     for object in expected {
         let items = &namespaces[namespace(object, opts)];
         if let Some(actual) = items.iter().find(|item| {
