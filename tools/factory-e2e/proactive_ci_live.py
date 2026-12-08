@@ -1221,7 +1221,9 @@ def _reset_fixture_ref(
     # ran. The ref update still requires a fast-forward to a registered commit.
     # A retried follow-up finds the ref already at its registered head and only
     # dispatches a fresh wrapper run; nothing is moved.
-    advanced = before == head and current.get("object", {}).get("sha") == head
+    advanced = (
+        seed == "raised-level" and before == head and current.get("object", {}).get("sha") == head
+    )
     if commit.get("sha") != head or (
         not advanced
         and (
@@ -2045,10 +2047,19 @@ def _raised_level_repair(
     known: list[int],
     policy_before: dict[str, Any],
     actors: Any,
+    installed: SessionRelay | None = None,
 ) -> dict[str, Any]:
+    """Run the raised-level follow-up. ``installed`` is the relay session the
+    candidate was installed with when the follow-up is its own install; a
+    second session would carry a token the installed key does not match."""
     from proactive_ci_fixture import SEEDS
     from proactive_ci_legs import leg_2_report
 
+    follow = config["scheduled_repair"]["followup"]
+    head = follow["head_sha"]
+    # Stage the registered follow-up first. A later failure here then leaves
+    # the ref where the next registered seed's parent expects it.
+    run_id = _reset_fixture_ref(config, target.head_sha, "raised-level", head)
     policy = _policy_readback(candidate)
     if (
         policy.get("version") != policy_before["version"] + 1
@@ -2060,12 +2071,17 @@ def _raised_level_repair(
         )
     ):
         raise Unverified("scheduled_workflow_increase_unverified")
-    follow = config["scheduled_repair"]["followup"]
-    head = follow["head_sha"]
-    fixture = replace(target, head_sha=head, assertion=SEEDS["raised-level"].assertion)
+    fixture = replace(
+        target, head_sha=head, assertion=SEEDS["raised-level"].assertion, wrapper_run_id=run_id
+    )
     next_config = {**config, "scheduled_repair": follow}
     live = follow.get("model_mode") == "live"
-    session = _scheduled_session(next_config, fixture, sha) if live or resume is not None else None
+    if installed is not None:
+        session = installed
+    else:
+        session = (
+            _scheduled_session(next_config, fixture, sha) if live or resume is not None else None
+        )
     if session is not None and resume is not None:
         if (
             session.slot != resume.slot + 1
@@ -2073,8 +2089,6 @@ def _raised_level_repair(
         ):
             raise Unverified("scheduled_raised_level_relay_mismatch")
         session = replace(session, route=resume.route)
-    run_id = _reset_fixture_ref(config, target.head_sha, "raised-level", head)
-    fixture = replace(fixture, wrapper_run_id=run_id)
     with _scheduled_model(next_config, candidate, session, evidence) as usage:
         try:
             _workers(candidate, 1)
@@ -2426,6 +2440,20 @@ def fixture_head(config: dict[str, Any]) -> str:
     return head
 
 
+def _followup_stageable(config: dict[str, Any], current: str, follow_head: str) -> None:
+    """The registered follow-up commit is already the ref, or a direct child of it.
+
+    A follow-up restaged after a clean is a new commit with the original tree on
+    the restore commit, so the recorded seed's own head is not the base."""
+    if current == follow_head:
+        return
+    _, repo, _ = _fixture_owned(config)
+    commit = _admin("GET", f"{repo}/git/commits/{follow_head}") or {}
+    parents = [parent.get("sha") for parent in commit.get("parents", ())]
+    if commit.get("sha") != follow_head or parents != [current]:
+        raise Unverified("scheduled_raised_level_base_mismatch")
+
+
 def live_raised_level(
     config: dict[str, Any], target: FixtureTarget, sha: str, evidence: Path
 ) -> dict[str, Any]:
@@ -2439,8 +2467,7 @@ def live_raised_level(
     follow = config["scheduled_repair"].get("followup")
     if not isinstance(follow, dict):
         raise Unverified("scheduled_raised_level_fixture_missing")
-    if target.head_sha not in (config["scheduled_repair"]["head_sha"], follow["head_sha"]):
-        raise Unverified("scheduled_raised_level_base_mismatch")
+    _followup_stageable(config, target.head_sha, follow["head_sha"])
     session_config = {**config, "scheduled_repair": follow}
     session = (
         _scheduled_session(session_config, replace(target, head_sha=follow["head_sha"]), sha)
@@ -2486,7 +2513,7 @@ def live_raised_level(
         )
         try:
             followup = _raised_level_repair(
-                config, candidate, target, sha, evidence, None, known, policy_before, None
+                config, candidate, target, sha, evidence, None, known, policy_before, None, session
             )
         except BudgetRefusal as error:
             raise Unverified(str(error)) from None

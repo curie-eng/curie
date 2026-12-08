@@ -441,6 +441,31 @@ def _fixture_at_ref(config: dict[str, Any], fixture: FixtureTarget) -> FixtureTa
         return fixture
 
 
+def _stage_unreached_followup(
+    config: dict[str, Any], plan: dict[str, Any], fixture: FixtureTarget
+) -> FixtureTarget:
+    """Move the ref onto the registered follow-up when its seed failed first.
+
+    The seeds after it are registered as its descendants, so the ref has to
+    pass through it for them to stage. Nothing runs on it: the follow-up stays
+    pending and a later retry restages it on the ref after a clean."""
+    from proactive_ci_live import staged_fixture
+
+    try:
+        if fixture.head_sha != plan["head_sha"]:
+            return fixture
+        return staged_fixture(
+            config,
+            fixture,
+            fixture.head_sha,
+            "raised-level",
+            plan["followup"]["head_sha"],
+            fixture.assertion,
+        )
+    except (Unverified, KeyError, OSError, TypeError, ValueError, subprocess.SubprocessError):
+        return fixture
+
+
 def _after_followup(fixture: FixtureTarget, follow: dict[str, Any]) -> FixtureTarget:
     from proactive_ci_fixture import SEEDS
 
@@ -590,6 +615,8 @@ def verify_live_campaign(
         if row["status"] != "pass":
             # A later seed is its own stage; a failed one never skips the rest.
             fixture = _fixture_at_ref(config, fixture)
+            if seed == "slack-always":
+                fixture = _stage_unreached_followup(config, plans[seed], fixture)
 
     rows["scope"] = _scope_judgment("live", config, candidate, evidence, "scope")
     if only_scope:

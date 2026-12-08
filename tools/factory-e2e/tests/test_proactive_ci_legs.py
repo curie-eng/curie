@@ -2943,6 +2943,7 @@ def test_live_campaign_runs_every_later_seed_and_control_after_a_failed_seed(tmp
         "service",
         "github-once",
         "slack-always",
+        "raised-level",
         "unknown",
         "false-success",
     ]
@@ -3091,6 +3092,297 @@ def test_live_campaign_retries_only_the_raised_level_stage_of_a_recorded_seed(
     assert again["status"] == "pass"
 
 
+class FakeFixtureRepo:
+    """An in-memory fixture repository behind the real ref, commit and dispatch calls.
+
+    The ref is fast-forward only and every dispatch finishes red, so tests drive
+    the real ``_reset_fixture_ref`` chain instead of stubbing the staging."""
+
+    def __init__(self, monkeypatch, parents, head, seeds):
+        import proactive_ci_live as live
+
+        self.repo = f"/repos/{TARGET['repository']}"
+        self.parents = dict(parents)
+        self.head = head
+        self.staged = []
+        self.runs = {}
+        manifest = {"default_branch": "main", "seeds": seeds}
+        wrapper = f"{self.repo}/actions/workflows/{TARGET['wrapper_workflow_id']}"
+        monkeypatch.setattr(live, "_fixture_owned", lambda _: (manifest, self.repo, wrapper))
+        monkeypatch.setattr(live, "_admin", self.request)
+        monkeypatch.setattr(
+            live.fe, "_wait", lambda _l, _s, probe, _i: probe() or pytest.fail("run not ready")
+        )
+
+    def request(self, method, path, body=None):
+        if method == "GET" and path == f"{self.repo}/git/ref/heads/main":
+            return {"object": {"sha": self.head}}
+        if method == "GET" and "/git/commits/" in path:
+            sha = path.rsplit("/", 1)[1]
+            if sha not in self.parents:
+                return None
+            parent = self.parents[sha]
+            return {"sha": sha, "parents": [{"sha": parent}] if parent else []}
+        if method == "PATCH" and path == f"{self.repo}/git/refs/heads/main":
+            assert body["force"] is False and self.parents[body["sha"]] == self.head
+            self.head = body["sha"]
+            self.staged.append(self.head)
+            return {"object": {"sha": self.head}}
+        if method == "POST" and path.endswith("/dispatches"):
+            run_id = 1000 + len(self.runs)
+            self.runs[run_id] = self.head
+            return {"workflow_run_id": run_id}
+        if method == "GET" and "/actions/runs/" in path:
+            run_id = int(path.rsplit("/", 1)[1])
+            return {
+                "id": run_id,
+                "head_sha": self.runs[run_id],
+                "head_branch": "main",
+                "event": "workflow_dispatch",
+                "status": "completed",
+                "conclusion": "failure",
+            }
+        raise AssertionError((method, path))
+
+
+def _seed_chain():
+    base, service, once, always, follow, unknown = ("b", "e", "a", "d", "1", "f")
+    parents = {c * 40: None for c in base}
+    for child, parent in ((service, base), (once, service), (always, once), (follow, always)):
+        parents[child * 40] = parent * 40
+    parents[unknown * 40] = follow * 40
+    seeds = {
+        "service": service * 40,
+        "github-once": once * 40,
+        "slack-always": always * 40,
+        "raised-level": follow * 40,
+        "unknown": unknown * 40,
+    }
+    return parents, seeds
+
+
+@pytest.mark.parametrize("seed_fails", [False, True])
+def test_live_campaign_stages_later_seeds_on_the_real_chain_after_a_failed_follow_up(
+    tmp_path, monkeypatch, seed_fails
+):
+    """A slack-always stage that fails before it stages the follow-up (the seed
+    itself, or the follow-up ahead of its reset) still leaves the ref where the
+    next registered seed's parent expects it."""
+    import proactive_ci
+    from proactive_ci_observation import Unverified
+
+    parents, seeds = _seed_chain()
+    repo = FakeFixtureRepo(monkeypatch, parents, "b" * 40, seeds)
+    real_stage = proactive_ci_live.staged_fixture
+    real_head = proactive_ci_live.fixture_head
+
+    def repair(config, target, _candidate, _evidence, on_seed=None):
+        seed = config["scheduled_repair"]["seed"]
+        row = recorded_repair(seed, target)
+        if row.pop("followup", None) is not None:
+            if seed_fails:
+                raise Unverified("scheduled_turn_failed")
+            on_seed(row)
+            raise Unverified("scheduled_workflow_increase_unverified")
+        return row
+
+    stub_campaign(monkeypatch, repair)
+    monkeypatch.setattr(proactive_ci_live, "staged_fixture", real_stage)
+    monkeypatch.setattr(proactive_ci_live, "fixture_head", real_head)
+    config = campaign_config()
+    config["fixture"]["head_sha"] = "b" * 40
+    report = proactive_ci.execute("verify", "c" * 40, config, tmp_path, "all")
+    rows = {row["case"]: row for row in report["cases"]}
+
+    assert rows["slack-always"]["status"] == "fail"
+    assert rows["unknown"]["status"] == "pass"
+    assert rows["false-success"]["status"] == "pass"
+    assert repo.staged == ["e" * 40, "a" * 40, "d" * 40, "1" * 40, "f" * 40]
+    assert not (tmp_path / "raised-level").exists()
+
+
+def test_live_follow_up_is_staged_before_anything_in_its_stage_can_fail(monkeypatch, tmp_path):
+    import proactive_ci_live as live
+    from proactive_ci_observation import Unverified
+
+    parents, seeds = _seed_chain()
+    repo = FakeFixtureRepo(monkeypatch, parents, "d" * 40, seeds)
+    config = {
+        "fixture": TARGET,
+        "scheduled_repair": {
+            "head_sha": "d" * 40,
+            "followup": {"model_mode": "scripted", "head_sha": "1" * 40},
+        },
+    }
+    target = FixtureTarget(**{**TARGET, "head_sha": "d" * 40})
+
+    def unreadable(_candidate):
+        raise Unverified("scheduled_workflow_increase_unverified")
+
+    monkeypatch.setattr(live, "_policy_readback", unreadable)
+    with pytest.raises(Unverified, match="scheduled_workflow_increase_unverified"):
+        live._raised_level_repair(
+            config, object(), target, "c" * 40, tmp_path, None, [], {"version": 1}, None
+        )
+    assert repo.head == "1" * 40 and repo.staged == ["1" * 40]
+
+
+def test_live_follow_up_restaged_on_a_restored_ref_is_accepted_and_staged(monkeypatch, tmp_path):
+    """After a clean the ref sits on a restore commit. The follow-up is restaged
+    as a new commit on it with the original tree, and the retry accepts that."""
+    import proactive_ci_live as live
+    from proactive_ci_observation import Unverified
+
+    parents, seeds = _seed_chain()
+    restore, restaged = "7" * 40, "2" * 40
+    parents[restore] = "1" * 40
+    parents[restaged] = restore
+    seeds["raised-level"] = restaged
+    repo = FakeFixtureRepo(monkeypatch, parents, restore, seeds)
+    config = {"fixture": TARGET, "scheduled_repair": {"head_sha": "d" * 40}}
+
+    live._followup_stageable(config, restore, restaged)
+    live._followup_stageable(config, restaged, restaged)
+    with pytest.raises(Unverified, match="scheduled_raised_level_base_mismatch"):
+        live._followup_stageable(config, "9" * 40, restaged)
+    with pytest.raises(Unverified, match="scheduled_raised_level_base_mismatch"):
+        live._followup_stageable(config, "d" * 40, restaged)
+
+    assert live._reset_fixture_ref(config, restore, "raised-level", restaged) >= 1000
+    assert repo.head == restaged and repo.staged == [restaged]
+
+
+def test_live_campaign_retries_a_restaged_follow_up_after_a_clean(tmp_path, monkeypatch):
+    """verify --case all with the follow-up failing, clean, then verify again:
+    the recorded seeds are reused and only the restaged follow-up runs."""
+    import proactive_ci
+    from proactive_ci_scope import record_seed
+
+    parents, seeds = _seed_chain()
+    restore, restaged = "7" * 40, "2" * 40
+    parents[restore] = "1" * 40
+    parents[restaged] = restore
+    seeds["raised-level"] = restaged
+    FakeFixtureRepo(monkeypatch, parents, restore, seeds)
+    candidate = "c" * 40
+    config = campaign_config()
+    config["fixture"]["head_sha"] = restore
+    config["campaign_seeds"]["slack-always"]["followup"]["head_sha"] = restaged
+    fixture = FixtureTarget(**config["fixture"])
+    for seed in ("service", "github-once", "slack-always"):
+        head = config["campaign_seeds"][seed]["head_sha"]
+        row = recorded_repair(seed, dataclasses.replace(fixture, head_sha=head))
+        row.pop("followup", None)
+        record_seed(tmp_path, seed, candidate, fixture, row)
+
+    def forbidden(*_, **__):
+        raise AssertionError("a recorded seed must not run again")
+
+    attempts = []
+
+    def run(candidate_config, target, sha, evidence, install):
+        attempts.append((target.head_sha, evidence.name))
+        return {
+            **recorded_repair("slack-always", target)["followup"],
+            "fixture_head_sha": restaged,
+            "status": "pass",
+            "run_ids": [931, 932, 933],
+        }
+
+    stub_campaign(monkeypatch, forbidden)
+    monkeypatch.setattr(proactive_ci_live, "_run_candidate", run)
+    report = proactive_ci.execute("verify", candidate, config, tmp_path, "scope")
+    rows = {row["case"]: row for row in report["cases"]}
+
+    assert attempts == [(restore, "raised-level")]
+    assert rows["scope"]["status"] == "pass"
+
+
+def test_live_raised_level_installs_and_relays_with_one_session(monkeypatch, tmp_path):
+    """The relay must answer to the key the candidate was installed with, so a
+    live retry builds one session, not one for the install and one for the relay."""
+    from contextlib import contextmanager
+
+    import proactive_ci_live as live
+    from proactive_ci_budget import RelayRoute
+    from proactive_ci_relay_live import SessionRelay
+
+    parents, seeds = _seed_chain()
+    repo = FakeFixtureRepo(monkeypatch, parents, "d" * 40, seeds)
+    follow = {"model_mode": "live", "head_sha": "1" * 40}
+    config = {"fixture": TARGET, "scheduled_repair": {"head_sha": "d" * 40, "followup": follow}}
+    target = FixtureTarget(**{**TARGET, "head_sha": "d" * 40})
+    built = []
+    installed = []
+    relayed = []
+
+    class Stop(Exception):
+        pass
+
+    def session(_config, _target, _sha):
+        built.append(1)
+        route = RelayRoute(
+            "https://model.example.com",
+            "claude-fixture",
+            f"token-{len(built)}",
+            {"X-Api-Key": "fake-upstream"},
+            max_tokens=8,
+            stream_only=True,
+        )
+        return SessionRelay(route, 8, 4)
+
+    @contextmanager
+    def model(_config, _candidate, spec, _evidence, **_kwargs):
+        relayed.append(spec.route.access_token)
+        raise Stop
+        yield
+
+    wrapper = TARGET["wrapper_workflow_id"]
+    policies = iter(
+        [
+            {"version": 3, "default": {}},
+            {
+                "version": 4,
+                "default": {},
+                "workflows": [
+                    {"workflow_id": wrapper, "effective": {"level": 4, "source": "override"}}
+                ],
+            },
+        ]
+    )
+
+    class Candidate:
+        evidence = {"agent_id": "agent"}
+        api_key = "key"
+        teardown = type("T", (), {"push": lambda self, *a: None})()
+
+        def api(self, *_args, **_kwargs):
+            return 200, {
+                "workflows": [
+                    {"workflow_id": wrapper, "effective": {"level": 4, "source": "override"}}
+                ]
+            }
+
+    monkeypatch.setattr(live, "_scheduled_session", session)
+    monkeypatch.setattr(live, "_scheduled_model", model)
+    monkeypatch.setattr(
+        live,
+        "_install_scheduled",
+        lambda _c, _cfg, _t, spec, _n: installed.append(spec) or (None, None),
+    )
+    monkeypatch.setattr(live, "_policy_readback", lambda _c: next(policies))
+    monkeypatch.setattr(live, "_fixture_branches", lambda *_: set())
+    monkeypatch.setattr(
+        live, "_run_candidate", lambda cfg, tgt, sha, evidence, run: run(Candidate())
+    )
+    with pytest.raises(Stop):
+        live.live_raised_level(config, target, "c" * 40, tmp_path)
+
+    assert built == [1]
+    assert [spec.route.access_token for spec in installed] == relayed == ["token-1"]
+    assert repo.staged == ["1" * 40]
+
+
 def test_live_raised_level_restores_the_seed_policy_and_runs_only_the_follow_up(
     tmp_path, monkeypatch
 ):
@@ -3126,7 +3418,8 @@ def test_live_raised_level_restores_the_seed_policy_and_runs_only_the_follow_up(
                 ]
             }
 
-    monkeypatch.setattr(live, "_fixture_owned", lambda *_: None)
+    parents, seeds = _seed_chain()
+    FakeFixtureRepo(monkeypatch, parents, seed_head, seeds)
     monkeypatch.setattr(
         live, "_run_candidate", lambda cfg, tgt, sha, evidence, run: run(Candidate())
     )
@@ -3149,13 +3442,14 @@ def test_live_raised_level_restores_the_seed_policy_and_runs_only_the_follow_up(
     assert len(candidate_teardown) == 2
 
 
-def test_live_raised_level_refuses_a_fixture_that_is_not_at_the_seed_or_follow_up_head(
+def test_live_raised_level_refuses_a_fixture_that_is_not_the_follow_up_or_its_parent(
     tmp_path, monkeypatch
 ):
     import proactive_ci_live as live
     from proactive_ci_observation import Unverified
 
-    monkeypatch.setattr(live, "_fixture_owned", lambda *_: None)
+    parents, seeds = _seed_chain()
+    FakeFixtureRepo(monkeypatch, parents, "9" * 40, seeds)
     config = {
         "scheduled_repair": {
             "head_sha": "d" * 40,
@@ -3756,6 +4050,102 @@ def test_campaign_preflight_keeps_a_missing_raised_level_stage_pending_in_run_or
     monkeypatch.setattr(proactive_ci_scope, "read_followup", lambda *_: {"status": "pass"})
     proactive_ci._campaign_preflight(config, fixture, "c" * 40, tmp_path, reused)
     assert seen == [("raised-level", "unknown"), ("unknown",)]
+
+
+@pytest.mark.parametrize("parent", ["restore", "stale"])
+def test_campaign_preflight_restaged_follow_up_is_checked_against_the_current_ref(
+    monkeypatch, parent
+):
+    """After a clean the ref is a restore commit with the baseline tree. A
+    follow-up restaged on it passes; one still parented on the old seed does not."""
+    import proactive_ci_preflight as preflight
+    from proactive_ci_observation import Unverified
+
+    repo = f"/repos/{TARGET['repository']}"
+    base, restore, restaged = "b" * 40, "7" * 40, "2" * 40
+    commits = {
+        base: (None, "0" * 40),
+        restore: ("1" * 40, "0" * 40),
+        "1" * 40: ("d" * 40, "9" * 40),
+        "d" * 40: ("a" * 40, "8" * 40),
+        "a" * 40: ("e" * 40, "8" * 40),
+        "e" * 40: (base, "8" * 40),
+        "f" * 40: (restaged, "7" * 40),
+        restaged: (restore if parent == "restore" else "d" * 40, "9" * 40),
+        "3" * 40: (restaged, "6" * 40),
+        "4" * 40: ("3" * 40, "6" * 40),
+        "5" * 40: ("4" * 40, "6" * 40),
+    }
+    config = campaign_config()
+    config["fixture"]["head_sha"] = restore
+    config["campaign_seeds"]["slack-always"]["followup"]["head_sha"] = restaged
+    config["false_success_runs"] = {
+        "ineffective": {"head_sha": "3" * 40},
+        "skipped": {"head_sha": "4" * 40},
+        "weakened": {"head_sha": "5" * 40},
+    }
+    config["exclusion_runs"] = {
+        reason: 90 + i
+        for i, reason in enumerate(
+            ("wrong_branch", "failed_before_tests", "already_fixed", "cron_not_selected")
+        )
+    }
+    manifest = {
+        "default_branch": "main",
+        "seed_head": base,
+        "required_check": TARGET["job"],
+        "seeds": {
+            "service": "e" * 40,
+            "github-once": "a" * 40,
+            "slack-always": "d" * 40,
+            "raised-level": restaged,
+            "unknown": "f" * 40,
+            "ineffective": "3" * 40,
+            "skipped": "4" * 40,
+            "weakened": "5" * 40,
+        },
+    }
+
+    def request(method, path, body=None):
+        assert method == "GET"
+        if path == f"{repo}/branches/main":
+            return {"commit": {"sha": restore}}
+        if path == repo:
+            return {"default_branch": "main"}
+        if "/git/commits/" in path:
+            sha = path.rsplit("/", 1)[1]
+            if sha not in commits:
+                return None
+            head, tree = commits[sha]
+            return {"sha": sha, "tree": {"sha": tree}, "parents": [{"sha": head}] if head else []}
+        if "/actions/workflows/" in path:
+            return {
+                "workflow_runs": [
+                    {
+                        "id": 55,
+                        "workflow_id": TARGET["child_workflow_id"],
+                        "head_branch": "main",
+                        "head_sha": restore,
+                        "status": "completed",
+                        "conclusion": "success",
+                    }
+                ]
+            }
+        if path.endswith("/jobs?per_page=100"):
+            return {"jobs": [{"name": TARGET["job"], "conclusion": "success"}]}
+        if "/rules/branches/" in path or "matching-refs" in path or "state=open" in path:
+            return []
+        run_id = int(path.rsplit("/", 1)[1])
+        return {"id": run_id, "workflow_id": TARGET["wrapper_workflow_id"]}
+
+    monkeypatch.setattr(preflight, "_admin", request)
+    monkeypatch.setattr(preflight, "required_check_names", lambda *_: [TARGET["job"]])
+    fixture = FixtureTarget(**config["fixture"])
+    if parent == "restore":
+        preflight._fixture_state(config, fixture, repo, manifest, ("raised-level",))
+    else:
+        with pytest.raises(Unverified, match="campaign_fixture_seed_parent_mismatch_raised-level"):
+            preflight._fixture_state(config, fixture, repo, manifest, ("raised-level",))
 
 
 def test_slot_authorization_gives_a_retried_raised_level_stage_its_own_slot(monkeypatch):

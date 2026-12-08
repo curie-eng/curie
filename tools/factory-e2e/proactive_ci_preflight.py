@@ -373,9 +373,6 @@ def _fixture_state(
         if seed in ("slack-always", FOLLOWUP):
             order.append("raised-level")
     before = fixture.head_sha
-    if order[:1] == ["raised-level"]:
-        # Only the follow-up is pending: the fixture sits at its recorded seed.
-        before = expected["slack-always"]
     for seed in (*order, *_CONTROLS):
         head = expected[seed]
         if not isinstance(head, str) or not re.fullmatch(r"[a-f0-9]{40}", head):
