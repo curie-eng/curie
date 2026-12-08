@@ -2046,8 +2046,9 @@ The private cleanup manifest registers the candidate fixture commits in
 `seeds`, keyed by seed or negative control. Each such commit must directly
 descend from the preceding fixture head. The harness advances the owned
 fixture ref without a force update and reads back the dispatched wrapper on
-the new head. Register a final `restore` commit with the original fixture
-tree for cleanup. The `exclusion_runs` map names one actual wrapper per reason
+the new head. Cleanup restores the original fixture tree with a fast-forward
+commit even if the campaign stopped between seeds. The `exclusion_runs` map names
+one actual wrapper per reason
 (`wrong_branch`, `failed_before_tests`, `already_fixed`, and `cron_not_selected`).
 The `false_success_runs` map names the staged commit and replay transcript for
 each of `ineffective`, `skipped`, and `weakened`. Build these service seeds

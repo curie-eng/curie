@@ -216,13 +216,19 @@ def test_matrix_refuses_a_missing_observation(tmp_path, monkeypatch, removed):
 
 
 @pytest.mark.parametrize(
-    ("model", "foreign_head"), [("live", False), ("scripted", False), ("scripted", True)]
+    ("model", "refusal"),
+    [
+        ("live", None),
+        ("scripted", None),
+        ("scripted", "scheduled_nightly_exact_head_unverified"),
+        ("scripted", "scheduled_repair_scope_mismatch"),
+    ],
 )
 def test_live_scheduled_repair_uses_the_exact_head_and_model_mode(
     tmp_path,
     monkeypatch,
     model,
-    foreign_head,
+    refusal,
 ):
     from contextlib import contextmanager
     from types import SimpleNamespace
@@ -324,6 +330,11 @@ def test_live_scheduled_repair_uses_the_exact_head_and_model_mode(
                     "state": "open",
                     "draft": False,
                 }
+            if path.endswith("/pulls/42/files?per_page=100"):
+                files = [{"filename": "src/conversion.js", "status": "modified"}]
+                if refusal != "scheduled_repair_scope_mismatch":
+                    files.append({"filename": "src/scale.js", "status": "added"})
+                return 200, files
             if path.endswith("/issues/42/comments?per_page=100"):
                 return 200, [
                     {
@@ -339,7 +350,9 @@ def test_live_scheduled_repair_uses_the_exact_head_and_model_mode(
                 "run_attempt": 1,
                 "event": "workflow_dispatch",
                 "workflow_id": target.child_workflow_id,
-                "head_sha": target.head_sha if foreign_head else head,
+                "head_sha": target.head_sha
+                if refusal == "scheduled_nightly_exact_head_unverified"
+                else head,
                 "status": "completed",
                 "conclusion": "success",
             }
@@ -386,8 +399,8 @@ def test_live_scheduled_repair_uses_the_exact_head_and_model_mode(
         monkeypatch.setattr(live, name, replace)
     monkeypatch.setattr(live.fe, "_wait", lambda _what, _limit, read, _interval: read())
 
-    if foreign_head:
-        with pytest.raises(Unverified, match="scheduled_nightly_exact_head_unverified"):
+    if refusal:
+        with pytest.raises(Unverified, match=refusal):
             live.live_scheduled_repair(config, target, head, tmp_path)
     else:
         report = live.live_scheduled_repair(config, target, head, tmp_path)
@@ -398,6 +411,7 @@ def test_live_scheduled_repair_uses_the_exact_head_and_model_mode(
         )
         assert report["model_slot"] == (2 if model == "live" else None)
         assert report["run_ids"][-1] == 91
+        assert report["classified_scope"] == "service_structure"
     assert (calls.count("reserve"), calls[-1]) == (int(model == "live"), "workers:0")
 
 
@@ -799,3 +813,56 @@ def test_live_false_success_uses_three_scripted_model_stages(tmp_path, monkeypat
     assert result["status"] == "pass"
     assert tuple(name for name, _ in stages) == names
     assert [row["scenario"] for row in result["observations"]] == list(names)
+
+
+def test_live_cleanup_restores_the_original_tree_after_an_early_failure(monkeypatch):
+    import proactive_ci_live as live
+    from test_proactive_ci import TARGET
+
+    fixture = {"fixture": TARGET}
+    before, stopped, restored, tree = ("a" * 40, "b" * 40, "c" * 40, "d" * 40)
+    repo = f"/repos/{TARGET['repository']}"
+    wrapper = f"{repo}/actions/workflows/{TARGET['wrapper_workflow_id']}"
+    manifest = {
+        "plan": {"window_variable": "SCHEDULE_UNTIL"},
+        "default_branch": "main",
+        "seed_head": before,
+        "seeds": {"github-once": stopped},
+    }
+    monkeypatch.setattr(live, "_fixture_owned", lambda _: (manifest, repo, wrapper))
+    state = {"head": stopped, "restore_commit": None}
+
+    def api(method, path, body=None):
+        if path == wrapper + "/disable":
+            assert method == "PUT"
+            return None
+        if path == wrapper:
+            return {"state": "disabled_manually"}
+        if "/actions/variables/" in path:
+            return None
+        if "/runs?status=" in path:
+            return {"total_count": 0, "workflow_runs": []}
+        if path == f"{repo}/git/ref/heads/main":
+            return {"object": {"sha": state["head"]}}
+        if path == f"{repo}/git/commits/{before}":
+            return {"tree": {"sha": tree}}
+        if path == f"{repo}/git/commits/{stopped}":
+            return {"tree": {"sha": "e" * 40}}
+        if path == f"{repo}/git/commits/{restored}":
+            return state["restore_commit"]
+        if path == f"{repo}/git/commits":
+            assert method == "POST"
+            assert body["tree"] == tree and body["parents"] == [stopped]
+            commit = {"sha": restored, "tree": {"sha": tree}, "parents": [{"sha": stopped}]}
+            state["restore_commit"] = commit
+            return commit
+        if path == f"{repo}/git/refs/heads/main":
+            assert method == "PATCH" and body == {"sha": restored, "force": False}
+            state["head"] = restored
+            return {"object": {"sha": restored}}
+        pytest.fail(f"Unexpected fixture cleanup operation {method} {path}")
+
+    monkeypatch.setattr(live, "_admin", api)
+    live._restore_fixture(fixture)
+    assert state["head"] == restored
+    live._restore_fixture(fixture)

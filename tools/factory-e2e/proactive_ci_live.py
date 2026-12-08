@@ -1181,8 +1181,11 @@ def _fixture_owned(config: dict[str, Any]) -> tuple[dict[str, Any], str, str]:
 
 
 def _reset_fixture_ref(
-    config: dict[str, Any], before: str, seed: str, head: str, *, dispatch: bool = True
-) -> int | None:
+    config: dict[str, Any],
+    before: str,
+    seed: str,
+    head: str,
+) -> int:
     """Advance the dedicated fixture to its next registered seed without a ref rewrite."""
     manifest, repo, wrapper = _fixture_owned(config)
     planned = manifest.get("seeds", {})
@@ -1207,8 +1210,6 @@ def _reset_fixture_ref(
     updated = _admin("PATCH", f"{repo}/git/refs/heads/{ref}", {"sha": head, "force": False})
     if updated.get("object", {}).get("sha") != head:
         raise Unverified("fixture_seed_ref_unverified")
-    if not dispatch:
-        return None
     run = _admin(
         "POST",
         wrapper + "/dispatches",
@@ -1265,17 +1266,44 @@ def _restore_fixture(config: dict[str, Any]) -> None:
     if not branch_head:
         raise Unverified("fixture_baseline_head_changed")
     head = branch_head.get("object", {}).get("sha")
-    if head != manifest["seed_head"]:
-        planned = manifest.get("seeds", {})
-        restore = planned.get("restore")
-        if head not in planned.values() or not restore:
-            raise Unverified("fixture_baseline_head_changed")
-        base = _admin("GET", f"{repo}/git/commits/{manifest['seed_head']}") or {}
-        restored = _admin("GET", f"{repo}/git/commits/{restore}") or {}
-        if not base.get("tree") or restored.get("tree") != base["tree"]:
-            raise Unverified("fixture_restore_tree_unverified")
-        if head != restore:
-            _reset_fixture_ref(config, head, "restore", restore, dispatch=False)
+    if head == manifest["seed_head"]:
+        return
+    planned = manifest.get("seeds")
+    if not isinstance(planned, dict) or not planned or not isinstance(head, str):
+        raise Unverified("fixture_baseline_head_changed")
+    base = _admin("GET", f"{repo}/git/commits/{manifest['seed_head']}") or {}
+    current = _admin("GET", f"{repo}/git/commits/{head}") or {}
+    baseline_tree = (base.get("tree") or {}).get("sha")
+    if not baseline_tree:
+        raise Unverified("fixture_restore_tree_unverified")
+    if (current.get("tree") or {}).get("sha") == baseline_tree:
+        return
+    if head not in planned.values():
+        raise Unverified("fixture_baseline_head_changed")
+    created = _admin(
+        "POST",
+        f"{repo}/git/commits",
+        {"message": "Restore the scheduled CI fixture", "tree": baseline_tree, "parents": [head]},
+    )
+    restored = (created or {}).get("sha")
+    if (
+        not isinstance(restored, str)
+        or not re.fullmatch(r"[a-f0-9]{40}", restored)
+        or (created.get("tree") or {}).get("sha") != baseline_tree
+        or [parent.get("sha") for parent in created.get("parents", ())] != [head]
+    ):
+        raise Unverified("fixture_restore_commit_unverified")
+    updated = _admin(
+        "PATCH",
+        f"{repo}/git/refs/heads/{branch}",
+        {"sha": restored, "force": False},
+    )
+    after = _admin("GET", f"{repo}/git/ref/heads/{branch}") or {}
+    if (
+        updated.get("object", {}).get("sha") != restored
+        or after.get("object", {}).get("sha") != restored
+    ):
+        raise Unverified("fixture_restore_ref_unverified")
 
 
 def _clean_journal(config: dict[str, Any], sha: str, directory: Path) -> None:
@@ -1562,6 +1590,38 @@ def _published_test_failure(
     return failures[0]
 
 
+def _published_scope(
+    candidate: Candidate,
+    target: FixtureTarget,
+    repo: str,
+    token: str,
+    pull_number: int,
+) -> str:
+    from proactive_ci_fixture import SEEDS
+
+    status, files = candidate.github(
+        "GET",
+        f"{repo}/pulls/{pull_number}/files?per_page=100",
+        token=token,
+    )
+    if status != 200 or not isinstance(files, list) or not 1 <= len(files) < 100:
+        raise Unverified("scheduled_repair_scope_unreadable")
+    by_path = {row.get("filename"): row.get("status") for row in files}
+    seed = next((name for name, spec in SEEDS.items() if spec.assertion == target.assertion), None)
+    if seed == "service" and by_path == {
+        "src/conversion.js": "modified",
+        "src/scale.js": "added",
+    }:
+        return "service_structure"
+    if seed in ("github-once", "slack-always", "raised-level") and by_path == {
+        "shared/units.js": "modified",
+    }:
+        return "shared_contract"
+    if seed == "unknown" and by_path == {"label.js": "modified"}:
+        return "unknown"
+    raise Unverified("scheduled_repair_scope_mismatch")
+
+
 def _scheduled_verdict(
     candidate: Candidate,
     target: FixtureTarget,
@@ -1666,6 +1726,7 @@ def _scheduled_verdict(
             or run.get("conclusion") != "success"
         ):
             raise Unverified("scheduled_nightly_exact_head_unverified")
+        scope = None if withheld else _published_scope(candidate, target, repo, token, number)
         status, current = candidate.github("GET", f"{repo}/pulls/{number}", token=token)
         if status != 200 or current.get("head", {}).get("sha") != head:
             raise Unverified("scheduled_pull_moved_during_verdict_read")
@@ -1673,6 +1734,7 @@ def _scheduled_verdict(
             "repair_head_sha": head,
             "pull_number": number,
             "nightly_run_id": run_id,
+            "classified_scope": scope,
             **withheld,
         }
 
@@ -1940,8 +2002,6 @@ def _raised_level_repair(
             raise Unverified("scheduled_raised_level_relay_mismatch")
         session = replace(session, route=resume.route)
     run_id = _reset_fixture_ref(config, target.head_sha, "raised-level", head)
-    if run_id is None:
-        raise Unverified("scheduled_raised_level_run_missing")
     fixture = replace(fixture, wrapper_run_id=run_id)
     with _scheduled_model(next_config, candidate, session, evidence) as usage:
         try:
@@ -2326,8 +2386,6 @@ def staged_fixture(
     config: dict[str, Any], target: FixtureTarget, before: str, name: str, head: str, assertion: str
 ) -> FixtureTarget:
     wrapper = _reset_fixture_ref(config, before, name, head)
-    if wrapper is None:
-        raise Unverified("fixture_stage_dispatch_missing")
     return replace(target, wrapper_run_id=wrapper, head_sha=head, assertion=assertion)
 
 
