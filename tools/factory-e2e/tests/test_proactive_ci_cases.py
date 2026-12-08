@@ -1,7 +1,12 @@
 """Exercise each acceptance seed at the real Vitest and scheduled resolver boundaries."""
 
 import asyncio
+import subprocess
+import sys
+from pathlib import Path
+from xml.etree import ElementTree
 
+import pytest
 from curie_internal.factory_scope import ChangedPath, classify_changes, load_catalog
 from proactive_ci_observation import FixtureTarget, read_object
 from test_proactive_ci import JOB
@@ -47,3 +52,403 @@ def test_seed_boundaries_are_read_by_the_production_classifier():
     assert classify_changes(catalog, [ChangedPath("shared/units.js", "modified")]).required == 4
     outside = classify_changes(catalog, [ChangedPath("label.js", "modified")])
     assert (outside.category, outside.required) == ("unknown", None)
+
+
+def test_matrix_dispatches_every_case_with_passing_admission(monkeypatch, tmp_path):
+    import proactive_ci
+    import proactive_ci_verification
+    from proactive_ci_admission import SUBSTITUTED_TRIGGER
+
+    monkeypatch.setitem(sys.modules, "proactive_ci_scope", None)
+
+    monkeypatch.setattr(
+        proactive_ci, "_verify_settings", lambda *_: {"status": "pass", "case": "settings"}
+    )
+    monkeypatch.setattr(
+        proactive_ci,
+        "run_leg",
+        lambda *_: {
+            "status": "pass",
+            "trigger": SUBSTITUTED_TRIGGER,
+            "original_event": "workflow_dispatch",
+        },
+    )
+    visited = []
+
+    def verification(mode, config, candidate, evidence, name):
+        visited.append(name)
+        return {"status": "pass", "case": name, "observations": ["exact_head"]}
+
+    monkeypatch.setattr(proactive_ci_verification, "verification_case", verification)
+    report = proactive_ci.verify("scripted", "c" * 40, {}, tmp_path, "all")
+    assert visited == ["repair", "false-success"]
+    cases = {row["case"]: row for row in report["cases"]}
+    assert cases["repair"]["observations"] == ["exact_head"]
+    assert cases["false-success"]["observations"] == ["exact_head"]
+    for name in ("scope", "unknown"):
+        assert cases[name]["reason"] == "scope_publication_judge_unavailable"
+
+
+def test_matrix_dispatched_scope_judges_use_the_same_candidate(monkeypatch, tmp_path):
+    from types import ModuleType
+
+    import proactive_ci
+    import proactive_ci_cases
+    import proactive_ci_verification
+    from proactive_ci_admission import GENUINE_TRIGGER
+
+    monkeypatch.setattr(
+        proactive_ci,
+        "run_leg",
+        lambda *_: {"status": "pass", "trigger": GENUINE_TRIGGER, "original_event": "schedule"},
+    )
+    monkeypatch.setattr(
+        proactive_ci,
+        "_verify_settings",
+        lambda *_: {"status": "pass", "case": "settings"},
+    )
+    monkeypatch.setattr(
+        proactive_ci_verification, "verification_case", lambda *_: {"status": "pass"}
+    )
+    monkeypatch.setattr(
+        proactive_ci_cases,
+        "scripted_cases",
+        lambda names, *_: dict.fromkeys(
+            (name for name in names if name in proactive_ci_cases.PROBES), {"status": "pass"}
+        ),
+    )
+    scope = ModuleType("proactive_ci_scope")
+    seen = {}
+
+    def judge(mode, _config, candidate, evidence, name):
+        seen[name] = mode, candidate, evidence
+        return {"status": "fail" if name == "unknown" else "pass"}
+
+    scope.scope_case = judge
+    monkeypatch.setitem(sys.modules, scope.__name__, scope)
+    report = proactive_ci.verify("scripted", "c" * 40, {}, tmp_path, "all")
+    assert seen == {name: ("scripted", "c" * 40, tmp_path) for name in ("scope", "unknown")}
+    assert report["status"] == "fail"
+    assert [row["case"] for row in report["cases"] if row["status"] == "fail"] == ["unknown"]
+
+
+@pytest.mark.parametrize(
+    "removed",
+    [
+        None,
+        "settings",
+        "nightly",
+        "repair",
+        "github-once",
+        "slack-always",
+        "duplicate",
+        "exclusions",
+        "false-success",
+        "permissions",
+    ],
+)
+def test_matrix_refuses_a_missing_observation(tmp_path, monkeypatch, removed):
+    import proactive_ci
+    import proactive_ci_cases
+    import proactive_ci_verification
+    from proactive_ci_observation import write_observation
+    from test_proactive_ci import SETTINGS, TARGET, synthetic_recording
+    from test_proactive_ci_legs import passing_inputs
+
+    leg_recordings = passing_inputs(tmp_path)
+    recording = synthetic_recording()
+    if removed != "settings":
+        recording["settings"] = SETTINGS
+    recording_path = tmp_path / "recording.json"
+    write_observation(recording_path, recording)
+    config = {
+        "mode": "scripted",
+        "fixture": TARGET,
+        "leg_recordings": leg_recordings,
+        "recording": str(recording_path),
+    }
+    monkeypatch.setitem(sys.modules, "proactive_ci_scope", None)
+    original = proactive_ci_verification.verification_case
+
+    def verify(mode, config, candidate, evidence, name):
+        if name == removed:
+            return original(
+                mode,
+                {**config, "recording": str(tmp_path / "absent.json")},
+                candidate,
+                evidence,
+                name,
+            )
+        return {
+            "status": "pass",
+            "observations": [{"scenario": "effective", "outcome": "verified"}],
+        }
+
+    monkeypatch.setattr(proactive_ci_verification, "verification_case", verify)
+    real_subprocess = subprocess.run
+
+    def witnesses(command, **kwargs):
+        if "pytest" not in command:
+            return real_subprocess(command, **kwargs)
+        probes = set().union(*proactive_ci_cases.PROBES.values())
+        if removed in proactive_ci_cases.PROBES:
+            probes.remove(proactive_ci_cases.PROBES[removed][0])
+        root = ElementTree.Element("testsuite")
+        for module, name in probes:
+            ElementTree.SubElement(
+                root, "testcase", name=name, classname=f"apps.api.tests.{module}"
+            )
+        ElementTree.ElementTree(root).write(Path(command[-1]))
+        return subprocess.CompletedProcess(command, 0)
+
+    monkeypatch.setattr(proactive_ci_cases.subprocess, "run", witnesses)
+    report = proactive_ci.verify("scripted", "c" * 40, config, tmp_path, "all")
+    cases = {row["case"]: row for row in report["cases"]}
+    assert cases["scope"]["status"] == "pending"
+    assert cases["unknown"]["status"] == "pending"
+    if removed is None:
+        assert report["status"] == "pass"
+        assert sum(row["status"] == "pass" for row in cases.values()) == 9
+        return
+    assert report["status"] == "fail"
+    assert cases[removed]["status"] == "fail"
+    assert cases["settings" if removed != "settings" else "repair"]["status"] == "pass"
+
+
+@pytest.mark.parametrize(
+    ("model", "foreign_head"), [("live", False), ("scripted", False), ("scripted", True)]
+)
+def test_live_scheduled_repair_uses_the_exact_head_and_model_mode(
+    tmp_path,
+    monkeypatch,
+    model,
+    foreign_head,
+):
+    from contextlib import contextmanager
+    from types import SimpleNamespace
+
+    import proactive_ci_live as live
+    from proactive_ci_budget import RelayRoute
+    from proactive_ci_observation import Unverified, write_observation
+    from proactive_ci_relay_live import SessionRelay
+    from test_proactive_ci import TARGET
+    from test_proactive_ci_legs import SCHEDULED, admission_output
+
+    recording = read_object(SCHEDULED)
+    target = FixtureTarget(**recording["target"])
+    _, output = admission_output(recording)
+    output["items"] = [item for item in output["items"] if item["assertion"] == target.assertion]
+    output["resolution"]["admissions"] = [
+        row for row in output["resolution"]["admissions"] if row["assertion"] == target.assertion
+    ]
+    model_spec = SessionRelay(
+        RelayRoute(
+            "https://model.example.com",
+            "claude-fixture",
+            "fake-token",
+            {"X-Api-Key": "fake-upstream"},
+            max_tokens=8,
+            stream_only=True,
+        ),
+        8,
+        2,
+    )
+    transcript = tmp_path / "transcript.json"
+    write_observation(transcript, {"version": 1, "exchanges": []})
+    config = {
+        "fixture": TARGET,
+        "ledger": "unused",
+        "scheduled_repair": {
+            "model_mode": model,
+            "transcript": str(transcript),
+        },
+    }
+    calls = []
+    head = "c" * 40
+    item_id = output["items"][0]["work_item_id"]
+    relay_usage = {"overrun": False, "in_flight_output_allowance": 0, "observed_output_tokens": 4}
+
+    key_ref = tmp_path / "test-app-key"
+    key_ref.write_text("fixture-only-key")
+    secret_ref = tmp_path / "test-webhook-secret"
+    secret_ref.write_text("fixture-only-secret")
+
+    class Candidate:
+        config = live.fe.load_config(
+            {
+                "CURIE_FACTORY_APP_ID": "1",
+                "CURIE_FACTORY_INSTALLATION_ID": "2",
+                "CURIE_FACTORY_APP_PRIVATE_KEY_FILE": str(key_ref),
+                "CURIE_FACTORY_WEBHOOK_SECRET_FILE": str(secret_ref),
+                "CURIE_FACTORY_ACTOR_TOKEN": "fake-token",
+                "CURIE_FACTORY_REPO": target.repository,
+                "CURIE_FACTORY_MENTION": "fixture-app",
+                "CURIE_FACTORY_KUBE_CONTEXT": "fixture-context",
+                "CURIE_FACTORY_LAYER_REGISTRY": "registry.example.com",
+            },
+            context="fixture-context",
+        )
+        namespace = "fixture"
+        candidate = head
+        api_key = "fixture-api-key"
+        evidence = {"agent_id": "fixture-agent"}
+        teardown = live.fe.Teardown()
+
+        def default_branch_head(self):
+            return target.head_sha
+
+        def install(self, **kwargs):
+            calls.append("install")
+
+        def bind_agent(self, **kwargs):
+            calls.append("bind")
+
+        def port_forward(self):
+            calls.append("connect")
+
+        def work_item_detail(self, item):
+            assert item == item_id
+            return {
+                "id": item,
+                "decision": None,
+                "requests": [{"status": "completed", "sequence": 1, "retry_of_request_id": None}],
+                "pr": {"number": 42},
+            }
+
+        def github(self, method, path, **kwargs):
+            assert method == "GET"
+            if path.endswith("/pulls/42"):
+                return 200, {
+                    "head": {"sha": head, "repo": {"id": target.repository_id}},
+                    "base": {"ref": target.ref},
+                    "state": "open",
+                    "draft": False,
+                }
+            if path.endswith("/issues/42/comments?per_page=100"):
+                return 200, [
+                    {
+                        "performed_via_github_app": {"id": 1},
+                        "body": f"<!-- curie-scheduled-verification:{head} -->\n"
+                        f"Verified scheduled repair at `{head}`.\n"
+                        "Full nightly run 91, attempt 1.",
+                    }
+                ]
+            assert path.endswith("/actions/runs/91")
+            return 200, {
+                "id": 91,
+                "run_attempt": 1,
+                "event": "workflow_dispatch",
+                "workflow_id": target.child_workflow_id,
+                "head_sha": target.head_sha if foreign_head else head,
+                "status": "completed",
+                "conclusion": "success",
+            }
+
+    candidate = Candidate()
+
+    def admit(*args, **kwargs):
+        assert calls[-2:] == [model, "workers:1"]
+        if model == "live":
+            assert calls.index("reserve") < calls.index("workers:1")
+        calls.append("admit")
+        return output, ["kubectl", "exec", "<admission>"]
+
+    @contextmanager
+    def running_live(*args, **kwargs):
+        calls.append("live")
+        yield 8080, relay_usage
+
+    @contextmanager
+    def running_scripted(*args, **kwargs):
+        calls.append("scripted")
+        yield {"served": 4}
+
+    replacements = {
+        "_fixture_owned": lambda *a: None,
+        "_run_candidate": lambda _config, _target, _sha, _path, run: run(candidate),
+        "_relay_pod": lambda *a: "192.0.2.1",
+        "_enroll": lambda *a: None,
+        "_scheduled_policy": lambda *a: None,
+        "_fixture_branches": lambda *a: set(),
+        "_app_token": lambda *a: "fake-app-token",
+        "_workers": lambda _candidate, count: calls.append(f"workers:{count}"),
+        "_scheduled_session": lambda *a: model_spec,
+        "_run_in_api": admit,
+        "probe_model": lambda *a: None,
+        "reserve_session": lambda *a, **kw: calls.append("reserve") or SimpleNamespace(slot=2),
+        "running_relay": running_live,
+        "running_scripted_model": running_scripted,
+    }
+    for name, replace in replacements.items():
+        monkeypatch.setattr(live, name, replace)
+    monkeypatch.setattr(live.fe, "_wait", lambda _what, _limit, read, _interval: read())
+
+    if foreign_head:
+        with pytest.raises(Unverified, match="scheduled_nightly_exact_head_unverified"):
+            live.live_scheduled_service(config, target, head, tmp_path)
+    else:
+        report = live.live_scheduled_service(config, target, head, tmp_path)
+        assert (report["status"], report["repair_head_sha"], report["outcome"]) == (
+            "pass",
+            head,
+            "verified",
+        )
+        assert report["model_slot"] == (2 if model == "live" else None)
+        assert report["run_ids"][-1] == 91
+    assert (calls.count("reserve"), calls[-1]) == (int(model == "live"), "workers:0")
+
+
+def test_live_github_once_posts_the_displayed_decision_to_the_admitted_issue(monkeypatch):
+    import proactive_ci_live as live
+    from test_proactive_ci import TARGET
+
+    target = FixtureTarget(**TARGET)
+    work_item = "00000000-0000-4000-8000-000000000001"
+    decision_id = "c0ffee11-0000-4000-8000-000000000001"
+    offer = {
+        "id": decision_id,
+        "reference": "D-c0ffee11v2",
+        "required_level": 4,
+        "offered": ["once", "always"],
+        "state": "outstanding",
+    }
+    comment_path = f"/repos/{target.repository}/issues/91/comments"
+    path_receipts = []
+
+    class Candidate:
+        config = type("ActorConfig", (), {"app_id": "1"})()
+
+        def github(self, method, path, *, token):
+            assert (method, path, token) == ("GET", comment_path + "?per_page=100", "app-token")
+            return 200, [
+                {
+                    "body": "For this work item use `allow once D-c0ffee11v2 level 4`",
+                    "performed_via_github_app": {"id": 1},
+                }
+            ]
+
+        def as_actor(self, method, path, body):
+            path_receipts.append((method, path, body))
+            return 201, {"id": 5}
+
+        def work_item_detail(self, item):
+            assert item == work_item
+            return {
+                "decision": {**offer, "state": "allowed_once", "outcome": {"surface": "github"}},
+                "requests": [{"sequence": 1}, {"sequence": 2}],
+            }
+
+    monkeypatch.setattr(live, "_app_token", lambda *_: "app-token")
+
+    def wait(_label, _deadline, predicate, _interval):
+        assert predicate()
+
+    monkeypatch.setattr(live.fe, "_wait", wait)
+    reply = live._answer_github_once(
+        Candidate(),
+        target,
+        {"admission": {"issue_number": 91}},
+        {"id": work_item, "decision": offer},
+    )
+    assert reply == 5
+    assert path_receipts == [("POST", comment_path, {"body": "allow once D-c0ffee11v2 level 4"})]

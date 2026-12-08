@@ -35,6 +35,9 @@ CASES = (
     "unknown",
 )
 REHEARSAL = "relay-rehearsal"
+SCOPE_CASES = ("scope", "unknown")
+VERIFICATION_CASES = ("repair", "false-success")
+SCOPE_UNAVAILABLE = "scope_publication_judge_unavailable"
 # The admission proof's two legs (README "Scheduled CI acceptance"): leg 1 reads
 # a genuine schedule run of the real nightly, leg 2 admits a manual fixture run
 # with its event and cron substituted.
@@ -208,7 +211,15 @@ def _step(name: str, candidate: str, admission: str, failed: list[str]) -> dict[
 def verify(
     mode: str, candidate: str, config: dict[str, Any], evidence: Path, case: str
 ) -> dict[str, Any]:
-    ran = LEG_CASES if case == "all" else tuple(leg for leg in LEG_CASES if leg == case)
+    live_service = (
+        mode == "live"
+        and "scheduled_repair" in config
+        and case in ("all", "nightly", "repair", "github-once")
+    )
+    if live_service:
+        ran = ("schedule-read",)
+    else:
+        ran = LEG_CASES if case == "all" else tuple(leg for leg in LEG_CASES if leg == case)
     legs = {
         LEGS[leg][0]: (
             run_leg(leg, mode, candidate, config, evidence)
@@ -217,16 +228,95 @@ def verify(
         )
         for leg in LEG_CASES
     }
+    live_repair: dict[str, Any] | None = None
+    if live_service and legs["leg_1_schedule_read"].get("status") == "pass":
+        from proactive_ci_live import SERVICE_INSTALL, live_scheduled_service
+
+        try:
+            seed = config["scheduled_repair"].get("seed", "service")
+            if case != "all" and (case == "github-once") != (seed == "github-once"):
+                raise Unverified("scheduled_repair_seed_mismatch")
+            fixture = FixtureTarget(**config["fixture"])
+            live_repair = live_scheduled_service(
+                config, fixture, candidate, evidence / SERVICE_INSTALL
+            )
+        except Unverified as error:
+            live_repair = {"status": "fail", "reason": str(error)}
+        except (KeyError, TypeError, ValueError, OSError, subprocess.SubprocessError):
+            live_repair = {"status": "fail", "reason": "scheduled_repair_unavailable"}
+        if live_repair.get("leg_2") is not None:
+            leg_2 = {
+                **live_repair["leg_2"],
+                "candidate_sha": candidate,
+                "mode": mode,
+                "leg": "leg_2_substituted_admission",
+            }
+            legs["leg_2_substituted_admission"] = leg_2
+            write_observation(evidence / "leg-2-substituted-admission.json", leg_2)
     admission, failed = admission_label(legs)
     # A leg case reports the steps that depend on admission; settings does not.
     steps = CASES if case == "all" else ADMISSION_STEPS if case in LEG_CASES else (case,)
-    rows = [
-        _verify_settings(mode, config, candidate, evidence)
-        if name == "settings"
-        else _step(name, candidate, admission, failed)
-        for name in steps
-    ]
-    statuses = {row["status"] for row in rows}
+    judges: dict[str, dict[str, Any]] = {}
+    if live_repair is not None:
+        seed = config["scheduled_repair"].get("seed", "service")
+        live_rows = ("nightly", "repair") if seed == "service" else (seed,)
+        if case != "all" and case not in live_rows:
+            judges[case] = {"status": "fail", "reason": "scheduled_repair_seed_mismatch"}
+        else:
+            judges.update(dict.fromkeys(live_rows, live_repair))
+    if mode == "scripted" and not failed and case not in LEG_CASES:
+        from proactive_ci_cases import scripted_cases
+        from proactive_ci_verification import verification_case
+
+        repairs = {
+            name: verification_case(mode, config, candidate, evidence, name)
+            for name in VERIFICATION_CASES
+            if name in steps or (name == "repair" and "nightly" in steps)
+        }
+        judges.update(repairs)
+        judges.update(scripted_cases(steps, legs, repairs, evidence))
+        if any(name in steps for name in SCOPE_CASES):
+            try:
+                from proactive_ci_scope import scope_case
+            except ModuleNotFoundError as error:
+                if error.name != "proactive_ci_scope":
+                    raise
+                judges.update(
+                    {
+                        name: {"status": "pending", "reason": SCOPE_UNAVAILABLE}
+                        for name in SCOPE_CASES
+                    }
+                )
+            else:
+                judges.update(
+                    {
+                        name: scope_case(mode, config, candidate, evidence, name)
+                        for name in SCOPE_CASES
+                        if name in steps
+                    }
+                )
+
+    rows = []
+    for name in steps:
+        if name == "settings":
+            rows.append(_verify_settings(mode, config, candidate, evidence))
+            continue
+        row = _step(name, candidate, admission, failed)
+        if name in judges:
+            if judges[name].get("status") == "pass":
+                row.pop("reason")
+            row.update(judges[name])
+        rows.append(row)
+    statuses = {
+        row["status"]
+        for row in rows
+        if not (
+            mode == "scripted"
+            and case == "all"
+            and row["case"] in SCOPE_CASES
+            and row.get("reason") == SCOPE_UNAVAILABLE
+        )
+    }
     if any(legs[LEGS[leg][0]].get("status") != "pass" for leg in ran):
         statuses.add("fail")
     status = "fail" if "fail" in statuses else "pending" if "pending" in statuses else "pass"

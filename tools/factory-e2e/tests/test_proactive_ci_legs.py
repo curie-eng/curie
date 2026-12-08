@@ -20,7 +20,7 @@ import httpx
 import proactive_ci_admission
 import proactive_ci_live
 import pytest
-from proactive_ci import ADMISSION_STEPS, CASES, ROOT
+from proactive_ci import ADMISSION_STEPS, ROOT
 from proactive_ci_admission import (
     GENUINE_TRIGGER,
     SELECTION,
@@ -646,10 +646,15 @@ def passing_inputs(tmp_path: Path, fixture: Path = DISPATCH) -> dict:
     return write_inputs(tmp_path, nightly=load(NIGHTLY), fixture=recording, facts=facts)
 
 
+def run_admission_legs(tmp_path: Path, candidate: str, inputs: dict):
+    run_verify(tmp_path, candidate, inputs, case="schedule-read")
+    return run_verify(tmp_path, candidate, inputs, case="substituted-admission")
+
+
 def test_report_both_legs_pass_and_every_admission_step_is_labelled_substituted(
     tmp_path, candidate
 ):
-    status, observed, evidence = run_verify(tmp_path, candidate, passing_inputs(tmp_path))
+    status, observed, evidence = run_admission_legs(tmp_path, candidate, passing_inputs(tmp_path))
     assert status == 1  # downstream product checks stay pending
     assert observed["status"] == "pending"
     legs = observed["legs"]
@@ -664,9 +669,7 @@ def test_report_both_legs_pass_and_every_admission_step_is_labelled_substituted(
     )
     assert observed["admission"] == "passed (substituted trigger: event and cron)"
     rows = {row["case"]: row for row in observed["cases"]}
-    assert list(rows) == list(CASES)
-    assert "admission" not in rows["settings"]
-    assert rows["settings"]["status"] == "pass"
+    assert list(rows) == list(ADMISSION_STEPS)
     for name in ADMISSION_STEPS:
         assert rows[name]["admission"] == "passed (substituted trigger: event and cron)"
         assert rows[name]["status"] == "pending"
@@ -679,7 +682,7 @@ def test_report_both_legs_pass_and_every_admission_step_is_labelled_substituted(
 
 
 def test_report_genuine_schedule_run_is_labelled_genuine(tmp_path, candidate):
-    _, observed, _ = run_verify(tmp_path, candidate, passing_inputs(tmp_path, SCHEDULED))
+    _, observed, _ = run_admission_legs(tmp_path, candidate, passing_inputs(tmp_path, SCHEDULED))
     assert observed["status"] == "pending"
     assert observed["legs"]["leg_2_substituted_admission"]["original_event"] == "schedule"
     for row in observed["cases"]:
@@ -696,7 +699,7 @@ def test_report_never_calls_a_substituted_run_genuine(tmp_path, candidate):
         "original": {"event": "schedule", "cron": recording["target"]["cron"]},
     }
     legs = write_inputs(tmp_path, nightly=load(NIGHTLY), fixture=recording, facts=facts)
-    _, observed, _ = run_verify(tmp_path, candidate, legs)
+    _, observed, _ = run_admission_legs(tmp_path, candidate, legs)
     assert observed["legs"]["leg_2_substituted_admission"]["trigger"] == SUBSTITUTED_TRIGGER
     assert observed["admission"] == "passed (substituted trigger: event and cron)"
 

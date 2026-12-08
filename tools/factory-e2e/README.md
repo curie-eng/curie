@@ -1999,8 +1999,11 @@ refuses a request the recording does not hold. It imports the API package, so
 run it from the workspace environment (`uv run`). The live smoke installs the
 candidate with release-owned PriorityClasses and verifies its running image
 digests and revision labels. Cleanup verifies the PriorityClasses are absent.
-Downstream product cases report pending until their paths exist. A pending
-verification or an unverified cleanup exits nonzero.
+Scripted `verify --case all` also requires disposable Postgres, Redis and RustFS
+for its production intake and decision probes. The report names the exact pytest
+selectors and fails on a missing, skipped or failed probe. Before the scope
+publication package is present, only its two deferred rows are excluded from
+the scripted command's exit status. An unverified cleanup exits nonzero.
 
 The `settings` case installs the candidate with no model provider, binds the
 fixture repository in the forges configuration, creates a factory agent and
@@ -2018,8 +2021,18 @@ uses a proxy that can retry only before output begins.
 
 `verify --case relay-rehearsal` runs a live rehearsal when CONFIG contains
 `repair`. The rehearsal requires one execution to reach pending publication
-approval and proves relay usage within the slot. The scheduled repair
-acceptance case remains pending.
+approval and proves relay usage within the slot.
+
+Scheduled execution for `nightly` and `repair` uses the service seed. Set
+`scheduled_repair.model_mode` to `live` and supply `slot`, `token_limit`,
+`route`, and `authorization_ref`. This authorization pins the candidate,
+repository, namespace, failing fixture head, wrapper run, and model budget.
+Set it to `scripted` with a `transcript` for the same worker and fixture path
+using the harness replay server. This mode reserves zero sessions. For
+`github-once`, set `scheduled_repair.seed` to `github-once` and supply a
+second slot and authorization under `resume`, or a `resume_transcript` in
+scripted-model mode. The repair report includes the exact-head dispatch
+identifier read from the factory App verdict and checked against Actions.
 Supply the fixture `issue_number`, `slot`, `token_limit`, a private
 `authorization_ref`, and the relay `route`. The route uses `base_url`,
 `allowed_models`, `upstream_header_refs`, `max_tokens`, and
@@ -2107,7 +2120,7 @@ admits a manual event, and the report says which trigger each leg used. When
 the fixture's schedule does fire, leg 2 runs that genuine run with nothing
 substituted and labels it `genuine schedule`.
 
-Scripted verify replays `leg_recordings` with no network or database:
+The scripted legs replay `leg_recordings` with no network or database:
 `schedule_read` (a leg 1 recording), `substituted_admission` (a fixture
 recording) and `admission_facts` (a recorded leg 2 candidate output). Both legs
 import the API package, so run them under `uv run`; live leg 1 refuses with

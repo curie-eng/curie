@@ -524,7 +524,16 @@ def verification_case(
             )
     except Unverified as error:
         return {**row, "status": "fail", "reason": str(error)}
-    except (ScheduledRunPending, ScheduledRunUnavailable, WorkspacePreparationError):
+    except (
+        OSError,
+        KeyError,
+        TypeError,
+        ValueError,
+        subprocess.SubprocessError,
+        ScheduledRunPending,
+        ScheduledRunUnavailable,
+        WorkspacePreparationError,
+    ):
         return {**row, "status": "fail", "reason": "scripted_repair_evidence_unavailable"}
     return {
         **row,

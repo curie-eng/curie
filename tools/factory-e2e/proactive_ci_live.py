@@ -5,12 +5,13 @@ from __future__ import annotations
 import json
 import os
 import re
+import secrets
 import shutil
 import sqlite3
 import subprocess
 import uuid
-from collections.abc import Callable
-from contextlib import closing
+from collections.abc import Callable, Iterator
+from contextlib import closing, contextmanager
 from dataclasses import asdict, replace
 from datetime import UTC, datetime
 from pathlib import Path
@@ -19,9 +20,16 @@ from urllib.parse import quote
 
 import factory_e2e as fe
 from proactive_ci_admission import GENUINE_TRIGGER, SUBSTITUTED_TRIGGER
-from proactive_ci_budget import BudgetRefusal, reserve_session
+from proactive_ci_budget import BudgetRefusal, RelayRoute, reserve_session
 from proactive_ci_observation import FixtureTarget, Unverified, read_object, write_observation
-from proactive_ci_relay_live import Rehearsal, probe_model, relay_source, running_relay
+from proactive_ci_relay_live import (
+    Rehearsal,
+    SessionRelay,
+    probe_model,
+    relay_source,
+    running_relay,
+    running_scripted_model,
+)
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -33,6 +41,7 @@ _RELAY_PORT = 8080
 _SCHEDULED_MARKER = "<!-- curie-scheduled-item:"
 ADMISSION_PASSES = 3
 LEG_2_INSTALL = "leg-2-install"
+SERVICE_INSTALL = "service"
 _ISSUE_PAGES = 10
 
 
@@ -1240,7 +1249,7 @@ def _clean_candidate(config: dict[str, Any], sha: str, evidence: Path) -> None:
 
     directories = [
         directory
-        for directory in (evidence, evidence / LEG_2_INSTALL)
+        for directory in (evidence, evidence / LEG_2_INSTALL, evidence / SERVICE_INSTALL)
         if (directory / "candidate-resources.json").exists()
     ]
     # Unfinished installs first: two installs share the registry name, and a
@@ -1289,3 +1298,431 @@ def clean_fixture(config: dict[str, Any], sha: str, evidence: Path) -> dict[str,
         "fixture_baseline_verified": True,
         "candidate_cleanup_verified": True,
     }
+
+
+def _scheduled_session(config: dict[str, Any], target: FixtureTarget, sha: str) -> SessionRelay:
+    spec = config["scheduled_repair"]
+    slot, limit = spec["slot"], spec["token_limit"]
+    route = RelayRoute.from_config(spec["route"], secrets.token_urlsafe(32))
+    if (
+        type(slot) is not int
+        or slot < 1
+        or type(limit) is not int
+        or not 1 <= route.max_tokens <= limit <= 8192
+        or not route.stream_only
+        or not route.upstream_headers
+    ):
+        raise Unverified("invalid_scheduled_relay_limits")
+    grant = read_object(Path(spec["authorization_ref"]))
+    if grant != {
+        "candidate": sha,
+        "repository_id": target.repository_id,
+        "namespace": config["install"]["namespace"],
+        "wrapper_run_id": target.wrapper_run_id,
+        "fixture_head_sha": target.head_sha,
+        "slot": slot,
+        "model": route.model,
+        "base_url": route.base_url,
+        "max_tokens": route.max_tokens,
+        "token_limit": limit,
+    }:
+        raise Unverified("scheduled_slot_authorization_mismatch")
+    return SessionRelay(route, limit, slot)
+
+
+@contextmanager
+def _scheduled_model(
+    config: dict[str, Any],
+    candidate: Candidate,
+    spec: SessionRelay | None,
+    evidence: Path,
+    *,
+    continuation: bool = False,
+) -> Iterator[dict[str, Any]]:
+    command = [
+        "kubectl",
+        "--context",
+        candidate.config.kube_context,
+        "-n",
+        candidate.namespace,
+        "exec",
+        "-i",
+        _RELAY_POD,
+        "--",
+        "python",
+    ]
+    if spec is None:
+        source = (ROOT / "tools/model-script/model_script.py").read_text()
+        key = "resume_transcript" if continuation else "transcript"
+        transcript = read_object(Path(config["scheduled_repair"][key]))
+        with running_scripted_model(command, source, transcript, _RELAY_PORT) as usage:
+            yield usage
+        if type(usage.get("served")) is not int or usage["served"] <= 0:
+            raise Unverified("scripted_model_transcript_unverified")
+        return
+    probe_model(spec.route, command)
+    reservation = reserve_session(
+        Path(config["ledger"]),
+        candidate.candidate,
+        "scheduled fixture continuation" if continuation else "scheduled fixture repair",
+        spec.token_limit,
+        expected_slot=spec.slot,
+    )
+    with running_relay(
+        [*command, "-c", relay_source()],
+        spec,
+        reservation,
+        evidence,
+        host="0.0.0.0",
+        port=_RELAY_PORT,
+    ) as (_, usage):
+        yield usage
+    if (
+        usage.get("overrun") is not False
+        or usage.get("in_flight_output_allowance") != 0
+        or type(usage.get("observed_output_tokens")) is not int
+        or not 0 < usage["observed_output_tokens"] <= spec.token_limit
+    ):
+        raise Unverified("scheduled_model_usage_unverified")
+
+
+def _scheduled_policy(candidate: Candidate, target: FixtureTarget) -> None:
+    policy = f"/agents/{candidate.evidence['agent_id']}/factory-autonomy"
+    headers = {"X-API-Key": candidate.api_key}
+    status, body = candidate.api("GET", policy, headers=headers)
+    if status != 200 or not isinstance(body, dict) or type(body.get("version")) is not int:
+        raise Unverified("scheduled_policy_readback_unavailable")
+    status, updated = candidate.api(
+        "PUT",
+        policy + "/workflow",
+        headers=headers,
+        body={
+            "repository": {
+                "kind": "github",
+                "host": "github.com",
+                "project_id": str(target.repository_id),
+            },
+            "workflow_id": target.wrapper_workflow_id,
+            "override": 3,
+            "expected_version": body["version"],
+        },
+    )
+    if status != 200 or not any(
+        row.get("workflow_id") == target.wrapper_workflow_id
+        and row.get("effective") == {"level": 3, "source": "override"}
+        for row in updated.get("workflows", ())
+    ):
+        raise Unverified("scheduled_policy_trusted_unverified")
+
+
+def _scheduled_verdict(
+    candidate: Candidate,
+    target: FixtureTarget,
+    admission: dict[str, Any],
+    *,
+    continued: bool = False,
+) -> dict[str, Any]:
+    item_id = admission["admission"]["work_item_id"]
+    repo = f"/repos/{target.repository}"
+    token = _app_token(candidate, target)
+
+    def read() -> dict[str, Any] | None:
+        item = candidate.work_item_detail(item_id)
+        if not item:
+            return None
+        if not continued and item.get("decision") is not None:
+            raise Unverified("scheduled_service_asked_for_decision")
+        requests = item.get("requests")
+        expected_sequences = [1, 2] if continued else [1]
+        if (
+            not isinstance(requests, list)
+            or [request.get("sequence") for request in requests] != expected_sequences
+            or any(request.get("retry_of_request_id") is not None for request in requests)
+        ):
+            raise Unverified("scheduled_repair_execution_count")
+        state = requests[-1].get("status")
+        if state in {"failed", "cancelled", "expired"}:
+            raise Unverified("scheduled_service_execution_failed")
+        if state != "completed" or not item.get("pr"):
+            return None
+        number = item["pr"].get("number")
+        if type(number) is not int or number <= 0:
+            raise Unverified("scheduled_pull_identity_unverified")
+        status, pull = candidate.github("GET", f"{repo}/pulls/{number}", token=token)
+        if status != 200 or not isinstance(pull, dict):
+            raise Unverified("scheduled_pull_unreadable")
+        head = pull.get("head", {}).get("sha", "")
+        if (
+            not re.fullmatch(r"[a-f0-9]{40}", head)
+            or head == target.head_sha
+            or pull.get("base", {}).get("ref") != target.ref
+            or pull.get("head", {}).get("repo", {}).get("id") != target.repository_id
+            or pull.get("state") != "open"
+            or pull.get("draft") is not False
+        ):
+            raise Unverified("scheduled_pull_head_unverified")
+        status, comments = candidate.github(
+            "GET",
+            f"{repo}/issues/{number}/comments?per_page=100",
+            token=token,
+        )
+        if status != 200 or not isinstance(comments, list):
+            raise Unverified("scheduled_pull_verdict_unreadable")
+        marker = f"<!-- curie-scheduled-verification:{head} -->"
+        verdicts = [
+            comment["body"]
+            for comment in comments
+            if marker in (comment.get("body") or "")
+            and str((comment.get("performed_via_github_app") or {}).get("id"))
+            == candidate.config.app_id
+        ]
+        if not verdicts:
+            return None
+        if len(verdicts) != 1 or f"Verified scheduled repair at `{head}`." not in verdicts[0]:
+            raise Unverified("scheduled_pull_verdict_not_verified")
+        match = re.search(r"Full nightly run ([1-9][0-9]*), attempt ([1-9][0-9]*)\.", verdicts[0])
+        if match is None:
+            raise Unverified("scheduled_repair_nightly_missing")
+        run_id, attempt = (int(value) for value in match.groups())
+        status, run = candidate.github("GET", f"{repo}/actions/runs/{run_id}", token=token)
+        if (
+            status != 200
+            or not isinstance(run, dict)
+            or run.get("id") != run_id
+            or run.get("run_attempt") != attempt
+            or run.get("event") != "workflow_dispatch"
+            or run.get("workflow_id") != target.child_workflow_id
+            or run.get("head_sha") != head
+            or run.get("status") != "completed"
+            or run.get("conclusion") != "success"
+        ):
+            raise Unverified("scheduled_nightly_exact_head_unverified")
+        status, current = candidate.github("GET", f"{repo}/pulls/{number}", token=token)
+        if status != 200 or current.get("head", {}).get("sha") != head:
+            raise Unverified("scheduled_pull_moved_during_verdict_read")
+        return {"repair_head_sha": head, "pull_number": number, "nightly_run_id": run_id}
+
+    return fe._wait("the scheduled repair's exact-head verdict", 1800, read, 5)
+
+
+def _scheduled_wait_for_turn(
+    candidate: Candidate, admission: dict[str, Any], *, needs_decision: bool
+) -> dict[str, Any]:
+    item_id = admission["admission"]["work_item_id"]
+
+    def read() -> dict[str, Any] | None:
+        item = candidate.work_item_detail(item_id)
+        if item is None:
+            return None
+        requests = item.get("requests")
+        if not requests:
+            return None
+        decision = item.get("decision")
+        if needs_decision:
+            if item.get("pr"):
+                raise Unverified("scheduled_repair_published_before_decision")
+            if (
+                len(requests) == 1
+                and isinstance(decision, dict)
+                and decision.get("state") == "outstanding"
+                and requests[0].get("terminal_at")
+            ):
+                return item
+        elif decision is not None:
+            raise Unverified("scheduled_service_asked_for_decision")
+        elif item.get("pr"):
+            return item
+        if requests[-1].get("status") in {"cancelled", "expired", "failed"}:
+            raise Unverified("scheduled_turn_failed")
+        return None
+
+    return fe._wait("scheduled model turn", 900, read, 3)
+
+
+def _answer_github_once(
+    candidate: Candidate, target: FixtureTarget, admission: dict[str, Any], item: dict[str, Any]
+) -> int:
+    decision = item["decision"]
+    reference = decision.get("reference", "")
+    if (
+        not re.fullmatch(r"D-[a-f0-9]{8}v[1-9][0-9]*", reference)
+        or decision.get("required_level") != 4
+        or "once" not in decision.get("offered", ())
+    ):
+        raise Unverified("scheduled_github_offer_invalid")
+    issue = admission["admission"]["issue_number"]
+    path = f"/repos/{target.repository}/issues/{issue}/comments"
+    token = _app_token(candidate, target)
+    reply = f"allow once {reference} level 4"
+
+    def offer() -> bool:
+        status, comments = candidate.github("GET", path + "?per_page=100", token=token)
+        if status != 200 or not isinstance(comments, list):
+            raise Unverified("scheduled_github_comments_unavailable")
+        return any(
+            reply in (comment.get("body") or "")
+            and str((comment.get("performed_via_github_app") or {}).get("id"))
+            == candidate.config.app_id
+            for comment in comments
+        )
+
+    fe._wait("the displayed GitHub offer", 180, offer, 3)
+    status, posted = candidate.as_actor("POST", path, body={"body": reply})
+    if status != 201 or not isinstance(posted, dict) or type(posted.get("id")) is not int:
+        raise Unverified("scheduled_github_answer_unverified")
+
+    def resolved() -> bool:
+        current = candidate.work_item_detail(item["id"])
+        if not current or current.get("decision") is None:
+            return False
+        decision = current["decision"]
+        outcome = decision.get("outcome") or {}
+        return (
+            decision.get("id") == item["decision"]["id"]
+            and decision.get("state") == "allowed_once"
+            and outcome.get("surface") == "github"
+            and len(current.get("requests") or ()) == 2
+        )
+
+    fe._wait("one GitHub decision continuation", 180, resolved, 3)
+    return posted["id"]
+
+
+def live_scheduled_service(
+    config: dict[str, Any], target: FixtureTarget, sha: str, evidence: Path
+) -> dict[str, Any]:
+    """Drive a scheduled fixture through execution and exact-head verification."""
+    from proactive_ci_fixture import SEEDS
+    from proactive_ci_legs import leg_2_report, leg_2_trigger_fields
+
+    _fixture_owned(config)
+    seed = config["scheduled_repair"].get("seed", "service")
+    if seed not in ("service", "github-once") or target.assertion != SEEDS[seed].assertion:
+        raise Unverified("scheduled_repair_seed_mismatch")
+    needs_decision = seed == "github-once"
+    model = config["scheduled_repair"]["model_mode"]
+    if model not in ("live", "scripted"):
+        raise Unverified("scheduled_repair_model_mode_invalid")
+    session = _scheduled_session(config, target, sha) if model == "live" else None
+    resume = None
+    if session is not None and needs_decision:
+        resumed = _scheduled_session(
+            {**config, "scheduled_repair": config["scheduled_repair"]["resume"]},
+            target,
+            sha,
+        )
+        if (
+            resumed.slot != session.slot + 1
+            or replace(resumed.route, access_token=session.route.access_token) != session.route
+        ):
+            raise Unverified("scheduled_resume_relay_mismatch")
+        resume = replace(resumed, route=session.route)
+
+    def run(candidate: Candidate) -> dict[str, Any]:
+        if candidate.default_branch_head() != target.head_sha:
+            raise Unverified("scheduled_service_base_mismatch")
+        address = _relay_pod(candidate)
+        candidate.config = replace(
+            candidate.config,
+            model=session.route.model if session else fe.DEFAULT_MODEL,
+            model_base_url=f"http://{address}:{_RELAY_PORT}",
+            model_api_key=session.route.access_token if session else secrets.token_urlsafe(32),
+            bundle_dir=ROOT / "examples" / "coder",
+        )
+        limit = session.route.max_tokens if session else 8192
+
+        def values(release: dict[str, Any]) -> dict[str, Any]:
+            release = _repair_values(_scheduled_values(target)(release), limit)
+            if needs_decision:
+                release["factory"]["intake"] = "poll"
+            return release
+
+        candidate.install(egress_cidrs=(), extra_values=values)
+        candidate.port_forward()
+        candidate.bind_agent(github_token=False)
+        _enroll(candidate, target)
+        _scheduled_policy(candidate, target)
+        since = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+        known: list[int] = []
+        trigger: dict[str, Any] = {}
+        cleanup: dict[str, Any] = {}
+        branches = _fixture_branches(candidate, target)
+        candidate.teardown.push(
+            "delete scheduled repair branches",
+            lambda: _delete_new_branches(candidate, target, branches, cleanup),
+        )
+        candidate.teardown.push(
+            "close scheduled repair issues",
+            lambda: _close_tracking_issues(candidate, target, since, known, trigger, cleanup),
+        )
+        _workers(candidate, 0)
+        try:
+            with _scheduled_model(config, candidate, session, evidence) as usage:
+                try:
+                    _workers(candidate, 1)
+                    output, command = _run_in_api(
+                        candidate,
+                        "proactive_ci_admission.py",
+                        {**asdict(target), "passes": ADMISSION_PASSES},
+                        unavailable="candidate_admission_unavailable",
+                        timeout=900,
+                    )
+                    trigger.update(leg_2_trigger_fields(target, output))
+                    admission = leg_2_report(target, output)
+                    write_observation(evidence / "scheduled-admission.json", admission)
+                    if admission["status"] != "pass":
+                        raise Unverified(admission["reason"])
+                    observed = admission["admission"]
+                    known.append(observed["issue_number"])
+                    if observed.get("other_items") != []:
+                        raise Unverified("scheduled_service_admitted_multiple_items")
+                    stopped = _scheduled_wait_for_turn(
+                        candidate, admission, needs_decision=needs_decision
+                    )
+                finally:
+                    _workers(candidate, 0)
+            reply_id = None
+            continuation_usage = None
+            if needs_decision:
+                reply_id = _answer_github_once(candidate, target, admission, stopped)
+                with _scheduled_model(
+                    config, candidate, resume, evidence, continuation=True
+                ) as continuation_usage:
+                    try:
+                        _workers(candidate, 1)
+                        fe._wait(
+                            "the GitHub continuation publication",
+                            900,
+                            lambda: (
+                                candidate.work_item_detail(observed["work_item_id"]) or {}
+                            ).get("pr"),
+                            3,
+                        )
+                    finally:
+                        _workers(candidate, 0)
+        except BudgetRefusal as error:
+            raise Unverified(str(error)) from None
+        verdict = _scheduled_verdict(candidate, target, admission, continued=needs_decision)
+        return {
+            "status": "pass",
+            "actor_role": "github_collaborator" if needs_decision else "factory_app",
+            "answer_id": reply_id,
+            "model_mode": model,
+            "run_ids": [
+                target.wrapper_run_id,
+                admission["resolution"]["child_id"],
+                verdict["nightly_run_id"],
+            ],
+            "external_command": command,
+            "fixture_head_sha": target.head_sha,
+            "model_slot": session.slot if session else None,
+            "continuation_slot": resume.slot if resume else None,
+            "relay_usage": usage,
+            "continuation_usage": continuation_usage,
+            "leg_2": admission,
+            "outcome": "verified",
+            **verdict,
+        }
+
+    evidence.mkdir(mode=0o700, parents=True, exist_ok=True)
+    return _run_candidate(config, target, sha, evidence, run)
