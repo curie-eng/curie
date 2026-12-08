@@ -115,8 +115,30 @@ def test_a_wrong_but_well_formed_key_before_the_right_one_is_skipped() -> None:
     assert open_sealed(blob, [wrong_priv, right_priv]) == "value"
 
 
+def test_a_payload_that_is_not_utf8_is_a_sealed_error_not_a_raw_decode_error() -> None:
+    """`UnicodeDecodeError` is part of the tolerated set: a blob that decrypts
+    to non-UTF-8 bytes must be skipped (and end as SealedSecretError), not leak
+    a decode exception out of the module."""
+
+    sk, priv = private_key_b64()
+    blob = seal_bytes(base64.b64encode(bytes(sk.public_key)).decode(), b"\xff\xfe\x00")
+
+    with pytest.raises(SealedSecretError, match="does not decrypt"):
+        open_sealed(blob, [priv])
+
+
 # -- all-or-nothing --------------------------------------------------------------
 
 
 def test_open_all_of_nothing_is_an_empty_mapping() -> None:
     assert open_all({}, []) == {}
+
+
+def test_open_all_raises_a_sealed_error_when_any_value_fails() -> None:
+    priv, pub = keypair()
+    other_priv, other_pub = keypair()
+    good = seal_to_public(pub, "ok")
+    unopenable = seal_to_public(other_pub, "nope")
+
+    with pytest.raises(SealedSecretError, match="does not decrypt"):
+        open_all({"A": good, "B": unopenable}, [priv])

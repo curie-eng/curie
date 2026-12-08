@@ -6,7 +6,7 @@ local tracker sink, the disconnected cluster-message relay and the router that
 wires them. These tests pin the branches the behavioural suite in
 ``test_reply_sink.py`` leaves unasserted: constructor validation, the fixed
 relay URL, status-class boundaries, acknowledgement matching, the per-sink
-hook fallbacks, the failure-notice rewrite and the exact ``build_reply_sink``
+hook fallbacks and the exact ``build_reply_sink``
 wiring.
 
 No network is used. The cluster relay's ``ClientSession.post`` is replaced with
@@ -21,6 +21,7 @@ plugin.
 from __future__ import annotations
 
 import asyncio
+import logging
 from typing import Any
 
 import aiohttp
@@ -28,14 +29,18 @@ import pytest
 from channel_protocol.reply import REPLY_WIRE_VERSION, ReplyAck, ReplyTarget, ReplyUpdate
 from curie_channel_gateway.gateway_reply import (
     GatewayReplySink,
+    UnconfiguredGatewayReplySink,
 )
 from curie_channel_gateway.reply_errors import (
     InvalidReplyTargetError,
+    MissingAdapterCredentialError,
     RedirectedAdapterEndpointError,
     RejectedAdapterResponseError,
 )
 from curie_channel_gateway.reply_transport import (
     ADAPTER_SECRET_HEADER,
+    BestEffortUnreachableAck,
+    HttpReplyAdapter,
 )
 from curie_worker import reply_sink as reply_sink_module
 from curie_worker.config import WorkerConfig
@@ -346,6 +351,18 @@ def test_endpoint_for_rejects_any_noncanonical_uuid4(reply_ref: str) -> None:
     assert str(caught.value) == ("cluster message reply_ref must be a canonical lowercase UUIDv4")
 
 
+def test_endpoint_for_refuses_without_an_internal_worker_token() -> None:
+    adapter = _adapter(token="")
+    try:
+        with pytest.raises(MissingAdapterCredentialError) as caught:
+            adapter._endpoint_for(VALID_REF)
+    finally:
+        asyncio.run(adapter.aclose())
+    assert str(caught.value) == (
+        "cluster message relay has no internal worker token; refusing to deliver"
+    )
+
+
 # --- _emit over the wire -----------------------------------------------------
 
 
@@ -446,6 +463,32 @@ def test_emit_raises_an_unreachable_endpoint_without_the_flag(
     asyncio.run(go())
 
 
+def test_emit_completes_best_effort_and_logs_when_unreachable(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    _install_post(monkeypatch, aiohttp.ClientConnectionError("down"))
+    adapter = _adapter()
+    event = _update("slack", reply_ref=VALID_REF)
+    caplog.set_level(logging.WARNING, logger="curie_worker.reply_sink")
+
+    async def go() -> None:
+        try:
+            ack = await adapter.emit(
+                event,
+                route=TargetRoute(adapter=CLUSTER_MESSAGE_ADAPTER),
+                best_effort_unreachable=True,
+            )
+        finally:
+            await adapter.aclose()
+        assert type(ack) is BestEffortUnreachableAck
+        assert ack.ref is None
+
+    asyncio.run(go())
+    assert "cluster message relay is unreachable" in caplog.text
+    assert "reply.update" in caplog.text
+    assert "best-effort" in caplog.text
+
+
 def test_emit_wraps_in_observation_at_depth_zero(monkeypatch: pytest.MonkeyPatch) -> None:
     recorded: list[dict[str, Any]] = []
 
@@ -477,6 +520,50 @@ def test_emit_wraps_in_observation_at_depth_zero(monkeypatch: pytest.MonkeyPatch
 
 
 # --- ReplySinkRouter: emit ---------------------------------------------------
+
+
+def test_router_routes_an_unknown_kind_to_the_default() -> None:
+    routed = _BareSink(ReplyAck(ref="gh"))
+    default = _BareSink(ReplyAck(ref="default"))
+    router = ReplySinkRouter(adapters={"github": routed}, default=default)
+    event = _update("discord")
+
+    async def go() -> None:
+        ack = await router.emit(event, route=TargetRoute(adapter="a"))
+        assert ack.ref == "default"
+        assert routed.calls == []
+        assert default.calls[0][0] is event
+
+    asyncio.run(go())
+
+
+def test_router_reserved_adapter_without_a_cluster_sink_refuses() -> None:
+    default = _BareSink()
+    router = ReplySinkRouter(adapters={"slack": default}, default=default)
+
+    async def go() -> None:
+        with pytest.raises(MissingAdapterCredentialError) as caught:
+            await router.emit(
+                _update("slack", reply_ref=VALID_REF),
+                route=TargetRoute(adapter=CLUSTER_MESSAGE_ADAPTER),
+            )
+        assert str(caught.value) == ("cluster message relay is not configured; refusing to deliver")
+        assert default.calls == []
+
+    asyncio.run(go())
+
+
+def test_router_forwards_the_best_effort_flag() -> None:
+    default = _BareSink()
+    router = ReplySinkRouter(adapters={}, default=default)
+    route = TargetRoute(adapter="a")
+
+    async def go() -> None:
+        await router.emit(_update("email"), route=route, best_effort_unreachable=True)
+        assert default.calls[0][1] is route
+        assert default.calls[0][2] is True
+
+    asyncio.run(go())
 
 
 # --- ReplySinkRouter: undeliverable_reason / edits_in_place -------------------
@@ -576,6 +663,16 @@ def _config(**overrides: object) -> WorkerConfig:
     return WorkerConfig(**base)  # type: ignore[arg-type]
 
 
+def test_build_without_a_gateway_uses_the_unconfigured_slack_refusal() -> None:
+    sink = build_reply_sink(_config())
+
+    async def go() -> None:
+        await sink.aclose()
+
+    asyncio.run(go())
+    assert type(sink._adapters[SLACK_KIND]) is UnconfiguredGatewayReplySink
+
+
 def test_build_with_a_gateway_uses_it_with_the_default_identity() -> None:
     sink = build_reply_sink(
         _config(
@@ -594,3 +691,21 @@ def test_build_with_a_gateway_uses_it_with_the_default_identity() -> None:
     assert gateway._endpoint == "http://127.0.0.1:9/gw"
     assert gateway._token == "gateway-token"
     assert gateway._identities == ("default",)
+
+
+def test_build_wires_trackers_default_credentials_and_cluster_relay() -> None:
+    sink = build_reply_sink(_config())
+
+    async def go() -> None:
+        await sink.aclose()
+
+    asyncio.run(go())
+    for kind in TRACKER_KINDS:
+        assert type(sink._adapters[kind]) is TrackerReplySink
+    assert set(sink._adapters) == {*TRACKER_KINDS, SLACK_KIND}
+    assert type(sink._default) is HttpReplyAdapter
+    assert sink._default._credentials == {"a": "secret-a"}
+    relay = sink._cluster_message
+    assert type(relay) is _ClusterMessageReplyAdapter
+    assert relay._internal_worker_token == WORKER_TOKEN
+    assert relay._api_base.path == "/api/paper"

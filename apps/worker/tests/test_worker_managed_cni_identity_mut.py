@@ -30,6 +30,7 @@ from curie_worker.managed_cni_identity import (
     WorkloadRef,
     api_version,
     cni_digest,
+    managed_cni_fact,
     observe_identity,
     observe_kube_proxy,
     rolled_out,
@@ -37,6 +38,8 @@ from curie_worker.managed_cni_identity import (
 )
 from curie_worker.managed_cni_probe_kit import (
     PRODUCER_KIND,
+    Measurement,
+    ObservationEntry,
     ProbeKitRefused,
     producer_constants_digest,
     sha256_canonical,
@@ -317,6 +320,15 @@ def test_rolled_out_deployment_replica_type_and_kind() -> None:
 # ---------------------------------------------------------------------------
 
 
+def test_running_pods_refuses_a_continue_marker() -> None:
+    value = listed(base_pod())
+    value["metadata"] = {"continue": "token"}
+    refuses(running_pods, value, "DaemonSet", None, None)
+    value = listed(base_pod())
+    value["metadata"] = {"continue": ""}
+    assert running_pods(value, "DaemonSet", None, None)[0]["node"] == "n1"
+
+
 def test_running_pods_requires_exactly_one_controller_of_the_kind() -> None:
     pod = base_pod()
     pod["metadata"]["ownerReferences"] = []
@@ -387,6 +399,11 @@ def test_running_pods_container_status_rules() -> None:
 
     numeric = base | {"imageID": 5}
     refuses(running_pods, listed(base_pod(containers=[numeric])), "DaemonSet", None, None)
+
+
+def test_running_pods_refuses_an_empty_list() -> None:
+    refuses(running_pods, listed(), "DaemonSet", None, None)
+    refuses(running_pods, None, "DaemonSet", None, None)
 
 
 # ---------------------------------------------------------------------------
@@ -542,6 +559,54 @@ def test_toleration_semantics() -> None:
     assert Toleration(key="k", effect="").tolerates({"key": "k", "effect": "NoExecute"})
 
 
+def test_placement_of_defaults_to_no_constraints() -> None:
+    placement = Placement.of({})
+    assert placement.node_selector == {}
+    assert placement.terms == ()
+    assert placement.tolerations == ()
+    assert Placement.of({"nodeSelector": None}).terms == ()
+
+
+@pytest.mark.parametrize(
+    "spec",
+    [
+        {
+            "affinity": {
+                "nodeAffinity": {
+                    "requiredDuringSchedulingIgnoredDuringExecution": {
+                        "nodeSelectorTerms": [{"matchFields": [{"key": "x"}]}]
+                    }
+                }
+            }
+        },
+        {
+            "affinity": {
+                "nodeAffinity": {
+                    "requiredDuringSchedulingIgnoredDuringExecution": {
+                        "nodeSelectorTerms": [{"matchExpressions": []}]
+                    }
+                }
+            }
+        },
+        {
+            "affinity": {
+                "nodeAffinity": {
+                    "requiredDuringSchedulingIgnoredDuringExecution": {
+                        "nodeSelectorTerms": [
+                            {"matchExpressions": [{"key": "a", "operator": "Gt"}]}
+                        ]
+                    }
+                }
+            }
+        },
+        {"nodeSelector": {"a": 1}},
+        {"tolerations": [{"key": "a", "operator": "Lt"}]},
+    ],
+)
+def test_placement_of_refuses_unsupported_constraints(spec: dict[str, Any]) -> None:
+    refuses(Placement.of, spec)
+
+
 def test_placement_admits_the_node_selector_and_terms() -> None:
     placement = Placement.of({"nodeSelector": {"kubernetes.io/os": "linux"}})
     assert placement.admits(base_node())
@@ -631,6 +696,13 @@ def test_pod_digests_require_a_successful_or_live_init_container() -> None:
         status_entry("install", state={"running": {}})
     ]
     assert mci._pod_digests([ready_sidecar])
+
+
+def test_pod_digests_refuse_empty_and_non_string_image_ids() -> None:
+    refuses(mci._pod_digests, [])
+    bad = base_pod()
+    bad["status"]["containerStatuses"] = [status_entry("c") | {"imageID": 5}]
+    refuses(mci._pod_digests, [bad])
 
 
 # ---------------------------------------------------------------------------
@@ -802,6 +874,11 @@ def test_described_node_image_contract() -> None:
             provider, CloudStub(addon={"a": "b"}, images={"n1": "a", "n2": "b"}), ("n1", "n2")
         ),
     )
+
+
+def test_described_refuses_an_unavailable_describe() -> None:
+    provider = cloud_entry(cloud_addon=True)
+    refuses(run, mci._described(provider, CloudStub(raises=True), ("n1",)))
 
 
 # ---------------------------------------------------------------------------
@@ -1002,6 +1079,21 @@ def test_observe_identity_refuses_a_workload_renamed_at_its_path() -> None:
     refuses(integration_observe, state)
 
 
+def test_observe_identity_refuses_a_terminating_node() -> None:
+    state = integration_state()
+    state["nodes"][0]["metadata"]["deletionTimestamp"] = "now"
+    refuses(integration_observe, state)
+
+
+def test_observe_identity_refuses_malformed_nodes_with_a_refusal_not_a_crash() -> None:
+    state = integration_state()
+    state["nodes"] = [1]
+    refuses(integration_observe, state)
+    state = integration_state()
+    state["nodes"] = [{}]
+    refuses(integration_observe, state)
+
+
 # ---------------------------------------------------------------------------
 # _sorted and identity_change
 # ---------------------------------------------------------------------------
@@ -1020,6 +1112,31 @@ def test_sorted_refuses_duplicate_items_and_orders_by_digest() -> None:
 # ---------------------------------------------------------------------------
 
 
+def entry(case: int = 8, sub_case: str = "rbac_policy", outcome: str = "pass") -> ObservationEntry:
+    return ObservationEntry(
+        case, sub_case, "none", "none", "none", outcome, "reviews_denied", "0" * 64
+    )  # type: ignore[arg-type]
+
+
+def bound_entries(values: list[Any]) -> Measurement:
+    from curie_worker.managed_cni_probe_programs import probe_kit_digest
+
+    return Measurement(
+        tuple(values), None, PRODUCER_KIND, producer_constants_digest(), probe_kit_digest()
+    )
+
+
+def fact_values(**changes: Any) -> dict[str, Any]:
+    values: dict[str, Any] = {
+        "runtime_id": "rt-1",
+        "runtime_generation": "3",
+        "guard_config_digest": GUARD,
+        "identity": CniIdentity(full_document(), "digest"),
+        "entries": bound_entries([entry()]),
+    }
+    return values | changes
+
+
 def test_cni_digest_is_the_exact_channel_document() -> None:
     from curie_worker.managed_cni_probe_programs import probe_kit_digest
 
@@ -1031,6 +1148,45 @@ def test_cni_digest_is_the_exact_channel_document() -> None:
             "identity_digest": "i",
         }
     )
+
+
+def test_managed_cni_fact_echoes_the_inputs_and_hashes_observations() -> None:
+    values = fact_values()
+    fact = managed_cni_fact(**values)
+    assert fact["fact_kind"] == "managed_cni_fact"
+    assert fact["fact_version"] == 2
+    assert fact["producer_kind"] == PRODUCER_KIND
+    assert fact["producer_constants_digest"] == producer_constants_digest()
+    assert fact["runtime_id"] == "rt-1"
+    assert fact["runtime_generation"] == "3"
+    assert fact["guard_config_digest"] == GUARD
+    assert fact["identity"] is values["identity"].document
+    assert fact["identity_digest"] == "digest"
+    assert fact["observations"] == [entry().document()]
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [
+        {"guard_config_digest": "D" * 64},
+        {"guard_config_digest": "d" * 63},
+        {"runtime_id": 1},
+        {"runtime_id": ""},
+        {"runtime_generation": ""},
+        {"runtime_generation": 3},
+        {"entries": [entry()]},
+        {"entries": Measurement((entry(),), None)},
+    ],
+)
+def test_managed_cni_fact_refuses_invalid_inputs(changes: dict[str, Any]) -> None:
+    refuses(managed_cni_fact, **fact_values(**changes))
+
+
+def test_managed_cni_fact_refuses_a_duplicate_observation_key() -> None:
+    values = fact_values(
+        entries=bound_entries([entry(8, "rbac_policy"), entry(8, "rbac_policy", "fail")])
+    )
+    refuses(managed_cni_fact, **values)
 
 
 # ---------------------------------------------------------------------------
@@ -1100,6 +1256,20 @@ class FactHarness:
         return run(self.producer.observe())
 
 
+def test_cni_identity_fact_rejects_a_bad_guard_digest() -> None:
+    campaign = integration_observe(integration_state())
+    with pytest.raises(ProbeKitRefused):
+        CniIdentityFact(
+            MapReader(integration_state()),
+            integration_provider(),
+            (Placement({}, (), ()),),
+            campaign=campaign,
+            guard_config_digest="G",
+            guard=lambda: None,  # type: ignore[arg-type]
+            least_privilege=lambda: None,  # type: ignore[arg-type]
+        )
+
+
 def test_cni_identity_fact_unexpected_guard_error_is_cni_unavailable() -> None:
     state = integration_state()
     harness = FactHarness(state, integration_observe(state))
@@ -1107,3 +1277,25 @@ def test_cni_identity_fact_unexpected_guard_error_is_cni_unavailable() -> None:
     with pytest.raises(ProbeKitRefused):
         harness.observe()
     assert harness.producer.refusal == "cni_unavailable"
+
+
+def test_cni_identity_fact_clears_a_previous_refusal_on_success() -> None:
+    state = integration_state()
+    harness = FactHarness(state, integration_observe(state))
+    harness.least = "measuring_review_allowed"
+    with pytest.raises(ProbeKitRefused):
+        harness.observe()
+    assert harness.producer.refusal == "measuring_review_allowed"
+    harness.least = None
+    assert harness.observe() == cni_digest(harness.producer._campaign.digest)
+    assert harness.producer.refusal is None
+
+
+def test_cni_identity_fact_a_changed_identity_refuses() -> None:
+    state = integration_state()
+    harness = FactHarness(state, integration_observe(state))
+    state["nodes"][1]["status"]["nodeInfo"]["kernelVersion"] = "6.13.0"
+    with pytest.raises(ProbeKitRefused):
+        harness.observe()
+    assert harness.producer.refusal == "eligible_nodes_changed"
+    assert harness.least_calls == 0

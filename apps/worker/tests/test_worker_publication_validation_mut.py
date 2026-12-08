@@ -9,6 +9,7 @@ without any test noticing.
 from __future__ import annotations
 
 import importlib
+import json
 import os
 import subprocess
 import tarfile
@@ -107,6 +108,24 @@ def test_refusal_type_is_a_workspace_preparation_error() -> None:
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.parametrize(
+    ("fn_name", "value", "message"),
+    [
+        ("_dependency_table", [], "dependency table is malformed"),
+        ("_dependency_table", {1: "x"}, "dependency table is malformed"),
+        ("_dependency_list", {}, "dependency list is malformed"),
+        ("_dependency_list", "x", "dependency list is malformed"),
+        ("_dependency_string", "", "dependency string is malformed"),
+        ("_dependency_string", 5, "dependency string is malformed"),
+    ],
+)
+def test_dependency_container_helpers_reject_malformed_values(
+    fn_name: str, value: object, message: str
+) -> None:
+    validation = _validation()
+    assert str(_raises_value_error(getattr(validation, fn_name), value)) == message
+
+
 # ---------------------------------------------------------------------------
 # Python source resolution
 # ---------------------------------------------------------------------------
@@ -187,6 +206,22 @@ def test_python_manifest_skips_local_url_but_keeps_remote_url() -> None:
 
 
 @pytest.mark.parametrize(
+    "document",
+    [
+        {"project": []},
+        {"tool": []},
+        {"project": {"optional-dependencies": []}},
+        {"project": {"optional-dependencies": {"x": "y"}}},
+        {"build-system": []},
+        {"tool": {"uv": {"sources": []}}},
+    ],
+)
+def test_python_manifest_malformed_tables(document: dict[str, object]) -> None:
+    validation = _validation()
+    _raises_value_error(validation._python_manifest_names, document)
+
+
+@pytest.mark.parametrize(
     "group",
     [
         [{"include-group": "x", "extra": 1}],
@@ -223,6 +258,13 @@ def test_python_manifest_uses_canonical_name_validation_for_sources() -> None:
 # ---------------------------------------------------------------------------
 
 
+def test_cargo_name_rejects_empty_string_as_malformed_string() -> None:
+    validation = _validation()
+    assert str(_raises_value_error(validation._cargo_name, "")) == (
+        "dependency string is malformed"
+    )
+
+
 @pytest.mark.parametrize(
     ("dependency", "message"),
     [
@@ -248,14 +290,68 @@ def test_cargo_manifest_malformed_dependency(dependency: object, message: str) -
     )
 
 
+@pytest.mark.parametrize("document", [{"workspace": []}, {"target": []}])
+def test_cargo_manifest_malformed_root_tables(document: dict[str, object]) -> None:
+    validation = _validation()
+    _raises_value_error(validation._cargo_manifest_names, document)
+
+
 # ---------------------------------------------------------------------------
 # JavaScript names and manifests
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.parametrize("value", ["bad name", "@scope", ".lead", "pkg!"])
+def test_js_name_rejects_invalid_names(value: str) -> None:
+    validation = _validation()
+    assert str(_raises_value_error(validation._js_name, value)) == ("dependency name is malformed")
+
+
+def test_js_name_rejects_empty_string_as_malformed_string() -> None:
+    validation = _validation()
+    assert str(_raises_value_error(validation._js_name, "")) == ("dependency string is malformed")
+
+
+@pytest.mark.parametrize(
+    ("section_value", "message"),
+    [
+        ({}, None),
+        ({"a": 5}, "dependency string is malformed"),
+        ({"a": ""}, "dependency string is malformed"),
+        ([], "dependency table is malformed"),
+    ],
+)
+def test_js_manifest_malformed_sections(section_value: object, message: str | None) -> None:
+    validation = _validation()
+    if message is None:
+        assert validation._js_manifest_names({"dependencies": section_value}) == set()
+    else:
+        assert (
+            str(_raises_value_error(validation._js_manifest_names, {"dependencies": section_value}))
+            == message
+        )
+
+
 # ---------------------------------------------------------------------------
 # TOML lockfiles
 # ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("document", "python", "message"),
+    [
+        ({"package": {}}, True, "dependency list is malformed"),
+        ({"package": [5]}, True, "dependency table is malformed"),
+        ({"package": [{"name": 5, "source": "x"}]}, False, "dependency string is malformed"),
+        ({"package": [{"name": "a", "source": 5}]}, False, "dependency string is malformed"),
+        ({"package": [{"name": "a", "source": "x"}]}, True, "dependency table is malformed"),
+    ],
+)
+def test_toml_lock_malformed_inputs(
+    document: dict[str, object], python: bool, message: str
+) -> None:
+    validation = _validation()
+    assert str(_raises_value_error(validation._toml_lock_names, document, python=python)) == message
 
 
 # ---------------------------------------------------------------------------
@@ -278,6 +374,32 @@ def test_npm_lock_collects_installed_entries_by_suffix() -> None:
         }
     )
     assert names == {"a", "@s/b", "c", "alias", "real.pkg"}
+
+
+@pytest.mark.parametrize(
+    ("package", "message"),
+    [
+        ({"link": "yes"}, "dependency source is malformed"),
+        ({"name": "bad name"}, "dependency name is malformed"),
+        ({"resolved": 5}, "dependency string is malformed"),
+        (5, "dependency table is malformed"),
+    ],
+)
+def test_npm_lock_malformed_entries(package: object, message: str) -> None:
+    validation = _validation()
+    assert (
+        str(
+            _raises_value_error(
+                validation._npm_lock_names, {"packages": {"node_modules/a": package}}
+            )
+        )
+        == message
+    )
+
+
+def test_npm_lock_rejects_malformed_packages_table() -> None:
+    validation = _validation()
+    _raises_value_error(validation._npm_lock_names, {"packages": []})
 
 
 # ---------------------------------------------------------------------------
@@ -349,6 +471,21 @@ def test_pnpm_lock_malformed_inputs(document: dict[str, object], message: str) -
 # ---------------------------------------------------------------------------
 # Dispatcher
 # ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("basename", "contents", "error"),
+    [
+        ("package.json", b"{", json.JSONDecodeError),
+        ("Cargo.toml", b"[", tomllib.TOMLDecodeError),
+        ("Cargo.toml", b"\xff", UnicodeDecodeError),
+        ("pnpm-lock.yaml", b"packages: [", yaml.YAMLError),
+    ],
+)
+def test_dependency_names_parse_errors(basename: str, contents: bytes, error: type) -> None:
+    validation = _validation()
+    with pytest.raises(error):
+        validation._dependency_names(basename, contents)
 
 
 # ---------------------------------------------------------------------------
@@ -666,6 +803,23 @@ def _assert_refusal(raised: Any, detail: str) -> None:
     assert str(raised.value) == f"workspace publication-validation failed: {detail}"
 
 
+def test_missing_retained_base_is_a_fault_not_a_refusal() -> None:
+    validation = _validation()
+    coordinator = _coordinator_for(None)
+    with pytest.raises(validation.WorkspacePreparationError) as raised:
+        validation.validate_snapshot_against_base(
+            coordinator,
+            thread_key="t",
+            snapshot=_snapshot((), b""),
+            protected_paths=(),
+            allow_dependency_additions=False,
+        )
+    assert not isinstance(raised.value, validation.PublicationValidationRefused)
+    assert str(raised.value) == (
+        "workspace publication-validation failed: thread has no retained sanitized base"
+    )
+
+
 def test_repository_mismatch_message() -> None:
     validation = _validation()
     with pytest.raises(validation.PublicationValidationRefused) as raised:
@@ -730,6 +884,32 @@ def test_patch_size_boundary() -> None:
         raised_at_limit,
         "operator-protected path changes cannot be published by this capability",
     )
+
+
+def test_empty_paths_with_patch_is_refused() -> None:
+    validation = _validation()
+    with pytest.raises(validation.PublicationValidationRefused) as raised:
+        validation.validate_snapshot_against_base(
+            _coordinator_for(_prepared()),
+            thread_key="t",
+            snapshot=_snapshot((), b"diff"),
+            protected_paths=(),
+            allow_dependency_additions=False,
+        )
+    _assert_refusal(raised, "snapshot patch has no declared changed paths")
+
+
+def test_paths_without_patch_is_refused() -> None:
+    validation = _validation()
+    with pytest.raises(validation.PublicationValidationRefused) as raised:
+        validation.validate_snapshot_against_base(
+            _coordinator_for(_prepared()),
+            thread_key="t",
+            snapshot=_snapshot(("README.md",), b""),
+            protected_paths=(),
+            allow_dependency_additions=False,
+        )
+    _assert_refusal(raised, "snapshot changed paths have no patch")
 
 
 def test_invalid_protected_paths_raise_before_scratch(tmp_path: Path) -> None:
@@ -891,6 +1071,25 @@ def test_validate_runs_git_with_expected_arguments(tmp_path: Path, monkeypatch: 
     assert recorded[4][1]["stderr"] is subprocess.PIPE
 
 
+def test_validate_refuses_duplicate_declared_paths(tmp_path: Path) -> None:
+    validation = _validation()
+    repo = _prepared_repo(tmp_path)
+    archive = _archive(repo)
+    (repo / "README.md").write_text("changed\n")
+    patch = _unstaged_patch(repo)
+
+    with pytest.raises(validation.PublicationValidationRefused) as raised:
+        validation.validate_snapshot_against_base(
+            _git_coordinator(archive),
+            thread_key="t",
+            snapshot=_snapshot(("README.md", "README.md"), patch),
+            scratch_root=tmp_path,
+            protected_paths=(),
+            allow_dependency_additions=False,
+        )
+    _assert_refusal(raised, "snapshot changed_paths do not exactly match the validated patch")
+
+
 def test_validate_refuses_extra_declared_path(tmp_path: Path) -> None:
     validation = _validation()
     repo = _prepared_repo(tmp_path)
@@ -908,6 +1107,31 @@ def test_validate_refuses_extra_declared_path(tmp_path: Path) -> None:
             allow_dependency_additions=False,
         )
     _assert_refusal(raised, "snapshot changed_paths do not exactly match the validated patch")
+
+
+def test_validate_refuses_symlink_patch(tmp_path: Path) -> None:
+    validation = _validation()
+    repo = _prepared_repo(tmp_path)
+    archive = _archive(repo)
+    (repo / "link").symlink_to("README.md")
+    subprocess.run(["git", "add", "link"], cwd=repo, check=True)
+    patch = subprocess.run(
+        ["git", "diff", "--cached", "--binary", "--no-renames"],
+        cwd=repo,
+        check=True,
+        capture_output=True,
+    ).stdout
+
+    with pytest.raises(validation.PublicationValidationRefused) as raised:
+        validation.validate_snapshot_against_base(
+            _git_coordinator(archive),
+            thread_key="t",
+            snapshot=_snapshot(("link",), patch),
+            scratch_root=tmp_path,
+            protected_paths=(),
+            allow_dependency_additions=False,
+        )
+    _assert_refusal(raised, "patch contains a symlink, submodule, or unsafe file mode")
 
 
 def test_validate_archive_limit_counts_all_chunks(tmp_path: Path) -> None:
@@ -975,6 +1199,51 @@ def test_validate_extraction_failure_is_a_fault(tmp_path: Path) -> None:
     )
 
 
+def test_validate_scratch_is_cleaned_after_failure(tmp_path: Path) -> None:
+    validation = _validation()
+    repo = _prepared_repo(tmp_path)
+    archive = _archive(repo)
+    patch = (
+        b"diff --git a/README.md b/README.md\n"
+        b"--- a/README.md\n+++ b/README.md\n"
+        b"@@ -1 +1 @@\n-nope\n+x\n"
+    )
+    with pytest.raises(validation.PublicationValidationRefused) as raised:
+        validation.validate_snapshot_against_base(
+            _git_coordinator(archive),
+            thread_key="t",
+            snapshot=_snapshot(("README.md",), patch),
+            scratch_root=tmp_path,
+            protected_paths=(),
+            allow_dependency_additions=False,
+        )
+    _assert_refusal(raised, "patch does not apply to sanitized base")
+    assert not list(tmp_path.glob("publication-validate-*"))
+
+
+def test_validate_wraps_called_process_error(tmp_path: Path, monkeypatch: Any) -> None:
+    validation = _validation()
+    repo = _prepared_repo(tmp_path)
+    archive = _archive(repo)
+    (repo / "README.md").write_text("changed\n")
+    patch = _unstaged_patch(repo)
+
+    def fake(args: list[str], **kwargs: Any) -> Any:
+        raise subprocess.CalledProcessError(1, args)
+
+    monkeypatch.setattr(validation.subprocess, "run", fake)
+    with pytest.raises(validation.PublicationValidationRefused) as raised:
+        validation.validate_snapshot_against_base(
+            _git_coordinator(archive),
+            thread_key="t",
+            snapshot=_snapshot(("README.md",), patch),
+            scratch_root=tmp_path,
+            protected_paths=(),
+            allow_dependency_additions=False,
+        )
+    _assert_refusal(raised, "patch does not apply to sanitized base")
+
+
 # ---------------------------------------------------------------------------
 # validate_snapshot_against_base: crafted git output
 # ---------------------------------------------------------------------------
@@ -1038,6 +1307,30 @@ def test_validate_rejects_unsafe_mode_from_raw_diff(tmp_path: Path, monkeypatch:
     with pytest.raises(validation.PublicationValidationRefused) as raised:
         _validate_with_patch(tmp_path, validation)
     _assert_refusal(raised, "patch contains a symlink, submodule, or unsafe file mode")
+
+
+def test_validate_rejects_invalid_utf8_in_name_only(tmp_path: Path, monkeypatch: Any) -> None:
+    validation = _validation()
+    _with_git_override(
+        validation,
+        monkeypatch,
+        lambda args: "--name-only" in args,
+        SimpleNamespace(stdout=b"\xff"),
+    )
+    with pytest.raises(UnicodeDecodeError):
+        _validate_with_patch(tmp_path, validation)
+
+
+def test_validate_rejects_invalid_utf8_in_raw_diff(tmp_path: Path, monkeypatch: Any) -> None:
+    validation = _validation()
+    _with_git_override(
+        validation,
+        monkeypatch,
+        lambda args: "--raw" in args,
+        SimpleNamespace(stdout=b"\xff\x00"),
+    )
+    with pytest.raises(UnicodeDecodeError):
+        _validate_with_patch(tmp_path, validation)
 
 
 # ---------------------------------------------------------------------------

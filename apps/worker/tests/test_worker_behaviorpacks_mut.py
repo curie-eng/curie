@@ -1,14 +1,16 @@
 """Mutation-killing coverage for the behavior-pack substrate (pure, no stack).
 
 The existing suite pins the headline behavior (bare greeting matching, seeded
-sampling, pack resolution, error messages, from_config warnings). This file
-pins the parts a mutation would otherwise slip through: the normalization and
-de-elongation helpers, empty-seed sampling, canonical integer coercion,
-override-key handling, the ``ensure_hub_button`` details, nested-list
-normalization in ``from_config`` and the frozen model defaults.
+sampling, pack resolution). This file pins the parts a mutation would otherwise
+slip through: the normalization/de-elongation helpers, the exact seeded pick
+(including the salt), the boundaries in ``coerce_setting``, the ``from_config``
+totality warnings, the frozen model defaults, and the
+``ensure_hub_button`` delegation details.
 """
 
 from __future__ import annotations
+
+import logging
 
 import pytest
 from curie_worker.behaviorpacks import (
@@ -30,6 +32,8 @@ from curie_worker.behaviorpacks import (
     sample_load,
     sample_tip,
 )
+
+_LOGGER = "curie_worker.behaviorpacks"
 
 
 def _packs(
@@ -122,6 +126,20 @@ def test_coerce_int_normalizes_to_canonical_decimal() -> None:
     assert coerce_setting(Setting(key="n", kind="int"), "1") == "1"
 
 
+def test_coerce_str_trims_and_rejects_blank() -> None:
+    assert coerce_setting(Setting(key="s", kind="str"), "  hi  ") == "hi"
+    with pytest.raises(SettingError) as excinfo:
+        coerce_setting(Setting(key="s", kind="str"), "   ")
+    assert str(excinfo.value) == "cannot be empty"
+
+
+def test_coerce_treats_none_raw_as_empty() -> None:
+    # ``(raw or "")`` makes a None safe rather than an AttributeError.
+    with pytest.raises(SettingError) as excinfo:
+        coerce_setting(Setting(key="s", kind="str"), None)  # type: ignore[arg-type]
+    assert str(excinfo.value) == "cannot be empty"
+
+
 def test_setting_error_is_a_value_error() -> None:
     assert issubclass(SettingError, ValueError)
 
@@ -139,14 +157,39 @@ _RESOLVE = SettingsPack(
 )
 
 
+def test_resolve_settings_invalid_override_falls_back_to_default() -> None:
+    resolved = resolve_settings(
+        _packs(settings=_RESOLVE),
+        {"page_size": "-3", "notify": "maybe", "severity": " Nope "},
+    )
+    assert resolved["page_size"] == "5"
+    assert resolved["notify"] == "false"
+    assert resolved["severity"] == "High"
+
+
 def test_resolve_settings_unknown_override_key_is_dropped() -> None:
     resolved = resolve_settings(_packs(settings=_RESOLVE), {"bogus": "x"})
     assert "bogus" not in resolved
 
 
+def test_resolve_settings_coerces_a_valid_default() -> None:
+    pack = SettingsPack(enabled=True, settings=(Setting(key="n", kind="int", default=" 7 "),))
+    assert resolve_settings(_packs(settings=pack), {}) == {"n": "7"}
+
+
 def test_resolve_settings_keeps_an_invalid_default_verbatim() -> None:
     pack = SettingsPack(enabled=True, settings=(Setting(key="n", kind="int", default="abc"),))
     assert resolve_settings(_packs(settings=pack), {}) == {"n": "abc"}
+
+
+def test_resolve_settings_keeps_an_empty_str_default() -> None:
+    pack = SettingsPack(enabled=True, settings=(Setting(key="s", kind="str", default=""),))
+    assert resolve_settings(_packs(settings=pack), {}) == {"s": ""}
+
+
+def test_resolve_settings_override_wins_over_an_invalid_default() -> None:
+    pack = SettingsPack(enabled=True, settings=(Setting(key="n", kind="int", default="abc"),))
+    assert resolve_settings(_packs(settings=pack), {"n": "3"}) == {"n": "3"}
 
 
 # -- ensure_hub_button --------------------------------------------------------
@@ -213,6 +256,22 @@ def test_hub_button_returns_a_new_list_and_accepts_a_tuple() -> None:
 
 
 # -- from_config --------------------------------------------------------------
+
+
+def _warnings(caplog: pytest.LogCaptureFixture) -> list[str]:
+    return [r.getMessage() for r in caplog.records if r.name == _LOGGER]
+
+
+def test_from_config_malformed_nested_pack_warns_and_is_total(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    caplog.set_level(logging.WARNING, logger=_LOGGER)
+    packs = BehaviorPacks.from_config({"nav": {"enabled": "banana"}})
+    assert packs == BehaviorPacks()
+    messages = _warnings(caplog)
+    assert len(messages) == 1
+    assert "malformed behavior_packs" in messages[0]
+    assert "nav.enabled" in messages[0]
 
 
 def test_from_config_normalizes_nested_lists_to_tuples() -> None:
