@@ -288,6 +288,9 @@ class TurnOutcome:
     tools_called: frozenset[str] = frozenset()
     # An ``ask_questions`` call in this turn completed without failing (#5785).
     questions_ask_succeeded: bool = False
+    # A ``propose_repair_scope`` call in this turn answered ``decision_pending``
+    # (ADR 0299).
+    decision_pending: bool = False
     assistant_text: str = ""
     continued: bool = False
     # The kernel observed this turn end: the runner's final frame was applied,

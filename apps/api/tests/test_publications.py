@@ -8523,6 +8523,201 @@ def test_factory_python_publication_with_only_a_rust_check_is_not_declared_for_p
     assert "In-sandbox verification was unavailable" not in body
 
 
+def _record_work_item_decision(request_id: uuid.UUID, *, asked_by: str, state: str) -> None:
+    """One ADR 0299 decision on the request's WorkItem, asked by this request
+    (``asked_by="self"``) or by an earlier one, outstanding or answered once."""
+
+    (item,) = _factory_rows(
+        "SELECT w.id, w.agent_id FROM curie.work_items w "
+        "JOIN curie.execution_requests r ON r.work_item_id = w.id WHERE r.id = :request",
+        {"request": request_id},
+    )
+    asking = request_id if asked_by == "self" else uuid.uuid4()
+    resolved = state == "allowed_once"
+    _execute(
+        "INSERT INTO curie.factory_work_item_decisions "
+        "(id, work_item_id, agent_id, asking_request_id, repo_kind, repo_host, "
+        "repo_project_id, repo_path, workflow_id, base_sha, approved_paths, paths_known, "
+        "patch_sha256, category, evidence, required_level, offered_always, effective_level, "
+        "effective_source, offered_policy_version, state, choice, actor_id, actor_login, "
+        "surface, source_id, continuation_request_id, resolved_at) "
+        "VALUES (:id, :item, :agent, :asking, 'github', 'github.com', :project, :repo, 7, "
+        ":base, CAST('[\"unitconv/convert.py\"]' AS jsonb), true, :digest, 'service_structure', "
+        "CAST('[\"unitconv/convert.py: inside service unitconv\"]' AS jsonb), 2, false, 1, "
+        "'default', 1, :state, :choice, :actor, :login, :surface, :source, :continuation, "
+        ":resolved_at)",
+        {
+            "id": uuid.uuid4(),
+            "item": item["id"],
+            "agent": item["agent_id"],
+            "asking": asking,
+            "project": str(FACTORY_REPO_ID),
+            "repo": FACTORY_REPO,
+            "base": BASE_SHA,
+            "digest": "a" * 64,
+            "state": state,
+            "choice": "once" if resolved else None,
+            "actor": "77" if resolved else None,
+            "login": "maintainer" if resolved else None,
+            "surface": "console" if resolved else None,
+            "source": "console-answer" if resolved else None,
+            "continuation": (request_id if asked_by != "self" else uuid.uuid4())
+            if resolved
+            else None,
+            "resolved_at": datetime.now(UTC) if resolved else None,
+        },
+    )
+
+
+@pytest.mark.parametrize(
+    ("asked_by", "state", "refused"),
+    [
+        # The asker never publishes, before or after its answer: its continuation does.
+        ("self", "outstanding", True),
+        ("self", "allowed_once", True),
+        # Another request waits while the WorkItem's decision is unanswered.
+        ("earlier", "outstanding", True),
+        # The continuation of an answered decision publishes.
+        ("earlier", "allowed_once", False),
+        # A WorkItem that never asked is unaffected.
+        (None, None, False),
+    ],
+)
+def test_factory_publication_is_fenced_by_a_work_item_decision(
+    _factory_publication_case: tuple[TestClient, uuid.UUID, dict[str, Any]],
+    asked_by: str | None,
+    state: str | None,
+    refused: bool,
+) -> None:
+    """A scope check whose decision the runner never heard about cannot reach a
+    pull request: the publication itself is refused while the decision fences
+    the request (ADR 0299)."""
+
+    client, request_id, payload = _factory_publication_case
+    recorded = _record_factory_verification(client, request_id, outcome="passed")
+    assert recorded.status_code == 201, recorded.text
+    if asked_by is not None and state is not None:
+        _record_work_item_decision(request_id, asked_by=asked_by, state=state)
+
+    created = _post_factory_publication(client, payload)
+
+    if refused:
+        assert created.status_code == 409, created.text
+        assert created.json()["detail"]["code"] == "publication.decision_outstanding"
+        approvals = _factory_rows(
+            "SELECT id FROM curie.approvals WHERE dedupe_key = :key",
+            {"key": payload["dedupe_key"]},
+        )
+        assert approvals == []
+    else:
+        assert created.status_code == 201, created.text
+
+
+@pytest.mark.parametrize(
+    ("asked_by", "state", "refused"),
+    [
+        ("self", "outstanding", True),
+        ("self", "allowed_once", True),
+        ("earlier", "outstanding", True),
+        ("earlier", "allowed_once", False),
+        (None, None, False),
+    ],
+)
+def test_a_resumed_factory_approval_is_fenced_by_its_active_requests_decision(
+    _factory_publication_case: tuple[TestClient, uuid.UUID, dict[str, Any]],
+    asked_by: str | None,
+    state: str | None,
+    refused: bool,
+) -> None:
+    """A resumed approval turn names no request: the publication adopts the
+    conversation's running request, and the decision fence holds for that
+    request exactly as for one the caller named (ADR 0299)."""
+
+    client, request_id, payload = _factory_publication_case
+    recorded = _record_factory_verification(client, request_id, outcome="passed")
+    assert recorded.status_code == 201, recorded.text
+    if asked_by is not None and state is not None:
+        _record_work_item_decision(request_id, asked_by=asked_by, state=state)
+    resumed = {
+        key: value
+        for key, value in payload.items()
+        if key not in ("work_item_request_id", "work_item_runtime_epoch")
+    }
+
+    created = _post_factory_publication(client, resumed)
+
+    if refused:
+        assert created.status_code == 409, created.text
+        assert created.json()["detail"]["code"] == "publication.decision_outstanding"
+        approvals = _factory_rows(
+            "SELECT id FROM curie.approvals WHERE dedupe_key = :key",
+            {"key": payload["dedupe_key"]},
+        )
+        assert approvals == []
+    else:
+        assert created.status_code == 201, created.text
+        (publication,) = _factory_rows(
+            "SELECT execution_request_id FROM curie.publications WHERE id = :id",
+            {"id": created.json()["id"]},
+        )
+        assert publication["execution_request_id"] == request_id
+
+
+@pytest.mark.parametrize(
+    ("state", "refused"),
+    [
+        # The asker ended on its question; its decision still fences the WorkItem.
+        ("outstanding", True),
+        # Liveness: once answered, or with no decision at all, the resumed
+        # approval with no active request publishes exactly as before.
+        ("allowed_once", False),
+        (None, False),
+    ],
+)
+def test_a_resumed_factory_approval_with_no_active_request_is_fenced_by_the_work_items_decision(
+    _factory_publication_case: tuple[TestClient, uuid.UUID, dict[str, Any]],
+    state: str | None,
+    refused: bool,
+) -> None:
+    """A delayed approval resume that arrives after the asker ended
+    ``questions_asked`` finds no active request to fence, yet the WorkItem's
+    unanswered decision still refuses the publication (ADR 0299)."""
+
+    client, request_id, payload = _factory_publication_case
+    recorded = _record_factory_verification(client, request_id, outcome="passed")
+    assert recorded.status_code == 201, recorded.text
+    if state is not None:
+        _record_work_item_decision(request_id, asked_by="self", state=state)
+    _execute(
+        "UPDATE curie.execution_requests SET status = 'completed', "
+        "terminal_cause = 'questions_asked', terminal_at = now() WHERE id = :id",
+        {"id": request_id},
+    )
+    resumed = {
+        key: value
+        for key, value in payload.items()
+        if key not in ("work_item_request_id", "work_item_runtime_epoch")
+    }
+
+    created = _post_factory_publication(client, resumed)
+
+    if refused:
+        assert created.status_code == 409, created.text
+        assert created.json()["detail"]["code"] == "publication.decision_outstanding"
+        approvals = _factory_rows(
+            "SELECT id FROM curie.approvals WHERE dedupe_key = :key",
+            {"key": payload["dedupe_key"]},
+        )
+        assert approvals == []
+    else:
+        assert created.status_code == 201, created.text
+        (publication,) = _factory_rows(
+            "SELECT execution_request_id FROM curie.publications WHERE id = :id",
+            {"id": created.json()["id"]},
+        )
+        assert publication["execution_request_id"] is None
+
+
 def assert_single_ask_line(body: str, before: str, mention: str = "curie") -> list[str]:
     """The body has exactly one ask line, the current text, one blank line after ``before``.
 

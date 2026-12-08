@@ -55,6 +55,7 @@ _RECONCILER_STEPS = [
     "readmit_pending",
     "redrive_steering",
     "drain_answer_retries",
+    "deliver_decision_comments",
     "reconcile_missed_labels",
     "poll_trackers",
     "sync_status_comments",

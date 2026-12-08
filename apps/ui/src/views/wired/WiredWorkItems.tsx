@@ -13,6 +13,7 @@ import {
   type WorkItemOutcome,
 } from "../../api/client";
 import { issueRef } from "./factoryParts";
+import { WorkItemDecisionCard } from "./WorkItemDecisionCard";
 
 // Factory outcomes console (#2577): the GitHub-issue-driven agent's queue of
 // work items, one row per issue it took on. State and cause strings come
@@ -129,7 +130,7 @@ export function WiredWorkItems() {
           {detailQuery.isPending ? <Notice>Loading work item…</Notice> : null}
           {detailQuery.error ? <Notice>{`Could not load work item: ${String(detailQuery.error)}`}</Notice> : null}
           {detailQuery.data?.notFound ? <Notice>This work item no longer exists.</Notice> : null}
-          {detailQuery.data?.item ? <WorkItemDetail item={detailQuery.data.item} /> : null}
+          {detailQuery.data?.item ? <WorkItemDetail item={detailQuery.data.item} onChanged={refresh} /> : null}
         </div>
       ) : null}
     </div>
@@ -258,7 +259,7 @@ function PinnedRules({ item }: { item: WorkItemOutcome }) {
   );
 }
 
-function WorkItemDetail({ item }: { item: WorkItemOutcome }) {
+function WorkItemDetail({ item, onChanged }: { item: WorkItemOutcome; onChanged: () => void }) {
   return (
     <Card>
       <div data-testid="work-item-detail" style={{ display: "flex", flexDirection: "column", gap: 12, fontSize: 13 }}>
@@ -284,6 +285,15 @@ function WorkItemDetail({ item }: { item: WorkItemOutcome }) {
             <span style={{ fontSize: 13, color: C.muted }}>no PR</span>
           )}
         </div>
+        {item.decision ? (
+          <WorkItemDecisionCard
+            key={item.decision.id}
+            agentId={item.agent_id}
+            workItemId={item.id}
+            decision={item.decision}
+            onChanged={onChanged}
+          />
+        ) : null}
         <div>
           <div style={{ color: C.muted, fontSize: 11, marginBottom: 3 }}>state</div>
           <div style={{ fontFamily: C.mono }}>{item.state}</div>

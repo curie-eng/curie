@@ -69,8 +69,21 @@ existing records, with no lifecycle hook:
    recorded while maintenance repair is enabled names the checked head and
    distinguishes verified green from permitted no CI.
 
+5. one ``decision`` reply per offer of a factory work-item decision (ADR
+   0299) asked at or after ``first_sequence`` while it is outstanding (keyed
+   by decision id and question version, so a refreshed offer posts again and
+   an offer refreshed or answered before delivery is never sent), and one
+   ``decision_resolved`` reply once it is answered. Both payloads are empty
+   and the text is rendered at delivery from an allowlisted projection of the
+   decision row: the run id, the decision reference, the proposed level's
+   name and what it permits, the reply forms, and after resolution the
+   outcome. Never the repository, URLs, evidence or paths; the origin role
+   may add the category. No one is mentioned.
+
 ``phase``, ``pull_request`` and ``terminal`` rows from before the card are
-never delivered and never hold a later post back.
+never delivered and never hold a later post back. A worker from before the
+decision kinds filters them out of its claim and earlier-post reads, so they
+neither deliver nor hold a later post back there either.
 
 ``factory_slack_refusal_posts`` is a second outbox, one row per intake notice
 that resolved an agent with a factory Slack channel. A refusal has no
@@ -391,6 +404,92 @@ def _subject(payload: dict[str, Any]) -> CardSubject:
     )
 
 
+# The names and plain-language meaning of each factory autonomy level, mirrored
+# from the API's one copy (``curie_api.factory_autonomy_levels.LEVELS``), which
+# the worker does not import. A parity test holds the two equal.
+DECISION_LEVELS: Final[tuple[tuple[str, str], ...]] = (
+    ("Off", "Leave this workflow's signals alone."),
+    (
+        "Supervised",
+        "Investigate and show a plan; ask before making any engineering choice.",
+    ),
+    (
+        "Guided",
+        "Make implementation-detail decisions, including ordinary local test fixes; "
+        "ask about service structure, shared boundaries and architecture.",
+    ),
+    (
+        "Trusted",
+        "Also decide structure within one service; ask about shared boundaries and architecture.",
+    ),
+    (
+        "Autonomous",
+        "Also decide known shared service contracts; ask about architecture, including "
+        "adding a service or a new public API.",
+    ),
+)
+# The ordinal of a decision's resolved reply, after every offer of it: the
+# largest integer, as a string so the worker SQL contract can read the statement.
+_RESOLVED_ORDINAL: Final = "2147483647"
+
+
+def decision_reference(decision_id: uuid.UUID, question_version: int) -> str:
+    """The displayed reference ``D-<first 8 hex of the id>v<question version>``."""
+
+    return f"D-{decision_id.hex[:8]}v{question_version}"
+
+
+def _level_words(level: int | None) -> str:
+    if level is None or not 0 <= level < len(DECISION_LEVELS):
+        return "unknown scope"
+    name, _description = DECISION_LEVELS[level]
+    return f"level {level} ({name})"
+
+
+def render_decision(
+    run_id: uuid.UUID,
+    reference: str,
+    required_level: int | None,
+    offered_always: bool,
+    *,
+    category: str | None = None,
+) -> str:
+    """The reply asking for one decision, from its allowlisted fields only.
+
+    ``category`` is given only on a private (origin) thread.
+    """
+
+    lines = [f"Factory run {run_id} needs a decision ({_escaped(reference)})."]
+    if category:
+        lines.append(f"Category: {_escaped(category)}")
+    if required_level is None or not 0 <= required_level < len(DECISION_LEVELS):
+        level = "unknown"
+        lines.append("Proposed level: unknown scope. Only a one-time allowance is offered for it.")
+    else:
+        level = str(required_level)
+        name, description = DECISION_LEVELS[required_level]
+        lines.append(f"Proposed level: {required_level} ({name}). It permits: {description}")
+    lines.append("To decide, reply in this thread mentioning this app with:")
+    lines.append(f"allow once {_escaped(reference)} level {level}")
+    if offered_always and level != "unknown":
+        lines.append(f"always allow {_escaped(reference)} level {level}")
+    return "\n".join(lines)
+
+
+def render_decision_resolved(
+    run_id: uuid.UUID, reference: str, choice: str | None, required_level: int | None
+) -> str:
+    """The reply naming how one decision was answered, from its allowlisted fields only."""
+
+    if choice == "always":
+        outcome = f"always allowed: this workflow now runs at {_level_words(required_level)}"
+    elif choice == "once":
+        outcome = f"allowed once at {_level_words(required_level)}"
+    else:
+        outcome = "closed"
+    return f"Decision {_escaped(reference)} for factory run {run_id}: {outcome}."
+
+
 def render_refusal(payload: dict[str, Any]) -> str:
     """The channel text of one refused trigger label, from its payload only."""
 
@@ -598,6 +697,7 @@ class PostgresFactorySlackStore:
         self._public_threads = f'"{schema}".factory_slack_public_threads'
         self._origin_threads = f'"{schema}".factory_slack_threads'
         self._ledger = f'"{schema}".factory_steering_ledger'
+        self._decisions = f'"{schema}".factory_work_item_decisions'
         self._threads = self._public_threads if public_role else self._origin_threads
         post_table = "factory_slack_public_posts" if public_role else "factory_slack_posts"
         self._posts = f'"{schema}".{post_table}'
@@ -630,7 +730,9 @@ class PostgresFactorySlackStore:
         self._post_delivery_enabled = delivery_enabled.format(post="p")
         self._earlier_post_delivery_enabled = delivery_enabled.format(post="e")
         self._delivered_kinds = (
-            _DELIVERED_KINDS_SQL + ", 'steering_queued', 'steering_applied', 'steering_refused'"
+            _DELIVERED_KINDS_SQL
+            + ", 'steering_queued', 'steering_applied', 'steering_refused'"
+            + ", 'decision', 'decision_resolved'"
         )
         self._notices = f'"{schema}".factory_terminal_notices'
         self._intake = f'"{schema}".factory_intake_notices'
@@ -912,7 +1014,50 @@ class PostgresFactorySlackStore:
         )
         return render, facts["now"]
 
+    async def _decision_text(self, work: FactorySlackWork) -> str:
+        """A decision post's text, from an allowlisted projection of its decision row."""
+
+        key = work.post_key.split(":")
+        decision_id = uuid.UUID(key[1])
+        # The category is read only for a private thread; a public one never selects it.
+        category = "NULL" if self.public_role else "d.category"
+        async with self._engine.connect() as connection:
+            row = (
+                (
+                    await connection.execute(
+                        text(f"""
+                    SELECT d.question_version, d.required_level, d.offered_always,
+                           d.choice, {category} AS category
+                      FROM {self._decisions} d
+                     WHERE d.work_item_id = :item AND d.id = :decision
+                """),
+                        {"item": work.work_item_id, "decision": decision_id},
+                    )
+                )
+                .mappings()
+                .first()
+            )
+        if row is None:
+            return f"A decision for factory run {work.work_item_id} is no longer open."
+        if work.kind == "decision":
+            version = int(key[2].removeprefix("v"))
+            return render_decision(
+                work.work_item_id,
+                decision_reference(decision_id, version),
+                row["required_level"],
+                bool(row["offered_always"]),
+                category=None if self.public_role else _str(row["category"]),
+            )
+        return render_decision_resolved(
+            work.work_item_id,
+            decision_reference(decision_id, int(row["question_version"])),
+            _str(row["choice"]),
+            row["required_level"],
+        )
+
     async def post_text(self, work: FactorySlackWork) -> str:
+        if work.kind in {"decision", "decision_resolved"}:
+            return await self._decision_text(work)
         if work.kind.startswith("steering_"):
             if work.kind == "steering_queued":
                 return "Guidance queued for the next eligible execution."
@@ -1256,6 +1401,47 @@ class PostgresFactorySlackStore:
             ON CONFLICT (work_item_id, post_key) DO NOTHING
             """
         )
+        # One reply per outstanding offer and one once it is answered. The
+        # payload is empty for both roles: the text is rendered at delivery
+        # from the decision row's allowlisted fields.
+        decisions = text(
+            f"""
+            INSERT INTO {self._posts}
+                   (work_item_id, post_key, kind, sequence, rank, ordinal, payload)
+            SELECT t.work_item_id,
+                   CASE WHEN d.state = 'outstanding'
+                        THEN format('decision:%s:v%s', d.id, d.question_version)
+                        ELSE 'decision_resolved:' || d.id END,
+                   CASE WHEN d.state = 'outstanding' THEN 'decision'
+                        ELSE 'decision_resolved' END,
+                   q.sequence, 5,
+                   CASE WHEN d.state = 'outstanding' THEN d.question_version
+                        ELSE {_RESOLVED_ORDINAL} END,
+                   '{{}}'::jsonb
+              FROM ({live_threads}) t
+              JOIN {self._decisions} d ON d.work_item_id = t.work_item_id
+              JOIN {self._requests} q
+                ON q.id = d.asking_request_id AND q.sequence >= t.first_sequence
+            ON CONFLICT (work_item_id, post_key) DO NOTHING
+            """
+        )
+        # An offer refreshed or answered before its reply went out is never
+        # sent: the current offer or the resolved reply says what holds. A
+        # leased send is left to finish.
+        superseded = text(
+            f"""
+            UPDATE {self._posts} AS p
+               SET failed_at = now(), last_error = 'decision_superseded'
+              FROM {self._decisions} d
+             WHERE p.kind = 'decision'
+               AND p.work_item_id = d.work_item_id
+               AND split_part(p.post_key, ':', 2) = CAST(d.id AS text)
+               AND p.posted_at IS NULL AND p.failed_at IS NULL
+               AND (p.lease_expires_at IS NULL OR p.lease_expires_at < now())
+               AND (d.state <> 'outstanding'
+                    OR p.post_key <> format('decision:%s:v%s', d.id, d.question_version))
+            """
+        )
         refusal_payload = """jsonb_strip_nulls(jsonb_build_object(
                        'repository_path', n.repository_path,
                        'issue_id', n.tracker_issue_id,
@@ -1302,6 +1488,8 @@ class PostgresFactorySlackStore:
             await connection.execute(needs_person)
             await connection.execute(ready)
             await connection.execute(maintenance)
+            await connection.execute(decisions)
+            await connection.execute(superseded)
             await connection.execute(refusals)
             if not self.public_role:
                 await connection.execute(

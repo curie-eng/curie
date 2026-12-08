@@ -40,7 +40,12 @@ from curie_api.schemas.publications import (
 )
 from curie_api.schemas.workspaces import RepositoryCredentialOut
 
-from .. import factory_ci, factory_progress, memory_rules_context, requester_instruction_context
+from .. import (
+    factory_ci,
+    factory_progress,
+    memory_rules_context,
+    requester_instruction_context,
+)
 from ..auth import (
     require_api_key,
     require_internal_worker_token,

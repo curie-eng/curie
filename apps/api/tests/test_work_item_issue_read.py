@@ -52,7 +52,7 @@ CONTRACT_URL = "/work-items/completion-contract"
 # The runner-facing route of the separate triage path, removed with it (#5803);
 # the one place this file names it.
 RETIRED_TRIAGE_ROUTE = "/work-items/tracker-result"
-CONTRACT_KEYS = {"completion_contract", "execution", "rule_proposal"}
+CONTRACT_KEYS = {"completion_contract", "execution", "rule_proposal", "scope_check"}
 CAPABILITY_HEADER = "X-Curie-Issue-Read"
 REPOSITORY_ID = 9001
 INSTALLATION_ID = 41
@@ -870,6 +870,8 @@ def test_completion_contract_answers_implementation_with_its_execution_binding(
             "execution_fence": job.epoch,
         },
         "rule_proposal": False,
+        # Not admitted by a scheduled source, so no policy scope check.
+        "scope_check": False,
     }
     assert job.epoch >= 1
 
@@ -904,6 +906,7 @@ def test_completion_contract_answers_publication_recovery_without_a_binding(
     assert body["completion_contract"] == "publication_recovery"
     assert body["execution"] is None
     assert isinstance(body["rule_proposal"], bool)
+    assert body["scope_check"] is False
 
 
 def _mint_for(client: TestClient, request_id: uuid.UUID, *, publication_recovery: bool) -> str:

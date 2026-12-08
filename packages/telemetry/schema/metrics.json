@@ -1453,6 +1453,7 @@
           "/agents/{agent_id}/versions/{version_id}/bundle",
           "/agents/{agent_id}/versions/{version_id}/connectors",
           "/agents/{agent_id}/versions/{version_id}/files",
+          "/agents/{agent_id}/work-items/{work_item_id}/decision",
           "/approvals",
           "/approvals/principals/adapter",
           "/approvals/principals/adapter/rotate",
@@ -1651,6 +1652,7 @@
           "/work-items/issue-read",
           "/work-items/questions",
           "/work-items/rule-proposal",
+          "/work-items/scope",
           "/work-items/{work_item_id}",
           "/work-items/{work_item_id}/usage",
           "/work-items/{work_item_id}/retry",
@@ -1681,7 +1683,7 @@
           "5xx"
         ]
       },
-      "cardinality_bound": 11000
+      "cardinality_bound": 11080
     },
     "curie.http.server.request.duration": {
       "type": "histogram",
@@ -1762,6 +1764,7 @@
           "/agents/{agent_id}/versions/{version_id}/bundle",
           "/agents/{agent_id}/versions/{version_id}/connectors",
           "/agents/{agent_id}/versions/{version_id}/files",
+          "/agents/{agent_id}/work-items/{work_item_id}/decision",
           "/approvals",
           "/approvals/principals/adapter",
           "/approvals/principals/adapter/rotate",
@@ -1960,6 +1963,7 @@
           "/work-items/issue-read",
           "/work-items/questions",
           "/work-items/rule-proposal",
+          "/work-items/scope",
           "/work-items/{work_item_id}",
           "/work-items/{work_item_id}/usage",
           "/work-items/{work_item_id}/retry",
@@ -1990,7 +1994,7 @@
           "5xx"
         ]
       },
-      "cardinality_bound": 11000
+      "cardinality_bound": 11080
     },
     "curie.http.server.active": {
       "type": "up_down_counter",
@@ -2071,6 +2075,7 @@
           "/agents/{agent_id}/versions/{version_id}/bundle",
           "/agents/{agent_id}/versions/{version_id}/connectors",
           "/agents/{agent_id}/versions/{version_id}/files",
+          "/agents/{agent_id}/work-items/{work_item_id}/decision",
           "/approvals",
           "/approvals/principals/adapter",
           "/approvals/principals/adapter/rotate",
@@ -2269,6 +2274,7 @@
           "/work-items/issue-read",
           "/work-items/questions",
           "/work-items/rule-proposal",
+          "/work-items/scope",
           "/work-items/{work_item_id}",
           "/work-items/{work_item_id}/usage",
           "/work-items/{work_item_id}/retry",
@@ -2292,7 +2298,7 @@
           "OTHER"
         ]
       },
-      "cardinality_bound": 2200
+      "cardinality_bound": 2216
     },
     "curie.background.loop": {
       "type": "counter",
@@ -2559,6 +2565,7 @@
           "readmit_pending",
           "redrive_steering",
           "drain_answer_retries",
+          "deliver_decision_comments",
           "reconcile_missed_labels",
           "poll_trackers",
           "sync_status_comments",
@@ -2567,7 +2574,7 @@
           "publish_execute_wakes"
         ]
       },
-      "cardinality_bound": 17
+      "cardinality_bound": 18
     },
     "curie.work_item.reconciler.step.consecutive_failures": {
       "type": "gauge",
@@ -2590,6 +2597,7 @@
           "readmit_pending",
           "redrive_steering",
           "drain_answer_retries",
+          "deliver_decision_comments",
           "reconcile_missed_labels",
           "poll_trackers",
           "sync_status_comments",
@@ -2598,7 +2606,7 @@
           "publish_execute_wakes"
         ]
       },
-      "cardinality_bound": 17
+      "cardinality_bound": 18
     },
     "curie.eval.process": {
       "type": "counter",

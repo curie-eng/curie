@@ -24,6 +24,7 @@ from sqlalchemy.orm import aliased
 from sqlalchemy.sql.elements import ColumnElement
 
 from .. import (
+    factory_decisions,
     factory_questions,
     factory_retry_policy,
     factory_steering_execution,
@@ -2682,6 +2683,8 @@ async def request_cancellation(
     # deleted, so no comment is an answer; the sweep above cancelled any
     # queued answer follow-up. The lifetime round count stays.
     await factory_questions.delete_for_cancellation(session, work_item_id)
+    # Its outstanding work-item decision ends with it too (ADR 0299).
+    await factory_decisions.delete_for_cancellation(session, work_item_id)
 
     active = await lock_active_request(session, work_item_id)
     if active is not None and active.status == "waiting":
@@ -2815,8 +2818,10 @@ async def readmit(
     if work_item.cancelled_at is not None:
         # A cancellation deletes the question row, but one an older API
         # replica took during a rolling upgrade kept it; the relabel must not
-        # inherit the cancelled round (#5785).
+        # inherit the cancelled round (#5785). The same holds for its
+        # outstanding work-item decision (ADR 0299): the readmission asks afresh.
         await factory_questions.delete_for_cancellation(session, work_item_id)
+        await factory_decisions.delete_for_cancellation(session, work_item_id)
     now = await database_now(session)
     moving = await session.scalar(
         select(FactoryBaseTransition)
@@ -2974,8 +2979,10 @@ async def admit_pending_readmit(
         await session.commit()
         return None
     if work_item.cancelled_at is not None:
-        # As in readmit: drop a round an older replica's cancellation kept.
+        # As in readmit: drop a round, and an outstanding decision, an older
+        # replica's cancellation kept.
         await factory_questions.delete_for_cancellation(session, work_item_id)
+        await factory_decisions.delete_for_cancellation(session, work_item_id)
     moving = await session.scalar(
         select(FactoryBaseTransition.id)
         .where(
@@ -3487,9 +3494,12 @@ async def admit_automatic_successor(
 
     Every origin refuses a cancelled WorkItem, a pending relabel, a closed
     pull request lineage, a request its publication still owns, a Curie
-    budget refusal, a spent allowance and a request whose ask was refused
+    budget refusal, a spent allowance, a request whose ask was refused
     for the question round cap (ADR 0286 decision 8), whatever its cause,
-    so owner loss cannot outrun the cap. Owner loss keeps its teardown based
+    so owner loss cannot outrun the cap, and a request that asked a factory
+    decision (ADR 0299): that decision's answer creates the one
+    continuation, whether it lands before or after this request's teardown,
+    so no automatic successor runs beside it. Owner loss keeps its teardown based
     exception: it needs no safety fact and adds no delay. An
     ordinary failure needs the worker's proved ``no_effects``, a policy
     disposition that allows a successor, and no queued newer revision. A
@@ -3521,6 +3531,7 @@ async def admit_automatic_successor(
         )
         is not None
         or await factory_questions.rounds_exhausted_for(session, work_item.id, predecessor.id)
+        or await factory_decisions.request_asked_decision(session, predecessor.id)
     ):
         return False
     if (

@@ -44,6 +44,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from sqlalchemy.orm import aliased
 from starlette.concurrency import run_in_threadpool
 
+from . import factory_decisions
 from .code_host_trust import code_host_verify
 from .config import Settings
 from .factory_comment_text import (
@@ -105,6 +106,7 @@ from .models import (
     FactoryCiObservation,
     FactoryQuestionRound,
     FactoryStatusComment,
+    FactoryWorkItemDecision,
     Publication,
     ThreadPublicationLineage,
     WorkItem,
@@ -437,6 +439,7 @@ def result_section(
     question_round: int | None = None,
     work_item_cancelled: bool = False,
     waiting_on_answers: bool = True,
+    decision: DecisionLine | None = None,
 ) -> str:
     """The terminal result lines of a status comment, without any marker.
 
@@ -451,7 +454,10 @@ def result_section(
     ``work_item_cancelled`` replaces the answer instruction once the WorkItem
     is cancelled. ``waiting_on_answers`` keeps that instruction only while
     this request's round is still outstanding. Once the round is answered,
-    the result names the questions and does not ask again.
+    the result names the questions and does not ask again. ``decision`` is
+    the factory decision a ``questions_asked`` request asked (ADR 0299): its
+    line names the decision and its reply forms instead of the plain comment
+    answer line, and drops them once the decision is answered.
     """
 
     if successor is not None:
@@ -488,6 +494,10 @@ def result_section(
                 text += f"Note: {detail.strip()}\n"
         else:
             raise ValueError("a completed issue notice requires its pull request URL")
+    elif cause == QUESTIONS_ASKED and decision is not None:
+        text = decision.result_text(
+            work_item_cancelled=work_item_cancelled, waiting=waiting_on_answers
+        )
     elif cause == QUESTIONS_ASKED:
         # The question ending (#5785): its own outcome, never a failure line.
         of_rounds = (
@@ -881,7 +891,8 @@ def is_waiting_on_answers(
 async def question_round_outstanding(
     session: AsyncSession, work_item_id: uuid.UUID, request_id: uuid.UUID
 ) -> bool:
-    """Whether ``request_id`` is the work item's current outstanding round."""
+    """Whether ``request_id`` is the work item's current outstanding round, or
+    asked a factory decision that still waits for its answer (ADR 0299)."""
 
     found = (
         await session.execute(
@@ -891,10 +902,65 @@ async def question_round_outstanding(
             ).where(FactoryQuestionRound.work_item_id == work_item_id)
         )
     ).one_or_none()
-    if found is None:
-        return False
-    state, asking_request_id = found
-    return bool(state == OUTSTANDING and asking_request_id == request_id)
+    if found is not None:
+        state, asking_request_id = found
+        if state == OUTSTANDING and asking_request_id == request_id:
+            return True
+    return await factory_decisions.outstanding_decision_asked_by(session, request_id)
+
+
+@dataclass(frozen=True)
+class DecisionLine:
+    """The factory decision a request asked (ADR 0299), as its status comment
+    names it. The category and evidence are never rendered here: the
+    tracking issue may be public."""
+
+    reference: str
+    level: str
+    offered_always: bool
+    outstanding: bool
+    choice: str | None
+
+    def result_text(self, *, work_item_cancelled: bool, waiting: bool) -> str:
+        reference = self.reference
+        if work_item_cancelled:
+            return (
+                f"Decision {reference} asked. The factory label was removed, "
+                "so an answer starts nothing.\n"
+            )
+        if self.outstanding and waiting:
+            forms = code_span(f"allow once {reference} level {self.level}")
+            if self.offered_always:
+                forms += " or " + code_span(f"always allow {reference} level {self.level}")
+            return (
+                f"Decision {reference} needed before this run continues. Reply to the "
+                f"decision comment on this ticket, in Slack or in the console with {forms}. "
+                "A plain comment does not answer it.\n"
+            )
+        if self.choice == "always":
+            return f"Decision {reference} answered: always allowed.\n"
+        if self.choice == "once":
+            return f"Decision {reference} answered: allowed once.\n"
+        return f"Decision {reference} asked.\n"
+
+
+async def asked_decision(session: AsyncSession, request_id: uuid.UUID) -> DecisionLine | None:
+    """The decision ``request_id`` asked, as its status line shows it, or None."""
+
+    row = await session.scalar(
+        select(FactoryWorkItemDecision)
+        .where(FactoryWorkItemDecision.asking_request_id == request_id)
+        .execution_options(populate_existing=True)
+    )
+    if row is None:
+        return None
+    return DecisionLine(
+        reference=factory_decisions.reference_for(row.id, row.question_version),
+        level="unknown" if row.required_level is None else str(row.required_level),
+        offered_always=row.offered_always,
+        outstanding=row.state == factory_decisions.OUTSTANDING,
+        choice=row.choice,
+    )
 
 
 def _questions_comment_due() -> Any:
@@ -911,7 +977,20 @@ def _questions_comment_due() -> Any:
         FactoryQuestionRound.asking_request_id == ExecutionRequest.id,
         FactoryQuestionRound.state == OUTSTANDING,
     )
-    still_waiting = and_(this_round_outstanding, WorkItem.cancelled_at.is_(None))
+    # A decision this request asked (ADR 0299) waits like a round, and any
+    # change to it (answered, re-offered at a new version) rewrites the
+    # comment once, so its reply instruction never outlives the decision.
+    this_decision_outstanding = exists().where(
+        FactoryWorkItemDecision.asking_request_id == ExecutionRequest.id,
+        FactoryWorkItemDecision.state == factory_decisions.OUTSTANDING,
+    )
+    decision_moved = exists().where(
+        FactoryWorkItemDecision.asking_request_id == ExecutionRequest.id,
+        FactoryWorkItemDecision.updated_at > FactoryStatusComment.finalized_at,
+    )
+    still_waiting = and_(
+        or_(this_round_outstanding, this_decision_outstanding), WorkItem.cancelled_at.is_(None)
+    )
     # Only while this request is still the row's asker. A later round reuses
     # the row, and rewriting this comment then would drop its round number.
     round_moved = exists().where(
@@ -929,8 +1008,7 @@ def _questions_comment_due() -> Any:
         ExecutionRequest.status == "completed",
         ExecutionRequest.terminal_cause == QUESTIONS_ASKED,
         FactoryStatusComment.finalized_at.is_not(None),
-        ~still_waiting,
-        or_(round_moved, round_gone),
+        or_(and_(~still_waiting, or_(round_moved, round_gone)), decision_moved),
     )
 
 
@@ -1194,6 +1272,21 @@ async def _claim_next(
     ):
         # The stored body still says this request is waiting. The round is
         # answered or the issue is closed, so write the body again.
+        row.finalized_at = None
+    if (
+        request.status == "completed"
+        and request.terminal_cause == QUESTIONS_ASKED
+        and row.finalized_at is not None
+        and await session.scalar(
+            select(FactoryWorkItemDecision.id).where(
+                FactoryWorkItemDecision.asking_request_id == request.id,
+                FactoryWorkItemDecision.updated_at > row.finalized_at,
+            )
+        )
+        is not None
+    ):
+        # The decision this request asked changed since the body was written
+        # (re-offered at a new version, or answered): write it again.
         row.finalized_at = None
     now = await _clock(session)
     await session.execute(
@@ -1662,6 +1755,9 @@ async def _render(
                     else None
                 ),
                 work_item_cancelled=work_item.cancelled_at is not None,
+                decision=(
+                    await asked_decision(session, request.id) if cause == QUESTIONS_ASKED else None
+                ),
                 waiting_on_answers=(
                     is_waiting_on_answers(
                         request.status,

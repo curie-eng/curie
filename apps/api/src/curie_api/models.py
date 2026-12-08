@@ -2739,6 +2739,190 @@ class FactoryAnswerReceipt(Base):
     )
 
 
+FACTORY_DECISION_STATES = ("outstanding", "allowed_once", "always_allowed")
+FACTORY_DECISION_CHOICES = ("once", "always")
+FACTORY_DECISION_SURFACES = ("github", "slack", "console")
+FACTORY_DECISION_GITHUB_STATES = ("pending", "posted")
+FACTORY_DECISION_RECEIPT_OUTCOMES = (
+    "allowed_once",
+    "always_allowed",
+    "superseded",
+    "stale",
+    "choice_not_offered",
+)
+
+
+class FactoryWorkItemDecision(Base):
+    """One decision a factory work item asks a person for (ADR 0299, migration 0206).
+
+    The policy stop writes it when a proposed repair scope is above the
+    workflow's effective autonomy level or unknown. It records what was
+    offered: the category and its evidence, the required level (null for
+    unknown), whether "always allow" was offered, the effective policy and the
+    policy version the offer showed, and the approved scope (the admitted base
+    commit, the sorted changed paths and the digest of the proposed patch;
+    ``paths_known`` is false and the paths empty when the patch could not be
+    parsed). ``question_version`` moves when the offer is refreshed. The
+    outcome columns are set together, once, by the one apply operation. The
+    evidence is never rendered on a public or restricted surface.
+    ``github_attempted_at`` is when its GitHub comment delivery last deferred.
+    """
+
+    __tablename__ = "factory_work_item_decisions"
+    __table_args__ = (
+        CheckConstraint(
+            f"state IN ({_sql_values(FACTORY_DECISION_STATES)})",
+            name="factory_work_item_decisions_state_ck",
+        ),
+        CheckConstraint(
+            "question_version >= 1", name="factory_work_item_decisions_question_version_ck"
+        ),
+        CheckConstraint(
+            "(required_level IS NULL OR required_level BETWEEN 0 AND 4) "
+            "AND effective_level BETWEEN 0 AND 4 "
+            "AND effective_source IN ('default', 'override') "
+            "AND offered_policy_version >= 0 "
+            "AND (NOT offered_always OR required_level IS NOT NULL)",
+            name="factory_work_item_decisions_offer_ck",
+        ),
+        CheckConstraint(
+            "length(btrim(category)) > 0 AND length(btrim(base_sha)) > 0 "
+            "AND length(btrim(repo_kind)) > 0 AND length(btrim(repo_host)) > 0 "
+            "AND length(btrim(repo_project_id)) > 0 AND workflow_id > 0 "
+            "AND jsonb_typeof(evidence) = 'array' "
+            "AND jsonb_typeof(approved_paths) = 'array' "
+            "AND (paths_known OR approved_paths = '[]'::jsonb) "
+            f"AND patch_sha256 ~ {_HEX64}",
+            name="factory_work_item_decisions_scope_ck",
+        ),
+        CheckConstraint(
+            "(state = 'outstanding' AND choice IS NULL AND actor_id IS NULL "
+            "AND actor_login IS NULL AND surface IS NULL AND source_id IS NULL "
+            "AND policy_version IS NULL AND continuation_request_id IS NULL "
+            "AND resolved_at IS NULL) "
+            "OR (state = 'allowed_once' AND choice = 'once' AND policy_version IS NULL "
+            "AND actor_id IS NOT NULL AND actor_login IS NOT NULL AND surface IS NOT NULL "
+            "AND source_id IS NOT NULL AND continuation_request_id IS NOT NULL "
+            "AND resolved_at IS NOT NULL) "
+            "OR (state = 'always_allowed' AND choice = 'always' AND offered_always "
+            "AND policy_version IS NOT NULL "
+            "AND actor_id IS NOT NULL AND actor_login IS NOT NULL AND surface IS NOT NULL "
+            "AND source_id IS NOT NULL AND continuation_request_id IS NOT NULL "
+            "AND resolved_at IS NOT NULL)",
+            name="factory_work_item_decisions_outcome_ck",
+        ),
+        CheckConstraint(
+            f"surface IS NULL OR surface IN ({_sql_values(FACTORY_DECISION_SURFACES)})",
+            name="factory_work_item_decisions_surface_ck",
+        ),
+        CheckConstraint(
+            f"github_comment_state IN ({_sql_values(FACTORY_DECISION_GITHUB_STATES)}) "
+            "AND (github_comment_state = 'posted') = (github_body_sha256 IS NOT NULL) "
+            "AND (github_comment_state = 'pending' OR github_comment_id IS NOT NULL) "
+            f"AND (github_body_sha256 IS NULL OR github_body_sha256 ~ {_HEX64})",
+            name="factory_work_item_decisions_github_ck",
+        ),
+        UniqueConstraint(
+            "work_item_id",
+            "asking_request_id",
+            name="factory_work_item_decisions_asking_request_key",
+        ),
+        Index(
+            "factory_work_item_decisions_one_outstanding",
+            "work_item_id",
+            unique=True,
+            postgresql_where=text("state = 'outstanding'"),
+        ),
+        Index(
+            "factory_work_item_decisions_repository_idx",
+            "repo_kind",
+            "repo_host",
+            "repo_project_id",
+            "created_at",
+        ),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True)
+    work_item_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey(f"{SCHEMA}.work_items.id", ondelete="CASCADE")
+    )
+    agent_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey(f"{SCHEMA}.agents.id", ondelete="CASCADE")
+    )
+    asking_request_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True))
+    repo_kind: Mapped[str] = mapped_column(Text)
+    repo_host: Mapped[str] = mapped_column(Text)
+    repo_project_id: Mapped[str] = mapped_column(Text)
+    repo_path: Mapped[str] = mapped_column(Text)
+    workflow_id: Mapped[int] = mapped_column(BigInteger)
+    base_sha: Mapped[str] = mapped_column(Text)
+    approved_paths: Mapped[list[str]] = mapped_column(JSONB)
+    paths_known: Mapped[bool] = mapped_column()
+    patch_sha256: Mapped[str] = mapped_column(Text)
+    category: Mapped[str] = mapped_column(Text)
+    evidence: Mapped[list[str]] = mapped_column(JSONB)
+    required_level: Mapped[int | None] = mapped_column(SmallInteger, default=None)
+    offered_always: Mapped[bool] = mapped_column()
+    effective_level: Mapped[int] = mapped_column(SmallInteger)
+    effective_source: Mapped[str] = mapped_column(Text)
+    offered_policy_version: Mapped[int] = mapped_column(Integer)
+    question_version: Mapped[int] = mapped_column(Integer, default=1)
+    state: Mapped[str] = mapped_column(Text, default="outstanding")
+    choice: Mapped[str | None] = mapped_column(Text, default=None)
+    actor_id: Mapped[str | None] = mapped_column(Text, default=None)
+    actor_login: Mapped[str | None] = mapped_column(Text, default=None)
+    surface: Mapped[str | None] = mapped_column(Text, default=None)
+    source_id: Mapped[str | None] = mapped_column(Text, default=None)
+    policy_version: Mapped[int | None] = mapped_column(Integer, default=None)
+    continuation_request_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), default=None
+    )
+    resolved_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), default=None)
+    github_comment_id: Mapped[str | None] = mapped_column(Text, default=None)
+    github_comment_state: Mapped[str] = mapped_column(Text, default="pending")
+    github_body_sha256: Mapped[str | None] = mapped_column(Text, default=None)
+    github_attempted_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), default=None
+    )
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+
+class FactoryWorkItemDecisionReceipt(Base):
+    """One receipt per (decision, surface, source) answer that reached a final result.
+
+    A redelivered reply returns the recorded result and writes nothing.
+    ``question_version`` and ``required_level`` are the decision's current
+    ones when the receipt was written, so a stale answer replays exactly.
+    """
+
+    __tablename__ = "factory_work_item_decision_receipts"
+    __table_args__ = (
+        CheckConstraint(
+            f"outcome IN ({_sql_values(FACTORY_DECISION_RECEIPT_OUTCOMES)})",
+            name="factory_work_item_decision_receipts_outcome_ck",
+        ),
+        CheckConstraint(
+            f"surface IN ({_sql_values(FACTORY_DECISION_SURFACES)}) "
+            "AND length(btrim(source_id)) > 0 AND question_version >= 1 "
+            "AND (required_level IS NULL OR required_level BETWEEN 0 AND 4)",
+            name="factory_work_item_decision_receipts_source_ck",
+        ),
+    )
+
+    decision_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey(f"{SCHEMA}.factory_work_item_decisions.id", ondelete="CASCADE"),
+        primary_key=True,
+    )
+    surface: Mapped[str] = mapped_column(Text, primary_key=True)
+    source_id: Mapped[str] = mapped_column(Text, primary_key=True)
+    outcome: Mapped[str] = mapped_column(Text)
+    question_version: Mapped[int] = mapped_column(Integer)
+    required_level: Mapped[int | None] = mapped_column(SmallInteger, default=None)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+
 class ExecutionRequestPhaseReport(Base):
     """One ``report_progress`` call from the sandbox, on its active request (#3077)."""
 
@@ -2849,6 +3033,9 @@ FACTORY_SLACK_POST_KINDS = (
     "maintenance",
     "steering_applied",
     "steering_refused",
+    # A factory work-item decision offered and resolved (ADR 0299, migration 0206).
+    "decision",
+    "decision_resolved",
 )
 
 

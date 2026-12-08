@@ -1429,6 +1429,22 @@ async def _start_progress_pump(
     )
 
 
+# The factory policy stop (ADR 0299). Its closing frame's structured result
+# reads ``{"outcome": "decision_pending", ...}`` when a person must decide.
+_SCOPE_TOOL_NAME = "mcp__curie__propose_repair_scope"
+
+
+def _stopped_for_decision(frame: SideEffectFlag) -> bool:
+    """Whether ``frame`` closes a policy stop that recorded a decision."""
+
+    return (
+        frame.tool == _SCOPE_TOOL_NAME
+        and frame.failed is False
+        and isinstance(frame.result, dict)
+        and frame.result.get("outcome") == "decision_pending"
+    )
+
+
 async def _apply_frame(
     self: Kernel,
     frame: OutboundEvent,
@@ -1453,6 +1469,12 @@ async def _apply_frame(
             # The closing frame of an ask whose result was not an error. The
             # opening frame carries ``failed`` None and says nothing yet.
             acc.questions_ask_succeeded = True
+        elif _stopped_for_decision(frame):
+            # ADR 0299: a policy stop that recorded a decision ends the turn.
+            # It is its own signal, not a question round, so no request view
+            # (an older API reads no decision as ``questions_posted`` false)
+            # can re-prompt it to publish.
+            acc.decision_pending = True
         # Persist immediately so a crash before done still blocks auto-retry.
         # Unchanged by ADR-0117: this latches on the FIRST frame and the rule
         # reads presence, so a stream carrying one frame per call rather than
@@ -1586,6 +1608,7 @@ async def _finish(
             status=acc.status,
             tools_called=frozenset(acc.tools_called),
             questions_ask_succeeded=acc.questions_ask_succeeded,
+            decision_pending=acc.decision_pending,
             assistant_text=acc.rendered(),
             runner_ended=True,
             retry_condition=acc.retry_condition,
@@ -1607,6 +1630,7 @@ async def _finish(
             approval_display=acc.approval_display,
             tools_called=frozenset(acc.tools_called),
             questions_ask_succeeded=acc.questions_ask_succeeded,
+            decision_pending=acc.decision_pending,
             assistant_text=acc.rendered(),
             runner_ended=True,
             retry_condition=acc.retry_condition,

@@ -76,9 +76,14 @@ PLATFORM_IDEMPOTENT_TOOLS: frozenset[str] = (
 # stores a rule candidate on the platform, one per execution request. The
 # classifier treats every name here as side-effecting even if a harness
 # declaration lists it as read-only, and the import time check below keeps
-# the two sets from overlapping.
+# the two sets from overlapping. ``propose_repair_scope`` (ADR 0299) may record
+# a decision a person must answer, and the worker reads its closing frame.
 PLATFORM_SIDE_EFFECTING_TOOLS: frozenset[str] = frozenset(
-    {"mcp__curie__ask_questions", "mcp__curie__propose_rule"}
+    {
+        "mcp__curie__ask_questions",
+        "mcp__curie__propose_rule",
+        "mcp__curie__propose_repair_scope",
+    }
 )
 
 # Side-effecting tools whose call arguments never leave the runner, on the action
@@ -88,9 +93,15 @@ PLATFORM_SIDE_EFFECTING_TOOLS: frozenset[str] = frozenset(
 # transcript record that the call happened, not what it asked. ``propose_rule``
 # (ADR 0287, #5796) carries a rule that stays hidden until its pull request
 # merges and a person accepts it, and text the API refused must never be readable
-# anywhere, so its arguments are withheld the same way.
+# anywhere, so its arguments are withheld the same way. ``propose_repair_scope``
+# (ADR 0299) carries the whole proposed patch, which belongs to the repository,
+# not to the action ledger or the transcript record.
 ARGUMENTS_WITHHELD_TOOLS: frozenset[str] = frozenset(
-    {"mcp__curie__ask_questions", "mcp__curie__propose_rule"}
+    {
+        "mcp__curie__ask_questions",
+        "mcp__curie__propose_rule",
+        "mcp__curie__propose_repair_scope",
+    }
 )
 
 assert not (PLATFORM_SIDE_EFFECTING_TOOLS & PLATFORM_IDEMPOTENT_TOOLS), (

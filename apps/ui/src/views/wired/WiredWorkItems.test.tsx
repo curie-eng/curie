@@ -6,13 +6,19 @@ import type { PropsWithChildren } from "react";
 import { StoreProvider } from "../../state/store";
 import { WiredProvider } from "../../state/wired";
 import { WiredWorkItems } from "./WiredWorkItems";
+import { WorkItemDecisionCard } from "./WorkItemDecisionCard";
 import {
   ApiError,
+  WorkItemDecisionRefusal,
+  decideWorkItem,
   getAgents,
+  getFactoryAutonomy,
   getWorkItem,
   listMemoryRules,
   listWorkItems,
   type AgentOut,
+  type FactoryAutonomy,
+  type WorkItemDecision,
   type MemoryRule,
   type MemoryRules,
   type WorkItemOutcome,
@@ -30,6 +36,8 @@ vi.mock("../../api/client", async (importOriginal) => {
     listWorkItems: vi.fn(),
     getWorkItem: vi.fn(),
     listMemoryRules: vi.fn(),
+    decideWorkItem: vi.fn(),
+    getFactoryAutonomy: vi.fn(),
   };
 });
 
@@ -459,5 +467,356 @@ describe("pinned learned rules on the detail (#5798)", () => {
     expect(detail).not.toHaveTextContent(/learned rules/i);
     expect(within(detail).queryByTestId("work-item-learned-rules")).toBeNull();
     expect(listMemoryRules).not.toHaveBeenCalled();
+  });
+});
+
+// ---- Factory work-item decisions (ADR 0299) ----
+
+const PERMITS_AUTONOMOUS =
+  "Also decide known shared service contracts; ask about architecture, including adding a service or a new public API.";
+
+function decision(overrides: Partial<WorkItemDecision> = {}): WorkItemDecision {
+  return {
+    id: "0a1b2c3d-0000-4000-8000-000000000001",
+    reference: "D-0a1b2c3dv1",
+    question_version: 1,
+    state: "outstanding",
+    category: "shared_contract",
+    required_level: 4,
+    offered: ["once", "always"],
+    effective: { level: 3, name: "Trusted", source: "override", policy_version: 1 },
+    proposed: { level: 4, name: "Autonomous", permits: PERMITS_AUTONOMOUS },
+    workflow: {
+      repository: { kind: "github", host: "github.com", project_id: "4401", path: "acme-corp/acme-bot" },
+      workflow_id: 7,
+    },
+    outcome: null,
+    ...overrides,
+  };
+}
+
+const RESOLVED_ALWAYS = decision({
+  state: "always_allowed",
+  outcome: {
+    choice: "always",
+    actor: { id: "6601", login: "octocat" },
+    surface: "console",
+    resolved_at: "2026-12-04T10:00:00Z",
+    policy_version: 2,
+  },
+});
+
+function policy(): FactoryAutonomy {
+  const levels = [
+    { level: 0, name: "Off", description: "Leave this workflow's signals alone." },
+    { level: 3, name: "Trusted", description: "Also decide structure within one service; ask about shared boundaries and architecture." },
+    { level: 4, name: "Autonomous", description: PERMITS_AUTONOMOUS },
+  ];
+  return {
+    version: 2,
+    default: { level: 2, updated_by: null, updated_at: null },
+    workflows: [
+      {
+        repository: { kind: "github", host: "github.com", project_id: "4401", path: "acme-corp/acme-bot" },
+        workflow_id: 7,
+        override: 4,
+        effective: { level: 4, source: "override" },
+        enrolled_at: "2026-12-01T00:00:00Z",
+        updated_by: { id: "6601", login: "octocat" },
+        updated_at: "2026-12-04T10:00:00Z",
+      },
+    ],
+    levels,
+    always_ask: "Architectural and unknown scope always ask, even at Autonomous.",
+  } as unknown as FactoryAutonomy;
+}
+
+async function openDecision(found: WorkItemDecision) {
+  const item = outcome({ decision: found });
+  vi.mocked(listWorkItems).mockResolvedValue({ items: [item], limit: 50, truncated: false });
+  vi.mocked(getWorkItem).mockResolvedValue(item);
+  renderView();
+  await userEvent.click(await screen.findByTestId("work-item-row"));
+  return screen.findByTestId("work-item-decision");
+}
+
+describe("WorkItemDecisionCard (ADR 0299)", () => {
+  it("renders an outstanding decision with both choices and the level text", async () => {
+    const card = await openDecision(decision());
+
+    expect(within(card).getByTestId("work-item-decision-reference")).toHaveTextContent("D-0a1b2c3dv1");
+    expect(within(card).getByTestId("work-item-decision-question")).toHaveTextContent(
+      "The proposed repair changes shared contract, which needs Autonomous.",
+    );
+    expect(within(card).getByTestId("work-item-decision-current")).toHaveTextContent(
+      "Trusted (explicit) for acme-corp/acme-bot workflow 7",
+    );
+    expect(within(card).getByRole("button", { name: "Allow once" })).toBeInTheDocument();
+    expect(card).toHaveTextContent("Covers this repair only.");
+    expect(within(card).getByRole("button", { name: "Always allow" })).toBeInTheDocument();
+    expect(within(card).getByTestId("work-item-decision-always-text")).toHaveTextContent(
+      `Sets acme-corp/acme-bot workflow 7 to Autonomous: ${PERMITS_AUTONOMOUS}`,
+    );
+  });
+
+  it("names an inherited current level and offers only allow once for unknown scope", async () => {
+    const card = await openDecision(
+      decision({
+        category: "unknown",
+        required_level: "unknown",
+        offered: ["once"],
+        proposed: null,
+        effective: { level: 2, name: "Guided", source: "default", policy_version: 1 },
+      }),
+    );
+
+    expect(within(card).getByTestId("work-item-decision-current")).toHaveTextContent(
+      "Guided (inherited from the factory default)",
+    );
+    expect(within(card).getByRole("button", { name: "Allow once" })).toBeInTheDocument();
+    expect(within(card).queryByRole("button", { name: "Always allow" })).toBeNull();
+  });
+
+  it("allow once sends the shown version and level and reports it applied", async () => {
+    vi.mocked(decideWorkItem).mockResolvedValue({
+      result: "allowed_once",
+      decision: decision({
+        state: "allowed_once",
+        outcome: {
+          choice: "once",
+          actor: { id: "6601", login: "octocat" },
+          surface: "console",
+          resolved_at: "2026-12-04T10:00:00Z",
+          policy_version: null,
+        },
+      }),
+    });
+    const card = await openDecision(decision());
+
+    await userEvent.click(within(card).getByRole("button", { name: "Allow once" }));
+
+    expect(decideWorkItem).toHaveBeenCalledTimes(1);
+    const [agentId, workItemId, answer] = vi.mocked(decideWorkItem).mock.calls[0];
+    expect([agentId, workItemId]).toEqual(["ag-1", "wi-1"]);
+    expect(answer).toMatchObject({
+      decision_id: "0a1b2c3d-0000-4000-8000-000000000001",
+      question_version: 1,
+      choice: "once",
+      displayed_level: 4,
+    });
+    expect(answer.request_key).toMatch(/^[0-9a-f-]{36}$/);
+    expect(await within(card).findByTestId("work-item-decision-notice")).toHaveTextContent(
+      "Allowed once. The run continues with this repair.",
+    );
+    expect(within(card).queryByRole("button", { name: "Allow once" })).toBeNull();
+    expect(getFactoryAutonomy).not.toHaveBeenCalled();
+  });
+
+  it("always allow needs an explicit confirm, then shows the workflow's level readback", async () => {
+    vi.mocked(decideWorkItem).mockResolvedValue({ result: "always_allowed", decision: RESOLVED_ALWAYS });
+    vi.mocked(getFactoryAutonomy).mockResolvedValue(policy());
+    const card = await openDecision(decision());
+
+    await userEvent.click(within(card).getByRole("button", { name: "Always allow" }));
+    expect(decideWorkItem).not.toHaveBeenCalled();
+    expect(within(card).getByTestId("work-item-decision-confirm")).toHaveTextContent(
+      `Set acme-corp/acme-bot workflow 7 to Autonomous? From then on it may: ${PERMITS_AUTONOMOUS}`,
+    );
+    await userEvent.click(within(card).getByRole("button", { name: "Cancel" }));
+    expect(within(card).queryByTestId("work-item-decision-confirm")).toBeNull();
+    expect(decideWorkItem).not.toHaveBeenCalled();
+
+    await userEvent.click(within(card).getByRole("button", { name: "Always allow" }));
+    await userEvent.click(within(card).getByRole("button", { name: "Confirm: always allow Autonomous" }));
+
+    expect(decideWorkItem).toHaveBeenCalledTimes(1);
+    expect(vi.mocked(decideWorkItem).mock.calls[0][2]).toMatchObject({ choice: "always", displayed_level: 4 });
+    expect(await within(card).findByTestId("work-item-decision-readback")).toHaveTextContent(
+      "Workflow level now: Autonomous (explicit), changed by octocat",
+    );
+    expect(getFactoryAutonomy).toHaveBeenCalledWith("ag-1");
+  });
+
+  it("a stale answer re-renders the refreshed offer and asks again with its version", async () => {
+    const refreshed = decision({
+      reference: "D-0a1b2c3dv2",
+      question_version: 2,
+      effective: { level: 1, name: "Supervised", source: "default", policy_version: 2 },
+    });
+    vi.mocked(decideWorkItem)
+      .mockRejectedValueOnce(new WorkItemDecisionRefusal(409, "stale", "The decision changed.", refreshed))
+      .mockResolvedValueOnce({ result: "always_allowed", decision: { ...RESOLVED_ALWAYS, question_version: 2 } });
+    vi.mocked(getFactoryAutonomy).mockResolvedValue(policy());
+    const card = await openDecision(decision());
+
+    await userEvent.click(within(card).getByRole("button", { name: "Always allow" }));
+    await userEvent.click(within(card).getByRole("button", { name: "Confirm: always allow Autonomous" }));
+
+    expect(await within(card).findByTestId("work-item-decision-notice")).toHaveTextContent(
+      "This decision changed since it was shown.",
+    );
+    expect(within(card).getByTestId("work-item-decision-reference")).toHaveTextContent("D-0a1b2c3dv2");
+    expect(within(card).getByTestId("work-item-decision-current")).toHaveTextContent(
+      "Supervised (inherited from the factory default)",
+    );
+    // Asked again: the confirm step is required again for the refreshed offer.
+    expect(within(card).queryByTestId("work-item-decision-confirm")).toBeNull();
+    await userEvent.click(within(card).getByRole("button", { name: "Always allow" }));
+    await userEvent.click(within(card).getByRole("button", { name: "Confirm: always allow Autonomous" }));
+    expect(vi.mocked(decideWorkItem).mock.calls[1][2]).toMatchObject({ question_version: 2 });
+  });
+
+  it("explains a linked GitHub account with write access when the answer is refused", async () => {
+    for (const code of ["link_required", "not_eligible", "link_ambiguous"]) {
+      vi.mocked(decideWorkItem).mockRejectedValueOnce(new WorkItemDecisionRefusal(403, code, "refused", null));
+    }
+    const card = await openDecision(decision());
+
+    for (const extra of [null, null, "exactly one must be"]) {
+      await userEvent.click(within(card).getByRole("button", { name: "Allow once" }));
+      const notice = await within(card).findByTestId("work-item-decision-notice");
+      await waitFor(() =>
+        expect(notice).toHaveTextContent(
+          "Deciding needs a GitHub account linked to you that has write access to this repository.",
+        ),
+      );
+      if (extra) expect(notice).toHaveTextContent(extra);
+    }
+    expect(within(card).getByRole("button", { name: "Allow once" })).toBeInTheDocument();
+  });
+
+  it("an already decided answer shows who decided and the resolved state", async () => {
+    vi.mocked(decideWorkItem).mockRejectedValueOnce(
+      new WorkItemDecisionRefusal(409, "already_decided", "already", RESOLVED_ALWAYS),
+    );
+    vi.mocked(getFactoryAutonomy).mockResolvedValue(policy());
+    const card = await openDecision(decision());
+
+    await userEvent.click(within(card).getByRole("button", { name: "Allow once" }));
+
+    expect(await within(card).findByTestId("work-item-decision-notice")).toHaveTextContent(
+      "Already decided. Always allowed by octocat on console",
+    );
+    expect(within(card).queryByRole("button", { name: "Allow once" })).toBeNull();
+  });
+
+  describe("local copy versus the reloaded decision", () => {
+    const ALLOWED_ONCE = decision({
+      state: "allowed_once",
+      outcome: {
+        choice: "once",
+        actor: { id: "6601", login: "octocat" },
+        surface: "github",
+        resolved_at: "2026-12-04T10:00:00Z",
+        policy_version: null,
+      },
+    });
+
+    function renderCard(loaded: WorkItemDecision) {
+      const Wrapper = wrapper();
+      const ui = (d: WorkItemDecision) => (
+        <Wrapper>
+          <WorkItemDecisionCard agentId="ag-1" workItemId="wi-1" decision={d} onChanged={() => {}} />
+        </Wrapper>
+      );
+      const view = render(ui(loaded));
+      return { rerender: (d: WorkItemDecision) => view.rerender(ui(d)) };
+    }
+
+    it("a reload resolved at the same version beats a local refreshed offer", async () => {
+      const refreshed = decision({ question_version: 2, reference: "D-0a1b2c3dv2" });
+      vi.mocked(decideWorkItem).mockRejectedValueOnce(
+        new WorkItemDecisionRefusal(409, "stale", "The decision changed.", refreshed),
+      );
+      const view = renderCard(decision());
+      await userEvent.click(screen.getByRole("button", { name: "Allow once" }));
+      expect(await screen.findByTestId("work-item-decision-reference")).toHaveTextContent("D-0a1b2c3dv2");
+
+      view.rerender({ ...ALLOWED_ONCE, question_version: 2, reference: "D-0a1b2c3dv2" });
+
+      expect(screen.queryByRole("button", { name: "Allow once" })).toBeNull();
+      expect(screen.queryByRole("button", { name: "Always allow" })).toBeNull();
+      expect(screen.getByTestId("work-item-decision-outcome")).toHaveTextContent("Allowed once by octocat on github");
+    });
+
+    it("a local applied answer still shows until the reload lands", async () => {
+      vi.mocked(decideWorkItem).mockResolvedValueOnce({ result: "allowed_once", decision: ALLOWED_ONCE });
+      const view = renderCard(decision());
+      await userEvent.click(screen.getByRole("button", { name: "Allow once" }));
+      expect(await screen.findByTestId("work-item-decision-outcome")).toBeInTheDocument();
+
+      view.rerender(decision());
+
+      expect(screen.getByTestId("work-item-decision-outcome")).toBeInTheDocument();
+      expect(screen.queryByRole("button", { name: "Allow once" })).toBeNull();
+    });
+
+    it("a local refreshed offer at a higher version still beats a loaded older one", async () => {
+      const refreshed = decision({ question_version: 2, reference: "D-0a1b2c3dv2" });
+      vi.mocked(decideWorkItem).mockRejectedValueOnce(
+        new WorkItemDecisionRefusal(409, "stale", "The decision changed.", refreshed),
+      );
+      const view = renderCard(decision());
+      await userEvent.click(screen.getByRole("button", { name: "Allow once" }));
+      expect(await screen.findByTestId("work-item-decision-reference")).toHaveTextContent("D-0a1b2c3dv2");
+
+      view.rerender(decision());
+
+      expect(screen.getByTestId("work-item-decision-reference")).toHaveTextContent("D-0a1b2c3dv2");
+      expect(screen.getByRole("button", { name: "Allow once" })).toBeInTheDocument();
+    });
+  });
+
+  it("renders a resolved decision's outcome and readback without actions", async () => {
+    vi.mocked(getFactoryAutonomy).mockResolvedValue(policy());
+    const card = await openDecision(RESOLVED_ALWAYS);
+
+    expect(within(card).getByTestId("work-item-decision-outcome")).toHaveTextContent(
+      "Always allowed by octocat on console",
+    );
+    expect(within(card).queryByRole("button", { name: "Allow once" })).toBeNull();
+    expect(within(card).queryByRole("button", { name: "Always allow" })).toBeNull();
+    expect(await within(card).findByTestId("work-item-decision-readback")).toHaveTextContent(
+      "Workflow level now: Autonomous (explicit), changed by octocat",
+    );
+  });
+
+  it("names the factory default's actor for an inherited level, apart from the workflow setting's", async () => {
+    const inherited = policy();
+    inherited.default = { level: 4, updated_by: { id: "7702", login: "defaulter" }, updated_at: "2026-12-03T09:00:00Z" };
+    inherited.workflows[0] = {
+      ...inherited.workflows[0],
+      override: "inherit",
+      effective: { level: 4, source: "default" },
+      updated_by: { id: "6601", login: "octocat" },
+    };
+    vi.mocked(getFactoryAutonomy).mockResolvedValue(inherited);
+    const card = await openDecision(RESOLVED_ALWAYS);
+
+    const readback = await within(card).findByTestId("work-item-decision-readback");
+    expect(readback).toHaveTextContent(
+      "Workflow level now: Autonomous (inherited from the factory default), factory default changed by defaulter; workflow setting changed by octocat",
+    );
+    expect(readback).not.toHaveTextContent("), changed by octocat");
+  });
+
+  it("names the workflow's actor for an explicit level even when the default has its own", async () => {
+    const explicit = policy();
+    explicit.default = { level: 2, updated_by: { id: "7702", login: "defaulter" }, updated_at: "2026-12-03T09:00:00Z" };
+    vi.mocked(getFactoryAutonomy).mockResolvedValue(explicit);
+    const card = await openDecision(RESOLVED_ALWAYS);
+
+    const readback = await within(card).findByTestId("work-item-decision-readback");
+    expect(readback).toHaveTextContent("Workflow level now: Autonomous (explicit), changed by octocat");
+    expect(readback).not.toHaveTextContent("defaulter");
+  });
+
+  it("shows no decision card when the work item has none", async () => {
+    vi.mocked(listWorkItems).mockResolvedValue({ items: [outcome()], limit: 50, truncated: false });
+    vi.mocked(getWorkItem).mockResolvedValue(outcome({ decision: null }));
+    renderView();
+    await userEvent.click(await screen.findByTestId("work-item-row"));
+    await screen.findByTestId("work-item-detail");
+    expect(screen.queryByTestId("work-item-decision")).toBeNull();
   });
 });

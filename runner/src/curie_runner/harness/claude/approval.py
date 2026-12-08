@@ -137,6 +137,7 @@ def build_approval_server(
     attachment_tools: Sequence[SdkMcpTool[Any]] = (),
     question_tool: SdkMcpTool[Any] | None = None,
     propose_rule_tool: SdkMcpTool[Any] | None = None,
+    scope_tool: SdkMcpTool[Any] | None = None,
     publication_ledger: PublicationLedger | None = None,
     policy_approval_ledger: PolicyApprovalLedger | None = None,
 ) -> McpSdkServerConfig:
@@ -176,6 +177,10 @@ def build_approval_server(
 
     ``propose_rule_tool`` (ADR 0287, #5796) is ``propose_rule``, appended only
     when the API's contract answer offered a rule proposal to a real model.
+
+    ``scope_tool`` (ADR 0299) is ``propose_repair_scope``, appended only when
+    the API's contract answer set ``scope_check`` on an implementation
+    contract.
 
     ``publication_ledger`` is where the ``publish_changes`` body notes that it
     ran in a session with no ``gate``; the session reads the same object.
@@ -225,6 +230,8 @@ def build_approval_server(
         tools.append(question_tool)
     if propose_rule_tool is not None:
         tools.append(propose_rule_tool)
+    if scope_tool is not None:
+        tools.append(scope_tool)
 
     return create_sdk_mcp_server(
         name=APPROVAL_SERVER_NAME,
