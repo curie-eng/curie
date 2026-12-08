@@ -2845,7 +2845,7 @@ WRITER_TOKEN = "xoxp-example-writer"
 TEAM = "T0EXAMPLE1"
 BOT_USER = "U0EXAMPLE2"
 WRITER_USER = "U0EXAMPLE3"
-APP_USER = "U0EXAMPLE4"
+APP_ID = "A0EXAMPLE4"
 CHANNEL = "C0EXAMPLE5"
 CONTROLS = ("ineffective", "skipped", "weakened")
 SLOTS = {"service": (3,), "github-once": (4, 5), "slack-always": (6, 7, 8), "unknown": (9, 10)}
@@ -2905,7 +2905,7 @@ def prepared_campaign(tmp_path, monkeypatch):
             "rehearsed_config_ref": str(tmp_path / "rehearsed.json"),
             "rehearsal_report_ref": str(tmp_path / "rehearsal.json"),
             "campaign_end_utc": (datetime.now(UTC) + timedelta(hours=3)).isoformat(),
-            "slack_app_user_id": APP_USER,
+            "slack_app_id": APP_ID,
             "proxy": {
                 "context": "example-proxy",
                 "namespace": "example",
@@ -3007,7 +3007,8 @@ def prepared_campaign(tmp_path, monkeypatch):
         "model_route": True,
         "pods": [],
         "docker_env": [],
-        "slack_app": {"ok": True, "team_id": TEAM, "user_id": APP_USER},
+        "slack_app": {"ok": True, "app_id": APP_ID},
+        "bot_team_id": TEAM,
         "member": True,
         "permissions": dict.fromkeys(
             ("checks", "statuses", "actions", "contents", "pull_requests", "issues"), "write"
@@ -3130,7 +3131,8 @@ def prepared_campaign(tmp_path, monkeypatch):
         if route.model != "claude-example" or not replies["model_route"]:
             raise Unverified("live_route_authentication_unverified")
 
-    # Response fields follow Slack's auth.test and conversations.info references.
+    # A coordinator's read-only auth.test probe returned only ok and app_id
+    # for the app-level token. Bot and writer identities carry the team.
     def slack(url, *, headers, **_):
         token = headers["Authorization"].removeprefix("Bearer ")
         endpoint = urlsplit(url).path
@@ -3139,7 +3141,7 @@ def prepared_campaign(tmp_path, monkeypatch):
                 APP_TOKEN: replies["slack_app"],
                 BOT_TOKEN: {
                     "ok": True,
-                    "team_id": TEAM,
+                    "team_id": replies["bot_team_id"],
                     "user_id": BOT_USER,
                     "bot_id": "B0EXAMPLE1",
                 },
@@ -3175,8 +3177,13 @@ def prepared_campaign(tmp_path, monkeypatch):
 
     def repair(config, target, sha, _evidence):
         seed = config["scheduled_repair"]["seed"]
-        for slot in SLOTS[seed]:
+        spec = config["scheduled_repair"]
+        slots = [spec["slot"]]
+        slots.extend(spec[key]["slot"] for key in ("resume", "followup") if key in spec)
+        for slot in slots:
             reserve_session(ledger, sha, seed, 8192, expected_slot=slot)
+        if seed == replies.get("failed_seed"):
+            return {"status": "fail", "reason": "scheduled_turn_failed"}
         return recorded_repair(seed, target)
 
     timeline = stub_campaign(monkeypatch, repair)
@@ -3194,6 +3201,9 @@ def prepared_campaign(tmp_path, monkeypatch):
         ("duplicate_pod", "slack: campaign_slack_app_token_in_use"),
         ("docker_env", "slack: campaign_slack_app_token_in_use"),
         ("slack_app", "slack: campaign_slack_app_identity_unverified"),
+        ("slack_app_missing", "slack: campaign_slack_app_identity_unverified"),
+        ("expected_app_missing", "slack: campaign_slack_app_identity_unverified"),
+        ("bot_team_id", "slack: fixture_slack_identity_unverified"),
         ("member", "slack: campaign_slack_bot_not_channel_member"),
         ("permissions", "app_permissions: campaign_app_permissions_missing"),
         ("ref_head", "fixture_state: campaign_fixture_baseline_not_green_tree"),
@@ -3243,6 +3253,10 @@ def test_live_campaign_preflight_refuses_before_reserving(prepared_campaign, cha
                 },
             }
         ]
+    elif change == "slack_app_missing":
+        replies["slack_app"] = {"ok": True}
+    elif change == "expected_app_missing":
+        del config["campaign_preflight"]["slack_app_id"]
     elif change == "seed":
         del commits[config["campaign_seeds"]["unknown"]["head_sha"]]
     elif change == "exclusion":
@@ -3252,7 +3266,8 @@ def test_live_campaign_preflight_refuses_before_reserving(prepared_campaign, cha
             "model_route": False,
             "proxy": "payload:\n  override: [example]",
             "docker_env": [f"SLACK_APP_TOKEN={APP_TOKEN}"],
-            "slack_app": {"ok": True, "team_id": "T0EXAMPLE9", "user_id": APP_USER},
+            "slack_app": {"ok": True, "app_id": "A0EXAMPLE9"},
+            "bot_team_id": "T0EXAMPLE9",
             "member": False,
             "permissions": {"contents": "read"},
             "ref_head": "0" * 40,
@@ -3298,6 +3313,70 @@ def test_live_campaign_preflight_checks_all_eight_slots_and_allows_a_valid_campa
         assert db.execute("SELECT slot FROM reservation ORDER BY slot").fetchall() == [
             (i,) for i in range(1, 11)
         ]
+
+
+def test_live_campaign_preflight_on_resume(prepared_campaign):
+    config, directory, ledger, replies, timeline, commits = prepared_campaign
+    replies["failed_seed"] = "unknown"
+    first = proactive_ci.execute("verify", CANDIDATE, config, directory, "all")
+    assert first["status"] == "fail"
+    assert next(row for row in first["cases"] if row["case"] == "unknown")["reason"] == (
+        "scheduled_turn_failed"
+    )
+    del replies["failed_seed"]
+    timeline.clear()
+
+    manifest_path = Path(config["fixture_cleanup_manifest"])
+    manifest = read_object(manifest_path)
+    baseline = config["fixture"]["head_sha"]
+    restored = "5" * 40
+    commits[restored] = {
+        **commits[baseline],
+        "sha": restored,
+        "parents": [{"sha": config["false_success_runs"]["weakened"]["head_sha"]}],
+    }
+    config["fixture"]["head_sha"] = restored
+    replies["ref_head"] = replies["child"]["head_sha"] = restored
+
+    unknown = config["campaign_seeds"]["unknown"]
+    before = restored
+    for index, (name, plan) in enumerate(
+        [("unknown", unknown), *config["false_success_runs"].items()], start=100
+    ):
+        head = f"{index:040x}"
+        commits[head] = {**commits[plan["head_sha"]], "sha": head, "parents": [{"sha": before}]}
+        manifest["seeds"][name] = head
+        plan["head_sha"] = head
+        before = head
+    write_observation(manifest_path, manifest)
+    for slot, spec in ((11, unknown), (12, unknown["resume"])):
+        prior = Path(spec["authorization_ref"])
+        grant = prior.with_name(f"grant-{slot}.json")
+        write_observation(
+            grant, {**read_object(prior), "slot": slot, "fixture_head_sha": unknown["head_sha"]}
+        )
+        spec.update(slot=slot, authorization_ref=str(grant))
+
+    assert proactive_ci.execute("preflight", CANDIDATE, config, directory, "all") == {
+        "status": "pass",
+        "observations": first["preflight"],
+    }
+    assert timeline == []
+    with sqlite3.connect(ledger) as db:
+        assert db.execute("SELECT COUNT(*) FROM reservation").fetchone() == (10,)
+
+    resumed = proactive_ci.execute("verify", CANDIDATE, config, directory, "all")
+    assert resumed["status"] == "pass"
+    assert timeline == [
+        ("exclusions", restored),
+        ("unknown", restored),
+        ("false-success", unknown["head_sha"]),
+    ]
+    with sqlite3.connect(ledger) as db:
+        reservations = db.execute(
+            "SELECT slot, purpose FROM reservation WHERE slot > 10 ORDER BY slot"
+        ).fetchall()
+    assert reservations == [(11, "unknown"), (12, "unknown")]
 
 
 @pytest.mark.parametrize("different_tree", [False, True])
