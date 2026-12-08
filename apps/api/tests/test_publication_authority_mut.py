@@ -143,6 +143,13 @@ def test_remote_terminal_carries_observed_state(state: str) -> None:
     assert str(exc) == f"publication pull request is already {state}"
 
 
+def test_authority_errors_are_runtime_errors() -> None:
+    assert issubclass(AuthorityRefused, RuntimeError)
+    assert issubclass(AuthorityUnavailable, RuntimeError)
+    assert not issubclass(AuthorityUnavailable, AuthorityRefused)
+    assert issubclass(PublicationRemoteTerminal, AuthorityRefused)
+
+
 @pytest.mark.parametrize("bad", [[], "x", None, 3])
 def test_non_mapping_repository_is_refused(bad: Any) -> None:
     _repo, pr = _payloads()

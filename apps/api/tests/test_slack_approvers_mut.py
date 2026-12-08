@@ -308,26 +308,32 @@ def test_a_registered_dm_card_identity_wins_over_the_reply_route() -> None:
     assert approval_token_identity(_approval(reply_kind="email"), dm) == "ops-bot"
 
 
+def test_a_missing_reply_kind_uses_the_default_identity() -> None:
+    approval = _approval(reply_kind=None, reply_adapter="ops-bot")
+
+    assert approval_token_identity(approval) == "default"
+
+
 # ---------------------------------------------------------------------------
 # SlackApproverSetSelector
 # ---------------------------------------------------------------------------
 
 
 @pytest.mark.parametrize(
-    "binding",
+    "binding,error",
     [
-        ["approvers"],
-        "approvers",
-        7,
-        True,
-        {"approvers": {"group": "not-a-group"}},
-        {"approvers": {"users": []}},
-        {"approvers": {"emails": []}},
-        {"approvers": {"approver": {"group": _GROUP}}},
-        {"approvers": {"users": ["U0123ABCD", "bad user"]}},
+        (["approvers"], "route binding is not a JSON object"),
+        ("approvers", "route binding is not a JSON object"),
+        (7, "route binding is not a JSON object"),
+        (True, "route binding is not a JSON object"),
+        ({"approvers": {"group": "not-a-group"}}, "ValidationError"),
+        ({"approvers": {"users": []}}, "ValidationError"),
+        ({"approvers": {"emails": []}}, "ValidationError"),
+        ({"approvers": {"approver": {"group": _GROUP}}}, "ValidationError"),
+        ({"approvers": {"users": ["U0123ABCD", "bad user"]}}, "ValidationError"),
     ],
 )
-def test_unreadable_binding_refuses_even_with_channel_membership(binding: Any) -> None:
+def test_unreadable_binding_refuses_even_with_channel_membership(binding: Any, error: str) -> None:
     selected = SlackApproverSetSelector(None)(_approval(), binding)
 
     verdict = asyncio.run(selected.contains(_ACTOR, _CARD_CHANNEL))
@@ -335,6 +341,7 @@ def test_unreadable_binding_refuses_even_with_channel_membership(binding: Any) -
     assert not verdict.member and verdict.undetermined
     assert verdict.evidence is not None
     assert verdict.evidence["kind"] == "approvers_config"
+    assert verdict.evidence["error"] == error
 
 
 def test_a_dynamic_row_with_no_approvers_block_uses_its_stored_selection() -> None:
@@ -481,7 +488,25 @@ def test_an_unknown_identity_fails_closed_without_reading_the_default_group() ->
     verdict = asyncio.run(selected.contains(_ACTOR, _CARD_CHANNEL))
 
     assert not verdict.member and verdict.undetermined
+    assert verdict.evidence == {
+        "kind": "user_group",
+        "group": _GROUP,
+        "lookup_failed": True,
+        "error": "no channel gateway is configured for the API for identity 'unknown'",
+    }
     assert default.calls == []
+
+
+def test_selector_keeps_identity_clients_after_the_caller_clears_its_mapping() -> None:
+    named = _Source([_membership()])
+    clients = {"ops-bot": named}
+    selector = SlackApproverSetSelector(None, identity_clients=clients)
+    clients.clear()
+
+    selected = selector(_approval(reply_adapter="ops-bot"), {"approvers": {"group": _GROUP}})
+
+    assert asyncio.run(selected.contains(_ACTOR, None)).member
+    assert named.calls == [("members", _GROUP)]
 
 
 def test_a_dm_card_identity_reads_the_group_through_that_client() -> None:
