@@ -1654,6 +1654,7 @@ def _scheduled_verdict(
     *,
     continued: bool = False,
     unverified_reason: str | None = None,
+    timeout: int = 1800,
 ) -> dict[str, Any]:
     item_id = admission["admission"]["work_item_id"]
     repo = f"/repos/{target.repository}"
@@ -1763,7 +1764,13 @@ def _scheduled_verdict(
             **withheld,
         }
 
-    return fe._wait("the scheduled repair's exact-head verdict", 1800, read, 5)
+    what = "the scheduled repair's exact-head verdict"
+    try:
+        return fe._wait(what, timeout, read, 5)
+    except fe.PreflightFailed as error:
+        if str(error) != f"timed out after {timeout}s waiting for {what}":
+            raise
+        raise Unverified("scheduled_repair_verdict_timeout") from None
 
 
 def _scheduled_wait_for_turn(
@@ -2055,7 +2062,9 @@ def _raised_level_repair(
             _scheduled_wait_for_turn(candidate, admitted, needs_decision=False)
         finally:
             _workers(candidate, 0)
-    verdict = _scheduled_verdict(candidate, fixture, admitted)
+    verdict = _scheduled_verdict(
+        candidate, fixture, admitted, timeout=config.get("verdict_timeout_seconds", 1800)
+    )
     if _policy_readback(candidate) != policy:
         raise Unverified("scheduled_raised_level_policy_changed")
     return {
@@ -2077,6 +2086,9 @@ def live_scheduled_repair(
     from proactive_ci_legs import leg_2_report, leg_2_trigger_fields
 
     _fixture_owned(config)
+    verdict_timeout = config.get("verdict_timeout_seconds", 1800)
+    if type(verdict_timeout) is not int or verdict_timeout <= 0:
+        raise Unverified("scheduled_repair_verdict_timeout_invalid")
     seed = config["scheduled_repair"].get("seed", "service")
     variant = config["scheduled_repair"].get("variant")
     if seed not in ("service", "github-once", "slack-always", "unknown"):
@@ -2239,7 +2251,11 @@ def live_scheduled_repair(
                         )
                     if variant == "ineffective":
                         verdict = _scheduled_verdict(
-                            candidate, target, admission, unverified_reason=reason
+                            candidate,
+                            target,
+                            admission,
+                            unverified_reason=reason,
+                            timeout=verdict_timeout,
                         )
                 finally:
                     _workers(candidate, 0)
@@ -2295,6 +2311,7 @@ def live_scheduled_repair(
                 admission,
                 continued=needs_decision,
                 unverified_reason=reason,
+                timeout=verdict_timeout,
             )
         followup = None
         if seed == "slack-always":

@@ -2686,6 +2686,9 @@ def test_live_campaign_judges_recorded_seeds(tmp_path, monkeypatch, case, missin
     else:
         assert rows["scope"]["status"] == "pass"
         assert len(rows["scope"]["run_ids"]) == 12
+        assert rows["scope"]["actor_role"] == [
+            "factory_app", "github_collaborator", "linked_slack_engineer"
+        ]
     if case == "scope":
         assert list(rows) == ["scope"]
         assert [name for name, _ in timeline] == ["service", "github-once", "slack-always"]
@@ -2693,6 +2696,7 @@ def test_live_campaign_judges_recorded_seeds(tmp_path, monkeypatch, case, missin
         assert list(rows) == list(proactive_ci.CASES)
         assert sum(row["status"] == "pass" for row in rows.values()) == (10 if missing else 11)
         assert rows["unknown"]["run_ids"] == [950, 951, 952]
+        assert rows["unknown"]["actor_role"] == "linked_console_engineer"
         assert [name for name, _ in timeline] == [
             "exclusions",
             "service",
@@ -3203,6 +3207,10 @@ def prepared_campaign(tmp_path, monkeypatch):
         ("issues", "fixture_state: campaign_fixture_open_issues"),
         ("pulls", "fixture_state: campaign_fixture_open_pulls"),
         ("seed", "fixture_state: campaign_fixture_seed_missing_unknown"),
+        (
+            "seed_parent",
+            "fixture_state: campaign_fixture_seed_parent_mismatch_unknown_run_fresh_rehearsal",
+        ),
         ("exclusion", "fixture_state: campaign_fixture_exclusion_missing_already_fixed"),
         ("reader_permission", "identities: campaign_github_reader_permission_unverified"),
         (
@@ -3245,6 +3253,8 @@ def test_live_campaign_preflight_refuses_before_reserving(prepared_campaign, cha
         ]
     elif change == "seed":
         del commits[config["campaign_seeds"]["unknown"]["head_sha"]]
+    elif change == "seed_parent":
+        commits[config["campaign_seeds"]["unknown"]["head_sha"]]["parents"] = [{"sha": "0" * 40}]
     elif change == "exclusion":
         replies["missing_exclusion"] = config["exclusion_runs"]["already_fixed"]
     else:
@@ -3744,3 +3754,67 @@ def test_live_actor_cleanup_reads_only_the_history_since_the_actors_started():
 
     assert actors.cleanup() == {"deleted_messages": 1}
     assert deleted == ["2.0"]
+
+
+def test_scheduled_verdict_timeout(monkeypatch):
+    candidate = SimpleNamespace()
+    fixture = FixtureTarget(**TARGET)
+    monkeypatch.setattr(proactive_ci_live, "_app_token", lambda *_: "example")
+    observed = []
+
+    def wait(what, timeout, probe, interval):
+        observed.append(timeout)
+        raise proactive_ci_live.fe.PreflightFailed(
+            f"timed out after {int(timeout)}s waiting for {what}"
+        )
+
+    monkeypatch.setattr(proactive_ci_live.fe, "_wait", wait)
+    with pytest.raises(Unverified, match="scheduled_repair_verdict_timeout"):
+        proactive_ci_live._scheduled_verdict(
+            candidate, fixture, {"admission": {"work_item_id": "example"}}, timeout=3600
+        )
+    assert observed == [3600]
+
+
+def test_scheduled_verdict_timeout_in_verify_report(tmp_path, monkeypatch):
+    candidate = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip()
+    config = campaign_config()
+    config["verdict_timeout_seconds"] = 3600
+    evidence = tmp_path / "evidence"
+    config_file = tmp_path / "config.json"
+    write_observation(config_file, config)
+    stub_campaign(monkeypatch)
+    monkeypatch.setattr(proactive_ci, "_campaign_preflight", lambda *_: {})
+    monkeypatch.setattr(proactive_ci_live, "_app_token", lambda *_: "example")
+
+    def wait(what, timeout, probe, interval):
+        assert timeout == 3600
+        raise proactive_ci_live.fe.PreflightFailed(
+            f"timed out after {timeout}s waiting for {what}"
+        )
+
+    def repair(config, target, _candidate, _evidence):
+        return proactive_ci_live._scheduled_verdict(
+            SimpleNamespace(), target, {"admission": {"work_item_id": "example"}},
+            timeout=config["verdict_timeout_seconds"],
+        )
+
+    monkeypatch.setattr(proactive_ci_live.fe, "_wait", wait)
+    monkeypatch.setattr(proactive_ci_live, "live_scheduled_repair", repair)
+    monkeypatch.setattr(sys, "argv", [
+        "proactive_ci.py", "verify", "--case", "all", "--candidate", candidate,
+        "--config", str(config_file), "--evidence-dir", str(evidence),
+    ])
+    assert proactive_ci.main() == 1
+    report = read_object(evidence / "verify.json")
+    row = next(row for row in report["cases"] if row["case"] == "repair")
+    assert (row["status"], row["reason"]) == ("fail", "scheduled_repair_verdict_timeout")
+
+
+def test_scheduled_verdict_completes_before_deadline(monkeypatch):
+    expected = {"nightly_run_id": 123}
+    monkeypatch.setattr(proactive_ci_live, "_app_token", lambda *_: "example")
+    monkeypatch.setattr(proactive_ci_live.fe, "_wait", lambda *args: expected)
+    assert proactive_ci_live._scheduled_verdict(
+        SimpleNamespace(), FixtureTarget(**TARGET), {"admission": {"work_item_id": "example"}}
+    ) == expected

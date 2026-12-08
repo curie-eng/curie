@@ -374,7 +374,7 @@ def _fixture_state(
         if commit.get("sha") != head or manifest["seeds"].get(seed) != head:
             raise Unverified(f"campaign_fixture_seed_missing_{seed}")
         if [parent.get("sha") for parent in commit.get("parents", [])] != [before]:
-            raise Unverified(f"campaign_fixture_seed_parent_mismatch_{seed}")
+            raise Unverified(f"campaign_fixture_seed_parent_mismatch_{seed}_run_fresh_rehearsal")
         before = head
     for seed in expected.keys() - {*order, *_CONTROLS}:
         _fixture_tree(repo, expected[seed])
