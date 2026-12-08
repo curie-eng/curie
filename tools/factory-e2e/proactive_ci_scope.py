@@ -10,8 +10,11 @@ import sys
 import tempfile
 import uuid
 import xml.etree.ElementTree as ET
+from dataclasses import asdict
 from pathlib import Path
 from typing import Any
+
+from proactive_ci_observation import FixtureTarget, Unverified, read_object, write_observation
 
 ROOT = Path(__file__).resolve().parents[2]
 SCENARIOS = {
@@ -70,8 +73,134 @@ def _observations(report: Path, case: str) -> list[dict[str, Any]]:
     return observations
 
 
+LIVE_SEEDS = {
+    "service": ("service_structure", "factory_app", None),
+    "github-once": ("shared_contract", "github_collaborator", "allowed_once"),
+    "slack-always": ("shared_contract", "linked_slack_engineer", "always_allowed"),
+    "unknown": ("unknown", "linked_console_engineer", "allowed_once"),
+}
+SCOPE_SEEDS = ("service", "github-once", "slack-always")
+
+
+def _fixture_identity(fixture: FixtureTarget) -> dict[str, Any]:
+    return {
+        key: value
+        for key, value in asdict(fixture).items()
+        if key not in ("head_sha", "assertion", "wrapper_run_id")
+    }
+
+
+def record_seed(
+    evidence: Path, seed: str, candidate: str, fixture: FixtureTarget, result: dict[str, Any]
+) -> None:
+    directory = evidence / seed
+    directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+    write_observation(
+        directory / "scheduled-repair.json",
+        {**result, "seed": seed, "candidate_sha": candidate, "fixture": _fixture_identity(fixture)},
+    )
+
+
+def require_same_candidate(prior: str, candidate: str, evidence_name: str) -> None:
+    if (
+        not isinstance(prior, str)
+        or re.fullmatch(r"[a-f0-9]{40}", prior) is None
+        or re.fullmatch(r"[a-f0-9]{40}", candidate) is None
+    ):
+        raise Unverified(f"scheduled_candidate_evidence_invalid_{evidence_name}")
+    if prior == candidate:
+        return
+    diff = subprocess.run(
+        ["git", "diff", "--quiet", prior, candidate, "--", ".", ":!tools/factory-e2e"],
+        cwd=ROOT,
+        capture_output=True,
+        check=False,
+    )
+    if diff.returncode == 1:
+        raise Unverified(f"scheduled_seed_candidate_product_diff_{evidence_name}")
+    if diff.returncode != 0:
+        raise Unverified(f"scheduled_candidate_comparison_unavailable_{evidence_name}")
+
+
+def _publication_proved(result: dict[str, Any], head: str, scope: str, outcome: str) -> bool:
+    runs = result.get("run_ids")
+    return (
+        isinstance(head, str)
+        and re.fullmatch(r"[a-f0-9]{40}", head) is not None
+        and result.get("fixture_head_sha") == head
+        and result.get("classified_scope") == scope
+        and result.get("outcome") == outcome
+        and isinstance(runs, list)
+        and len(runs) == 3
+        and all(type(run) is int and run > 0 for run in runs)
+        and len(set(runs)) == 3
+        and result.get("nightly_run_id") == runs[-1]
+    )
+
+
+def read_seed(
+    evidence: Path, seed: str, candidate: str, config: dict[str, Any], fixture: FixtureTarget
+) -> dict[str, Any] | None:
+    try:
+        result = read_object(evidence / seed / "scheduled-repair.json")
+    except FileNotFoundError:
+        return None
+    except (Unverified, OSError, ValueError):
+        raise Unverified(f"scheduled_seed_evidence_unreadable_{seed}") from None
+    if result.get("seed") != seed or result.get("fixture") != _fixture_identity(fixture):
+        raise Unverified(f"scheduled_seed_fixture_mismatch_{seed}")
+    require_same_candidate(result.get("candidate_sha"), candidate, seed)
+    plan = config.get("campaign_seeds", {}).get(seed, config.get("scheduled_repair", {}))
+    scope, actor, decision = LIVE_SEEDS[seed]
+    if (
+        result.get("status") != "pass"
+        or result.get("actor_role") != actor
+        or result.get("decision_state") != decision
+        or result.get("model_mode") not in ("live", "scripted")
+        or result.get("model_mode") != plan.get("model_mode", result.get("model_mode"))
+        or not _publication_proved(
+            result, plan.get("head_sha", fixture.head_sha), scope, "verified"
+        )
+    ):
+        raise Unverified(f"scheduled_seed_evidence_invalid_{seed}")
+    if seed == "slack-always":
+        follow = result.get("followup")
+        if not isinstance(follow, dict) or not _publication_proved(
+            follow,
+            plan.get("followup", {}).get("head_sha"),
+            "shared_contract",
+            "verified_without_another_decision",
+        ):
+            raise Unverified("scheduled_seed_evidence_invalid_raised_level")
+    return {key: value for key, value in result.items() if key != "fixture"}
+
+
+def _live_scope(
+    config: dict[str, Any], candidate: str, evidence: Path, case: str
+) -> dict[str, Any]:
+    fixture = FixtureTarget(**config["fixture"])
+    observations = []
+    for seed in SCOPE_SEEDS if case == "scope" else ("unknown",):
+        result = read_seed(evidence, seed, candidate, config, fixture)
+        if result is None:
+            raise Unverified(f"scheduled_seed_evidence_missing_{seed}")
+        follow = result.get("followup")
+        observations.append(result)
+        if seed == "slack-always":
+            observations.append(
+                {**follow, "seed": "raised-level", "candidate_sha": result["candidate_sha"]}
+            )
+    return {
+        "status": "pass",
+        "scope": "scheduled_fixture_publication_gate",
+        "fixture_head_sha": observations[-1]["fixture_head_sha"],
+        "run_ids": [run for result in observations for run in result["run_ids"]],
+        "observations": observations,
+    }
+
+
 def scope_case(
-    mode: str, _config: dict[str, Any], candidate: str, evidence: Path, case: str
+    mode: str, config: dict[str, Any], candidate: str, evidence: Path, case: str
 ) -> dict[str, Any]:
     command = [
         "python3",
@@ -90,8 +219,13 @@ def scope_case(
         "fixture_head_sha": None,
         "run_ids": [],
     }
-    if mode != "scripted":
-        return {**row, "status": "pending", "reason": "live_scope_campaign_awaits_merged_candidate"}
+    if mode == "live":
+        try:
+            return {**row, **_live_scope(config, candidate, evidence, case)}
+        except Unverified as error:
+            return {**row, "status": "fail", "reason": str(error)}
+        except (KeyError, TypeError, ValueError, OSError, subprocess.SubprocessError):
+            return {**row, "status": "fail", "reason": "scheduled_seed_evidence_unavailable"}
     try:
         with tempfile.TemporaryDirectory(prefix=f"{case}-", dir=evidence) as scratch:
             report = Path(scratch) / "report.xml"
