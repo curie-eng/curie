@@ -130,7 +130,11 @@ class ScheduledRunUnavailable(Exception):
 
 
 class ScheduledDispatchRefused(Exception):
-    """The nightly POST was refused by GitHub or never reached GitHub."""
+    """GitHub definitively rejected the nightly POST."""
+
+
+class ScheduledDispatchUnsent(Exception):
+    """The nightly POST failed before it reached GitHub."""
 
 
 @dataclass(frozen=True)

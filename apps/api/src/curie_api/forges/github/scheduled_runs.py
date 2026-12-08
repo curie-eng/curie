@@ -84,6 +84,7 @@ from curie_api.factory_autonomy import (
     FullNightly,
     ScheduledAdmission,
     ScheduledDispatchRefused,
+    ScheduledDispatchUnsent,
     ScheduledExclusion,
     ScheduledRunPending,
     ScheduledRunUnavailable,
@@ -615,7 +616,7 @@ class GitHubScheduledRuns:
             )
             body = response.json() if response.status_code == 200 else None
         except (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout):
-            raise ScheduledDispatchRefused from None
+            raise ScheduledDispatchUnsent from None
         except (_Stop, httpx.HTTPError, ValueError):
             raise ScheduledRunUnavailable("nightly_dispatch_unconfirmed") from None
         if _dispatch_refused(response):

@@ -234,6 +234,32 @@ def test_definite_failed_dispatch_retries_and_records_the_new_run(
     assert github.posts == 2
 
 
+def test_two_unsent_dispatch_attempts_leave_ci_unverified(
+    gate: Callable[..., RepairVerdict], cache: redis.Redis
+) -> None:
+    def unsent() -> httpx.Response:
+        raise httpx.ConnectTimeout("could not establish a connection")
+
+    github = FakeGitHub(unsent)
+    request_id = uuid4()
+    assert gate(github, request_id, before_deadline=True).pending
+    assert github.posts == 1
+
+    assert gate(github, request_id, before_deadline=True).pending
+    assert github.posts == 2
+    assert gate(github, request_id, before_deadline=True).pending
+    assert github.posts == 2
+
+    expired = gate(github, request_id, before_deadline=False)
+    assert expired == RepairVerdict("nightly_dispatch_unconfirmed")
+    assert terminal_cause(Verdict(kind="unverified", reason=expired.reason)) == "ci_unverified"
+
+    other_request = uuid4()
+    assert gate(github, other_request, before_deadline=True).pending
+    assert gate(github, other_request, before_deadline=False) == expired
+    assert github.posts == 3
+
+
 def test_terminal_cause_names_a_refused_nightly_dispatch() -> None:
     refused = Verdict(kind="unverified", reason="nightly_dispatch_refused")
     assert terminal_cause(refused) == "nightly_dispatch_refused"

@@ -631,11 +631,13 @@ def test_reconciliation_closes_question_after_binding_removal(
     site.call(delivery_tick)
     assert _decision(view)["resolved_at"] == closed["resolved_at"]
 
+    policy = _override(site)
     answer = site.github.add_comment(number, _always(view), user=MAINTAINER)
     response = _deliver(site, "webhook", answer, number)
     assert _code(response) == fdg.CLOSED
     assert _requests(job) == [job.request_id]
     assert _receipts(view) == []
+    assert _override(site) == policy
 
 
 def test_unknown_scope_offers_only_allow_once(site: Site) -> None:

@@ -19,6 +19,7 @@ from .factory_autonomy import (
     FailingTest,
     ScheduledAdmission,
     ScheduledDispatchRefused,
+    ScheduledDispatchUnsent,
     ScheduledRunUnavailable,
     ScheduledSource,
     Verification,
@@ -37,6 +38,8 @@ _DISPATCH_TTL_S = 86_400
 _RECEIPT = re.compile(r"[1-9][0-9]{0,19}")
 DISPATCHING: Final = "dispatching"
 _RETRY = "retry"
+_RETRY_UNSENT = "retry_unsent"
+_UNSENT_EXHAUSTED = "unsent_exhausted"
 _REDISPATCHING = "redispatching"
 _CLAIM_RETRY = """
 if redis.call('GET', KEYS[1]) == ARGV[1] then
@@ -143,32 +146,36 @@ async def recorded_dispatch(
 ) -> int | None:
     """Dispatch once per head, with one retry after a definite failure."""
     key = _dispatch_key(request_id, source.child_workflow_id, head_sha)
-    raw = await valkey.get(key)
-    retry = _claim_value(raw) == _RETRY
-    if (raw is None or retry) and may_dispatch:
+    state = _claim_value(await valkey.get(key))
+    retry = state in (_RETRY, _RETRY_UNSENT)
+    if (state is None or retry) and may_dispatch:
 
         async def claim() -> bool:
             if retry:
-                return bool(await valkey.eval(_CLAIM_RETRY, 1, key, _RETRY, _REDISPATCHING))
+                return bool(await valkey.eval(_CLAIM_RETRY, 1, key, str(state), _REDISPATCHING))
             return bool(await valkey.set(key, DISPATCHING, nx=True, ex=_DISPATCH_TTL_S))
 
         try:
             run_id = await runs.dispatch_nightly(source, branch, head_sha, claim=claim)
-        except ScheduledDispatchRefused:
+        except (ScheduledDispatchRefused, ScheduledDispatchUnsent) as error:
+            if isinstance(error, ScheduledDispatchRefused):
+                next_state = _REFUSED if retry else _RETRY
+            else:
+                next_state = _UNSENT_EXHAUSTED if retry else _RETRY_UNSENT
             try:
-                await valkey.set(key, _REFUSED if retry else _RETRY, xx=True, keepttl=True)
+                await valkey.set(key, next_state, xx=True, keepttl=True)
             except RedisError:
-                # Keep the dispatching claim when the refusal cannot be saved.
+                # Keep the dispatching claim when the outcome cannot be saved.
                 pass
-            if retry:
+            if next_state == _REFUSED:
                 raise
             return None
         if run_id is not None and await valkey.set(key, str(run_id), xx=True, keepttl=True):
             return run_id
-        raw = await valkey.get(key)
-    if _claim_value(raw) == _REFUSED or (retry and not may_dispatch):
+        state = _claim_value(await valkey.get(key))
+    if state == _REFUSED or (state == _RETRY and not may_dispatch):
         raise ScheduledDispatchRefused
-    return _receipt_id(raw)
+    return _receipt_id(state)
 
 
 async def unconfirmed_run_ids(
