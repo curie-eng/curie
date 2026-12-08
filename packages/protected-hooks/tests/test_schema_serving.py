@@ -144,7 +144,8 @@ def graph_payload() -> dict[str, Any]:
         ("0203", False),
         ("0204", False),
         ("0205", False),
-        ("0206", True),
+        ("0206", False),
+        ("0207", True),
         ("0000", True),
         ("future-expand", True),
     ],
@@ -206,11 +207,11 @@ def test_candidate_window_raises_the_floor_to_0174() -> None:
     The 0203 merge revision joins both chains.
     Factory autonomy policy (ADR 0299) requires 0204.
     Scheduled CI intake (ADR 0299) requires 0205.
-    Factory work-item decisions (ADR 0299) require 0206, the floor.
+    Publication scope verdicts (ADR 0299) require 0207, the floor.
     """
     window = shared().load_metadata().window
-    assert window.schema_min == "0206"
-    assert window.schema_head == "0206"
+    assert window.schema_min == "0207"
+    assert window.schema_head == "0207"
 
 
 @pytest.mark.parametrize("mutation", ["bounds", "parent", "cycle", "duplicate", "type"])
