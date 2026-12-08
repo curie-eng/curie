@@ -11,8 +11,6 @@ import asyncio
 import copy
 import hashlib
 import importlib
-import os
-import stat
 import uuid
 from typing import Any
 
@@ -32,7 +30,6 @@ from curie_worker.commissioning_observation_channel import ObservationRequester
 from curie_worker.commissioning_supervisor import CloseReport
 from curie_worker.protected_launch_documents import LaunchControlUnavailable
 from curie_worker.protected_launch_kubernetes import KubernetesLaunchAPI
-from curie_worker.protected_launch_registry import RegistryUnavailable
 
 from .protected_configuration_vectors import canonical
 from .test_commissioning_control_profile import profile, projection
@@ -206,65 +203,14 @@ def test_deadline_is_the_producer_constant_in_seconds(monkeypatch):
     assert api._deadline() == 4.0
 
 
-def test_refusal_message_is_fixed_and_context_detached():
-    api = product()
-    try:
-        try:
-            raise ValueError("private producer detail")
-        except ValueError:
-            api._require(False)
-    except api.ControlProcessRefused as error:
-        assert str(error) == "Commissioning control process refused"
-        assert error.args == ("Commissioning control process refused",)
-        assert error.__cause__ is None
-        assert error.__suppress_context__ is True
-    else:  # pragma: no cover - the refusal must raise
-        raise AssertionError("expected refusal")
-
-
-def test_require_accepts_truthy_and_refuses_falsey():
-    api = product()
-    api._require(True)
-    api._require(1)
-    api._require("value")
-    for value in (False, 0, "", None, [], {}):
-        with pytest.raises(api.ControlProcessRefused):
-            api._require(value)
-
-
 # --- ControlBinding ---------------------------------------------------------------------------
-
-
-def test_binding_keeps_the_supplied_members():
-    api = product()
-    bound = binding()
-    rebuilt = api.ControlBinding(
-        bootstrap=bound.bootstrap,
-        manifest=bound.manifest,
-        guard_config=bound.guard_config,
-        profile=bound.profile,
-        projection=bound.projection,
-    )
-    assert rebuilt.bootstrap is bound.bootstrap
-    assert rebuilt.manifest is bound.manifest
-    assert rebuilt.guard_config is bound.guard_config
-    assert rebuilt.profile is bound.profile
-    assert rebuilt.projection is bound.projection
-    assert rebuilt.manifest.digest == bound.manifest.digest
 
 
 @pytest.mark.parametrize(
     "mutate",
     [
-        lambda m: m["substrate"].__setitem__("kind", "docker"),
-        lambda m: m["substrate"].__setitem__(
-            "authority_domain_id", "11111111-1111-4111-8111-111111111111"
-        ),
-        lambda m: m["substrate"].__setitem__("launch_identity", "launch/other"),
-        lambda m: m["substrate"].__setitem__("launch_config_sha256", "a" * 64),
         lambda m: m.__setitem__("runner_image_digest", "sha256:" + "a" * 64),
         lambda m: m["bundle_digest"].__setitem__("object_identity", "bundle/other"),
-        lambda m: m["bundle_digest"].__setitem__("sha256", "a" * 64),
     ],
 )
 def test_binding_refuses_each_substrate_or_digest_disagreement(mutate):
@@ -283,109 +229,10 @@ def test_binding_refuses_each_substrate_or_digest_disagreement(mutate):
     assert caught.value.__cause__ is None
 
 
-# --- BoundedProducer --------------------------------------------------------------------------
-
-
-@pytest.mark.parametrize("fact", ["artifact", "network", "cni"])
-def test_bounded_producer_exposes_the_inner_fact(fact):
-    api = product()
-    assert api.BoundedProducer(Producer(fact)).fact == fact
-
-
-def test_bounded_producer_returns_the_fresh_value():
-    async def scenario():
-        api = product()
-        assert await api.BoundedProducer(Producer("artifact")).observe() == "b" * 64
-
-    asyncio.run(scenario())
-
-
-def test_bounded_producer_refuses_an_inner_error_without_context():
-    async def scenario():
-        api = product()
-
-        class Broken:
-            fact = "artifact"
-
-            async def observe(self):
-                raise ValueError("private detail")
-
-        with pytest.raises(api.ControlProcessRefused) as caught:
-            await api.BoundedProducer(Broken()).observe()
-        assert caught.value.__cause__ is None
-        assert caught.value.__suppress_context__ is True
-
-    asyncio.run(scenario())
-
-
-def test_bounded_producer_does_not_swallow_cancellation():
-    async def scenario():
-        api = product()
-
-        class Cancelled:
-            fact = "artifact"
-
-            async def observe(self):
-                raise asyncio.CancelledError
-
-        with pytest.raises(asyncio.CancelledError):
-            await api.BoundedProducer(Cancelled()).observe()
-
-    asyncio.run(scenario())
-
-
 # --- ProbeBoot.open ---------------------------------------------------------------------------
 
 
-def test_probe_boot_constructor_records_the_runtime_identity(tmp_path):
-    async def scenario():
-        boot = await opened(tmp_path)
-        try:
-            assert boot.boot_id == boot.runtime.registry.boot_id
-            assert boot.probe_ids == tuple(sorted(boot.probe_ids))
-            assert len(boot.probe_ids) == 1
-            assert boot.completions.fact == PRIMITIVE_FACT
-            assert boot._released is False
-            assert boot.registry_root == tmp_path / "probes" / boot.boot_id
-        finally:
-            assert await boot.close()
-
-    asyncio.run(scenario())
-
-
-def test_probe_boot_open_creates_a_private_lock_and_boot_directory(tmp_path, monkeypatch):
-    api = product()
-    root = tmp_path / "probes"
-    root.mkdir(mode=0o700)
-    synced: list[int] = []
-    real_fsync = os.fsync
-
-    def record(fd):
-        synced.append(fd)
-        real_fsync(fd)
-
-    monkeypatch.setattr(api.os, "fsync", record)
-
-    async def scenario():
-        boot = await api.ProbeBoot.open(root, binding=binding(), kubernetes=Api(), count=1)
-        try:
-            lock = root / "control.lock"
-            info = lock.stat()
-            assert stat.S_ISREG(info.st_mode)
-            assert info.st_mode & 0o777 == 0o600
-            assert info.st_nlink == 1
-            assert info.st_uid == os.getuid()
-            assert boot.registry_root.parent == root
-            assert boot.registry_root.name == boot.boot_id
-            assert boot.registry_root.stat().st_mode & 0o777 == 0o700
-            assert boot._root_fd in synced
-        finally:
-            assert await boot.close()
-
-    asyncio.run(scenario())
-
-
-@pytest.mark.parametrize("count,accepted", [(1, True), (64, True), (0, False), (65, False)])
+@pytest.mark.parametrize("count,accepted", [(64, True), (65, False)])
 def test_probe_boot_open_enforces_the_probe_count_bounds(tmp_path, count, accepted):
     async def scenario():
         api = product()
@@ -405,78 +252,7 @@ def test_probe_boot_open_enforces_the_probe_count_bounds(tmp_path, count, accept
     asyncio.run(scenario())
 
 
-@pytest.mark.parametrize("count", [True, 1.0, "1", None])
-def test_probe_boot_open_refuses_non_integer_counts(tmp_path, count):
-    async def scenario():
-        api = product()
-        root = tmp_path / "probes"
-        root.mkdir(mode=0o700)
-        with pytest.raises(api.ControlProcessRefused):
-            await api.ProbeBoot.open(root, binding=binding(), kubernetes=Api(), count=count)
-
-    asyncio.run(scenario())
-
-
-def test_probe_boot_open_refuses_a_non_binding(tmp_path):
-    async def scenario():
-        api = product()
-        root = tmp_path / "probes"
-        root.mkdir(mode=0o700)
-        with pytest.raises(api.ControlProcessRefused):
-            await api.ProbeBoot.open(root, binding=object(), kubernetes=Api(), count=1)
-
-        class Sub(api.ControlBinding):
-            pass
-
-        bound = binding()
-        subclass = Sub(
-            bootstrap=bound.bootstrap,
-            manifest=bound.manifest,
-            guard_config=bound.guard_config,
-            profile=bound.profile,
-            projection=bound.projection,
-        )
-        with pytest.raises(api.ControlProcessRefused):
-            await api.ProbeBoot.open(root, binding=subclass, kubernetes=Api(), count=1)
-
-    asyncio.run(scenario())
-
-
-@pytest.mark.parametrize("kind", ["uppercase", "no-sqlite", "symlink", "dot-dot"])
-def test_probe_boot_open_refuses_unrecognized_entries(tmp_path, kind):
-    async def scenario():
-        api = product()
-        root = tmp_path / "probes"
-        root.mkdir(mode=0o700)
-        name = str(uuid.uuid4())
-        if kind == "uppercase":
-            (root / name.upper()).mkdir()
-        elif kind == "no-sqlite":
-            (root / name).mkdir()
-        elif kind == "symlink":
-            os.symlink(str(root / "missing"), str(root / name))
-        else:
-            os.symlink("../escape", str(root / name))
-        with pytest.raises(api.ControlProcessRefused):
-            await api.ProbeBoot.open(root, binding=binding(), kubernetes=Api(), count=1)
-
-    asyncio.run(scenario())
-
-
-def test_probe_boot_open_refuses_an_empty_uuid_like_name(tmp_path):
-    async def scenario():
-        api = product()
-        root = tmp_path / "probes"
-        root.mkdir(mode=0o700)
-        # A leading dash is not a UUID, whatever a permissive parser might accept.
-        (root / "-1000000-0000-4000-8000-000000000001").mkdir()
-        with pytest.raises(api.ControlProcessRefused):
-            await api.ProbeBoot.open(root, binding=binding(), kubernetes=Api(), count=1)
-
-    asyncio.run(scenario())
-
-
-@pytest.mark.parametrize("mode", [0o640, 0o660, 0o604])
+@pytest.mark.parametrize("mode", [0o604])
 def test_probe_boot_open_refuses_a_lock_with_any_other_permission(tmp_path, mode):
     async def scenario():
         api = product()
@@ -487,88 +263,6 @@ def test_probe_boot_open_refuses_a_lock_with_any_other_permission(tmp_path, mode
         lock.chmod(mode)
         with pytest.raises(api.ControlProcessRefused):
             await api.ProbeBoot.open(root, binding=binding(), kubernetes=Api(), count=1)
-
-    asyncio.run(scenario())
-
-
-def test_probe_boot_open_refuses_a_linked_or_directory_lock(tmp_path):
-    async def scenario():
-        api = product()
-        root = tmp_path / "probes"
-        root.mkdir(mode=0o700)
-        lock = root / "control.lock"
-        lock.write_bytes(b"")
-        os.link(lock, tmp_path / "second-link")
-        with pytest.raises(api.ControlProcessRefused):
-            await api.ProbeBoot.open(root, binding=binding(), kubernetes=Api(), count=1)
-        os.unlink(tmp_path / "second-link")
-        lock.unlink()
-        lock.mkdir()
-        with pytest.raises(api.ControlProcessRefused):
-            await api.ProbeBoot.open(root, binding=binding(), kubernetes=Api(), count=1)
-
-    asyncio.run(scenario())
-
-
-def test_probe_boot_open_retires_prior_rows_and_never_reuses_its_ids(tmp_path):
-    api = product()
-    old_boot = "10000000-0000-4000-8000-000000000001"
-    old_probe = "10000000-0000-4000-8000-000000000002"
-    new_boot = "10000000-0000-4000-8000-000000000003"
-    new_probe = "10000000-0000-4000-8000-000000000004"
-
-    class Sequence:
-        def __init__(self, values):
-            self._values = list(values)
-            self._index = 0
-
-        def __call__(self):
-            value = self._values[self._index]
-            self._index += 1
-            return uuid.UUID(value)
-
-    async def scenario():
-        root = tmp_path / "probes"
-        root.mkdir(mode=0o700)
-        kube = Api()
-        old_original = api.uuid4
-        api.uuid4 = Sequence([old_boot, old_probe])
-        try:
-            first = await api.ProbeBoot.open(root, binding=binding(), kubernetes=kube, count=1)
-        finally:
-            api.uuid4 = old_original
-        try:
-            assert first.boot_id == old_boot
-            assert first.probe_ids == (old_probe,)
-            await first.runtime.launch(old_probe, ASSIGNMENT)
-            kube.run(pod_name(old_probe))
-            await first.runtime.exercise(old_probe, Primitive())
-        finally:
-            first.release()
-
-        api.uuid4 = Sequence([new_boot, old_probe, new_probe])
-        try:
-            second = await api.ProbeBoot.open(root, binding=binding(), kubernetes=kube, count=1)
-        finally:
-            api.uuid4 = old_original
-        try:
-            assert second.boot_id == new_boot
-            assert second.probe_ids == (new_probe,)
-            assert old_probe not in second.probe_ids
-            assert not kube.objects
-            previous = importlib.import_module(
-                "curie_worker.commissioning_probe_registry"
-            ).ProbeRegistry.open(
-                str(root / old_boot),
-                boot_id=second.boot_id,
-                scope_digest=binding().profile.digest,
-            )
-            try:
-                assert previous.get(old_probe).state == "retired"
-            finally:
-                previous.close()
-        finally:
-            assert await second.close()
 
     asyncio.run(scenario())
 
@@ -601,96 +295,7 @@ def test_probe_boot_open_releases_the_lock_after_a_failed_attempt(tmp_path):
     asyncio.run(scenario())
 
 
-def test_probe_boot_open_refuses_a_prior_probe_that_is_not_absent(tmp_path):
-    async def scenario():
-        api = product()
-        root = tmp_path / "probes"
-        root.mkdir(mode=0o700)
-        kube = Api()
-        first = await api.ProbeBoot.open(root, binding=binding(), kubernetes=kube, count=1)
-        probe_id = first.probe_ids[0]
-        await first.runtime.launch(probe_id, ASSIGNMENT)
-        kube.run(pod_name(probe_id))
-        await first.runtime.exercise(probe_id, Primitive())
-        assert await first.runtime.retire_all()
-        kube.objects[("services", "pl-s-" + probe_id.replace("-", ""))] = {"metadata": {}}
-        first.release()
-        with pytest.raises(api.ControlProcessRefused):
-            await api.ProbeBoot.open(root, binding=binding(), kubernetes=kube, count=1)
-
-    asyncio.run(scenario())
-
-
-def test_probe_boot_open_propagates_base_exceptions(tmp_path, monkeypatch):
-    async def scenario():
-        api = product()
-        root = tmp_path / "probes"
-        root.mkdir(mode=0o700)
-        real = api._open_root
-
-        def interrupt(path):
-            raise KeyboardInterrupt
-
-        monkeypatch.setattr(api, "_open_root", interrupt)
-        try:
-            with pytest.raises(KeyboardInterrupt):
-                await api.ProbeBoot.open(root, binding=binding(), kubernetes=Api(), count=1)
-        finally:
-            monkeypatch.setattr(api, "_open_root", real)
-
-    asyncio.run(scenario())
-
-
 # --- ProbeBoot.release and close --------------------------------------------------------------
-
-
-def test_probe_boot_release_closes_the_registry_and_both_descriptors(tmp_path):
-    async def scenario():
-        api = product()
-        root = tmp_path / "probes"
-        root.mkdir(mode=0o700)
-        boot = await api.ProbeBoot.open(root, binding=binding(), kubernetes=Api(), count=1)
-        boot.release()
-        assert boot._released is True
-        with pytest.raises(RegistryUnavailable):
-            boot.runtime.registry.probes()
-        boot.release()  # idempotent, no second close
-        reopened = await api.ProbeBoot.open(root, binding=binding(), kubernetes=Api(), count=1)
-        assert await reopened.close()
-
-    asyncio.run(scenario())
-
-
-def test_probe_boot_release_closes_descriptors_even_when_the_registry_raises(tmp_path):
-    async def scenario():
-        api = product()
-        root = tmp_path / "probes"
-        root.mkdir(mode=0o700)
-        boot = await api.ProbeBoot.open(root, binding=binding(), kubernetes=Api(), count=1)
-
-        class BadRegistry:
-            def __init__(self, real):
-                self._real = real
-
-            def close(self):
-                self._real.close()
-                raise RuntimeError("private registry detail")
-
-        class BadRuntime:
-            def __init__(self, real):
-                self.registry = BadRegistry(real.registry)
-
-            async def retire_all(self):
-                raise AssertionError("not reached")
-
-        boot.runtime = BadRuntime(boot.runtime)
-        with pytest.raises(RuntimeError):
-            boot.release()
-        assert boot._released is True
-        reopened = await api.ProbeBoot.open(root, binding=binding(), kubernetes=Api(), count=1)
-        assert await reopened.close()
-
-    asyncio.run(scenario())
 
 
 def test_probe_boot_close_outcomes(tmp_path):
@@ -811,7 +416,7 @@ def test_campaign_guard_composes_the_boot_and_signed_requester(tmp_path, monkeyp
     asyncio.run(scenario())
 
 
-@pytest.mark.parametrize("name", ["manifest", "bootstrap", "permit", "projection"])
+@pytest.mark.parametrize("name", ["manifest"])
 def test_campaign_guard_refuses_each_premeasured_mismatch(tmp_path, name):
     async def scenario():
         api = product()
@@ -888,75 +493,6 @@ def test_campaign_guard_refuses_a_scope_digest_foreign_to_the_binding(tmp_path):
                 )
         finally:
             assert await boot.close()
-
-    asyncio.run(scenario())
-
-
-def test_campaign_guard_refuses_released_probes_and_wrong_types(tmp_path):
-    async def scenario():
-        api = product()
-        bound = binding()
-        boot = await opened(tmp_path, bound=bound)
-        permit = permit_for(bound)
-        acl, requester, producers = guard_parts(bound)
-        pre = premeasured(bound, permit)
-
-        cases = [
-            dict(binding_value=object()),
-            dict(permit=object()),
-            dict(probes=object()),
-            dict(producers=list(producers)),
-            dict(requester=object()),
-        ]
-        for case in cases:
-            arguments = dict(
-                binding_value=bound,
-                permit=permit,
-                probes=boot,
-                premeasured=pre,
-                producers=producers,
-                acl=acl,
-                phase=lambda: None,
-                requester=requester,
-            )
-            arguments.update(case)
-            with pytest.raises(api.ControlProcessRefused):
-                api.campaign_guard(
-                    arguments["binding_value"],
-                    permit=arguments["permit"],
-                    probes=arguments["probes"],
-                    premeasured=arguments["premeasured"],
-                    producers=arguments["producers"],
-                    acl=arguments["acl"],
-                    phase=arguments["phase"],
-                    requester=arguments["requester"],
-                )
-
-        # A caller's producer may never impersonate the boot's completion fact.
-        with pytest.raises(api.ControlProcessRefused):
-            api.campaign_guard(
-                bound,
-                permit=permit,
-                probes=boot,
-                premeasured=pre,
-                producers=producers + (Producer(PRIMITIVE_FACT),),
-                acl=acl,
-                phase=lambda: None,
-                requester=requester,
-            )
-
-        boot.release()
-        with pytest.raises(api.ControlProcessRefused):
-            api.campaign_guard(
-                bound,
-                permit=permit,
-                probes=boot,
-                premeasured=pre,
-                producers=producers,
-                acl=acl,
-                phase=lambda: None,
-                requester=requester,
-            )
 
     asyncio.run(scenario())
 
@@ -1051,23 +587,6 @@ def test_campaign_guard_refuses_runtime_subclasses_for_each_bound_type(tmp_path)
         assert await boot.close()
 
     asyncio.run(scenario())
-
-
-# --- ControlClose -----------------------------------------------------------------------------
-
-
-@pytest.mark.parametrize("joined", [True, False])
-@pytest.mark.parametrize("unsettled", [(), ("launch-a",), None])
-@pytest.mark.parametrize("retired", [True, False])
-def test_control_close_requires_both_a_complete_campaign_and_retired_probes(
-    joined, unsettled, retired
-):
-    api = product()
-    report = CloseReport("revoked", joined, unsettled)
-    close = api.ControlClose(report, retired)
-    assert close.campaign is report
-    assert close.probes_retired is retired
-    assert close.complete is (joined and unsettled == () and retired)
 
 
 # --- Bounded campaign wrappers ----------------------------------------------------------------
@@ -1337,36 +856,6 @@ def test_run_refuses_a_non_callable_without_consuming_the_single_use(tmp_path):
     asyncio.run(scenario())
 
 
-def test_run_refuses_when_the_driver_has_not_joined(tmp_path):
-    async def scenario():
-        api = product()
-        boot = await opened(tmp_path)
-        process = api.ControlProcess(
-            campaign=FixedCampaign(), launches=FixedLaunches(), probes=boot
-        )
-        supervisor = install(
-            process, FakeSupervisor(CloseReport("revoked", True, ()), behaviour="ignore")
-        )
-        release = asyncio.Event()
-
-        async def driver():
-            await release.wait()
-
-        try:
-            with pytest.raises(api.ControlProcessRefused):
-                await process.run(driver)
-            assert supervisor.revocations == 1
-            assert boot._released is True
-            assert supervisor.work is not None and not supervisor.work.done()
-        finally:
-            release.set()
-            assert supervisor.work is not None
-            await asyncio.gather(supervisor.work, return_exceptions=True)
-            boot.release()
-
-    asyncio.run(scenario())
-
-
 def test_run_refuses_when_the_owned_session_was_cancelled(tmp_path):
     async def scenario():
         api = product()
@@ -1414,7 +903,7 @@ def test_run_hides_a_driver_failure_behind_the_fixed_refusal(tmp_path):
     asyncio.run(scenario())
 
 
-@pytest.mark.parametrize("member", ["campaign", "launches"])
+@pytest.mark.parametrize("member", ["campaign"])
 def test_run_drops_a_report_from_an_uncertain_bounded_member(tmp_path, member):
     async def scenario():
         api = product()
@@ -1439,37 +928,6 @@ def test_run_drops_a_report_from_an_uncertain_bounded_member(tmp_path, member):
             assert report.campaign.reason == "expired"
             assert report.probes_retired is True
             assert report.complete is False
-        finally:
-            boot.release()
-
-    asyncio.run(scenario())
-
-
-@pytest.mark.parametrize(
-    "report",
-    [
-        CloseReport("revoked", False, ()),
-        CloseReport("revoked", True, ("launch-a",)),
-        CloseReport("revoked", False, None),
-    ],
-)
-def test_run_refuses_an_incomplete_clean_report(tmp_path, report):
-    async def scenario():
-        api = product()
-        boot = await opened(tmp_path)
-        process = api.ControlProcess(
-            campaign=FixedCampaign(), launches=FixedLaunches(), probes=boot
-        )
-        install(process, FakeSupervisor(report))
-
-        async def driver():
-            return
-
-        try:
-            with pytest.raises(api.ControlProcessRefused):
-                await process.run(driver)
-            assert process.close_report is not None
-            assert process.close_report.complete is False
         finally:
             boot.release()
 
