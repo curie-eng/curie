@@ -42,7 +42,9 @@ from curie_api.schemas.workspaces import RepositoryCredentialOut
 
 from .. import (
     factory_ci,
+    factory_decision_github,
     factory_progress,
+    factory_publication_scope,
     memory_rules_context,
     requester_instruction_context,
 )
@@ -761,6 +763,17 @@ async def create_publication(
                 "neither files nor pull request metadata changed",
             )
 
+    async def record_scope(agent_id: uuid.UUID, conversation_id: str) -> None:
+        await factory_publication_scope.record_scope_verdict(
+            request.app.state.sessionmaker,
+            settings,
+            request.app.state.http_client,
+            data,
+            patch,
+            agent_id=agent_id,
+            conversation_id=conversation_id,
+        )
+
     try:
         publication, created = await crud_publications.create_publication(
             session,
@@ -769,7 +782,37 @@ async def create_publication(
             metadata_check=metadata_check,
             traceparent=traceparent,
             identity_runtime=identity_runtime(request.app.state),
+            record_scope=record_scope,
         )
+    except factory_publication_scope.ScopeDecisionRequired as exc:
+        await session.rollback()
+        if exc.created:
+            try:
+                await factory_decision_github.publish_decision(
+                    request.app.state.sessionmaker, settings,
+                    request.app.state.http_client, exc.view.id,
+                )
+            except Exception as error:  # noqa: BLE001 - delivery is reconciled later
+                logger.info(
+                    "factory decision comment left for reconciliation decision=%s reason=%s",
+                    exc.view.id, type(error).__name__,
+                )
+        raise HTTPException(
+            status.HTTP_409_CONFLICT,
+            {
+                "code": factory_publication_scope.DECISION_REQUIRED,
+                "message": f"A factory decision is required for this patch ({exc.view.reference}).",
+            },
+        ) from exc
+    except factory_publication_scope.ScopeUnavailable as exc:
+        await session.rollback()
+        raise HTTPException(
+            status.HTTP_503_SERVICE_UNAVAILABLE,
+            {
+                "code": "publication.scope_unavailable",
+                "message": "The scope of this patch could not be verified.",
+            },
+        ) from exc
     except PublicationPrecheckRefused as exc:
         raise HTTPException(
             status.HTTP_409_CONFLICT,

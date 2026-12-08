@@ -569,6 +569,16 @@ def execute(
             from proactive_ci_live import live_repair
 
             return live_repair(config, FixtureTarget(**config["fixture"]), candidate, evidence)
+        if case == "scope":
+            from proactive_ci_scope import scope_case
+
+            row = scope_case(mode, config, candidate, evidence, case)
+            return {"status": row["status"], "cases": [row]}
+        if case == "unknown":
+            from proactive_ci_scope import scope_case
+
+            row = scope_case(mode, config, candidate, evidence, case)
+            return {"status": row["status"], "cases": [row]}
         if mode == "scripted" and case in ("repair", "false-success"):
             from proactive_ci_verification import verification_case
 

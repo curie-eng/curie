@@ -1956,6 +1956,9 @@ class ExecutionRequest(Base):
         UUID(as_uuid=True), default=None
     )
     recovery_candidate_sha256: Mapped[str | None] = mapped_column(String(64), default=None)
+    publication_scope_verdict: Mapped[dict[str, Any] | None] = mapped_column(
+        JSONB(none_as_null=True), default=None
+    )
     # The limits actually delivered to this request's attempt, recorded by its
     # start, and the gate an automatic successor of a limit failure waits on
     # (migration 0174, #5427). ``none_as_null`` keeps a Python None SQL NULL,

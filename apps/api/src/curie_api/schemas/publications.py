@@ -7,6 +7,7 @@ from typing import Literal
 
 from aci_protocol.slack_identities import IDENTITY_NAME_MAX_LENGTH, IDENTITY_NAME_PATTERN
 from aci_protocol.turn import SLACK_KIND, route_identity
+from curie_internal.factory_scope import ChangeStatus
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from ..forges.paths import valid_code_host_path
@@ -17,6 +18,13 @@ from .channels import (
     validate_channel_binding,
     validate_channel_endpoint,
 )
+
+
+class ValidatedPublicationChange(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    path: str
+    status: ChangeStatus
 
 
 class PublicationCreate(BaseModel):
@@ -52,6 +60,9 @@ class PublicationCreate(BaseModel):
     observed_lineage_version: int | None = Field(default=None, ge=1)
     patch_b64: str
     changed_paths: list[str] = Field(max_length=4096)
+    validated_changes: list[ValidatedPublicationChange] | None = Field(
+        default=None, max_length=4096
+    )
     expires_in_seconds: int | None = Field(default=None, ge=1)
     title: str | None = Field(default=None, max_length=256)
     body: str | None = Field(default=None, max_length=65_536)

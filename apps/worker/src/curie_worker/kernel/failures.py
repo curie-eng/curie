@@ -24,6 +24,8 @@ from ..sandbox.types import (
 from ..workitem_dispatch import RetrySafety
 
 if TYPE_CHECKING:
+    from curie_internal.factory_scope import ChangedPath
+
     from ..ui_evidence import UiEvidenceCapture
 
 from . import constants
@@ -273,6 +275,7 @@ class TurnOutcome:
     approval_granted_arguments: dict[str, Any] | None = None
     approval_display: str | None = None
     publication_snapshot: RunnerWorkspaceSnapshot | None = None
+    publication_changes: tuple[ChangedPath, ...] | None = None
     publication_snapshot_error: str | None = None
     # The snapshot error is a publication policy refusal, not a fault (#5429):
     # the run finishes ``publication_refused``, which admits no recovery.

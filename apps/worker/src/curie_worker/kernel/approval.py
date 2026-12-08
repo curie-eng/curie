@@ -93,6 +93,7 @@ class _ApprovalPause:
     failure_detail: str | None = None
     abandoned: bool = False
     escalation_update: ReplyUpdate | None = None
+    scope_decision_pending: bool = False
 
     @classmethod
     def refused(
@@ -954,6 +955,9 @@ async def _pause_for_approval(
                         if publication_run is not None and publication_run.started
                         else None
                     ),
+                    validated_changes=(
+                        outcome.publication_changes if publication_run is not None else None
+                    ),
                     observed_title=(
                         observation.observed_title if observation is not None else None
                     ),
@@ -1090,6 +1094,10 @@ async def _pause_for_approval(
             # #4331: abandoned while the create retried; nobody to escalate for.
             return _ApprovalPause(created=False, abandoned=True)
         refusal = exc.refusal if isinstance(exc, ApprovalBackendError) else None
+        if refusal is not None and refusal.startswith("publication.scope_decision_required:"):
+            return _ApprovalPause(
+                created=False, failure_detail=refusal, scope_decision_pending=True
+            )
         if refusal is not None and refusal.startswith("publication.work_item_cancelled:"):
             logger.info("approval create refused for cancelled work item %s", qevent.event_id)
             return _ApprovalPause.refused(refusal)

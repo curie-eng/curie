@@ -6084,6 +6084,19 @@
         "title": "Capability",
         "type": "object"
       },
+      "ChangeStatus": {
+        "enum": [
+          "added",
+          "modified",
+          "deleted",
+          "renamed_from",
+          "renamed_to",
+          "copied_from",
+          "copied_to",
+          "mode_changed"
+        ],
+        "type": "string"
+      },
       "ChannelAddress": {
         "additionalProperties": false,
         "properties": {
@@ -15785,6 +15798,21 @@
             ],
             "title": "Title"
           },
+          "validated_changes": {
+            "anyOf": [
+              {
+                "items": {
+                  "$ref": "#/components/schemas/ValidatedPublicationChange"
+                },
+                "maxItems": 4096,
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Validated Changes"
+          },
           "work_item_request_id": {
             "anyOf": [
               {
@@ -21938,6 +21966,24 @@
           "models"
         ],
         "title": "UsageReport",
+        "type": "object"
+      },
+      "ValidatedPublicationChange": {
+        "additionalProperties": false,
+        "properties": {
+          "path": {
+            "title": "Path",
+            "type": "string"
+          },
+          "status": {
+            "$ref": "#/components/schemas/ChangeStatus"
+          }
+        },
+        "required": [
+          "path",
+          "status"
+        ],
+        "title": "ValidatedPublicationChange",
         "type": "object"
       },
       "ValidationError": {

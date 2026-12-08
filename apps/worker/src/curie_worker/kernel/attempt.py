@@ -93,6 +93,8 @@ from ..workspace import (
 )
 
 if TYPE_CHECKING:
+    from curie_internal.factory_scope import ChangedPath
+
     from .core import Kernel
 
 from . import (
@@ -1032,7 +1034,7 @@ async def _attempt_turn(
                 )
             else:
                 try:
-                    await self._retain_and_validate_publication_snapshot(
+                    changes = await self._retain_and_validate_publication_snapshot(
                         qevent,
                         thread_key,
                         snapshot,
@@ -1043,6 +1045,7 @@ async def _attempt_turn(
                             else snapshot_budget_s - (clock.time.monotonic() - snapshot_started)
                         ),
                     )
+                    outcome.publication_changes = changes
                     outcome.publication_snapshot = snapshot
                     outcome.ui_evidence = await capture_ui_evidence(
                         self._runner,
@@ -1081,7 +1084,7 @@ async def _retain_and_validate_publication_snapshot(
     snapshot: RunnerWorkspaceSnapshot,
     run: WorkItemRun | None,
     remaining_s: float | None,
-) -> None:
+) -> tuple[ChangedPath, ...]:
     """Retain the snapshot as a private candidate, then validate it (#5428).
 
     The capture runs first, and only for the owned, started WorkItem run of
@@ -1154,7 +1157,7 @@ async def _retain_and_validate_publication_snapshot(
             "publication-validation",
             "managed workspace coordinator is unavailable",
         )
-    await asyncio.to_thread(
+    return await asyncio.to_thread(
         validate_snapshot_against_base,
         self._workspace,
         thread_key=thread_key,
