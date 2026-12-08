@@ -782,20 +782,23 @@ async def create_publication(
             metadata_check=metadata_check,
             traceparent=traceparent,
             identity_runtime=identity_runtime(request.app.state),
-            record_scope=record_scope,
+            record_scope=record_scope if data.validated_changes is not None else None,
         )
     except factory_publication_scope.ScopeDecisionRequired as exc:
         await session.rollback()
         if exc.created:
             try:
                 await factory_decision_github.publish_decision(
-                    request.app.state.sessionmaker, settings,
-                    request.app.state.http_client, exc.view.id,
+                    request.app.state.sessionmaker,
+                    settings,
+                    request.app.state.http_client,
+                    exc.view.id,
                 )
             except Exception as error:  # noqa: BLE001 - delivery is reconciled later
                 logger.info(
                     "factory decision comment left for reconciliation decision=%s reason=%s",
-                    exc.view.id, type(error).__name__,
+                    exc.view.id,
+                    type(error).__name__,
                 )
         raise HTTPException(
             status.HTTP_409_CONFLICT,
