@@ -24,7 +24,12 @@ from ..approvals import (
     ReviewAuthorityUnavailable,
     VerifiedReviewFeedback,
 )
-from ..attachments import ATTACHMENTS_MANIFEST_ENV, ATTACHMENTS_REF_ENV
+from ..attachments import (
+    ATTACHMENTS_MANIFEST_ENV,
+    ATTACHMENTS_REF_ENV,
+    PreparedAttachments,
+    PreparedThreadSet,
+)
 from ..behaviorpacks import (
     BehaviorPacks,
     match_greeting,
@@ -511,6 +516,7 @@ async def _route_and_start(
     review_turn: QueuedTurn | None = None,
     workspace_inference: workspace._WorkspaceInferenceCarry,
     attachment_fresh_only: bool = False,
+    prepared_attachments: PreparedAttachments | PreparedThreadSet | None = None,
     approval_resume: bool = False,
     work_item_repo: str | None = None,
 ) -> routing._RouteResult:
@@ -1495,6 +1501,10 @@ async def _route_and_start(
             run=run,
             remaining_s=remaining_s,
         )
+        if prepared_attachments is not None:
+            await self._append_thread_attachments(
+                queued_event_id, thread_key, agent_id, prepared_attachments
+            )
         wait_budget_s = await check_capacity_before_request()
         await _watch_turn_before_start(self, thread_key, handle, queued_event_id, remaining_s)
         if wait is None:

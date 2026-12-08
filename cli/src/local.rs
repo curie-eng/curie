@@ -92,12 +92,6 @@ pub fn current_resources() -> Result<LocalResources> {
     resolve_local_resources(None, Vec::new(), DEFAULT_COMPOSE_FILE.to_string(), false)
 }
 
-/// Async variant of [`current_resources`] that offloads `docker compose config`
-/// onto a blocking pool thread so it never stalls Tokio worker threads.
-pub async fn current_resources_async() -> Result<LocalResources> {
-    resolve_local_resources_async(None, Vec::new(), DEFAULT_COMPOSE_FILE.to_string(), false).await
-}
-
 /// The Docker volume holding this tier's Ollama model cache: compose's
 /// `ollama_data` under the pinned `curie` project name that `up_command`
 /// injects as `COMPOSE_PROJECT_NAME`. Hardcoded to match the compose file, the
@@ -564,22 +558,6 @@ pub fn resolve_local_resources(
     Ok(resources)
 }
 
-/// Async variant of [`resolve_local_resources`] that runs `docker compose config`
-/// via `tokio::task::spawn_blocking` so async callers never stall Tokio workers.
-pub async fn resolve_local_resources_async(
-    project_flag: Option<String>,
-    file_flags: Vec<String>,
-    default_file: String,
-    build: bool,
-) -> Result<LocalResources> {
-    let (resources, isolated) =
-        parse_local_resources(project_flag, file_flags, default_file, build)?;
-    if isolated {
-        validate_isolated_override_async(&resources, build).await?;
-    }
-    Ok(resources)
-}
-
 fn build_merged_compose_config_command(
     resources: &LocalResources,
     build: bool,
@@ -647,23 +625,6 @@ fn merged_compose_config(resources: &LocalResources, build: bool) -> Result<serd
     parse_merged_compose_config_output(output)
 }
 
-async fn merged_compose_config_async(
-    resources: LocalResources,
-    build: bool,
-) -> Result<serde_json::Value> {
-    tokio::task::spawn_blocking(move || {
-        let mut cmd = build_merged_compose_config_command(&resources, build);
-        let output = cmd.output().map_err(|err| {
-            crate::exit::CliError::usage(format!(
-                "isolated compose config could not run docker compose: {err}"
-            ))
-        })?;
-        parse_merged_compose_config_output(output)
-    })
-    .await
-    .map_err(|err| anyhow::anyhow!("isolated compose config task failed: {err}"))?
-}
-
 fn service_environment(config: &serde_json::Value, service: &str) -> BTreeMap<String, String> {
     let mut map = BTreeMap::new();
     let env = &config["services"][service]["environment"];
@@ -692,11 +653,6 @@ fn service_environment(config: &serde_json::Value, service: &str) -> BTreeMap<St
 
 fn validate_isolated_override(resources: &LocalResources, build: bool) -> Result<()> {
     let config = merged_compose_config(resources, build)?;
-    validate_isolated_override_config(resources, build, &config)
-}
-
-async fn validate_isolated_override_async(resources: &LocalResources, build: bool) -> Result<()> {
-    let config = merged_compose_config_async(resources.clone(), build).await?;
     validate_isolated_override_config(resources, build, &config)
 }
 
@@ -4044,49 +4000,5 @@ mod tests {
         let output = run_blocking_command(cmd).expect("command should succeed");
         let parsed = parse_merged_compose_config_output(output).expect("valid JSON");
         assert_eq!(parsed["ok"], serde_json::json!(true));
-    }
-
-    #[tokio::test]
-    async fn resolve_local_resources_async_handles_default_stack_without_blocking() {
-        let _guard = crate::PROCESS_ENV_LOCK.lock().await;
-        let saved_project = std::env::var_os("COMPOSE_PROJECT_NAME");
-        let saved_file = std::env::var_os("COMPOSE_FILE");
-        std::env::remove_var("COMPOSE_PROJECT_NAME");
-        std::env::remove_var("COMPOSE_FILE");
-
-        let resources = resolve_local_resources_async(
-            None,
-            Vec::new(),
-            DEFAULT_COMPOSE_FILE.to_string(),
-            false,
-        )
-        .await
-        .expect("default resources resolve");
-
-        if let Some(val) = saved_project {
-            std::env::set_var("COMPOSE_PROJECT_NAME", val);
-        }
-        if let Some(val) = saved_file {
-            std::env::set_var("COMPOSE_FILE", val);
-        }
-        assert_eq!(resources.project, COMPOSE_PROJECT);
-        assert!(!resources.isolated());
-    }
-
-    #[tokio::test]
-    async fn merged_compose_config_async_reports_error_on_spawn_blocking_thread() {
-        let mut resources = LocalResources::shared_default("/nonexistent/compose.yaml");
-        resources.project = "acme-test-proj".to_string();
-        resources.compose_files = vec!["/nonexistent/a.yaml".to_string()];
-
-        // Confirm another task on the single-threaded Tokio runtime can progress
-        // while merged_compose_config_async runs on the blocking pool.
-        let ticker = tokio::spawn(async {
-            tokio::task::yield_now().await;
-            42usize
-        });
-        let result = merged_compose_config_async(resources, false).await;
-        assert_eq!(ticker.await.unwrap(), 42);
-        assert!(result.is_err());
     }
 }

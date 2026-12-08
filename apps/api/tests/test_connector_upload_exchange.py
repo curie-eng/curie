@@ -3,13 +3,17 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import time
 from uuid import uuid4
 
 import pytest
-from curie_api.config import Settings
+import redis
+from channel_protocol import scoped_conversation_id
+from curie_api.config import Settings, get_settings
 from curie_api.connector_proofs import ConnectorProofSigner, verify_upload_token
 from curie_connector_auth import PinnedKeys, ProofRefused, Verifier
+from curie_internal.keyspace import sandbox_route_key, watched_turns_key
 from curie_worker import caller_token
 from fastapi.testclient import TestClient
 
@@ -202,3 +206,85 @@ def test_exchange_signs_an_upload_token_bound_to_the_spooled_body(
             headers=headers,
         )
         assert bad.status_code == 422, bad.text
+
+    settings = get_settings()
+    claim_name = f"attachment-{uuid4().hex[:16]}"
+    event_id = str(uuid4())
+    thread = scoped_conversation_id("slack", "C0EXAMPLE1", event_id)
+    watches = watched_turns_key(settings.worker_key_prefix)
+    route = sandbox_route_key(settings.attachment_sandbox_key_prefix, thread)
+    lease_key = f"{watches}:test-lease:{event_id}"
+    owner = "test-owner"
+    watch = {"thread_key": thread, "event_id": event_id, "owner": owner, "lease_key": lease_key}
+    inbound_bytes = b"original attachment fixture"
+    inbound_digest = hashlib.sha256(inbound_bytes).hexdigest()
+    append = client.post(
+        "/v1/internal/thread-attachments/append",
+        headers={"X-Curie-Worker-Token": settings.internal_worker_token},
+        json={
+            "agent_id": agent["id"],
+            "thread_key": thread,
+            "event_id": event_id,
+            "refs": [
+                {
+                    "file_id": "FEXAMPLE1",
+                    "ordinal": 0,
+                    "name": "fixture.txt",
+                    "disk_name": "fixture.txt",
+                    "size_bytes": len(inbound_bytes),
+                    "sha256": inbound_digest,
+                    "route_kind": "slack",
+                    "route_identity": "default",
+                }
+            ],
+        },
+    )
+    assert append.status_code == 200, append.text
+    claim_token = caller_token.mint_upload(
+        _CALLER_SEED, agent="acme-dev", connector="billing", exp=now + 60, claim=claim_name
+    )
+    request = {
+        "caller_token": claim_token,
+        "scope": "attachment_upload",
+        "aud": aud,
+        "body_sha256": inbound_digest,
+    }
+    with redis.Redis.from_url(settings.valkey_dsn()) as valkey:
+        try:
+            valkey.hset(watches, claim_name, json.dumps(watch))
+            valkey.set(lease_key, owner, ex=60)
+            valkey.set(route, json.dumps({"state": "live", "claim_name": claim_name}), ex=60)
+            for wrong_scope in (
+                {**request, "caller_token": ccu},
+                {**request, "scope": "upload"},
+            ):
+                refused = client.post(_EXCHANGE_URL, json=wrong_scope, headers=headers)
+                assert refused.status_code == 403, refused.text
+                assert refused.json() == {"detail": "binding_mismatch"}
+            verified = client.post(_EXCHANGE_URL, json=request, headers=headers)
+            assert verified.status_code == 200, verified.text
+            workload = [("X-Curie-Workload", verified.json()["workload_token"])]
+            assert (
+                verifier.verify_workload(workload, "attachment_upload", inbound_digest).sub
+                == claims.sub
+            )
+            with pytest.raises(ProofRefused, match="binding_mismatch"):
+                verifier.verify_workload(token, "attachment_upload", digest)
+            for payload in (b"unrecorded output", inbound_bytes + b" changed"):
+                wrong = hashlib.sha256(payload).hexdigest()
+                refused = client.post(
+                    _EXCHANGE_URL, json={**request, "body_sha256": wrong}, headers=headers
+                )
+                assert refused.status_code == 403, refused.text
+                assert refused.json() == {"detail": "binding_mismatch"}
+
+            valkey.hset(watches, claim_name, json.dumps({**watch, "event_id": str(uuid4())}))
+            stale = client.post(_EXCHANGE_URL, json=request, headers=headers)
+            assert stale.status_code == 403, stale.text
+            valkey.hset(watches, claim_name, json.dumps(watch))
+            valkey.delete(lease_key)
+            expired = client.post(_EXCHANGE_URL, json=request, headers=headers)
+            assert expired.status_code == 403, expired.text
+        finally:
+            valkey.hdel(watches, claim_name)
+            valkey.delete(route, lease_key)

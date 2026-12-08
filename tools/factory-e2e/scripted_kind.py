@@ -79,6 +79,20 @@ class ScriptedScenarioError(RuntimeError):
     """The disposable scenario failed to prove its protected facts."""
 
 
+# kind writes one status line as each create phase starts (bullet) and ends
+# (check or cross). Without a terminal they arrive as plain lines, and they
+# hold only kind's fixed phase text and the node image name.
+_KIND_STATUS_LINE = re.compile(r"^ [\u2022\u2713\u2717] \S.*$")
+
+
+def kind_progress_lines(stderr: str | bytes | None) -> list[str]:
+    """kind's status lines from create output, without any other output."""
+
+    if isinstance(stderr, bytes):
+        stderr = stderr.decode("utf-8", errors="replace")
+    return [line for line in (stderr or "").splitlines() if _KIND_STATUS_LINE.match(line)]
+
+
 def _module(name: str, path: Path) -> Any:
     spec = importlib.util.spec_from_file_location(name, path)
     if spec is None or spec.loader is None:
@@ -744,6 +758,7 @@ class ScriptedRun:
                 file=sys.stderr,
                 flush=True,
             )
+            self._print_kind_progress(operation, exc.stderr)
             if self._is_helm_install(argv):
                 raw = exc.stderr or exc.stdout or ""
                 if isinstance(raw, bytes):
@@ -757,6 +772,7 @@ class ScriptedRun:
             flush=True,
         )
         if result.returncode:
+            self._print_kind_progress(operation, result.stderr)
             raw = result.stderr or result.stdout or ""
             if self._is_helm_install(argv):
                 self.capture_install_failure_evidence(argv, raw, result.returncode)
@@ -772,6 +788,23 @@ class ScriptedRun:
                 tail, _ = fe.redact_agent_text(raw[-2000:], self.secrets)
             raise ScriptedScenarioError(f"{argv[0]} {argv[1]} failed: {tail}")
         return result.stdout
+
+    def _print_kind_progress(self, operation: str, stderr: str | bytes | None) -> None:
+        """Print the kind create phases reached before a failure or timeout.
+
+        Callers may keep command output private, and a timeout otherwise
+        discards it, so the job log could not say which phase stalled.
+        """
+
+        if operation != "kind create":
+            return
+        for line in kind_progress_lines(stderr):
+            shown, _ = fe.redact_agent_text(line, self.secrets)
+            print(
+                f"factory-e2e [{self.run_id}]: kind create progress: {shown}",
+                file=sys.stderr,
+                flush=True,
+            )
 
     def _is_helm_install(self, argv: tuple[str, ...]) -> bool:
         return Path(argv[0]).name == "helm" and "install" in argv[1:]
