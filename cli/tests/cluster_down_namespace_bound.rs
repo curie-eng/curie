@@ -27,14 +27,6 @@ fn prepend_path(dir: &Path) {
     std::env::set_var("PATH", joined);
 }
 
-/// Restore PATH to the exact value captured at the start of the test.
-fn restore_path(original: &Option<OsString>) {
-    match original {
-        Some(p) => std::env::set_var("PATH", p),
-        None => std::env::remove_var("PATH"),
-    }
-}
-
 const EXTENSION_INTERVAL_ENV: &str = "CURIE_NAMESPACE_SWEEP_EXTENSION_INTERVAL_MS";
 const EXTENSION_DEADLINE_ENV: &str = "CURIE_NAMESPACE_SWEEP_EXTENSION_DEADLINE_MS";
 
@@ -48,26 +40,34 @@ fn clear_extension_timing() {
     std::env::remove_var(EXTENSION_DEADLINE_ENV);
 }
 
-/// Restores PATH and the extension-timing environment, including on panic.
+/// Holds `support::ENV_LOCK` for the whole case, so parallel tests cannot race
+/// on PATH. It restores PATH and the extension-timing environment, including
+/// on panic, before it releases the lock.
 struct RestoredProcessEnv {
     path: Option<OsString>,
+    _lock: tokio::sync::MutexGuard<'static, ()>,
 }
 
 impl RestoredProcessEnv {
-    fn capture() -> Self {
-        Self {
-            path: std::env::var_os("PATH"),
-        }
+    async fn locked(interval_ms: u64, deadline_ms: u64) -> Self {
+        let lock = crate::support::ENV_LOCK.lock().await;
+        let path = std::env::var_os("PATH");
+        set_extension_timing(interval_ms, deadline_ms);
+        Self { path, _lock: lock }
     }
 
+    /// Restore PATH to the exact value captured when the lock was taken.
     fn restore_now(&self) {
-        restore_path(&self.path);
+        match &self.path {
+            Some(p) => std::env::set_var("PATH", p),
+            None => std::env::remove_var("PATH"),
+        }
     }
 }
 
 impl Drop for RestoredProcessEnv {
     fn drop(&mut self) {
-        restore_path(&self.path);
+        self.restore_now();
         clear_extension_timing();
     }
 }
@@ -118,6 +118,151 @@ const TERMINATING_NAMESPACE_LIST: &str = r#"{"apiVersion":"v1","kind":"List","it
 
 const HOLD_CONFIGMAP_LIST: &str = r#"{"apiVersion":"v1","kind":"List","items":[{"apiVersion":"v1","kind":"ConfigMap","metadata":{"name":"hold","namespace":"agent-ns"}}]}"#;
 
+const HELM_OK: &str = "#!/bin/sh\necho 'release uninstalled'\nexit 0\n";
+
+const HELM_FORBIDDEN: &str = "#!/bin/sh\necho 'Error: uninstall: namespaces is forbidden: User \"x\" cannot delete resource \"namespaces\"' >&2\nexit 1\n";
+
+const EMPTY_LIST: &str = r#"{"apiVersion":"v1","kind":"List","items":[]}"#;
+
+/// A delete whose wait expires. The message also lands in the argv log.
+const DELETE_TIMED_OUT: &str = "echo 'error: timed out waiting for the condition on namespaces/agent-ns' | tee -a \"$argv\" >&2\nexit 1";
+
+const STANDARD_API: &str = "printf '%s\\n' events endpoints endpointslices configmaps\nexit 0";
+
+const REJECT_LIST: &str = "echo 'error: the server rejected the list' >&2\nexit 1";
+
+/// Rewrites each canned object into the namespace named by `-n`.
+const SED_NAMESPACE: &str = r#"sed "s/\"namespace\":\"agent-ns\"/\"namespace\":\"$ns\"/""#;
+
+const STANDARD_RESOURCES: [(&str, &str); 4] = [
+    ("events", EVENT_LIST),
+    ("endpoints", ENDPOINTS_LIST),
+    ("endpointslices", ENDPOINTSLICE_LIST),
+    ("configmaps", ROOT_CA_LIST),
+];
+
+/// Writes a canned reply into `dir` and returns its path.
+fn put(dir: &Path, name: &str, json: &str) -> String {
+    let path = dir.join(name);
+    fs::write(&path, json).expect("write fixture");
+    path.display().to_string()
+}
+
+/// Writes a canned reply into `dir` and returns shell that prints it and exits.
+fn serve(dir: &Path, name: &str, json: &str) -> String {
+    format!("cat '{}'\nexit 0", put(dir, name, json))
+}
+
+/// Shell for a `kubectl get <resource>` handler per item, each printing its canned reply.
+fn gets(dir: &Path, view: &str, items: &[(&str, &str)]) -> String {
+    items
+        .iter()
+        .map(|(resource, json)| {
+            let path = put(dir, &format!("{resource}.json"), json);
+            format!("if [ \"$1\" = get ] && [ \"$2\" = {resource} ]; then\n  {view} '{path}'\n  exit 0\nfi\n")
+        })
+        .collect()
+}
+
+/// Shell that sets `$n` to the number of earlier labeled namespace lists, then runs `rules`.
+fn counted(dir: &Path, rules: &str) -> String {
+    let count = dir.join("list-count").display().to_string();
+    format!("n=0\nif [ -f '{count}' ]; then\n  n=$(wc -l < '{count}' | tr -d ' ')\nfi\nprintf '\\n' >> '{count}'\n{rules}")
+}
+
+/// Installs the helm and kubectl stubs shared by every case and returns the
+/// kubectl argv log. `delete`, `ns_list` and `api` are shell bodies for the
+/// namespace delete, the labeled namespace list and `api-resources`; `gets`
+/// holds the per-resource `get` handlers.
+fn install_stubs(
+    dir: &Path,
+    helm: &str,
+    delete: &str,
+    ns_list: &str,
+    api: &str,
+    gets: &str,
+) -> std::path::PathBuf {
+    let argv_log = dir.join("kubectl-argv.log");
+    let present = put(dir, "present.json", PRESENT_NAMESPACE);
+    test_executable::install_in(dir, "helm", helm);
+    test_executable::install_in(
+        dir,
+        "kubectl",
+        &format!(
+            r#"#!/bin/sh
+argv='{argv}'
+printf '%s\n' "$*" >> "$argv"
+ns=""
+prev=""
+for arg in "$@"; do
+  if [ "$prev" = -n ]; then
+    ns=$arg
+  fi
+  prev=$arg
+done
+if [ "$1" = get ] && [ "$2" = namespace ] && [ "$3" = agent-ns ]; then
+  cat '{present}'
+  exit 0
+fi
+if [ "$1" = get ] && [ "$2" = jobs ]; then
+  printf '%s\n' '{EMPTY_LIST}'
+  exit 0
+fi
+if [ "$1" = delete ]; then
+  {delete}
+fi
+if [ "$1" = get ] && [ "$2" = namespace ]; then
+  for arg in "$@"; do
+    if [ "$arg" = -l ]; then
+      {ns_list}
+    fi
+  done
+fi
+if [ "$1" = api-resources ]; then
+  {api}
+fi
+{gets}echo "unexpected kubectl $*" >&2
+exit 1
+"#,
+            argv = argv_log.display(),
+        ),
+    );
+    argv_log
+}
+
+/// `empty_on_fourth` makes the fourth labeled namespace list empty. The first
+/// list is the initial diagnosis and the next three are extension polls.
+fn install_qualifying_kubectl(dir: &Path, empty_on_fourth: bool) -> std::path::PathBuf {
+    let qualifying = serve(dir, "qualifying.json", QUALIFYING_NAMESPACE_LIST);
+    let ns_list = if empty_on_fourth {
+        counted(
+            dir,
+            &format!("if [ \"$n\" -ge 3 ]; then\n  printf '%s\\n' '{EMPTY_LIST}'\n  exit 0\nfi\n{qualifying}"),
+        )
+    } else {
+        qualifying
+    };
+    install_stubs(
+        dir,
+        HELM_OK,
+        DELETE_TIMED_OUT,
+        &ns_list,
+        STANDARD_API,
+        &gets(dir, "cat", &STANDARD_RESOURCES),
+    )
+}
+
+fn assert_transient(err: &anyhow::Error) {
+    let (class, _fix) = classify(err);
+    assert_eq!(class, ExitClass::Transient, "{err}");
+    assert_eq!(class.code(), 3);
+}
+
+fn assert_never_forced(logged: &str) {
+    assert!(!logged.contains("finalize"), "{logged}");
+    assert!(!logged.contains("--force"), "{logged}");
+}
+
 /// #4017 fix pin: the public sweep argv carries a 300s bound and still refuses
 /// to clear finalizers or force the delete. This test does not change PATH.
 #[test]
@@ -144,70 +289,20 @@ fn sweep_command_carries_300s_timeout() {
 
 #[tokio::test]
 async fn cluster_down_names_a_remaining_configmap_and_exits_transient() {
-    let _env = crate::support::ENV_LOCK.lock().await;
-    let _restored = RestoredProcessEnv::capture();
-    let original_path = std::env::var_os("PATH");
     // A mistaken extension must fail this control in well under five minutes.
-    set_extension_timing(30, 400);
+    let env = RestoredProcessEnv::locked(30, 400).await;
 
     // Scenario A: the sweep wait expires and a ConfigMap named hold is still
     // in the terminating namespace. The product must say so and exit 3, and
     // must not finalize or force the delete.
     let dir_a = tempfile::tempdir().expect("tempdir");
-    let argv_log = dir_a.path().join("kubectl-argv.log");
-    let present = dir_a.path().join("present.json");
-    let terminating = dir_a.path().join("terminating.json");
-    let hold = dir_a.path().join("hold.json");
-    fs::write(&present, PRESENT_NAMESPACE).expect("write present namespace");
-    fs::write(&terminating, TERMINATING_NAMESPACE_LIST).expect("write terminating list");
-    fs::write(&hold, HOLD_CONFIGMAP_LIST).expect("write hold configmap");
-    test_executable::install_in(
+    let argv_log = install_stubs(
         dir_a.path(),
-        "helm",
-        "#!/bin/sh\necho 'release uninstalled'\nexit 0\n",
-    );
-    test_executable::install_in(
-        dir_a.path(),
-        "kubectl",
-        &format!(
-            r#"#!/bin/sh
-printf '%s\n' "$*" >> '{argv}'
-if [ "$1" = get ] && [ "$2" = namespace ] && [ "$3" = agent-ns ]; then
-  cat '{present}'
-  exit 0
-fi
-if [ "$1" = get ] && [ "$2" = jobs ]; then
-  printf '%s\n' '{{"apiVersion":"v1","kind":"List","items":[]}}'
-  exit 0
-fi
-if [ "$1" = delete ]; then
-  echo 'error: timed out waiting for the condition on namespaces/agent-ns' >&2
-  exit 1
-fi
-if [ "$1" = get ] && [ "$2" = namespace ]; then
-  for arg in "$@"; do
-    if [ "$arg" = -l ]; then
-      cat '{terminating}'
-      exit 0
-    fi
-  done
-fi
-if [ "$1" = api-resources ]; then
-  echo configmaps
-  exit 0
-fi
-if [ "$1" = get ] && [ "$2" = configmaps ]; then
-  cat '{hold}'
-  exit 0
-fi
-echo "unexpected kubectl $*" >&2
-exit 1
-"#,
-            argv = argv_log.display(),
-            present = present.display(),
-            terminating = terminating.display(),
-            hold = hold.display(),
-        ),
+        HELM_OK,
+        DELETE_TIMED_OUT,
+        &serve(dir_a.path(), "terminating.json", TERMINATING_NAMESPACE_LIST),
+        "echo configmaps\nexit 0",
+        &gets(dir_a.path(), "cat", &[("configmaps", HOLD_CONFIGMAP_LIST)]),
     );
     prepend_path(dir_a.path());
 
@@ -263,43 +358,16 @@ exit 1
 
     // Scenario B: a delete that finishes is not a wait expiry, so the product
     // must not inventory remaining objects.
-    restore_path(&original_path);
+    env.restore_now();
     let dir_b = tempfile::tempdir().expect("tempdir");
     let marker = dir_b.path().join("api-resources-called");
-    let present_b = dir_b.path().join("present.json");
-    fs::write(&present_b, PRESENT_NAMESPACE).expect("write present namespace");
-    test_executable::install_in(
+    install_stubs(
         dir_b.path(),
-        "helm",
-        "#!/bin/sh\necho 'release uninstalled'\nexit 0\n",
-    );
-    test_executable::install_in(
-        dir_b.path(),
-        "kubectl",
-        &format!(
-            r#"#!/bin/sh
-if [ "$1" = get ] && [ "$2" = namespace ] && [ "$3" = agent-ns ]; then
-  cat '{present}'
-  exit 0
-fi
-if [ "$1" = get ] && [ "$2" = jobs ]; then
-  printf '%s\n' '{{"apiVersion":"v1","kind":"List","items":[]}}'
-  exit 0
-fi
-if [ "$1" = delete ]; then
-  printf '%s\n' 'namespace "agent-ns" deleted'
-  exit 0
-fi
-if [ "$1" = api-resources ]; then
-  touch '{marker}'
-  exit 0
-fi
-echo "unexpected kubectl $*" >&2
-exit 1
-"#,
-            present = present_b.display(),
-            marker = marker.display(),
-        ),
+        HELM_OK,
+        "printf '%s\\n' 'namespace \"agent-ns\" deleted'\nexit 0",
+        ":",
+        &format!("touch '{}'\nexit 0", marker.display()),
+        "",
     );
     prepend_path(dir_b.path());
 
@@ -313,44 +381,15 @@ exit 1
 
     // Scenario C: an immediate RBAC refusal is not a 300s wait. Namespaces
     // may still be present, and the exit stays a permanent failure (#767).
-    restore_path(&original_path);
+    env.restore_now();
     let dir_c = tempfile::tempdir().expect("tempdir");
-    let present_c = dir_c.path().join("present.json");
-    let terminating_c = dir_c.path().join("terminating.json");
-    fs::write(&present_c, PRESENT_NAMESPACE).expect("write present namespace");
-    fs::write(&terminating_c, TERMINATING_NAMESPACE_LIST).expect("write terminating list");
-    test_executable::install_in(
+    install_stubs(
         dir_c.path(),
-        "helm",
-        "#!/bin/sh\necho 'release uninstalled'\nexit 0\n",
-    );
-    test_executable::install_in(
-        dir_c.path(),
-        "kubectl",
-        &format!(
-            r#"#!/bin/sh
-if [ "$1" = get ] && [ "$2" = namespace ] && [ "$3" = agent-ns ]; then
-  cat '{present}'
-  exit 0
-fi
-if [ "$1" = get ] && [ "$2" = jobs ]; then
-  printf '%s\n' '{{"apiVersion":"v1","kind":"List","items":[]}}'
-  exit 0
-fi
-if [ "$1" = delete ]; then
-  echo 'Error: namespaces is forbidden: User "x" cannot delete resource "namespaces"' >&2
-  exit 1
-fi
-if [ "$1" = get ] && [ "$2" = namespace ]; then
-  cat '{terminating}'
-  exit 0
-fi
-echo "unexpected kubectl $*" >&2
-exit 1
-"#,
-            present = present_c.display(),
-            terminating = terminating_c.display(),
-        ),
+        HELM_OK,
+        "echo 'Error: namespaces is forbidden: User \"x\" cannot delete resource \"namespaces\"' >&2\nexit 1",
+        &serve(dir_c.path(), "terminating.json", TERMINATING_NAMESPACE_LIST),
+        ":",
+        "",
     );
     prepend_path(dir_c.path());
     let err = down(down_opts())
@@ -371,41 +410,15 @@ exit 1
 
     // Scenario D: the sweep reports a wait expiry, then the namespace is
     // already gone. That is success, not a permanent failure.
-    restore_path(&original_path);
+    env.restore_now();
     let dir_d = tempfile::tempdir().expect("tempdir");
-    let present_d = dir_d.path().join("present.json");
-    fs::write(&present_d, PRESENT_NAMESPACE).expect("write present namespace");
-    test_executable::install_in(
+    install_stubs(
         dir_d.path(),
-        "helm",
-        "#!/bin/sh\necho 'release uninstalled'\nexit 0\n",
-    );
-    test_executable::install_in(
-        dir_d.path(),
-        "kubectl",
-        &format!(
-            r#"#!/bin/sh
-if [ "$1" = get ] && [ "$2" = namespace ] && [ "$3" = agent-ns ]; then
-  cat '{present}'
-  exit 0
-fi
-if [ "$1" = get ] && [ "$2" = jobs ]; then
-  printf '%s\n' '{{"apiVersion":"v1","kind":"List","items":[]}}'
-  exit 0
-fi
-if [ "$1" = delete ]; then
-  echo 'error: timed out waiting for the condition on namespaces/agent-ns' >&2
-  exit 1
-fi
-if [ "$1" = get ] && [ "$2" = namespace ]; then
-  printf '%s\n' '{{"apiVersion":"v1","kind":"List","items":[]}}'
-  exit 0
-fi
-echo "unexpected kubectl $*" >&2
-exit 1
-"#,
-            present = present_d.display(),
-        ),
+        HELM_OK,
+        DELETE_TIMED_OUT,
+        &format!("printf '%s\\n' '{EMPTY_LIST}'\nexit 0"),
+        ":",
+        "",
     );
     prepend_path(dir_d.path());
     down(down_opts())
@@ -414,59 +427,15 @@ exit 1
 
     // Scenario E: a permanent helm failure keeps exit 1 even when the sweep
     // wait expires and a namespace remains (#767).
-    restore_path(&original_path);
+    env.restore_now();
     let dir_e = tempfile::tempdir().expect("tempdir");
-    let present_e = dir_e.path().join("present.json");
-    let terminating_e = dir_e.path().join("terminating.json");
-    let hold_e = dir_e.path().join("hold.json");
-    fs::write(&present_e, PRESENT_NAMESPACE).expect("write present namespace");
-    fs::write(&terminating_e, TERMINATING_NAMESPACE_LIST).expect("write terminating list");
-    fs::write(&hold_e, HOLD_CONFIGMAP_LIST).expect("write hold configmap");
-    test_executable::install_in(
+    install_stubs(
         dir_e.path(),
-        "helm",
-        "#!/bin/sh\necho 'Error: uninstall: namespaces is forbidden: User \"x\" cannot delete resource \"namespaces\"' >&2\nexit 1\n",
-    );
-    test_executable::install_in(
-        dir_e.path(),
-        "kubectl",
-        &format!(
-            r#"#!/bin/sh
-if [ "$1" = get ] && [ "$2" = namespace ] && [ "$3" = agent-ns ]; then
-  cat '{present}'
-  exit 0
-fi
-if [ "$1" = get ] && [ "$2" = jobs ]; then
-  printf '%s\n' '{{"apiVersion":"v1","kind":"List","items":[]}}'
-  exit 0
-fi
-if [ "$1" = delete ]; then
-  echo 'error: timed out waiting for the condition on namespaces/agent-ns' >&2
-  exit 1
-fi
-if [ "$1" = get ] && [ "$2" = namespace ]; then
-  for arg in "$@"; do
-    if [ "$arg" = -l ]; then
-      cat '{terminating}'
-      exit 0
-    fi
-  done
-fi
-if [ "$1" = api-resources ]; then
-  echo configmaps
-  exit 0
-fi
-if [ "$1" = get ] && [ "$2" = configmaps ]; then
-  cat '{hold}'
-  exit 0
-fi
-echo "unexpected kubectl $*" >&2
-exit 1
-"#,
-            present = present_e.display(),
-            terminating = terminating_e.display(),
-            hold = hold_e.display(),
-        ),
+        HELM_FORBIDDEN,
+        DELETE_TIMED_OUT,
+        &serve(dir_e.path(), "terminating.json", TERMINATING_NAMESPACE_LIST),
+        "echo configmaps\nexit 0",
+        &gets(dir_e.path(), "cat", &[("configmaps", HOLD_CONFIGMAP_LIST)]),
     );
     prepend_path(dir_e.path());
     let err = down(down_opts())
@@ -475,131 +444,11 @@ exit 1
     let (class, _fix) = classify(&err);
     assert_eq!(class, ExitClass::Failure, "{err}");
     assert_eq!(class.code(), 1);
-
-    clear_extension_timing();
-    restore_path(&original_path);
-}
-
-const QUALIFYING_NAMESPACE_LIST: &str = r#"{"apiVersion":"v1","kind":"List","items":[{"apiVersion":"v1","kind":"Namespace","metadata":{"name":"agent-ns","deletionTimestamp":"2026-01-01T00:00:00Z"},"status":{"phase":"Terminating","conditions":[{"type":"NamespaceDeletionDiscoveryFailure","status":"False"},{"type":"NamespaceDeletionGroupVersionParsingFailure","status":"False"},{"type":"NamespaceDeletionContentFailure","status":"False"},{"type":"NamespaceContentRemaining","status":"False"},{"type":"NamespaceFinalizersRemaining","status":"False"}]}}]}"#;
-
-const EVENT_LIST: &str = r#"{"apiVersion":"v1","kind":"List","items":[{"apiVersion":"v1","kind":"Event","metadata":{"name":"evt-a","namespace":"agent-ns"}}]}"#;
-
-const ENDPOINTS_LIST: &str = r#"{"apiVersion":"v1","kind":"List","items":[{"apiVersion":"v1","kind":"Endpoints","metadata":{"name":"svc-a","namespace":"agent-ns"}}]}"#;
-
-const ENDPOINTSLICE_LIST: &str = r#"{"apiVersion":"v1","kind":"List","items":[{"apiVersion":"discovery.k8s.io/v1","kind":"EndpointSlice","metadata":{"name":"svc-a","namespace":"agent-ns"}}]}"#;
-
-const ROOT_CA_LIST: &str = r#"{"apiVersion":"v1","kind":"List","items":[{"apiVersion":"v1","kind":"ConfigMap","metadata":{"name":"kube-root-ca.crt","namespace":"agent-ns"}}]}"#;
-
-/// `empty_on_fourth` makes the fourth labeled namespace list empty. The first
-/// list is the initial diagnosis and the next three are extension polls.
-fn install_qualifying_kubectl(dir: &Path, empty_on_fourth: bool) -> std::path::PathBuf {
-    let argv_log = dir.join("kubectl-argv.log");
-    let present = dir.join("present.json");
-    let qualifying = dir.join("qualifying.json");
-    let events = dir.join("events.json");
-    let endpoints = dir.join("endpoints.json");
-    let slices = dir.join("slices.json");
-    let root_ca = dir.join("root-ca.json");
-    let count = dir.join("list-count");
-    fs::write(&present, PRESENT_NAMESPACE).expect("write present namespace");
-    fs::write(&qualifying, QUALIFYING_NAMESPACE_LIST).expect("write qualifying list");
-    fs::write(&events, EVENT_LIST).expect("write events");
-    fs::write(&endpoints, ENDPOINTS_LIST).expect("write endpoints");
-    fs::write(&slices, ENDPOINTSLICE_LIST).expect("write endpoint slices");
-    fs::write(&root_ca, ROOT_CA_LIST).expect("write root ca");
-    let list_body = if empty_on_fourth {
-        format!(
-            r#"n=0
-if [ -f '{count}' ]; then
-  n=$(wc -l < '{count}' | tr -d ' ')
-fi
-printf '\n' >> '{count}'
-if [ "$n" -ge 3 ]; then
-  printf '%s\n' '{{"apiVersion":"v1","kind":"List","items":[]}}'
-  exit 0
-fi
-cat '{qualifying}'
-exit 0"#,
-            count = count.display(),
-            qualifying = qualifying.display(),
-        )
-    } else {
-        format!(
-            "cat '{qualifying}'\nexit 0",
-            qualifying = qualifying.display()
-        )
-    };
-    test_executable::install_in(
-        dir,
-        "helm",
-        "#!/bin/sh\necho 'release uninstalled'\nexit 0\n",
-    );
-    test_executable::install_in(
-        dir,
-        "kubectl",
-        &format!(
-            r#"#!/bin/sh
-printf '%s\n' "$*" >> '{argv}'
-if [ "$1" = get ] && [ "$2" = namespace ] && [ "$3" = agent-ns ]; then
-  cat '{present}'
-  exit 0
-fi
-if [ "$1" = get ] && [ "$2" = jobs ]; then
-  printf '%s\n' '{{"apiVersion":"v1","kind":"List","items":[]}}'
-  exit 0
-fi
-if [ "$1" = delete ]; then
-  echo 'error: timed out waiting for the condition on namespaces/agent-ns' | tee -a '{argv}' >&2
-  exit 1
-fi
-if [ "$1" = get ] && [ "$2" = namespace ]; then
-  for arg in "$@"; do
-    if [ "$arg" = -l ]; then
-      {list_body}
-    fi
-  done
-fi
-if [ "$1" = api-resources ]; then
-  printf '%s\n' events endpoints endpointslices configmaps
-  exit 0
-fi
-if [ "$1" = get ] && [ "$2" = events ]; then
-  cat '{events}'
-  exit 0
-fi
-if [ "$1" = get ] && [ "$2" = endpoints ]; then
-  cat '{endpoints}'
-  exit 0
-fi
-if [ "$1" = get ] && [ "$2" = endpointslices ]; then
-  cat '{slices}'
-  exit 0
-fi
-if [ "$1" = get ] && [ "$2" = configmaps ]; then
-  cat '{root_ca}'
-  exit 0
-fi
-echo "unexpected kubectl $*" >&2
-exit 1
-"#,
-            argv = argv_log.display(),
-            present = present.display(),
-            events = events.display(),
-            endpoints = endpoints.display(),
-            slices = slices.display(),
-            root_ca = root_ca.display(),
-            list_body = list_body,
-        ),
-    );
-    argv_log
 }
 
 #[tokio::test]
 async fn cluster_down_extends_for_controller_owned_residue() {
-    let _env = crate::support::ENV_LOCK.lock().await;
-    let _restored = RestoredProcessEnv::capture();
-    let original_path = std::env::var_os("PATH");
-    set_extension_timing(30, 15_000);
+    let _env = RestoredProcessEnv::locked(30, 15_000).await;
     let started = std::time::Instant::now();
     let dir = tempfile::tempdir().expect("tempdir");
     let argv_log = install_qualifying_kubectl(dir.path(), true);
@@ -622,24 +471,17 @@ async fn cluster_down_extends_for_controller_owned_residue() {
         4,
         "the list becomes empty on the third extension poll: {logged}"
     );
-    assert!(!logged.contains("finalize"), "{logged}");
-    assert!(!logged.contains("--force"), "{logged}");
+    assert_never_forced(&logged);
     assert!(
         started.elapsed() < std::time::Duration::from_secs(30),
         "the injected deadline must not wait out the production extension: {:?}",
         started.elapsed()
     );
-
-    clear_extension_timing();
-    restore_path(&original_path);
 }
 
 #[tokio::test]
 async fn cluster_down_extension_expiry_stays_transient() {
-    let _env = crate::support::ENV_LOCK.lock().await;
-    let _restored = RestoredProcessEnv::capture();
-    let original_path = std::env::var_os("PATH");
-    set_extension_timing(40, 2_000);
+    let _env = RestoredProcessEnv::locked(40, 2_000).await;
     let started = std::time::Instant::now();
     let dir = tempfile::tempdir().expect("tempdir");
     let argv_log = install_qualifying_kubectl(dir.path(), false);
@@ -648,9 +490,7 @@ async fn cluster_down_extension_expiry_stays_transient() {
     let err = down(down_opts())
         .await
         .expect_err("an extension that never clears the namespace stays incomplete");
-    let (class, _fix) = classify(&err);
-    assert_eq!(class, ExitClass::Transient, "{err}");
-    assert_eq!(class.code(), 3);
+    assert_transient(&err);
     let shown = err.to_string();
     assert!(
         shown.contains("waited 600s"),
@@ -665,17 +505,23 @@ async fn cluster_down_extension_expiry_stays_transient() {
         labeled_namespace_lists(&logged) > 1,
         "expiry must poll before giving up: {logged}"
     );
-    assert!(!logged.contains("finalize"), "{logged}");
-    assert!(!logged.contains("--force"), "{logged}");
+    assert_never_forced(&logged);
     assert!(
         started.elapsed() < std::time::Duration::from_secs(20),
         "a short injected deadline must not run for the production 300s: {:?}",
         started.elapsed()
     );
-
-    clear_extension_timing();
-    restore_path(&original_path);
 }
+
+const QUALIFYING_NAMESPACE_LIST: &str = r#"{"apiVersion":"v1","kind":"List","items":[{"apiVersion":"v1","kind":"Namespace","metadata":{"name":"agent-ns","deletionTimestamp":"2026-01-01T00:00:00Z"},"status":{"phase":"Terminating","conditions":[{"type":"NamespaceDeletionDiscoveryFailure","status":"False"},{"type":"NamespaceDeletionGroupVersionParsingFailure","status":"False"},{"type":"NamespaceDeletionContentFailure","status":"False"},{"type":"NamespaceContentRemaining","status":"False"},{"type":"NamespaceFinalizersRemaining","status":"False"}]}}]}"#;
+
+const EVENT_LIST: &str = r#"{"apiVersion":"v1","kind":"List","items":[{"apiVersion":"v1","kind":"Event","metadata":{"name":"evt-a","namespace":"agent-ns"}}]}"#;
+
+const ENDPOINTS_LIST: &str = r#"{"apiVersion":"v1","kind":"List","items":[{"apiVersion":"v1","kind":"Endpoints","metadata":{"name":"svc-a","namespace":"agent-ns"}}]}"#;
+
+const ENDPOINTSLICE_LIST: &str = r#"{"apiVersion":"v1","kind":"List","items":[{"apiVersion":"discovery.k8s.io/v1","kind":"EndpointSlice","metadata":{"name":"svc-a","namespace":"agent-ns"}}]}"#;
+
+const ROOT_CA_LIST: &str = r#"{"apiVersion":"v1","kind":"List","items":[{"apiVersion":"v1","kind":"ConfigMap","metadata":{"name":"kube-root-ca.crt","namespace":"agent-ns"}}]}"#;
 
 const MIXED_NAMESPACE_LIST: &str = r#"{"apiVersion":"v1","kind":"List","items":[{"apiVersion":"v1","kind":"Namespace","metadata":{"name":"agent-ns","deletionTimestamp":"2026-01-01T00:00:00Z"},"status":{"phase":"Terminating","conditions":[{"type":"NamespaceDeletionDiscoveryFailure","status":"False"},{"type":"NamespaceDeletionGroupVersionParsingFailure","status":"False"},{"type":"NamespaceDeletionContentFailure","status":"False"},{"type":"NamespaceContentRemaining","status":"False"},{"type":"NamespaceFinalizersRemaining","status":"False"}]}},{"apiVersion":"v1","kind":"Namespace","metadata":{"name":"other-ns","deletionTimestamp":"2026-01-01T00:00:00Z"},"status":{"phase":"Terminating","conditions":[{"type":"NamespaceDeletionDiscoveryFailure","status":"False"},{"type":"NamespaceDeletionGroupVersionParsingFailure","status":"False"},{"type":"NamespaceDeletionContentFailure","status":"False"},{"type":"NamespaceContentRemaining","status":"False"},{"type":"NamespaceFinalizersRemaining","status":"False"}]}}]}"#;
 
@@ -902,113 +748,26 @@ fn wait_for_process_stopped_in_group(pid: u32, expected_pgrp: u32) -> Result<(),
 
 #[tokio::test]
 async fn cluster_down_extension_refuses_a_mixed_namespace() {
-    let _env = crate::support::ENV_LOCK.lock().await;
-    let _restored = RestoredProcessEnv::capture();
-    set_extension_timing(30, 800);
+    let _env = RestoredProcessEnv::locked(30, 800).await;
     let dir = tempfile::tempdir().expect("tempdir");
-    let argv_log = dir.path().join("kubectl-argv.log");
-    let present = dir.path().join("present.json");
-    let mixed = dir.path().join("mixed.json");
-    let events = dir.path().join("events.json");
-    let endpoints = dir.path().join("endpoints.json");
-    let slices = dir.path().join("slices.json");
-    let root_ca = dir.path().join("root-ca.json");
-    let pod = dir.path().join("pod.json");
-    fs::write(&present, PRESENT_NAMESPACE).expect("write present namespace");
-    fs::write(&mixed, MIXED_NAMESPACE_LIST).expect("write mixed list");
-    fs::write(&events, EVENT_LIST).expect("write events");
-    fs::write(&endpoints, ENDPOINTS_LIST).expect("write endpoints");
-    fs::write(&slices, ENDPOINTSLICE_LIST).expect("write slices");
-    fs::write(&root_ca, ROOT_CA_LIST).expect("write root ca");
-    fs::write(&pod, POD_LIST).expect("write pod");
-    test_executable::install_in(
-        dir.path(),
-        "helm",
-        "#!/bin/sh\necho 'release uninstalled'\nexit 0\n",
+    let pod_handler = format!(
+        "if [ \"$1\" = get ] && [ \"$2\" = pods ]; then\n  if [ \"$ns\" = other-ns ]; then\n    cat '{}'\n  else\n    printf '%s\\n' '{EMPTY_LIST}'\n  fi\n  exit 0\nfi\n",
+        put(dir.path(), "pod.json", POD_LIST)
     );
-    test_executable::install_in(
+    let argv_log = install_stubs(
         dir.path(),
-        "kubectl",
-        &format!(
-            r#"#!/bin/sh
-printf '%s\n' "$*" >> '{argv}'
-ns=""
-prev=""
-for arg in "$@"; do
-  if [ "$prev" = -n ]; then
-    ns=$arg
-  fi
-  prev=$arg
-done
-if [ "$1" = get ] && [ "$2" = namespace ] && [ "$3" = agent-ns ]; then
-  cat '{present}'
-  exit 0
-fi
-if [ "$1" = get ] && [ "$2" = jobs ]; then
-  printf '%s\n' '{{"apiVersion":"v1","kind":"List","items":[]}}'
-  exit 0
-fi
-if [ "$1" = delete ]; then
-  echo 'error: timed out waiting for the condition on namespaces/agent-ns' >&2
-  exit 1
-fi
-if [ "$1" = get ] && [ "$2" = namespace ]; then
-  for arg in "$@"; do
-    if [ "$arg" = -l ]; then
-      cat '{mixed}'
-      exit 0
-    fi
-  done
-fi
-if [ "$1" = api-resources ]; then
-  printf '%s\n' events endpoints endpointslices configmaps pods
-  exit 0
-fi
-if [ "$1" = get ] && [ "$2" = pods ]; then
-  if [ "$ns" = other-ns ]; then
-    cat '{pod}'
-  else
-    printf '%s\n' '{{"apiVersion":"v1","kind":"List","items":[]}}'
-  fi
-  exit 0
-fi
-if [ "$1" = get ] && [ "$2" = events ]; then
-  sed "s/\"namespace\":\"agent-ns\"/\"namespace\":\"$ns\"/" '{events}'
-  exit 0
-fi
-if [ "$1" = get ] && [ "$2" = endpoints ]; then
-  sed "s/\"namespace\":\"agent-ns\"/\"namespace\":\"$ns\"/" '{endpoints}'
-  exit 0
-fi
-if [ "$1" = get ] && [ "$2" = endpointslices ]; then
-  sed "s/\"namespace\":\"agent-ns\"/\"namespace\":\"$ns\"/" '{slices}'
-  exit 0
-fi
-if [ "$1" = get ] && [ "$2" = configmaps ]; then
-  sed "s/\"namespace\":\"agent-ns\"/\"namespace\":\"$ns\"/" '{root_ca}'
-  exit 0
-fi
-echo "unexpected kubectl $*" >&2
-exit 1
-"#,
-            argv = argv_log.display(),
-            present = present.display(),
-            mixed = mixed.display(),
-            pod = pod.display(),
-            events = events.display(),
-            endpoints = endpoints.display(),
-            slices = slices.display(),
-            root_ca = root_ca.display(),
-        ),
+        HELM_OK,
+        DELETE_TIMED_OUT,
+        &serve(dir.path(), "mixed.json", MIXED_NAMESPACE_LIST),
+        "printf '%s\\n' events endpoints endpointslices configmaps pods\nexit 0",
+        &(gets(dir.path(), SED_NAMESPACE, &STANDARD_RESOURCES) + &pod_handler),
     );
     prepend_path(dir.path());
 
     let err = down(down_opts())
         .await
         .expect_err("one non-qualifying namespace refuses the extension");
-    let (class, _fix) = classify(&err);
-    assert_eq!(class, ExitClass::Transient, "{err}");
-    assert_eq!(class.code(), 3);
+    assert_transient(&err);
     let shown = err.to_string();
     assert!(shown.contains("waited 300s"), "{shown}");
     assert!(!shown.contains("waited 600s"), "{shown}");
@@ -1018,200 +777,60 @@ exit 1
     let logged = fs::read_to_string(&argv_log).expect("read kubectl argv log");
     assert_eq!(labeled_namespace_lists(&logged), 1, "{logged}");
     assert_eq!(api_resource_calls(&logged), 1, "{logged}");
-    assert!(!logged.contains("finalize"), "{logged}");
-    assert!(!logged.contains("--force"), "{logged}");
+    assert_never_forced(&logged);
 }
 
 #[tokio::test]
 async fn cluster_down_extension_refuses_incomplete_inventory() {
-    let _env = crate::support::ENV_LOCK.lock().await;
-    let restored = RestoredProcessEnv::capture();
-    set_extension_timing(30, 800);
+    let env = RestoredProcessEnv::locked(30, 800).await;
 
     let dir = tempfile::tempdir().expect("tempdir");
-    let argv_log = dir.path().join("kubectl-argv.log");
-    let present = dir.path().join("present.json");
-    let qualifying = dir.path().join("qualifying.json");
-    let nameless = dir.path().join("nameless.json");
-    let endpoints = dir.path().join("endpoints.json");
-    let slices = dir.path().join("slices.json");
-    let root_ca = dir.path().join("root-ca.json");
-    fs::write(&present, PRESENT_NAMESPACE).expect("write present namespace");
-    fs::write(&qualifying, QUALIFYING_NAMESPACE_LIST).expect("write qualifying list");
-    fs::write(&nameless, NAMELESS_EVENT_LIST).expect("write nameless events");
-    fs::write(&endpoints, ENDPOINTS_LIST).expect("write endpoints");
-    fs::write(&slices, ENDPOINTSLICE_LIST).expect("write slices");
-    fs::write(&root_ca, ROOT_CA_LIST).expect("write root ca");
-    test_executable::install_in(
+    let nameless = [
+        ("events", NAMELESS_EVENT_LIST),
+        STANDARD_RESOURCES[1],
+        STANDARD_RESOURCES[2],
+        STANDARD_RESOURCES[3],
+    ];
+    let argv_log = install_stubs(
         dir.path(),
-        "helm",
-        "#!/bin/sh\necho 'release uninstalled'\nexit 0\n",
-    );
-    test_executable::install_in(
-        dir.path(),
-        "kubectl",
-        &format!(
-            r#"#!/bin/sh
-printf '%s\n' "$*" >> '{argv}'
-if [ "$1" = get ] && [ "$2" = namespace ] && [ "$3" = agent-ns ]; then
-  cat '{present}'
-  exit 0
-fi
-if [ "$1" = get ] && [ "$2" = jobs ]; then
-  printf '%s\n' '{{"apiVersion":"v1","kind":"List","items":[]}}'
-  exit 0
-fi
-if [ "$1" = delete ]; then
-  echo 'error: timed out waiting for the condition on namespaces/agent-ns' >&2
-  exit 1
-fi
-if [ "$1" = get ] && [ "$2" = namespace ]; then
-  for arg in "$@"; do
-    if [ "$arg" = -l ]; then
-      cat '{qualifying}'
-      exit 0
-    fi
-  done
-fi
-if [ "$1" = api-resources ]; then
-  printf '%s\n' events endpoints endpointslices configmaps
-  exit 0
-fi
-if [ "$1" = get ] && [ "$2" = events ]; then
-  cat '{nameless}'
-  exit 0
-fi
-if [ "$1" = get ] && [ "$2" = endpoints ]; then
-  cat '{endpoints}'
-  exit 0
-fi
-if [ "$1" = get ] && [ "$2" = endpointslices ]; then
-  cat '{slices}'
-  exit 0
-fi
-if [ "$1" = get ] && [ "$2" = configmaps ]; then
-  cat '{root_ca}'
-  exit 0
-fi
-echo "unexpected kubectl $*" >&2
-exit 1
-"#,
-            argv = argv_log.display(),
-            present = present.display(),
-            qualifying = qualifying.display(),
-            nameless = nameless.display(),
-            endpoints = endpoints.display(),
-            slices = slices.display(),
-            root_ca = root_ca.display(),
-        ),
+        HELM_OK,
+        DELETE_TIMED_OUT,
+        &serve(dir.path(), "qualifying.json", QUALIFYING_NAMESPACE_LIST),
+        STANDARD_API,
+        &gets(dir.path(), "cat", &nameless),
     );
     prepend_path(dir.path());
     let err = down(down_opts())
         .await
         .expect_err("an object without a name cannot qualify");
-    let (class, _fix) = classify(&err);
-    assert_eq!(class, ExitClass::Transient, "{err}");
-    assert_eq!(class.code(), 3);
+    assert_transient(&err);
     let shown = err.to_string();
     assert!(shown.contains("waited 300s"), "{shown}");
     assert!(!shown.contains("waited 600s"), "{shown}");
     let logged = fs::read_to_string(&argv_log).expect("read kubectl argv log");
     assert_eq!(labeled_namespace_lists(&logged), 1, "{logged}");
-    assert!(!logged.contains("finalize"), "{logged}");
-    assert!(!logged.contains("--force"), "{logged}");
+    assert_never_forced(&logged);
 
-    restored.restore_now();
+    env.restore_now();
     let dir = tempfile::tempdir().expect("tempdir");
-    let argv_log = dir.path().join("kubectl-argv.log");
-    let present = dir.path().join("present.json");
-    let qualifying = dir.path().join("qualifying.json");
-    let events = dir.path().join("events.json");
-    let endpoints = dir.path().join("endpoints.json");
-    let slices = dir.path().join("slices.json");
-    let root_ca = dir.path().join("root-ca.json");
-    let custom = dir.path().join("custom.json");
-    fs::write(&present, PRESENT_NAMESPACE).expect("write present namespace");
-    fs::write(&qualifying, QUALIFYING_NAMESPACE_LIST).expect("write qualifying list");
-    fs::write(&events, EVENT_LIST).expect("write events");
-    fs::write(&endpoints, ENDPOINTS_LIST).expect("write endpoints");
-    fs::write(&slices, ENDPOINTSLICE_LIST).expect("write slices");
-    fs::write(&root_ca, ROOT_CA_LIST).expect("write root ca");
-    fs::write(&custom, CUSTOM_EVENT_LIST).expect("write custom event");
-    test_executable::install_in(
+    let custom = [
+        &STANDARD_RESOURCES[..],
+        &[("widgets.example.com", CUSTOM_EVENT_LIST)],
+    ]
+    .concat();
+    let argv_log = install_stubs(
         dir.path(),
-        "helm",
-        "#!/bin/sh\necho 'release uninstalled'\nexit 0\n",
-    );
-    test_executable::install_in(
-        dir.path(),
-        "kubectl",
-        &format!(
-            r#"#!/bin/sh
-printf '%s\n' "$*" >> '{argv}'
-if [ "$1" = get ] && [ "$2" = namespace ] && [ "$3" = agent-ns ]; then
-  cat '{present}'
-  exit 0
-fi
-if [ "$1" = get ] && [ "$2" = jobs ]; then
-  printf '%s\n' '{{"apiVersion":"v1","kind":"List","items":[]}}'
-  exit 0
-fi
-if [ "$1" = delete ]; then
-  echo 'error: timed out waiting for the condition on namespaces/agent-ns' >&2
-  exit 1
-fi
-if [ "$1" = get ] && [ "$2" = namespace ]; then
-  for arg in "$@"; do
-    if [ "$arg" = -l ]; then
-      cat '{qualifying}'
-      exit 0
-    fi
-  done
-fi
-if [ "$1" = api-resources ]; then
-  printf '%s\n' events endpoints endpointslices configmaps widgets.example.com
-  exit 0
-fi
-if [ "$1" = get ] && [ "$2" = events ]; then
-  cat '{events}'
-  exit 0
-fi
-if [ "$1" = get ] && [ "$2" = endpoints ]; then
-  cat '{endpoints}'
-  exit 0
-fi
-if [ "$1" = get ] && [ "$2" = endpointslices ]; then
-  cat '{slices}'
-  exit 0
-fi
-if [ "$1" = get ] && [ "$2" = configmaps ]; then
-  cat '{root_ca}'
-  exit 0
-fi
-if [ "$1" = get ] && [ "$2" = widgets.example.com ]; then
-  cat '{custom}'
-  exit 0
-fi
-echo "unexpected kubectl $*" >&2
-exit 1
-"#,
-            argv = argv_log.display(),
-            present = present.display(),
-            qualifying = qualifying.display(),
-            events = events.display(),
-            endpoints = endpoints.display(),
-            slices = slices.display(),
-            root_ca = root_ca.display(),
-            custom = custom.display(),
-        ),
+        HELM_OK,
+        DELETE_TIMED_OUT,
+        &serve(dir.path(), "qualifying.json", QUALIFYING_NAMESPACE_LIST),
+        "printf '%s\\n' events endpoints endpointslices configmaps widgets.example.com\nexit 0",
+        &gets(dir.path(), "cat", &custom),
     );
     prepend_path(dir.path());
     let err = down(down_opts())
         .await
         .expect_err("a custom resource group cannot qualify");
-    let (class, _fix) = classify(&err);
-    assert_eq!(class, ExitClass::Transient, "{err}");
-    assert_eq!(class.code(), 3);
+    assert_transient(&err);
     let shown = err.to_string();
     assert!(shown.contains("waited 300s"), "{shown}");
     assert!(!shown.contains("waited 600s"), "{shown}");
@@ -1220,49 +839,21 @@ exit 1
     assert_eq!(labeled_namespace_lists(&logged), 1, "{logged}");
     assert_eq!(api_resource_calls(&logged), 1, "{logged}");
 
-    restored.restore_now();
+    env.restore_now();
     let dir = tempfile::tempdir().expect("tempdir");
-    let present = dir.path().join("present.json");
-    fs::write(&present, PRESENT_NAMESPACE).expect("write present namespace");
-    test_executable::install_in(
+    install_stubs(
         dir.path(),
-        "helm",
-        "#!/bin/sh\necho 'release uninstalled'\nexit 0\n",
-    );
-    test_executable::install_in(
-        dir.path(),
-        "kubectl",
-        &format!(
-            r#"#!/bin/sh
-if [ "$1" = get ] && [ "$2" = namespace ] && [ "$3" = agent-ns ]; then
-  cat '{present}'
-  exit 0
-fi
-if [ "$1" = get ] && [ "$2" = jobs ]; then
-  printf '%s\n' '{{"apiVersion":"v1","kind":"List","items":[]}}'
-  exit 0
-fi
-if [ "$1" = delete ]; then
-  echo 'error: timed out waiting for the condition on namespaces/agent-ns' >&2
-  exit 1
-fi
-if [ "$1" = get ] && [ "$2" = namespace ]; then
-  printf '%s\n' '{{'
-  exit 0
-fi
-echo "unexpected kubectl $*" >&2
-exit 1
-"#,
-            present = present.display(),
-        ),
+        HELM_OK,
+        DELETE_TIMED_OUT,
+        "printf '%s\\n' '{'\nexit 0",
+        ":",
+        "",
     );
     prepend_path(dir.path());
     let err = down(down_opts())
         .await
         .expect_err("a malformed namespace list is not an empty sweep");
-    let (class, _fix) = classify(&err);
-    assert_eq!(class, ExitClass::Transient, "{err}");
-    assert_eq!(class.code(), 3);
+    assert_transient(&err);
     let shown = err.to_string();
     assert!(shown.contains("waited 300s"), "{shown}");
     assert!(!shown.contains("waited 600s"), "{shown}");
@@ -1270,9 +861,7 @@ exit 1
 
 #[tokio::test]
 async fn cluster_down_extension_does_not_repeat_discovery() {
-    let _env = crate::support::ENV_LOCK.lock().await;
-    let _restored = RestoredProcessEnv::capture();
-    set_extension_timing(30, 15_000);
+    let _env = RestoredProcessEnv::locked(30, 15_000).await;
     let dir = tempfile::tempdir().expect("tempdir");
     let argv_log = install_qualifying_kubectl(dir.path(), true);
     prepend_path(dir.path());
@@ -1295,65 +884,22 @@ async fn cluster_down_extension_does_not_repeat_discovery() {
 
 #[tokio::test]
 async fn cluster_down_extension_kills_a_stalled_child() {
-    let _env = crate::support::ENV_LOCK.lock().await;
-    let _restored = RestoredProcessEnv::capture();
-    set_extension_timing(40, 800);
+    let _env = RestoredProcessEnv::locked(40, 800).await;
     let started = std::time::Instant::now();
     let dir = tempfile::tempdir().expect("tempdir");
-    let argv_log = dir.path().join("kubectl-argv.log");
-    let present = dir.path().join("present.json");
-    let qualifying = dir.path().join("qualifying.json");
     let parent_pid = dir.path().join("parent.pid");
     let child_pid = dir.path().join("child.pid");
-    fs::write(&present, PRESENT_NAMESPACE).expect("write present namespace");
-    fs::write(&qualifying, QUALIFYING_NAMESPACE_LIST).expect("write qualifying list");
-    test_executable::install_in(
+    let argv_log = install_stubs(
         dir.path(),
-        "helm",
-        "#!/bin/sh\necho 'release uninstalled'\nexit 0\n",
-    );
-    test_executable::install_in(
-        dir.path(),
-        "kubectl",
+        HELM_OK,
+        DELETE_TIMED_OUT,
+        &serve(dir.path(), "qualifying.json", QUALIFYING_NAMESPACE_LIST),
         &format!(
-            r#"#!/bin/sh
-printf '%s\n' "$*" >> '{argv}'
-if [ "$1" = get ] && [ "$2" = namespace ] && [ "$3" = agent-ns ]; then
-  cat '{present}'
-  exit 0
-fi
-if [ "$1" = get ] && [ "$2" = jobs ]; then
-  printf '%s\n' '{{"apiVersion":"v1","kind":"List","items":[]}}'
-  exit 0
-fi
-if [ "$1" = delete ]; then
-  echo 'error: timed out waiting for the condition on namespaces/agent-ns' >&2
-  exit 1
-fi
-if [ "$1" = get ] && [ "$2" = namespace ]; then
-  for arg in "$@"; do
-    if [ "$arg" = -l ]; then
-      cat '{qualifying}'
-      exit 0
-    fi
-  done
-fi
-if [ "$1" = api-resources ]; then
-  echo $$ > '{parent_pid}'
-  (sleep 8) &
-  echo $! > '{child_pid}'
-  sleep 8
-  exit 0
-fi
-echo "unexpected kubectl $*" >&2
-exit 1
-"#,
-            argv = argv_log.display(),
-            present = present.display(),
-            qualifying = qualifying.display(),
-            parent_pid = parent_pid.display(),
-            child_pid = child_pid.display(),
+            "echo $$ > '{}'\n(sleep 8) &\necho $! > '{}'\nsleep 8\nexit 0",
+            parent_pid.display(),
+            child_pid.display()
         ),
+        "",
     );
     prepend_path(dir.path());
 
@@ -1365,9 +911,7 @@ exit 1
         elapsed < std::time::Duration::from_secs(4),
         "the stalled child must be reaped inside the deadline, elapsed {elapsed:?}"
     );
-    let (class, _fix) = classify(&err);
-    assert_eq!(class, ExitClass::Transient, "{err}");
-    assert_eq!(class.code(), 3);
+    assert_transient(&err);
     let shown = err.to_string();
     assert!(shown.contains("waited 300s"), "{shown}");
     assert!(!shown.contains("waited 600s"), "{shown}");
@@ -1387,15 +931,12 @@ exit 1
     let logged = fs::read_to_string(&argv_log).expect("read kubectl argv log");
     assert!(logged.contains("--timeout=300s"), "{logged}");
     assert_eq!(labeled_namespace_lists(&logged), 1, "{logged}");
-    assert!(!logged.contains("finalize"), "{logged}");
-    assert!(!logged.contains("--force"), "{logged}");
+    assert_never_forced(&logged);
 }
 
 #[tokio::test]
 async fn cluster_down_extension_reports_removed() {
-    let _env = crate::support::ENV_LOCK.lock().await;
-    let _restored = RestoredProcessEnv::capture();
-    set_extension_timing(30, 15_000);
+    let _env = RestoredProcessEnv::locked(30, 15_000).await;
     let dir = tempfile::tempdir().expect("tempdir");
     let argv_log = install_qualifying_kubectl(dir.path(), true);
     let stderr_path = dir.path().join("stderr.txt");
@@ -1432,97 +973,20 @@ async fn cluster_down_extension_reports_removed() {
 
 #[tokio::test]
 async fn cluster_down_extension_failed_list_keeps_the_last_namespaces() {
-    let _env = crate::support::ENV_LOCK.lock().await;
-    let _restored = RestoredProcessEnv::capture();
-    set_extension_timing(40, 1_200);
+    let _env = RestoredProcessEnv::locked(40, 1_200).await;
     let started = std::time::Instant::now();
     let dir = tempfile::tempdir().expect("tempdir");
-    let argv_log = dir.path().join("kubectl-argv.log");
-    let present = dir.path().join("present.json");
-    let qualifying = dir.path().join("qualifying.json");
-    let events = dir.path().join("events.json");
-    let endpoints = dir.path().join("endpoints.json");
-    let slices = dir.path().join("slices.json");
-    let root_ca = dir.path().join("root-ca.json");
-    let count = dir.path().join("list-count");
-    fs::write(&present, PRESENT_NAMESPACE).expect("write present namespace");
-    fs::write(&qualifying, QUALIFYING_NAMESPACE_LIST).expect("write qualifying list");
-    fs::write(&events, EVENT_LIST).expect("write events");
-    fs::write(&endpoints, ENDPOINTS_LIST).expect("write endpoints");
-    fs::write(&slices, ENDPOINTSLICE_LIST).expect("write slices");
-    fs::write(&root_ca, ROOT_CA_LIST).expect("write root ca");
-    test_executable::install_in(
+    let qualifying = serve(dir.path(), "qualifying.json", QUALIFYING_NAMESPACE_LIST);
+    let argv_log = install_stubs(
         dir.path(),
-        "helm",
-        "#!/bin/sh\necho 'release uninstalled'\nexit 0\n",
-    );
-    test_executable::install_in(
-        dir.path(),
-        "kubectl",
-        &format!(
-            r#"#!/bin/sh
-printf '%s\n' "$*" >> '{argv}'
-if [ "$1" = get ] && [ "$2" = namespace ] && [ "$3" = agent-ns ]; then
-  cat '{present}'
-  exit 0
-fi
-if [ "$1" = get ] && [ "$2" = jobs ]; then
-  printf '%s\n' '{{"apiVersion":"v1","kind":"List","items":[]}}'
-  exit 0
-fi
-if [ "$1" = delete ]; then
-  echo 'error: timed out waiting for the condition on namespaces/agent-ns' >&2
-  exit 1
-fi
-if [ "$1" = get ] && [ "$2" = namespace ]; then
-  for arg in "$@"; do
-    if [ "$arg" = -l ]; then
-      n=0
-      if [ -f '{count}' ]; then
-        n=$(wc -l < '{count}' | tr -d ' ')
-      fi
-      printf '\n' >> '{count}'
-      if [ "$n" -ge 1 ]; then
-        echo 'error: the server rejected the list' >&2
-        exit 1
-      fi
-      cat '{qualifying}'
-      exit 0
-    fi
-  done
-fi
-if [ "$1" = api-resources ]; then
-  printf '%s\n' events endpoints endpointslices configmaps
-  exit 0
-fi
-if [ "$1" = get ] && [ "$2" = events ]; then
-  cat '{events}'
-  exit 0
-fi
-if [ "$1" = get ] && [ "$2" = endpoints ]; then
-  cat '{endpoints}'
-  exit 0
-fi
-if [ "$1" = get ] && [ "$2" = endpointslices ]; then
-  cat '{slices}'
-  exit 0
-fi
-if [ "$1" = get ] && [ "$2" = configmaps ]; then
-  cat '{root_ca}'
-  exit 0
-fi
-echo "unexpected kubectl $*" >&2
-exit 1
-"#,
-            argv = argv_log.display(),
-            present = present.display(),
-            qualifying = qualifying.display(),
-            count = count.display(),
-            events = events.display(),
-            endpoints = endpoints.display(),
-            slices = slices.display(),
-            root_ca = root_ca.display(),
+        HELM_OK,
+        DELETE_TIMED_OUT,
+        &counted(
+            dir.path(),
+            &format!("if [ \"$n\" -ge 1 ]; then\n  {REJECT_LIST}\nfi\n{qualifying}"),
         ),
+        STANDARD_API,
+        &gets(dir.path(), "cat", &STANDARD_RESOURCES),
     );
     prepend_path(dir.path());
 
@@ -1534,9 +998,7 @@ exit 1
         "a failed poll must stay inside the injected deadline: {:?}",
         started.elapsed()
     );
-    let (class, _fix) = classify(&err);
-    assert_eq!(class, ExitClass::Transient, "{err}");
-    assert_eq!(class.code(), 3);
+    assert_transient(&err);
     let shown = err.to_string();
     assert!(shown.contains("waited 600s"), "{shown}");
     assert!(shown.contains("agent-ns"), "{shown}");
@@ -1547,8 +1009,7 @@ exit 1
     let logged = fs::read_to_string(&argv_log).expect("read kubectl argv log");
     assert_eq!(api_resource_calls(&logged), 1, "{logged}");
     assert!(labeled_namespace_lists(&logged) > 1, "{logged}");
-    assert!(!logged.contains("finalize"), "{logged}");
-    assert!(!logged.contains("--force"), "{logged}");
+    assert_never_forced(&logged);
 }
 
 /// The leader exits while a descendant still holds the output pipe and stays
@@ -1560,54 +1021,21 @@ exit 1
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn cluster_down_extension_stops_a_pipe_holder_after_the_leader_exits() {
-    let _env = crate::support::ENV_LOCK.lock().await;
-    let _restored = RestoredProcessEnv::capture();
-    set_extension_timing(40, 3_000);
+    let _env = RestoredProcessEnv::locked(40, 3_000).await;
     let started = std::time::Instant::now();
     let dir = tempfile::tempdir().expect("tempdir");
-    let argv_log = dir.path().join("kubectl-argv.log");
-    let present = dir.path().join("present.json");
-    let qualifying = dir.path().join("qualifying.json");
     let parent_pid = dir.path().join("parent.pid");
     let child_pid = dir.path().join("child.pid");
     let parent_pgid = dir.path().join("parent.pgid");
     let child_pgid = dir.path().join("child.pgid");
     let child_ready = dir.path().join("child.ready");
-    fs::write(&present, PRESENT_NAMESPACE).expect("write present namespace");
-    fs::write(&qualifying, QUALIFYING_NAMESPACE_LIST).expect("write qualifying list");
-    test_executable::install_in(
+    let argv_log = install_stubs(
         dir.path(),
-        "helm",
-        "#!/bin/sh\necho 'release uninstalled'\nexit 0\n",
-    );
-    test_executable::install_in(
-        dir.path(),
-        "kubectl",
+        HELM_OK,
+        DELETE_TIMED_OUT,
+        &serve(dir.path(), "qualifying.json", QUALIFYING_NAMESPACE_LIST),
         &format!(
-            r#"#!/bin/sh
-printf '%s\n' "$*" >> '{argv}'
-if [ "$1" = get ] && [ "$2" = namespace ] && [ "$3" = agent-ns ]; then
-  cat '{present}'
-  exit 0
-fi
-if [ "$1" = get ] && [ "$2" = jobs ]; then
-  printf '%s\n' '{{"apiVersion":"v1","kind":"List","items":[]}}'
-  exit 0
-fi
-if [ "$1" = delete ]; then
-  echo 'error: timed out waiting for the condition on namespaces/agent-ns' >&2
-  exit 1
-fi
-if [ "$1" = get ] && [ "$2" = namespace ]; then
-  for arg in "$@"; do
-    if [ "$arg" = -l ]; then
-      cat '{qualifying}'
-      exit 0
-    fi
-  done
-fi
-if [ "$1" = api-resources ]; then
-  echo $$ > '{parent_pid}'
+            r#"echo $$ > '{parent_pid}'
   sed -n 's/.*) [^ ]* [^ ]* \([0-9][0-9]*\).*/\1/p' /proc/$$/stat > '{parent_pgid}'
   (
     trap '' HUP TERM
@@ -1619,20 +1047,14 @@ if [ "$1" = api-resources ]; then
     :
   done
   sed -n 's/.*) [^ ]* [^ ]* \([0-9][0-9]*\).*/\1/p' "/proc/$(cat '{child_pid}')/stat" > '{child_pgid}'
-  exit 0
-fi
-echo "unexpected kubectl $*" >&2
-exit 1
-"#,
-            argv = argv_log.display(),
-            present = present.display(),
-            qualifying = qualifying.display(),
+  exit 0"#,
             parent_pid = parent_pid.display(),
             child_pid = child_pid.display(),
             parent_pgid = parent_pgid.display(),
             child_pgid = child_pgid.display(),
             child_ready = child_ready.display(),
         ),
+        "",
     );
     prepend_path(dir.path());
     let parent_watch = parent_pid.clone();
@@ -1666,9 +1088,7 @@ exit 1
         elapsed < std::time::Duration::from_secs(6),
         "the pipe holder must be stopped inside the deadline, not by its own 30s sleep: {elapsed:?}"
     );
-    let (class, _fix) = classify(&err);
-    assert_eq!(class, ExitClass::Transient, "{err}");
-    assert_eq!(class.code(), 3);
+    assert_transient(&err);
     let shown = err.to_string();
     assert!(shown.contains("waited 300s"), "{shown}");
     assert!(!shown.contains("waited 600s"), "{shown}");
@@ -1702,8 +1122,7 @@ exit 1
     );
     let logged = fs::read_to_string(&argv_log).expect("read kubectl argv log");
     assert_eq!(labeled_namespace_lists(&logged), 1, "{logged}");
-    assert!(!logged.contains("finalize"), "{logged}");
-    assert!(!logged.contains("--force"), "{logged}");
+    assert_never_forced(&logged);
 }
 
 #[cfg(target_os = "linux")]
@@ -1782,108 +1201,27 @@ fn pipe_holder_stop_wait_handles_do_exit_transition_and_rejects_live_holder() {
 
 #[tokio::test]
 async fn cluster_down_extension_expiry_names_the_updated_namespace_set() {
-    let _env = crate::support::ENV_LOCK.lock().await;
-    let _restored = RestoredProcessEnv::capture();
-    set_extension_timing(40, 2_000);
+    let _env = RestoredProcessEnv::locked(40, 2_000).await;
     let started = std::time::Instant::now();
     let dir = tempfile::tempdir().expect("tempdir");
-    let argv_log = dir.path().join("kubectl-argv.log");
-    let present = dir.path().join("present.json");
-    let qualifying = dir.path().join("qualifying.json");
-    let renamed = dir.path().join("renamed.json");
-    let events = dir.path().join("events.json");
-    let endpoints = dir.path().join("endpoints.json");
-    let slices = dir.path().join("slices.json");
-    let root_ca = dir.path().join("root-ca.json");
-    let count = dir.path().join("list-count");
-    fs::write(&present, PRESENT_NAMESPACE).expect("write present namespace");
-    fs::write(&qualifying, QUALIFYING_NAMESPACE_LIST).expect("write qualifying list");
-    fs::write(
-        &renamed,
+    let qualifying = serve(dir.path(), "qualifying.json", QUALIFYING_NAMESPACE_LIST);
+    let renamed = serve(
+        dir.path(),
+        "renamed.json",
         r#"{"apiVersion":"v1","kind":"List","items":[{"apiVersion":"v1","kind":"Namespace","metadata":{"name":"renamed-ns"}}]}"#,
-    )
-    .expect("write renamed membership");
-    fs::write(&events, EVENT_LIST).expect("write events");
-    fs::write(&endpoints, ENDPOINTS_LIST).expect("write endpoints");
-    fs::write(&slices, ENDPOINTSLICE_LIST).expect("write slices");
-    fs::write(&root_ca, ROOT_CA_LIST).expect("write root ca");
-    test_executable::install_in(
-        dir.path(),
-        "helm",
-        "#!/bin/sh\necho 'release uninstalled'\nexit 0\n",
     );
-    test_executable::install_in(
+    let argv_log = install_stubs(
         dir.path(),
-        "kubectl",
-        &format!(
-            r#"#!/bin/sh
-printf '%s\n' "$*" >> '{argv}'
-if [ "$1" = get ] && [ "$2" = namespace ] && [ "$3" = agent-ns ]; then
-  cat '{present}'
-  exit 0
-fi
-if [ "$1" = get ] && [ "$2" = jobs ]; then
-  printf '%s\n' '{{"apiVersion":"v1","kind":"List","items":[]}}'
-  exit 0
-fi
-if [ "$1" = delete ]; then
-  echo 'error: timed out waiting for the condition on namespaces/agent-ns' >&2
-  exit 1
-fi
-if [ "$1" = get ] && [ "$2" = namespace ]; then
-  for arg in "$@"; do
-    if [ "$arg" = -l ]; then
-      n=0
-      if [ -f '{count}' ]; then
-        n=$(wc -l < '{count}' | tr -d ' ')
-      fi
-      printf '\n' >> '{count}'
-      if [ "$n" -ge 2 ]; then
-        echo 'error: the server rejected the list' >&2
-        exit 1
-      fi
-      if [ "$n" -eq 1 ]; then
-        cat '{renamed}'
-        exit 0
-      fi
-      cat '{qualifying}'
-      exit 0
-    fi
-  done
-fi
-if [ "$1" = api-resources ]; then
-  printf '%s\n' events endpoints endpointslices configmaps
-  exit 0
-fi
-if [ "$1" = get ] && [ "$2" = events ]; then
-  cat '{events}'
-  exit 0
-fi
-if [ "$1" = get ] && [ "$2" = endpoints ]; then
-  cat '{endpoints}'
-  exit 0
-fi
-if [ "$1" = get ] && [ "$2" = endpointslices ]; then
-  cat '{slices}'
-  exit 0
-fi
-if [ "$1" = get ] && [ "$2" = configmaps ]; then
-  cat '{root_ca}'
-  exit 0
-fi
-echo "unexpected kubectl $*" >&2
-exit 1
-"#,
-            argv = argv_log.display(),
-            present = present.display(),
-            qualifying = qualifying.display(),
-            renamed = renamed.display(),
-            count = count.display(),
-            events = events.display(),
-            endpoints = endpoints.display(),
-            slices = slices.display(),
-            root_ca = root_ca.display(),
+        HELM_OK,
+        DELETE_TIMED_OUT,
+        &counted(
+            dir.path(),
+            &format!(
+                "if [ \"$n\" -ge 2 ]; then\n  {REJECT_LIST}\nfi\nif [ \"$n\" -eq 1 ]; then\n  {renamed}\nfi\n{qualifying}"
+            ),
         ),
+        STANDARD_API,
+        &gets(dir.path(), "cat", &STANDARD_RESOURCES),
     );
     prepend_path(dir.path());
 
@@ -1895,9 +1233,7 @@ exit 1
         "expiry must stay inside the injected deadline: {:?}",
         started.elapsed()
     );
-    let (class, _fix) = classify(&err);
-    assert_eq!(class, ExitClass::Transient, "{err}");
-    assert_eq!(class.code(), 3);
+    assert_transient(&err);
     let shown = err.to_string();
     assert!(shown.contains("waited 600s"), "{shown}");
     assert!(
@@ -1914,6 +1250,5 @@ exit 1
         "the successful poll and a later failed read must both happen: {logged}"
     );
     assert_eq!(api_resource_calls(&logged), 1, "{logged}");
-    assert!(!logged.contains("finalize"), "{logged}");
-    assert!(!logged.contains("--force"), "{logged}");
+    assert_never_forced(&logged);
 }
