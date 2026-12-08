@@ -1177,13 +1177,16 @@ def _identity_headers(
     return headers
 
 
-def _proof_refused(request: web.Request, agent: str | None, code: str, status: int) -> web.Response:
+def _proof_refused(
+    request: web.Request, agent: str | None, code: str, status: int, *, route: str | None = None
+) -> web.Response:
     logger.info(
-        "caller=%s outcome=proof_refused code=%s method=%s path=%r",
+        "caller=%s outcome=proof_refused code=%s method=%s path=%r%s",
         agent or "-",
         code,
         request.method,
         request.path,
+        f" route={route!r}" if route is not None else "",
     )
     return web.json_response(proof_refusal_body(code), status=status)
 
@@ -1229,12 +1232,7 @@ async def _decide_and_forward(
     ):
         return _proof_refused(request, None, "binding_mismatch", REFUSAL_STATUS)
     if config.proof is not None and _has_ambiguous_proof_headers(request.headers):
-        logger.info(
-            "caller=- outcome=proof_refused code=malformed method=%s path=%r",
-            request.method,
-            request.path,
-        )
-        return web.json_response(proof_refusal_body("malformed"), status=REFUSAL_STATUS)
+        return _proof_refused(request, None, "malformed", REFUSAL_STATUS)
     if (
         config.peer is not None
         and not request.headers.getall(caller.HEADER, [])
@@ -1269,14 +1267,9 @@ async def _decide_and_forward(
         # route's limit and hashed before the workload exchange, so the
         # signed body_sha256 covers exactly the bytes forwarded below.
         if not _identity_encoded(request.headers):
-            logger.info(
-                "caller=%s outcome=proof_refused code=malformed method=%s path=%r route=%r",
-                decision.agent or "-",
-                request.method,
-                request.path,
-                route.path,
+            return _proof_refused(
+                request, decision.agent, "malformed", REFUSAL_STATUS, route=route.path
             )
-            return web.json_response(proof_refusal_body("malformed"), status=REFUSAL_STATUS)
         if _declared_too_large(request, route.max_body_bytes):
             return _too_large(request, decision.agent, route)
         spool = _UploadSpool(route.max_body_bytes)
@@ -1344,14 +1337,7 @@ async def _decide_and_forward(
                 require_attachment=require_attachment,
             )
         except proof.ProofExchangeError as exc:
-            logger.info(
-                "caller=%s outcome=proof_refused code=%s method=%s path=%r",
-                decision.agent or "-",
-                exc.code,
-                request.method,
-                request.path,
-            )
-            return web.json_response(proof_refusal_body(exc.code), status=exc.status)
+            return _proof_refused(request, decision.agent, exc.code, exc.status)
         if pending_grant is not None and pending_grant.tool in config.approval_tools:
             # ADR 0297: the API spends this grant at redemption; the grant
             # store is not touched, so a lost answer can be retried.
