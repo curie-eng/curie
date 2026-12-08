@@ -2658,3 +2658,31 @@ def test_live_cleanup_restores_the_original_tree_after_an_early_failure(monkeypa
     live._restore_fixture(fixture)
     assert state["head"] == restored
     live._restore_fixture(fixture)
+
+
+@pytest.mark.parametrize(
+    ("method", "fields"),
+    [
+        ("conversations.info", {"channel": "fixture-channel"}),
+        ("conversations.history", {"channel": "fixture-channel", "limit": 100}),
+        ("conversations.replies", {"channel": "fixture-channel", "ts": "1.2"}),
+        ("chat.delete", {"channel": "fixture-channel", "ts": "1.2"}),
+    ],
+)
+def test_live_actor_slack_calls_send_form_encoded_arguments(monkeypatch, method, fields):
+    """Slack reads arguments of methods such as conversations.info only from a
+    form or query string. A JSON body is answered with invalid_arguments."""
+    import proactive_ci_live_actors
+
+    def fake_post(url, *, headers, timeout, follow_redirects, trust_env, **body):
+        assert url == f"https://slack.com/api/{method}"
+        assert headers == {"Authorization": "Bearer xoxp-fixture"}
+        if "json" in body or body.get("data") != fields:
+            return httpx.Response(200, json={"ok": False, "error": "invalid_arguments"})
+        return httpx.Response(200, json={"ok": True, "method": method})
+
+    monkeypatch.setattr(proactive_ci_live_actors.httpx, "post", fake_post)
+    actors = object.__new__(proactive_ci_live_actors.LiveActors)
+    actors.tokens = {"writer": "xoxp-fixture"}
+
+    assert actors.slack("writer", method, **fields) == {"ok": True, "method": method}

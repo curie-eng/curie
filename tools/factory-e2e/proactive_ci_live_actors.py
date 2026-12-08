@@ -68,11 +68,13 @@ class LiveActors:
         self.owned_issues: set[int] = set()
 
     def slack(self, role: str, method: str, **fields: Any) -> dict[str, Any]:
+        # Form-encoded: read methods such as conversations.info ignore a JSON
+        # body and answer invalid_arguments; every method accepts a form.
         try:
             response = httpx.post(
                 f"https://slack.com/api/{method}",
                 headers={"Authorization": f"Bearer {self.tokens[role]}"},
-                json=fields,
+                data=fields,
                 timeout=20,
                 follow_redirects=False,
                 trust_env=False,
