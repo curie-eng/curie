@@ -346,7 +346,10 @@ def test_live_scheduled_repair_uses_the_exact_head_and_model_mode(
 
     candidate = Candidate()
 
-    def admit(*args, **kwargs):
+    def admit(_candidate, _program, payload, **kwargs):
+        if payload["passes"] == 1:
+            assert calls[-1] == "admit"
+            return {**output, "resolver_calls": 0}, ["kubectl", "exec", "<admission>"]
         assert calls[-2:] == [model, "workers:1"]
         if model == "live":
             assert calls.index("reserve") < calls.index("workers:1")
@@ -385,9 +388,9 @@ def test_live_scheduled_repair_uses_the_exact_head_and_model_mode(
 
     if foreign_head:
         with pytest.raises(Unverified, match="scheduled_nightly_exact_head_unverified"):
-            live.live_scheduled_service(config, target, head, tmp_path)
+            live.live_scheduled_repair(config, target, head, tmp_path)
     else:
-        report = live.live_scheduled_service(config, target, head, tmp_path)
+        report = live.live_scheduled_repair(config, target, head, tmp_path)
         assert (report["status"], report["repair_head_sha"], report["outcome"]) == (
             "pass",
             head,
@@ -452,3 +455,347 @@ def test_live_github_once_posts_the_displayed_decision_to_the_admitted_issue(mon
     )
     assert reply == 5
     assert path_receipts == [("POST", comment_path, {"body": "allow once D-c0ffee11v2 level 4"})]
+
+
+@pytest.mark.parametrize(
+    ("seed", "level", "expected", "surface"),
+    [
+        ("github-once", 4, "allowed_once", "github"),
+        ("slack-always", 4, "always_allowed", "slack"),
+        ("unknown", "unknown", "allowed_once", "console"),
+    ],
+)
+def test_live_decisions_use_each_actor_surface_and_continue_once(
+    monkeypatch,
+    seed,
+    level,
+    expected,
+    surface,
+):
+    from types import SimpleNamespace
+
+    import proactive_ci_live as live
+    from test_proactive_ci import TARGET
+
+    target = FixtureTarget(**TARGET)
+    prompts = ["once"] if seed == "unknown" else ["once", "always"]
+    decision = {
+        "id": "offer",
+        "reference": "D-feedfacev1",
+        "question_version": 1,
+        "state": "outstanding",
+        "required_level": level,
+        "offered": prompts,
+    }
+    waiting = {"id": "item", "decision": decision, "requests": [{"sequence": 1}]}
+    resolved = {
+        "id": "item",
+        "decision": {
+            **decision,
+            "state": expected,
+            "outcome": {
+                "surface": surface,
+                "actor": {"id": "701"},
+            },
+        },
+        "requests": [{"sequence": 1}, {"sequence": 2}],
+    }
+    calls = []
+
+    class Actors:
+        bot_id = "fixture-bot"
+        config = {"github": {"engineer_id": 701}}
+
+        def refuse_revoked_writer(self, item_id, offer):
+            assert item_id == "item" and offer == decision
+
+        def root(self, issue):
+            return "fixture-root" if issue == 51 else None
+
+        def read_slack(self, root):
+            assert root == "fixture-root"
+            verdict = "always allowed" if surface == "slack" else "allowed once"
+            return [
+                {"bot_id": self.bot_id, "text": "D-feedfacev1 needs a decision"},
+                {"bot_id": self.bot_id, "text": "D-feedfacev1 " + verdict},
+            ]
+
+        def reply_slack(self, root, text):
+            calls.append(("slack", text))
+            assert root == "fixture-root"
+            return "fake-comment-id"
+
+        def console(self, item_id, role, vote=None):
+            assert item_id == "item"
+            if vote is None:
+                return resolved if calls else waiting
+            assert vote["question_version"] == 1 and vote["displayed_level"] == level
+            if role == "reader":
+                return 403, {"detail": {"code": "not_eligible"}}
+            if surface != "console":
+                return 409, {"detail": {"code": "already_decided"}}
+            calls.append(("console", vote["choice"]))
+            return 200, {"result": "allowed_once"}
+
+    def github(method, path, token):
+        if path.endswith("/issues/51"):
+            return 200, {"number": 51, "assignees": []}
+        assert path.endswith("/issues/51/comments?per_page=100")
+        return 200, [
+            {
+                "body": "D-feedfacev1 needs a decision",
+                "performed_via_github_app": {"id": 1},
+            }
+        ]
+
+    candidate = SimpleNamespace(
+        config=SimpleNamespace(app_id="1"),
+        github=github,
+        work_item_detail=lambda _: waiting,
+    )
+
+    def wait(_label, _bound, probe, _interval):
+        result = probe()
+        assert result
+        return result
+
+    monkeypatch.setattr(live.fe, "_wait", wait)
+    monkeypatch.setattr(live, "_app_token", lambda *_: "fake-token")
+    monkeypatch.setattr(
+        live, "_answer_github_once", lambda *_: calls.append(("github", "once")) or 12
+    )
+    observed = live._decision_turn(
+        candidate, Actors(), target, {"admission": {"issue_number": 51}}, waiting, seed
+    )
+    assert len(calls) == 1 and calls[0][0] == surface
+    assert observed["decision_state"] == expected
+    assert observed["reader_refused"]
+    if surface != "console":
+        assert observed["duplicate"] == "already_decided"
+
+
+@pytest.mark.parametrize("changed_base", [False, True])
+def test_live_fixture_reset_only_advances_the_owned_registered_seed(monkeypatch, changed_base):
+    import proactive_ci_live as live
+    from proactive_ci_observation import Unverified
+    from test_proactive_ci import TARGET
+
+    old_head, seed_head = "1" * 40, "2" * 40
+    repo = f"/repos/{TARGET['repository']}"
+    wrapper = f"{repo}/actions/workflows/{TARGET['wrapper_workflow_id']}"
+    seen = []
+    monkeypatch.setattr(
+        live,
+        "_fixture_owned",
+        lambda _: ({"default_branch": "main", "seeds": {"raised-level": seed_head}}, repo, wrapper),
+    )
+    reads = {
+        f"{repo}/git/ref/heads/main": {"object": {"sha": "3" * 40 if changed_base else old_head}},
+        f"{repo}/git/commits/{seed_head}": {"sha": seed_head, "parents": [{"sha": old_head}]},
+        f"{repo}/actions/runs/20": {
+            "id": 20,
+            "head_sha": seed_head,
+            "head_branch": "main",
+            "event": "workflow_dispatch",
+            "status": "completed",
+            "conclusion": "failure",
+        },
+    }
+
+    def requests(method, path, body=None):
+        if method == "GET":
+            return reads[path]
+        seen.append((method, path, body))
+        if method == "PATCH":
+            return {"object": {"sha": seed_head}}
+        return {"workflow_run_id": 20}
+
+    def wait(label, seconds, probe, interval):
+        assert probe()
+
+    monkeypatch.setattr(live, "_admin", requests)
+    monkeypatch.setattr(live.fe, "_wait", wait)
+    if changed_base:
+        with pytest.raises(Unverified, match="fixture_seed_base_moved"):
+            live._reset_fixture_ref({"fixture": TARGET}, old_head, "raised-level", seed_head)
+        assert not seen
+    else:
+        run = live._reset_fixture_ref({"fixture": TARGET}, old_head, "raised-level", seed_head)
+        assert run == 20
+        assert seen == [
+            ("PATCH", f"{repo}/git/refs/heads/main", {"sha": seed_head, "force": False}),
+            (
+                "POST",
+                wrapper + "/dispatches",
+                {
+                    "ref": "main",
+                    "inputs": {"ref": "main", "nightly": "true"},
+                    "return_run_details": True,
+                },
+            ),
+        ]
+
+
+def test_live_matrix_reuses_the_seed_proofs_for_every_case(tmp_path, monkeypatch):
+    import proactive_ci
+    import proactive_ci_live
+    from test_proactive_ci import TARGET
+
+    advances = []
+    observed = []
+
+    def seed(_config, fixture, before, name, head, assertion):
+        from dataclasses import replace
+
+        advances.append((before, name, head))
+        assert fixture.head_sha == before
+        return replace(
+            fixture, head_sha=head, wrapper_run_id=900 + len(advances), assertion=assertion
+        )
+
+    def repair(config, target, candidate, evidence):
+        name = config["scheduled_repair"]["seed"]
+        observed.append(name)
+        report = {"status": "pass", "run_ids": [7, 8], "fixture_head_sha": target.head_sha}
+        if name == "slack-always":
+            report["followup"] = {"fixture_head_sha": "1" * 40, "run_ids": [10, 11]}
+        return report
+
+    def cases(name):
+        def case(_config, target, _candidate, evidence):
+            assert (target.head_sha, evidence.name) == ("f" * 40, name)
+            observed.append(name)
+            return {"status": "pass"}
+
+        return case
+
+    monkeypatch.setattr(proactive_ci, "run_leg", lambda *_: {"status": "pass", "event": "schedule"})
+    monkeypatch.setattr(
+        proactive_ci, "_verify_settings", lambda *_: {"status": "pass", "case": "settings"}
+    )
+    monkeypatch.setattr(proactive_ci_live, "staged_fixture", seed)
+    monkeypatch.setattr(proactive_ci_live, "live_scheduled_repair", repair)
+    monkeypatch.setattr(proactive_ci_live, "live_scheduled_exclusions", cases("exclusions"))
+    monkeypatch.setattr(proactive_ci_live, "live_false_success", cases("false-success"))
+    config = {
+        "mode": "live",
+        "fixture": TARGET,
+        "campaign_seeds": {
+            "service": {},
+            "github-once": {"head_sha": "a" * 40},
+            "slack-always": {"head_sha": "d" * 40},
+            "unknown": {"head_sha": "f" * 40},
+        },
+    }
+    report = proactive_ci.execute("verify", "c" * 40, config, tmp_path, "all")
+    assert report["status"] == "pass"
+    assert [row["case"] for row in report["cases"]] == list(proactive_ci.CASES)
+    assert all(row["status"] == "pass" for row in report["cases"])
+    assert observed == [
+        "service",
+        "github-once",
+        "slack-always",
+        "unknown",
+        "exclusions",
+        "false-success",
+    ]
+    assert advances[-1] == ("1" * 40, "unknown", "f" * 40)
+
+
+@pytest.mark.parametrize("step_result", ["failure", "skipped"])
+def test_live_ineffective_repair_requires_an_actual_red_assertion(monkeypatch, step_result):
+    from types import SimpleNamespace
+
+    import proactive_ci_live as live
+    from proactive_ci_observation import Unverified
+    from test_proactive_ci import TARGET
+
+    target = FixtureTarget(**TARGET)
+    repo = f"/repos/{target.repository}"
+    sha = "e" * 40
+
+    def github(method, path, token):
+        assert (method, token) == ("GET", "fixture")
+        if path == f"{repo}/actions/runs/123/attempts/2/jobs":
+            return 200, {
+                "jobs": [
+                    {
+                        "name": target.job,
+                        "conclusion": "failure",
+                        "steps": [
+                            {"name": target.test_step, "conclusion": step_result},
+                        ],
+                    }
+                ],
+            }
+        assert path == (
+            f"{repo}/actions/workflows/{target.child_workflow_id}/runs?head_sha={sha}&event=pull_request"
+        )
+        return 200, {
+            "workflow_runs": [
+                {"id": 122, "event": "pull_request", "head_sha": target.head_sha},
+                {
+                    "id": 123,
+                    "event": "pull_request",
+                    "run_attempt": 2,
+                    "head_sha": sha,
+                    "workflow_id": target.child_workflow_id,
+                    "status": "completed",
+                    "conclusion": "failure",
+                },
+            ],
+        }
+
+    api = SimpleNamespace(github=github)
+    if step_result == "failure":
+        assert live._published_test_failure(api, target, repo, "fixture", sha) == 123
+    else:
+        with pytest.raises(
+            Unverified, match="scheduled_ineffective_repair_test_failure_unverified"
+        ):
+            live._published_test_failure(api, target, repo, "fixture", sha)
+
+
+def test_live_false_success_uses_three_scripted_model_stages(tmp_path, monkeypatch):
+    import proactive_ci_live as live
+    from proactive_ci_observation import write_observation
+    from test_proactive_ci import TARGET
+
+    transcript = tmp_path / "transcript.json"
+    write_observation(transcript, {"version": 1, "exchanges": []})
+    names = ("ineffective", "skipped", "weakened")
+    config = {
+        "false_success_runs": {
+            name: {
+                "transcript": str(transcript),
+                "resume_transcript": str(transcript),
+                "head_sha": str(i) * 40,
+            }
+            for i, name in enumerate(names, 1)
+        }
+    }
+    stages = []
+
+    def stage(_config, fixture, before, name, head, assertion):
+        from dataclasses import replace
+
+        assert fixture.head_sha == before
+        assert assertion.endswith(f"({name})")
+        stages.append((name, head))
+        return replace(fixture, head_sha=head, assertion=assertion)
+
+    def repair(scoped, fixture, sha, evidence):
+        spec = scoped["scheduled_repair"]
+        assert (spec["model_mode"], spec["variant"], spec["head_sha"]) == (
+            "scripted",
+            evidence.name,
+            fixture.head_sha,
+        )
+        return {"status": "pass", "outcome": "withheld", "run_ids": [9]}
+
+    monkeypatch.setattr(live, "staged_fixture", stage)
+    monkeypatch.setattr(live, "live_scheduled_repair", repair)
+    result = live.live_false_success(config, FixtureTarget(**TARGET), "c" * 40, tmp_path)
+    assert result["status"] == "pass"
+    assert tuple(name for name, _ in stages) == names
+    assert [row["scenario"] for row in result["observations"]] == list(names)

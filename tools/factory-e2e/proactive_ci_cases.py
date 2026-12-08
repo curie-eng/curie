@@ -111,7 +111,9 @@ def _scripted_witnesses(
             if (module, name) in observed:
                 outcome = "fail"
             observed[module, name] = outcome
-        if result.returncode not in (0, 1):
+        if result.returncode not in (0, 1) or (
+            result.returncode == 1 and all(observed.get(probe) == "pass" for probe in probes)
+        ):
             raise Unverified("scripted_witness_process_failed")
     return command, observed
 

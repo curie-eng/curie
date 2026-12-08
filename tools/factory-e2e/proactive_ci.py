@@ -7,6 +7,7 @@ import asyncio
 import json
 import subprocess
 import sys
+from dataclasses import asdict, replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -214,7 +215,17 @@ def verify(
     live_service = (
         mode == "live"
         and "scheduled_repair" in config
-        and case in ("all", "nightly", "repair", "github-once")
+        and case
+        in (
+            "all",
+            "nightly",
+            "repair",
+            "github-once",
+            "slack-always",
+            "unknown",
+            "duplicate",
+            "permissions",
+        )
     )
     if live_service:
         ran = ("schedule-read",)
@@ -230,14 +241,23 @@ def verify(
     }
     live_repair: dict[str, Any] | None = None
     if live_service and legs["leg_1_schedule_read"].get("status") == "pass":
-        from proactive_ci_live import SERVICE_INSTALL, live_scheduled_service
+        from proactive_ci_live import SERVICE_INSTALL, live_scheduled_repair
 
         try:
             seed = config["scheduled_repair"].get("seed", "service")
-            if case != "all" and (case == "github-once") != (seed == "github-once"):
+            expected_seed = {
+                "nightly": "service",
+                "repair": "service",
+                "github-once": "github-once",
+                "slack-always": "slack-always",
+                "duplicate": "github-once",
+                "permissions": "github-once",
+                "unknown": "unknown",
+            }
+            if case != "all" and expected_seed[case] != seed:
                 raise Unverified("scheduled_repair_seed_mismatch")
             fixture = FixtureTarget(**config["fixture"])
-            live_repair = live_scheduled_service(
+            live_repair = live_scheduled_repair(
                 config, fixture, candidate, evidence / SERVICE_INSTALL
             )
         except Unverified as error:
@@ -259,7 +279,10 @@ def verify(
     judges: dict[str, dict[str, Any]] = {}
     if live_repair is not None:
         seed = config["scheduled_repair"].get("seed", "service")
-        live_rows = ("nightly", "repair") if seed == "service" else (seed,)
+        live_rows = {
+            "service": ("nightly", "repair"),
+            "github-once": ("github-once", "duplicate", "permissions"),
+        }.get(seed, (seed,))
         if case != "all" and case not in live_rows:
             judges[case] = {"status": "fail", "reason": "scheduled_repair_seed_mismatch"}
         else:
@@ -328,6 +351,146 @@ def verify(
     }
 
 
+def verify_live_campaign(
+    candidate: str,
+    config: dict[str, Any],
+    evidence: Path,
+    *,
+    only_scope: bool = False,
+) -> dict[str, Any]:
+    from proactive_ci_fixture import SEEDS
+    from proactive_ci_live import (
+        live_false_success,
+        live_scheduled_exclusions,
+        live_scheduled_repair,
+        staged_fixture,
+    )
+
+    schedule = run_leg("schedule-read", "live", candidate, config, evidence)
+    if schedule["status"] != "pass":
+        return {
+            "status": "fail",
+            "reason": "genuine_schedule_read_unverified",
+            "schedule": schedule,
+        }
+    fixture = FixtureTarget(**config["fixture"])
+    plans = config["campaign_seeds"]
+    seeds = ("service", "github-once", "slack-always", "unknown")
+    order = seeds[:-1] if only_scope else seeds
+    if not isinstance(plans, dict) or set(plans) != set(seeds):
+        raise Unverified("scheduled_campaign_seed_set_invalid")
+    rows: dict[str, dict[str, Any]] = {}
+    if not only_scope:
+        settings = _verify_settings("live", config, candidate, evidence)
+        rows["settings"] = settings
+        if settings["status"] != "pass":
+            return {"status": "fail", "cases": [settings], "schedule": schedule}
+
+    seed_rows = {
+        "service": ("nightly", "repair"),
+        "github-once": ("github-once", "duplicate", "permissions"),
+        "slack-always": ("slack-always",),
+        "unknown": ("unknown",),
+    }
+    driver_runs: dict[str, Any] = {}
+    for seed in order:
+        plan = plans[seed]
+        try:
+            if seed != "service":
+                fixture = staged_fixture(
+                    config,
+                    fixture,
+                    fixture.head_sha,
+                    seed,
+                    plan["head_sha"],
+                    SEEDS[seed].assertion,
+                )
+            row = live_scheduled_repair(
+                {
+                    **config,
+                    "fixture": asdict(fixture),
+                    "scheduled_repair": {**plan, "seed": seed},
+                },
+                fixture,
+                candidate,
+                evidence / seed,
+            )
+        except Unverified as error:
+            row = {"status": "fail", "reason": str(error)}
+        except (KeyError, OSError, TypeError, ValueError, subprocess.SubprocessError):
+            row = {"status": "fail", "reason": "scheduled_seed_environment_unavailable"}
+        driver_runs[seed] = row
+        for name in seed_rows[seed]:
+            rows[name] = {**_step(name, candidate, "scheduled fixture", []), **row}
+            if row["status"] == "pass":
+                rows[name].pop("reason", None)
+        if row["status"] != "pass":
+            break
+        if seed == "slack-always":
+            follow = row["followup"]
+            fixture = replace(
+                fixture,
+                head_sha=follow["fixture_head_sha"],
+                wrapper_run_id=follow["run_ids"][0],
+                assertion=SEEDS["raised-level"].assertion,
+            )
+    if all(driver_runs.get(seed, {}).get("status") == "pass" for seed in order):
+        rows["scope"] = {
+            **_step("scope", candidate, "scheduled fixture", []),
+            "status": "pass",
+            "actor_role": "factory_and_eligible_engineers",
+            "fixture_head_sha": driver_runs["github-once"]["fixture_head_sha"],
+            "run_ids": [
+                run
+                for seed in ("service", "github-once", "slack-always")
+                for run in driver_runs[seed]["run_ids"]
+            ],
+            "outcome": "published_under_policy_or_eligible_resolution",
+        }
+        rows["scope"].pop("reason")
+    if only_scope:
+        outcome = rows.get(
+            "scope",
+            {
+                **_step("scope", candidate, "scheduled fixture", []),
+                "status": "fail",
+                "reason": "scheduled_scope_stage_failed",
+            },
+        )
+        return {"status": outcome["status"], "cases": [outcome], "schedule": schedule}
+    if "scope" in rows:
+        for name, judge in (
+            ("exclusions", live_scheduled_exclusions),
+            ("false-success", live_false_success),
+        ):
+            directory = evidence / name
+            directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+            try:
+                product = judge(config, fixture, candidate, directory)
+            except Unverified as error:
+                product = {"status": "fail", "reason": str(error)}
+            rows[name] = {**_step(name, candidate, "scheduled fixture", []), **product}
+            if product["status"] == "pass":
+                rows[name].pop("reason", None)
+
+    missing = set(CASES) - rows.keys()
+    if missing:
+        rows.update(
+            {
+                name: {
+                    **_step(name, candidate, "scheduled fixture", []),
+                    "reason": "scheduled_campaign_prior_stage_failed",
+                }
+                for name in missing
+            }
+        )
+    return {
+        "status": "pass" if all(row["status"] == "pass" for row in rows.values()) else "fail",
+        "schedule": schedule,
+        "cases": [rows[name] for name in CASES],
+    }
+
+
 def execute(
     phase: str,
     candidate: str,
@@ -339,6 +502,41 @@ def execute(
     if mode not in ("scripted", "live"):
         raise Unverified("invalid_fixture_mode")
     if phase == "verify":
+        if mode == "live" and case in ("all", "scope") and "campaign_seeds" in config:
+            return verify_live_campaign(candidate, config, evidence, only_scope=case == "scope")
+        if mode == "live" and case == "false-success" and "false_success_runs" in config:
+            from proactive_ci_live import live_false_success
+
+            try:
+                observed = live_false_success(
+                    config, FixtureTarget(**config["fixture"]), candidate, evidence
+                )
+            except Unverified as error:
+                observed = {"status": "fail", "reason": str(error)}
+            row = _step(case, candidate, "scheduled fixture", [])
+            row.pop("reason")
+            row.update(observed)
+            return {"status": row["status"], "cases": [row]}
+        if mode == "live" and case == "exclusions" and "exclusion_runs" in config:
+            from proactive_ci_live import live_scheduled_exclusions
+
+            schedule = run_leg("schedule-read", mode, candidate, config, evidence)
+            row = _step(case, candidate, "schedule read", [])
+            if schedule["status"] != "pass":
+                row.update(status="fail", reason="genuine_schedule_read_unverified")
+            else:
+                try:
+                    result = live_scheduled_exclusions(
+                        config,
+                        FixtureTarget(**config["fixture"]),
+                        candidate,
+                        evidence,
+                    )
+                except Unverified as error:
+                    result = {"status": "fail", "reason": str(error)}
+                row.pop("reason")
+                row.update(result)
+            return {"status": row["status"], "cases": [row], "leg_1_schedule_read": schedule}
         if case == REHEARSAL:
             if mode != "live":
                 raise Unverified("relay_rehearsal_requires_live_mode")

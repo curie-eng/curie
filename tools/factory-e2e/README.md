@@ -2026,13 +2026,41 @@ approval and proves relay usage within the slot.
 Scheduled execution for `nightly` and `repair` uses the service seed. Set
 `scheduled_repair.model_mode` to `live` and supply `slot`, `token_limit`,
 `route`, and `authorization_ref`. This authorization pins the candidate,
-repository, namespace, failing fixture head, wrapper run, and model budget.
+repository, namespace, failing fixture head, wrapper workflow, assertion, and
+model budget.
 Set it to `scripted` with a `transcript` for the same worker and fixture path
 using the harness replay server. This mode reserves zero sessions. For
 `github-once`, set `scheduled_repair.seed` to `github-once` and supply a
 second slot and authorization under `resume`, or a `resume_transcript` in
 scripted-model mode. The repair report includes the exact-head dispatch
 identifier read from the factory App verdict and checked against Actions.
+
+The live `all` and `scope` cases use `campaign_seeds`, keyed by `service`,
+`github-once`, `slack-always`, and `unknown`. Each entry supplies the
+`scheduled_repair` configuration above. The initial `fixture` is the service
+seed. Later entries name their staged commit as `head_sha`. `slack-always`
+also supplies a `followup` entry for the raised-level seed. That turn uses the
+same install, workflow and policy after the Slack decision.
+
+The private cleanup manifest registers the candidate fixture commits in
+`seeds`, keyed by seed or negative control. Each such commit must directly
+descend from the preceding fixture head. The harness advances the owned
+fixture ref without a force update and reads back the dispatched wrapper on
+the new head. Register a final `restore` commit with the original fixture
+tree for cleanup. The `exclusion_runs` map names one actual wrapper per reason
+(`wrong_branch`, `failed_before_tests`, `already_fixed`, and `cron_not_selected`).
+The `false_success_runs` map names the staged commit and replay transcript for
+each of `ineffective`, `skipped`, and `weakened`. Build these service seeds
+with the matching `--assertion-suffix` so each has its own scheduled work item.
+Skipped and weakened controls also need a `resume_transcript`.
+
+Decision cases use the dedicated `slack` channel and workspace
+(`channel`, `team_id`), the authenticated engineer's `writer_user_id`,
+and private `app_token_ref`, `bot_token_ref`, and `writer_token_ref`.
+The writer token is a user session with history, thread and message access in
+that channel. `github.reader_id` identifies the distinct account whose
+read-only decision is refused. The harness provisions fixture OIDC sessions
+and verifies the console and Slack actions against the same GitHub account.
 Supply the fixture `issue_number`, `slot`, `token_limit`, a private
 `authorization_ref`, and the relay `route`. The route uses `base_url`,
 `allowed_models`, `upstream_header_refs`, `max_tokens`, and

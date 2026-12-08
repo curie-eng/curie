@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import re
 import shutil
 from dataclasses import dataclass
 from pathlib import Path
@@ -96,9 +97,17 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--seed", choices=tuple(SEEDS), required=True)
     parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--assertion-suffix", default="")
     args = parser.parse_args()
+    if args.assertion_suffix and (
+        args.seed != "service" or not re.fullmatch(r"[a-z][a-z0-9-]{0,39}", args.assertion_suffix)
+    ):
+        parser.error("the assertion suffix must be a short label on a service seed")
     shutil.copytree(TEMPLATE, args.output)
     seed_tree(args.output, args.seed)
+    if args.assertion_suffix:
+        path, title = SEEDS["service"].assertion.split(" > ", 1)
+        _replace(args.output, path, title, f"{title} ({args.assertion_suffix})")
     workflows = args.output / ".github/workflows"
     workflows.mkdir(parents=True)
     for name in ("nightly.yml", "ui.yml"):
