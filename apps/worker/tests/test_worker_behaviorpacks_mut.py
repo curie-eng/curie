@@ -127,6 +127,14 @@ def test_matches_bare_allows_only_filler_after_phrase() -> None:
     assert _matches_bare(("hi",), "hi cow") is False
 
 
+@pytest.mark.parametrize(
+    "filler",
+    sorted({"there", "team", "all", "everyone", "folks", "yall", "guys", "peeps", "bot"}),
+)
+def test_matches_bare_recognizes_each_filler_token(filler: str) -> None:
+    assert _matches_bare(("hi",), f"hi {filler}") is True
+
+
 # -- match_greeting / match_help gates ----------------------------------------
 
 
@@ -177,6 +185,15 @@ def test_coerce_int_normalizes_to_canonical_decimal() -> None:
     assert coerce_setting(Setting(key="n", kind="int"), "1") == "1"
 
 
+@pytest.mark.parametrize("raw", ["x", "1.5", "", "  "])
+def test_coerce_int_rejects_non_numbers_with_exact_message(raw: str) -> None:
+    with pytest.raises(SettingError) as excinfo:
+        coerce_setting(Setting(key="n", kind="int"), raw)
+    assert str(excinfo.value) == "must be a whole number"
+    # ``raise ... from None``: the underlying ValueError is suppressed.
+    assert excinfo.value.__suppress_context__ is True
+
+
 @pytest.mark.parametrize("raw", ["1", "true", "yes", "on", "TRUE", "Yes", "ON"])
 def test_coerce_bool_truthy_tokens_normalize_to_true(raw: str) -> None:
     assert coerce_setting(Setting(key="b", kind="bool"), raw) == "true"
@@ -189,6 +206,13 @@ def test_coerce_bool_falsy_tokens_normalize_to_false(raw: str) -> None:
 
 def test_coerce_bool_strips_surrounding_whitespace() -> None:
     assert coerce_setting(Setting(key="b", kind="bool"), " no ") == "false"
+
+
+@pytest.mark.parametrize("raw", ["maybe", "2", "", "y"])
+def test_coerce_bool_rejects_other_tokens_with_exact_message(raw: str) -> None:
+    with pytest.raises(SettingError) as excinfo:
+        coerce_setting(Setting(key="b", kind="bool"), raw)
+    assert str(excinfo.value) == "use on or off"
 
 
 def test_coerce_choice_membership_and_message() -> None:
@@ -445,3 +469,12 @@ def test_models_are_frozen() -> None:
     for model in (BehaviorPacks(), LoadPack(), Setting(key="k"), NavPack()):
         with pytest.raises(ValidationError):
             model.__setattr__("enabled", True)
+
+
+# -- _FILLER wiring through the public matchers -------------------------------
+
+
+def test_bare_greeting_with_every_filler_via_public_matcher() -> None:
+    pack = GreetingPack(enabled=True, phrases=("hey",), reply="yo")
+    for filler in ("there", "team", "all", "everyone", "folks", "yall", "guys", "peeps", "bot"):
+        assert match_greeting(_packs(greeting=pack), f"hey {filler}") == "yo"

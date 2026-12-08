@@ -163,6 +163,16 @@ def test_a_payload_that_is_not_utf8_is_a_sealed_error_not_a_raw_decode_error() -
         open_sealed(blob, [priv])
 
 
+def test_non_ascii_plaintext_round_trips_as_utf8() -> None:
+    """Decoding as anything but utf-8 mangles a non-ASCII credential."""
+
+    priv, pub = keypair()
+    value = "café-ñ-你好"
+    blob = seal_to_public(pub, value)
+
+    assert open_sealed(blob, [priv]) == value
+
+
 # -- error text ------------------------------------------------------------------
 
 

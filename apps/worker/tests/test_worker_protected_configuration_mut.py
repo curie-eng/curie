@@ -745,6 +745,23 @@ def test_deep_nesting_is_an_invalid_config_not_a_recursion_error():
         product.parse_execution_config(raw, manifest=_Manifest({}))
 
 
+def test_canonical_bytes_are_sorted_compact_ascii_and_digest_matches():
+    profile = _with(("launch", "substrate", "launch_identity"), "launch/é")
+    parsed = _parse(profile)
+    expected = _canonical(profile)
+    assert parsed.canonical_bytes == expected
+    assert parsed.canonical_bytes.startswith(b'{"agent_id":')
+    assert b" " not in parsed.canonical_bytes
+    assert b'","' in parsed.canonical_bytes
+    assert b"\\u00e9" in parsed.canonical_bytes
+    assert all(byte < 0x80 for byte in parsed.canonical_bytes)
+    assert parsed.canonical_bytes.decode("ascii") == json.dumps(
+        profile, sort_keys=True, separators=(",", ":"), ensure_ascii=True, allow_nan=False
+    )
+    assert parsed.digest == hashlib.sha256(expected).hexdigest()
+    assert parsed.as_dict() == profile
+
+
 def test_config_object_copies_out_and_hides_content():
     payload = b'{"a":1}'
     config = product.ProtectedExecutionConfig(payload)

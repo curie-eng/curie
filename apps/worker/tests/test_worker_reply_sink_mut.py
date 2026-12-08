@@ -21,6 +21,7 @@ plugin.
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 from typing import Any
 
@@ -702,6 +703,23 @@ def _config(**overrides: object) -> WorkerConfig:
     return WorkerConfig(**base)  # type: ignore[arg-type]
 
 
+def _identities() -> str:
+    return json.dumps(
+        [
+            {
+                "name": "default",
+                "app_token_env": "SLACK_APP_TOKEN",
+                "bot_token_env": "SLACK_BOT_TOKEN",
+            },
+            {
+                "name": "support",
+                "app_token_env": "CURIE_SLACK_APP_TOKEN__1",
+                "bot_token_env": "CURIE_SLACK_BOT_TOKEN__1",
+            },
+        ]
+    )
+
+
 def test_build_without_a_gateway_uses_the_unconfigured_slack_refusal() -> None:
     sink = build_reply_sink(_config())
 
@@ -730,6 +748,23 @@ def test_build_with_a_gateway_uses_it_with_the_default_identity() -> None:
     assert gateway._endpoint == "http://127.0.0.1:9/gw"
     assert gateway._token == "gateway-token"
     assert gateway._identities == ("default",)
+
+
+def test_build_passes_the_declared_slack_identity_names() -> None:
+    sink = build_reply_sink(
+        _config(
+            channel_gateway_url="http://127.0.0.1:9/gw",
+            channel_gateway_token="gateway-token",
+            channel_gateway_allow_insecure=True,
+            slack_identities=_identities(),
+        )
+    )
+
+    async def go() -> None:
+        await sink.aclose()
+
+    asyncio.run(go())
+    assert sink._adapters[SLACK_KIND]._identities == ("default", "support")
 
 
 def test_build_wires_trackers_default_credentials_and_cluster_relay() -> None:

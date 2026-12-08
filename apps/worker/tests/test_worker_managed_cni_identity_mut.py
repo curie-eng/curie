@@ -1378,6 +1378,13 @@ def test_observe_identity_reports_a_value_from_environment() -> None:
     assert values["FELIX_MODE"] == {"value_from": source}
 
 
+def test_observe_identity_sorts_the_mode_entries() -> None:
+    document = integration_observe(integration_state()).document
+    assert document["enforcement_mode"] == sorted(
+        document["enforcement_mode"], key=sha256_canonical
+    )
+
+
 def test_observe_identity_refuses_a_duplicate_eligible_node_name() -> None:
     state = integration_state()
     state["nodes"].append(base_node("n1", uid="uid-other"))
@@ -1425,6 +1432,14 @@ def test_sorted_refuses_duplicate_items_and_orders_by_digest() -> None:
     assert mci._sorted([first, second]) == sorted([first, second], key=sha256_canonical)
     refuses(mci._sorted, [{"a": 1}, {"a": 1}])
     assert mci._sorted([]) == []
+
+
+def identity_doc(nodes: list[dict[str, Any]], **changes: Any) -> dict[str, Any]:
+    return full_document(eligible_nodes=nodes, **changes)
+
+
+def node_identity(name: str, uid: str) -> dict[str, Any]:
+    return {"node_name": name, "node_uid": uid}
 
 
 # ---------------------------------------------------------------------------

@@ -28,6 +28,35 @@ def test_module_constants_and_default_budget_are_exact() -> None:
     assert default == 120.0
 
 
+@pytest.mark.parametrize("status", [200, 201, 204, 400, 404, 409, 429, 499, 501, 505])
+def test_non_retryable_status_returns_the_original_response_once(status, monkeypatch) -> None:
+    from curie_worker import api_retry
+    from curie_worker.api_retry import post_with_retry
+
+    async def go() -> None:
+        sleeps: list[float] = []
+        attempts: list[httpx.Request] = []
+        original = httpx.Response(status, json={"marker": status})
+
+        async def sleep(delay: float) -> None:
+            sleeps.append(delay)
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            attempts.append(request)
+            return original
+
+        monkeypatch.setattr(api_retry, "_clock", lambda: 0.0)
+        monkeypatch.setattr(api_retry, "_sleep", sleep)
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            response = await post_with_retry(client, "http://api.example/write", json={})
+        assert response is original
+        assert response.status_code == status
+        assert len(attempts) == 1
+        assert sleeps == []
+
+    asyncio.run(go())
+
+
 @pytest.mark.parametrize("budget", [0, -5.0])
 def test_exhausted_or_negative_budget_allows_exactly_one_attempt(budget, monkeypatch) -> None:
     from curie_worker import api_retry
@@ -171,6 +200,25 @@ def test_exhausted_budget_raises_the_original_transport_error(monkeypatch) -> No
         assert raised
         assert excinfo.value is raised[-1]
         assert len(raised) == 1
+
+    asyncio.run(go())
+
+
+def test_timeout_error_becomes_timeout_exception_with_exact_message(monkeypatch) -> None:
+    from curie_worker import api_retry
+    from curie_worker.api_retry import post_with_retry
+
+    async def go() -> None:
+        def handler(_request: httpx.Request) -> httpx.Response:
+            raise TimeoutError("phase timeout")
+
+        monkeypatch.setattr(api_retry, "_clock", lambda: 0.0)
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            with pytest.raises(httpx.TimeoutException) as excinfo:
+                await post_with_retry(client, "http://api.example/write", json={}, budget_s=0)
+        assert type(excinfo.value) is httpx.TimeoutException
+        assert str(excinfo.value) == "API write attempt exhausted its budget"
+        assert isinstance(excinfo.value, httpx.TransportError)
 
     asyncio.run(go())
 
