@@ -802,9 +802,9 @@ print(json.dumps(graph))
         // The 0203 merge revision joins both chains.
         // Factory autonomy policy (ADR 0299) requires 0204.
         // Scheduled CI intake (ADR 0299) requires 0205.
-        // Factory work-item decisions (ADR 0299) require 0206, the floor.
-        assert_eq!(candidate.schema_min, "0206");
-        assert_eq!(candidate.schema_head, "0206");
+        // Publication scope verdicts (ADR 0299) require 0207, the floor.
+        assert_eq!(candidate.schema_min, "0207");
+        assert_eq!(candidate.schema_head, "0207");
         assert_eq!(
             candidate.schema_head.as_str(),
             catalog().revisions.last().unwrap()
@@ -893,7 +893,8 @@ print(json.dumps(graph))
         assert!(!live_in_window("0203", &current));
         assert!(!live_in_window("0204", &current));
         assert!(!live_in_window("0205", &current));
-        assert!(live_in_window("0206", &current));
+        assert!(!live_in_window("0206", &current));
+        assert!(live_in_window("0207", &current));
         assert!(!live_in_window("0075", &current));
         assert!(!live_in_window("0076", &current));
         let retained = window_for("0.12.0").expect("published foundation remains catalogued");

@@ -801,11 +801,7 @@ def _covers(
 ) -> bool:
     if row.state != ALLOWED_ONCE or row.base_sha != base_sha:
         return False
-    if row.required_level is None:
-        # Approved at an unknown level: only the exact bytes the approver read are covered.
-        if digest != row.patch_sha256:
-            return False
-    elif row.paths_known:
+    if row.paths_known:
         if paths is None or not set(paths) <= set(row.approved_paths):
             return False
     elif digest != row.patch_sha256:
@@ -855,8 +851,8 @@ async def authorized_by_decision(
     """Whether an "allow once" of this work item authorizes ``patch`` at ``base_sha``.
 
     The cover rule: same base commit, every changed path among the approved
-    ones (identical patch bytes when the approved patch could not be parsed
-    or was approved at an unknown level; an unparseable new patch is
+    ones (identical patch bytes when the approved patch could not be parsed;
+    an unparseable new patch is
     otherwise never covered), and the same category with a required level
     known and no higher than the approved one, or both unknown.
     ``classification`` is required: paths alone never authorize, since the

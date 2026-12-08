@@ -168,6 +168,10 @@ _CAUSE_TEXT = {
     "ci_fix_unpublished": (
         "a CI fix round ended without pushing a fix. The pull request stays open."
     ),
+    "scope_widened_after_decision": (
+        "the cumulative CI repair scope exceeded what was authorized. "
+        "No new revision was published, and the pull request stays open."
+    ),
 }
 
 

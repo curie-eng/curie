@@ -328,7 +328,9 @@ def test_discovery_reaches_the_known_request_bodies(
     modules -- an unknown module means a real request body the gate below never
     sees, so it fails here rather than shrinking the sweep in silence."""
 
-    assert _collect_request_models(), "no request-body models discovered"
+    assert any(
+        model.__name__ == "ValidatedPublicationChange" for model in _collect_request_models()
+    ), "validated publication changes must be reachable through the request body"
     assert override_pairs
     _, unknown_modules = _walk_request_bodies()
     assert not unknown_modules, (

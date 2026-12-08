@@ -13,7 +13,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from curie_api.schemas.channels import BUILTIN_CLUSTER_MESSAGE_ADAPTER
 from curie_api.schemas.publications import PublicationCreate
 
-from .. import factory_decisions
+from .. import factory_decisions, factory_publication_scope
 from ..config import get_settings
 from ..factory_conflict_authority import (
     ConflictAuthorityMismatch,
@@ -434,6 +434,7 @@ async def create_publication(
     metadata_check: Callable[[], Awaitable[None]],
     traceparent: str | None = None,
     identity_runtime: HttpInvocationRuntime | None = None,
+    record_scope: Callable[[uuid.UUID, str], Awaitable[None]] | None = None,
 ) -> tuple[Publication, bool]:
     """Atomically create the durable approval and its private publication.
 
@@ -501,6 +502,8 @@ async def create_publication(
             "publication approvals are not supported for an HTTP-selected scope",
         )
 
+    if record_scope is not None:
+        await record_scope(deployment.agent_id, workspace_conversation_id)
     owned_request = await _refuse_fenced_work_item(
         session,
         agent_id=deployment.agent_id,
@@ -513,6 +516,14 @@ async def create_publication(
             "publication.decision_outstanding",
             "A factory decision fences this request, so only its continuation may publish.",
         )
+    await factory_publication_scope.require_scope_verdict(
+        session,
+        request=owned_request,
+        agent_id=deployment.agent_id,
+        conversations=fence_key_forms(workspace_conversation_id),
+        base_sha=data.base_sha,
+        patch=patch,
+    )
     lineage = await select_thread_publication_lineage(
         session,
         agent_id=deployment.agent_id,

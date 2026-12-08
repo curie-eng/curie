@@ -8155,6 +8155,8 @@ export interface components {
             /** Token */
             token: string;
         };
+        /** @enum {string} */
+        ChangeStatus: "added" | "modified" | "deleted" | "renamed_from" | "renamed_to" | "copied_from" | "copied_to" | "mode_changed";
         /** ChannelAddress */
         ChannelAddress: {
             /** Address */
@@ -12240,6 +12242,8 @@ export interface components {
             summary: string;
             /** Title */
             title?: string | null;
+            /** Validated Changes */
+            validated_changes?: components["schemas"]["ValidatedPublicationChange"][] | null;
             /** Work Item Request Id */
             work_item_request_id?: string | null;
             /** Work Item Runtime Epoch */
@@ -14952,6 +14956,12 @@ export interface components {
             primary_model?: string | null;
             /** Turn Id */
             turn_id: string;
+        };
+        /** ValidatedPublicationChange */
+        ValidatedPublicationChange: {
+            /** Path */
+            path: string;
+            status: components["schemas"]["ChangeStatus"];
         };
         /** ValidationError */
         ValidationError: {

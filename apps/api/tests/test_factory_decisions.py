@@ -698,17 +698,14 @@ def test_an_unparseable_patch_is_covered_only_by_identical_bytes(
     assert isinstance(asked, fd.DecisionPending) and asked.view.id != view.id
 
 
-def test_an_unknown_level_approval_covers_only_its_own_patch(
+def test_an_unknown_level_approval_covers_parseable_scope(
     factory_db: None, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Allow once at an unknown level reviewed bytes, not a scope: another
-    parseable patch to the same file, though its paths and classification
-    match, asks again, and the identical bytes stay covered."""
-
     case = _case()
     first = _diff("services/api/handler.py")
-    second = first.replace(b"+new\n", b"+other\n")
-    assert first != second and fd._paths(first) == fd._paths(second)
+    snapshot = first.replace(b"1111111..2222222", b"1" * 40 + b".." + b"2" * 40)
+    wider = _diff("services/api/handler.py", "services/web/app.py")
+    assert first != snapshot
     view = _pending(case, UNKNOWN, patch=first)
     assert _row(view)["paths_known"] is True
     applied = _apply(case, _decision(view, "once", level="unknown"))
@@ -720,15 +717,15 @@ def test_an_unknown_level_approval_covers_only_its_own_patch(
                 await fd.authorized_by_decision(
                     session, case.job.work_item_id, BASE, patch, classification=scope
                 )
-                for patch in (first, second)
+                for patch in (first, snapshot, wider)
                 for scope in (UNKNOWN, SHARED)
             ]
 
     # A known classification never borrows an unknown-level approval.
-    assert case.call(go) == [True, False, False, False]
+    assert case.call(go) == [True, False, True, False, False, False]
     continuation = fd.continuation_request_id(view.id)
-    assert isinstance(_propose(case, UNKNOWN, first, request_id=continuation), fd.Proceed)
-    asked = _propose(case, UNKNOWN, second, request_id=continuation)
+    assert isinstance(_propose(case, UNKNOWN, snapshot, request_id=continuation), fd.Proceed)
+    asked = _propose(case, UNKNOWN, wider, request_id=continuation)
     assert isinstance(asked, fd.DecisionPending) and asked.view.id != view.id
 
 

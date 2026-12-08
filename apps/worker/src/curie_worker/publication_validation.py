@@ -15,6 +15,7 @@ from pathlib import Path, PurePosixPath
 from typing import cast
 
 import yaml
+from curie_internal.factory_scope import ChangedPath, ChangeStatus
 from packaging.requirements import Requirement
 from packaging.utils import canonicalize_name
 
@@ -518,8 +519,8 @@ def validate_snapshot_against_base(
     protected_paths: tuple[str, ...],
     allow_dependency_additions: bool,
     conflict_workspace: ConflictWorkspace | None = None,
-) -> None:
-    """Rehash the private base and prove the binary patch applies to it."""
+) -> tuple[ChangedPath, ...]:
+    """Apply the patch to the private base and return the validated changes."""
 
     prepared = coordinator.current(thread_key)
     if prepared is None:
@@ -553,7 +554,7 @@ def validate_snapshot_against_base(
             raise PublicationValidationRefused(
                 "publication-validation", "snapshot patch has no declared changed paths"
             )
-        return
+        return ()
     if not snapshot.patch:
         raise PublicationValidationRefused(
             "publication-validation", "snapshot changed paths have no patch"
@@ -687,6 +688,7 @@ def validate_snapshot_against_base(
                 .split("\0")
             )
             file_modes: dict[str, tuple[str, str]] = {}
+            changes: list[ChangedPath] = []
             for index in range(0, len(raw_diff) - 1, 2):
                 header = raw_diff[index].split()
                 if len(header) < 5:
@@ -700,7 +702,18 @@ def validate_snapshot_against_base(
                         "publication-validation",
                         "patch contains a symlink, submodule, or unsafe file mode",
                     )
-                file_modes[raw_diff[index + 1]] = (old_mode, new_mode)
+                path = raw_diff[index + 1]
+                file_modes[path] = (old_mode, new_mode)
+                status: ChangeStatus
+                if old_mode == "000000":
+                    status = "added"
+                elif new_mode == "000000":
+                    status = "deleted"
+                elif old_mode != new_mode:
+                    status = "mode_changed"
+                else:
+                    status = "modified"
+                changes.append(ChangedPath(path, status))
             if conflict_workspace is not None:
                 _validate_conflict_tree(
                     checkout, conflict_workspace, patch_file, git_env, git_timeout_seconds
@@ -710,6 +723,7 @@ def validate_snapshot_against_base(
                 _validate_dependency_additions(
                     checkout, base_tree, file_modes, git_env, git_timeout_seconds
                 )
+            return tuple(changes)
         except FileNotFoundError as exc:
             raise WorkspacePreparationError(
                 "publication-validation", "worker image does not contain git"

@@ -30,6 +30,7 @@ import httpx
 from aci_protocol import READER_CONTEXT, ApprovalRequest, PublicationContext, QueuedTurn
 from channel_protocol import MessageField, OutboundMessage
 from curie_channel_gateway.slack.approval_actions import parse_decision_time
+from curie_internal.factory_scope import ChangedPath
 from curie_internal.identity_approval import (
     ApprovalCardRegistrationRequestV1,
     ApprovalCardRegistrationResponseV1,
@@ -240,6 +241,7 @@ class PublicationCreateRequest:
     observed_body_sha256: str | None = None
     observed_lineage_id: uuid.UUID | None = None
     observed_lineage_version: int | None = None
+    validated_changes: tuple[ChangedPath, ...] | None = None
 
     def to_json(self) -> dict[str, Any]:
         if len(self.patch) > self.max_patch_bytes:
@@ -287,6 +289,11 @@ class PublicationCreateRequest:
             payload["observed_lineage_id"] = str(self.observed_lineage_id)
         if self.observed_lineage_version is not None:
             payload["observed_lineage_version"] = self.observed_lineage_version
+        if self.validated_changes is not None:
+            payload["validated_changes"] = [
+                {"path": change.path, "status": change.status}
+                for change in self.validated_changes
+            ]
         return payload
 
 

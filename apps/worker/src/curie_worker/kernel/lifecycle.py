@@ -1867,7 +1867,9 @@ async def _process_event(
                                 # #5429: a policy refusal of the snapshot is
                                 # terminal and admits no publication recovery.
                                 cause=(
-                                    "publication_refused"
+                                    "no_pull_request"
+                                    if pause.scope_decision_pending
+                                    else "publication_refused"
                                     if outcome.publication_snapshot_refused
                                     else "approval_create_failed"
                                 ),

@@ -34,6 +34,7 @@ from __future__ import annotations
 
 import asyncio
 import dataclasses
+import json
 import os
 import shutil
 import uuid
@@ -123,11 +124,13 @@ class _LoseFirstPublication(httpx.AsyncBaseTransport):
         self._inner = httpx.AsyncHTTPTransport()
         self.creates = 0
         self.dropped = 0
+        self.validated_changes: list[Any] = []
 
     async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
         response = await self._inner.handle_async_request(request)
         if request.method == "POST" and request.url.path == PUBLICATION_ROUTE:
             self.creates += 1
+            self.validated_changes.append(json.loads(request.content).get("validated_changes"))
             if self.dropped == 0 and response.status_code in (200, 201):
                 await response.aread()
                 self.dropped += 1
@@ -434,6 +437,11 @@ def test_recovery_publishes_the_retained_candidate_once_without_a_model_turn(
             assert "in-sandbox verification" in disclosure, disclosure
             # The lost create response was retried under the same dedupe key.
             assert (lossy.dropped, lossy.creates) == (1, 2)
+            changes = [
+                {"path": "README.md", "status": "modified"},
+                {"path": ADDED_PATH, "status": "added"},
+            ]
+            assert lossy.validated_changes == [changes, changes]
             approvals = await case.rows(
                 "SELECT id FROM curie.approvals WHERE id = :id", {"id": publication["approval_id"]}
             )

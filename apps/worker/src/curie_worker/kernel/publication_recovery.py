@@ -331,7 +331,7 @@ async def _recover_publication(
         try:
             # Exactly the validation every snapshot passes, against the fresh
             # trusted base; no candidate is captured again.
-            await asyncio.to_thread(
+            changes = await asyncio.to_thread(
                 validate_snapshot_against_base,
                 self._workspace,
                 thread_key=thread_key,
@@ -364,7 +364,9 @@ async def _recover_publication(
         qevent.event_id,
         len(snapshot.patch),
     )
-    return _publish_outcome(snapshot, None)
+    outcome = _publish_outcome(snapshot, None)
+    outcome.publication_changes = changes
+    return outcome
 
 
 def _publish_outcome(

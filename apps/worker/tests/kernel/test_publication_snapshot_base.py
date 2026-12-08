@@ -13,6 +13,8 @@ import uuid
 from types import SimpleNamespace
 
 import pytest
+from curie_internal.factory_scope import ChangedPath
+from curie_worker.approvals import ApprovalBackendError
 from curie_worker.runner_client import RunnerWorkspaceSnapshot
 
 from apps.worker.tests.kernel.test_work_item_early_stop import (
@@ -100,6 +102,61 @@ def test_the_kernel_requests_the_snapshot_at_the_retained_prepared_base(
             # The base is the one retained for the thread this turn claimed.
             assert workspace.current_reads
             assert set(workspace.current_reads) == set(workspace.claimed_threads)
+
+    asyncio.run(exercise())
+
+
+@pytest.mark.parametrize(
+    ("refusal_code", "expected_finish"),
+    [
+        ("publication.scope_decision_required", "no_pull_request"),
+        ("publication.scope_widened_after_decision", None),
+    ],
+    ids=["decision-pending", "already-settled"],
+)
+def test_a_publication_scope_refusal_ends_the_execution(
+    make_harness, monkeypatch: pytest.MonkeyPatch, refusal_code: str, expected_finish: str | None
+) -> None:
+    class RefusedPublication(_PublicationApi):
+        async def create_publication(self, request: object, *, budget_s: float = 120) -> object:
+            self.creates.append(request)
+            raise ApprovalBackendError(
+                "publication scope refused",
+                refusal=f"{refusal_code}: Publication stopped.",
+            )
+
+    async def exercise() -> None:
+        publications = RefusedPublication()
+        async with make_harness(
+            binding=_Binding(),
+            workspace_factory=_RetainedBaseWorkspace,
+            publication_creator=publications,
+        ) as h:
+            items = _WorkItems()
+            h.kernel._work_items = items
+            changes = (ChangedPath("src/widget.py", "modified"),)
+
+            async def snapshot(*_args: object, **_kwargs: object) -> RunnerWorkspaceSnapshot:
+                return _snapshot(RETAINED_BASE)
+
+            monkeypatch.setattr(h.kernel._runner, "snapshot", snapshot)
+            monkeypatch.setattr(
+                "curie_worker.kernel.attempt.validate_snapshot_against_base",
+                lambda *_args, **_kwargs: changes,
+            )
+            h.runner.turn_scripts = [[_tool(PUBLISH_TOOL), _publish_final()]]
+
+            await h.kernel.process_event(_turn(f"work-item-{uuid.uuid4()}-execute-1", ISSUE_PROMPT))
+
+            [proposal] = publications.creates
+            assert proposal.validated_changes == changes
+            if expected_finish is None:
+                assert items.finishes == []
+            else:
+                [finish] = items.finishes
+                assert finish["cause"] == expected_finish
+                assert refusal_code in finish["detail"]
+            assert "hold_for_approval" not in items.calls
 
     asyncio.run(exercise())
 
