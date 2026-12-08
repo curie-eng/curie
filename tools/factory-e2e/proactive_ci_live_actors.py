@@ -18,6 +18,8 @@ from personal_two_owner_support import SESSION_COOKIE
 from proactive_ci_observation import FixtureTarget, Unverified, positive_id
 
 _SECRET = "proactive-ci-slack"
+# Bounds the cleanup scan: 20 pages of 200 messages since the actors started.
+_HISTORY_PAGES = 20
 _MENTION = re.compile(r"<[@!]\w+>|(?<!\w)@[\w-]+")
 
 
@@ -273,26 +275,45 @@ class LiveActors:
         self.messages.add(("writer", stamp))
         return stamp
 
-    def cleanup(self) -> dict[str, int]:
-        if self.owned_items:
+    def _scan_owned_roots(self) -> bool:
+        """Page through the history since the actors started for owned roots.
+
+        Returns whether the scan reached the end of that window."""
+        cursor = None
+        for _ in range(_HISTORY_PAGES):
+            page: dict[str, str] = {"cursor": cursor} if cursor else {}
             history = self.slack(
                 "writer",
                 "conversations.history",
                 channel=self.channel,
                 oldest=self.since,
                 limit=200,
+                **page,
             )
-            if history.get("has_more") or not isinstance(history.get("messages"), list):
-                raise Unverified("fixture_slack_cleanup_history_unverified")
+            if not isinstance(history.get("messages"), list):
+                return False
             self.roots.update(
                 row["ts"] for row in history["messages"] if self._is_root(row, self.owned_items)
             )
+            if not history.get("has_more"):
+                return True
+            cursor = (history.get("response_metadata") or {}).get("next_cursor")
+            if not cursor:
+                return False
+        return False
+
+    def cleanup(self) -> dict[str, int]:
+        scanned = self._scan_owned_roots() if self.owned_items else True
         for root in self.roots:
             for message in self.read_slack(root):
                 if message.get("bot_id") == self.bot_id:
                     self.messages.add(("bot", message["ts"]))
         for role, timestamp in sorted(self.messages, key=lambda pair: pair[1], reverse=True):
             self.slack(role, "chat.delete", channel=self.channel, ts=timestamp)
+        if not scanned:
+            # The known roots and replies are gone; an unscanned page may still
+            # hold an owned root.
+            raise Unverified("fixture_slack_cleanup_history_unverified")
         return {"deleted_messages": len(self.messages)}
 
 

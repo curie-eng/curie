@@ -1226,12 +1226,15 @@ def _reset_fixture_ref(
     if not isinstance(run, dict) or type(run.get("workflow_run_id")) is not int:
         raise Unverified("fixture_seed_dispatch_unverified")
     run_id = run["workflow_run_id"]
+    readable = False
 
     def completed() -> bool:
+        nonlocal readable
         observed = _admin("GET", f"{repo}/actions/runs/{run_id}")
         if observed is None:
             # GitHub can answer 404 for a run it just reported dispatching.
             return False
+        readable = True
         if (
             observed.get("id") != run_id
             or observed.get("head_sha") != head
@@ -1245,7 +1248,12 @@ def _reset_fixture_ref(
             raise Unverified("fixture_seed_wrapper_not_red")
         return True
 
-    fe._wait("the fixture seed's exact-head workflow", 1200, completed, 5)
+    try:
+        fe._wait("the fixture seed's exact-head workflow", 1200, completed, 5)
+    except fe.PreflightFailed:
+        raise Unverified(
+            "fixture_seed_wrapper_incomplete" if readable else "fixture_seed_wrapper_unreadable"
+        ) from None
     return run_id
 
 
@@ -2091,6 +2099,9 @@ def live_scheduled_repair(
         raise Unverified("scheduled_raised_level_fixture_missing")
     if model not in ("live", "scripted"):
         raise Unverified("scheduled_repair_model_mode_invalid")
+    if model == "scripted" and needs_decision:
+        if not isinstance(config["scheduled_repair"].get("resume_transcript"), str):
+            raise Unverified("scheduled_resume_transcript_missing")
     session = _scheduled_session(config, target, sha) if model == "live" else None
     resume = None
     if session is not None and needs_decision:
