@@ -1333,6 +1333,12 @@ def test_snapshot_with_optional_body_reaches_publication_approval(
             payload = request.to_json()  # type: ignore[attr-defined]
             assert payload["title"] == title
             assert payload["body"] == (body or "")
+            summary = payload["summary"]
+            assert f"Requester-provided title: {title}." in summary
+            if body is None:
+                assert summary.endswith(f"Requester-provided title: {title}.")
+            else:
+                assert summary.endswith(f"Requester-provided description: {body}")
             assert payload["changed_paths"] == ["src/app.py"]
             assert items.calls.count("hold_for_approval") == 1
 
