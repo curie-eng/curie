@@ -537,6 +537,25 @@ def test_running_pods_refuses_an_empty_list() -> None:
 # ---------------------------------------------------------------------------
 
 
+def test_api_version_returns_exactly_the_three_fields() -> None:
+    value = {
+        "gitVersion": "v1.35.1",
+        "gitCommit": "abc",
+        "platform": "linux/arm64",
+        "extra": "ignored",
+    }
+    assert api_version(value) == {
+        "gitVersion": "v1.35.1",
+        "gitCommit": "abc",
+        "platform": "linux/arm64",
+    }
+    assert api_version({"gitVersion": "v", "platform": "p"}) == {
+        "gitVersion": "v",
+        "gitCommit": None,
+        "platform": "p",
+    }
+
+
 def test_api_version_refuses_missing_or_wrongly_typed_fields() -> None:
     refuses(api_version, None)
     refuses(api_version, {"platform": "p"})

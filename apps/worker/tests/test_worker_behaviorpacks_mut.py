@@ -177,12 +177,33 @@ def test_coerce_int_normalizes_to_canonical_decimal() -> None:
     assert coerce_setting(Setting(key="n", kind="int"), "1") == "1"
 
 
+@pytest.mark.parametrize("raw", ["1", "true", "yes", "on", "TRUE", "Yes", "ON"])
+def test_coerce_bool_truthy_tokens_normalize_to_true(raw: str) -> None:
+    assert coerce_setting(Setting(key="b", kind="bool"), raw) == "true"
+
+
+@pytest.mark.parametrize("raw", ["0", "false", "no", "off", "FALSE", "No", "OFF"])
+def test_coerce_bool_falsy_tokens_normalize_to_false(raw: str) -> None:
+    assert coerce_setting(Setting(key="b", kind="bool"), raw) == "false"
+
+
+def test_coerce_bool_strips_surrounding_whitespace() -> None:
+    assert coerce_setting(Setting(key="b", kind="bool"), " no ") == "false"
+
+
 def test_coerce_choice_membership_and_message() -> None:
     setting = Setting(key="c", kind="choice", choices=("a", "b"))
     assert coerce_setting(setting, " b ") == "b"
     with pytest.raises(SettingError) as excinfo:
         coerce_setting(setting, "z")
     assert str(excinfo.value) == "choose one of: a, b"
+
+
+def test_coerce_choice_does_not_strip_configured_choices() -> None:
+    # ``value`` is stripped, the choices are compared verbatim.
+    setting = Setting(key="c", kind="choice", choices=(" a ",))
+    with pytest.raises(SettingError):
+        coerce_setting(setting, "a")
 
 
 def test_coerce_str_trims_and_rejects_blank() -> None:

@@ -12,6 +12,7 @@ import inspect
 import types
 
 import httpx
+import pytest
 
 
 def test_module_constants_and_default_budget_are_exact() -> None:
@@ -25,6 +26,39 @@ def test_module_constants_and_default_budget_are_exact() -> None:
     assert isinstance(api_retry._BACKOFF_S, tuple)
     default = inspect.signature(post_with_retry).parameters["budget_s"].default
     assert default == 120.0
+
+
+@pytest.mark.parametrize("budget", [0, -5.0])
+def test_exhausted_or_negative_budget_allows_exactly_one_attempt(budget, monkeypatch) -> None:
+    from curie_worker import api_retry
+    from curie_worker.api_retry import post_with_retry
+
+    async def go() -> None:
+        now = 0.0
+        sleeps: list[float] = []
+        original = httpx.Response(500, text="first")
+
+        async def sleep(delay: float) -> None:
+            nonlocal now
+            sleeps.append(delay)
+            now += delay
+
+        def handler(_request: httpx.Request) -> httpx.Response:
+            return original
+
+        monkeypatch.setattr(api_retry, "_clock", lambda: now)
+        monkeypatch.setattr(api_retry, "_sleep", sleep)
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            response = await post_with_retry(
+                client, "http://api.example/write", json={}, budget_s=budget
+            )
+        assert response is original
+        assert response.status_code == 500
+        assert response.text == "first"
+        assert sleeps == []
+        assert now == 0.0
+
+    asyncio.run(go())
 
 
 def test_zero_budget_does_not_arm_the_asyncio_timeout(monkeypatch) -> None:
@@ -75,6 +109,68 @@ def test_positive_budget_arms_asyncio_timeout_with_remaining(monkeypatch) -> Non
             )
         assert response.status_code == 201
         assert budgets == [5.0]
+
+    asyncio.run(go())
+
+
+def test_transport_error_is_retried_with_identical_payload_and_headers(monkeypatch) -> None:
+    from curie_worker import api_retry
+    from curie_worker.api_retry import post_with_retry
+
+    async def go() -> None:
+        now = 0.0
+        sleeps: list[float] = []
+        requests: list[httpx.Request] = []
+
+        async def sleep(delay: float) -> None:
+            nonlocal now
+            sleeps.append(delay)
+            now += delay
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            requests.append(request)
+            if len(requests) == 1:
+                raise httpx.ConnectError("API restarting", request=request)
+            return httpx.Response(201, json={"id": "record-1"})
+
+        monkeypatch.setattr(api_retry, "_clock", lambda: now)
+        monkeypatch.setattr(api_retry, "_sleep", sleep)
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            response = await post_with_retry(
+                client,
+                "http://api.example/write",
+                json={"dedupe_key": "same-write"},
+                headers={"X-Attempt": "same"},
+            )
+        assert response.status_code == 201
+        assert response.json() == {"id": "record-1"}
+        assert len(requests) == 2
+        assert requests[0].content == requests[1].content
+        assert requests[0].headers["x-attempt"] == requests[1].headers["x-attempt"] == "same"
+        assert sleeps == [0.5]
+
+    asyncio.run(go())
+
+
+def test_exhausted_budget_raises_the_original_transport_error(monkeypatch) -> None:
+    from curie_worker import api_retry
+    from curie_worker.api_retry import post_with_retry
+
+    async def go() -> None:
+        raised: list[httpx.ConnectError] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            error = httpx.ConnectError("API restarting", request=request)
+            raised.append(error)
+            raise error
+
+        monkeypatch.setattr(api_retry, "_clock", lambda: 0.0)
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            with pytest.raises(httpx.ConnectError) as excinfo:
+                await post_with_retry(client, "http://api.example/write", json={}, budget_s=0)
+        assert raised
+        assert excinfo.value is raised[-1]
+        assert len(raised) == 1
 
     asyncio.run(go())
 
@@ -178,6 +274,48 @@ def test_exhaustion_returns_the_last_response_not_the_first(monkeypatch) -> None
         assert response.text == "attempt-2"
         assert attempts == 2
         assert sleeps == [0.5]
+
+    asyncio.run(go())
+
+
+def test_request_arguments_are_forwarded(monkeypatch) -> None:
+    from curie_worker import api_retry
+    from curie_worker.api_retry import post_with_retry
+
+    async def go() -> None:
+        calls: list[tuple] = []
+
+        class RecordingClient:
+            timeout = httpx.Timeout(10.0)
+
+            async def post(self, url: str, **kwargs) -> httpx.Response:
+                calls.append((url, kwargs))
+                return httpx.Response(201)
+
+        monkeypatch.setattr(api_retry, "_clock", lambda: 100.0)
+        response = await post_with_retry(
+            RecordingClient(),
+            "http://api.example/write",
+            budget_s=5,
+            json={"a": 1},
+            content="raw-body",
+            headers={"X-Custom": "yes"},
+            follow_redirects=True,
+        )
+        assert response.status_code == 201
+        assert len(calls) == 1
+        url, kwargs = calls[0]
+        assert url == "http://api.example/write"
+        assert kwargs["json"] == {"a": 1}
+        assert kwargs["content"] == "raw-body"
+        assert kwargs["headers"] == {"X-Custom": "yes"}
+        assert kwargs["follow_redirects"] is True
+        assert kwargs["timeout"].as_dict() == {
+            "connect": 5.0,
+            "read": 5.0,
+            "write": 5.0,
+            "pool": 5.0,
+        }
 
     asyncio.run(go())
 
