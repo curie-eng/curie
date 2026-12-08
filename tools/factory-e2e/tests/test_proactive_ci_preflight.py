@@ -269,11 +269,15 @@ def prepared_campaign(tmp_path, monkeypatch):
         assert args[2:5] == ("get", "secret", "example-app")
         return json.dumps({"data": {"token": base64.b64encode(APP_TOKEN.encode()).decode()}})
 
+    proxy_context = config["campaign_preflight"]["proxy"]["context"]
+    docker_context = config["install"]["docker_context"]
+    cluster_context = config["install"]["context"]
+
     def provider_run(command):
         if command[0] == "kubectl":
-            assert command[:3] == ["kubectl", "--context", "example-proxy"]
+            assert command[:3] == ["kubectl", "--context", proxy_context]
             return replies["proxy"]
-        assert command[:3] == ["docker", "--context", "example"]
+        assert command[:3] == ["docker", "--context", docker_context]
         if command[3] == "ps":
             return "fixture-container" if replies["docker_env"] else ""
         assert command[3] == "inspect"
@@ -287,14 +291,14 @@ def prepared_campaign(tmp_path, monkeypatch):
             scenario_options={},
             as_app=app,
             kubectl=kubectl,
-            config=SimpleNamespace(installation_id=71, kube_context="example-cluster"),
+            config=SimpleNamespace(installation_id=71, kube_context=cluster_context),
         )
 
     def probe(route, command):
         assert command == [
             "kubectl",
             "--context",
-            "example-cluster",
+            cluster_context,
             "-n",
             "example",
             "exec",
