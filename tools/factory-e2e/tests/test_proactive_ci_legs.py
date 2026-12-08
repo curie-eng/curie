@@ -2805,9 +2805,7 @@ def test_live_campaign_judges_recorded_seeds(tmp_path, monkeypatch, case, missin
     else:
         assert rows["scope"]["status"] == "pass"
         assert len(rows["scope"]["run_ids"]) == 12
-        assert rows["scope"]["actor_role"] == [
-            "factory_app", "github_collaborator", "linked_slack_engineer"
-        ]
+        assert rows["scope"]["actor_role"] == ["factory_app", "github_collaborator"]
     if case == "scope":
         assert list(rows) == ["scope"]
         assert [name for name, _ in timeline] == ["service", "github-once", "slack-always"]
@@ -4263,7 +4261,7 @@ def test_scheduled_verdict_timeout_in_verify_report(tmp_path, monkeypatch):
             f"timed out after {timeout}s waiting for {what}"
         )
 
-    def repair(config, target, _candidate, _evidence):
+    def repair(config, target, _candidate, _evidence, on_seed=None):
         return proactive_ci_live._scheduled_verdict(
             SimpleNamespace(), target, {"admission": {"work_item_id": "example"}},
             timeout=config["verdict_timeout_seconds"],
