@@ -221,6 +221,15 @@ def _live_scope(
             observations.append(follow)
     return {
         "status": "pass",
+        "actor_role": (
+            list(
+                dict.fromkeys(
+                    result["actor_role"] for result in observations if "actor_role" in result
+                )
+            )
+            if case == "scope"
+            else observations[0]["actor_role"]
+        ),
         "scope": "scheduled_fixture_publication_gate",
         "fixture_head_sha": observations[-1]["fixture_head_sha"],
         "run_ids": [run for result in observations for run in result["run_ids"]],
@@ -244,7 +253,7 @@ def scope_case(
         "case": case,
         "command": command,
         "candidate_sha": candidate,
-        "actor_role": "maintainer_and_factory_worker",
+        "actor_role": "maintainer_and_factory_worker" if mode == "scripted" else None,
         "fixture_head_sha": None,
         "run_ids": [],
     }
