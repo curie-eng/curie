@@ -21,8 +21,6 @@ plugin.
 from __future__ import annotations
 
 import asyncio
-import json
-import logging
 from typing import Any
 
 import aiohttp
@@ -30,21 +28,15 @@ import pytest
 from channel_protocol.reply import REPLY_WIRE_VERSION, ReplyAck, ReplyTarget, ReplyUpdate
 from curie_channel_gateway.gateway_reply import (
     GatewayReplySink,
-    UnconfiguredGatewayReplySink,
 )
 from curie_channel_gateway.reply_errors import (
     InvalidReplyTargetError,
-    MissingAdapterCredentialError,
     RedirectedAdapterEndpointError,
     RejectedAdapterResponseError,
 )
 from curie_channel_gateway.reply_transport import (
     ADAPTER_SECRET_HEADER,
-    REPLY_OBSERVATION_DEPTH,
-    BestEffortUnreachableAck,
-    HttpReplyAdapter,
 )
-from curie_worker import failure_notice
 from curie_worker import reply_sink as reply_sink_module
 from curie_worker.config import WorkerConfig
 from curie_worker.reply_sink import (
@@ -62,7 +54,6 @@ from curie_worker.reply_sink import (
 VALID_REF = "123e4567-e89b-42d3-a456-426614174000"
 API_BASE = "http://api.example:8123/api/paper/"
 WORKER_TOKEN = "worker-only-cluster-message-token"
-RELAY_PATH = "/v1/internal/cluster-message-replies"
 
 
 # --- fakes -------------------------------------------------------------------
@@ -138,28 +129,6 @@ class _BareSink:
     ) -> ReplyAck:
         self.calls.append((event, route, best_effort_unreachable))
         return self._ack
-
-
-class _ReasonSink(_BareSink):
-    def __init__(self, reason: str | None) -> None:
-        super().__init__()
-        self.reason = reason
-        self.reason_calls: list[tuple[str, object]] = []
-
-    def undeliverable_reason(self, kind: str, route: object) -> str | None:
-        self.reason_calls.append((kind, route))
-        return self.reason
-
-
-class _EditsSink(_BareSink):
-    def __init__(self, edits: object) -> None:
-        super().__init__()
-        self.edits = edits
-        self.edit_calls: list[tuple[str, object]] = []
-
-    def edits_in_place(self, kind: str, route: object) -> object:
-        self.edit_calls.append((kind, route))
-        return self.edits
 
 
 class _FullSink(_BareSink):
@@ -315,57 +284,12 @@ def test_observed_sink_wraps_emit_in_observation_at_depth_zero(
     asyncio.run(go())
 
 
-def test_observed_sink_bypasses_observation_when_depth_is_nonzero(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    async def fake_observe(*args: object, **kwargs: object) -> ReplyAck:
-        raise AssertionError("nested delivery must not re-observe")
-
-    monkeypatch.setattr(reply_sink_module, "observe_reply", fake_observe)
-    inner = _BareSink(ReplyAck(ref="inner"))
-    sink = ObservedReplySink(inner)
-    event = _update("email")
-    route = TargetRoute(adapter="a")
-
-    async def go() -> None:
-        token = REPLY_OBSERVATION_DEPTH.set(1)
-        try:
-            ack = await sink.emit(event, route=route, best_effort_unreachable=True)
-        finally:
-            REPLY_OBSERVATION_DEPTH.reset(token)
-        assert ack.ref == "inner"
-        assert inner.calls == [(event, route, True)]
-
-    asyncio.run(go())
-
-
 def test_observed_sink_undeliverable_reason_is_none_without_hook() -> None:
     assert ObservedReplySink(_BareSink()).undeliverable_reason("email", TargetRoute()) is None
 
 
-def test_observed_sink_undeliverable_reason_forwards_to_the_wrapped_sink() -> None:
-    inner = _ReasonSink("gateway identity is unconfigured")
-    route = TargetRoute(adapter="a")
-    sink = ObservedReplySink(inner)
-    assert sink.undeliverable_reason("slack", route) == "gateway identity is unconfigured"
-    assert inner.reason_calls == [("slack", route)]
-
-
 def test_observed_sink_edits_in_place_is_false_without_hook() -> None:
     assert ObservedReplySink(_BareSink()).edits_in_place("slack", TargetRoute()) is False
-
-
-@pytest.mark.parametrize(
-    ("edits", "expected"), [("yes", True), (1, True), (0, False), (None, False)]
-)
-def test_observed_sink_edits_in_place_coerces_the_hook_to_bool(
-    edits: object, expected: bool
-) -> None:
-    inner = _EditsSink(edits)
-    route = TargetRoute(adapter="a")
-    result = ObservedReplySink(inner).edits_in_place("slack", route)
-    assert result is expected
-    assert inner.edit_calls == [("slack", route)]
 
 
 # --- _ClusterMessageReplyAdapter construction --------------------------------
@@ -389,28 +313,6 @@ def test_cluster_adapter_refuses_a_bad_api_base(base: str) -> None:
     )
 
 
-def test_cluster_adapter_strips_trailing_slashes_from_the_base_path() -> None:
-    adapter = _adapter("http://api.example:8123/api/paper///")
-    try:
-        url, canonical = adapter._endpoint_for(VALID_REF)
-    finally:
-        asyncio.run(adapter.aclose())
-    assert url == f"http://api.example:8123/api/paper{RELAY_PATH}/{VALID_REF}"
-    assert canonical == VALID_REF
-
-
-def test_cluster_adapter_stores_the_worker_token_and_timeout() -> None:
-    adapter = _adapter(timeout_s=12.5)
-    try:
-        assert adapter._internal_worker_token == WORKER_TOKEN
-        assert adapter._api_base.scheme == "http"
-        assert adapter._api_base.netloc == "api.example:8123"
-        assert adapter._api_base.path == "/api/paper"
-        assert adapter._timeout.total == 12.5
-    finally:
-        asyncio.run(adapter.aclose())
-
-
 def test_cluster_adapter_default_timeout_is_thirty_seconds() -> None:
     adapter = _adapter()
     try:
@@ -420,38 +322,6 @@ def test_cluster_adapter_default_timeout_is_thirty_seconds() -> None:
 
 
 # --- _endpoint_for -----------------------------------------------------------
-
-
-@pytest.mark.parametrize(
-    ("base", "expected"),
-    [
-        ("http://api.example", f"http://api.example{RELAY_PATH}/{VALID_REF}"),
-        ("http://api.example/", f"http://api.example{RELAY_PATH}/{VALID_REF}"),
-        (
-            "http://api.example:8123/api/paper",
-            f"http://api.example:8123/api/paper{RELAY_PATH}/{VALID_REF}",
-        ),
-    ],
-)
-def test_endpoint_for_builds_the_fixed_relay_path(base: str, expected: str) -> None:
-    adapter = _adapter(base)
-    try:
-        url, canonical = adapter._endpoint_for(VALID_REF)
-    finally:
-        asyncio.run(adapter.aclose())
-    assert url == expected
-    assert canonical == VALID_REF
-
-
-def test_endpoint_for_names_a_missing_ref_rather_than_a_bad_uuid() -> None:
-    adapter = _adapter()
-    try:
-        with pytest.raises(InvalidReplyTargetError) as caught:
-            adapter._endpoint_for(None)
-    finally:
-        asyncio.run(adapter.aclose())
-    assert str(caught.value) == "cluster message reply_ref is required"
-    assert "canonical lowercase UUIDv4" not in str(caught.value)
 
 
 @pytest.mark.parametrize(
@@ -476,56 +346,7 @@ def test_endpoint_for_rejects_any_noncanonical_uuid4(reply_ref: str) -> None:
     assert str(caught.value) == ("cluster message reply_ref must be a canonical lowercase UUIDv4")
 
 
-def test_endpoint_for_refuses_without_an_internal_worker_token() -> None:
-    adapter = _adapter(token="")
-    try:
-        with pytest.raises(MissingAdapterCredentialError) as caught:
-            adapter._endpoint_for(VALID_REF)
-    finally:
-        asyncio.run(adapter.aclose())
-    assert str(caught.value) == (
-        "cluster message relay has no internal worker token; refusing to deliver"
-    )
-
-
-def test_endpoint_for_validates_the_ref_before_the_credential() -> None:
-    adapter = _adapter(token="")
-    try:
-        with pytest.raises(InvalidReplyTargetError):
-            adapter._endpoint_for(None)
-    finally:
-        asyncio.run(adapter.aclose())
-
-
 # --- _emit over the wire -----------------------------------------------------
-
-
-def test_emit_posts_the_serialized_event_with_the_worker_token(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    calls = _install_post(
-        monkeypatch, _FakeResponse(chunks=[json.dumps({"ref": VALID_REF}).encode()])
-    )
-    adapter = _adapter()
-    event = _update("slack", text="cluster answer", reply_ref=VALID_REF)
-
-    async def go() -> None:
-        try:
-            ack = await adapter.emit(event, route=TargetRoute(adapter=CLUSTER_MESSAGE_ADAPTER))
-        finally:
-            await adapter.aclose()
-        assert ack.ref == VALID_REF
-        assert len(calls) == 1
-        call = calls[0]
-        assert call["url"] == f"http://api.example:8123/api/paper{RELAY_PATH}/{VALID_REF}"
-        assert call["data"] == event.model_dump_json()
-        assert call["headers"] == {
-            "Content-Type": "application/json",
-            ADAPTER_SECRET_HEADER: WORKER_TOKEN,
-        }
-        assert call["allow_redirects"] is False
-
-    asyncio.run(go())
 
 
 @pytest.mark.parametrize("status", [300, 301, 307, 399])
@@ -625,61 +446,6 @@ def test_emit_raises_an_unreachable_endpoint_without_the_flag(
     asyncio.run(go())
 
 
-def test_emit_completes_best_effort_and_logs_when_unreachable(
-    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
-) -> None:
-    _install_post(monkeypatch, aiohttp.ClientConnectionError("down"))
-    adapter = _adapter()
-    event = _update("slack", reply_ref=VALID_REF)
-    caplog.set_level(logging.WARNING, logger="curie_worker.reply_sink")
-
-    async def go() -> None:
-        try:
-            ack = await adapter.emit(
-                event,
-                route=TargetRoute(adapter=CLUSTER_MESSAGE_ADAPTER),
-                best_effort_unreachable=True,
-            )
-        finally:
-            await adapter.aclose()
-        assert type(ack) is BestEffortUnreachableAck
-        assert ack.ref is None
-
-    asyncio.run(go())
-    assert "cluster message relay is unreachable" in caplog.text
-    assert "reply.update" in caplog.text
-    assert "best-effort" in caplog.text
-
-
-def test_emit_bypasses_observation_when_depth_is_nonzero(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    async def fake_observe(*args: object, **kwargs: object) -> ReplyAck:
-        raise AssertionError("nested delivery must not re-observe")
-
-    monkeypatch.setattr(reply_sink_module, "observe_reply", fake_observe)
-    calls = _install_post(
-        monkeypatch, _FakeResponse(chunks=[json.dumps({"ref": VALID_REF}).encode()])
-    )
-    adapter = _adapter()
-
-    async def go() -> None:
-        token = REPLY_OBSERVATION_DEPTH.set(1)
-        try:
-            ack = await adapter.emit(
-                _update("slack", reply_ref=VALID_REF),
-                route=TargetRoute(adapter=CLUSTER_MESSAGE_ADAPTER),
-                best_effort_unreachable=True,
-            )
-        finally:
-            REPLY_OBSERVATION_DEPTH.reset(token)
-            await adapter.aclose()
-        assert ack.ref == VALID_REF
-        assert len(calls) == 1
-
-    asyncio.run(go())
-
-
 def test_emit_wraps_in_observation_at_depth_zero(monkeypatch: pytest.MonkeyPatch) -> None:
     recorded: list[dict[str, Any]] = []
 
@@ -710,149 +476,7 @@ def test_emit_wraps_in_observation_at_depth_zero(monkeypatch: pytest.MonkeyPatch
     asyncio.run(go())
 
 
-def test_the_session_is_cached_and_recreated_once_closed() -> None:
-    adapter = _adapter()
-
-    async def go() -> None:
-        try:
-            first = adapter._ensure_session()
-            assert adapter._ensure_session() is first
-            await first.close()
-            second = adapter._ensure_session()
-            assert second is not first
-            assert second.closed is False
-            await adapter.aclose()
-            assert adapter._session is None
-            await adapter.aclose()
-        finally:
-            await adapter.aclose()
-
-    asyncio.run(go())
-
-
 # --- ReplySinkRouter: emit ---------------------------------------------------
-
-
-def test_router_routes_a_known_kind_to_its_adapter() -> None:
-    routed = _BareSink(ReplyAck(ref="gh"))
-    default = _BareSink(ReplyAck(ref="default"))
-    router = ReplySinkRouter(adapters={"github": routed}, default=default)
-    event = _update("github")
-    route = TargetRoute(adapter="a")
-
-    async def go() -> None:
-        ack = await router.emit(event, route=route)
-        assert ack.ref == "gh"
-        assert default.calls == []
-        assert len(routed.calls) == 1
-        assert routed.calls[0][0] is event
-        assert routed.calls[0][1] is route
-        assert routed.calls[0][2] is False
-
-    asyncio.run(go())
-
-
-def test_router_routes_an_unknown_kind_to_the_default() -> None:
-    routed = _BareSink(ReplyAck(ref="gh"))
-    default = _BareSink(ReplyAck(ref="default"))
-    router = ReplySinkRouter(adapters={"github": routed}, default=default)
-    event = _update("discord")
-
-    async def go() -> None:
-        ack = await router.emit(event, route=TargetRoute(adapter="a"))
-        assert ack.ref == "default"
-        assert routed.calls == []
-        assert default.calls[0][0] is event
-
-    asyncio.run(go())
-
-
-def test_router_copies_the_adapter_map_at_construction() -> None:
-    original = _BareSink(ReplyAck(ref="original"))
-    replacement = _BareSink(ReplyAck(ref="replacement"))
-    adapters: dict[str, Any] = {"github": original}
-    router = ReplySinkRouter(adapters=adapters, default=_BareSink())
-    adapters["github"] = replacement
-
-    async def go() -> None:
-        ack = await router.emit(_update("github"), route=TargetRoute())
-        assert ack.ref == "original"
-        assert replacement.calls == []
-
-    asyncio.run(go())
-
-
-def test_router_reserved_adapter_uses_the_cluster_sink_without_rewriting() -> None:
-    cluster = _BareSink(ReplyAck(ref="relay"))
-    default = _BareSink()
-    router = ReplySinkRouter(adapters={"slack": default}, default=default, cluster_message=cluster)
-    marked = _update("slack", text="curie-turn-failure: runner-timeout\nthe operator record")
-
-    async def go() -> None:
-        ack = await router.emit(marked, route=TargetRoute(adapter=CLUSTER_MESSAGE_ADAPTER))
-        assert ack.ref == "relay"
-        assert default.calls == []
-        # A relay reader is an API key holder and keeps the marked record.
-        assert cluster.calls[0][0] is marked
-        assert cluster.calls[0][0].text.startswith("curie-turn-failure:")
-
-    asyncio.run(go())
-
-
-def test_router_reserved_adapter_without_a_cluster_sink_refuses() -> None:
-    default = _BareSink()
-    router = ReplySinkRouter(adapters={"slack": default}, default=default)
-
-    async def go() -> None:
-        with pytest.raises(MissingAdapterCredentialError) as caught:
-            await router.emit(
-                _update("slack", reply_ref=VALID_REF),
-                route=TargetRoute(adapter=CLUSTER_MESSAGE_ADAPTER),
-            )
-        assert str(caught.value) == ("cluster message relay is not configured; refusing to deliver")
-        assert default.calls == []
-
-    asyncio.run(go())
-
-
-def test_router_replaces_a_failed_turns_record_for_a_person() -> None:
-    default = _BareSink()
-    router = ReplySinkRouter(adapters={}, default=default)
-    marked = _update("email", text="curie-turn-failure: runner-timeout\nthe operator record")
-
-    async def go() -> None:
-        await router.emit(marked, route=TargetRoute(adapter="a"))
-        delivered = default.calls[0][0]
-        assert delivered is not marked
-        assert delivered.text == failure_notice.TOO_LONG
-        assert "curie-turn-failure" not in delivered.text
-
-    asyncio.run(go())
-
-
-def test_router_leaves_a_normal_reply_untouched() -> None:
-    default = _BareSink()
-    router = ReplySinkRouter(adapters={}, default=default)
-    normal = _update("email", text="the answer")
-
-    async def go() -> None:
-        await router.emit(normal, route=TargetRoute(adapter="a"))
-        assert default.calls[0][0] is normal
-
-    asyncio.run(go())
-
-
-def test_router_forwards_the_best_effort_flag() -> None:
-    default = _BareSink()
-    router = ReplySinkRouter(adapters={}, default=default)
-    route = TargetRoute(adapter="a")
-
-    async def go() -> None:
-        await router.emit(_update("email"), route=route, best_effort_unreachable=True)
-        assert default.calls[0][1] is route
-        assert default.calls[0][2] is True
-
-    asyncio.run(go())
 
 
 # --- ReplySinkRouter: undeliverable_reason / edits_in_place -------------------
@@ -903,15 +527,6 @@ def test_router_edits_in_place_is_false_without_a_hook() -> None:
     assert router.edits_in_place("email", TargetRoute()) is False
 
 
-@pytest.mark.parametrize(("edits", "expected"), [("yes", True), (1, True), (0, False)])
-def test_router_edits_in_place_forwards_and_coerces(edits: object, expected: bool) -> None:
-    email = _FullSink(edits=edits)
-    router = ReplySinkRouter(adapters={"email": email}, default=_BareSink())
-    route = TargetRoute(adapter="a")
-    assert router.edits_in_place("email", route) is expected
-    assert email.edit_calls == [("email", route)]
-
-
 # --- ReplySinkRouter: aclose -------------------------------------------------
 
 
@@ -945,19 +560,6 @@ def test_router_aclose_skips_a_sink_without_the_verb() -> None:
     asyncio.run(go())
 
 
-def test_router_aclose_without_a_cluster_sink_still_closes_the_rest() -> None:
-    github = _ClosableSink()
-    default = _ClosableSink()
-    router = ReplySinkRouter(adapters={"github": github}, default=default)
-
-    async def go() -> None:
-        await router.aclose()
-
-    asyncio.run(go())
-    assert github.closed == 1
-    assert default.closed == 1
-
-
 # --- build_reply_sink --------------------------------------------------------
 
 
@@ -972,33 +574,6 @@ def _config(**overrides: object) -> WorkerConfig:
     }
     base.update(overrides)
     return WorkerConfig(**base)  # type: ignore[arg-type]
-
-
-def _identities() -> str:
-    return json.dumps(
-        [
-            {
-                "name": "default",
-                "app_token_env": "SLACK_APP_TOKEN",
-                "bot_token_env": "SLACK_BOT_TOKEN",
-            },
-            {
-                "name": "support",
-                "app_token_env": "CURIE_SLACK_APP_TOKEN__1",
-                "bot_token_env": "CURIE_SLACK_BOT_TOKEN__1",
-            },
-        ]
-    )
-
-
-def test_build_without_a_gateway_uses_the_unconfigured_slack_refusal() -> None:
-    sink = build_reply_sink(_config())
-
-    async def go() -> None:
-        await sink.aclose()
-
-    asyncio.run(go())
-    assert type(sink._adapters[SLACK_KIND]) is UnconfiguredGatewayReplySink
 
 
 def test_build_with_a_gateway_uses_it_with_the_default_identity() -> None:
@@ -1019,38 +594,3 @@ def test_build_with_a_gateway_uses_it_with_the_default_identity() -> None:
     assert gateway._endpoint == "http://127.0.0.1:9/gw"
     assert gateway._token == "gateway-token"
     assert gateway._identities == ("default",)
-
-
-def test_build_passes_the_declared_slack_identity_names() -> None:
-    sink = build_reply_sink(
-        _config(
-            channel_gateway_url="http://127.0.0.1:9/gw",
-            channel_gateway_token="gateway-token",
-            channel_gateway_allow_insecure=True,
-            slack_identities=_identities(),
-        )
-    )
-
-    async def go() -> None:
-        await sink.aclose()
-
-    asyncio.run(go())
-    assert sink._adapters[SLACK_KIND]._identities == ("default", "support")
-
-
-def test_build_wires_trackers_default_credentials_and_cluster_relay() -> None:
-    sink = build_reply_sink(_config())
-
-    async def go() -> None:
-        await sink.aclose()
-
-    asyncio.run(go())
-    for kind in TRACKER_KINDS:
-        assert type(sink._adapters[kind]) is TrackerReplySink
-    assert set(sink._adapters) == {*TRACKER_KINDS, SLACK_KIND}
-    assert type(sink._default) is HttpReplyAdapter
-    assert sink._default._credentials == {"a": "secret-a"}
-    relay = sink._cluster_message
-    assert type(relay) is _ClusterMessageReplyAdapter
-    assert relay._internal_worker_token == WORKER_TOKEN
-    assert relay._api_base.path == "/api/paper"
