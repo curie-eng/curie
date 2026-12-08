@@ -9,6 +9,7 @@ import re
 import subprocess
 import uuid
 from dataclasses import replace
+from datetime import UTC
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Literal
@@ -35,7 +36,7 @@ from curie_worker.publication_validation import validate_snapshot_against_base
 from curie_worker.runner_client import RunnerWorkspaceSnapshot
 from forge_fakes.github import forges_document, forges_env_json, github_repository_binding
 from forge_fakes.github_comments import admitted as admitted
-from forge_fakes.github_comments import ci_failing
+from forge_fakes.github_comments import ci_failing, ci_green
 from forge_fakes.github_comments import comments as comments
 from sqlalchemy import func, text
 from test_factory_ci_wait import _ci_turns, _reconcile
@@ -287,6 +288,7 @@ def _record_published_head(
             assert lineage is not None
             now = await session.scalar(func.now())
             assert now is not None
+            stored_at = now.astimezone(UTC).replace(tzinfo=None)
             lineage.head_sha = head_sha
             lineage.pr_number = pr_number
             lineage.pr_url = f"https://github.com/{FACTORY_REPO}/pull/{pr_number}"
@@ -300,8 +302,8 @@ def _record_published_head(
             publication.status = "succeeded"
             publication.result_url = lineage.pr_url
             publication.patch_bytes = None
-            publication.terminal_at = now
-            publication.outcome_history_ready_at = now
+            publication.terminal_at = stored_at
+            publication.outcome_history_ready_at = stored_at
             publication.version += 1
             item.publication_lineage_id = lineage.id
             item.version += 1
@@ -512,6 +514,8 @@ def test_scheduled_ci_fix_publication_enforces_cumulative_scope(
     pr_number = 401
     branch = _record_published_head(client, item_id, first_publication["id"], head, pr_number)
     sink.ci_script = [ci_failing()]
+    sink.branches["main"] = candidate.base_sha
+    sink.ci_scripts[candidate.base_sha] = [ci_green()]
     sink.issue_overrides[pr_number] = {
         "head": {
             "ref": branch,
