@@ -911,6 +911,66 @@ def test_the_factory_policy_store_gates_and_records_admission(
     assert item["work_item_id"] is not None
 
 
+def test_admission_holds_policy_lock_through_its_write(
+    scheduled: Scheduled, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from curie_api.factory_autonomy import PolicyUpdated, WorkflowSetting
+    from curie_api.factory_autonomy_store import PostgresPolicySettings, compare_and_set_in
+    from curie_api.forges.config import ForgesConfig
+    from curie_api.forges.types import Actor
+    from sqlalchemy.exc import DBAPIError
+
+    monkeypatch.setattr(factory_scheduled_intake, "policy_settings", _STORE_POLICY_SETTINGS)
+    [agent] = _sql(
+        "SELECT agent_id FROM curie.agent_channels WHERE kind = 'github' AND address = :r",
+        {"r": REPO},
+    )
+    agent_id = agent["agent_id"]
+    workflow = _source().workflow
+    actor = Actor(id="principal:00000000-0000-0000-0000-00000000a0da", login="Ada")
+    forges = ForgesConfig.model_validate(
+        forges_document(bindings=[github_repository_binding(repo=REPO, repo_id=REPO_ID)])
+    )
+    original = factory_scheduled_intake.ScheduledItems.write
+    blocked: list[int] = []
+
+    async def go() -> None:
+        engine = create_async_engine(get_settings().database_url)
+        sessions = async_sessionmaker(engine, expire_on_commit=False)
+        store = PostgresPolicySettings(sessions)
+        try:
+            enrollment = await store.enroll_workflow(agent_id, workflow, actor, forges)
+            change = WorkflowSetting(workflow, AutonomyLevel.OFF)
+
+            async def write(self: Any, session: Any, signal: ScheduledAdmission) -> Any:
+                async with sessions() as writer:
+                    await writer.execute(text("SET LOCAL lock_timeout = '250ms'"))
+                    with pytest.raises(DBAPIError) as error:
+                        await compare_and_set_in(
+                            writer, agent_id, change, enrollment.version, actor
+                        )
+                    assert error.value.orig.sqlstate == "55P03"
+                    blocked.append(signal.wrapper.run_id)
+                return await original(self, session, signal)
+
+            monkeypatch.setattr(factory_scheduled_intake.ScheduledItems, "write", write)
+            async with httpx.AsyncClient() as http:
+                await poll_once(sessions, get_settings(), http)
+
+            off = await store.compare_and_set(agent_id, change, enrollment.version, actor)
+            assert off == PolicyUpdated(version=enrollment.version + 1)
+            assert (await store.resolve(agent_id, workflow)).level == AutonomyLevel.OFF
+        finally:
+            await engine.dispose()
+
+    run_id = next(_RUNS)
+    scheduled.runs.answer(run_id, (admission(run_id),))
+    asyncio.run(go())
+    assert blocked == [run_id]
+    [item] = _items()
+    assert item["work_item_id"] is not None
+
+
 def test_policy_switched_off_during_resolution_defers_admission(
     scheduled: Scheduled, monkeypatch: pytest.MonkeyPatch
 ) -> None:
