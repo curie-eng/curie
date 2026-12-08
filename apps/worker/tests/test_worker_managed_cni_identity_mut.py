@@ -26,10 +26,13 @@ from curie_worker.managed_cni_identity import (
     ModeKey,
     Placement,
     ProviderEntry,
+    Requirement,
     Toleration,
     WorkloadRef,
     api_version,
     cni_digest,
+    eligible_nodes,
+    live,
     managed_cni_fact,
     observe_identity,
     observe_kube_proxy,
@@ -252,6 +255,15 @@ def test_mode_regex_finds_quoted_and_unquoted_values() -> None:
 # ---------------------------------------------------------------------------
 
 
+def test_live_accepts_only_a_live_dict() -> None:
+    value = {"metadata": {"deletionTimestamp": None}, "a": 1}
+    assert live(value) is value
+    refuses(live, ["not", "a", "dict"])
+    refuses(live, {"metadata": {"deletionTimestamp": "now"}})
+    # An empty string is not ``None``: a terminating object is refused.
+    refuses(live, {"metadata": {"deletionTimestamp": ""}})
+
+
 @pytest.mark.parametrize(
     "key", ["desiredNumberScheduled", "numberReady", "updatedNumberScheduled", "numberAvailable"]
 )
@@ -293,6 +305,15 @@ def test_rolled_out_deployment_defaults_to_one_replica() -> None:
     refuses(rolled_out, "agent", value, None)
 
 
+def test_rolled_out_deployment_requires_ready_and_updated() -> None:
+    value = deployment(replicas=2)
+    value["status"]["readyReplicas"] = 1
+    refuses(rolled_out, "agent", value, None)
+    value = deployment(replicas=2)
+    value["status"]["updatedReplicas"] = 1
+    refuses(rolled_out, "agent", value, None)
+
+
 def test_rolled_out_deployment_surplus_check_needs_the_replica_count() -> None:
     value = deployment(replicas=2)
     value["status"]["replicas"] = 3
@@ -313,6 +334,12 @@ def test_rolled_out_deployment_replica_type_and_kind() -> None:
     value["status"]["updatedReplicas"] = 0
     value["status"]["replicas"] = 0
     refuses(rolled_out, "agent", value, None)
+
+
+def test_rolled_out_requires_string_images() -> None:
+    value = ds()
+    value["spec"]["template"]["spec"]["containers"][0]["image"] = 5
+    refuses(rolled_out, "kube-proxy", value, None, pinned=False)
 
 
 # ---------------------------------------------------------------------------
@@ -559,6 +586,18 @@ def test_toleration_semantics() -> None:
     assert Toleration(key="k", effect="").tolerates({"key": "k", "effect": "NoExecute"})
 
 
+def test_requirement_semantics() -> None:
+    labels = {"pool": "protected"}
+    assert Requirement("pool", "Exists").matches(labels)
+    assert not Requirement("missing", "Exists").matches(labels)
+    assert Requirement("missing", "DoesNotExist").matches(labels)
+    assert not Requirement("pool", "DoesNotExist").matches(labels)
+    assert Requirement("pool", "In", ("protected",)).matches(labels)
+    assert not Requirement("pool", "In", ("other",)).matches(labels)
+    assert Requirement("pool", "NotIn", ("other",)).matches(labels)
+    assert not Requirement("pool", "NotIn", ("protected",)).matches(labels)
+
+
 def test_placement_of_defaults_to_no_constraints() -> None:
     placement = Placement.of({})
     assert placement.node_selector == {}
@@ -614,6 +653,15 @@ def test_placement_admits_the_node_selector_and_terms() -> None:
     assert not placement.admits(base_node(labels={}))
 
 
+def test_eligible_nodes_requires_a_placement_and_uses_admits() -> None:
+    refuses(eligible_nodes, [base_node()], [])
+    placement = Placement.of({"nodeSelector": {"kubernetes.io/os": "linux"}})
+    assert [item["metadata"]["name"] for item in eligible_nodes([base_node()], [placement])] == [
+        "n1"
+    ]
+    assert eligible_nodes([base_node(labels={"kubernetes.io/os": "other"})], [placement]) == []
+
+
 # ---------------------------------------------------------------------------
 # CniIdentity and image digests
 # ---------------------------------------------------------------------------
@@ -642,6 +690,14 @@ def test_cni_identity_of_requires_exactly_the_members() -> None:
     refuses(CniIdentity.of, {k: v for k, v in document.items() if k != "ip_families"})
     refuses(CniIdentity.of, document | {"extra": 1})
     refuses(CniIdentity.of, full_document(ip_families=("ipv4",)) | {"x": 2})
+
+
+def test_image_digest_extracts_only_the_sha256_suffix() -> None:
+    assert mci._image_digest("docker-pullable://x@sha256:" + DIGEST_A) == "sha256:" + DIGEST_A
+    assert mci._image_digest("x@sha256:" + DIGEST_A) == "sha256:" + DIGEST_A
+    refuses(mci._image_digest, TAG_IMAGE)
+    refuses(mci._image_digest, "x@sha256:" + "a" * 63)
+    refuses(mci._image_digest, "x@sha256:" + DIGEST_A + "suffix")
 
 
 # ---------------------------------------------------------------------------
@@ -696,6 +752,17 @@ def test_pod_digests_require_a_successful_or_live_init_container() -> None:
         status_entry("install", state={"running": {}})
     ]
     assert mci._pod_digests([ready_sidecar])
+
+
+def test_pod_digests_require_one_digest_per_container_across_pods() -> None:
+    first = base_pod(name="p1")
+    second = base_pod(name="p2")
+    second["status"]["containerStatuses"] = [status_entry("c", "x@sha256:" + DIGEST_B)]
+    refuses(mci._pod_digests, [first, second])
+    same = base_pod(name="p3")
+    assert mci._pod_digests([first, same]) == [
+        {"container": "c", "image_digest": "sha256:" + DIGEST_A}
+    ]
 
 
 def test_pod_digests_refuse_empty_and_non_string_image_ids() -> None:
@@ -938,6 +1005,61 @@ def test_kube_proxy_requires_coverage_of_eligible_nodes() -> None:
         app_pods=[proxy_pod("n1")],
     )
     refuses(run, mci._kube_proxy_dataplane(reader, minimal_entry(), ["n1", "n2"]))
+
+
+def static_pod(node: str, mode: str = "ipvs", name: str = "kube-proxy") -> dict[str, Any]:
+    pod = base_pod(name=f"{name}-{node}", node=node, owner_kind="Node", owner_uid="uid-" + node)
+    pod["metadata"]["labels"] = {"component": "kube-proxy"}
+    pod["status"]["containerStatuses"][0]["name"] = "kube-proxy"
+    pod["spec"]["containers"] = [
+        {"name": "kube-proxy", "command": ["kube-proxy", f"--proxy-mode={mode}"]}
+    ]
+    return pod
+
+
+def test_kube_proxy_static_pods_must_own_the_app_pods_and_cover_nodes() -> None:
+    pods = [static_pod("n1"), static_pod("n2")]
+    foreign = proxy_pod("n1")
+    foreign["metadata"]["uid"] = "foreign"
+    refuses(
+        run,
+        mci._kube_proxy_dataplane(
+            proxy_reader(static=pods, app_pods=[foreign]), minimal_entry(), ["n1", "n2"]
+        ),
+    )
+    refuses(
+        run,
+        mci._kube_proxy_dataplane(
+            proxy_reader(static=[static_pod("n1")]), minimal_entry(), ["n1", "n2"]
+        ),
+    )
+
+
+def test_kube_proxy_static_beside_a_daemonset_is_ambiguous() -> None:
+    refuses(
+        run,
+        mci._kube_proxy_dataplane(
+            proxy_reader(
+                named=ds(desired=2),
+                labelled=[ds(desired=2)],
+                app_pods=[proxy_pod("n1"), proxy_pod("n2")],
+                static=[static_pod("n1")],
+            ),
+            minimal_entry(),
+            ["n1", "n2"],
+        ),
+    )
+
+
+def test_kube_proxy_absent_requires_no_pods_and_lists_every_form() -> None:
+    result = run(mci._kube_proxy_dataplane(proxy_reader(named=None), minimal_entry(), ["n1"]))
+    assert result == {"form": "absent", "checked": mci._KUBE_PROXY_CHECKED}
+    refuses(
+        run,
+        mci._kube_proxy_dataplane(
+            proxy_reader(named=None, app_pods=[proxy_pod("n1")]), minimal_entry(), ["n1"]
+        ),
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -1194,6 +1316,24 @@ def test_managed_cni_fact_refuses_a_duplicate_observation_key() -> None:
 # ---------------------------------------------------------------------------
 
 
+def api_client() -> ManagedIdentityAPI:
+    client = ManagedIdentityAPI.__new__(ManagedIdentityAPI)
+    client._paths = integration_provider().paths()
+    return client
+
+
+def test_managed_identity_api_read_checks_the_path_allowlist() -> None:
+    client = api_client()
+
+    async def fake_json(method: str, path: str, value: Any = None) -> dict[str, Any]:
+        return {"path": path, "method": method}
+
+    client._json = fake_json  # type: ignore[method-assign]
+    assert run(client.read(ADDON_PATH)) == {"path": ADDON_PATH, "method": "GET"}
+    refuses(run, client.read("/api/v1/namespaces/kube-system/secrets/x"))
+    refuses(run, client.read("/apis/apps/v1/namespaces/kube-system/replicasets"))
+
+
 def test_managed_identity_api_review_wraps_the_attributes() -> None:
     client = ManagedIdentityAPI.__new__(ManagedIdentityAPI)
     captured: list[tuple[Any, ...]] = []
@@ -1212,6 +1352,27 @@ def test_managed_identity_api_review_wraps_the_attributes() -> None:
     assert captured == [
         ("sa", ["g1", "g2"], ResourceAttributes(verb="get", group="", resource="nodes"))
     ]
+
+
+def test_managed_identity_api_read_role_paths_and_validation() -> None:
+    client = api_client()
+
+    async def fake_json(method: str, path: str, value: Any = None) -> dict[str, Any]:
+        return {"path": path}
+
+    client._json = fake_json  # type: ignore[method-assign]
+    assert run(client.read_role("ClusterRole", "", "system:basic-user")) == {
+        "path": "/apis/rbac.authorization.k8s.io/v1/clusterroles/system:basic-user"
+    }
+    assert run(client.read_role("Role", "kube-system", "kubeadm:kubelet-config")) == {
+        "path": "/apis/rbac.authorization.k8s.io/v1/namespaces/kube-system/roles/"
+        + "kubeadm:kubelet-config"
+    }
+    refuses(run, client.read_role("ClusterRole", "kube-system", "reads"))
+    refuses(run, client.read_role("Role", "Kube", "reads"))
+    refuses(run, client.read_role("Role", "", "reads"))
+    refuses(run, client.read_role("Secret", "kube-system", "reads"))
+    refuses(run, client.read_role("ClusterRole", "", "system:../secrets"))
 
 
 # ---------------------------------------------------------------------------

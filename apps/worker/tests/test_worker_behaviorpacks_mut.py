@@ -3,14 +3,16 @@
 The existing suite pins the headline behavior (bare greeting matching, seeded
 sampling, pack resolution). This file pins the parts a mutation would otherwise
 slip through: the normalization/de-elongation helpers, the exact seeded pick
-(including the salt), the boundaries in ``coerce_setting``, the ``from_config``
-totality warnings, the frozen model defaults, and the
+(including the salt), every error message and boundary in ``coerce_setting``,
+the ``from_config`` totality warnings, the frozen model defaults, and the
 ``ensure_hub_button`` delegation details.
 """
 
 from __future__ import annotations
 
 import logging
+from collections import UserDict
+from types import MappingProxyType
 
 import pytest
 from curie_worker.behaviorpacks import (
@@ -88,6 +90,12 @@ def test_matches_bare_skips_empty_phrases() -> None:
     assert _matches_bare(("!!!",), "there") is False
     assert _matches_bare(("",), "there") is False
     assert _matches_bare(("!!!", "hi"), "hi") is True
+
+
+def test_matches_bare_allows_only_filler_after_phrase() -> None:
+    assert _matches_bare(("hi",), "hi there team") is True
+    assert _matches_bare(("hi",), "hi everyone folks peeps") is True
+    assert _matches_bare(("hi",), "hi cow") is False
 
 
 # -- sample_load / sample_tip -------------------------------------------------
@@ -272,6 +280,12 @@ def test_from_config_malformed_nested_pack_warns_and_is_total(
     assert len(messages) == 1
     assert "malformed behavior_packs" in messages[0]
     assert "nav.enabled" in messages[0]
+
+
+def test_from_config_accepts_a_mapping_subclass() -> None:
+    data: dict[str, object] = {"greeting": {"enabled": True, "phrases": ["hi"], "reply": "yo"}}
+    for mapping in (UserDict(data), MappingProxyType(data)):
+        assert BehaviorPacks.from_config(mapping).greeting.reply == "yo"
 
 
 def test_from_config_normalizes_nested_lists_to_tuples() -> None:

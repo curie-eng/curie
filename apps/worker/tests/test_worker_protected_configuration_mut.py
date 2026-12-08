@@ -291,6 +291,10 @@ def test_credential_generation_grammar_and_ceiling(generation, accepted):
         _refused(profile)
 
 
+def test_credential_generation_must_be_a_string():
+    _refused(_with(("runner", "model_credential_ref", "generation"), 1))
+
+
 @pytest.mark.parametrize(
     "credential_path",
     [
@@ -340,6 +344,21 @@ def test_credential_id_opaque_reference_grammar(credential_id, accepted):
         assert _parse(profile).as_dict() is not None
     else:
         _refused(profile)
+
+
+def test_model_and_history_credentials_must_differ():
+    profile = _profile()
+    profile["bindings"]["history_signing_credential_ref"] = dict(
+        profile["runner"]["model_credential_ref"]
+    )
+    _refused(profile)
+
+    profile = _profile()
+    profile["bindings"]["history_signing_credential_ref"] = {
+        "id": profile["runner"]["model_credential_ref"]["id"],
+        "generation": "2",
+    }
+    assert _parse(profile).as_dict() is not None
 
 
 @pytest.mark.parametrize(
@@ -449,6 +468,48 @@ def test_url_length_ceiling_is_2048():
 
 
 @pytest.mark.parametrize(
+    "path", [("launch", "runner_image_digest"), ("launch", "fetch_image_digest")]
+)
+def test_image_digest_grammar(path):
+    assert _parse(_with(path, "sha256:" + "0" * 64)).as_dict() is not None
+    for bad in (
+        "sha256:" + "A" * 64,
+        "sha512:" + "a" * 64,
+        "sha256:" + "a" * 63,
+        "sha256:" + "a" * 65,
+        "a" * 64,
+        "sha256:" + "g" * 64,
+    ):
+        _refused(_with(path, bad))
+
+
+def test_launch_config_sha256_must_be_lowercase_hex_64():
+    path = ("launch", "substrate", "launch_config_sha256")
+    assert _parse(_with(path, "0" * 64)).as_dict() is not None
+    for bad in ("A" * 64, "2" * 63, "2" * 65, "2" * 63 + "g"):
+        _refused(_with(path, bad))
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        ("launch", "init_image_digests"),
+        ("bindings", "qualified_connectors"),
+    ],
+)
+def test_first_profile_requires_empty_closed_lists(path):
+    assert _parse(_with(path, [])).as_dict() is not None
+    for bad in (
+        ["sha256:" + "a" * 64],
+        [{"id": "connector/example"}],
+        "[]",
+        None,
+        {},
+    ):
+        _refused(_with(path, bad))
+
+
+@pytest.mark.parametrize(
     "path",
     [
         ("policy", "tool_access"),
@@ -499,6 +560,14 @@ def test_closed_objects_refuse_added_keys(path):
     _refused(profile)
 
 
+def test_top_level_and_nested_objects_must_be_mappings():
+    manifest = _manifest(_profile())
+    for key in ("runner", "policy", "launch", "bindings"):
+        _refused(_with((key,), []), manifest)
+    _refused(_with(("launch", "substrate"), "docker"), manifest)
+    _refused(_with(("launch", "resources"), "large"), manifest)
+
+
 def test_policy_flags_are_all_false_booleans():
     for key in (
         "lifecycle_hooks",
@@ -544,6 +613,12 @@ def test_fixed_runner_constants_and_false_flags(path, value):
     _refused(_with(path, value))
 
 
+def test_false_flags_accept_only_boolean_false():
+    profile = _profile()
+    assert _parse(profile).as_dict()["runner"]["false_completion_check"] is False
+    assert _parse(profile).as_dict()["runner"]["fake_model"] is False
+
+
 @pytest.mark.parametrize(
     "change",
     [
@@ -557,6 +632,25 @@ def test_fixed_runner_constants_and_false_flags(path, value):
 def test_manifest_tuple_disagreement_is_refused(change):
     profile = _profile()
     _refused(profile, _manifest(profile, **change))
+
+
+def test_uppercase_manifest_digest_disagrees():
+    profile = _profile()
+    digest = hashlib.sha256(_canonical(profile)).hexdigest()
+    _refused(profile, _manifest(profile, execution_config_digest=digest.upper()))
+
+
+def test_manifest_must_expose_a_mapping_via_as_dict():
+    profile = _profile()
+    assert _parse(profile, _manifest(profile)).as_dict() == profile
+    for manifest in (
+        _Manifest(None),
+        _Manifest([]),
+        _Manifest("value"),
+        _Manifest({}),
+        object(),
+    ):
+        _refused(profile, manifest)
 
 
 def test_manifest_missing_any_bound_key_is_refused():

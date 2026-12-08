@@ -126,6 +126,15 @@ def test_dependency_container_helpers_reject_malformed_values(
     assert str(_raises_value_error(getattr(validation, fn_name), value)) == message
 
 
+def test_dependency_helpers_accept_valid_values_including_whitespace() -> None:
+    validation = _validation()
+    table = {"a": 1}
+    assert validation._dependency_table(table) is table
+    items = ["a"]
+    assert validation._dependency_list(items) is items
+    assert validation._dependency_string(" ") == " "
+
+
 # ---------------------------------------------------------------------------
 # Python source resolution
 # ---------------------------------------------------------------------------
@@ -178,6 +187,22 @@ def test_python_source_is_local_malformed_inputs(value: object, message: str) ->
 # ---------------------------------------------------------------------------
 # Python manifest names
 # ---------------------------------------------------------------------------
+
+
+def test_python_manifest_collects_every_requirement_source() -> None:
+    validation = _validation()
+    names = validation._python_manifest_names(
+        {
+            "project": {
+                "dependencies": ["a>=1"],
+                "optional-dependencies": {"extra": ["b"]},
+            },
+            "dependency-groups": {"test": ["c", {"include-group": "other"}]},
+            "tool": {"uv": {"dev-dependencies": ["d"]}},
+            "build-system": {"requires": ["e"]},
+        }
+    )
+    assert names == {"a", "b", "c", "d", "e"}
 
 
 def test_python_manifest_skips_locally_resolved_sources() -> None:
@@ -262,6 +287,21 @@ def test_cargo_name_rejects_empty_string_as_malformed_string() -> None:
     validation = _validation()
     assert str(_raises_value_error(validation._cargo_name, "")) == (
         "dependency string is malformed"
+    )
+
+
+@pytest.mark.parametrize(
+    "dependency",
+    [
+        {"path": "../local"},
+        {"workspace": True},
+        {"path": "../local", "version": "1"},
+    ],
+)
+def test_cargo_manifest_skips_local_only_dependencies(dependency: dict[str, object]) -> None:
+    validation = _validation()
+    assert validation._cargo_manifest_names({"dependencies": {"a": dependency}}) == (
+        {"a"} if "version" in dependency else set()
     )
 
 
@@ -1069,6 +1109,31 @@ def test_validate_runs_git_with_expected_arguments(tmp_path: Path, monkeypatch: 
     assert recorded[2][1]["capture_output"] is True
     assert recorded[3][1]["stdout"] is subprocess.DEVNULL
     assert recorded[4][1]["stderr"] is subprocess.PIPE
+
+
+def test_validate_accepts_two_sorted_paths_in_any_declared_order(tmp_path: Path) -> None:
+    validation = _validation()
+    repo = _prepared_repo(tmp_path)
+    archive = _archive(repo)
+    (repo / "README.md").write_text("changed\n")
+    (repo / "b.txt").write_text("new\n")
+    subprocess.run(["git", "add", "-A"], cwd=repo, check=True)
+    patch = subprocess.run(
+        ["git", "diff", "--cached", "--binary", "--no-renames"],
+        cwd=repo,
+        check=True,
+        capture_output=True,
+    ).stdout
+
+    for paths in (("README.md", "b.txt"), ("b.txt", "README.md")):
+        validation.validate_snapshot_against_base(
+            _git_coordinator(archive),
+            thread_key="t",
+            snapshot=_snapshot(paths, patch),
+            scratch_root=tmp_path,
+            protected_paths=(),
+            allow_dependency_additions=False,
+        )
 
 
 def test_validate_refuses_duplicate_declared_paths(tmp_path: Path) -> None:
