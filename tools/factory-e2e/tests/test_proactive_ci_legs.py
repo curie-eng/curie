@@ -2213,6 +2213,27 @@ def test_live_decisions_use_each_actor_surface_and_continue_once(
         assert observed["duplicate"] == "already_decided"
 
 
+@pytest.mark.parametrize("seed", ["github-once", "slack-always", "unknown"])
+def test_live_scripted_decision_plan_requires_a_resume_transcript(tmp_path, monkeypatch, seed):
+    """A scripted decision case resumes on a second script, so a plan without
+    one is refused before any install, not as a KeyError mid-run."""
+    import proactive_ci_live as live
+    from proactive_ci_fixture import SEEDS
+    from proactive_ci_observation import Unverified
+
+    started = []
+    monkeypatch.setattr(live, "_fixture_owned", lambda *_: None)
+    monkeypatch.setattr(live, "_run_candidate", lambda *a: started.append(a) or {"status": "pass"})
+    plan = {"seed": seed, "model_mode": "scripted", "transcript": "first.json"}
+    if seed == "slack-always":
+        plan["followup"] = {"model_mode": "scripted", "transcript": "raised.json"}
+    target = FixtureTarget(**{**TARGET, "assertion": SEEDS[seed].assertion})
+
+    with pytest.raises(Unverified, match="scheduled_resume_transcript_missing"):
+        live.live_scheduled_repair({"scheduled_repair": plan}, target, "c" * 40, tmp_path)
+    assert not started
+
+
 def test_live_slack_decision_settles_only_after_the_workers_resume(monkeypatch):
     """A Slack answer reaches the decision route only through a worker, so the
     decision turn answers while the workers are held and settles afterwards."""
@@ -2519,7 +2540,6 @@ def test_live_campaign_records_an_unreadable_seed_run_as_its_rows(tmp_path, monk
                 return True
         raise live.fe.PreflightFailed(f"timed out after {seconds}s waiting for {label}")
 
-    monkeypatch.setitem(sys.modules, "proactive_ci_scope", None)
     monkeypatch.setattr(
         live,
         "_fixture_owned",
@@ -2534,13 +2554,10 @@ def test_live_campaign_records_an_unreadable_seed_run_as_its_rows(tmp_path, monk
     monkeypatch.setattr(
         live,
         "live_scheduled_repair",
-        lambda config, target, *_: {
-            "status": "pass",
-            "run_ids": [7],
-            "fixture_head_sha": target.head_sha,
-        },
+        lambda config, target, *_: recorded_repair(config["scheduled_repair"]["seed"], target),
     )
     monkeypatch.setattr(live, "live_scheduled_exclusions", lambda *_: {"status": "pass"})
+    monkeypatch.setattr(live, "live_false_success", lambda *_: {"status": "pass"})
     config = {
         "mode": "live",
         "fixture": TARGET,
@@ -2561,89 +2578,6 @@ def test_live_campaign_records_an_unreadable_seed_run_as_its_rows(tmp_path, monk
             "fail",
             "fixture_seed_wrapper_unreadable",
         )
-
-
-@pytest.mark.parametrize("seed", ["github-once", "slack-always", "unknown"])
-def test_live_scripted_decision_plan_requires_a_resume_transcript(tmp_path, monkeypatch, seed):
-    """A scripted decision case resumes on a second script, so a plan without
-    one is refused before any install, not as a KeyError mid-run."""
-    import proactive_ci_live as live
-    from proactive_ci_fixture import SEEDS
-    from proactive_ci_observation import Unverified
-
-    started = []
-    monkeypatch.setattr(live, "_fixture_owned", lambda *_: None)
-    monkeypatch.setattr(live, "_run_candidate", lambda *a: started.append(a) or {"status": "pass"})
-    plan = {"seed": seed, "model_mode": "scripted", "transcript": "first.json"}
-    if seed == "slack-always":
-        plan["followup"] = {"model_mode": "scripted", "transcript": "raised.json"}
-    target = FixtureTarget(**{**TARGET, "assertion": SEEDS[seed].assertion})
-
-    with pytest.raises(Unverified, match="scheduled_resume_transcript_missing"):
-        live.live_scheduled_repair({"scheduled_repair": plan}, target, "c" * 40, tmp_path)
-    assert not started
-
-
-def _paged_actors(pages, deleted):
-    import proactive_ci_live_actors
-
-    def slack(role, method, **fields):
-        if method == "conversations.history":
-            assert fields["oldest"] == "1.5"
-            return pages[fields.get("cursor")]
-        if method == "conversations.replies":
-            return {"ok": True, "messages": [{"ts": fields["ts"], "bot_id": "fixture-bot"}]}
-        assert (role, method) == ("bot", "chat.delete") or role == "writer"
-        deleted.append(fields["ts"])
-        return {"ok": True}
-
-    actors = object.__new__(proactive_ci_live_actors.LiveActors)
-    actors.bot_id = "fixture-bot"
-    actors.channel = "fixture-channel"
-    actors.roots, actors.messages = set(), set()
-    actors.owned_items = {"7f7c1ba3-cfd2-41a4-95bd-3067177298ec"}
-    actors.since = "1.5"
-    actors.slack = slack
-    return actors
-
-
-def test_live_actor_cleanup_pages_through_the_window_to_an_owned_root():
-    """A busy channel pushes the owned factory root onto a later page of the
-    bounded history window."""
-    item = "7f7c1ba3-cfd2-41a4-95bd-3067177298ec"
-    unrelated = [{"ts": f"9.{n:03d}", "text": "unrelated"} for n in range(200)]
-    pages = {
-        None: {
-            "ok": True,
-            "messages": unrelated,
-            "has_more": True,
-            "response_metadata": {"next_cursor": "page-2"},
-        },
-        "page-2": {
-            "ok": True,
-            "messages": [{"ts": "2.0", "bot_id": "fixture-bot", "text": f"Factory run {item}"}],
-            "has_more": False,
-        },
-    }
-    deleted = []
-    actors = _paged_actors(pages, deleted)
-
-    assert actors.cleanup() == {"deleted_messages": 1}
-    assert deleted == ["2.0"]
-
-
-def test_live_actor_cleanup_deletes_known_messages_before_refusing_an_unfinished_scan():
-    from proactive_ci_observation import Unverified
-
-    pages = {None: {"ok": True, "messages": [], "has_more": True}}
-    deleted = []
-    actors = _paged_actors(pages, deleted)
-    actors.roots.add("3.0")
-    actors.messages.add(("writer", "3.1"))
-
-    with pytest.raises(Unverified, match="fixture_slack_cleanup_history_unverified"):
-        actors.cleanup()
-    assert deleted == ["3.1", "3.0"]
 
 
 def campaign_config():
@@ -3214,6 +3148,68 @@ def test_live_actor_finds_and_cleans_the_public_role_factory_root(monkeypatch):
     actors.roots.clear()
     assert actors.cleanup() == {"deleted_messages": 2}
     assert deleted == ["2.1", "2.0"]
+
+
+def _paged_actors(pages, deleted):
+    import proactive_ci_live_actors
+
+    def slack(role, method, **fields):
+        if method == "conversations.history":
+            assert fields["oldest"] == "1.5"
+            return pages[fields.get("cursor")]
+        if method == "conversations.replies":
+            return {"ok": True, "messages": [{"ts": fields["ts"], "bot_id": "fixture-bot"}]}
+        assert (role, method) == ("bot", "chat.delete") or role == "writer"
+        deleted.append(fields["ts"])
+        return {"ok": True}
+
+    actors = object.__new__(proactive_ci_live_actors.LiveActors)
+    actors.bot_id = "fixture-bot"
+    actors.channel = "fixture-channel"
+    actors.roots, actors.messages = set(), set()
+    actors.owned_items = {"7f7c1ba3-cfd2-41a4-95bd-3067177298ec"}
+    actors.since = "1.5"
+    actors.slack = slack
+    return actors
+
+
+def test_live_actor_cleanup_pages_through_the_window_to_an_owned_root():
+    """A busy channel pushes the owned factory root onto a later page of the
+    bounded history window."""
+    item = "7f7c1ba3-cfd2-41a4-95bd-3067177298ec"
+    unrelated = [{"ts": f"9.{n:03d}", "text": "unrelated"} for n in range(200)]
+    pages = {
+        None: {
+            "ok": True,
+            "messages": unrelated,
+            "has_more": True,
+            "response_metadata": {"next_cursor": "page-2"},
+        },
+        "page-2": {
+            "ok": True,
+            "messages": [{"ts": "2.0", "bot_id": "fixture-bot", "text": f"Factory run {item}"}],
+            "has_more": False,
+        },
+    }
+    deleted = []
+    actors = _paged_actors(pages, deleted)
+
+    assert actors.cleanup() == {"deleted_messages": 1}
+    assert deleted == ["2.0"]
+
+
+def test_live_actor_cleanup_deletes_known_messages_before_refusing_an_unfinished_scan():
+    from proactive_ci_observation import Unverified
+
+    pages = {None: {"ok": True, "messages": [], "has_more": True}}
+    deleted = []
+    actors = _paged_actors(pages, deleted)
+    actors.roots.add("3.0")
+    actors.messages.add(("writer", "3.1"))
+
+    with pytest.raises(Unverified, match="fixture_slack_cleanup_history_unverified"):
+        actors.cleanup()
+    assert deleted == ["3.1", "3.0"]
 
 
 def test_live_actor_cleanup_reads_only_the_history_since_the_actors_started():
