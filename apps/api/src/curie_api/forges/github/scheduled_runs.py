@@ -103,8 +103,20 @@ ACTIONS_BOT_LOGIN = "github-actions[bot]"
 _TRANSIENT_CLIENT_ERRORS = frozenset({408, 429})
 
 
-def _dispatch_refused(status: int) -> bool:
-    return 400 <= status < 500 and status not in _TRANSIENT_CLIENT_ERRORS
+def _dispatch_refused(response: httpx.Response) -> bool:
+    """Whether GitHub definitely refused the dispatch, not merely throttled it.
+
+    GitHub signals an exhausted primary budget as a 403 with
+    ``x-ratelimit-remaining: 0`` and a secondary limit as a 403 or 429 with
+    ``retry-after``. Both pass when sent again, so they stay ambiguous.
+    """
+
+    if not 400 <= response.status_code < 500 or response.status_code in _TRANSIENT_CLIENT_ERRORS:
+        return False
+    return (
+        response.headers.get("x-ratelimit-remaining") != "0"
+        and "retry-after" not in response.headers
+    )
 
 
 WORK_ITEM_KEY_PREFIX = "scheduled-ci:v1:"
@@ -604,7 +616,7 @@ class GitHubScheduledRuns:
             body = response.json() if response.status_code == 200 else None
         except (_Stop, httpx.HTTPError, ValueError):
             raise ScheduledRunUnavailable("nightly_dispatch_unconfirmed") from None
-        if _dispatch_refused(response.status_code):
+        if _dispatch_refused(response):
             # GitHub answered and refused; no run exists, and repeating the
             # same request cannot succeed until the App is fixed.
             raise ScheduledDispatchRefused

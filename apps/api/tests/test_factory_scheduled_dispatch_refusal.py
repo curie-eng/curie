@@ -238,8 +238,25 @@ def _timeout() -> httpx.Response:
         lambda: httpx.Response(408, json={"message": "Request Timeout"}),
         lambda: httpx.Response(429, json={"message": "Too many requests"}),
         lambda: httpx.Response(200, json={}),
+        # GitHub's own signals for an exhausted primary budget and a secondary
+        # limit on a 403: both pass when sent again, so neither is a refusal.
+        lambda: httpx.Response(
+            403, headers={"x-ratelimit-remaining": "0"}, json={"message": "API rate limit exceeded"}
+        ),
+        lambda: httpx.Response(
+            403, headers={"retry-after": "60"}, json={"message": "secondary rate limit"}
+        ),
     ],
-    ids=["timeout", "status_500", "status_503", "status_408", "status_429", "status_200_empty"],
+    ids=[
+        "timeout",
+        "status_500",
+        "status_503",
+        "status_408",
+        "status_429",
+        "status_200_empty",
+        "status_403_primary_limit",
+        "status_403_secondary_limit",
+    ],
 )
 def test_ambiguous_dispatch_waits_for_the_deadline_without_redispatch(
     gate: Callable[..., RepairVerdict],

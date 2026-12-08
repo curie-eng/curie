@@ -1684,8 +1684,10 @@ dispatch was refused and names the likely missing **Actions: Read and write**,
 and the Reason line on the pull request comment reads
 `nightly_dispatch_refused`. The refusal is recorded, so the same request never
 dispatches that nightly again. A dispatch whose answer is lost, times out, is
-answered with HTTP 408 or 429, or is a server error is not a refusal: the request keeps waiting
-and ends not verified at the CI deadline, with no second dispatch.
+answered with HTTP 408 or 429, is a 403 that carries a rate limit signal
+(`x-ratelimit-remaining: 0` or `retry-after`), or is a server error is not a
+refusal: the request keeps waiting and ends not verified at the CI deadline,
+with no second dispatch.
 Existing App owners must raise Actions to **Read and write** in the App's
 permissions settings, then have the updated permissions accepted on every
 installation.
