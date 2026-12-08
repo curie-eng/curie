@@ -2297,8 +2297,19 @@ def test_live_slack_decision_settles_only_after_the_workers_resume(monkeypatch):
     assert settle() == {"duplicate": "already_decided"}
 
 
-@pytest.mark.parametrize("changed_base", [False, True])
-def test_live_fixture_reset_only_advances_the_owned_registered_seed(monkeypatch, changed_base):
+@pytest.mark.parametrize(
+    ("seed", "changed_base", "gap", "allowed"),
+    [
+        ("raised-level", False, False, True),
+        ("raised-level", True, False, False),
+        ("raised-level", False, True, False),
+        ("ineffective", False, True, True),
+        ("ineffective", True, True, False),
+    ],
+)
+def test_live_fixture_reset_only_advances_the_owned_registered_seed(
+    monkeypatch, seed, changed_base, gap, allowed
+):
     import proactive_ci_live as live
     from proactive_ci_observation import Unverified
 
@@ -2309,11 +2320,14 @@ def test_live_fixture_reset_only_advances_the_owned_registered_seed(monkeypatch,
     monkeypatch.setattr(
         live,
         "_fixture_owned",
-        lambda _: ({"default_branch": "main", "seeds": {"raised-level": seed_head}}, repo, wrapper),
+        lambda _: ({"default_branch": "main", "seeds": {seed: seed_head}}, repo, wrapper),
     )
     reads = {
         f"{repo}/git/ref/heads/main": {"object": {"sha": "3" * 40 if changed_base else old_head}},
-        f"{repo}/git/commits/{seed_head}": {"sha": seed_head, "parents": [{"sha": old_head}]},
+        f"{repo}/git/commits/{seed_head}": {
+            "sha": seed_head,
+            "parents": [{"sha": "4" * 40 if gap else old_head}],
+        },
         f"{repo}/actions/runs/20": {
             "id": 20,
             "head_sha": seed_head,
@@ -2337,12 +2351,12 @@ def test_live_fixture_reset_only_advances_the_owned_registered_seed(monkeypatch,
 
     monkeypatch.setattr(live, "_admin", requests)
     monkeypatch.setattr(live.fe, "_wait", wait)
-    if changed_base:
+    if not allowed:
         with pytest.raises(Unverified, match="fixture_seed_base_moved"):
-            live._reset_fixture_ref({"fixture": TARGET}, old_head, "raised-level", seed_head)
+            live._reset_fixture_ref({"fixture": TARGET}, old_head, seed, seed_head)
         assert not seen
     else:
-        run = live._reset_fixture_ref({"fixture": TARGET}, old_head, "raised-level", seed_head)
+        run = live._reset_fixture_ref({"fixture": TARGET}, old_head, seed, seed_head)
         assert run == 20
         assert seen == [
             ("PATCH", f"{repo}/git/refs/heads/main", {"sha": seed_head, "force": False}),
@@ -2848,6 +2862,20 @@ def test_live_campaign_resume(tmp_path, monkeypatch, product_change):
             reserve_session(ledger, next_head, "over the limit", 8192, expected_slot=13)
 
 
+def test_live_campaign_runs_scripted_control_after_a_failed_scope_seed(tmp_path, monkeypatch):
+    import proactive_ci
+
+    def failed(*_):
+        return {"status": "fail", "reason": "scheduled_turn_failed"}
+
+    timeline = stub_campaign(monkeypatch, failed)
+    report = proactive_ci.execute("verify", "c" * 40, campaign_config(), tmp_path, "all")
+    rows = {row["case"]: row for row in report["cases"]}
+    assert rows["scope"]["status"] == "fail"
+    assert rows["false-success"]["status"] == "pass"
+    assert [name for name, _ in timeline] == ["exclusions", "service", "false-success"]
+
+
 def test_live_campaign_reads_exclusions_before_any_seed_turns_the_target_red(tmp_path, monkeypatch):
     """already_fixed judges the newest completed child run on the target ref.
 
@@ -2895,6 +2923,7 @@ def test_live_cli_records_an_invalid_route_after_a_consumed_slot(tmp_path, monke
     def external_effect(*_args, **_kwargs):
         pytest.fail("The invalid route reached install or model reservation")
 
+    monkeypatch.setattr(proactive_ci, "_campaign_preflight", lambda *_: {})
     monkeypatch.setattr(proactive_ci, "run_leg", lambda *_: {"status": "pass"})
     monkeypatch.setattr(
         proactive_ci, "_verify_settings", lambda *_: {"status": "pass", "case": "settings"}

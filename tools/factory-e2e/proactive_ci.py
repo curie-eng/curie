@@ -398,6 +398,26 @@ def _campaign_judge(
     return row
 
 
+def _campaign_preflight(
+    config: dict[str, Any],
+    fixture: FixtureTarget,
+    candidate: str,
+    evidence: Path,
+    reused: dict[str, dict[str, Any] | None],
+) -> dict[str, str]:
+    plans = config["campaign_seeds"]
+    if not any(plan.get("model_mode") == "live" for plan in plans.values()):
+        return {}
+
+    from proactive_ci_preflight import campaign_preflight
+    from proactive_ci_scope import LIVE_SEEDS
+
+    if any(plan.get("model_mode") != "live" for plan in plans.values()):
+        raise Unverified("campaign_preflight_slot_authorizations_mixed_models")
+    pending = tuple(seed for seed in LIVE_SEEDS if reused.get(seed) is None)
+    return campaign_preflight(config, fixture, candidate, evidence, CASES, pending)
+
+
 def verify_live_campaign(
     candidate: str,
     config: dict[str, Any],
@@ -419,7 +439,8 @@ def verify_live_campaign(
     order = SCOPE_SEEDS if only_scope else tuple(LIVE_SEEDS)
     if not isinstance(plans, dict) or set(plans) != set(LIVE_SEEDS):
         raise Unverified("scheduled_campaign_seed_set_invalid")
-    reused = {seed: read_seed(evidence, seed, candidate, config, fixture) for seed in order}
+    reused = {seed: read_seed(evidence, seed, candidate, config, fixture) for seed in LIVE_SEEDS}
+    preflight = _campaign_preflight(config, fixture, candidate, evidence, reused)
     schedule = run_leg("schedule-read", "live", candidate, config, evidence)
     if schedule["status"] != "pass":
         return {
@@ -439,6 +460,13 @@ def verify_live_campaign(
         rows["exclusions"] = _campaign_judge(
             "exclusions", live_scheduled_exclusions, config, fixture, candidate, evidence
         )
+        if rows["exclusions"]["status"] != "pass":
+            return {
+                "status": "fail",
+                "cases": list(rows.values()),
+                "schedule": schedule,
+                "preflight": preflight,
+            }
 
     seed_rows = {
         "service": ("nightly", "repair"),
@@ -493,7 +521,12 @@ def verify_live_campaign(
 
     rows["scope"] = _scope_judgment("live", config, candidate, evidence, "scope")
     if only_scope:
-        return {"status": rows["scope"]["status"], "cases": [rows["scope"]], "schedule": schedule}
+        return {
+            "status": rows["scope"]["status"],
+            "cases": [rows["scope"]],
+            "schedule": schedule,
+            "preflight": preflight,
+        }
     if rows.get("unknown", {}).get("status") == "pass":
         rows["unknown"] = _scope_judgment(
             "live", config, candidate, evidence, "unknown", observed=rows["unknown"]
@@ -517,6 +550,7 @@ def verify_live_campaign(
     return {
         "status": "fail" if "fail" in statuses else "pending" if "pending" in statuses else "pass",
         "schedule": schedule,
+        "preflight": preflight,
         "cases": [rows[name] for name in CASES],
     }
 
@@ -594,6 +628,17 @@ def execute(
         return clean_fixture(config, candidate, evidence)
     fixture = FixtureTarget(**config["fixture"])
     if phase == "preflight":
+        if "campaign_seeds" in config:
+            from proactive_ci_scope import LIVE_SEEDS, read_seed
+
+            if set(config["campaign_seeds"]) != set(LIVE_SEEDS):
+                raise Unverified("scheduled_campaign_seed_set_invalid")
+            reused = {
+                seed: read_seed(evidence, seed, candidate, config, fixture) for seed in LIVE_SEEDS
+            }
+            checks = _campaign_preflight(config, fixture, candidate, evidence, reused)
+            if checks:
+                return {"status": "pass", "observations": checks}
         return live_preflight(config, fixture, candidate, evidence)
     return live_smoke(config, fixture, candidate, evidence)
 
@@ -625,6 +670,10 @@ def main() -> int:
         if args.candidate != candidate:
             raise Unverified("candidate_head_mismatch")
         config = read_object(args.config)
+        if config.get("mode") == "live" and "campaign_seeds" in config:
+            from proactive_ci_preflight import fingerprint
+
+            report["config_sha256"] = fingerprint(config)
         report.update(execute(args.phase, candidate, config, args.evidence_dir, args.case or "all"))
     except Unverified as error:
         report.update(status="fail", reason=str(error))
