@@ -1899,6 +1899,7 @@ def test_live_scheduled_repair_uses_the_exact_head_and_model_mode(
     config = {
         "fixture": TARGET,
         "ledger": "unused",
+        "verdict_timeout_seconds": 3600,
         "scheduled_repair": {
             "model_mode": model,
             "transcript": str(transcript),
@@ -2032,7 +2033,12 @@ def test_live_scheduled_repair_uses_the_exact_head_and_model_mode(
     }
     for name, replace in replacements.items():
         monkeypatch.setattr(live, name, replace)
-    monkeypatch.setattr(live.fe, "_wait", lambda _what, _limit, read, _interval: read())
+    def wait(what, limit, read, _interval):
+        if what == "the scheduled repair's exact-head verdict":
+            assert limit == 3600
+        return read()
+
+    monkeypatch.setattr(live.fe, "_wait", wait)
 
     if refusal:
         with pytest.raises(Unverified, match=refusal):
@@ -3818,3 +3824,12 @@ def test_scheduled_verdict_completes_before_deadline(monkeypatch):
     assert proactive_ci_live._scheduled_verdict(
         SimpleNamespace(), FixtureTarget(**TARGET), {"admission": {"work_item_id": "example"}}
     ) == expected
+
+
+@pytest.mark.parametrize("timeout", [0, -1, True, "3600"])
+def test_live_repair_refuses_invalid_verdict_timeout(tmp_path, monkeypatch, timeout):
+    monkeypatch.setattr(proactive_ci_live, "_fixture_owned", lambda *_: None)
+    with pytest.raises(Unverified, match="scheduled_repair_verdict_timeout_invalid"):
+        proactive_ci_live.live_scheduled_repair(
+            {"verdict_timeout_seconds": timeout}, FixtureTarget(**TARGET), "c" * 40, tmp_path
+        )
