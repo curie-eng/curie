@@ -2202,14 +2202,99 @@ def test_live_decisions_use_each_actor_surface_and_continue_once(
     monkeypatch.setattr(
         live, "_answer_github_once", lambda *_: calls.append(("github", "once")) or 12
     )
-    observed = live._decision_turn(
+    observed, settle = live._decision_turn(
         candidate, Actors(), target, {"admission": {"issue_number": 51}}, waiting, seed
     )
+    observed.update(settle())
     assert len(calls) == 1 and calls[0][0] == surface
     assert observed["decision_state"] == expected
     assert observed["reader_refused"]
     if surface != "console":
         assert observed["duplicate"] == "already_decided"
+
+
+def test_live_slack_decision_settles_only_after_the_workers_resume(monkeypatch):
+    """A Slack answer reaches the decision route only through a worker, so the
+    decision turn answers while the workers are held and settles afterwards."""
+    from types import SimpleNamespace
+
+    import proactive_ci_live as live
+
+    decision = {
+        "id": "offer",
+        "reference": "D-feedfacev1",
+        "question_version": 1,
+        "state": "outstanding",
+        "required_level": 4,
+        "offered": ["once", "always"],
+    }
+    waiting = {"id": "item", "decision": decision, "requests": [{"sequence": 1}]}
+    resolved = {
+        "id": "item",
+        "decision": {
+            **decision,
+            "state": "always_allowed",
+            "outcome": {"surface": "slack", "actor": {"id": "701"}},
+        },
+        "requests": [{"sequence": 1}, {"sequence": 2}],
+    }
+    workers = {"running": False, "answered": False}
+
+    class Actors:
+        bot_id = "fixture-bot"
+        config = {"github": {"engineer_id": 701}}
+
+        def refuse_revoked_writer(self, item_id, offer):
+            pass
+
+        def root(self, work_item):
+            return "fixture-root"
+
+        def read_slack(self, root):
+            return [{"bot_id": self.bot_id, "text": "D-feedfacev1 needs a decision"}]
+
+        def reply_slack(self, root, text):
+            workers["answered"] = True
+            return "fake-reply"
+
+        def console(self, item_id, role, vote=None):
+            if vote is None:
+                return resolved if workers["answered"] and workers["running"] else waiting
+            if role == "reader":
+                return 403, {"detail": {"code": "not_eligible"}}
+            return 409, {"detail": {"code": "already_decided"}}
+
+    def github(method, path, token):
+        if path.endswith("/issues/51"):
+            return 200, {"number": 51, "assignees": []}
+        return 200, [
+            {"body": "D-feedfacev1 needs a decision", "performed_via_github_app": {"id": 1}}
+        ]
+
+    candidate = SimpleNamespace(
+        config=SimpleNamespace(app_id="1"),
+        github=github,
+        work_item_detail=lambda _: waiting,
+    )
+
+    def wait(label, _bound, probe, _interval):
+        result = probe()
+        assert result, f"{label} never settled while the workers were held"
+        return result
+
+    monkeypatch.setattr(live.fe, "_wait", wait)
+    monkeypatch.setattr(live, "_app_token", lambda *_: "fake-token")
+    observed, settle = live._decision_turn(
+        candidate,
+        Actors(),
+        FixtureTarget(**TARGET),
+        {"admission": {"issue_number": 51}},
+        waiting,
+        "slack-always",
+    )
+    assert workers["answered"] and observed["decision_state"] == "always_allowed"
+    workers["running"] = True
+    assert settle() == {"duplicate": "already_decided"}
 
 
 @pytest.mark.parametrize("changed_base", [False, True])

@@ -1842,7 +1842,13 @@ def _decision_turn(
     admission: dict[str, Any],
     item: dict[str, Any],
     seed: str,
-) -> dict[str, Any]:
+) -> tuple[dict[str, Any], Callable[[], dict[str, Any]]]:
+    """Answer the outstanding decision while the workers are held.
+
+    The answer is settled by the returned callable once the workers resume: a
+    Slack answer reaches the decision route only through a worker, so waiting
+    for it here, with the workers held, can never resolve.
+    """
     from proactive_ci_live_actors import console_vote, unassigned
 
     decision = item["decision"]
@@ -1938,9 +1944,10 @@ def _decision_turn(
             raise Unverified("scheduled_decision_continuation_unverified")
         return current
 
-    accepted = fe._wait("the same item resolved once", 180, resolved, 3)
-    duplicate = None
-    if surface != "console":
+    def settle() -> dict[str, Any]:
+        accepted = fe._wait("the same item resolved once", 180, resolved, 3)
+        if surface == "console":
+            return {"duplicate": None}
         status, repeated = actors.console(item_id, "writer", console_vote(decision, "once"))
         if status != 409 or repeated.get("detail", {}).get("code") != "already_decided":
             raise Unverified("scheduled_cross_surface_duplicate_unverified")
@@ -1951,17 +1958,17 @@ def _decision_turn(
             or len(after_repeat["requests"]) != len(accepted["requests"])
         ):
             raise Unverified("scheduled_cross_surface_duplicate_changed_state")
-        duplicate = "already_decided"
+        return {"duplicate": "already_decided"}
+
     return {
         "actor_role": actor_role,
         "answer_id": answer,
         "decision_reference": reference,
         "decision_state": expected_state,
-        "duplicate": duplicate,
         "reader_refused": True,
         "revoked_writer_refused": True,
         "slack_root": root,
-    }
+    }, settle
 
 
 def _policy_readback(candidate: Candidate) -> dict[str, Any]:
@@ -2222,7 +2229,7 @@ def live_scheduled_repair(
             answer: dict[str, Any] = {"actor_role": "factory_app"}
             continuation_usage = None
             if actors is not None:
-                answer = _decision_turn(
+                answer, settle = _decision_turn(
                     candidate,
                     actors,
                     target,
@@ -2235,6 +2242,7 @@ def live_scheduled_repair(
                 ) as continuation_usage:
                     try:
                         _workers(candidate, 1)
+                        answer.update(settle())
                         resolution = (
                             "always allowed"
                             if answer["decision_state"] == "always_allowed"
