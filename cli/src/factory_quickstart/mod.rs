@@ -2717,7 +2717,7 @@ fn step_error(
 
 fn default_step_fix(step: &str) -> String {
     if step == "Creating kind cluster" {
-        return "inspect the failed kind node's Docker logs; on Apple Silicon, follow the pinned-image recovery at https://github.com/curie-eng/curie/blob/main/docs/guides/factory-quickstart-reference.md#kind-node-startup-recovery, then rerun quickstart with --context kind-<cluster-name>".into();
+        return "kind failed before Curie installation; on Apple Silicon, test the node image and follow https://github.com/curie-eng/curie/blob/main/docs/guides/factory-quickstart-reference.md#kind-node-startup-recovery, then rerun the original quickstart command with the recovered cluster's --context".into();
     }
     format!("rerun curie factory quickstart with --debug to inspect {step}; address the reported cause and rerun; completed steps are safe to repeat")
 }
