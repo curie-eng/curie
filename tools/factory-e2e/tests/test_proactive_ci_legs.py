@@ -10,15 +10,20 @@ import base64
 import copy
 import dataclasses
 import json
+import sqlite3
 import subprocess
 import sys
 import uuid
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from types import SimpleNamespace
 from urllib.parse import urlsplit
 
 import httpx
+import proactive_ci
 import proactive_ci_admission
 import proactive_ci_live
+import proactive_ci_preflight
 import pytest
 from proactive_ci import ADMISSION_STEPS, ROOT
 from proactive_ci_admission import (
@@ -33,6 +38,8 @@ from proactive_ci_admission import (
     scheduled_pilot,
     substitute_trigger,
 )
+from proactive_ci_budget import reserve_session
+from proactive_ci_fixture import SEEDS
 from proactive_ci_legs import (
     RecordingTransport,
     assert_faithful,
@@ -51,8 +58,10 @@ from proactive_ci_observation import (
     _Replay,
     read_object,
     scheduled_source,
+    write_observation,
 )
 from test_proactive_ci import SETTINGS, TARGET, synthetic_recording
+from test_proactive_ci_budget import _DELETE_GUARD, _TABLE, _UPDATE_GUARD
 
 RECORDINGS = Path(__file__).resolve().parent / "recordings"
 NIGHTLY = RECORDINGS / "nightly-schedule-47333758002.json"
@@ -2318,8 +2327,19 @@ def test_live_slack_decision_settles_only_after_the_workers_resume(monkeypatch):
     assert settle() == {"duplicate": "already_decided"}
 
 
-@pytest.mark.parametrize("changed_base", [False, True])
-def test_live_fixture_reset_only_advances_the_owned_registered_seed(monkeypatch, changed_base):
+@pytest.mark.parametrize(
+    ("seed", "changed_base", "gap", "allowed"),
+    [
+        ("raised-level", False, False, True),
+        ("raised-level", True, False, False),
+        ("raised-level", False, True, False),
+        ("ineffective", False, True, True),
+        ("ineffective", True, True, False),
+    ],
+)
+def test_live_fixture_reset_only_advances_the_owned_registered_seed(
+    monkeypatch, seed, changed_base, gap, allowed
+):
     import proactive_ci_live as live
     from proactive_ci_observation import Unverified
 
@@ -2330,11 +2350,14 @@ def test_live_fixture_reset_only_advances_the_owned_registered_seed(monkeypatch,
     monkeypatch.setattr(
         live,
         "_fixture_owned",
-        lambda _: ({"default_branch": "main", "seeds": {"raised-level": seed_head}}, repo, wrapper),
+        lambda _: ({"default_branch": "main", "seeds": {seed: seed_head}}, repo, wrapper),
     )
     reads = {
         f"{repo}/git/ref/heads/main": {"object": {"sha": "3" * 40 if changed_base else old_head}},
-        f"{repo}/git/commits/{seed_head}": {"sha": seed_head, "parents": [{"sha": old_head}]},
+        f"{repo}/git/commits/{seed_head}": {
+            "sha": seed_head,
+            "parents": [{"sha": "4" * 40 if gap else old_head}],
+        },
         f"{repo}/actions/runs/20": {
             "id": 20,
             "head_sha": seed_head,
@@ -2358,12 +2381,12 @@ def test_live_fixture_reset_only_advances_the_owned_registered_seed(monkeypatch,
 
     monkeypatch.setattr(live, "_admin", requests)
     monkeypatch.setattr(live.fe, "_wait", wait)
-    if changed_base:
+    if not allowed:
         with pytest.raises(Unverified, match="fixture_seed_base_moved"):
-            live._reset_fixture_ref({"fixture": TARGET}, old_head, "raised-level", seed_head)
+            live._reset_fixture_ref({"fixture": TARGET}, old_head, seed, seed_head)
         assert not seen
     else:
-        run = live._reset_fixture_ref({"fixture": TARGET}, old_head, "raised-level", seed_head)
+        run = live._reset_fixture_ref({"fixture": TARGET}, old_head, seed, seed_head)
         assert run == 20
         assert seen == [
             ("PATCH", f"{repo}/git/refs/heads/main", {"sha": seed_head, "force": False}),
@@ -2526,7 +2549,6 @@ def test_live_campaign_records_an_unreadable_seed_run_as_its_rows(tmp_path, monk
                 return True
         raise live.fe.PreflightFailed(f"timed out after {seconds}s waiting for {label}")
 
-    monkeypatch.setitem(sys.modules, "proactive_ci_scope", None)
     monkeypatch.setattr(
         live,
         "_fixture_owned",
@@ -2541,13 +2563,10 @@ def test_live_campaign_records_an_unreadable_seed_run_as_its_rows(tmp_path, monk
     monkeypatch.setattr(
         live,
         "live_scheduled_repair",
-        lambda config, target, *_: {
-            "status": "pass",
-            "run_ids": [7],
-            "fixture_head_sha": target.head_sha,
-        },
+        lambda config, target, *_: recorded_repair(config["scheduled_repair"]["seed"], target),
     )
     monkeypatch.setattr(live, "live_scheduled_exclusions", lambda *_: {"status": "pass"})
+    monkeypatch.setattr(live, "live_false_success", lambda *_: {"status": "pass"})
     config = {
         "mode": "live",
         "fixture": TARGET,
@@ -2570,89 +2589,234 @@ def test_live_campaign_records_an_unreadable_seed_run_as_its_rows(tmp_path, monk
         )
 
 
-@pytest.mark.parametrize("case", ["all", "scope"])
-def test_live_matrix_records_seed_proofs_without_a_scope_judge(tmp_path, monkeypatch, case):
+def campaign_config():
+    return {
+        "mode": "live",
+        "fixture": TARGET.copy(),
+        "campaign_seeds": {
+            "service": {"head_sha": "e" * 40},
+            "github-once": {"head_sha": "a" * 40},
+            "slack-always": {"head_sha": "d" * 40, "followup": {"head_sha": "1" * 40}},
+            "unknown": {"head_sha": "f" * 40},
+        },
+    }
+
+
+def recorded_repair(seed, target):
+    scope, actor, decision = {
+        "service": ("service_structure", "factory_app", None),
+        "github-once": ("shared_contract", "github_collaborator", "allowed_once"),
+        "slack-always": ("shared_contract", "linked_slack_engineer", "always_allowed"),
+        "unknown": ("unknown", "linked_console_engineer", "allowed_once"),
+    }[seed]
+    run = target.wrapper_run_id
+    report = {
+        "status": "pass",
+        "outcome": "verified",
+        "run_ids": [run, run + 1, run + 2],
+        "nightly_run_id": run + 2,
+        "fixture_head_sha": target.head_sha,
+        "classified_scope": scope,
+        "actor_role": actor,
+        "model_mode": "live",
+    }
+    if decision:
+        report.update(decision_state=decision, decision_reference="D-abcdef01v1", answer_id="1")
+    if seed == "slack-always":
+        report["followup"] = {
+            "fixture_head_sha": "1" * 40,
+            "run_ids": [931, 932, 933],
+            "nightly_run_id": 933,
+            "classified_scope": "shared_contract",
+            "outcome": "verified_without_another_decision",
+        }
+    return report
+
+
+def stub_campaign(monkeypatch, repair=None, *, remove_seed=None):
     import proactive_ci
-    import proactive_ci_live
 
-    monkeypatch.setitem(sys.modules, "proactive_ci_scope", None)
-    advances = []
-    observed = []
+    timeline = []
 
-    def seed(_config, fixture, before, name, head, assertion):
-        from dataclasses import replace
-
-        advances.append((before, name, head))
+    def stage(_config, fixture, before, name, head, assertion):
+        if remove_seed and name == "unknown":
+            remove_seed()
         assert fixture.head_sha == before
-        return replace(
-            fixture, head_sha=head, wrapper_run_id=900 + len(advances), assertion=assertion
+        timeline.append((name, before))
+        return dataclasses.replace(
+            fixture, head_sha=head, wrapper_run_id=900 + len(timeline) * 10, assertion=assertion
         )
 
-    def repair(config, target, candidate, evidence):
-        name = config["scheduled_repair"]["seed"]
-        observed.append(name)
-        report = {"status": "pass", "run_ids": [7, 8], "fixture_head_sha": target.head_sha}
-        if name == "slack-always":
-            report["followup"] = {"fixture_head_sha": "1" * 40, "run_ids": [10, 11]}
-        return report
+    def success(config, target, _candidate, _evidence):
+        return recorded_repair(config["scheduled_repair"]["seed"], target)
 
-    def cases(name, head):
-        def case(_config, target, _candidate, evidence):
-            assert (target.head_sha, evidence.name) == (head, name)
-            observed.append(name)
+    def control(name):
+        def judge(_config, target, _candidate, evidence):
+            assert evidence.name == name
+            timeline.append((name, target.head_sha))
             return {"status": "pass"}
 
-        return case
+        return judge
 
     monkeypatch.setattr(proactive_ci, "run_leg", lambda *_: {"status": "pass", "event": "schedule"})
     monkeypatch.setattr(
         proactive_ci, "_verify_settings", lambda *_: {"status": "pass", "case": "settings"}
     )
-    monkeypatch.setattr(proactive_ci_live, "staged_fixture", seed)
-    monkeypatch.setattr(proactive_ci_live, "live_scheduled_repair", repair)
-    monkeypatch.setattr(
-        proactive_ci_live, "live_scheduled_exclusions", cases("exclusions", TARGET["head_sha"])
-    )
-    monkeypatch.setattr(proactive_ci_live, "live_false_success", cases("false-success", "f" * 40))
-    config = {
-        "mode": "live",
-        "fixture": TARGET,
-        "campaign_seeds": {
-            "service": {"head_sha": "e" * 40},
-            "github-once": {"head_sha": "a" * 40},
-            "slack-always": {"head_sha": "d" * 40},
-            "unknown": {"head_sha": "f" * 40},
-        },
-    }
-    report = proactive_ci.execute("verify", "c" * 40, config, tmp_path, case)
-    assert report["status"] == "pending"
+    monkeypatch.setattr(proactive_ci_live, "staged_fixture", stage)
+    monkeypatch.setattr(proactive_ci_live, "live_scheduled_repair", repair or success)
+    monkeypatch.setattr(proactive_ci_live, "live_scheduled_exclusions", control("exclusions"))
+    monkeypatch.setattr(proactive_ci_live, "live_false_success", control("false-success"))
+    return timeline
+
+
+@pytest.mark.parametrize(("case", "missing"), [("all", False), ("scope", False), ("all", True)])
+def test_live_campaign_judges_recorded_seeds(tmp_path, monkeypatch, case, missing):
+    import proactive_ci
+
+    def remove_seed():
+        (tmp_path / "service" / "scheduled-repair.json").unlink(missing_ok=True)
+
+    timeline = stub_campaign(monkeypatch, remove_seed=remove_seed if missing else None)
+    report = proactive_ci.execute("verify", "c" * 40, campaign_config(), tmp_path, case)
     rows = {row["case"]: row for row in report["cases"]}
-    assert rows["scope"]["status"] == "pending"
-    assert rows["scope"]["reason"] == "scope_publication_judge_unavailable"
-    assert rows["scope"]["run_ids"] == [7, 8, 7, 8, 7, 8, 10, 11]
+    assert report["status"] == ("fail" if missing else "pass")
+    if missing:
+        assert rows["scope"]["status"] == "fail"
+        assert rows["scope"]["reason"] == "scheduled_seed_evidence_missing_service"
+    else:
+        assert rows["scope"]["status"] == "pass"
+        assert len(rows["scope"]["run_ids"]) == 12
     if case == "scope":
         assert list(rows) == ["scope"]
-        assert observed == ["service", "github-once", "slack-always"]
-        assert [name for _, name, _ in advances] == ["service", "github-once", "slack-always"]
-        return
-    assert list(rows) == list(proactive_ci.CASES)
-    assert {
-        name
-        for name, row in rows.items()
-        if row["status"] == "pending" and row["reason"] == "scope_publication_judge_unavailable"
-    } == {"scope", "unknown"}
-    assert sum(row["status"] == "pass" for row in rows.values()) == 9
-    assert rows["unknown"]["run_ids"] == [7, 8]
-    assert observed == [
-        "exclusions",
-        "service",
-        "github-once",
-        "slack-always",
-        "unknown",
-        "false-success",
-    ]
-    assert advances[0] == (TARGET["head_sha"], "service", "e" * 40)
-    assert advances[-1] == ("1" * 40, "unknown", "f" * 40)
+        assert [name for name, _ in timeline] == ["service", "github-once", "slack-always"]
+    else:
+        assert list(rows) == list(proactive_ci.CASES)
+        assert sum(row["status"] == "pass" for row in rows.values()) == (10 if missing else 11)
+        assert rows["unknown"]["run_ids"] == [950, 951, 952]
+        assert [name for name, _ in timeline] == [
+            "exclusions",
+            "service",
+            "github-once",
+            "slack-always",
+            "unknown",
+            "false-success",
+        ]
+
+
+@pytest.mark.parametrize("product_change", [False, True])
+def test_live_campaign_resume(tmp_path, monkeypatch, product_change):
+    import sqlite3
+
+    import proactive_ci
+    import proactive_ci_scope
+    from proactive_ci_budget import reserve_session
+    from test_proactive_ci_budget import _DELETE_GUARD, _TABLE, _UPDATE_GUARD
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    subprocess.run(["git", "init", "-q", str(repo)], check=True)
+
+    def commit(path, content):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(content)
+        subprocess.run(["git", "-C", str(repo), "add", "."], check=True)
+        subprocess.run(
+            [
+                "git",
+                "-C",
+                str(repo),
+                "-c",
+                "user.name=Example",
+                "-c",
+                "user.email=test@example.com",
+                "commit",
+                "-qm",
+                "Fixture commit",
+            ],
+            check=True,
+        )
+        return subprocess.check_output(
+            ["git", "-C", str(repo), "rev-parse", "HEAD"], text=True
+        ).strip()
+
+    original = commit(repo / "product.py", "1")
+    next_head = commit(
+        repo / ("product.py" if product_change else "tools/factory-e2e/harness.py"), "2"
+    )
+    monkeypatch.setattr(proactive_ci_scope, "ROOT", repo)
+    ledger = tmp_path / "ledger.db"
+    with sqlite3.connect(ledger) as db:
+        db.executescript(
+            _TABLE.replace("BETWEEN 1 AND 3", "BETWEEN 1 AND 20") + _UPDATE_GUARD + _DELETE_GUARD
+        )
+        db.execute(
+            "INSERT INTO reservation(slot,purpose,candidate,token_limit) VALUES (2,?,?,?)",
+            ("rehearsal", original, 8192),
+        )
+    config = campaign_config()
+    evidence = tmp_path / "campaign"
+    evidence.mkdir()
+    slots = {"service": [3], "github-once": [4, 5], "slack-always": [6, 7, 8], "unknown": [9, 10]}
+
+    def repair(config, target, candidate, _evidence):
+        seed = config["scheduled_repair"]["seed"]
+        for slot in slots[seed]:
+            reserve_session(ledger, candidate, seed, 8192, expected_slot=slot)
+        if seed == "unknown" and candidate == original:
+            return {"status": "fail", "reason": "scheduled_console_answer_unverified"}
+        return recorded_repair(seed, target)
+
+    timeline = stub_campaign(monkeypatch, repair)
+    first = proactive_ci.execute("verify", original, config, evidence, "all")
+    assert first["status"] == "fail"
+    assert {row["case"]: row["status"] for row in first["cases"]}["unknown"] == "fail"
+    assert timeline[-1][0] == "false-success"
+    timeline.clear()
+    slots["unknown"] = [11, 12]
+    # The fixture owner restages the retry from the restored default branch.
+    config["fixture"]["head_sha"] = "2" * 40
+    config["campaign_seeds"]["unknown"]["head_sha"] = "3" * 40
+
+    if product_change:
+        with pytest.raises(Unverified, match="scheduled_seed_candidate_product_diff_service"):
+            proactive_ci.execute("verify", next_head, config, evidence, "all")
+        assert not timeline
+    else:
+        second = proactive_ci.execute("verify", next_head, config, evidence, "all")
+        assert second["status"] == "pass"
+        rows = {row["case"]: row for row in second["cases"]}
+        assert rows["repair"]["recorded_candidate_sha"] == original
+        assert rows["unknown"]["candidate_sha"] == next_head
+        assert timeline == [
+            ("exclusions", "2" * 40),
+            ("unknown", "2" * 40),
+            ("false-success", "3" * 40),
+        ]
+
+    with sqlite3.connect(ledger) as db:
+        second_slots = db.execute(
+            "SELECT slot, purpose FROM reservation WHERE candidate = ?", (next_head,)
+        ).fetchall()
+    assert second_slots == ([] if product_change else [(11, "unknown"), (12, "unknown")])
+    if not product_change:
+        from proactive_ci_budget import BudgetRefusal
+
+        with pytest.raises(BudgetRefusal, match="session_reservation_refused"):
+            reserve_session(ledger, next_head, "over the limit", 8192, expected_slot=13)
+
+
+def test_live_campaign_runs_scripted_control_after_a_failed_scope_seed(tmp_path, monkeypatch):
+    import proactive_ci
+
+    def failed(*_):
+        return {"status": "fail", "reason": "scheduled_turn_failed"}
+
+    timeline = stub_campaign(monkeypatch, failed)
+    report = proactive_ci.execute("verify", "c" * 40, campaign_config(), tmp_path, "all")
+    rows = {row["case"]: row for row in report["cases"]}
+    assert rows["scope"]["status"] == "fail"
+    assert rows["false-success"]["status"] == "pass"
+    assert [name for name, _ in timeline] == ["exclusions", "service", "false-success"]
 
 
 def test_live_campaign_reads_exclusions_before_any_seed_turns_the_target_red(tmp_path, monkeypatch):
@@ -2662,55 +2826,510 @@ def test_live_campaign_reads_exclusions_before_any_seed_turns_the_target_red(tmp
     observe the green baseline first, and the service seed is staged from it.
     """
     import proactive_ci
-    import proactive_ci_live
 
-    timeline = []
-
-    def stage(_config, fixture, before, name, head, assertion):
-        from dataclasses import replace
-
-        assert fixture.head_sha == before
-        timeline.append(("stage", name, before))
-        return replace(fixture, head_sha=head, wrapper_run_id=900, assertion=assertion)
-
-    def repair(config, target, _candidate, _evidence):
-        report = {"status": "pass", "run_ids": [7, 8], "fixture_head_sha": target.head_sha}
-        if config["scheduled_repair"]["seed"] == "slack-always":
-            report["followup"] = {"fixture_head_sha": "1" * 40, "run_ids": [10, 11]}
-        return report
-
-    def exclusions(_config, target, _candidate, _evidence):
-        timeline.append(("exclusions", target.head_sha))
-        return {"status": "pass"}
-
-    monkeypatch.setitem(sys.modules, "proactive_ci_scope", None)
-    monkeypatch.setattr(proactive_ci, "run_leg", lambda *_: {"status": "pass", "event": "schedule"})
-    monkeypatch.setattr(
-        proactive_ci, "_verify_settings", lambda *_: {"status": "pass", "case": "settings"}
-    )
-    monkeypatch.setattr(proactive_ci_live, "staged_fixture", stage)
-    monkeypatch.setattr(proactive_ci_live, "live_scheduled_repair", repair)
-    monkeypatch.setattr(proactive_ci_live, "live_scheduled_exclusions", exclusions)
-    monkeypatch.setattr(proactive_ci_live, "live_false_success", lambda *_: {"status": "pass"})
-    config = {
-        "mode": "live",
-        "fixture": TARGET,
-        "campaign_seeds": {
-            "service": {"head_sha": "e" * 40},
-            "github-once": {"head_sha": "a" * 40},
-            "slack-always": {"head_sha": "d" * 40},
-            "unknown": {"head_sha": "f" * 40},
-        },
-    }
-
-    report = proactive_ci.execute("verify", "c" * 40, config, tmp_path, "all")
+    timeline = stub_campaign(monkeypatch)
+    report = proactive_ci.execute("verify", "c" * 40, campaign_config(), tmp_path, "all")
 
     rows = {row["case"]: row for row in report["cases"]}
     assert rows["exclusions"]["status"] == "pass"
     assert timeline[:2] == [
         ("exclusions", TARGET["head_sha"]),
-        ("stage", "service", TARGET["head_sha"]),
+        ("service", TARGET["head_sha"]),
     ]
+
+
+CANDIDATE = "c" * 40
+APP_TOKEN = "xapp-example-token"
+BOT_TOKEN = "xoxb-example-bot"
+WRITER_TOKEN = "xoxp-example-writer"
+TEAM = "T0EXAMPLE1"
+BOT_USER = "U0EXAMPLE2"
+WRITER_USER = "U0EXAMPLE3"
+APP_USER = "U0EXAMPLE4"
+CHANNEL = "C0EXAMPLE5"
+CONTROLS = ("ineffective", "skipped", "weakened")
+SLOTS = {"service": (3,), "github-once": (4, 5), "slack-always": (6, 7, 8), "unknown": (9, 10)}
+
+
+@pytest.fixture
+def prepared_campaign(tmp_path, monkeypatch):
+    directory = tmp_path / "evidence"
+    directory.mkdir()
+    ledger = tmp_path / "ledger.db"
+    with sqlite3.connect(ledger) as db:
+        db.executescript(
+            _TABLE.replace("BETWEEN 1 AND 3", "BETWEEN 1 AND 12") + _UPDATE_GUARD + _DELETE_GUARD
+        )
+    for i in (1, 2):
+        reserve_session(ledger, CANDIDATE, "rehearsal", 8192, expected_slot=i)
+
+    def file(name, content):
+        path = tmp_path / name
+        path.write_text(content)
+        return str(path)
+
+    config = campaign_config()
+    fixture = config["fixture"]
+    config.update(
+        install={
+            "context": "example-cluster",
+            "namespace": "test-example",
+            "docker_context": "example",
+        },
+        github={
+            "engineer_token_ref": file("engineer", "example"),
+            "engineer_id": 43,
+            "reader_id": 42,
+            "admin_login": "example-admin",
+        },
+        slack={
+            "channel": CHANNEL,
+            "team_id": TEAM,
+            "writer_user_id": WRITER_USER,
+            "app_token_ref": file("app", APP_TOKEN),
+            "bot_token_ref": file("bot", BOT_TOKEN),
+            "writer_token_ref": file("writer", WRITER_TOKEN),
+        },
+        ledger=str(ledger),
+        fixture_cleanup_manifest=str(tmp_path / "manifest.json"),
+        exclusion_runs={
+            "wrong_branch": 60,
+            "failed_before_tests": 61,
+            "already_fixed": 62,
+            "cron_not_selected": 63,
+        },
+        false_success_runs={
+            name: {"head_sha": str(index) * 40} for index, name in enumerate(CONTROLS, 2)
+        },
+        campaign_preflight={
+            "rehearsed_config_ref": str(tmp_path / "rehearsed.json"),
+            "rehearsal_report_ref": str(tmp_path / "rehearsal.json"),
+            "campaign_end_utc": (datetime.now(UTC) + timedelta(hours=3)).isoformat(),
+            "slack_app_user_id": APP_USER,
+            "proxy": {
+                "context": "example-proxy",
+                "namespace": "example",
+                "pod": "proxy",
+                "container": "proxy",
+                "config_path": "/config/proxy.yaml",
+                "baseline_ref": file("proxy-baseline.yaml", "request-retry: 3"),
+            },
+            "route_probe": {"namespace": "example", "pod": "probe", "container": "python"},
+        },
+    )
+    plans = config["campaign_seeds"]
+    heads = {seed: plan["head_sha"] for seed, plan in plans.items()}
+    heads["raised-level"] = plans["slack-always"]["followup"]["head_sha"]
+    heads.update({name: val["head_sha"] for name, val in config["false_success_runs"].items()})
+    baseline = fixture["head_sha"]
+    commits = {baseline: {"sha": baseline, "tree": {"sha": "9" * 40}}}
+    before = baseline
+    for index, seed in enumerate(
+        ("service", "github-once", "slack-always", "raised-level", "unknown", *CONTROLS), 20
+    ):
+        head = heads[seed]
+        commits[head] = {
+            "sha": head,
+            "tree": {"sha": f"{index:040x}"},
+            "parents": [{"sha": before}],
+        }
+        before = head
+
+    manifest = {
+        "created": True,
+        "repository": fixture["repository"],
+        "repository_id": fixture["repository_id"],
+        "plan": {"workflow": ".github/workflows/wrapper.yaml"},
+        "seed_head": baseline,
+        "default_branch": fixture["ref"],
+        "required_check": fixture["job"],
+        "seeds": heads,
+    }
+    write_observation(Path(config["fixture_cleanup_manifest"]), manifest)
+    rehearsed = copy.deepcopy(config)
+    for plan in rehearsed["campaign_seeds"].values():
+        plan["model_mode"] = "scripted"
+    write_observation(Path(config["campaign_preflight"]["rehearsed_config_ref"]), rehearsed)
+    write_observation(
+        Path(config["campaign_preflight"]["rehearsal_report_ref"]),
+        {
+            "phase": "verify",
+            "status": "pass",
+            "candidate_sha": CANDIDATE,
+            "time_utc": datetime.now(UTC).isoformat(),
+            "config_sha256": proactive_ci_preflight.fingerprint(rehearsed),
+            "cases": [{"case": name, "status": "pass"} for name in proactive_ci.CASES],
+        },
+    )
+    route = {
+        "base_url": "https://model.example.com",
+        "allowed_models": ["claude-example"],
+        "max_tokens": 4096,
+        "stream_only": True,
+        "upstream_header_refs": {"Authorization": file("upstream", "Bearer example")},
+    }
+
+    def authorize(seed, slot, plan):
+        plan.update(
+            slot=slot,
+            token_limit=8192,
+            route=route,
+            authorization_ref=str(tmp_path / f"grant-{slot}.json"),
+        )
+        write_observation(
+            Path(plan["authorization_ref"]),
+            {
+                "candidate": CANDIDATE,
+                "repository_id": fixture["repository_id"],
+                "namespace": "test-example",
+                "wrapper_workflow_id": fixture["wrapper_workflow_id"],
+                "fixture_head_sha": heads[seed],
+                "assertion": SEEDS[seed].assertion,
+                "slot": slot,
+                "model": "claude-example",
+                "base_url": route["base_url"],
+                "max_tokens": 4096,
+                "token_limit": 8192,
+            },
+        )
+
+    for seed, slots in SLOTS.items():
+        plan = plans[seed]
+        plan["model_mode"] = "live"
+        authorize(seed, slots[0], plan)
+        if len(slots) > 1:
+            plan["resume"] = {}
+            authorize(seed, slots[1], plan["resume"])
+    authorize("raised-level", 8, plans["slack-always"]["followup"])
+
+    replies = {
+        "proxy": "request-retry: 3",
+        "model_route": True,
+        "pods": [],
+        "docker_env": [],
+        "slack_app": {"ok": True, "team_id": TEAM, "user_id": APP_USER},
+        "member": True,
+        "permissions": dict.fromkeys(
+            ("checks", "statuses", "actions", "contents", "pull_requests", "issues"), "write"
+        ),
+        "child": {
+            "id": 70,
+            "workflow_id": fixture["child_workflow_id"],
+            "head_branch": fixture["ref"],
+            "head_sha": baseline,
+            "status": "completed",
+            "conclusion": "success",
+        },
+        "issues": [],
+        "pulls": [],
+        "branches": [],
+        "rules": [],
+        "required": [fixture["job"]],
+        "ref_head": baseline,
+        "reader_permission": "read",
+        "engineer_expiration": datetime.now(UTC) + timedelta(days=4),
+    }
+    repo = f"/repos/{fixture['repository']}"
+
+    def admin(method, path, body=None):
+        assert method == "GET" and body is None
+        if path == "/user":
+            return {"id": 44, "login": "example-admin"}
+        if path == "/user/42":
+            return {"id": 42, "login": "example-reader"}
+        relative = path.removeprefix(repo)
+        if relative.startswith("/git/commits/"):
+            return commits.get(relative.rsplit("/", 1)[1])
+        if relative.startswith("/actions/runs/") and relative.endswith("?per_page=100"):
+            return {"jobs": [{"name": fixture["job"], "conclusion": "success"}]}
+        if relative.startswith("/actions/runs/"):
+            run_id = int(relative.rsplit("/", 1)[1])
+            if run_id == replies.get("missing_exclusion"):
+                return None
+            return {"id": run_id, "workflow_id": fixture["wrapper_workflow_id"]}
+        if relative.startswith("/actions/workflows/") and "/runs?" in relative:
+            return {"workflow_runs": [replies["child"]]}
+        return {
+            "": {
+                "id": fixture["repository_id"],
+                "permissions": {"admin": True},
+                "owner": {"id": 44},
+                "default_branch": fixture["ref"],
+            },
+            f"/actions/workflows/{fixture['wrapper_workflow_id']}": {
+                "path": manifest["plan"]["workflow"]
+            },
+            f"/branches/{fixture['ref']}": {
+                "commit": {"sha": replies["ref_head"]},
+                "protection": {"required_status_checks": {"contexts": replies["required"]}},
+            },
+            f"/rules/branches/{fixture['ref']}": replies["rules"],
+            "/git/matching-refs/heads/curie/": replies["branches"],
+            "/issues?state=open&per_page=1": replies["issues"],
+            "/pulls?state=open&per_page=1": replies["pulls"],
+            "/collaborators/example-reader/permission": {
+                "user": {"id": 42},
+                "permission": replies["reader_permission"],
+            },
+        }[relative]
+
+    def app(method, path):
+        assert method == "GET"
+        return (
+            (200, {"suspended_at": None, "permissions": replies["permissions"]})
+            if path.startswith("/app/")
+            else (200, {"id": 71})
+        )
+
+    def kubectl(*args):
+        if args[:2] == ("get", "pods"):
+            return json.dumps({"items": replies["pods"]})
+        assert args[2:5] == ("get", "secret", "example-app")
+        return json.dumps({"data": {"token": base64.b64encode(APP_TOKEN.encode()).decode()}})
+
+    proxy_context = config["campaign_preflight"]["proxy"]["context"]
+    docker_context = config["install"]["docker_context"]
+    cluster_context = config["install"]["context"]
+
+    def provider_run(command):
+        if command[0] == "kubectl":
+            assert command[:3] == ["kubectl", "--context", proxy_context]
+            return replies["proxy"]
+        assert command[:3] == ["docker", "--context", docker_context]
+        if command[3] == "ps":
+            return "fixture-container" if replies["docker_env"] else ""
+        assert command[3] == "inspect"
+        return json.dumps(replies["docker_env"])
+
+    def make_candidate(*_):
+        workdir = tmp_path / "workdir"
+        workdir.mkdir()
+        return SimpleNamespace(
+            workdir=workdir,
+            scenario_options={},
+            as_app=app,
+            kubectl=kubectl,
+            config=SimpleNamespace(installation_id=71, kube_context=cluster_context),
+        )
+
+    def probe(route, command):
+        assert command == [
+            "kubectl",
+            "--context",
+            cluster_context,
+            "-n",
+            "example",
+            "exec",
+            "-i",
+            "probe",
+            "-c",
+            "python",
+            "--",
+            "python",
+        ]
+        if route.model != "claude-example" or not replies["model_route"]:
+            raise Unverified("live_route_authentication_unverified")
+
+    # Response fields follow Slack's auth.test and conversations.info references.
+    def slack(url, *, headers, **_):
+        token = headers["Authorization"].removeprefix("Bearer ")
+        endpoint = urlsplit(url).path
+        if endpoint == "/api/auth.test":
+            body = {
+                APP_TOKEN: replies["slack_app"],
+                BOT_TOKEN: {
+                    "ok": True,
+                    "team_id": TEAM,
+                    "user_id": BOT_USER,
+                    "bot_id": "B0EXAMPLE1",
+                },
+                WRITER_TOKEN: {"ok": True, "team_id": TEAM, "user_id": WRITER_USER},
+            }[token]
+        else:
+            assert endpoint == "/api/conversations.info"
+            body = {
+                "ok": True,
+                "channel": {"id": CHANNEL, "is_private": False, "is_member": replies["member"]},
+            }
+        return httpx.Response(200, json=body)
+
+    def engineer(url, *, headers, **_):
+        assert url == "https://api.github.com/user" and headers["Authorization"] == "Bearer example"
+        return httpx.Response(
+            200,
+            json={"id": 43},
+            headers={
+                "github-authentication-token-expiration": replies["engineer_expiration"].strftime(
+                    "%Y-%m-%d %H:%M:%S UTC"
+                )
+            },
+        )
+
+    monkeypatch.setattr(proactive_ci_live, "_admin", admin)
+    monkeypatch.setattr(proactive_ci_preflight, "_admin", admin)
+    monkeypatch.setattr(proactive_ci_preflight, "_candidate", make_candidate)
+    monkeypatch.setattr(proactive_ci_preflight, "probe_model", probe)
+    monkeypatch.setattr(proactive_ci_preflight.fe, "run", provider_run)
+    monkeypatch.setattr(proactive_ci_preflight.httpx, "post", slack)
+    monkeypatch.setattr(proactive_ci_preflight.httpx, "get", engineer)
+
+    def repair(config, target, sha, _evidence):
+        seed = config["scheduled_repair"]["seed"]
+        for slot in SLOTS[seed]:
+            reserve_session(ledger, sha, seed, 8192, expected_slot=slot)
+        return recorded_repair(seed, target)
+
+    timeline = stub_campaign(monkeypatch, repair)
+    return config, directory, ledger, replies, timeline, commits
+
+
+@pytest.mark.parametrize(
+    ("change", "reason"),
+    [
+        ("grant", "slot_authorizations: campaign_slot_authorization_unknown_resume"),
+        ("config", "config_equivalence: campaign_rehearsal_configuration_changed"),
+        ("receipt", "config_equivalence: campaign_rehearsal_receipt_unverified"),
+        ("model_route", "model_route: live_route_authentication_unverified"),
+        ("proxy", "model_route: campaign_model_route_payload_rules_present"),
+        ("duplicate_pod", "slack: campaign_slack_app_token_in_use"),
+        ("docker_env", "slack: campaign_slack_app_token_in_use"),
+        ("slack_app", "slack: campaign_slack_app_identity_unverified"),
+        ("member", "slack: campaign_slack_bot_not_channel_member"),
+        ("permissions", "app_permissions: campaign_app_permissions_missing"),
+        ("ref_head", "fixture_state: campaign_fixture_baseline_not_green_tree"),
+        ("child", "fixture_state: campaign_fixture_newest_child_not_green"),
+        ("required", "fixture_state: campaign_fixture_required_ui_check_unbound"),
+        ("branches", "fixture_state: campaign_fixture_curie_branches"),
+        ("issues", "fixture_state: campaign_fixture_open_issues"),
+        ("pulls", "fixture_state: campaign_fixture_open_pulls"),
+        ("seed", "fixture_state: campaign_fixture_seed_missing_unknown"),
+        ("exclusion", "fixture_state: campaign_fixture_exclusion_missing_already_fixed"),
+        ("reader_permission", "identities: campaign_github_reader_permission_unverified"),
+        (
+            "engineer_expiration",
+            "identities: campaign_github_engineer_token_expires_during_campaign",
+        ),
+    ],
+)
+def test_live_campaign_preflight_refuses_before_reserving(prepared_campaign, change, reason):
+    config, directory, ledger, replies, timeline, commits = prepared_campaign
+    if change == "grant":
+        path = Path(config["campaign_seeds"]["unknown"]["resume"]["authorization_ref"])
+        write_observation(path, {**read_object(path), "candidate": "a" * 40})
+    elif change == "config":
+        config["install"]["docker_context"] = "somewhere-else"
+    elif change == "receipt":
+        path = Path(config["campaign_preflight"]["rehearsal_report_ref"])
+        report = read_object(path)
+        report["cases"].pop()
+        write_observation(path, report)
+    elif change == "duplicate_pod":
+        replies["pods"] = [
+            {
+                "metadata": {"namespace": "another-install"},
+                "spec": {
+                    "containers": [
+                        {
+                            "env": [
+                                {
+                                    "name": "CURIE_SLACK_APP_TOKEN__0",
+                                    "valueFrom": {
+                                        "secretKeyRef": {"name": "example-app", "key": "token"}
+                                    },
+                                }
+                            ]
+                        }
+                    ]
+                },
+            }
+        ]
+    elif change == "seed":
+        del commits[config["campaign_seeds"]["unknown"]["head_sha"]]
+    elif change == "exclusion":
+        replies["missing_exclusion"] = config["exclusion_runs"]["already_fixed"]
+    else:
+        replies[change] = {
+            "model_route": False,
+            "proxy": "payload:\n  override: [example]",
+            "docker_env": [f"SLACK_APP_TOKEN={APP_TOKEN}"],
+            "slack_app": {"ok": True, "team_id": "T0EXAMPLE9", "user_id": APP_USER},
+            "member": False,
+            "permissions": {"contents": "read"},
+            "ref_head": "0" * 40,
+            "child": {**replies["child"], "conclusion": "failure"},
+            "required": [],
+            "branches": [{"ref": "refs/heads/curie/example"}],
+            "issues": [{"id": 1}],
+            "pulls": [{"id": 2}],
+            "reader_permission": "write",
+            "engineer_expiration": datetime.now(UTC) + timedelta(minutes=5),
+        }[change]
+    with pytest.raises(Unverified, match=f"campaign_preflight_{reason}") as result:
+        proactive_ci.execute("verify", CANDIDATE, config, directory, "all")
+    if change == "permissions":
+        for permission in (
+            "actions",
+            "contents",
+            "issues",
+            "pull_requests",
+            "Checks",
+            "Commit statuses",
+        ):
+            assert permission in str(result.value)
+    assert timeline == []
+    with sqlite3.connect(ledger) as db:
+        assert db.execute("SELECT slot FROM reservation ORDER BY slot").fetchall() == [(1,), (2,)]
+
+
+def test_live_campaign_preflight_checks_all_eight_slots_and_allows_a_valid_campaign(
+    prepared_campaign,
+):
+    config, directory, ledger, _replies, timeline, _commits = prepared_campaign
+    standalone = proactive_ci.execute("preflight", CANDIDATE, config, directory, "all")
+    assert standalone["status"] == "pass"
+    assert len(standalone["observations"]) == 7
+    with sqlite3.connect(ledger) as db:
+        assert db.execute("SELECT COUNT(*) FROM reservation").fetchone() == (2,)
+    report = proactive_ci.execute("verify", CANDIDATE, config, directory, "all")
+    assert report["status"] == "pass"
+    assert len(report["cases"]) == 11
+    assert timeline[-1][0] == "false-success"
+    with sqlite3.connect(ledger) as db:
+        assert db.execute("SELECT slot FROM reservation ORDER BY slot").fetchall() == [
+            (i,) for i in range(1, 11)
+        ]
+
+
+@pytest.mark.parametrize("different_tree", [False, True])
+def test_live_campaign_preflight_compares_restaged_fixture_content(
+    prepared_campaign, different_tree
+):
+    config, directory, _ledger, _replies, _timeline, commits = prepared_campaign
+    settings = config["campaign_preflight"]
+    path = Path(settings["rehearsed_config_ref"])
+    rehearsed = read_object(path)
+    old = "9" * 40
+    head = config["campaign_seeds"]["service"]["head_sha"]
+    commits[old] = {
+        "sha": old,
+        "tree": {"sha": "0" * 40} if different_tree else commits[head]["tree"],
+    }
+    rehearsed["campaign_seeds"]["service"]["head_sha"] = old
+    rehearsed["fixture"]["wrapper_run_id"] += 1
+    write_observation(path, rehearsed)
+    receipt = Path(settings["rehearsal_report_ref"])
+    write_observation(
+        receipt,
+        {**read_object(receipt), "config_sha256": proactive_ci_preflight.fingerprint(rehearsed)},
+    )
+    if different_tree:
+        with pytest.raises(Unverified, match="campaign_rehearsal_configuration_changed"):
+            proactive_ci.execute("preflight", CANDIDATE, config, directory, "all")
+    else:
+        assert (
+            proactive_ci.execute("preflight", CANDIDATE, config, directory, "all")["status"]
+            == "pass"
+        )
 
 
 def test_live_cli_records_an_invalid_route_after_a_consumed_slot(tmp_path, monkeypatch, candidate):
@@ -2741,6 +3360,7 @@ def test_live_cli_records_an_invalid_route_after_a_consumed_slot(tmp_path, monke
     def external_effect(*_args, **_kwargs):
         pytest.fail("The invalid route reached install or model reservation")
 
+    monkeypatch.setattr(proactive_ci, "_campaign_preflight", lambda *_: {})
     monkeypatch.setattr(proactive_ci, "run_leg", lambda *_: {"status": "pass"})
     monkeypatch.setattr(
         proactive_ci, "_verify_settings", lambda *_: {"status": "pass", "case": "settings"}

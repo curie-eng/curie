@@ -21,6 +21,7 @@ from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_ope
 
 _MAX_REQUEST = 8 * 1024 * 1024
 _MAX_RESPONSE = 16 * 1024 * 1024
+MAX_CAMPAIGN_SLOTS = 12
 _MAX_TOKEN_LIMIT = 8192
 
 _RESERVATION_COLUMNS = {
@@ -101,6 +102,23 @@ def _validate_ledger_schema(db: sqlite3.Connection) -> None:
         raise BudgetRefusal("invalid_session_ledger_schema")
 
 
+def _next_slot(db: sqlite3.Connection) -> int:
+    (slot,) = db.execute("SELECT COALESCE(MAX(slot), 0) + 1 FROM reservation").fetchone()
+    return slot
+
+
+def next_slot(ledger: Path) -> int:
+    try:
+        db = sqlite3.connect(ledger.resolve().as_uri() + "?mode=ro", uri=True)
+        try:
+            _validate_ledger_schema(db)
+            return _next_slot(db)
+        finally:
+            db.close()
+    except sqlite3.Error:
+        raise BudgetRefusal("session_ledger_unavailable") from None
+
+
 def reserve_session(
     ledger: Path, candidate: str, purpose: str, limit: int, *, expected_slot: int | None = None
 ) -> Reservation:
@@ -117,11 +135,11 @@ def reserve_session(
             with db:
                 db.execute("BEGIN IMMEDIATE")
                 _validate_ledger_schema(db)
-                (slot,) = db.execute(
-                    "SELECT COALESCE(MAX(slot), 0) + 1 FROM reservation"
-                ).fetchone()
+                slot = _next_slot(db)
                 if expected_slot is not None and slot != expected_slot:
                     raise BudgetRefusal("authorized_slot_unavailable")
+                if slot > MAX_CAMPAIGN_SLOTS:
+                    raise BudgetRefusal("session_reservation_refused")
                 db.execute(
                     "INSERT INTO reservation(slot, purpose, candidate, token_limit) "
                     "VALUES (?, ?, ?, ?)",

@@ -1209,10 +1209,13 @@ def _reset_fixture_ref(
     ref_path = f"{repo}/git/ref/heads/{ref}"
     current = _admin("GET", ref_path) or {}
     commit = _admin("GET", f"{repo}/git/commits/{head}") or {}
+    parents = [parent.get("sha") for parent in commit.get("parents", ())]
+    # The first scripted control can follow a failed seed before later seeds
+    # ran. The ref update still requires a fast-forward to a registered commit.
     if (
         current.get("object", {}).get("sha") != before
         or commit.get("sha") != head
-        or [parent.get("sha") for parent in commit.get("parents", ())] != [before]
+        or (parents != [before] and seed != "ineffective")
     ):
         raise Unverified("fixture_seed_base_moved")
     updated = _admin("PATCH", f"{repo}/git/refs/heads/{ref}", {"sha": head, "force": False})
