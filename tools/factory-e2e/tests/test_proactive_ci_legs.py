@@ -2299,9 +2299,9 @@ def test_live_matrix_records_seed_proofs_without_a_scope_judge(tmp_path, monkeyp
             report["followup"] = {"fixture_head_sha": "1" * 40, "run_ids": [10, 11]}
         return report
 
-    def cases(name):
+    def cases(name, head):
         def case(_config, target, _candidate, evidence):
-            assert (target.head_sha, evidence.name) == ("f" * 40, name)
+            assert (target.head_sha, evidence.name) == (head, name)
             observed.append(name)
             return {"status": "pass"}
 
@@ -2313,13 +2313,15 @@ def test_live_matrix_records_seed_proofs_without_a_scope_judge(tmp_path, monkeyp
     )
     monkeypatch.setattr(proactive_ci_live, "staged_fixture", seed)
     monkeypatch.setattr(proactive_ci_live, "live_scheduled_repair", repair)
-    monkeypatch.setattr(proactive_ci_live, "live_scheduled_exclusions", cases("exclusions"))
-    monkeypatch.setattr(proactive_ci_live, "live_false_success", cases("false-success"))
+    monkeypatch.setattr(
+        proactive_ci_live, "live_scheduled_exclusions", cases("exclusions", TARGET["head_sha"])
+    )
+    monkeypatch.setattr(proactive_ci_live, "live_false_success", cases("false-success", "f" * 40))
     config = {
         "mode": "live",
         "fixture": TARGET,
         "campaign_seeds": {
-            "service": {},
+            "service": {"head_sha": "e" * 40},
             "github-once": {"head_sha": "a" * 40},
             "slack-always": {"head_sha": "d" * 40},
             "unknown": {"head_sha": "f" * 40},
@@ -2334,6 +2336,7 @@ def test_live_matrix_records_seed_proofs_without_a_scope_judge(tmp_path, monkeyp
     if case == "scope":
         assert list(rows) == ["scope"]
         assert observed == ["service", "github-once", "slack-always"]
+        assert [name for _, name, _ in advances] == ["service", "github-once", "slack-always"]
         return
     assert list(rows) == list(proactive_ci.CASES)
     assert {
@@ -2344,14 +2347,73 @@ def test_live_matrix_records_seed_proofs_without_a_scope_judge(tmp_path, monkeyp
     assert sum(row["status"] == "pass" for row in rows.values()) == 9
     assert rows["unknown"]["run_ids"] == [7, 8]
     assert observed == [
+        "exclusions",
         "service",
         "github-once",
         "slack-always",
         "unknown",
-        "exclusions",
         "false-success",
     ]
+    assert advances[0] == (TARGET["head_sha"], "service", "e" * 40)
     assert advances[-1] == ("1" * 40, "unknown", "f" * 40)
+
+
+def test_live_campaign_reads_exclusions_before_any_seed_turns_the_target_red(tmp_path, monkeypatch):
+    """already_fixed judges the newest completed child run on the target ref.
+
+    Every staged seed leaves a red run there, so the exclusion replay must
+    observe the green baseline first, and the service seed is staged from it.
+    """
+    import proactive_ci
+    import proactive_ci_live
+
+    timeline = []
+
+    def stage(_config, fixture, before, name, head, assertion):
+        from dataclasses import replace
+
+        assert fixture.head_sha == before
+        timeline.append(("stage", name, before))
+        return replace(fixture, head_sha=head, wrapper_run_id=900, assertion=assertion)
+
+    def repair(config, target, _candidate, _evidence):
+        report = {"status": "pass", "run_ids": [7, 8], "fixture_head_sha": target.head_sha}
+        if config["scheduled_repair"]["seed"] == "slack-always":
+            report["followup"] = {"fixture_head_sha": "1" * 40, "run_ids": [10, 11]}
+        return report
+
+    def exclusions(_config, target, _candidate, _evidence):
+        timeline.append(("exclusions", target.head_sha))
+        return {"status": "pass"}
+
+    monkeypatch.setitem(sys.modules, "proactive_ci_scope", None)
+    monkeypatch.setattr(proactive_ci, "run_leg", lambda *_: {"status": "pass", "event": "schedule"})
+    monkeypatch.setattr(
+        proactive_ci, "_verify_settings", lambda *_: {"status": "pass", "case": "settings"}
+    )
+    monkeypatch.setattr(proactive_ci_live, "staged_fixture", stage)
+    monkeypatch.setattr(proactive_ci_live, "live_scheduled_repair", repair)
+    monkeypatch.setattr(proactive_ci_live, "live_scheduled_exclusions", exclusions)
+    monkeypatch.setattr(proactive_ci_live, "live_false_success", lambda *_: {"status": "pass"})
+    config = {
+        "mode": "live",
+        "fixture": TARGET,
+        "campaign_seeds": {
+            "service": {"head_sha": "e" * 40},
+            "github-once": {"head_sha": "a" * 40},
+            "slack-always": {"head_sha": "d" * 40},
+            "unknown": {"head_sha": "f" * 40},
+        },
+    }
+
+    report = proactive_ci.execute("verify", "c" * 40, config, tmp_path, "all")
+
+    rows = {row["case"]: row for row in report["cases"]}
+    assert rows["exclusions"]["status"] == "pass"
+    assert timeline[:2] == [
+        ("exclusions", TARGET["head_sha"]),
+        ("stage", "service", TARGET["head_sha"]),
+    ]
 
 
 def test_live_cli_records_an_invalid_route_after_a_consumed_slot(tmp_path, monkeypatch, candidate):
@@ -2359,6 +2421,7 @@ def test_live_cli_records_an_invalid_route_after_a_consumed_slot(tmp_path, monke
     from proactive_ci_observation import write_observation
 
     staged_head = "a" * 40
+    service_head = "e" * 40
     slots = []
     advances = []
     scheduled_repair = proactive_ci_live.live_scheduled_repair
@@ -2387,6 +2450,9 @@ def test_live_cli_records_an_invalid_route_after_a_consumed_slot(tmp_path, monke
     )
     monkeypatch.setattr(proactive_ci_live, "staged_fixture", stage)
     monkeypatch.setattr(proactive_ci_live, "live_scheduled_repair", repair)
+    monkeypatch.setattr(
+        proactive_ci_live, "live_scheduled_exclusions", lambda *_: {"status": "pass"}
+    )
     monkeypatch.setattr(proactive_ci_live, "_fixture_owned", lambda *_: None)
     monkeypatch.setattr(proactive_ci_live, "_run_candidate", external_effect)
     monkeypatch.setattr(proactive_ci_live, "reserve_session", external_effect)
@@ -2398,7 +2464,7 @@ def test_live_cli_records_an_invalid_route_after_a_consumed_slot(tmp_path, monke
             "mode": "live",
             "fixture": TARGET,
             "campaign_seeds": {
-                "service": {},
+                "service": {"head_sha": service_head},
                 "github-once": {
                     "head_sha": staged_head,
                     "model_mode": "live",
@@ -2439,7 +2505,10 @@ def test_live_cli_records_an_invalid_route_after_a_consumed_slot(tmp_path, monke
     assert rows["repair"]["model_slot"] == 1
     assert rows["repair"]["run_ids"] == [7, 8]
     assert slots == [1]
-    assert advances == [(TARGET["head_sha"], "github-once", staged_head)]
+    assert advances == [
+        (TARGET["head_sha"], "service", service_head),
+        (service_head, "github-once", staged_head),
+    ]
 
 
 @pytest.mark.parametrize("step_result", ["failure", "skipped"])
