@@ -1228,7 +1228,10 @@ def _reset_fixture_ref(
     run_id = run["workflow_run_id"]
 
     def completed() -> bool:
-        observed = _admin("GET", f"{repo}/actions/runs/{run_id}") or {}
+        observed = _admin("GET", f"{repo}/actions/runs/{run_id}")
+        if observed is None:
+            # GitHub can answer 404 for a run it just reported dispatching.
+            return False
         if (
             observed.get("id") != run_id
             or observed.get("head_sha") != head

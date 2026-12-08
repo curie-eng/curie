@@ -2358,6 +2358,52 @@ def test_live_fixture_reset_only_advances_the_owned_registered_seed(monkeypatch,
         ]
 
 
+def test_live_fixture_reset_waits_for_a_just_dispatched_run_to_become_readable(monkeypatch):
+    """GitHub can answer 404 for a run it just reported dispatching, so the
+    seed reset keeps polling until the run reads back instead of failing."""
+    import proactive_ci_live as live
+
+    old_head, seed_head = "1" * 40, "2" * 40
+    repo = f"/repos/{TARGET['repository']}"
+    wrapper = f"{repo}/actions/workflows/{TARGET['wrapper_workflow_id']}"
+    monkeypatch.setattr(
+        live,
+        "_fixture_owned",
+        lambda _: ({"default_branch": "main", "seeds": {"raised-level": seed_head}}, repo, wrapper),
+    )
+    run = {
+        "id": 20,
+        "head_sha": seed_head,
+        "head_branch": "main",
+        "event": "workflow_dispatch",
+        "status": "completed",
+        "conclusion": "failure",
+    }
+    run_reads = [None, run]
+    reads = {
+        f"{repo}/git/ref/heads/main": {"object": {"sha": old_head}},
+        f"{repo}/git/commits/{seed_head}": {"sha": seed_head, "parents": [{"sha": old_head}]},
+    }
+
+    def requests(method, path, body=None):
+        if method == "GET":
+            if path == f"{repo}/actions/runs/20":
+                return run_reads.pop(0)
+            return reads[path]
+        if method == "PATCH":
+            return {"object": {"sha": seed_head}}
+        return {"workflow_run_id": 20}
+
+    def wait(label, seconds, probe, interval):
+        while not probe():
+            pass
+
+    monkeypatch.setattr(live, "_admin", requests)
+    monkeypatch.setattr(live.fe, "_wait", wait)
+    assert live._reset_fixture_ref({"fixture": TARGET}, old_head, "raised-level", seed_head) == 20
+    assert run_reads == []
+
+
 @pytest.mark.parametrize("case", ["all", "scope"])
 def test_live_matrix_records_seed_proofs_without_a_scope_judge(tmp_path, monkeypatch, case):
     import proactive_ci
