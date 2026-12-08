@@ -329,6 +329,16 @@ def observation_value(state: str = "running") -> dict[str, Any]:
 # --- error surface and decorator -------------------------------------------
 
 
+def test_pattern_is_ascii_and_anchored_fullmatch():
+    p = product()
+    p._pattern("b", "b")
+    assert_refused(lambda: p._pattern("xab", "b"))
+    assert_refused(lambda: p._pattern("b\n", "b"))
+    # Non-ASCII does not satisfy \w under re.ASCII.
+    assert_refused(lambda: p._pattern("é", r"\w"))
+    assert_refused(lambda: p._pattern(1, r"\d"))
+
+
 def test_safe_validation_passes_other_exceptions_and_preserves_metadata():
     p = product()
 

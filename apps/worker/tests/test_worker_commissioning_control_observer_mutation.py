@@ -304,6 +304,12 @@ def test_the_guard_pod_must_not_be_in_the_wrong_namespace():
     refused_with_contract(lambda: observe(reader))
 
 
+def test_the_replica_set_must_not_be_deleting():
+    reader = Reader()
+    reader.objects[RS_KEY]["metadata"]["deletionTimestamp"] = "2026-10-22T23:00:00Z"
+    refused_with_contract(lambda: observe(reader))
+
+
 def test_the_replica_set_owner_must_be_the_rendered_deployment_name():
     reader = Reader()
     reference = reader.objects[RS_KEY]["metadata"]["ownerReferences"][0]

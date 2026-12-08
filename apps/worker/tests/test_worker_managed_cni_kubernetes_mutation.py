@@ -79,6 +79,11 @@ def test_constructor_wires_a_closed_http_client(monkeypatch: pytest.MonkeyPatch)
             )
 
 
+def test_credentials_context_is_at_least_tls_1_2() -> None:
+    context = MeasuringCredentials(ORIGIN, CA_FILE, "t").context()
+    assert context.minimum_version == ssl.TLSVersion.TLSv1_2
+
+
 def test_send_turns_transport_and_serialization_errors_into_refusal() -> None:
     def failing(request: httpx.Request) -> httpx.Response:
         raise httpx.ConnectError("unreachable")
@@ -269,3 +274,14 @@ def test_list_items_unavailable_shapes_read_as_none() -> None:
             asyncio.run(api(lambda request, response=response: response).list_items("nodes"))
             is None
         )
+
+
+def test_name_validation_requires_a_plain_str() -> None:
+    class Sneaky(str):
+        pass
+
+    client = api(lambda request: httpx.Response(200, json={}))
+    with pytest.raises(ProbeKitRefused):
+        client._pods(Sneaky("probe-a"))
+    with pytest.raises(ProbeKitRefused):
+        client._pods("probe-a", Sneaky("p1"))

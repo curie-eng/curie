@@ -121,9 +121,44 @@ def test_subject_digest_is_ascii_folded_through_ensure_ascii_false() -> None:
     )
 
 
+def test_api_url_defaults_strips_and_trims_a_trailing_slash() -> None:
+    assert factory_credit._api_url({}) == DEFAULT_OPENROUTER_API
+    assert factory_credit._api_url({OPENROUTER_API_ENV: ""}) == DEFAULT_OPENROUTER_API
+    assert factory_credit._api_url({OPENROUTER_API_ENV: "   "}) == DEFAULT_OPENROUTER_API
+    assert (
+        factory_credit._api_url({OPENROUTER_API_ENV: "  https://x.test/api/  "})
+        == "https://x.test/api"
+    )
+    assert (
+        factory_credit._api_url({OPENROUTER_API_ENV: "https://x.test/api///"})
+        == "https://x.test/api"
+    )
+
+
+@pytest.mark.parametrize("value", [True, False, "5", None, Decimal("5"), [5], {"a": 5}])
+def test_number_rejects_bools_strings_and_non_numbers(value: object) -> None:
+    assert factory_credit._number(value) is None
+
+
 # --------------------------------------------------------------------------
 # _declared_names / _credential
 # --------------------------------------------------------------------------
+
+
+def test_declared_names_defaults_to_the_credentials_env() -> None:
+    assert factory_credit._declared_names({}) == (factory_credit.CREDENTIALS_ENV,)
+    assert factory_credit._declared_names({factory_credit.MODEL_ENV_KEY_ENV: "   "}) == (
+        factory_credit.CREDENTIALS_ENV,
+    )
+
+
+def test_declared_names_accepts_a_bare_name_and_a_quoted_name() -> None:
+    assert factory_credit._declared_names({factory_credit.MODEL_ENV_KEY_ENV: "MY_KEY"}) == (
+        "MY_KEY",
+    )
+    assert factory_credit._declared_names({factory_credit.MODEL_ENV_KEY_ENV: '"MY_KEY"'}) == (
+        "MY_KEY",
+    )
 
 
 def test_declared_names_accepts_a_list_and_strips_blank_entries() -> None:
@@ -146,6 +181,19 @@ def test_credential_returns_none_for_a_refused_declaration() -> None:
 # --------------------------------------------------------------------------
 # _key_half / _account_half / _classify matrix
 # --------------------------------------------------------------------------
+
+
+def test_key_half_null_limit_satisfies_and_reads_before_remaining() -> None:
+    assert factory_credit._key_half({"data": {"limit": None}}, Decimal("10")) == "ok"
+    assert factory_credit._key_half(
+        {"data": {"limit": 5, "limit_remaining": 50}}, Decimal("10")
+    ) == ("ok")
+
+
+def test_key_half_compares_remaining_against_the_minimum_with_ge() -> None:
+    minimum = Decimal("10")
+    assert factory_credit._key_half({"data": {"limit_remaining": 10}}, minimum) == "ok"
+    assert factory_credit._key_half({"data": {"limit_remaining": 9.999}}, minimum) == "low"
 
 
 @pytest.mark.parametrize(
@@ -322,6 +370,24 @@ class FakeClient:
 
 def _loop(engine, config, **kwargs) -> FactoryCreditLoop:
     return FactoryCreditLoop(engine, config, **kwargs)
+
+
+@pytest.mark.parametrize("schema", ["_curie", "Curie1", "a" * 63, "schema_1", "curie"])
+def test_tick_accepts_each_safe_schema_spelling(schema: str) -> None:
+    connection = FakeConnection()
+    loop = _loop(FakeEngine(connection), make_config(db_schema=schema), client=FakeClient())  # type: ignore[arg-type]
+    run(loop.tick())
+    # The lock is attempted for every accepted schema.
+    assert any("pg_try_advisory_lock" in sql for sql, _ in connection.calls)
+
+
+@pytest.mark.parametrize(
+    "schema", ["1curie", "curie-bad", "curie ", "curie\n", "", "a b", "curie.x"]
+)
+def test_tick_rejects_each_unsafe_schema_spelling(schema: str) -> None:
+    loop = _loop(FakeEngine(FakeConnection()), make_config(db_schema=schema), client=FakeClient())  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="db_schema is not a safe identifier"):
+        run(loop.tick())
 
 
 def test_tick_creates_and_closes_a_client_when_none_is_supplied(

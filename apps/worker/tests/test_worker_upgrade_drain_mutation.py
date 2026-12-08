@@ -375,6 +375,24 @@ def test_pel_paging_cursor_continues_until_a_short_page() -> None:
     asyncio.run(go())
 
 
+def test_unsettled_deliveries_sorts_across_both_lanes() -> None:
+    async def go() -> None:
+        config = _config()
+        redis = FakeRedis()
+        redis.xpending_results = [
+            [{"message_id": "2-0"}],
+            [{"message_id": "1-0"}],
+        ]
+        redis.live = {
+            config.delivery_lease_key("s-runs", "g-runs", "2-0"),
+            config.delivery_lease_key("s-evals", "g-evals", "1-0"),
+        }
+        found = await UpgradeDrainGate(redis, config).unsettled_deliveries()
+        assert found == ("s-evals/g-evals/1-0", "s-runs/g-runs/2-0")
+
+    asyncio.run(go())
+
+
 def test_a_non_nogroup_response_error_propagates() -> None:
     async def go() -> None:
         redis = FakeRedis()

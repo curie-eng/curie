@@ -78,6 +78,20 @@ def test_name_requires_a_real_string(value):
     assert_refused(lambda: api._name(value))
 
 
+def test_reader_requires_the_exact_local_cluster_type(tmp_path):
+    ledger = make_ledger(tmp_path)
+    commands = Commands()
+    cluster = LocalCluster(ledger, runner=commands)
+
+    class Child(LocalCluster):
+        pass
+
+    child = Child(ledger, runner=commands)
+    assert_refused(lambda: api.KubernetesControlReader(object()))
+    assert_refused(lambda: api.KubernetesControlReader(child))
+    assert api.KubernetesControlReader(cluster).request_timeout == 4.0
+
+
 def test_request_timeout_is_the_producer_deadline_capped_at_four_seconds(tmp_path, monkeypatch):
     reader, commands, _ = make_reader(tmp_path)
     assert reader.request_timeout == 4.0
