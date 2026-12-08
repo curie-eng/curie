@@ -62,6 +62,10 @@ def _pull_request(
     return PullRequestRef(RepositoryRef(kind, "github.com", project, REPO), number)
 
 
+def _pr_target(**kwargs: object) -> ReplyTarget:
+    return ReplyTarget.on_pull_request(_pull_request(**kwargs))
+
+
 def _thread_target(*, thread: str = "555", **kwargs: object) -> ReplyTarget:
     return ReplyTarget.on_thread(_pull_request(**kwargs), thread)
 
@@ -240,6 +244,23 @@ def test_find_marked_scans_the_review_list_before_the_conversation_for_a_thread(
     assert found is not None
     assert found.id == "70"
     assert [request.url.path for request in server.requests] == [REVIEW_LIST]
+
+
+def test_find_marked_falls_through_to_the_conversation_for_a_thread() -> None:
+    issue_body = _embedded("status")
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        if request.url.path == REVIEW_LIST:
+            return httpx.Response(200, json=[])
+        assert request.url.path == ISSUE_LIST
+        return httpx.Response(200, json=[_comment(71, issue_body)])
+
+    server = _Server(handle)
+    found = _run(server, lambda adapter: adapter.find_marked(_thread_target(), "status"))
+
+    assert found is not None
+    assert found.id == "71"
+    assert [request.url.path for request in server.requests] == [REVIEW_LIST, ISSUE_LIST]
 
 
 def test_find_marked_reports_a_listing_it_cannot_finish_as_unavailable() -> None:
@@ -519,6 +540,29 @@ def test_upsert_marked_falls_back_to_a_conversation_comment_when_the_reply_is_re
 
     assert result.written is True
     assert result.comment.id == "902"
+
+
+def test_upsert_facts_posts_the_embedded_marker_body() -> None:
+    posted: list[httpx.Request] = []
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        if request.method == "GET":
+            return httpx.Response(200, json=[])
+        assert request.method == "POST"
+        posted.append(request)
+        return httpx.Response(201, json={"id": 610})
+
+    result = _run(
+        _Server(handle),
+        lambda adapter: adapter.upsert_facts(
+            _issue_target(), prefix="curie-facts:", marker="curie-facts:abc", body="payload"
+        ),
+    )
+
+    assert result.written is True
+    assert result.comment.id == "610"
+    assert result.comment.body == "payload\n\n<!-- curie-facts:abc -->\n"
+    assert json.loads(posted[0].content) == {"body": "payload\n\n<!-- curie-facts:abc -->\n"}
 
 
 def test_upsert_facts_finds_an_existing_comment_by_the_raw_prefix() -> None:

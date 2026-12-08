@@ -40,6 +40,7 @@ from starlette.requests import Request
 def _make_bundle_bytes(
     *,
     connectors_yaml: str | None = None,
+    deploy_yaml: str | None = None,
     approval_policy: dict[str, Any] | None = None,
     extra_files: dict[str, bytes] | None = None,
 ) -> bytes:
@@ -58,6 +59,8 @@ def _make_bundle_bytes(
     }
     if connectors_yaml is not None:
         files["connectors.yaml"] = connectors_yaml.encode("utf-8")
+    if deploy_yaml is not None:
+        files["deploy.yaml"] = deploy_yaml.encode("utf-8")
     if extra_files:
         files.update(extra_files)
     buf = io.BytesIO()
@@ -245,6 +248,19 @@ def test_check_stored_bundle_for_deploy_keeps_its_refusal_order() -> None:
         for err in exc_info.value.errors
     )
     assert intake_store.get_calls == [bad_custody_ref, retired_ref]
+
+
+def test_validate_archive_for_gitflow_returns_the_fresh_archive_metadata() -> None:
+    archive = _make_bundle_bytes(
+        deploy_yaml="targets:\n  dev:\n    env: dev\n    agent: acme-dev\n",
+        approval_policy={"gates": [{"gate": "shell", "route": "ops"}]},
+    )
+
+    inspected = deploy.validate_archive_for_gitflow(archive, Settings())
+    assert inspected.extension == ".tar.gz"
+    assert inspected.targets is not None
+    assert inspected.targets.targets["dev"].agent == "acme-dev"
+    assert inspected.route_map == {"shell": "ops"}
 
 
 def test_store_bundle_computes_sha256_off_event_loop(monkeypatch: pytest.MonkeyPatch) -> None:

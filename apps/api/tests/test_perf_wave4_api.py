@@ -461,3 +461,26 @@ def test_reopen_dead_lettered_resumes_deduplicates_and_prefilters(
     assert reopened == 1
     # Only eligible_id triggers an UPDATE, using its latest dead_lettered_at timestamp.
     assert reopen_calls == [(eligible_id, base - timedelta(minutes=1))]
+
+
+def test_reopen_dead_lettered_resumes_reopens_nothing_for_invalid_only_entries() -> None:
+    class _FailIfOpenedSession:
+        async def __aenter__(self) -> _FailIfOpenedSession:
+            raise AssertionError("should not open a DB session without valid resume entries")
+
+        async def __aexit__(self, *_args: object) -> None:
+            return None
+
+    class _FakeQueue:
+        async def read_dead_letter(self, *, count: int) -> list[tuple[str, dict[str, str]]]:
+            del count
+            return [("1-0", {"payload": "bad"}), ("2-0", {})]
+
+    reconciler = ResumeReconciler(
+        lambda: _FailIfOpenedSession(),  # type: ignore[arg-type]
+        _FakeQueue(),  # type: ignore[arg-type]
+        interval_seconds=30,
+        grace_seconds=0,
+        batch_limit=100,
+    )
+    assert asyncio.run(reconciler.reopen_dead_lettered_resumes()) == 0
