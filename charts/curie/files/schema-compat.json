@@ -1435,8 +1435,16 @@
       ],
       "revision": "0207",
       "sha256": "e23794ccf3a6daf608ae8da6598f9d54e80d83b13eb31a7c88d3a4d5901c8106"
+    },
+    {
+      "kind": "expand",
+      "parents": [
+        "0207"
+      ],
+      "revision": "0208",
+      "sha256": "4636a8c6896797ebc2fce1f11d4c86cb6c616ad3dfc295999cbe4b65be7f7ed8"
     }
   ],
-  "schema_head": "0207",
-  "schema_min": "0207"
+  "schema_head": "0208",
+  "schema_min": "0208"
 }

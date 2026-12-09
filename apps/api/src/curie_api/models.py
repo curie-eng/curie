@@ -2742,7 +2742,7 @@ class FactoryAnswerReceipt(Base):
     )
 
 
-FACTORY_DECISION_STATES = ("outstanding", "allowed_once", "always_allowed")
+FACTORY_DECISION_STATES = ("outstanding", "allowed_once", "always_allowed", "binding_removed")
 FACTORY_DECISION_CHOICES = ("once", "always")
 FACTORY_DECISION_SURFACES = ("github", "slack", "console")
 FACTORY_DECISION_GITHUB_STATES = ("pending", "posted")
@@ -2799,10 +2799,10 @@ class FactoryWorkItemDecision(Base):
             name="factory_work_item_decisions_scope_ck",
         ),
         CheckConstraint(
-            "(state = 'outstanding' AND choice IS NULL AND actor_id IS NULL "
+            "(state IN ('outstanding', 'binding_removed') AND choice IS NULL AND actor_id IS NULL "
             "AND actor_login IS NULL AND surface IS NULL AND source_id IS NULL "
             "AND policy_version IS NULL AND continuation_request_id IS NULL "
-            "AND resolved_at IS NULL) "
+            "AND (resolved_at IS NULL) = (state = 'outstanding')) "
             "OR (state = 'allowed_once' AND choice = 'once' AND policy_version IS NULL "
             "AND actor_id IS NOT NULL AND actor_login IS NOT NULL AND surface IS NOT NULL "
             "AND source_id IS NOT NULL AND continuation_request_id IS NOT NULL "

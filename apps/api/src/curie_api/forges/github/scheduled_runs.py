@@ -84,6 +84,7 @@ from curie_api.factory_autonomy import (
     FullNightly,
     ScheduledAdmission,
     ScheduledDispatchRefused,
+    ScheduledDispatchUnsent,
     ScheduledExclusion,
     ScheduledRunPending,
     ScheduledRunUnavailable,
@@ -614,17 +615,44 @@ class GitHubScheduledRuns:
                 follow_redirects=False,
             )
             body = response.json() if response.status_code == 200 else None
+        except (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout):
+            raise ScheduledDispatchUnsent from None
         except (_Stop, httpx.HTTPError, ValueError):
             raise ScheduledRunUnavailable("nightly_dispatch_unconfirmed") from None
         if _dispatch_refused(response):
-            # GitHub answered and refused; no run exists, and repeating the
-            # same request cannot succeed until the App is fixed.
             raise ScheduledDispatchRefused
 
         run_id = _int(body.get("workflow_run_id")) if isinstance(body, dict) else None
         if run_id is None or run_id <= 0:
             raise ScheduledRunUnavailable("nightly_dispatch_unconfirmed")
         return run_id
+
+    async def unconfirmed_dispatch_run_ids(
+        self, workflow_id: int, branch: str, head_sha: str, candidates: frozenset[int]
+    ) -> frozenset[int]:
+        if len(candidates) > 30:
+            raise ScheduledRunUnavailable("nightly_dispatch_listing_incomplete")
+        ids: set[int] = set()
+        for run_id in sorted(candidates):
+            try:
+                run = await self._json("repair_nightly", f"/actions/runs/{run_id}")
+            except _Stop as stop:
+                raise ScheduledRunUnavailable(stop.reason) from None
+            workflow = _int(run.get("workflow_id"))
+            event = _str(run.get("event"))
+            if (
+                _int(run.get("id")) != run_id
+                or _repository_id(run) != self._repository_id
+                or run.get("head_sha") != head_sha
+                or workflow is None
+                or event is None
+            ):
+                raise ScheduledRunUnavailable("nightly_dispatch_run_unbound")
+            if workflow == workflow_id and event == "workflow_dispatch":
+                if run.get("head_branch") != branch:
+                    raise ScheduledRunUnavailable("nightly_dispatch_run_unbound")
+                ids.add(run_id)
+        return frozenset(ids)
 
     async def read_full_nightly(
         self, source: ScheduledSource, run_id: int, branch: str, head_sha: str

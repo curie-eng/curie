@@ -130,11 +130,11 @@ class ScheduledRunUnavailable(Exception):
 
 
 class ScheduledDispatchRefused(Exception):
-    """GitHub definitely refused the nightly dispatch: retrying cannot help.
+    """GitHub definitively rejected the nightly POST."""
 
-    Not a `ScheduledRunUnavailable`: a refusal ends the repair now, while an
-    unavailable answer waits for its deadline.
-    """
+
+class ScheduledDispatchUnsent(Exception):
+    """The nightly POST failed before it reached GitHub."""
 
 
 @dataclass(frozen=True)

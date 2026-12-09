@@ -14,7 +14,7 @@ from typing import Annotated, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, StrictInt
 
-DecisionState = Literal["outstanding", "allowed_once", "always_allowed"]
+DecisionState = Literal["outstanding", "allowed_once", "always_allowed", "binding_removed"]
 DecisionChoice = Literal["once", "always"]
 DecisionSurface = Literal["github", "slack", "console"]
 Level = Annotated[StrictInt, Field(ge=0, le=4)]

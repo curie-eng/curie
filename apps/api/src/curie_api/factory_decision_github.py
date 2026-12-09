@@ -260,6 +260,11 @@ def _resolved_body(view: DecisionView) -> list[str]:
 def render_decision(view: DecisionView) -> str:
     """The decision comment's body, from the decision record alone (no marker)."""
 
+    if view.state == factory_decisions.BINDING_REMOVED:
+        return (
+            f"Decision {view.reference} closed because its repository binding was removed. "
+            "This repair cannot continue from this question."
+        )
     lines = _outstanding_body(view) if view.outstanding else _resolved_body(view)
     return "\n".join(lines)
 
@@ -713,6 +718,7 @@ async def deliver_owed_decisions(
     client: httpx.AsyncClient,
     *,
     limit: int = 50,
+    closed_only: bool = False,
 ) -> int:
     """Deliver the decision comments still owed; how many came back ``posted``.
 
@@ -721,8 +727,11 @@ async def deliver_owed_decisions(
     repositories itself. Each decision resolves its own WorkItem's tracker.
     """
 
-    async with sessionmaker() as session:
-        owed = await factory_decisions.decisions_owing_github(session, limit=limit)
+    async with sessionmaker.begin() as session:
+        await factory_decisions.close_removed_binding_decisions(session)
+        owed = await factory_decisions.decisions_owing_github(
+            session, limit=limit, closed_only=closed_only
+        )
     posted = 0
     for decision_id in owed:
         if await publish_decision(sessionmaker, settings, client, decision_id) == "posted":

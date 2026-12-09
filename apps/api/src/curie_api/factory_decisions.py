@@ -112,6 +112,7 @@ __all__ = [
     "continuation_request_id",
     "decision_authority",
     "decision_view",
+    "close_removed_binding_decisions",
     "delete_for_cancellation",
     "decisions_needing_github",
     "decisions_owing_github",
@@ -133,12 +134,13 @@ __all__ = [
 OUTSTANDING: Final = "outstanding"
 ALLOWED_ONCE: Final = "allowed_once"
 ALWAYS_ALLOWED: Final = "always_allowed"
+BINDING_REMOVED: Final = "binding_removed"
 
 GITHUB_RETRY_INTERVAL: Final = timedelta(seconds=60)
 """How long a decision whose comment delivery deferred waits before the
 reconciler's tick tries it again."""
 
-type DecisionState = Literal["outstanding", "allowed_once", "always_allowed"]
+type DecisionState = Literal["outstanding", "allowed_once", "always_allowed", "binding_removed"]
 type Choice = Literal["once", "always"]
 type Surface = Literal["github", "slack", "console"]
 type RequiredLevel = AutonomyLevel | Literal["unknown"]
@@ -421,6 +423,8 @@ def _view(row: FactoryWorkItemDecision) -> DecisionView:
         else None
     )
     offered: tuple[Choice, ...] = ("once", "always") if row.offered_always else ("once",)
+    if row.state == BINDING_REMOVED:
+        offered = ()
     return DecisionView(
         id=row.id,
         work_item_id=row.work_item_id,
@@ -596,7 +600,38 @@ async def decisions_needing_github(
     return [_view(row) for row in rows]
 
 
-async def decisions_owing_github(session: AsyncSession, *, limit: int) -> list[uuid.UUID]:
+async def close_removed_binding_decisions(session: AsyncSession) -> None:
+    """Close unanswered questions when the exact binding that admitted them is gone
+    or no longer serves the item's repository."""
+    # The same identity `recheck` holds: a binding moved in place keeps its id
+    # but no longer serves the repository, so the id alone is not enough.
+    original_binding = exists().where(
+        AgentChannel.id == FactoryScheduledItem.binding_id,
+        AgentChannel.agent_id == FactoryScheduledItem.agent_id,
+        AgentChannel.kind == SURFACE_KIND[GITHUB],
+        AgentChannel.address == FactoryScheduledItem.repository_path,
+    )
+    binding_removed = exists().where(
+        FactoryScheduledItem.work_item_id == FactoryWorkItemDecision.work_item_id,
+        ~original_binding,
+    )
+    await session.execute(
+        update(FactoryWorkItemDecision)
+        .where(FactoryWorkItemDecision.state == OUTSTANDING, binding_removed)
+        .values(
+            state=BINDING_REMOVED,
+            resolved_at=func.clock_timestamp(),
+            updated_at=func.clock_timestamp(),
+            github_comment_state="pending",
+            github_body_sha256=None,
+            github_attempted_at=None,
+        )
+    )
+
+
+async def decisions_owing_github(
+    session: AsyncSession, *, limit: int, closed_only: bool = False
+) -> list[uuid.UUID]:
     """Ids of the decisions whose GitHub comment is owed and due for an attempt.
 
     ``pending`` means owed for every reason: never posted, resolved since, or
@@ -608,12 +643,14 @@ async def decisions_owing_github(session: AsyncSession, *, limit: int) -> list[u
     """
 
     attempted = FactoryWorkItemDecision.github_attempted_at
+    eligible = (FactoryWorkItemDecision.state == BINDING_REMOVED,) if closed_only else ()
     return list(
         (
             await session.scalars(
                 select(FactoryWorkItemDecision.id)
                 .where(
                     FactoryWorkItemDecision.github_comment_state == "pending",
+                    *eligible,
                     or_(
                         attempted.is_(None),
                         attempted <= func.clock_timestamp() - GITHUB_RETRY_INTERVAL,
@@ -1189,6 +1226,8 @@ async def _apply(
     if receipt is not None:
         return ApplyOutcome(result=_replayed(receipt, row), view=_view(row))
 
+    if row.state == BINDING_REMOVED:
+        return ApplyOutcome(result=DecisionClosed(reason="not_governed"), view=_view(row))
     if row.state != OUTSTANDING:
         _record(session, decision, row, "superseded")
         return ApplyOutcome(result=DecisionSuperseded(by=_resolution(row)), view=_view(row))

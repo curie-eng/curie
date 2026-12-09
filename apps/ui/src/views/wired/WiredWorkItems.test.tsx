@@ -541,6 +541,16 @@ async function openDecision(found: WorkItemDecision) {
 }
 
 describe("WorkItemDecisionCard (ADR 0299)", () => {
+  it("shows why a removed binding closed the question and removes its reply controls", async () => {
+    const card = await openDecision(decision({ state: "binding_removed", offered: [] }));
+
+    expect(within(card).getByTestId("work-item-decision-outcome")).toHaveTextContent(
+      "Closed because the repository binding was removed.",
+    );
+    expect(within(card).queryByRole("button", { name: "Allow once" })).toBeNull();
+    expect(within(card).queryByRole("button", { name: "Always allow" })).toBeNull();
+  });
+
   it("renders an outstanding decision with both choices and the level text", async () => {
     const card = await openDecision(decision());
 

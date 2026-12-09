@@ -85,12 +85,14 @@ def _publication_approval_summary(snapshot: RunnerWorkspaceSnapshot) -> str:
         requester_body += (
             f" [description truncated; {len(normalized_body)} characters will be published]"
         )
-    return (
+    summary = (
         f"Publish {snapshot.repo_full_name} from {snapshot.base_sha[:12]} with "
         f"{len(snapshot.changed_paths)} changed path(s): {path_list}."
-        f"{workflow_note} Requester-provided title: {requester_title}. "
-        f"Requester-provided description: {requester_body}"
+        f"{workflow_note} Requester-provided title: {requester_title}."
     )
+    if requester_body:
+        summary += f" Requester-provided description: {requester_body}"
+    return summary
 
 
 async def _bind_publication_context(

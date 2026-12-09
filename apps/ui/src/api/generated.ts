@@ -15174,7 +15174,7 @@ export interface components {
              * State
              * @enum {string}
              */
-            state: "outstanding" | "allowed_once" | "always_allowed";
+            state: "outstanding" | "allowed_once" | "always_allowed" | "binding_removed";
             workflow: components["schemas"]["FactoryDecisionWorkflowOut"];
         };
         /** WorkItemMaintenanceEventOut */

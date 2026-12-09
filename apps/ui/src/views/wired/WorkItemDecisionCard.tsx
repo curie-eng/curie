@@ -45,6 +45,9 @@ function formatWhen(iso: string): string {
 }
 
 function outcomeText(decision: WorkItemDecision): string | null {
+  if (decision.state === "binding_removed") {
+    return "Closed because the repository binding was removed.";
+  }
   const o = decision.outcome;
   if (!o) return null;
   const what = o.choice === "always" ? "Always allowed" : "Allowed once";
