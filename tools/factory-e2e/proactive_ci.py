@@ -288,6 +288,19 @@ def verify(
             live_repair = live_scheduled_repair(
                 config, fixture, candidate, evidence / SERVICE_INSTALL
             )
+            follow = live_repair.get("followup")
+            if (
+                seed == "slack-always"
+                and isinstance(follow, dict)
+                and follow.get("status") == "pending"
+            ):
+                # The follow-up never ran, so the row cannot pass on its seed alone.
+                live_repair = {
+                    **live_repair,
+                    "status": "pending",
+                    "reason": follow.get("reason"),
+                    "pending_stages": ["raised-level"],
+                }
             if seed == "unknown" and live_repair["status"] == "pass":
                 from proactive_ci_scope import record_seed
 
@@ -410,20 +423,23 @@ def _campaign_preflight(
         return {}
 
     from proactive_ci_preflight import campaign_preflight
-    from proactive_ci_scope import FOLLOWUP, LIVE_SEEDS, read_followup
+    from proactive_ci_scope import FOLLOWUP, campaign_order, followup_deferred, read_followup
 
     if any(plan.get("model_mode") != "live" for plan in plans.values()):
         raise Unverified("campaign_preflight_slot_authorizations_mixed_models")
+    deferred = followup_deferred(plans)
     # A recorded slack-always seed whose raised-level stage is missing keeps
-    # that stage pending, in run order, with a slot of its own.
+    # that stage pending, in run order, with a slot of its own, unless the slot
+    # plan defers it.
     pending = tuple(
         stage
-        for seed in LIVE_SEEDS
+        for seed in campaign_order(plans)
         for stage in (
             (seed,)
             if reused.get(seed) is None
             else (FOLLOWUP,)
             if seed == "slack-always"
+            and not deferred
             and read_followup(evidence, candidate, config, fixture) is None
             else ()
         )
@@ -451,10 +467,13 @@ def _stage_unreached_followup(
     pending and a later retry restages it on the ref after a clean."""
     from proactive_ci_fixture import SEEDS
     from proactive_ci_live import staged_fixture
+    from proactive_ci_scope import DEFERRED
 
     try:
         head = plan["followup"]["head_sha"]
-        if fixture.head_sha == head:
+        if fixture.head_sha == head or plan["followup"].get("model_mode") == DEFERRED:
+            # A deferred follow-up is not on the staged chain: the seeds after
+            # it are registered as children of its seed.
             return fixture
         # The follow-up is registered as a child of whatever the ref is when it
         # runs: its seed's head, or the restore commit of a restaged retry. The
@@ -487,9 +506,11 @@ def _resume_followup(
 ) -> tuple[dict[str, Any], FixtureTarget]:
     """Run only the raised-level stage of a recorded slack-always seed when it is missing."""
     from proactive_ci_live import live_raised_level
-    from proactive_ci_scope import FOLLOWUP, read_followup, record_seed
+    from proactive_ci_scope import FOLLOWUP, followup_deferred, read_followup, record_seed
 
     try:
+        if followup_deferred(config["campaign_seeds"]):
+            return row, fixture
         recorded = read_followup(evidence, candidate, config, fixture)
         if recorded is not None:
             return row, fixture
@@ -530,13 +551,23 @@ def verify_live_campaign(
         live_scheduled_repair,
         staged_fixture,
     )
-    from proactive_ci_scope import FOLLOWUP, LIVE_SEEDS, SCOPE_SEEDS, read_seed, record_seed
+    from proactive_ci_scope import (
+        FOLLOWUP,
+        FOLLOWUP_DEFERRED,
+        LIVE_SEEDS,
+        SCOPE_SEEDS,
+        campaign_order,
+        followup_deferred,
+        read_seed,
+        record_seed,
+    )
 
     fixture = FixtureTarget(**config["fixture"])
     plans = config["campaign_seeds"]
-    order = SCOPE_SEEDS if only_scope else tuple(LIVE_SEEDS)
     if not isinstance(plans, dict) or set(plans) != set(LIVE_SEEDS):
         raise Unverified("scheduled_campaign_seed_set_invalid")
+    order = tuple(seed for seed in campaign_order(plans) if not only_scope or seed in SCOPE_SEEDS)
+    deferred = followup_deferred(plans)
     reused = {seed: read_seed(evidence, seed, candidate, config, fixture) for seed in LIVE_SEEDS}
     preflight = _campaign_preflight(config, fixture, candidate, evidence, reused)
     schedule = run_leg("schedule-read", "live", candidate, config, evidence)
@@ -602,7 +633,20 @@ def verify_live_campaign(
                 follow = row.pop("followup", None)
                 if row["status"] == "pass":
                     record_seed(evidence, seed, candidate, fixture, row)
-                    if follow is not None:
+                    if seed == "slack-always" and deferred:
+                        # Recorded as deferred, never as a result: a later
+                        # campaign that gives it a slot still runs it.
+                        (evidence / FOLLOWUP).mkdir(mode=0o700, exist_ok=True)
+                        write_observation(
+                            evidence / FOLLOWUP / "deferred.json",
+                            {
+                                "seed": FOLLOWUP,
+                                "status": "pending",
+                                "reason": FOLLOWUP_DEFERRED,
+                                "candidate_sha": candidate,
+                            },
+                        )
+                    elif follow is not None:
                         record_seed(
                             evidence, FOLLOWUP, candidate, fixture, {"status": "pass", **follow}
                         )
@@ -634,6 +678,8 @@ def verify_live_campaign(
                 rows["scope"]["status"]
                 if row_case is None
                 else "fail"
+                if any(row["status"] == "fail" for row in cases)
+                else "pending"
                 if any(row["status"] != "pass" for row in cases)
                 else "pass"
             ),

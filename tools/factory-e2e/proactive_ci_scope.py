@@ -89,6 +89,52 @@ LIVE_SEEDS = {
 SCOPE_SEEDS = ("service", "github-once", "slack-always")
 # The raised-level follow-up is recorded as its own stage beside its seed.
 FOLLOWUP = "raised-level"
+# A live campaign may leave the follow-up out of its slot plan. It then gets no
+# authorization and no session, and its stage is reported pending.
+DEFERRED = "deferred"
+FOLLOWUP_DEFERRED = "raised_level_deferred"
+
+
+def spec_followup_deferred(spec: dict[str, Any]) -> bool:
+    """Whether a slack-always plan leaves its raised-level follow-up out.
+
+    Only a live plan may defer it, and a deferred follow-up carries no slot."""
+
+    follow = spec.get("followup")
+    if not isinstance(follow, dict) or follow.get("model_mode") != DEFERRED:
+        return False
+    if follow.get("slot") is not None or spec.get("model_mode") != "live":
+        raise Unverified("scheduled_followup_deferral_invalid")
+    return True
+
+
+def followup_deferred(plans: dict[str, Any]) -> bool:
+    """Whether the campaign's slot plan leaves the raised-level follow-up out."""
+
+    if not spec_followup_deferred(plans.get("slack-always", {})):
+        return False
+    if any(plan.get("model_mode") != "live" for plan in plans.values()):
+        raise Unverified("scheduled_followup_deferral_invalid")
+    return True
+
+
+def campaign_order(plans: dict[str, Any]) -> tuple[str, ...]:
+    """The seeds in the order their sessions run.
+
+    A live campaign runs its seeds in the order of the slots its plan gives
+    them, so the plan, not the seed list, decides which seeds the remaining
+    slots reach first. Any other campaign keeps the seed list's order."""
+
+    if set(plans) != set(LIVE_SEEDS):
+        raise Unverified("scheduled_campaign_seed_set_invalid")
+    if any(plan.get("model_mode") != "live" for plan in plans.values()):
+        return tuple(LIVE_SEEDS)
+    slots = {seed: plans[seed].get("slot") for seed in LIVE_SEEDS}
+    if any(type(slot) is not int for slot in slots.values()) or len(set(slots.values())) != len(
+        slots
+    ):
+        raise Unverified("scheduled_campaign_slot_plan_invalid")
+    return tuple(sorted(LIVE_SEEDS, key=slots.__getitem__))
 
 
 def _fixture_identity(fixture: FixtureTarget) -> dict[str, Any]:
@@ -214,19 +260,22 @@ def _live_scope(
     config: dict[str, Any], candidate: str, evidence: Path, case: str
 ) -> dict[str, Any]:
     fixture = FixtureTarget(**config["fixture"])
+    deferred = followup_deferred(config.get("campaign_seeds", {}))
     observations = []
     for seed in SCOPE_SEEDS if case == "scope" else ("unknown",):
         result = read_seed(evidence, seed, candidate, config, fixture)
         if result is None:
             raise Unverified(f"scheduled_seed_evidence_missing_{seed}")
         observations.append(result)
-        if seed == "slack-always":
+        if seed == "slack-always" and not deferred:
             follow = read_followup(evidence, candidate, config, fixture)
             if follow is None:
                 raise Unverified("scheduled_seed_evidence_missing_raised_level")
             observations.append(follow)
+    pending = deferred and case == "scope"
     return {
-        "status": "pass",
+        "status": "pending" if pending else "pass",
+        **({"reason": FOLLOWUP_DEFERRED, "pending_stages": [FOLLOWUP]} if pending else {}),
         "actor_role": (
             list(
                 dict.fromkeys(

@@ -40,6 +40,7 @@ from proactive_ci_relay_live import (
     running_relay,
     running_scripted_model,
 )
+from proactive_ci_scope import FOLLOWUP_DEFERRED, spec_followup_deferred
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -2459,6 +2460,13 @@ def live_scheduled_repair(
             assert policy_before is not None
             if on_seed is not None:
                 on_seed(result)
+            if spec_followup_deferred(config["scheduled_repair"]):
+                # The slot plan leaves the follow-up out: no session, no stage.
+                # The marker keeps every caller from reading it as a pass.
+                return {
+                    **result,
+                    "followup": {"status": "pending", "reason": FOLLOWUP_DEFERRED},
+                }
             try:
                 followup = _raised_level_repair(
                     config,
