@@ -320,6 +320,7 @@ read verbatim from its `Status:` line. **Do not hand-edit it.** Run
 | 0298 | [The runner loads no Claude settings source](0298-the-runner-loads-no-claude-settings-source.md) | Accepted |
 | 0299 | [Factory autonomy governs work-item decisions](0299-factory-autonomy-governs-work-item-decisions.md) | Accepted |
 | 0300 | [Connectors can verify inbound attachment bytes](0300-connectors-can-verify-inbound-attachment-bytes.md) | Accepted |
+| 0302 | [Hosted connectors receive a signed schedule claim on scheduled turns](0302-hosted-connectors-receive-a-signed-schedule-claim-on-scheduled-turns.md) | Draft |
 | 0304 | [A factory ask is addressed to a person](0304-a-factory-ask-is-addressed-to-a-person.md) | Accepted |
 | 0305 | [Operator installed HTTP source proof verifiers](0305-operator-installed-http-source-proof-verifiers.md) | Accepted |
 | 0306 | [HTTP approvers need no invocation access](0306-http-approvers-need-no-invocation-access.md) | Accepted |
