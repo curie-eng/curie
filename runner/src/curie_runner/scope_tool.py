@@ -85,6 +85,7 @@ SCOPE_SCHEMA: dict[str, Any] = {
             "description": "The autonomy level the change needs, 0 to 4, or unknown.",
             "anyOf": [
                 {"type": "integer", "minimum": 0, "maximum": LEVEL_MAX},
+                # Schema pattern \s and normalize_required_level's strip() must stay in step.
                 {"type": "string", "pattern": r"^\s*[0-4]\s*$"},
                 {"type": "string", "enum": ["unknown"]},
             ],
@@ -115,12 +116,15 @@ _LEVEL_ERROR = (
 
 
 def normalize_required_level(level: Any) -> Any:
-    """Coerce string ``"0"``..``"4"`` (surrounding whitespace allowed) to ``int``."""
+    """Coerce string ``"0"``..``"4"`` (surrounding whitespace allowed) or integral
+    ``float`` ``0.0``..``4.0`` to ``int`` (never a ``bool``)."""
 
     if isinstance(level, str) and level != "unknown":
         stripped = level.strip()
         if len(stripped) == 1 and "0" <= stripped <= "4":
             return int(stripped)
+    if type(level) is float and level.is_integer() and 0.0 <= level <= LEVEL_MAX:
+        return int(level)
     return level
 
 

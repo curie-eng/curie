@@ -567,6 +567,26 @@ def test_unknown_and_integer_levels_behave_as_before(
     assert type(sent_body["required_level"]) is type(level)
 
 
+def test_integral_float_required_level_is_normalized_to_integer_through_sdk_mcp(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Integral floats ``0.0``..``4.0`` pass Draft 2020-12 integer validation
+    and normalize to ``int`` before hitting the API."""
+
+    for raw_level, expected_level in [(1.0, 1), (4.0, 4), (-0.0, 0)]:
+        args = _valid(required_level=raw_level)
+        api = _ScopeApi([(200, GOVERNED)], answer=(200, PROCEED))
+        advertised_schema, called = anyio.run(_governed_mcp_call, monkeypatch, tmp_path, api, args)
+        jsonschema.Draft202012Validator(advertised_schema).validate(args)
+        assert called.get("isError") is False
+        assert len(api.scope_calls) == 1
+        sent_body, _ = api.scope_calls[0]
+        assert type(sent_body["required_level"]) is int
+        assert sent_body["required_level"] == expected_level
+        assert args["required_level"] == raw_level
+        assert type(args["required_level"]) is float
+
+
 def test_schema_and_handler_agree_on_required_level_acceptance() -> None:
     validator = jsonschema.Draft202012Validator(SCOPE_SCHEMA)
     samples: list[Any] = [
@@ -575,6 +595,11 @@ def test_schema_and_handler_agree_on_required_level_acceptance() -> None:
         2,
         3,
         4,
+        0.0,
+        -0.0,
+        1.0,
+        2.0,
+        4.0,
         "0",
         "1",
         " 1 ",
@@ -583,6 +608,8 @@ def test_schema_and_handler_agree_on_required_level_acceptance() -> None:
         "5",
         "one",
         1.5,
+        5.0,
+        -1.0,
         5,
         -1,
         True,
