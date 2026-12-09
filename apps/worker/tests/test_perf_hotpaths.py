@@ -342,8 +342,7 @@ def test_runtime_class_overhead_is_cached_within_ttl_and_refreshes_on_expiry(
             reads.append(name)
             return SimpleNamespace(overhead=SimpleNamespace(pod_fixed=dict(overhead_value[0])))
 
-    client = KubernetesSandboxClient.__new__(KubernetesSandboxClient)
-    client._node_api = _FakeNodeApi()  # type: ignore[assignment]
+    client = KubernetesSandboxClient("test-ns", node_api=_FakeNodeApi())
 
     spec = {"runtimeClassName": "kata", "containers": [{"name": "runner"}]}
     first = client._capacity_pod_spec(
@@ -386,8 +385,7 @@ def test_runtime_class_overhead_errors_are_not_cached() -> None:
                 raise k8s_client.ApiException(status=503, reason="Service Unavailable")
             return SimpleNamespace(overhead=SimpleNamespace(pod_fixed={"cpu": "50m"}))
 
-    client = KubernetesSandboxClient.__new__(KubernetesSandboxClient)
-    client._node_api = _FlakyNodeApi()  # type: ignore[assignment]
+    client = KubernetesSandboxClient("test-ns", node_api=_FlakyNodeApi())
     spec = {"runtimeClassName": "kata", "containers": [{"name": "runner"}]}
 
     with pytest.raises(KubeTransientError):

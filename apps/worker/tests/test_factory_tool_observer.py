@@ -203,11 +203,8 @@ def test_real_client_waits_for_a_running_probe() -> None:
 
 
 def cluster_client() -> tuple[KubernetesSandboxClient, ClusterAPI]:
-    client = KubernetesSandboxClient.__new__(KubernetesSandboxClient)
     api = ClusterAPI()
-    client._api = api  # type: ignore[assignment]
-    client._namespace = "acme"
-    client._tool_probe_sandboxes = {}
+    client = KubernetesSandboxClient("acme", api=api)
     return client, api
 
 

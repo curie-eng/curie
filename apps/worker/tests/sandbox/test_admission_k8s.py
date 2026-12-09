@@ -950,22 +950,15 @@ def _streaming_inventory_server(
     serving.start()
     configuration = kube.Configuration()
     configuration.host = f"http://127.0.0.1:{server.server_address[1]}"
-    # As KubernetesSandboxClient.__init__ sets it: no urllib3 retries.
-    configuration.retries = 0
-    api_client = kube.ApiClient(configuration=configuration)
-    client = k8s_module.KubernetesSandboxClient.__new__(k8s_module.KubernetesSandboxClient)
-    client._configuration = configuration  # type: ignore[attr-defined]
-    client._api = kube.CustomObjectsApi(api_client)  # type: ignore[attr-defined]
-    client._core_api = kube.CoreV1Api(api_client)  # type: ignore[attr-defined]
-    client._namespace = "test-ns"  # type: ignore[attr-defined]
+    client = k8s_module.KubernetesSandboxClient("test-ns", configuration=configuration)
     try:
         yield client, release
     finally:
         release.set()
+        client.close()
         server.shutdown()
         server.server_close()
         serving.join(timeout=5)
-        api_client.close()
 
 
 def test_inventory_fast_failure_does_not_wait_for_slow_siblings_over_real_sockets() -> None:
@@ -1051,10 +1044,11 @@ def test_concurrent_inventory_does_not_starve_on_shared_api_client_or_one_second
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     # A fast local API server holds each LIST for 50 ms, and each ApiClient's
-    # RESTClientObject is gated to 2 concurrent connections (simulating a small
-    # shared connection pool). Sharing one ApiClient across 16 concurrent
-    # capacity_inventory calls (48 LISTs) serializes them to >= 1.2 s and times
-    # out against the old 1.0 s cap; per-thread ApiClients finish in parallel.
+    # RESTClientObject is gated to 2 concurrent requests (modeling shared-client
+    # contention rather than urllib3's block=False connection churn verbatim).
+    # Sharing one ApiClient across 16 concurrent calls (48 LISTs) serializes
+    # them past 1.0 s and times out, while per-thread ApiClients complete all
+    # calls without timing out.
     stop = threading.Event()
     body = b'{"kind": "List", "apiVersion": "v1", "metadata": {}, "items": []}'
 
@@ -1088,6 +1082,7 @@ def test_concurrent_inventory_does_not_starve_on_shared_api_client_or_one_second
         "inventory-test-token-PLACEHOLDER",
     )
     client: k8s_module.KubernetesSandboxClient | None = None
+    shared_client: k8s_module.KubernetesSandboxClient | None = None
     try:
         # Force the kubeconfig branch even if a test host sets in-cluster env.
         monkeypatch.setattr(
@@ -1136,21 +1131,58 @@ def test_concurrent_inventory_does_not_starve_on_shared_api_client_or_one_second
             start_barrier.wait()
             return substrate._reconcile_admission()  # noqa: SLF001
 
-        started = real_time.monotonic()
         with ThreadPoolExecutor(max_workers=concurrency) as callers:
             results = list(callers.map(run_one, range(concurrency)))
-        elapsed = real_time.monotonic() - started
 
         assert len(results) == concurrency
         assert all(isinstance(item, CapacityInventory) for item in results)
-        # Parallel per-thread clients avoid serializing 48 x 50ms behind one pool.
-        assert elapsed < 0.8
         main_rest_client_id = id(client._api.api_client.rest_client)  # noqa: SLF001
         assert main_rest_client_id not in seen_rest_clients
         assert len(seen_rest_clients) >= 3
         assert recorded_timeouts == [5.0] * concurrency
+
+        # Control on the exact same server and per-client gate: sharing one
+        # ApiClient with a 1.0 s budget (the old shape) times out.
+        shared_seen: set[int] = set()
+        seen_rest_clients.clear()
+        shared_config = copy.copy(client._configuration)  # noqa: SLF001
+        assert shared_config is not None
+        shared_api_client = kube.ApiClient(configuration=shared_config)
+        shared_custom = kube.CustomObjectsApi(shared_api_client)
+        shared_core = kube.CoreV1Api(shared_api_client)
+        shared_client = k8s_module.KubernetesSandboxClient(
+            "test-ns",
+            configuration=shared_config,
+            api=shared_custom,
+            core_api=shared_core,
+            inventory_api_factory=lambda: (shared_custom, shared_core),
+        )
+        control_barrier = threading.Barrier(concurrency, timeout=5)
+
+        def run_shared(_index: int) -> CapacityInventory | BaseException:
+            control_barrier.wait()
+            try:
+                assert shared_client is not None
+                return shared_client.capacity_inventory(
+                    priority_class="acme-sandbox",
+                    known_claim_resources={},
+                    request_timeout_seconds=1.0,
+                )
+            except BaseException as exc:  # noqa: BLE001 - assert control timed out
+                return exc
+
+        try:
+            with ThreadPoolExecutor(max_workers=concurrency) as callers:
+                control_outcomes = list(callers.map(run_shared, range(concurrency)))
+        finally:
+            shared_api_client.close()
+        shared_seen.update(seen_rest_clients)
+        assert shared_seen == {id(shared_api_client.rest_client)}
+        assert any(isinstance(outcome, TimeoutError) for outcome in control_outcomes)
     finally:
         stop.set()
+        if shared_client is not None:
+            shared_client.close()
         if client is not None:
             close = getattr(client, "close", None)
             if callable(close):
@@ -1261,15 +1293,8 @@ def test_capacity_inventory_timeout_logs_elapsed_and_configured_timeout_without_
     serving.start()
     configuration = kube.Configuration()
     configuration.host = f"http://127.0.0.1:{server.server_address[1]}"
-    configuration.retries = 0
     configuration.api_key = {"authorization": f"Bearer {secret_token}"}
-    api_client = kube.ApiClient(configuration=configuration)
-    client = k8s_module.KubernetesSandboxClient.__new__(k8s_module.KubernetesSandboxClient)
-    client._configuration = configuration  # type: ignore[attr-defined]
-    client._api_client = api_client  # type: ignore[attr-defined]
-    client._api = kube.CustomObjectsApi(api_client)  # type: ignore[attr-defined]
-    client._core_api = kube.CoreV1Api(api_client)  # type: ignore[attr-defined]
-    client._namespace = "test-ns"  # type: ignore[attr-defined]
+    client = k8s_module.KubernetesSandboxClient("test-ns", configuration=configuration)
     try:
         caplog.set_level(logging.WARNING, logger="curie_worker.sandbox.k8s")
         with pytest.raises(TimeoutError, match="capacity inventory deadline expired"):
@@ -1280,11 +1305,7 @@ def test_capacity_inventory_timeout_logs_elapsed_and_configured_timeout_without_
             )
     finally:
         release.set()
-        close = getattr(client, "close", None)
-        if callable(close):
-            close()
-        else:
-            api_client.close()
+        client.close()
         server.shutdown()
         server.server_close()
         serving.join(timeout=5)
@@ -1344,15 +1365,21 @@ def test_capacity_inventory_timeout_logs_elapsed_and_configured_timeout_without_
     assert not any("timed out after" in record.getMessage() for record in caplog.records)
 
 
-def test_inventory_apis_falls_back_when_sdk_api_factory_is_patched(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+def test_inventory_api_factory_seam_supplies_per_thread_apis() -> None:
     api = InventoryAPI()
     _seed_owned_inventory(api)
-    monkeypatch.setattr(k8s_module.k8s_config, "load_incluster_config", lambda: None)
-    monkeypatch.setattr(k8s_module.k8s_client, "CustomObjectsApi", lambda _client: api)
-    monkeypatch.setattr(k8s_module.k8s_client, "CoreV1Api", lambda _client: api)
-    client = k8s_module.KubernetesSandboxClient("test-ns")
+    factory_calls: list[int] = []
+
+    def make_apis() -> tuple[Any, Any]:
+        factory_calls.append(threading.get_ident())
+        return api, api
+
+    client = k8s_module.KubernetesSandboxClient(
+        "test-ns",
+        api=api,
+        core_api=api,
+        inventory_api_factory=make_apis,
+    )
     try:
         inventory = client.capacity_inventory(
             priority_class="acme-sandbox",
@@ -1362,3 +1389,14 @@ def test_inventory_apis_falls_back_when_sdk_api_factory_is_patched(
     finally:
         client.close()
     assert inventory.claims == frozenset({"pending-claim"})
+    assert len(factory_calls) >= 1
+
+    # Injected API doubles without inventory_api_factory fail closed rather than
+    # silently sharing self._api / self._core_api across the inventory pool.
+    unwired = k8s_module.KubernetesSandboxClient("test-ns", api=api, core_api=api)
+    with pytest.raises(RuntimeError, match="inventory_api_factory"):
+        unwired.capacity_inventory(
+            priority_class="acme-sandbox",
+            known_claim_resources={},
+            request_timeout_seconds=5.0,
+        )

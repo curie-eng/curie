@@ -885,23 +885,47 @@ class KubernetesSandboxClient:
         namespace: str,
         *,
         kubeconfig: str | None = None,
+        configuration: k8s_client.Configuration | None = None,
+        api: Any = None,
+        core_api: Any = None,
+        networking_api: Any = None,
+        node_api: Any = None,
+        inventory_api_factory: Callable[[], tuple[Any, Any]] | None = None,
     ) -> None:
-        try:
-            k8s_config.load_incluster_config()  # type: ignore[no-untyped-call]
-        except k8s_config.ConfigException:
-            k8s_config.load_kube_config(config_file=kubeconfig)  # type: ignore[no-untyped-call]
-        configuration = k8s_client.Configuration.get_default_copy()
-        # The installed client otherwise inherits urllib3's three retry
-        # default. That would multiply every explicit request timeout by four
-        # and make the pressure deletion envelope false.
-        configuration.retries = 0
-        api_client = k8s_client.ApiClient(configuration=configuration)
-        self._configuration = configuration
-        self._api_client = api_client
-        self._api = k8s_client.CustomObjectsApi(api_client)
-        self._core_api = k8s_client.CoreV1Api(api_client)
-        self._networking_api = k8s_client.NetworkingV1Api(api_client)
-        self._node_api = k8s_client.NodeV1Api(api_client)
+        injected_apis = any(
+            double is not None for double in (api, core_api, networking_api, node_api)
+        )
+        self._configuration: k8s_client.Configuration | None
+        self._api_client: k8s_client.ApiClient | None
+        self._api: k8s_client.CustomObjectsApi
+        self._core_api: k8s_client.CoreV1Api
+        self._networking_api: k8s_client.NetworkingV1Api
+        self._node_api: k8s_client.NodeV1Api
+        if injected_apis:
+            self._configuration = configuration
+            self._api_client = None
+            self._api = api
+            self._core_api = core_api
+            self._networking_api = networking_api
+            self._node_api = node_api
+        else:
+            if configuration is None:
+                try:
+                    k8s_config.load_incluster_config()  # type: ignore[no-untyped-call]
+                except k8s_config.ConfigException:
+                    k8s_config.load_kube_config(config_file=kubeconfig)  # type: ignore[no-untyped-call]
+                configuration = k8s_client.Configuration.get_default_copy()
+            # The installed client otherwise inherits urllib3's three retry
+            # default. That would multiply every explicit request timeout by four
+            # and make the pressure deletion envelope false.
+            configuration.retries = 0
+            api_client = k8s_client.ApiClient(configuration=configuration)
+            self._configuration = configuration
+            self._api_client = api_client
+            self._api = k8s_client.CustomObjectsApi(api_client)
+            self._core_api = k8s_client.CoreV1Api(api_client)
+            self._networking_api = k8s_client.NetworkingV1Api(api_client)
+            self._node_api = k8s_client.NodeV1Api(api_client)
         self._namespace = namespace
         self._tool_probe_sandboxes: dict[str, str] = {}
         self._runtime_class_cache: dict[str, tuple[float, dict[str, str]]] = {}
@@ -914,70 +938,64 @@ class KubernetesSandboxClient:
         self._inventory_finalizer = weakref.finalize(
             self, _close_api_clients, self._inventory_clients, self._inventory_clients_lock
         )
+        self._inventory_api_factory: (
+            Callable[[], tuple[k8s_client.CustomObjectsApi, k8s_client.CoreV1Api]] | None
+        )
+        if inventory_api_factory is not None:
+            self._inventory_api_factory = inventory_api_factory
+        elif not injected_apis:
+            self._inventory_api_factory = self._build_thread_inventory_apis
+        else:
+            self._inventory_api_factory = None
 
     def close(self) -> None:
         """Close per-thread inventory clients and the main ApiClient, if owned."""
 
-        clients: list[k8s_client.ApiClient] | None = self.__dict__.get("_inventory_clients")
-        lock: threading.Lock | None = self.__dict__.get("_inventory_clients_lock")
-        if clients is not None and lock is not None:
-            _close_api_clients(clients, lock)
+        _close_api_clients(self._inventory_clients, self._inventory_clients_lock)
         self._inventory_thread_local = threading.local()
-        api_client: k8s_client.ApiClient | None = self.__dict__.get("_api_client")
-        if api_client is not None:
-            api_client.close()  # type: ignore[no-untyped-call]
+        if self._api_client is not None:
+            self._api_client.close()  # type: ignore[no-untyped-call]
 
-    def _inventory_apis(self) -> tuple[k8s_client.CustomObjectsApi, k8s_client.CoreV1Api]:
-        """Return this inventory pool thread's private (CustomObjectsApi, CoreV1Api).
+    def _build_thread_inventory_apis(
+        self,
+    ) -> tuple[k8s_client.CustomObjectsApi, k8s_client.CoreV1Api]:
+        """Build a private (CustomObjectsApi, CoreV1Api) for one inventory pool thread.
 
-        Sharing one ``ApiClient`` across the 48-thread ``_INVENTORY_POOL`` puts
-        every concurrent LIST behind a single undersized urllib3 connection pool
-        (default ``cpu_count * 5``) and concurrent token-refresh mutations.
-        Giving each pool thread its own ``ApiClient`` cloned from
-        ``self._configuration`` isolates its connection pool and auth dict while
-        reusing keep-alive connections across ticks. Unit-test harnesses that
-        bypass ``__init__`` and inject fake API stubs (without a real
-        ``CustomObjectsApi`` or ``_configuration``) keep ``(self._api, self._core_api)``.
+        Sharing one ``ApiClient`` across the 48-thread ``_INVENTORY_POOL`` causes
+        urllib3 connection churn beyond the default ``cpu_count * 5`` pool size
+        and concurrent token-refresh mutations on ``Configuration.api_key``.
+        Cloning ``self._configuration`` per pool thread lets each worker reuse
+        its own keep-alive connections across ticks.
         """
 
-        configuration = self.__dict__.get("_configuration")
-        custom_api_cls = k8s_client.CustomObjectsApi
-        core_api_cls = k8s_client.CoreV1Api
-        if (
-            configuration is None
-            or not isinstance(custom_api_cls, type)
-            or not isinstance(core_api_cls, type)
-            or not isinstance(self._api, custom_api_cls)
-            or not isinstance(self._core_api, core_api_cls)
-        ):
-            return self._api, self._core_api
-        local: threading.local = self.__dict__.setdefault(
-            "_inventory_thread_local", threading.local()
-        )
-        pair: tuple[k8s_client.CustomObjectsApi, k8s_client.CoreV1Api] | None = getattr(
-            local, "apis", None
-        )
-        if pair is not None:
-            return pair
-        thread_config = copy.copy(configuration)
-        if isinstance(getattr(configuration, "api_key", None), dict):
-            thread_config.api_key = dict(configuration.api_key)
-        if isinstance(getattr(configuration, "api_key_prefix", None), dict):
-            thread_config.api_key_prefix = dict(configuration.api_key_prefix)
+        assert self._configuration is not None
+        thread_config = copy.copy(self._configuration)
+        if isinstance(self._configuration.api_key, dict):
+            thread_config.api_key = dict(self._configuration.api_key)
+        if isinstance(self._configuration.api_key_prefix, dict):
+            thread_config.api_key_prefix = dict(self._configuration.api_key_prefix)
         thread_config.connection_pool_maxsize = _INVENTORY_THREAD_POOL_MAXSIZE
         api_client = k8s_client.ApiClient(configuration=thread_config)
-        lock: threading.Lock = self.__dict__.setdefault(
-            "_inventory_clients_lock", threading.Lock()
+        with self._inventory_clients_lock:
+            self._inventory_clients.append(api_client)
+        return (
+            k8s_client.CustomObjectsApi(api_client),
+            k8s_client.CoreV1Api(api_client),
         )
-        clients: list[k8s_client.ApiClient] = self.__dict__.setdefault("_inventory_clients", [])
-        with lock:
-            clients.append(api_client)
-            if "_inventory_finalizer" not in self.__dict__:
-                self._inventory_finalizer = weakref.finalize(
-                    self, _close_api_clients, clients, lock
+
+    def _inventory_apis(self) -> tuple[k8s_client.CustomObjectsApi, k8s_client.CoreV1Api]:
+        """Return this inventory pool thread's private (CustomObjectsApi, CoreV1Api)."""
+
+        pair: tuple[k8s_client.CustomObjectsApi, k8s_client.CoreV1Api] | None = getattr(
+            self._inventory_thread_local, "apis", None
+        )
+        if pair is None:
+            if self._inventory_api_factory is None:
+                raise RuntimeError(
+                    "inventory_api_factory is required for capacity_inventory with injected APIs"
                 )
-        pair = (k8s_client.CustomObjectsApi(api_client), k8s_client.CoreV1Api(api_client))
-        local.apis = pair
+            pair = self._inventory_api_factory()
+            self._inventory_thread_local.apis = pair
         return pair
 
     def inspect_tool_probe(self, pool: str, *, deadline: float) -> ProbeSelection:
