@@ -77,7 +77,7 @@ def _gate():
     env = {"json": json}
     exec(GATE_SOURCE, env)
     server = _Server()
-    stopped, seen, _ = env["install_gate"](server)
+    stopped, seen = env["install_gate"](server)
     server.seen = seen
     return server, stopped
 
@@ -89,6 +89,18 @@ def _request(*blocks):
                 {"role": "user", "content": "first"},
                 {"role": "assistant", "content": []},
                 {"role": "user", "content": list(blocks)},
+                # The runner appends its budget line last (shape recorded from a
+                # live scripted run), so the tool results are not the last message.
+                {
+                    "role": "system",
+                    "content": [
+                        {
+                            "type": "text",
+                            "text": "USD budget: $0.00003/$10; $9.99997 remaining",
+                            "cache_control": {"type": "ephemeral"},
+                        }
+                    ],
+                },
             ]
         }
     ).encode()
@@ -182,3 +194,16 @@ def _status_ok(root: Path) -> bool:
 def test_status_check_passes_with_the_ignore_file_and_fails_without_it(tmp_path):
     assert _status_ok(_tree(tmp_path, ignore=True))
     assert not _status_ok(_tree(tmp_path, ignore=False))
+
+
+def test_gate_ignores_a_failure_the_session_already_moved_past():
+    server, stopped = _gate()
+    request = json.loads(
+        _request({"type": "tool_result", "tool_use_id": "t", "is_error": False, "content": "ok"})
+    )
+    request["messages"][0:0] = [
+        {"role": "user", "content": [{"type": "tool_result", "is_error": True, "content": "old"}]},
+        {"role": "assistant", "content": []},
+    ]
+    assert server._match("POST", "/v1/messages", json.dumps(request).encode())
+    assert stopped == []
