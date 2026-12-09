@@ -22,7 +22,12 @@ from slack_bolt import App
 from slack_bolt.adapter.socket_mode import SocketModeHandler
 from slack_sdk.socket_mode.builtin import client as sdk_builtin_client
 from slack_sdk.socket_mode.builtin.client import SocketModeClient
-from slack_sdk.socket_mode.builtin.connection import ConnectionState
+from slack_sdk.socket_mode.builtin.connection import (
+    Connection as BuiltinConnection,
+)
+from slack_sdk.socket_mode.builtin.connection import (
+    ConnectionState,
+)
 from slack_sdk.web import WebClient
 
 from curie_channel_gateway.slack.admission import AdmissionGate
@@ -158,39 +163,20 @@ _SESSION_FAILURE_LIMIT = 3
 _SESSION_FAILURE_WINDOW_S = 300
 
 
-def _force_close_session(session: Any) -> None:
-    """Tear down a superseded websocket session when graceful close failed or timed out."""
-    sock = getattr(session, "sock", None)
-    if sock is not None:
-        shutdown = getattr(sock, "shutdown", None)
-        if callable(shutdown):
-            try:
-                shutdown(socket.SHUT_RDWR)
-            except OSError:
-                pass
-        try:
-            sock.close()
-        except Exception:  # noqa: BLE001 - best-effort forced socket teardown
-            pass
-        try:
-            session.sock = None
-        except Exception:  # noqa: BLE001 - best-effort attribute clear
-            pass
-    is_active = getattr(session, "is_active", None)
-    if callable(is_active) and is_active():
-        force_close = getattr(session, "force_close", None)
-        if callable(force_close):
-            try:
-                force_close()
-            except Exception:  # noqa: BLE001 - best-effort forced transport teardown
-                pass
-    if callable(is_active) and is_active():
-        disconnect = getattr(session, "disconnect", None)
-        if callable(disconnect):
-            try:
-                disconnect()
-            except Exception:  # noqa: BLE001 - best-effort fallback teardown
-                pass
+def _force_close_session(session: BuiltinConnection) -> None:
+    """Tear down a superseded builtin websocket session when close failed or timed out."""
+    sock = session.sock
+    if sock is None:
+        return
+    try:
+        sock.shutdown(socket.SHUT_RDWR)
+    except OSError:
+        pass
+    try:
+        sock.close()
+    except Exception:  # noqa: BLE001 - best-effort forced socket teardown
+        pass
+    session.sock = None
 
 
 def _stop_session_runner(client: Any) -> None:
@@ -345,7 +331,8 @@ class SocketModeConnection(Connection):
         if not timed_out and error is None and not still_active:
             return
 
-        _force_close_session(session)
+        if isinstance(session, BuiltinConnection):
+            _force_close_session(session)
         if timed_out:
             closer.join(timeout=0.5)
             detail = f"close timed out after {self._superseded_close_timeout_s:.2f}s"
@@ -687,6 +674,7 @@ class SocketModeConnection(Connection):
         self._wakeup.set()
         client = self._handler.client
         if isinstance(client, SocketModeClient):
+            # Shutdown can wait up to ~5.5 s on connect_operation_lock while a refresh force-closes.
             with client.connect_operation_lock:
                 client.closed = True
                 client.auto_reconnect_enabled = False
@@ -695,9 +683,10 @@ class SocketModeConnection(Connection):
             self._handler.close()  # type: ignore[no-untyped-call]
         except Exception:  # pragma: no cover - best-effort teardown
             self._logger.exception("error closing socket mode handler")
-        current_session = getattr(client, "current_session", None)
-        if current_session is not None:
-            _force_close_session(current_session)
+        if isinstance(client, SocketModeClient) and isinstance(
+            client.current_session, BuiltinConnection
+        ):
+            _force_close_session(client.current_session)
         try:
             _stop_session_runner(client)
         except Exception:  # pragma: no cover - best-effort teardown

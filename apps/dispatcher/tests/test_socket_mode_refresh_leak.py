@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import inspect
 import json
 import logging
 import socket
@@ -24,6 +25,7 @@ from curie_channel_gateway.slack.app import SocketModeConnection
 from slack_bolt import App
 from slack_bolt.authorization import AuthorizeResult
 from slack_sdk.socket_mode.builtin import client as sdk_client
+from slack_sdk.socket_mode.interval_runner import IntervalRunner
 
 _WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 _ONE_RELEASE_PHRASE = "exactly one Curie release may connect to a given Slack app"
@@ -430,13 +432,19 @@ def test_force_refresh_does_not_bypass_lock_when_reconnect_exceeds_sdk_timeout(
 
         # Shrink the SDK lock's acquire timeout so the test triggers the exact
         # BaseSocketModeClient.connect_to_new_endpoint(force=True) timeout path
-        # without sleeping 5 seconds.
+        # without sleeping 5 seconds, and signal deterministically once t2
+        # enters the lock after reading current_session.
         real_lock = client.connect_operation_lock
+        t2_waiting = threading.Event()
+        second_thread_id: list[int | None] = [None]
 
         class _ShortTimeoutLock:
             def acquire(self, blocking: bool = True, timeout: float = -1) -> bool:
                 bounded = min(timeout, 0.02) if timeout > 0 else timeout
-                return real_lock.acquire(blocking=blocking, timeout=bounded)
+                acquired = real_lock.acquire(blocking=blocking, timeout=bounded)
+                if not acquired and threading.get_ident() == second_thread_id[0]:
+                    t2_waiting.set()
+                return acquired
 
             def release(self) -> None:
                 real_lock.release()
@@ -448,6 +456,21 @@ def test_force_refresh_does_not_bypass_lock_when_reconnect_exceeds_sdk_timeout(
                 real_lock.release()
 
         client.connect_operation_lock = _ShortTimeoutLock()  # type: ignore[assignment]
+
+        real_connect_lock: Any = getattr(conn, "_connect_lock", None)
+        if real_connect_lock is not None:
+            connect_lock = real_connect_lock
+
+            class _SignalingConnectLock:
+                def __enter__(self) -> bool:
+                    if threading.get_ident() == second_thread_id[0]:
+                        t2_waiting.set()
+                    return bool(connect_lock.acquire())
+
+                def __exit__(self, *args: object) -> None:
+                    connect_lock.release()
+
+            conn._connect_lock = _SignalingConnectLock()  # type: ignore[assignment]
         try:
             conn._handler.connect()  # type: ignore[no-untyped-call]
             server.wait_for(lambda: server.open_count == 1, description="initial connect")
@@ -462,6 +485,7 @@ def test_force_refresh_does_not_bypass_lock_when_reconnect_exceeds_sdk_timeout(
                     errors.append(exc)
 
             def _second_forced_refresh() -> None:
+                second_thread_id[0] = threading.get_ident()
                 try:
                     client.connect_to_new_endpoint(force=True)
                 except BaseException as exc:  # noqa: BLE001
@@ -474,9 +498,7 @@ def test_force_refresh_does_not_bypass_lock_when_reconnect_exceeds_sdk_timeout(
             t2 = threading.Thread(target=_second_forced_refresh, daemon=True)
             t2.start()
 
-            # Let t2 enter connect_to_new_endpoint and wait past the 20ms SDK lock
-            # timeout while t1 is still inside handshake #2.
-            t2.join(timeout=0.1)
+            assert t2_waiting.wait(5.0), "second forced refresh did not reach the connect lock"
             release.set()
             t1.join(timeout=5.0)
             t2.join(timeout=5.0)
@@ -623,3 +645,74 @@ def test_concurrent_disconnect_race_adopts_replacement_without_leak(
             assert _warning_messages(caplog) == []
         finally:
             conn.close()
+
+
+def test_slack_sdk_connection_and_interval_runner_coupling(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Fail loudly if a slack_sdk upgrade changes Connection.__init__ keywords
+    or stops IntervalRunner._run from re-reading self.target on each loop."""
+    real_connection = sdk_client.Connection  # type: ignore[attr-defined]
+    sdk_params = set(inspect.signature(real_connection.__init__).parameters) - {"self"}
+    deliberately_defaulted = {"receive_timeout", "connection_type_name"}
+    assert deliberately_defaulted <= sdk_params
+
+    forwarded_kwargs: list[set[str]] = []
+
+    class _CapturingConnection:
+        def __init__(self, **kwargs: Any) -> None:
+            forwarded_kwargs.append(set(kwargs))
+            self.session_id = "captured"
+            self._open = False
+
+        def connect(self) -> None:
+            self._open = True
+
+        def is_active(self) -> bool:
+            return self._open
+
+        def close(self) -> None:
+            self._open = False
+
+        def check_state(self) -> None:
+            return None
+
+        def run_until_completion(self, state: Any) -> None:
+            while self._open and not state.terminated:
+                state.terminated = True
+
+    monkeypatch.setattr(sdk_client, "Connection", _CapturingConnection)
+    monkeypatch.setattr(
+        sdk_client.SocketModeClient,
+        "issue_new_wss_url",
+        lambda _self: "ws://127.0.0.1:1/link",
+    )
+
+    conn = SocketModeConnection(_app(), "xapp-test")
+    client = conn._handler.client
+    try:
+        assert client.current_session_runner.target is not client._run_current_session
+        assert client.current_session_runner.target.__name__ == "run_current_session"
+
+        conn._handler.connect()  # type: ignore[no-untyped-call]
+        assert len(forwarded_kwargs) == 1
+        assert forwarded_kwargs[0] == sdk_params - deliberately_defaulted
+    finally:
+        conn.close()
+
+    first_ran = threading.Event()
+    second_ran = threading.Event()
+
+    def _first() -> None:
+        first_ran.set()
+
+    def _second() -> None:
+        second_ran.set()
+
+    runner = IntervalRunner(_first, interval_seconds=0.01).start()
+    try:
+        assert first_ran.wait(5.0), "IntervalRunner did not invoke its initial target"
+        runner.target = _second
+        assert second_ran.wait(5.0), "IntervalRunner._run did not re-read self.target"
+    finally:
+        runner.shutdown()  # type: ignore[no-untyped-call]
