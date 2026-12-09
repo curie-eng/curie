@@ -99,3 +99,33 @@ def test_transcripts_run_no_install_the_preamble_does_not_authorize(tmp_path):
                     commands.append(block["input"]["command"])
     assert any("npm test" in c for c in commands)
     assert not any("npm ci" in c or "npm install" in c or "pip install" in c for c in commands)
+
+
+def test_a_failed_scripted_session_keeps_the_tool_results_the_relay_served(tmp_path, monkeypatch):
+    from contextlib import contextmanager
+    from types import SimpleNamespace
+
+    import proactive_ci_live as live
+
+    @contextmanager
+    def relay(*_args):
+        terminal: dict = {}
+        try:
+            yield terminal
+        finally:
+            terminal.update(
+                served=3, stopped=1, tool_results=[{"text": "SANDBOX_STEP_FAILED npm-test-red"}]
+            )
+
+    transcript = tmp_path / "t.json"
+    transcript.write_text("{}")
+    monkeypatch.setattr(live, "running_scripted_model", relay)
+    candidate = SimpleNamespace(
+        config=SimpleNamespace(kube_context="ctx"), namespace="ns", candidate="c"
+    )
+    config = {"scheduled_repair": {"transcript": str(transcript)}}
+    with pytest.raises(RuntimeError):
+        with live._scheduled_model(config, candidate, None, tmp_path):
+            raise RuntimeError("no_pull_request")
+    kept = json.loads((tmp_path / "relay.json").read_text())
+    assert kept["tool_results"][0]["text"].endswith("npm-test-red") and kept["stopped"] == 1

@@ -1532,8 +1532,22 @@ def _scheduled_model(
         source = (ROOT / "tools/model-script/model_script.py").read_text()
         key = "resume_transcript" if continuation else "transcript"
         transcript = read_object(Path(config["scheduled_repair"][key]))
-        with running_scripted_model(command, source, transcript, _RELAY_PORT) as usage:
-            yield usage
+        usage: dict[str, Any] = {}
+        try:
+            with running_scripted_model(command, source, transcript, _RELAY_PORT) as usage:
+                yield usage
+        finally:
+            # A session that fails before publishing never reaches the success report, so
+            # keep which tool results the relay served, in order, to show where it stopped.
+            if usage.get("tool_results") is not None:
+                write_observation(
+                    evidence / ("relay-continuation.json" if continuation else "relay.json"),
+                    {
+                        "served": usage.get("served"),
+                        "stopped": usage.get("stopped"),
+                        "tool_results": usage["tool_results"],
+                    },
+                )
         if type(usage.get("served")) is not int or usage["served"] <= 0:
             raise Unverified("scripted_model_transcript_unverified")
         return
