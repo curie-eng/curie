@@ -213,15 +213,31 @@ def tool_failed(request):
     )
 
 
+def result_facts(request):
+    messages = request.get("messages") if isinstance(request, dict) else None
+    last = messages[-1] if isinstance(messages, list) and messages else None
+    content = last.get("content") if isinstance(last, dict) else None
+    facts = []
+    for block in content if isinstance(content, list) else ():
+        if isinstance(block, dict) and block.get("type") == "tool_result":
+            body = block.get("content")
+            if isinstance(body, list):
+                body = " ".join(str(b.get("text", "")) for b in body if isinstance(b, dict))
+            facts.append({"is_error": block.get("is_error") is True, "text": str(body)[-160:]})
+    return facts
+
+
 def install_gate(server):
     match = server._match
     stopped = []
+    seen = []
 
     def gated(method, path, body):
         try:
             request = json.loads(body)
         except ValueError:
             request = None
+        seen.extend(result_facts(request))
         if method == "POST" and path == "/v1/messages" and tool_failed(request):
             stopped.append(1)
             return {
@@ -239,7 +255,7 @@ def install_gate(server):
         return match(method, path, body)
 
     server._match = gated
-    return stopped
+    return stopped, seen
 """
 
 _SCRIPTED = (
@@ -258,7 +274,7 @@ with tempfile.TemporaryDirectory() as scratch:
     path = Path(scratch) / "transcript.json"
     path.write_text(json.dumps(payload["transcript"]))
     server = env["ModelScript"](path, host="0.0.0.0", port=payload["port"])
-    stopped = install_gate(server)
+    stopped, seen = install_gate(server)
     server.start()
     try:
         print(json.dumps({"port": server.port}), flush=True)
@@ -266,7 +282,8 @@ with tempfile.TemporaryDirectory() as scratch:
             raise RuntimeError("model relay input closed")
     finally:
         server.close()
-    print(json.dumps({"served": len(server._used), "stopped": len(stopped)}), flush=True)
+    report = {"served": len(server._used), "stopped": len(stopped), "tool_results": seen[-12:]}
+    print(json.dumps(report), flush=True)
 """
 )
 

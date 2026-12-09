@@ -77,7 +77,9 @@ def _gate():
     env = {"json": json}
     exec(GATE_SOURCE, env)
     server = _Server()
-    return server, env["install_gate"](server)
+    stopped, seen = env["install_gate"](server)
+    server.seen = seen
+    return server, stopped
 
 
 def _request(*blocks):
@@ -102,6 +104,7 @@ def test_gate_stops_the_session_when_a_tool_failed():
     assert "tool_use" not in {block["type"] for block in reply["message"]["content"]}
     assert server.served == []
     assert len(stopped) == 1
+    assert server.seen == [{"is_error": True, "text": "Exit code 1"}]
 
 
 def test_gate_passes_a_session_whose_tools_succeeded():
