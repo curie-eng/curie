@@ -4216,6 +4216,63 @@
         "title": "ApprovalSeparationOut",
         "type": "object"
       },
+      "ApprovalStatusRequest": {
+        "additionalProperties": false,
+        "description": "The owning connector names one of its approvals by its ticket nonce (ADR 0301).\n\nThe nonce travels in the body so it stays out of URLs and access logs.",
+        "properties": {
+          "nonce": {
+            "maxLength": 128,
+            "minLength": 1,
+            "pattern": "^[A-Za-z0-9_-]+$",
+            "title": "Nonce",
+            "type": "string"
+          }
+        },
+        "required": [
+          "nonce"
+        ],
+        "title": "ApprovalStatusRequest",
+        "type": "object"
+      },
+      "ApprovalStatusResponse": {
+        "additionalProperties": false,
+        "description": "The approval's decision and nothing else: no approver, note or conversation.",
+        "properties": {
+          "resolved_at": {
+            "anyOf": [
+              {
+                "format": "date-time",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Resolved At"
+          },
+          "status": {
+            "enum": [
+              "pending",
+              "approved",
+              "rejected",
+              "expired"
+            ],
+            "title": "Status",
+            "type": "string"
+          },
+          "terminal": {
+            "title": "Terminal",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "status",
+          "terminal",
+          "resolved_at"
+        ],
+        "title": "ApprovalStatusResponse",
+        "type": "object"
+      },
       "ApprovalTargetOut": {
         "description": "Display-safe target identity; stored transport is write-only.\n\nThis is deliberately a tolerant read projection. Write models validate the\nchannel kind/address pair before persistence, while reads must still expose\na malformed historical address so an operator can repair it.",
         "properties": {
@@ -40347,6 +40404,48 @@
           }
         },
         "summary": "Redeem Approval Proof",
+        "tags": [
+          "connector proofs"
+        ]
+      }
+    },
+    "/v1/connector-proofs/approval-status": {
+      "post": {
+        "description": "The decision of one approval the authenticated proxy's own connector created (ADR 0301).\n\nThe lookup is scoped to the proxy's registration: the row must belong to its\nagent and carry a ticket selection naming its connector and this nonce.\nAnything else, including another connector's or another agent's approval,\nis the same 404 ``approval_not_found``. A pending row past its deadline\nreads as expired, as a resolve attempt would settle it. Only the status,\nwhether it is final and when it was settled leave the API.",
+        "operationId": "read_approval_status_v1_connector_proofs_approval_status_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ApprovalStatusRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApprovalStatusResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Read Approval Status",
         "tags": [
           "connector proofs"
         ]

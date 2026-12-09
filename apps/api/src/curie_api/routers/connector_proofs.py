@@ -4,7 +4,8 @@ Runs 2a and 2b: the workload proof exchange, for MCP calls and uploads. Run 4:
 the worker's registration of an approved resume's execution grant, and the
 proxy's approval redemption. Run 6: the hosted peer exchange, where a calling
 connector's implementation trades the agent workload token it received for one
-addressed to a peer connector.
+addressed to a peer connector. ADR 0301: the proxy reads the decision of an
+approval its own connector's ticket created.
 """
 
 from __future__ import annotations
@@ -13,11 +14,13 @@ import math
 import time
 import uuid
 from dataclasses import dataclass
+from datetime import UTC
 from typing import Annotated
 
 from curie_connector_auth import ProofRefused
 from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
 from fastapi.responses import JSONResponse
+from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 
 from .. import connector_redemption
@@ -42,16 +45,19 @@ from ..crud import agents as crud_agents
 from ..crud import hosted_connectors as crud_hosted_connectors
 from ..deps import SessionDep
 from ..identity.http_approval import identity_runtime
-from ..models import Agent, HostedConnectorRegistration
+from ..models import Agent, Approval, ApprovalStatus, HostedConnectorRegistration
 from ..schemas.connectors import (
     ApprovalGrantRegistered,
     ApprovalGrantRegistration,
     ApprovalRedemptionRequest,
     ApprovalRedemptionResponse,
+    ApprovalStatusRequest,
+    ApprovalStatusResponse,
     PeerExchangeRequest,
     WorkloadExchangeRequest,
     WorkloadExchangeResponse,
 )
+from .approvals import _expired as approval_expired
 
 router = APIRouter(prefix="/v1/connector-proofs", tags=["connector proofs"])
 internal_router = APIRouter(
@@ -482,6 +488,59 @@ async def redeem_approval_proof(
         await session.rollback()
         raise _refused("authority_unavailable") from None
     return ApprovalRedemptionResponse(approval_token=token)
+
+
+_TERMINAL_STATUSES = frozenset(
+    {ApprovalStatus.approved, ApprovalStatus.rejected, ApprovalStatus.expired}
+)
+
+
+@router.post("/approval-status", response_model=ApprovalStatusResponse)
+async def read_approval_status(
+    data: ApprovalStatusRequest,
+    proxy: ProxyAuthDep,
+    session: SessionDep,
+    response: Response,
+) -> ApprovalStatusResponse:
+    """The decision of one approval the authenticated proxy's own connector created (ADR 0301).
+
+    The lookup is scoped to the proxy's registration: the row must belong to its
+    agent and carry a ticket selection naming its connector and this nonce.
+    Anything else, including another connector's or another agent's approval,
+    is the same 404 ``approval_not_found``. A pending row past its deadline
+    reads as expired, as a resolve attempt would settle it. Only the status,
+    whether it is final and when it was settled leave the API.
+    """
+    response.headers["Cache-Control"] = "no-store"
+    registration = proxy.registration
+    approval = await session.scalar(
+        select(Approval).where(
+            Approval.agent_id == registration.agent_id,
+            Approval.selection_mode == "dynamic",
+            Approval.selection_connector == registration.connector,
+            Approval.selection_nonce == data.nonce,
+        )
+    )
+    if approval is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="approval_not_found",
+            headers={"Cache-Control": "no-store"},
+        )
+    stored = approval.status
+    if stored == ApprovalStatus.pending and approval_expired(approval):
+        return ApprovalStatusResponse(status="expired", terminal=True, resolved_at=None)
+    if stored == ApprovalStatus.pending:
+        return ApprovalStatusResponse(status="pending", terminal=False, resolved_at=None)
+    if stored not in _TERMINAL_STATUSES:
+        # A status this endpoint does not know is never reported as a decision.
+        raise _refused("authority_unavailable")
+    resolved_at = approval.resolved_at
+    return ApprovalStatusResponse(
+        status=ApprovalStatus(stored).value,
+        terminal=True,
+        resolved_at=resolved_at.replace(tzinfo=UTC) if resolved_at is not None else None,
+    )
 
 
 @internal_router.post("/approval-grants", response_model=ApprovalGrantRegistered)
