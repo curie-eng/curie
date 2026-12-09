@@ -306,14 +306,19 @@ class SandboxSubstrate:
         )
 
     def _admission_inventory(
-        self, *, known_claim_resources: Mapping[str, Mapping[str, str]], timeout: float = 1.0
+        self,
+        *,
+        known_claim_resources: Mapping[str, Mapping[str, str]],
+        timeout: float | None = None,
     ) -> CapacityInventory:
         config = self._config.admission
         assert config is not None
+        configured = self._config.capacity_inventory_timeout_seconds
+        request_timeout = configured if timeout is None else min(configured, timeout)
         return self._k8s.capacity_inventory(
             priority_class=config.priority_class,
             known_claim_resources=known_claim_resources,
-            request_timeout_seconds=min(1.0, timeout),
+            request_timeout_seconds=request_timeout,
         )
 
     def _reconcile_admission(self, *, deadline: float | None = None) -> CapacityInventory:
@@ -321,9 +326,10 @@ class SandboxSubstrate:
         assert config is not None
         namespace = self._config.namespace
         entries = self._affinity.admission_entries(namespace, config.quota_name)
+        inventory_timeout = self._config.capacity_inventory_timeout_seconds
 
         def read() -> CapacityInventory:
-            remaining = 1.0 if deadline is None else deadline - time.monotonic()
+            remaining = inventory_timeout if deadline is None else deadline - time.monotonic()
             if remaining <= 0:
                 raise TimeoutError("sandbox admission reconciliation deadline expired")
             return self._admission_inventory(

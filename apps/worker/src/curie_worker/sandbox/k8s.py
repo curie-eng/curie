@@ -19,6 +19,7 @@ import re
 import socket
 import threading
 import time
+import weakref
 from collections.abc import Callable, Iterator, Mapping
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from contextlib import contextmanager
@@ -32,6 +33,8 @@ from kubernetes import client as k8s_client
 from kubernetes import config as k8s_config
 from kubernetes.stream import portforward
 from urllib3.exceptions import HTTPError as Urllib3HTTPError
+from urllib3.exceptions import MaxRetryError
+from urllib3.exceptions import TimeoutError as Urllib3TimeoutError
 
 from ..attachments import ATTACHMENTS_REF_ENV
 from ..workspace import (
@@ -839,9 +842,33 @@ _PORT_FORWARDS = threading.BoundedSemaphore(8)
 # its pool thread within the SDK's own timeouts, its result or error is
 # discarded, and nothing retries it.
 _INVENTORY_LIST_THREADS = 48
+_INVENTORY_THREAD_POOL_MAXSIZE = 2
 _INVENTORY_POOL = ThreadPoolExecutor(
     max_workers=_INVENTORY_LIST_THREADS, thread_name_prefix="capacity-inventory"
 )
+
+
+def _close_api_clients(clients: list[k8s_client.ApiClient], lock: threading.Lock) -> None:
+    with lock:
+        pending = list(clients)
+        clients.clear()
+    for api_client in pending:
+        try:
+            api_client.close()  # type: ignore[no-untyped-call]
+        except Exception:  # noqa: BLE001 - best-effort socket teardown
+            pass
+
+
+def _is_timeout_error(exc: BaseException) -> bool:
+    """Whether ``exc`` represents a client-side or transport timeout."""
+
+    if isinstance(exc, (TimeoutError, Urllib3TimeoutError)):
+        return True
+    if isinstance(exc, MaxRetryError) and isinstance(exc.reason, Urllib3TimeoutError):
+        return True
+    if isinstance(exc, KubeTransientError) and exc.__cause__ is not None:
+        return _is_timeout_error(exc.__cause__)
+    return False
 
 
 def _owner_ref(api_version: str, kind: str, name: str, uid: str) -> dict[str, str]:
@@ -870,6 +897,7 @@ class KubernetesSandboxClient:
         configuration.retries = 0
         api_client = k8s_client.ApiClient(configuration=configuration)
         self._configuration = configuration
+        self._api_client = api_client
         self._api = k8s_client.CustomObjectsApi(api_client)
         self._core_api = k8s_client.CoreV1Api(api_client)
         self._networking_api = k8s_client.NetworkingV1Api(api_client)
@@ -880,6 +908,69 @@ class KubernetesSandboxClient:
         self._runtime_class_cache_lock = threading.Lock()
         self._warm_pool_cache: dict[str, tuple[float, bool]] = {}
         self._warm_pool_cache_lock = threading.Lock()
+        self._inventory_thread_local = threading.local()
+        self._inventory_clients: list[k8s_client.ApiClient] = []
+        self._inventory_clients_lock = threading.Lock()
+        self._inventory_finalizer = weakref.finalize(
+            self, _close_api_clients, self._inventory_clients, self._inventory_clients_lock
+        )
+
+    def close(self) -> None:
+        """Close per-thread inventory clients and the main ApiClient, if owned."""
+
+        clients: list[k8s_client.ApiClient] | None = self.__dict__.get("_inventory_clients")
+        lock: threading.Lock | None = self.__dict__.get("_inventory_clients_lock")
+        if clients is not None and lock is not None:
+            _close_api_clients(clients, lock)
+        self._inventory_thread_local = threading.local()
+        api_client: k8s_client.ApiClient | None = self.__dict__.get("_api_client")
+        if api_client is not None:
+            api_client.close()  # type: ignore[no-untyped-call]
+
+    def _inventory_apis(self) -> tuple[k8s_client.CustomObjectsApi, k8s_client.CoreV1Api]:
+        """Return this inventory pool thread's private (CustomObjectsApi, CoreV1Api).
+
+        Sharing one ``ApiClient`` across the 48-thread ``_INVENTORY_POOL`` puts
+        every concurrent LIST behind a single undersized urllib3 connection pool
+        (default ``cpu_count * 5``) and concurrent token-refresh mutations.
+        Giving each pool thread its own ``ApiClient`` cloned from
+        ``self._configuration`` isolates its connection pool and auth dict while
+        reusing keep-alive connections across ticks. Unit-test harnesses that
+        bypass ``__init__`` and inject fake API stubs (without a real
+        ``CustomObjectsApi`` or ``_configuration``) keep ``(self._api, self._core_api)``.
+        """
+
+        configuration = self.__dict__.get("_configuration")
+        if configuration is None or not isinstance(self._api, k8s_client.CustomObjectsApi):
+            return self._api, self._core_api
+        local: threading.local = self.__dict__.setdefault(
+            "_inventory_thread_local", threading.local()
+        )
+        pair: tuple[k8s_client.CustomObjectsApi, k8s_client.CoreV1Api] | None = getattr(
+            local, "apis", None
+        )
+        if pair is not None:
+            return pair
+        thread_config = copy.copy(configuration)
+        if isinstance(getattr(configuration, "api_key", None), dict):
+            thread_config.api_key = dict(configuration.api_key)
+        if isinstance(getattr(configuration, "api_key_prefix", None), dict):
+            thread_config.api_key_prefix = dict(configuration.api_key_prefix)
+        thread_config.connection_pool_maxsize = _INVENTORY_THREAD_POOL_MAXSIZE
+        api_client = k8s_client.ApiClient(configuration=thread_config)
+        lock: threading.Lock = self.__dict__.setdefault(
+            "_inventory_clients_lock", threading.Lock()
+        )
+        clients: list[k8s_client.ApiClient] = self.__dict__.setdefault("_inventory_clients", [])
+        with lock:
+            clients.append(api_client)
+            if "_inventory_finalizer" not in self.__dict__:
+                self._inventory_finalizer = weakref.finalize(
+                    self, _close_api_clients, clients, lock
+                )
+        pair = (k8s_client.CustomObjectsApi(api_client), k8s_client.CoreV1Api(api_client))
+        local.apis = pair
+        return pair
 
     def inspect_tool_probe(self, pool: str, *, deadline: float) -> ProbeSelection:
         template = self._pool_template_name(pool, request_timeout_seconds=_claim_timeout(deadline))
@@ -1410,8 +1501,36 @@ class KubernetesSandboxClient:
         known_claim_resources: Mapping[str, Mapping[str, str]],
         request_timeout_seconds: float,
     ) -> CapacityInventory:
+        started_at = time.monotonic()
+        try:
+            return self._read_capacity_inventory(
+                priority_class=priority_class,
+                known_claim_resources=known_claim_resources,
+                request_timeout_seconds=request_timeout_seconds,
+                started_at=started_at,
+            )
+        except Exception as exc:
+            if _is_timeout_error(exc):
+                elapsed = max(0.0, time.monotonic() - started_at)
+                logger.warning(
+                    "sandbox capacity inventory timed out after %.3fs "
+                    "(configured timeout %.3fs, error=%s)",
+                    elapsed,
+                    request_timeout_seconds,
+                    type(exc).__name__,
+                )
+            raise
+
+    def _read_capacity_inventory(
+        self,
+        *,
+        priority_class: str,
+        known_claim_resources: Mapping[str, Mapping[str, str]],
+        request_timeout_seconds: float,
+        started_at: float,
+    ) -> CapacityInventory:
         observed_at = time.time()
-        deadline = time.monotonic() + request_timeout_seconds
+        deadline = started_at + request_timeout_seconds
 
         def budget() -> float:
             remaining = deadline - time.monotonic()
@@ -1420,26 +1539,29 @@ class KubernetesSandboxClient:
             return remaining
 
         def list_claims() -> list[dict[str, Any]]:
+            custom_api, _ = self._inventory_apis()
             return cast(
                 dict[str, list[dict[str, Any]]],
-                self._api.list_namespaced_custom_object(
+                custom_api.list_namespaced_custom_object(
                     EXT_GROUP, EXT_VERSION, self._namespace, "sandboxclaims",
                     _request_timeout=budget(),
                 ),
             )["items"]
 
         def list_sandboxes() -> list[dict[str, Any]]:
+            custom_api, _ = self._inventory_apis()
             return cast(
                 dict[str, list[dict[str, Any]]],
-                self._api.list_namespaced_custom_object(
+                custom_api.list_namespaced_custom_object(
                     CORE_GROUP, CORE_VERSION, self._namespace, "sandboxes",
                     _request_timeout=budget(),
                 ),
             )["items"]
 
         def list_pods() -> list[k8s_client.V1Pod]:
+            _, core_api = self._inventory_apis()
             try:
-                return self._core_api.list_namespaced_pod(
+                return core_api.list_namespaced_pod(
                     self._namespace, _request_timeout=budget()
                 ).items
             except k8s_client.ApiException as exc:

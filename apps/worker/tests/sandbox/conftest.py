@@ -1002,7 +1002,8 @@ class FakeSandboxClient:
         from curie_worker.sandbox.types import CapacityInventory, CapacityPod
 
         del known_claim_resources
-        assert 0 < request_timeout_seconds <= 1.0
+        # Matches SubstrateConfig.capacity_inventory_timeout_seconds default (5.0 s).
+        assert 0 < request_timeout_seconds <= 5.0
         observed_at = time.time()
         owners = {claim.sandbox_name: claim.name for claim in self.claims.values()}
         resources = {
