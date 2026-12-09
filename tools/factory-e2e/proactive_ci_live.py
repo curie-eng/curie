@@ -15,13 +15,20 @@ from contextlib import closing, contextmanager
 from dataclasses import asdict, replace
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 from urllib.parse import quote
 
 import factory_e2e as fe
 from proactive_ci_admission import GENUINE_TRIGGER, SUBSTITUTED_TRIGGER
 from proactive_ci_budget import BudgetRefusal, RelayRoute, reserve_session
-from proactive_ci_observation import FixtureTarget, Unverified, read_object, write_observation
+from proactive_ci_observation import (
+    SLACK_ANSWER_PENDING,
+    SLACK_ANSWER_SUBSTITUTION,
+    FixtureTarget,
+    Unverified,
+    read_object,
+    write_observation,
+)
 from proactive_ci_relay_live import (
     Rehearsal,
     SessionRelay,
@@ -1212,15 +1219,23 @@ def _reset_fixture_ref(
     parents = [parent.get("sha") for parent in commit.get("parents", ())]
     # The first scripted control can follow a failed seed before later seeds
     # ran. The ref update still requires a fast-forward to a registered commit.
-    if (
-        current.get("object", {}).get("sha") != before
-        or commit.get("sha") != head
-        or (parents != [before] and seed != "ineffective")
+    # A retried follow-up finds the ref already at its registered head and only
+    # dispatches a fresh wrapper run; nothing is moved.
+    advanced = (
+        seed == "raised-level" and before == head and current.get("object", {}).get("sha") == head
+    )
+    if commit.get("sha") != head or (
+        not advanced
+        and (
+            current.get("object", {}).get("sha") != before
+            or (parents != [before] and seed != "ineffective")
+        )
     ):
         raise Unverified("fixture_seed_base_moved")
-    updated = _admin("PATCH", f"{repo}/git/refs/heads/{ref}", {"sha": head, "force": False})
-    if updated.get("object", {}).get("sha") != head:
-        raise Unverified("fixture_seed_ref_unverified")
+    if not advanced:
+        updated = _admin("PATCH", f"{repo}/git/refs/heads/{ref}", {"sha": head, "force": False})
+        if updated.get("object", {}).get("sha") != head:
+            raise Unverified("fixture_seed_ref_unverified")
     run = _admin(
         "POST",
         wrapper + "/dispatches",
@@ -1383,6 +1398,7 @@ def _clean_candidate(config: dict[str, Any], sha: str, evidence: Path) -> None:
             evidence / SERVICE_INSTALL,
             evidence / "github-once",
             evidence / "slack-always",
+            evidence / "raised-level",
             evidence / "unknown",
             evidence / "exclusions",
             *(
@@ -1807,21 +1823,26 @@ def _scheduled_wait_for_turn(
     return fe._wait("scheduled model turn", 900, read, 3)
 
 
-def _answer_github_once(
-    candidate: Candidate, target: FixtureTarget, admission: dict[str, Any], item: dict[str, Any]
+def _answer_github(
+    candidate: Candidate,
+    target: FixtureTarget,
+    admission: dict[str, Any],
+    item: dict[str, Any],
+    choice: Literal["once", "always"],
 ) -> int:
     decision = item["decision"]
     reference = decision.get("reference", "")
     if (
         not re.fullmatch(r"D-[a-f0-9]{8}v[1-9][0-9]*", reference)
         or decision.get("required_level") != 4
-        or "once" not in decision.get("offered", ())
+        or choice not in decision.get("offered", ())
     ):
         raise Unverified("scheduled_github_offer_invalid")
     issue = admission["admission"]["issue_number"]
     path = f"/repos/{target.repository}/issues/{issue}/comments"
     token = _app_token(candidate, target)
-    reply = f"allow once {reference} level 4"
+    reply = f"{'always allow' if choice == 'always' else 'allow once'} {reference} level 4"
+    state = "always_allowed" if choice == "always" else "allowed_once"
 
     def offer() -> bool:
         status, comments = candidate.github("GET", path + "?per_page=100", token=token)
@@ -1847,7 +1868,7 @@ def _answer_github_once(
         outcome = decision.get("outcome") or {}
         return (
             decision.get("id") == item["decision"]["id"]
-            and decision.get("state") == "allowed_once"
+            and decision.get("state") == state
             and outcome.get("surface") == "github"
             and len(current.get("requests") or ()) == 2
         )
@@ -1935,12 +1956,18 @@ def _decision_turn(
     ):
         raise Unverified("scheduled_permission_refusal_changed_state")
 
+    substitution: str | None = None
     if seed == "github-once":
         actor_role, expected_state, surface = "github_collaborator", "allowed_once", "github"
-        answer = _answer_github_once(candidate, target, admission, item)
+        answer = _answer_github(candidate, target, admission, item, "once")
     elif seed == "slack-always":
-        actor_role, expected_state, surface = "linked_slack_engineer", "always_allowed", "slack"
-        answer = actors.reply_slack(root, f"always allow {reference} level 4")
+        # A user token of this app posts bot-tagged messages that the
+        # dispatcher's loop guard refuses by design, so the writer's answer
+        # travels over GitHub. The Slack offer and the Slack resolution
+        # read-back stay live; the Slack answer itself stays unobserved.
+        actor_role, expected_state, surface = "github_collaborator", "always_allowed", "github"
+        answer = _answer_github(candidate, target, admission, item, "always")
+        substitution = SLACK_ANSWER_SUBSTITUTION
     else:
         actor_role, expected_state, surface = "linked_console_engineer", "allowed_once", "console"
         vote = console_vote(decision, "once")
@@ -1989,6 +2016,14 @@ def _decision_turn(
         "reader_refused": True,
         "revoked_writer_refused": True,
         "slack_root": root,
+        **(
+            {
+                "substituted": substitution,
+                "pending_observations": list(SLACK_ANSWER_PENDING),
+            }
+            if substitution
+            else {}
+        ),
     }, settle
 
 
@@ -2013,10 +2048,19 @@ def _raised_level_repair(
     known: list[int],
     policy_before: dict[str, Any],
     actors: Any,
+    installed: SessionRelay | None = None,
 ) -> dict[str, Any]:
+    """Run the raised-level follow-up. ``installed`` is the relay session the
+    candidate was installed with when the follow-up is its own install; a
+    second session would carry a token the installed key does not match."""
     from proactive_ci_fixture import SEEDS
     from proactive_ci_legs import leg_2_report
 
+    follow = config["scheduled_repair"]["followup"]
+    head = follow["head_sha"]
+    # Stage the registered follow-up first. A later failure here then leaves
+    # the ref where the next registered seed's parent expects it.
+    run_id = _reset_fixture_ref(config, target.head_sha, "raised-level", head)
     policy = _policy_readback(candidate)
     if (
         policy.get("version") != policy_before["version"] + 1
@@ -2028,11 +2072,17 @@ def _raised_level_repair(
         )
     ):
         raise Unverified("scheduled_workflow_increase_unverified")
-    follow = config["scheduled_repair"]["followup"]
-    head = follow["head_sha"]
-    fixture = replace(target, head_sha=head, assertion=SEEDS["raised-level"].assertion)
+    fixture = replace(
+        target, head_sha=head, assertion=SEEDS["raised-level"].assertion, wrapper_run_id=run_id
+    )
     next_config = {**config, "scheduled_repair": follow}
-    session = _scheduled_session(next_config, fixture, sha) if resume is not None else None
+    live = follow.get("model_mode") == "live"
+    if installed is not None:
+        session = installed
+    else:
+        session = (
+            _scheduled_session(next_config, fixture, sha) if live or resume is not None else None
+        )
     if session is not None and resume is not None:
         if (
             session.slot != resume.slot + 1
@@ -2040,8 +2090,6 @@ def _raised_level_repair(
         ):
             raise Unverified("scheduled_raised_level_relay_mismatch")
         session = replace(session, route=resume.route)
-    run_id = _reset_fixture_ref(config, target.head_sha, "raised-level", head)
-    fixture = replace(fixture, wrapper_run_id=run_id)
     with _scheduled_model(next_config, candidate, session, evidence) as usage:
         try:
             _workers(candidate, 1)
@@ -2056,7 +2104,8 @@ def _raised_level_repair(
             if admitted["status"] != "pass":
                 raise Unverified(admitted["reason"])
             known.append(admitted["admission"]["issue_number"])
-            actors.owned_items.add(admitted["admission"]["work_item_id"])
+            if actors is not None:
+                actors.owned_items.add(admitted["admission"]["work_item_id"])
             if admitted["admission"].get("other_items") != []:
                 raise Unverified("scheduled_raised_level_multiple_items")
             _scheduled_wait_for_turn(candidate, admitted, needs_decision=False)
@@ -2074,14 +2123,79 @@ def _raised_level_repair(
         "run_ids": [run_id, admitted["resolution"]["child_id"], verdict["nightly_run_id"]],
         "relay_usage": usage,
         "model_slot": session.slot if session is not None else None,
+        "model_mode": follow.get("model_mode"),
         "outcome": "verified_without_another_decision",
     }
 
 
+def _install_scheduled(
+    candidate: Candidate,
+    config: dict[str, Any],
+    target: FixtureTarget,
+    session: SessionRelay | None,
+    needs_decision: bool,
+) -> tuple[Any, dict[str, Any] | None]:
+    """Install the candidate for a scheduled fixture and return its actors, policy and limit."""
+    if candidate.default_branch_head() != target.head_sha:
+        raise Unverified("scheduled_service_base_mismatch")
+    address = _relay_pod(candidate)
+    candidate.config = replace(
+        candidate.config,
+        model=session.route.model if session else fe.DEFAULT_MODEL,
+        model_base_url=f"http://{address}:{_RELAY_PORT}",
+        model_api_key=session.route.access_token if session else secrets.token_urlsafe(32),
+        bundle_dir=ROOT / "examples" / "coder",
+    )
+    limit = session.route.max_tokens if session else 8192
+    if needs_decision:
+        from proactive_ci_live_actors import LiveActors
+
+        actors = LiveActors(candidate, target, config)
+        surface_values = actors.prepare()
+    else:
+        actors = None
+
+    def values(release: dict[str, Any]) -> dict[str, Any]:
+        release = _repair_values(_scheduled_values(target)(release), limit)
+        if actors is not None:
+            release["factory"]["intake"] = "poll"
+            return surface_values(release)
+        return release
+
+    candidate.install(egress_cidrs=(), extra_values=values)
+    candidate.port_forward()
+    _workers(candidate, 0)
+    candidate.bind_agent(github_token=False)
+    _enroll(candidate, target)
+    _scheduled_policy(candidate, target)
+    policy_before = _policy_readback(candidate) if actors is not None else None
+    if actors is not None:
+
+        def install_link(payload: dict[str, str]) -> dict[str, Any]:
+            output, _ = _run_in_api(
+                candidate,
+                "proactive_ci_actor_link.py",
+                payload,
+                unavailable="candidate_identity_link_unavailable",
+            )
+            return output
+
+        actors.activate(install_link)
+    return actors, policy_before
+
+
 def live_scheduled_repair(
-    config: dict[str, Any], target: FixtureTarget, sha: str, evidence: Path
+    config: dict[str, Any],
+    target: FixtureTarget,
+    sha: str,
+    evidence: Path,
+    on_seed: Callable[[dict[str, Any]], None] | None = None,
 ) -> dict[str, Any]:
-    """Drive a scheduled fixture through execution and exact-head verification."""
+    """Drive a scheduled fixture through execution and exact-head verification.
+
+    ``on_seed`` receives the seed's own result as soon as it passes, before the
+    raised-level follow-up starts, so a follow-up failure leaves the seed
+    recorded and costs only the follow-up's slot to retry."""
     from proactive_ci_fixture import SEEDS
     from proactive_ci_legs import leg_2_report, leg_2_trigger_fields
 
@@ -2133,51 +2247,9 @@ def live_scheduled_repair(
         resume = replace(resumed, route=session.route)
 
     def run(candidate: Candidate) -> dict[str, Any]:
-        if candidate.default_branch_head() != target.head_sha:
-            raise Unverified("scheduled_service_base_mismatch")
-        address = _relay_pod(candidate)
-        candidate.config = replace(
-            candidate.config,
-            model=session.route.model if session else fe.DEFAULT_MODEL,
-            model_base_url=f"http://{address}:{_RELAY_PORT}",
-            model_api_key=session.route.access_token if session else secrets.token_urlsafe(32),
-            bundle_dir=ROOT / "examples" / "coder",
+        actors, policy_before = _install_scheduled(
+            candidate, config, target, session, needs_decision
         )
-        limit = session.route.max_tokens if session else 8192
-        if needs_decision:
-            from proactive_ci_live_actors import LiveActors
-
-            actors = LiveActors(candidate, target, config)
-            surface_values = actors.prepare()
-        else:
-            actors = None
-
-        def values(release: dict[str, Any]) -> dict[str, Any]:
-            release = _repair_values(_scheduled_values(target)(release), limit)
-            if actors is not None:
-                release["factory"]["intake"] = "poll"
-                return surface_values(release)
-            return release
-
-        candidate.install(egress_cidrs=(), extra_values=values)
-        candidate.port_forward()
-        _workers(candidate, 0)
-        candidate.bind_agent(github_token=False)
-        _enroll(candidate, target)
-        _scheduled_policy(candidate, target)
-        policy_before = _policy_readback(candidate) if actors is not None else None
-        if actors is not None:
-
-            def install_link(payload: dict[str, str]) -> dict[str, Any]:
-                output, _ = _run_in_api(
-                    candidate,
-                    "proactive_ci_actor_link.py",
-                    payload,
-                    unavailable="candidate_identity_link_unavailable",
-                )
-                return output
-
-            actors.activate(install_link)
         since = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
         known: list[int] = []
         trigger: dict[str, Any] = {}
@@ -2314,8 +2386,30 @@ def live_scheduled_repair(
                 timeout=verdict_timeout,
             )
         followup = None
+        result = {
+            "status": "pass",
+            **answer,
+            "model_mode": model,
+            "run_ids": [
+                target.wrapper_run_id,
+                admission["resolution"]["child_id"],
+                *(verdict[key] for key in ("nightly_run_id", "published_run_id") if key in verdict),
+            ],
+            "external_command": command,
+            "fixture_head_sha": target.head_sha,
+            "model_slot": session.slot if session else None,
+            "continuation_slot": resume.slot if resume else None,
+            "relay_usage": usage,
+            "continuation_usage": continuation_usage,
+            "scheduled_duplicate": "same_item",
+            "leg_2": admission,
+            "outcome": "verified",
+            **verdict,
+        }
         if seed == "slack-always":
             assert policy_before is not None
+            if on_seed is not None:
+                on_seed(result)
             try:
                 followup = _raised_level_repair(
                     config,
@@ -2332,26 +2426,111 @@ def live_scheduled_repair(
                 raise Unverified(str(error)) from None
         elif needs_decision and _policy_readback(candidate) != policy_before:
             raise Unverified("scheduled_allow_once_changed_policy")
+        return {**result, "followup": followup}
+
+    evidence.mkdir(mode=0o700, parents=True, exist_ok=True)
+    return _run_candidate(config, target, sha, evidence, run)
+
+
+def fixture_head(config: dict[str, Any]) -> str:
+    """The commit the dedicated fixture's default branch points at now."""
+    manifest, repo, _ = _fixture_owned(config)
+    ref = quote(manifest["default_branch"], safe="")
+    head = ((_admin("GET", f"{repo}/git/ref/heads/{ref}") or {}).get("object") or {}).get("sha")
+    if not isinstance(head, str) or not re.fullmatch(r"[a-f0-9]{40}", head):
+        raise Unverified("fixture_head_unreadable")
+    return head
+
+
+def _followup_stageable(config: dict[str, Any], current: str, follow_head: str) -> None:
+    """The registered follow-up commit is already the ref, or a direct child of it.
+
+    A follow-up restaged after a clean is a new commit with the original tree on
+    the restore commit, so the recorded seed's own head is not the base."""
+    if current == follow_head:
+        return
+    _, repo, _ = _fixture_owned(config)
+    commit = _admin("GET", f"{repo}/git/commits/{follow_head}") or {}
+    parents = [parent.get("sha") for parent in commit.get("parents", ())]
+    if commit.get("sha") != follow_head or parents != [current]:
+        raise Unverified("scheduled_raised_level_base_mismatch")
+
+
+def live_raised_level(
+    config: dict[str, Any], target: FixtureTarget, sha: str, evidence: Path
+) -> dict[str, Any]:
+    """Run only the raised-level follow-up of a recorded slack-always seed.
+
+    The seed's recorded outcome is its always-allow policy, so a fresh install
+    restores that one policy through the policy API and names it in the row.
+    ``target`` carries the fixture's current head, which is the follow-up's
+    registered head when a failed attempt already advanced it."""
+    _fixture_owned(config)
+    follow = config["scheduled_repair"].get("followup")
+    if not isinstance(follow, dict):
+        raise Unverified("scheduled_raised_level_fixture_missing")
+    _followup_stageable(config, target.head_sha, follow["head_sha"])
+    from proactive_ci_fixture import SEEDS
+
+    session_config = {**config, "scheduled_repair": follow}
+    session = (
+        _scheduled_session(
+            session_config,
+            replace(target, head_sha=follow["head_sha"], assertion=SEEDS["raised-level"].assertion),
+            sha,
+        )
+        if follow.get("model_mode") == "live"
+        else None
+    )
+
+    def run(candidate: Candidate) -> dict[str, Any]:
+        _install_scheduled(candidate, config, target, session, False)
+        policy_before = _policy_readback(candidate)
+        status, restored = candidate.api(
+            "PUT",
+            f"/agents/{candidate.evidence['agent_id']}/factory-autonomy/workflow",
+            headers={"X-API-Key": candidate.api_key},
+            body={
+                "repository": {
+                    "kind": "github",
+                    "host": "github.com",
+                    "project_id": str(target.repository_id),
+                },
+                "workflow_id": target.wrapper_workflow_id,
+                "override": 4,
+                "expected_version": policy_before["version"],
+            },
+        )
+        if status != 200 or not any(
+            row.get("workflow_id") == target.wrapper_workflow_id
+            and row.get("effective") == {"level": 4, "source": "override"}
+            for row in (restored or {}).get("workflows", ())
+        ):
+            raise Unverified("scheduled_raised_level_policy_restore_unverified")
+        since = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+        known: list[int] = []
+        cleanup: dict[str, Any] = {}
+        branches = _fixture_branches(candidate, target)
+        candidate.teardown.push(
+            "delete scheduled repair branches",
+            lambda: _delete_new_branches(candidate, target, branches, cleanup),
+        )
+        candidate.teardown.push(
+            "close scheduled repair issues",
+            lambda: _close_tracking_issues(candidate, target, since, known, {}, cleanup),
+        )
+        try:
+            followup = _raised_level_repair(
+                config, candidate, target, sha, evidence, None, known, policy_before, None, session
+            )
+        except BudgetRefusal as error:
+            raise Unverified(str(error)) from None
         return {
             "status": "pass",
-            **answer,
-            "model_mode": model,
-            "run_ids": [
-                target.wrapper_run_id,
-                admission["resolution"]["child_id"],
-                *(verdict[key] for key in ("nightly_run_id", "published_run_id") if key in verdict),
-            ],
-            "external_command": command,
-            "fixture_head_sha": target.head_sha,
-            "model_slot": session.slot if session else None,
-            "continuation_slot": resume.slot if resume else None,
-            "relay_usage": usage,
-            "continuation_usage": continuation_usage,
-            "scheduled_duplicate": "same_item",
-            "followup": followup,
-            "leg_2": admission,
-            "outcome": "verified",
-            **verdict,
+            **followup,
+            "policy": "restored_from_recorded_seed",
+            "model_mode": follow.get("model_mode"),
+            "outcome": "verified_without_another_decision",
         }
 
     evidence.mkdir(mode=0o700, parents=True, exist_ok=True)

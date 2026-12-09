@@ -25,7 +25,7 @@ from proactive_ci_live import Candidate, _admin, _candidate, _fixture_owned, _sc
 from proactive_ci_live_actors import LiveActors
 from proactive_ci_observation import FixtureTarget, Unverified, positive_id, read_object
 from proactive_ci_relay_live import probe_model
-from proactive_ci_scope import LIVE_SEEDS, require_same_candidate
+from proactive_ci_scope import FOLLOWUP, LIVE_SEEDS, require_same_candidate
 
 _MODEL_KEYS = {"model_mode", "slot", "token_limit", "route", "authorization_ref", "resume"}
 _EXCLUSIONS = ("wrong_branch", "failed_before_tests", "already_fixed", "cron_not_selected")
@@ -44,12 +44,17 @@ def _slot_authorizations(
     slot = next_slot(Path(config["ledger"]))
     routes: list[RelayRoute] = []
     for seed in pending:
-        plan = config["campaign_seeds"][seed]
-        stages = [(seed, plan, plan["head_sha"], SEEDS[seed].assertion)]
-        if seed != "service":
-            stages.append(
-                (f"{seed}_resume", plan["resume"], plan["head_sha"], SEEDS[seed].assertion)
-            )
+        if seed == FOLLOWUP:
+            # A retried follow-up is its own stage with its own slot and route.
+            follow = config["campaign_seeds"]["slack-always"]["followup"]
+            stages = [("raised_level", follow, follow["head_sha"], SEEDS["raised-level"].assertion)]
+        else:
+            plan = config["campaign_seeds"][seed]
+            stages = [(seed, plan, plan["head_sha"], SEEDS[seed].assertion)]
+            if seed != "service":
+                stages.append(
+                    (f"{seed}_resume", plan["resume"], plan["head_sha"], SEEDS[seed].assertion)
+                )
         if seed == "slack-always":
             follow = plan["followup"]
             stages.append(
@@ -363,8 +368,9 @@ def _fixture_state(
     expected.update({name: config["false_success_runs"][name]["head_sha"] for name in _CONTROLS})
     order = []
     for seed in pending:
-        order.append(seed)
-        if seed == "slack-always":
+        if seed != FOLLOWUP:
+            order.append(seed)
+        if seed in ("slack-always", FOLLOWUP):
             order.append("raised-level")
     before = fixture.head_sha
     for seed in (*order, *_CONTROLS):
