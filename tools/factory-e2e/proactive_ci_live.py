@@ -31,6 +31,7 @@ from proactive_ci_observation import (
     write_observation,
 )
 from proactive_ci_relay_live import (
+    CAPTURE_FILE,
     Rehearsal,
     SessionRelay,
     probe_model,
@@ -1532,7 +1533,15 @@ def _scheduled_model(
         source = (ROOT / "tools/model-script/model_script.py").read_text()
         key = "resume_transcript" if continuation else "transcript"
         transcript = read_object(Path(config["scheduled_repair"][key]))
-        with running_scripted_model(command, source, transcript, _RELAY_PORT) as usage:
+        # A scripted run has no ledger slot, so its capture sits in a private directory
+        # named for the run instead, written the same way a live session's is.
+        label = "scripted-continuation" if continuation else "scripted"
+        directory = evidence / "sessions" / label
+        directory.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        directory.mkdir(mode=0o700, exist_ok=True)
+        with running_scripted_model(
+            command, source, transcript, _RELAY_PORT, capture=directory / CAPTURE_FILE
+        ) as usage:
             yield usage
         if type(usage.get("served")) is not int or usage["served"] <= 0:
             raise Unverified("scripted_model_transcript_unverified")

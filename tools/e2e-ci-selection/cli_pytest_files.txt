@@ -183,6 +183,7 @@ tools/factory-e2e/tests/test_personal_two_owner_support.py
 tools/factory-e2e/tests/test_plan_gated_branch_rules_stub.py
 tools/factory-e2e/tests/test_proactive_ci.py
 tools/factory-e2e/tests/test_proactive_ci_budget.py
+tools/factory-e2e/tests/test_proactive_ci_capture.py
 tools/factory-e2e/tests/test_proactive_ci_egress.py
 tools/factory-e2e/tests/test_proactive_ci_legs.py
 tools/factory-e2e/tests/test_proactive_ci_proxy_shape.py
