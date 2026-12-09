@@ -34,20 +34,20 @@ def shape(text: str) -> dict:
 
 def test_a_config_becomes_its_key_structure_with_leaf_types():
     out = shape(
-        f"request-retry: 3\nkeys:\n  - api-key: {SENTINEL}\n    weight: 1.5\n    enabled: true\n"
-        "    tags: [a, b]\n    note:\n"
+        f"request-retry: 3\nclaude-api-key:\n  - api-key: {SENTINEL}\n    base-url: https://x\n"
+        "    models: [a, b]\n    prefix:\n    headers:\n      x-custom: v\n"
     )
     assert out["schema"] == 1
     assert out["parsed"] is True
     assert out["route_shape"] == {
         "request-retry": "int",
-        "keys": [
+        "claude-api-key": [
             {
                 "api-key": "str",
-                "weight": "float",
-                "enabled": "bool",
-                "tags": ["str", "str"],
-                "note": "NoneType",
+                "base-url": "str",
+                "models": ["str", "str"],
+                "prefix": "NoneType",
+                "headers": {"<key>": "str"},
             }
         ],
     }
@@ -62,19 +62,19 @@ def test_a_config_becomes_its_key_structure_with_leaf_types():
 
 
 def test_the_payload_subtree_is_left_out_of_the_shape_and_flagged_when_non_empty():
-    out = shape(f"a: 1\npayload:\n  override:\n    - key: {SENTINEL}\n")
-    assert out["route_shape"] == {"a": "int"}
+    out = shape(f"port: 1\npayload:\n  override:\n    - key: {SENTINEL}\n")
+    assert out["route_shape"] == {"port": "int"}
     assert out["payload_rules_present"] is True
-    nested = shape("providers:\n  - name: x\n    payload:\n      default: [1]\n")
-    assert nested["route_shape"] == {"providers": [{"name": "str"}]}
+    nested = shape("openai-compatibility:\n  - name: x\n    payload:\n      default: [1]\n")
+    assert nested["route_shape"] == {"openai-compatibility": [{"name": "str"}]}
     assert nested["payload_rules_present"] is True
 
 
 @pytest.mark.parametrize("empty", ["payload:\n", "payload: {}\n", "payload: []\n"])
 def test_an_empty_payload_is_not_a_rule(empty):
-    out = shape("a: 1\n" + empty)
+    out = shape("port: 1\n" + empty)
     assert out["payload_rules_present"] is False
-    assert out["route_shape"] == {"a": "int"}
+    assert out["route_shape"] == {"port": "int"}
 
 
 @pytest.mark.parametrize(
@@ -171,18 +171,73 @@ def test_a_credential_used_as_a_map_key_is_never_printed(text):
     assert "sk-" not in result.stdout
 
 
-def test_keys_that_are_not_plain_names_are_hidden_and_stay_distinct():
+LETTERS_ONLY = "correcthorsebatterystaple"
+
+
+@pytest.mark.parametrize(
+    "key",
+    ["sk-live-secret-token", "correct-horse-battery-staple", LETTERS_ONLY, "Other_Key"],
+)
+@pytest.mark.parametrize(
+    "template",
+    [
+        "{key}:\n  weight: 1\n",
+        "clients:\n  {key}:\n    weight: 1\n",
+        "claude-api-key:\n  - {key}: 1\n    name: x\n",
+        "headers:\n  {key}: v\nport: 1\n",
+        "payload:\n  {key}: 1\nclients:\n  {key}: 2\n",
+    ],
+)
+def test_a_lowercase_or_plain_looking_key_that_is_not_a_schema_name_is_hidden(template, key):
+    result = run(template.format(key=key))
+    assert result.returncode == 0
+    assert key not in result.stdout
+    assert result.stderr == ""
+
+
+def test_the_reviewed_inputs_print_a_placeholder_instead_of_the_key():
+    secret = shape("clients:\n  sk-live-secret-token:\n    weight: 1\n")
+    assert secret["route_shape"] == {"<key>": {"<key>": {"<key>": "int"}}}
+    phrase = shape("clients:\n  correct-horse-battery-staple:\n    weight: 1\n")
+    assert phrase["route_shape"] == secret["route_shape"]
+
+
+def test_schema_names_print_and_other_keys_stay_distinct_placeholders():
     out = shape(
-        f"clients:\n  {SENTINEL}: 1\n  Other_Key: 2\n  name2: 3\n  7: 4\n  ok-name: 5\n"
-        f"  {'a' * 41}: 6\n  {'a' * 40}: 7\n"
+        f"headers:\n  {SENTINEL}: 1\n  Other_Key: 2\n  {LETTERS_ONLY}: 3\n  7: 4\n"
+        "  name: 5\n  port: 6\n"
     )
-    assert out["route_shape"]["clients"] == {
+    assert out["route_shape"]["headers"] == {
         "<key>": "int",
         "<key>#2": "int",
         "<key>#3": "int",
         "<key>#4": "int",
-        "<key>#5": "int",
-        "ok-name": "int",
-        "a" * 40: "int",
+        "name": "int",
+        "port": "int",
     }
     assert out["max_tokens_rewrite"] is False
+
+
+def test_the_preflight_accepts_the_script_output_for_a_real_layout(tmp_path):
+    import proactive_ci_preflight
+
+    result = run(
+        "port: 8317\nrequest-retry: 3\napi-keys:\n  - client-one\n"
+        "routing:\n  strategy: round-robin\n"
+        "claude-api-key:\n  - api-key: x\n    base-url: https://x\n    models:\n      - name: m\n"
+    )
+    assert result.returncode == 0
+    path = tmp_path / "shape.json"
+    path.write_text(result.stdout)
+    proxy = {"shape_ref": str(path), "baseline_shape_ref": str(path)}
+    proactive_ci_preflight._proxy_shape({"proxy": proxy})
+    out = json.loads(result.stdout)
+    assert set(out) == {
+        "schema",
+        "generated_at",
+        "parsed",
+        "route_shape",
+        "payload_rules_present",
+        "max_tokens_rewrite",
+    }
+    assert out["route_shape"]["claude-api-key"][0]["models"] == [{"name": "str"}]

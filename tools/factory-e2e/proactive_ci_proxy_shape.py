@@ -18,8 +18,21 @@ from typing import Any
 
 SCHEMA = 1
 _MAX_TOKENS = re.compile(r"(?i)^max[_-]?(output[_-]?|completion[_-]?)?tokens$")
-# A map key can be a credential, so only a plain structural name survives.
-_PLAIN_KEY = re.compile(r"[a-z][a-z_-]{0,39}")
+# A map key can be a credential or a passphrase, and no pattern tells those from
+# a field name. Only these fixed schema names of the proxy config print as they
+# are; every other key prints as a placeholder.
+_SCHEMA_KEYS = frozenset(
+    """
+    host port tls enable cert key remote-management allow-remote secret-key
+    disable-control-panel auth-dir api-keys debug logging-to-file request-log
+    usage-statistics-enabled commercial-mode proxy-url request-retry
+    max-retry-interval quota-exceeded switch-project switch-preview-model
+    routing strategy ws-auth force-model-prefix generative-language-api-key
+    gemini-api-key claude-api-key codex-api-key openai-compatibility
+    api-key api-key-entries base-url models name alias prefix headers
+    excluded-models oauth-model-alias oauth-excluded-models
+    """.split()
+)
 _HIDDEN = "<key>"
 
 
@@ -30,7 +43,7 @@ def _shape(value: Any) -> Any:
         for key, child in value.items():
             if key == "payload":
                 continue
-            if isinstance(key, str) and _PLAIN_KEY.fullmatch(key):
+            if isinstance(key, str) and key in _SCHEMA_KEYS:
                 name = key
             else:
                 hidden += 1
