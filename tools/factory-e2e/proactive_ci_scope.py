@@ -194,11 +194,17 @@ def read_followup(
         raise Unverified("scheduled_followup_fixture_mismatch")
     require_same_candidate(result.get("candidate_sha"), candidate, FOLLOWUP)
     plan = config.get("campaign_seeds", {}).get("slack-always", config.get("scheduled_repair", {}))
-    if result.get("status") != "pass" or not _publication_proved(
-        result,
-        plan.get("followup", {}).get("head_sha"),
-        "shared_contract",
-        "verified_without_another_decision",
+    planned_mode = plan.get("followup", {}).get("model_mode")
+    if (
+        result.get("status") != "pass"
+        or result.get("model_mode") not in ("live", "scripted")
+        or (planned_mode is not None and result.get("model_mode") != planned_mode)
+        or not _publication_proved(
+            result,
+            plan.get("followup", {}).get("head_sha"),
+            "shared_contract",
+            "verified_without_another_decision",
+        )
     ):
         raise Unverified("scheduled_seed_evidence_invalid_raised_level")
     return {key: value for key, value in result.items() if key != "fixture"}

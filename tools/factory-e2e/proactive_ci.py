@@ -449,18 +449,18 @@ def _stage_unreached_followup(
     The seeds after it are registered as its descendants, so the ref has to
     pass through it for them to stage. Nothing runs on it: the follow-up stays
     pending and a later retry restages it on the ref after a clean."""
+    from proactive_ci_fixture import SEEDS
     from proactive_ci_live import staged_fixture
 
     try:
-        if fixture.head_sha != plan["head_sha"]:
+        head = plan["followup"]["head_sha"]
+        if fixture.head_sha == head:
             return fixture
+        # The follow-up is registered as a child of whatever the ref is when it
+        # runs: its seed's head, or the restore commit of a restaged retry. The
+        # staging refuses a ref it is not a direct child of.
         return staged_fixture(
-            config,
-            fixture,
-            fixture.head_sha,
-            "raised-level",
-            plan["followup"]["head_sha"],
-            fixture.assertion,
+            config, fixture, fixture.head_sha, "raised-level", head, SEEDS["raised-level"].assertion
         )
     except (Unverified, KeyError, OSError, TypeError, ValueError, subprocess.SubprocessError):
         return fixture
@@ -500,6 +500,13 @@ def _resume_followup(
             candidate,
             evidence / FOLLOWUP,
         )
+        if follow.get("status") != "pass":
+            # A failed stage is neither recorded nor passed: a record would
+            # block every later retry.
+            return {
+                "status": "fail",
+                "reason": follow.get("reason", "scheduled_raised_level_unavailable"),
+            }, fixture
         record_seed(evidence, FOLLOWUP, candidate, at, follow)
         return row, _after_followup(at, follow)
     except Unverified as error:

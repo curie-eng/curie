@@ -1398,6 +1398,7 @@ def _clean_candidate(config: dict[str, Any], sha: str, evidence: Path) -> None:
             evidence / SERVICE_INSTALL,
             evidence / "github-once",
             evidence / "slack-always",
+            evidence / "raised-level",
             evidence / "unknown",
             evidence / "exclusions",
             *(
@@ -2122,6 +2123,7 @@ def _raised_level_repair(
         "run_ids": [run_id, admitted["resolution"]["child_id"], verdict["nightly_run_id"]],
         "relay_usage": usage,
         "model_slot": session.slot if session is not None else None,
+        "model_mode": follow.get("model_mode"),
         "outcome": "verified_without_another_decision",
     }
 
@@ -2468,9 +2470,15 @@ def live_raised_level(
     if not isinstance(follow, dict):
         raise Unverified("scheduled_raised_level_fixture_missing")
     _followup_stageable(config, target.head_sha, follow["head_sha"])
+    from proactive_ci_fixture import SEEDS
+
     session_config = {**config, "scheduled_repair": follow}
     session = (
-        _scheduled_session(session_config, replace(target, head_sha=follow["head_sha"]), sha)
+        _scheduled_session(
+            session_config,
+            replace(target, head_sha=follow["head_sha"], assertion=SEEDS["raised-level"].assertion),
+            sha,
+        )
         if follow.get("model_mode") == "live"
         else None
     )
