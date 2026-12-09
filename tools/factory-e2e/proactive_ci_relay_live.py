@@ -213,18 +213,27 @@ def tool_blocks(request):
     return blocks
 
 
+def _text(block):
+    body = block.get("content")
+    if isinstance(body, list):
+        body = " ".join(str(b.get("text", "")) for b in body if isinstance(b, dict))
+    return str(body)
+
+
 def tool_failed(request):
-    return any(block.get("is_error") is True for block in tool_blocks(request))
+    # The runner's bash tool sets no error flag, so the transcript's commands print
+    # SANDBOX_STEP_FAILED; an error flag from any other tool counts as well.
+    return any(
+        block.get("is_error") is True or "SANDBOX_STEP_FAILED" in _text(block)
+        for block in tool_blocks(request)
+    )
 
 
 def result_facts(request):
-    facts = []
-    for block in tool_blocks(request):
-        body = block.get("content")
-        if isinstance(body, list):
-            body = " ".join(str(b.get("text", "")) for b in body if isinstance(b, dict))
-        facts.append({"is_error": block.get("is_error") is True, "text": str(body)[-160:]})
-    return facts
+    return [
+        {"is_error": block.get("is_error") is True, "text": _text(block)[-160:]}
+        for block in tool_blocks(request)
+    ]
 
 
 def install_gate(server):

@@ -12,7 +12,7 @@ from proactive_ci_egress import NPM_REGISTRY_HOST, npm_egress_cidrs
 from proactive_ci_fixture import TEMPLATE
 from proactive_ci_observation import Unverified
 from proactive_ci_relay_live import GATE_SOURCE
-from proactive_ci_transcripts import SPECS, build, status_command
+from proactive_ci_transcripts import SPECS, build, install_command, status_command
 
 
 def _resolver(*addresses: str):
@@ -188,7 +188,8 @@ def _status_ok(root: Path) -> bool:
     # The repair for this tree edits one path; the status check names exactly that.
     spec = type(spec)(**{**spec.__dict__, "new": {}, "edits": [("src/conversion.js", "", "")]})
     command = status_command(spec).replace("/workspace", str(root))
-    return subprocess.run(["bash", "-c", command], capture_output=True, check=False).returncode == 0
+    out = subprocess.run(["bash", "-c", command], capture_output=True, text=True, check=False)
+    return "SANDBOX_STEP_OK git-status" in out.stdout and "SANDBOX_STEP_FAILED" not in out.stdout
 
 
 def test_status_check_passes_with_the_ignore_file_and_fails_without_it(tmp_path):
@@ -207,3 +208,44 @@ def test_gate_ignores_a_failure_the_session_already_moved_past():
     ]
     assert server._match("POST", "/v1/messages", json.dumps(request).encode())
     assert stopped == []
+
+
+def test_gate_reads_the_step_verdict_the_runner_bash_tool_prints():
+    # The runner's bash tool sets no is_error flag for a failed command (recorded
+    # from a live scripted run: npm ci failed and the result was is_error false).
+    failed = {
+        "type": "tool_result",
+        "tool_use_id": "t",
+        "is_error": False,
+        "content": [
+            {"type": "text", "text": "npm error code ENOTCACHED\nSANDBOX_STEP_FAILED npm-ci"}
+        ],
+    }
+    server, stopped = _gate()
+    reply = server._match("POST", "/v1/messages", _request(failed))
+    assert reply["message"]["stop_reason"] == "end_turn" and len(stopped) == 1
+    passed = {**failed, "content": "added 56 packages\nSANDBOX_STEP_OK npm-ci"}
+    server, stopped = _gate()
+    assert (
+        server._match("POST", "/v1/messages", _request(passed))["message"]["content"][0]["text"]
+        == "scripted"
+    )
+    assert stopped == []
+
+
+def test_install_step_prints_a_failed_verdict_when_npm_cannot_install(tmp_path):
+    fake = tmp_path / "fakebin"
+    fake.mkdir()
+    (fake / "npm").write_text("#!/bin/sh\necho 'npm error code ENOTCACHED' >&2\nexit 1\n")
+    (fake / "npm").chmod(0o755)
+    command = install_command().replace("/workspace", str(tmp_path))
+    env = {"PATH": f"{fake}:/usr/bin:/bin"}
+    out = subprocess.run(
+        ["bash", "-c", command], capture_output=True, text=True, env=env, check=False
+    )
+    assert "SANDBOX_STEP_FAILED npm-ci" in out.stdout
+    (fake / "npm").write_text("#!/bin/sh\necho added 56 packages\n")
+    out = subprocess.run(
+        ["bash", "-c", command], capture_output=True, text=True, env=env, check=False
+    )
+    assert "SANDBOX_STEP_OK npm-ci" in out.stdout

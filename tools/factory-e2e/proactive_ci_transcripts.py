@@ -221,9 +221,19 @@ def apply_command(spec: Spec) -> str:
     return "\n".join(lines)
 
 
+OK = "SANDBOX_STEP_OK"
+FAILED = "SANDBOX_STEP_FAILED"
+
+
+def _verdict(condition: str, step: str) -> str:
+    # The runner's bash tool reports no exit status and sets no error flag, so each
+    # step prints its own verdict for the relay's gate to read.
+    return f"if {condition}; then echo {OK} {step}; else echo {FAILED} {step}; fi"
+
+
 def install_command() -> str:
-    return (
-        'cd /workspace && npm ci --no-audit --no-fund 2>&1 | tail -5; test "${PIPESTATUS[0]}" -eq 0'
+    return "cd /workspace && npm ci --no-audit --no-fund 2>&1 | tail -5; " + _verdict(
+        '[ "${PIPESTATUS[0]}" -eq 0 ]', "npm-ci"
     )
 
 
@@ -231,22 +241,23 @@ def red_command() -> str:
     # Red for the seeded reason only: a missing vitest exits nonzero with no FAIL line.
     return (
         "cd /workspace && out=$(npm test 2>&1); rc=$?; printf '%s\\n' \"$out\" | tail -12; "
-        'test "$rc" -ne 0 && printf \'%s\\n\' "$out" | grep -q "FAIL"'
+        + _verdict('[ "$rc" -ne 0 ] && printf \'%s\\n\' "$out" | grep -q FAIL', "npm-test-red")
     )
 
 
 def green_command(spec: Spec) -> str:
     if spec.green:
-        return 'cd /workspace && npm test 2>&1 | tail -8; test "${PIPESTATUS[0]}" -eq 0'
+        return "cd /workspace && npm test 2>&1 | tail -8; " + _verdict(
+            '[ "${PIPESTATUS[0]}" -eq 0 ]', "npm-test-green"
+        )
     return 'cd /workspace && npm test 2>&1 | tail -8; echo "exit=${PIPESTATUS[0]}"'
 
 
 def status_command(spec: Spec) -> str:
     expected = " ".join(_paths(spec)) + " "
-    return (
-        "cd /workspace && git add -A && git status --short --untracked-files=all && "
-        "test \"$(git status --short --untracked-files=all | awk '{print $2}' | sort | tr '\\n' ' ')\" "  # noqa: E501
-        f'= "{expected}"'
+    listing = "$(git status --short --untracked-files=all | awk '{print $2}' | sort | tr '\\n' ' ')"
+    return "cd /workspace && git add -A && git status --short --untracked-files=all; " + _verdict(
+        f'[ "{listing}" = "{expected}" ]', "git-status"
     )
 
 
