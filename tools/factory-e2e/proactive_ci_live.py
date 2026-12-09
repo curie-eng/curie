@@ -49,6 +49,13 @@ _SCHEDULED_MARKER = "<!-- curie-scheduled-item:"
 ADMISSION_PASSES = 3
 LEG_2_INSTALL = "leg-2-install"
 SERVICE_INSTALL = "service"
+# An ineffective repair leaves the published required job red. The factory
+# waits for that job to turn green until its CI deadline and only then withholds
+# verification as ci_unverified, so the control installs a short CI wait to
+# reach that terminal inside the harness's verdict wait.
+INEFFECTIVE_REASON = "published_required_job_unverified"
+INEFFECTIVE_CI_WAIT_SECONDS = 300
+DEFAULT_VERDICT_TIMEOUT_SECONDS = 1800
 _ISSUE_PAGES = 10
 
 
@@ -564,6 +571,12 @@ def _repair_values(values: dict[str, Any], max_tokens: int) -> dict[str, Any]:
     values["security"]["networkPolicy"]["enabled"] = True
     values["factory"]["intake"] = "webhook"
     values["worker"]["extraEnv"].append({"name": "CURIE_MAX_ATTEMPTS", "value": "1"})
+    return values
+
+
+def _false_success_values(values: dict[str, Any], variant: str | None) -> dict[str, Any]:
+    if variant == "ineffective":
+        values["factory"]["ciWaitSeconds"] = INEFFECTIVE_CI_WAIT_SECONDS
     return values
 
 
@@ -1670,7 +1683,7 @@ def _scheduled_verdict(
     *,
     continued: bool = False,
     unverified_reason: str | None = None,
-    timeout: int = 1800,
+    timeout: int = DEFAULT_VERDICT_TIMEOUT_SECONDS,
 ) -> dict[str, Any]:
     item_id = admission["admission"]["work_item_id"]
     repo = f"/repos/{target.repository}"
@@ -1739,9 +1752,9 @@ def _scheduled_verdict(
             ):
                 raise Unverified("scheduled_false_success_verdict_mismatch")
             withheld = {"outcome": "withheld", "reason": unverified_reason}
-            if unverified_reason == "published_ci_unverified":
-                if requests[-1].get("terminal_cause") != "ci_failed":
-                    raise Unverified("scheduled_ineffective_repair_ci_not_red")
+            if unverified_reason == INEFFECTIVE_REASON:
+                if requests[-1].get("terminal_cause") != "ci_unverified":
+                    raise Unverified("scheduled_ineffective_repair_not_withheld")
                 red = _published_test_failure(candidate, target, repo, token, head)
                 return {
                     "repair_head_sha": head,
@@ -2112,7 +2125,10 @@ def _raised_level_repair(
         finally:
             _workers(candidate, 0)
     verdict = _scheduled_verdict(
-        candidate, fixture, admitted, timeout=config.get("verdict_timeout_seconds", 1800)
+        candidate,
+        fixture,
+        admitted,
+        timeout=config.get("verdict_timeout_seconds", DEFAULT_VERDICT_TIMEOUT_SECONDS),
     )
     if _policy_readback(candidate) != policy:
         raise Unverified("scheduled_raised_level_policy_changed")
@@ -2134,6 +2150,7 @@ def _install_scheduled(
     target: FixtureTarget,
     session: SessionRelay | None,
     needs_decision: bool,
+    variant: str | None = None,
 ) -> tuple[Any, dict[str, Any] | None]:
     """Install the candidate for a scheduled fixture and return its actors, policy and limit."""
     if candidate.default_branch_head() != target.head_sha:
@@ -2156,7 +2173,9 @@ def _install_scheduled(
         actors = None
 
     def values(release: dict[str, Any]) -> dict[str, Any]:
-        release = _repair_values(_scheduled_values(target)(release), limit)
+        release = _false_success_values(
+            _repair_values(_scheduled_values(target)(release), limit), variant
+        )
         if actors is not None:
             release["factory"]["intake"] = "poll"
             return surface_values(release)
@@ -2200,7 +2219,7 @@ def live_scheduled_repair(
     from proactive_ci_legs import leg_2_report, leg_2_trigger_fields
 
     _fixture_owned(config)
-    verdict_timeout = config.get("verdict_timeout_seconds", 1800)
+    verdict_timeout = config.get("verdict_timeout_seconds", DEFAULT_VERDICT_TIMEOUT_SECONDS)
     if type(verdict_timeout) is not int or verdict_timeout <= 0:
         raise Unverified("scheduled_repair_verdict_timeout_invalid")
     seed = config["scheduled_repair"].get("seed", "service")
@@ -2213,7 +2232,7 @@ def live_scheduled_repair(
     if target.assertion != expected_assertion:
         raise Unverified("scheduled_repair_seed_mismatch")
     reasons = {
-        "ineffective": "published_ci_unverified",
+        "ineffective": INEFFECTIVE_REASON,
         "skipped": "test_file_counts_changed",
         "weakened": "test_inputs_changed",
     }
@@ -2248,7 +2267,7 @@ def live_scheduled_repair(
 
     def run(candidate: Candidate) -> dict[str, Any]:
         actors, policy_before = _install_scheduled(
-            candidate, config, target, session, needs_decision
+            candidate, config, target, session, needs_decision, variant
         )
         since = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
         known: list[int] = []

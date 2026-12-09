@@ -4544,6 +4544,88 @@ def test_live_ineffective_repair_requires_an_actual_red_assertion(monkeypatch, s
             live._published_test_failure(api, target, repo, "fixture", sha)
 
 
+@pytest.mark.parametrize(
+    ("variant", "wait"),
+    [("ineffective", 300), ("skipped", None), ("weakened", None), (None, None)],
+)
+def test_only_the_ineffective_control_installs_a_short_ci_wait(variant, wait):
+    import proactive_ci_live as live
+
+    values = live._false_success_values({"factory": {"intake": "webhook"}}, variant)
+
+    assert values["factory"].get("ciWaitSeconds") == wait
+    assert live.INEFFECTIVE_CI_WAIT_SECONDS < live.DEFAULT_VERDICT_TIMEOUT_SECONDS
+
+
+@pytest.mark.parametrize(
+    ("cause", "refusal"),
+    [
+        ("ci_unverified", None),
+        ("ci_failed", "scheduled_ineffective_repair_not_withheld"),
+        ("completed", "scheduled_service_execution_unexpected_terminal"),
+    ],
+)
+def test_ineffective_verdict_is_the_unverified_ci_the_factory_posts(monkeypatch, cause, refusal):
+    from types import SimpleNamespace
+
+    import proactive_ci_live as live
+    from proactive_ci_observation import Unverified
+
+    target = FixtureTarget(**TARGET)
+    head = "d" * 40
+    reason = live.INEFFECTIVE_REASON
+    repo = f"/repos/{target.repository}"
+    body = (
+        f"<!-- curie-scheduled-verification:{head} -->\n"
+        f"Unverified scheduled repair at `{head}`. Reason: `{reason}`."
+    )
+
+    def github(method, path, token=None):
+        if path == f"{repo}/pulls/9":
+            return 200, {
+                "head": {"sha": head, "repo": {"id": target.repository_id}},
+                "base": {"ref": target.ref},
+                "state": "open",
+                "draft": False,
+            }
+        assert path == f"{repo}/issues/9/comments?per_page=100"
+        return 200, [{"body": body, "performed_via_github_app": {"id": 5}}]
+
+    candidate = SimpleNamespace(
+        config=SimpleNamespace(app_id="5"),
+        github=github,
+        work_item_detail=lambda _id: {
+            "decision": None,
+            "pr": {"number": 9},
+            "requests": [
+                {
+                    "sequence": 1,
+                    "status": "completed" if cause == "completed" else "failed",
+                    "terminal_cause": cause,
+                    "retry_of_request_id": None,
+                }
+            ],
+        },
+    )
+    monkeypatch.setattr(live, "_app_token", lambda *_: "fixture")
+    monkeypatch.setattr(live, "_published_test_failure", lambda *_: 77)
+    monkeypatch.setattr(live.fe, "_wait", lambda _what, _seconds, read, _step: read())
+
+    admission = {"admission": {"work_item_id": "item"}}
+    if refusal is None:
+        verdict = live._scheduled_verdict(candidate, target, admission, unverified_reason=reason)
+        assert verdict == {
+            "repair_head_sha": head,
+            "pull_number": 9,
+            "published_run_id": 77,
+            "outcome": "withheld",
+            "reason": reason,
+        }
+    else:
+        with pytest.raises(Unverified, match=refusal):
+            live._scheduled_verdict(candidate, target, admission, unverified_reason=reason)
+
+
 def test_live_false_success_uses_three_scripted_model_stages(tmp_path, monkeypatch):
     import proactive_ci_live as live
     from proactive_ci_observation import write_observation
