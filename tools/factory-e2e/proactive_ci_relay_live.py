@@ -236,10 +236,22 @@ def result_facts(request):
     ]
 
 
+def lane_of(request):
+    # A conversation is its first user message; every later request carries it.
+    messages = request.get("messages") if isinstance(request, dict) else None
+    for message in messages if isinstance(messages, list) else ():
+        if isinstance(message, dict) and message.get("role") == "user":
+            return json.dumps(message.get("content"), sort_keys=True)
+    return None
+
+
 def install_gate(server):
     match = server._match
     stopped = []
     seen = []
+    # A lane the gate stopped stays stopped: the worker re-prompts an unpublished
+    # turn once, and the transcript's later exchanges must not answer it.
+    stopped_lanes = set()
 
     def gated(method, path, body):
         try:
@@ -247,7 +259,11 @@ def install_gate(server):
         except ValueError:
             request = None
         seen.extend(result_facts(request))
-        if method == "POST" and path == "/v1/messages" and tool_failed(request):
+        lane = lane_of(request)
+        if method == "POST" and path == "/v1/messages" and (
+            tool_failed(request) or (lane is not None and lane in stopped_lanes)
+        ):
+            stopped_lanes.add(lane)
             stopped.append(1)
             return {
                 "message": {

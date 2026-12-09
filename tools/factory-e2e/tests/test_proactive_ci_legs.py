@@ -2685,6 +2685,7 @@ def test_live_campaign_records_an_unreadable_seed_run_as_its_rows(tmp_path, monk
     monkeypatch.setattr(live, "live_false_success", lambda *_: {"status": "pass"})
     config = {
         "mode": "live",
+        "sandbox_npm_egress": True,
         "fixture": TARGET,
         "campaign_seeds": {
             "service": {"head_sha": service},
@@ -2708,6 +2709,7 @@ def test_live_campaign_records_an_unreadable_seed_run_as_its_rows(tmp_path, monk
 def campaign_config():
     return {
         "mode": "live",
+        "sandbox_npm_egress": True,
         "fixture": TARGET.copy(),
         "campaign_seeds": {
             "service": {"head_sha": "e" * 40},
@@ -4341,6 +4343,7 @@ def test_live_cli_records_an_invalid_route_after_a_consumed_slot(tmp_path, monke
         config,
         {
             "mode": "live",
+            "sandbox_npm_egress": True,
             "fixture": TARGET,
             "campaign_seeds": {
                 "service": {"head_sha": service_head},

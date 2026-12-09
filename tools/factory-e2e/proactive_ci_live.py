@@ -21,7 +21,7 @@ from urllib.parse import quote
 import factory_e2e as fe
 from proactive_ci_admission import GENUINE_TRIGGER, SUBSTITUTED_TRIGGER
 from proactive_ci_budget import BudgetRefusal, RelayRoute, reserve_session
-from proactive_ci_egress import npm_egress_cidrs
+from proactive_ci_egress import npm_egress_cidrs, require_npm_egress
 from proactive_ci_observation import (
     SLACK_ANSWER_PENDING,
     SLACK_ANSWER_SUBSTITUTION,
@@ -703,6 +703,7 @@ def _run_repair_turn(candidate: Candidate, item_id: str) -> dict[str, Any]:
 def live_repair(
     config: dict[str, Any], target: FixtureTarget, sha: str, evidence: Path
 ) -> dict[str, Any]:
+    require_npm_egress(config)
     rehearsal = Rehearsal.from_config(config, sha)
     source = relay_source()
 
@@ -1471,6 +1472,7 @@ def clean_fixture(config: dict[str, Any], sha: str, evidence: Path) -> dict[str,
 
 
 def _scheduled_session(config: dict[str, Any], target: FixtureTarget, sha: str) -> SessionRelay:
+    require_npm_egress(config)
     spec = config["scheduled_repair"]
     slot, limit = spec["slot"], spec["token_limit"]
     try:

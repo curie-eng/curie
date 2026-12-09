@@ -46,3 +46,10 @@ def npm_egress_cidrs(config: dict[str, Any], resolver: Resolver = socket.getaddr
     if not addresses:
         raise Unverified("sandbox_npm_egress_unresolved")
     return [f"{address}/32" for address in sorted(addresses)]
+
+
+def require_npm_egress(config: dict[str, Any]) -> None:
+    """A live session spends a model slot, so it needs a sandbox that can install."""
+
+    if config.get(CONFIG_KEY) is not True:
+        raise Unverified("live_session_requires_sandbox_npm_egress")

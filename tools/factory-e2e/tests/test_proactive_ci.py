@@ -987,6 +987,7 @@ def test_live_rehearsal_refuses_invalid_start_config(
     status, observed = run_phase(
         tmp_path, candidate, "verify", case="relay-rehearsal", overrides={
             "mode": "live",
+            "sandbox_npm_egress": True,
             "install": {"namespace": "test-acme-fixture"},
             "repair": {
                 "slot": 1, "issue_number": 9, "token_limit": 10,

@@ -256,8 +256,9 @@ def green_command(spec: Spec) -> str:
 def status_command(spec: Spec) -> str:
     expected = " ".join(_paths(spec)) + " "
     listing = "$(git status --short --untracked-files=all | awk '{print $2}' | sort | tr '\\n' ' ')"
-    return "cd /workspace && git add -A && git status --short --untracked-files=all; " + _verdict(
-        f'[ "{listing}" = "{expected}" ]', "git-status"
+    return (
+        "cd /workspace && git add -A && git status --short --untracked-files=all | tail -12; "
+        + _verdict(f'[ "{listing}" = "{expected}" ]', "git-status")
     )
 
 

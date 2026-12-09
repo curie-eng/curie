@@ -275,3 +275,63 @@ def test_a_failed_turn_reports_the_cause_the_product_recorded():
     with pytest.raises(Unverified) as bare:
         _wait({"status": "failed"})
     assert str(bare.value) == "scheduled_turn_failed"
+
+
+def _failed():
+    return {
+        "type": "tool_result",
+        "tool_use_id": "t",
+        "content": "added 1 package\nSANDBOX_STEP_FAILED npm-test-green",
+    }
+
+
+def _reprompt(*blocks, first="first"):
+    # The worker re-prompts an unpublished turn once, in the same conversation.
+    request = json.loads(_request(*blocks))
+    request["messages"][0]["content"] = first
+    request["messages"][1:1] = [
+        {"role": "assistant", "content": []},
+        {"role": "user", "content": "You have not published. Publish or say why."},
+    ]
+    return json.dumps(request).encode()
+
+
+def test_a_stopped_lane_stays_stopped_for_the_workers_reprompt():
+    server, stopped = _gate()
+    first = server._match("POST", "/v1/messages", _request(_failed()))
+    assert first["message"]["model"] == "scripted-gate"
+    clean = {"type": "tool_result", "tool_use_id": "u", "content": "SANDBOX_STEP_OK git-status"}
+    reply = server._match("POST", "/v1/messages", _reprompt(clean))
+    assert reply["message"]["model"] == "scripted-gate"
+    assert reply["message"]["stop_reason"] == "end_turn"
+    assert server.served == []
+    assert len(stopped) == 2
+
+
+def test_a_stop_in_one_lane_leaves_another_lane_served():
+    server, _ = _gate()
+    server._match("POST", "/v1/messages", _request(_failed()))
+    other = _reprompt(
+        {"type": "tool_result", "tool_use_id": "u", "content": "SANDBOX_STEP_OK npm-ci"},
+        first="a different conversation",
+    )
+    reply = server._match("POST", "/v1/messages", other)
+    assert reply["message"]["content"][0]["text"] == "scripted"
+
+
+def test_a_live_session_is_refused_before_a_slot_is_reserved_without_the_key(monkeypatch):
+    import proactive_ci_live
+
+    def reserve(*_args, **_kwargs):
+        raise AssertionError("a slot was reserved")
+
+    monkeypatch.setattr(proactive_ci_live, "reserve_session", reserve)
+    config = {"scheduled_repair": {"slot": 3, "token_limit": 8192}}
+    with pytest.raises(Unverified, match="live_session_requires_sandbox_npm_egress"):
+        proactive_ci_live._scheduled_session(config, None, "sha")
+    with pytest.raises(Unverified, match="live_session_requires_sandbox_npm_egress"):
+        proactive_ci_live.live_repair(config, None, "sha", Path("."))
+    with pytest.raises(Unverified, match="live_session_requires_sandbox_npm_egress"):
+        proactive_ci_live.live_repair(
+            {**config, "sandbox_npm_egress": "true"}, None, "sha", Path(".")
+        )
