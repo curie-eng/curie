@@ -137,9 +137,9 @@ def test_jira_adf_round_trip_keeps_a_successful_run_lead_scannable() -> None:
             ],
         }
     )
-    pr_url = "https://github.com/acme-corp/acme-bot/pull/77"
+    pr_url = "https://github.com/curie-eng/curie/pull/77"
     summary = successful_summary(
-        delivered=f"a new pull request — [acme-corp/acme-bot#77]({pr_url})",
+        delivered=f"a new pull request — [curie-eng/curie#77]({pr_url})",
         publication="recorded as succeeded by the platform",
         checks="not recorded by the platform",
         handoff=handoff,
@@ -148,7 +148,7 @@ def test_jira_adf_round_trip_keeps_a_successful_run_lead_scannable() -> None:
 
     readback = to_markdown(from_markdown(summary))
 
-    assert f"a new pull request — [acme-corp/acme-bot#77]({pr_url})" in readback
+    assert f"a new pull request — [curie-eng/curie#77]({pr_url})" in readback
     assert "- **Publication:** recorded as succeeded by the platform" in readback
     assert "- **Next owner:** human (agent reported)" in readback
     assert "- **Next action:** Review the pull request (agent reported)" in readback
