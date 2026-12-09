@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 import secrets
 import select
@@ -15,8 +16,12 @@ from pathlib import Path
 from typing import Any
 
 import proactive_ci_budget
+import proactive_ci_capture
 from proactive_ci_budget import BudgetRefusal, RelayRoute, Reservation
 from proactive_ci_observation import Unverified, read_object, write_observation
+
+# The session's tool-call and result log, written next to its launch record.
+CAPTURE_FILE = "capture.jsonl"
 
 _PROBE = """
 import json
@@ -120,6 +125,35 @@ def relay_source() -> str:
     return source
 
 
+def capture_source() -> str | None:
+    """The recorder's source, shipped to the relay pod; None records a capture_error."""
+    try:
+        source = Path(proactive_ci_capture.__file__ or "").read_text(encoding="utf-8")
+        compile(source, "proactive_ci_capture", "exec")
+    except (OSError, SyntaxError, ValueError):
+        return None
+    return source
+
+
+def store_capture(
+    path: Path, lines: Any, slot: int | None, secrets_in_use: Sequence[str] = ()
+) -> None:
+    """Write the session's capture file. Recording never fails the session: any
+    problem leaves a capture_error line, or nothing when even that cannot be written."""
+    secret_list = proactive_ci_capture.secret_values(os.environ, secrets_in_use)
+    if not isinstance(lines, list) or not all(isinstance(line, dict) for line in lines):
+        lines = [{"slot": slot, "capture_error": "capture_unavailable"}]
+    try:
+        proactive_ci_capture.write_capture(path, lines, secret_list)
+    except Exception:  # noqa: BLE001
+        try:
+            proactive_ci_capture.write_capture(
+                path, [{"slot": slot, "capture_error": "capture_write_failed"}], secret_list
+            )
+        except Exception:  # noqa: BLE001
+            return
+
+
 def probe_model(route: RelayRoute, python: Sequence[str] = (sys.executable,)) -> None:
     result = subprocess.run(
         [*python, "-I", "-c", _PROBE],
@@ -148,6 +182,7 @@ def running_relay(
         raise Unverified("relay_reservation_mismatch")
     directory = reservation.record_launch(evidence)
     terminal: dict[str, Any] = {}
+    shipped = capture_source()
     with subprocess.Popen(
         command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL
     ) as process:
@@ -158,6 +193,8 @@ def running_relay(
                 "token_limit": reservation.token_limit,
                 "host": host,
                 "port": port,
+                "slot": reservation.slot,
+                **({"capture_source": shipped} if shipped else {}),
             }
             process.stdin.write(json.dumps(payload).encode() + b"\n")
             process.stdin.flush()
@@ -183,6 +220,18 @@ def running_relay(
                     process.kill()
                 process.communicate()
             finally:
+                lines = terminal.pop("capture", None)
+                if shipped is None:
+                    lines = [
+                        {"slot": reservation.slot, "capture_error": "capture_source_unavailable"}
+                    ]
+                route = rehearsal.route
+                store_capture(
+                    directory / CAPTURE_FILE,
+                    lines,
+                    reservation.slot,
+                    [route.access_token, *route.upstream_headers.values()],
+                )
                 write_observation(
                     directory / "termination.json",
                     terminal or {"status": "usage_unverified"},
@@ -245,13 +294,26 @@ def lane_of(request):
     return None
 
 
-def install_gate(server):
+def install_gate(server, capture=None):
     match = server._match
     stopped = []
     seen = []
     # A lane the gate stopped stays stopped: the worker re-prompts an unpublished
     # turn once, and the transcript's later exchanges must not answer it.
     stopped_lanes = set()
+
+    def record(request, reply):
+        # Recording is best effort: it never changes the reply or fails the session.
+        try:
+            turn = capture.begin(request)
+            message = reply.get("message") if isinstance(reply, dict) else None
+            if isinstance(message, dict):
+                turn.message(message)
+            else:
+                turn.fail("unexpected_request")
+            turn.done()
+        except Exception:
+            pass
 
     def gated(method, path, body):
         try:
@@ -265,7 +327,7 @@ def install_gate(server):
         ):
             stopped_lanes.add(lane)
             stopped.append(1)
-            return {
+            reply = {
                 "message": {
                     "id": "msg_gate_stop",
                     "type": "message",
@@ -277,7 +339,11 @@ def install_gate(server):
                     "usage": {"input_tokens": 1, "output_tokens": 1},
                 }
             }
-        return match(method, path, body)
+        else:
+            reply = match(method, path, body)
+        if capture is not None and method == "POST" and path == "/v1/messages":
+            record(request, reply)
+        return reply
 
     server._match = gated
     return stopped, seen
@@ -286,12 +352,21 @@ def install_gate(server):
 _SCRIPTED = (
     """
 import json
+import os
 import sys
 import tempfile
 from pathlib import Path
 payload = json.loads(sys.stdin.readline())
 env = {"__name__": "proactive_scripted_model"}
 exec(compile(payload["source"], "<scripted model>", "exec"), env)
+capture = None
+if payload.get("capture_source"):
+    try:
+        names = {}
+        exec(compile(payload["capture_source"], "<capture>", "exec"), names)
+        capture = names["TurnCapture"](None, names["secret_values"](os.environ))
+    except Exception:
+        capture = None
 """
     + GATE_SOURCE
     + """
@@ -299,7 +374,7 @@ with tempfile.TemporaryDirectory() as scratch:
     path = Path(scratch) / "transcript.json"
     path.write_text(json.dumps(payload["transcript"]))
     server = env["ModelScript"](path, host="0.0.0.0", port=payload["port"])
-    stopped, seen = install_gate(server)
+    stopped, seen = install_gate(server, capture)
     server.start()
     try:
         print(json.dumps({"port": server.port}), flush=True)
@@ -308,6 +383,12 @@ with tempfile.TemporaryDirectory() as scratch:
     finally:
         server.close()
     report = {"served": len(server._used), "stopped": len(stopped), "tool_results": seen[-12:]}
+    if payload.get("capture_source"):
+        report["capture"] = (
+            capture.lines()
+            if capture is not None
+            else [{"slot": None, "capture_error": "capture_unavailable"}]
+        )
     print(json.dumps(report), flush=True)
 """
 )
@@ -315,10 +396,19 @@ with tempfile.TemporaryDirectory() as scratch:
 
 @contextmanager
 def running_scripted_model(
-    command: list[str], source: str, transcript: dict[str, Any], port: int
+    command: list[str],
+    source: str,
+    transcript: dict[str, Any],
+    port: int,
+    capture: Path | None = None,
 ) -> Iterator[dict[str, Any]]:
-    """Run the harness's replay server with no provider route in the relay pod."""
+    """Run the harness's replay server with no provider route in the relay pod.
+
+    `capture` names the session's private capture file; the replay server records
+    the same tool calls and results a live relay does, so a zero-slot run proves it.
+    """
     terminal: dict[str, Any] = {}
+    shipped = capture_source() if capture is not None else None
     with subprocess.Popen(
         [*command, "-c", _SCRIPTED],
         stdin=subprocess.PIPE,
@@ -327,7 +417,12 @@ def running_scripted_model(
     ) as process:
         assert process.stdin is not None and process.stdout is not None
         try:
-            payload = {"source": source, "transcript": transcript, "port": port}
+            payload = {
+                "source": source,
+                "transcript": transcript,
+                "port": port,
+                **({"capture_source": shipped} if shipped else {}),
+            }
             process.stdin.write(json.dumps(payload).encode() + b"\n")
             process.stdin.flush()
             if not select.select([process.stdout], [], [], 30)[0]:
@@ -345,3 +440,9 @@ def running_scripted_model(
                 if process.poll() is None:
                     process.kill()
                 process.communicate()
+            finally:
+                if capture is not None:
+                    lines = terminal.pop("capture", None)
+                    if shipped is None:
+                        lines = [{"slot": None, "capture_error": "capture_source_unavailable"}]
+                    store_capture(capture, lines, None)

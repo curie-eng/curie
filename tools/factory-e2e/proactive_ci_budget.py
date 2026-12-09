@@ -337,9 +337,32 @@ class RelayRoute:
             raise BudgetRefusal("invalid_model_route")
 
 
+class _NoTurn:
+    """What a relay records into when no capture is attached."""
+
+    def stream_line(self, line: bytes) -> None:
+        return None
+
+    def message(self, message: dict[str, Any]) -> None:
+        return None
+
+    def fail(self, code: str) -> None:
+        return None
+
+    def done(self) -> None:
+        return None
+
+
+class _NoCapture:
+    def begin(self, payload: dict[str, Any]) -> _NoTurn:
+        return _NoTurn()
+
+
 def relay_server(
-    bind: tuple[str, int], route: RelayRoute, budget: SessionBudget
+    bind: tuple[str, int], route: RelayRoute, budget: SessionBudget, capture: Any = None
 ) -> ThreadingHTTPServer:
+    """Serve the relay; `capture` (a proactive_ci_capture.TurnCapture) records each turn."""
+    capture = capture if capture is not None else _NoCapture()
     opener = build_opener(ProxyHandler({}), _NoRedirect())
 
     class Handler(BaseHTTPRequestHandler):
@@ -419,6 +442,7 @@ def relay_server(
             output = None
             tool_uses = 0
             started = False
+            turn = capture.begin(payload)
             try:
                 with opener.open(request, timeout=60) as upstream:
                     if upstream.headers.get_content_type() == "text/event-stream":
@@ -429,6 +453,7 @@ def relay_server(
                         usage = StreamUsage()
                         for line in upstream:
                             usage.observe(line)
+                            turn.stream_line(line)
                             self.wfile.write(line)
                             self.wfile.flush()
                         output = usage.definitive()
@@ -443,6 +468,7 @@ def relay_server(
                             self.reject(502, "model_response_too_large")
                             return
                         message = json.loads(raw)
+                        turn.message(message)
                         output = _definitive_usage(message)
                         started = True
                         self.send_response(upstream.status)
@@ -451,11 +477,14 @@ def relay_server(
                         self.end_headers()
                         self.wfile.write(raw)
             except HTTPError:
+                turn.fail("upstream_request_refused")
                 self.reject(502, "upstream_request_refused")
             except (OSError, ValueError):
+                turn.fail("upstream_response_unverified")
                 if not started:
                     self.reject(502, "upstream_response_unverified")
             finally:
+                turn.done()
                 budget.settle(call, output, tool_uses=tool_uses)
 
     class RelayServer(ThreadingHTTPServer):
@@ -466,11 +495,28 @@ def relay_server(
     return RelayServer(bind, Handler)
 
 
+def _session_capture(config: dict[str, Any], route: RelayRoute) -> Any:
+    """Build the recorder from source the harness ships; failing to build it fails nothing."""
+    source = config.get("capture_source")
+    if not source:
+        return None
+    try:
+        names: dict[str, Any] = {}
+        exec(compile(source, "<capture>", "exec"), names)
+        secrets = names["secret_values"](
+            os.environ, [route.access_token, *route.upstream_headers.values()]
+        )
+        return names["TurnCapture"](config.get("slot"), secrets, names["TRANSPORT_LIMIT"])
+    except Exception:  # noqa: BLE001
+        return None
+
+
 def serve_session() -> None:
     config = json.loads(sys.stdin.readline())
     route = RelayRoute(**config["route"])
     budget = SessionBudget(config["token_limit"])
-    with relay_server((config["host"], config["port"]), route, budget) as server:
+    capture = _session_capture(config, route)
+    with relay_server((config["host"], config["port"]), route, budget, capture) as server:
         thread = Thread(target=server.serve_forever)
         thread.start()
         try:
@@ -480,6 +526,12 @@ def serve_session() -> None:
             report = budget.finish()
             server.shutdown()
             thread.join()
+        if config.get("capture_source"):
+            report["capture"] = (
+                capture.lines()
+                if capture is not None
+                else [{"slot": config.get("slot"), "capture_error": "capture_unavailable"}]
+            )
         print(json.dumps(report), flush=True)
 
 
