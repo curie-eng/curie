@@ -82,14 +82,21 @@ def _gate():
 
 def _request(*blocks):
     return json.dumps(
-        {"messages": [{"role": "user", "content": "first"}, {"role": "assistant", "content": []},
-                      {"role": "user", "content": list(blocks)}]}
+        {
+            "messages": [
+                {"role": "user", "content": "first"},
+                {"role": "assistant", "content": []},
+                {"role": "user", "content": list(blocks)},
+            ]
+        }
     ).encode()
 
 
 def test_gate_stops_the_session_when_a_tool_failed():
     server, stopped = _gate()
-    body = _request({"type": "tool_result", "tool_use_id": "t", "is_error": True, "content": "Exit code 1"})
+    body = _request(
+        {"type": "tool_result", "tool_use_id": "t", "is_error": True, "content": "Exit code 1"}
+    )
     reply = server._match("POST", "/v1/messages", body)
     assert reply["message"]["stop_reason"] == "end_turn"
     assert "tool_use" not in {block["type"] for block in reply["message"]["content"]}
@@ -100,7 +107,9 @@ def test_gate_stops_the_session_when_a_tool_failed():
 def test_gate_passes_a_session_whose_tools_succeeded():
     server, stopped = _gate()
     body = _request({"type": "tool_result", "tool_use_id": "t", "content": "ok"})
-    assert server._match("POST", "/v1/messages", body)["message"]["content"][0]["text"] == "scripted"
+    assert (
+        server._match("POST", "/v1/messages", body)["message"]["content"][0]["text"] == "scripted"
+    )
     assert server._match("POST", "/v1/messages", b"not json")
     assert len(server.served) == 2
     assert stopped == []
@@ -120,7 +129,12 @@ def test_transcripts_run_the_real_commands_in_order_and_publish_only_after_them(
         commands = [c["input"]["command"] for c in calls if c["name"] == "Bash"]
         order = [
             next(i for i, c in enumerate(commands) if marker in c)
-            for marker in ("npm ci", "npm test 2>&1); rc=$?", "git diff --cached", "git status --short --untracked")
+            for marker in (
+                "npm ci",
+                "npm test 2>&1); rc=$?",
+                "git diff --cached",
+                "git status --short --untracked",
+            )
         ]
         assert order == sorted(order), name
         assert sum("npm test" in c for c in commands) == 2, name
@@ -144,7 +158,9 @@ def _tree(tmp_path, *, ignore: bool) -> Path:
     for command in (["init", "-q", "-b", "main"], ["add", "-A"], ["commit", "-qm", "base"]):
         subprocess.run(
             ["git", "-c", "user.name=a", "-c", "user.email=a@b.c", *command],
-            cwd=root, check=True, capture_output=True,
+            cwd=root,
+            check=True,
+            capture_output=True,
         )
     (root / "src/conversion.js").write_text("export const a = 2;\n")
     (root / "node_modules/.bin").mkdir(parents=True)

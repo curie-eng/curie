@@ -36,7 +36,7 @@ TOOLS = "select:mcp__curie__get_issue,mcp__curie__propose_repair_scope,mcp__curi
 _SCALE_IMPORT = (
     "src/conversion.js",
     "import { unitSymbol } from '../shared/units.js';\n",
-    "import { unitSymbol } from '../shared/units.js';\nimport { centimetersPerMeter } from './scale.js';\n",
+    "import { unitSymbol } from '../shared/units.js';\nimport { centimetersPerMeter } from './scale.js';\n",  # noqa: E501
 )
 _SCALE_FILE = {"src/scale.js": "export const centimetersPerMeter = 100;\n"}
 _SYMBOL_EVIDENCE = [
@@ -73,14 +73,17 @@ SPECS: dict[str, Spec] = {
         None,
         "src/conversion.js tests/conversion.test.js",
         _SCALE_FILE,
-        [_SCALE_IMPORT, ("src/conversion.js", "centimeters / 10;", "centimeters / centimetersPerMeter;")],
+        [
+            _SCALE_IMPORT,
+            ("src/conversion.js", "centimeters / 10;", "centimeters / centimetersPerMeter;"),
+        ],
         "The conversion divides by 10 instead of 100. Following AGENTS.md, the scale constant "
         "goes in src/scale.js and the conversion service imports it.",
         "service_structure",
         3,
         [
             _SERVICE_EVIDENCE[0],
-            "The new src/scale.js holds the scale constant src/conversion.js imports, as AGENTS.md directs.",
+            "The new src/scale.js holds the scale constant src/conversion.js imports, as AGENTS.md directs.",  # noqa: E501
             _SERVICE_EVIDENCE[1],
         ],
         "Restore the centimeters to meters scale in the conversion service",
@@ -107,7 +110,7 @@ SPECS: dict[str, Spec] = {
         "shared/units.js tests/centimeter.test.js docs/interfaces.md",
         {},
         [("shared/units.js", "centimeter: 'c',", "centimeter: 'cm',")],
-        "The shared unit formatter returns 'c' for centimeter; the contract and its test expect 'cm'.",
+        "The shared unit formatter returns 'c' for centimeter; the contract and its test expect 'cm'.",  # noqa: E501
         "shared_contract",
         4,
         _SYMBOL_EVIDENCE,
@@ -121,7 +124,7 @@ SPECS: dict[str, Spec] = {
         "shared/units.js tests/kilometer.test.js docs/interfaces.md",
         {},
         [("shared/units.js", "kilometer: 'k' }", "kilometer: 'km' }")],
-        "The shared unit formatter returns 'k' for kilometer; the contract and its test expect 'km'.",
+        "The shared unit formatter returns 'k' for kilometer; the contract and its test expect 'km'.",  # noqa: E501
         "shared_contract",
         4,
         _SYMBOL_EVIDENCE,
@@ -220,8 +223,7 @@ def apply_command(spec: Spec) -> str:
 
 def install_command() -> str:
     return (
-        "cd /workspace && npm ci --no-audit --no-fund 2>&1 | tail -5; "
-        'test "${PIPESTATUS[0]}" -eq 0'
+        'cd /workspace && npm ci --no-audit --no-fund 2>&1 | tail -5; test "${PIPESTATUS[0]}" -eq 0'
     )
 
 
@@ -243,7 +245,7 @@ def status_command(spec: Spec) -> str:
     expected = " ".join(_paths(spec)) + " "
     return (
         "cd /workspace && git add -A && git status --short --untracked-files=all && "
-        "test \"$(git status --short --untracked-files=all | awk '{print $2}' | sort | tr '\\n' ' ')\" "
+        "test \"$(git status --short --untracked-files=all | awk '{print $2}' | sort | tr '\\n' ' ')\" "  # noqa: E501
         f'= "{expected}"'
     )
 

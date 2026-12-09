@@ -206,7 +206,9 @@ def tool_failed(request):
     if not isinstance(content, list):
         return False
     return any(
-        isinstance(block, dict) and block.get("type") == "tool_result" and block.get("is_error") is True
+        isinstance(block, dict)
+        and block.get("type") == "tool_result"
+        and block.get("is_error") is True
         for block in content
     )
 
@@ -240,7 +242,8 @@ def install_gate(server):
     return stopped
 """
 
-_SCRIPTED = """
+_SCRIPTED = (
+    """
 import json
 import sys
 import tempfile
@@ -248,7 +251,9 @@ from pathlib import Path
 payload = json.loads(sys.stdin.readline())
 env = {"__name__": "proactive_scripted_model"}
 exec(compile(payload["source"], "<scripted model>", "exec"), env)
-""" + GATE_SOURCE + """
+"""
+    + GATE_SOURCE
+    + """
 with tempfile.TemporaryDirectory() as scratch:
     path = Path(scratch) / "transcript.json"
     path.write_text(json.dumps(payload["transcript"]))
@@ -263,6 +268,7 @@ with tempfile.TemporaryDirectory() as scratch:
         server.close()
     print(json.dumps({"served": len(server._used), "stopped": len(stopped)}), flush=True)
 """
+)
 
 
 @contextmanager
