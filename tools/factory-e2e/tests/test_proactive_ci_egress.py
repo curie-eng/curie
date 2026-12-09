@@ -77,7 +77,7 @@ def _gate():
     env = {"json": json}
     exec(GATE_SOURCE, env)
     server = _Server()
-    stopped, seen = env["install_gate"](server)
+    stopped, seen, _ = env["install_gate"](server)
     server.seen = seen
     return server, stopped
 

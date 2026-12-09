@@ -231,6 +231,7 @@ def install_gate(server):
     match = server._match
     stopped = []
     seen = []
+    shapes = []
 
     def gated(method, path, body):
         try:
@@ -238,6 +239,8 @@ def install_gate(server):
         except ValueError:
             request = None
         seen.extend(result_facts(request))
+        _m = request.get("messages") if isinstance(request, dict) else None
+        shapes.append(json.dumps(_m[-1])[:240] if isinstance(_m, list) and _m else str(type(_m)))
         if method == "POST" and path == "/v1/messages" and tool_failed(request):
             stopped.append(1)
             return {
@@ -255,7 +258,7 @@ def install_gate(server):
         return match(method, path, body)
 
     server._match = gated
-    return stopped, seen
+    return stopped, seen, shapes
 """
 
 _SCRIPTED = (
@@ -274,7 +277,7 @@ with tempfile.TemporaryDirectory() as scratch:
     path = Path(scratch) / "transcript.json"
     path.write_text(json.dumps(payload["transcript"]))
     server = env["ModelScript"](path, host="0.0.0.0", port=payload["port"])
-    stopped, seen = install_gate(server)
+    stopped, seen, shapes = install_gate(server)
     server.start()
     try:
         print(json.dumps({"port": server.port}), flush=True)
@@ -282,7 +285,7 @@ with tempfile.TemporaryDirectory() as scratch:
             raise RuntimeError("model relay input closed")
     finally:
         server.close()
-    report = {"served": len(server._used), "stopped": len(stopped), "tool_results": seen[-12:]}
+    report = {"served": len(server._used), "stopped": len(stopped), "tool_results": seen[-12:], "shapes": shapes[-12:]}
     print(json.dumps(report), flush=True)
 """
 )
