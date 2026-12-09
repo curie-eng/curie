@@ -44,38 +44,74 @@ _SHAPES = (
     re.compile(r"\bxapp-[A-Za-z0-9-]{8,}"),
     re.compile(r"\bsk-ant-[A-Za-z0-9_-]{8,}"),
 )
-# A quote, possibly backslash-escaped (JSON text printed inside a JSON string).
-_QUOTE = r"""\\?["']"""
-# A value: quoted up to the matching quote, or bare up to whitespace, a quote, a
-# separator or a closing brace.
-_VALUE = r"""(?:(?P<q>\\?["'])(?:(?!(?P=q))[^\r\n])*(?P=q)|[^\s"',;}\\]+)"""
+# ---- Redaction by name, not by value shape.
+#
+# A value is secret when the NAME it is bound to says so (token, key, secret,
+# password, authorization, cookie, credential), whatever the value looks like.
+# Text is scanned for `name <sep> value` bindings; structured tool inputs are
+# redacted by key. Every text pattern is line-bound: separators use `[ \t]*`, never
+# `\s*`, so an empty value redacts and consumes nothing, and a match cannot swallow
+# the next line's name. Quoted values may span lines, bounded.
+_NAME_WORDS = frozenset(
+    ("token", "key", "secret", "password", "passwd", "passphrase", "authorization")
+    + ("cookie", "credential", "credentials", "apikey", "tokens", "secrets", "passwords")
+    + ("cookies", "passphrases")
+)
+_NAME_SUFFIXES = ("token", "secret", "password", "passwd", "apikey", "accesskey")
+# Substrings that mark a dict key as secret (structured inputs are matched loosely).
+_KEY_PARTS = ("token", "key", "secret", "passw", "authorization", "cookie", "credential")
+_CAMEL = re.compile(r"(?<=[a-z0-9])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])")
+_NON_ALNUM = re.compile(r"[^a-z0-9]+")
+_BINDING = re.compile(
+    r"(?<![\w.\-])-{0,2}(?P<name>[A-Za-z_][\w.\-]{0,127})"
+    r"(?P<sep>\\?[\"']?[ \t]*[:=](?!=)[ \t]*)"
+)
+_QUOTED = (
+    re.compile(r"\$'(?:[^'\\]|\\.){0,4096}+'", re.S),
+    re.compile(r'"(?:[^"\\]|\\.){0,4096}+"', re.S),
+    re.compile(r"'[^']{0,4096}+'", re.S),
+    re.compile(r'\\"(?:(?!\\").){0,4096}+\\"', re.S),
+    re.compile(r"\\'(?:(?!\\').){0,4096}+\\'", re.S),
+)
+_SCHEME = re.compile(r"(?i)(?:bearer|basic|token)[ \t]+")
+_LINE_REST = re.compile(r"[^\r\n]*")
+_BARE = re.compile(r"[^\s\"',;}\\]+")
+_COOKIE_BARE = re.compile(r"[^\r\n\"']+")
 _BEARER = re.compile(
-    r"(?i)\b(bearer)\s+(?:(?P<q>\\?[\"'])(?:(?!(?P=q))[^\r\n])*(?P=q)|[A-Za-z0-9._~+/=-]{8,})"
+    r"(?i)\b(bearer)[ \t]+(?:(?P<q>\\?[\"'])(?:(?!(?P=q))[^\r\n])*(?P=q)|[^\s\"',;]{8,})"
 )
-_AUTH_HEADER = re.compile(
-    r"(?i)(?P<pre>" + _QUOTE + r"?\b(?:authorization|proxy-authorization|x-api-key|api-key|apikey"
-    r"|x-auth-token)" + _QUOTE + r"?\s*[:=]\s*)(?:(?:bearer|basic|token)\s+)?" + _VALUE
+_BLOCK_HEADER = re.compile(
+    r"^(?P<indent>[ \t]*)(?:-[ \t]+)?[\"']?(?P<name>[A-Za-z_][\w.\-]{0,127})[\"']?[ \t]*:"
+    r"(?P<rest>[ \t]*(?:[|>][+-]?[0-9]?)?)[ \t]*$"
 )
-# NAME=VALUE, NAME: VALUE and "NAME": "VALUE" for names ending in token, key or secret
-# (ENV_STYLE, dotted, dashed, or camelCase), with an optional leading `export`.
-_ASSIGNMENTS = (
-    re.compile(
-        r"(?i)(?P<pre>(?<![A-Za-z0-9])(?:[A-Za-z0-9]{1,40}[_.-]){0,8}(?:token|key|secret)"
-        + _QUOTE
-        + r"?\s*[:=]\s*)"
-        + _VALUE
-    ),
-    re.compile(
-        r"(?P<pre>(?<![A-Za-z0-9])[A-Za-z0-9_.-]{0,64}[a-z0-9](?:Token|Key|Secret)"
-        + _QUOTE
-        + r"?\s*[:=]\s*)"
-        + _VALUE
-    ),
+_BLOCK_LINE = re.compile(
+    r"^(?P<lead>[ \t]*(?:-[ \t]+)*"
+    r"(?:[\"']?[A-Za-z_][\w.\-]{0,127}[\"']?[ \t]*:(?=[ \t]+\S))?[ \t]*)"
+    r"(?P<value>\S.*?)[ \t]*$"
 )
-_SECRET_NAME = re.compile(
-    r"(?i:(?:[A-Za-z0-9]{1,40}[_.-]){0,8}(?:token|key|secret))"
-    r"|[A-Za-z0-9_.-]{0,64}[a-z0-9](?:Token|Key|Secret)"
+_MAPPING_KEY_ONLY = re.compile(
+    r"^[ \t]*(?:-[ \t]+)?[\"']?[A-Za-z_][\w.\-]{0,127}[\"']?[ \t]*:[ \t]*$"
 )
+_JSON_SCALAR = re.compile(
+    r'(?P<key>"(?:[^"\\]|\\.)*"(?=[ \t\r\n]*:))|(?P<str>"(?:[^"\\]|\\.)*")'
+    r"|(?P<num>-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)"
+)
+BLOCK_LIMIT = 65536
+BLOCK_BUDGET = 8 << 20
+
+
+def names_a_secret(name):
+    """True when a binding name (ENV_STYLE, dotted, dashed, camelCase) names a secret."""
+    for part in _NON_ALNUM.split(_CAMEL.sub("_", name).lower()):
+        if part in _NAME_WORDS or (part and part.endswith(_NAME_SUFFIXES)):
+            return True
+    return False
+
+
+def key_names_a_secret(key):
+    """Looser test for a structured tool-input key: any secret word anywhere in it."""
+    lowered = str(key).lower()
+    return any(part in lowered for part in _KEY_PARTS)
 
 
 def secret_values(environ, extra=()):
@@ -94,13 +130,123 @@ def secret_values(environ, extra=()):
     return sorted((v for v in found if len(v) >= MIN_SECRET_LENGTH), key=len, reverse=True)
 
 
+def _json_block_end(text, start, budget):
+    """Index just past the balanced {...} or [...] opening at `start`, or None.
+
+    `budget` is a one-item list of characters this redaction may still scan, so a
+    hostile run of unclosed openers cannot make the scans quadratic.
+    """
+    depth, quote, escaped = 0, False, False
+    stop = min(len(text), start + BLOCK_LIMIT, start + budget[0])
+    budget[0] -= stop - start
+    for i in range(start, stop):
+        ch = text[i]
+        if quote:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                quote = False
+        elif ch == '"':
+            quote = True
+        elif ch in "{[":
+            depth += 1
+        elif ch in "}]":
+            depth -= 1
+            if depth == 0:
+                return i + 1
+    return None
+
+
+def _redact_json_block(block):
+    def hide(m):
+        return (
+            m.group(0) if m.group("key") else '"' + REDACTED + '"' if m.group("str") else REDACTED
+        )
+
+    return _JSON_SCALAR.sub(hide, block)
+
+
+def _value_end(text, at, name, budget):
+    """End of the value that starts at `at`, or `at` when the value is empty."""
+    if at >= len(text) or text[at] in "\r\n":
+        return at
+    if text[at] in "{[":
+        end = _json_block_end(text, at, budget)
+        if end is None:  # unbalanced: hide the rest of the line rather than guess
+            return at + len(_LINE_REST.match(text, at).group(0))
+        return -end  # negative: a block, redacted element-wise
+    for form in _QUOTED:
+        m = form.match(text, at)
+        if m:
+            return m.end()
+    scheme = _SCHEME.match(text, at)
+    start = scheme.end() if scheme else at
+    parts = {p for p in _NON_ALNUM.split(name.lower()) if p}
+    if parts & {"cookie"}:
+        m = _COOKIE_BARE.match(text, start)
+    else:
+        m = _BARE.match(text, start)
+    if m is None:
+        return at
+    return m.end()
+
+
+def _redact_bindings(text):
+    out, pos, search, budget = [], 0, 0, [BLOCK_BUDGET]
+    while True:
+        m = _BINDING.search(text, search)
+        if m is None:
+            break
+        if not names_a_secret(m.group("name")):
+            search = m.end()  # keep looking inside the value: a nested name may be secret
+            continue
+        end = _value_end(text, m.end(), m.group("name"), budget)
+        if end == m.end():
+            search = m.end()
+            continue
+        if end < 0:
+            end = -end
+            out.append(text[pos : m.end()])
+            out.append(_redact_json_block(text[m.end() : end]))
+        else:
+            out.append(text[pos : m.end()])
+            out.append(REDACTED)
+        pos = search = end
+    out.append(text[pos:])
+    return "".join(out)
+
+
+def _redact_yaml_blocks(text):
+    """Hide every scalar nested under a YAML key whose name is secret."""
+    lines = text.split("\n")
+    out, i = [], 0
+    while i < len(lines):
+        out.append(lines[i])
+        header = _BLOCK_HEADER.match(lines[i].rstrip("\r"))
+        i += 1
+        if header is None or not names_a_secret(header.group("name")):
+            continue
+        indent = len(header.group("indent").expandtabs())
+        while i < len(lines):
+            line = lines[i].rstrip("\r")
+            if line.strip() and len(line) - len(line.lstrip()) <= indent:
+                break
+            if line.strip() and not _MAPPING_KEY_ONLY.match(line):
+                m = _BLOCK_LINE.match(line)
+                lines[i] = m.group("lead") + REDACTED if m else lines[i]
+            out.append(lines[i])
+            i += 1
+    return "\n".join(out)
+
+
 def redact(text, secrets=()):
     for value in secrets:
         text = text.replace(value, REDACTED)
-    text = _AUTH_HEADER.sub(lambda m: m.group("pre") + REDACTED, text)
+    text = _redact_yaml_blocks(text)
+    text = _redact_bindings(text)
     text = _BEARER.sub(lambda m: m.group(1) + " " + REDACTED, text)
-    for assignment in _ASSIGNMENTS:
-        text = assignment.sub(lambda m: m.group("pre") + REDACTED, text)
     for shape in _SHAPES:
         text = shape.sub(REDACTED, text)
     return text
@@ -133,20 +279,24 @@ def clean_text(text, secrets=(), limit=RESULT_LIMIT):
     return truncate(redact(text, secrets), limit)
 
 
-def scrub(value, secrets=(), limit=RESULT_LIMIT):
+def scrub(value, secrets=(), limit=RESULT_LIMIT, secret=False):
+    """Redact (and cut) every string in `value`.
+
+    Under a key that names a secret, every nested string is hidden whole, whatever its
+    own key says. Numbers and other scalars are left alone: usage counters carry
+    `tokens` in their names.
+    """
     if isinstance(value, str):
-        return clean_text(value, secrets, limit)[0]
+        return REDACTED if secret and value else clean_text(value, secrets, limit)[0]
     if isinstance(value, dict):
         return {
-            clean_text(str(k), secrets, limit)[0]: (
-                REDACTED
-                if isinstance(v, str) and _SECRET_NAME.fullmatch(str(k))
-                else scrub(v, secrets, limit)
+            clean_text(str(k), secrets, limit)[0]: scrub(
+                v, secrets, limit, secret or key_names_a_secret(k)
             )
             for k, v in value.items()
         }
     if isinstance(value, (list, tuple)):
-        return [scrub(v, secrets, limit) for v in value]
+        return [scrub(v, secrets, limit, secret) for v in value]
     return value
 
 

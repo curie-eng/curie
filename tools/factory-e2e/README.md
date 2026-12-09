@@ -1978,11 +1978,16 @@ every text block, the stop reason, the request's token usage, and each tool call
 with its input, the result the runner sent back (`is_error` only when the runner
 set it) and the seconds from the response to that result. Results are cut to 8 KB,
 head and tail; the system prompt, text and inputs to 32 KB. Before anything is
-written, credential shapes (GitHub, Slack and Anthropic tokens, bearer and API-key
-headers, quoted or JSON forms included), any `NAME=VALUE`, `NAME: VALUE` or
-`"NAME": "VALUE"` whose name ends in token, key or secret, and the values of any
-environment variable named `*TOKEN`, `*KEY` or `*SECRET` of 6 characters or more,
-in the harness and in the relay, are replaced with `[REDACTED]`. The relay pod
+written, credential shapes (GitHub, Slack and Anthropic tokens), the value of any
+binding whose name says it is secret (token, key, secret, password, authorization,
+cookie or credential, in ENV_STYLE, dotted, dashed or camelCase; bare, quoted,
+`$'...'`, multi-line quoted, JSON or YAML; a secret-named YAML or JSON block hides
+every scalar nested in it), bearer tokens, and the values of any environment
+variable named `*TOKEN`, `*KEY` or `*SECRET` of 6 characters or more, in the harness
+and in the relay, are replaced with `[REDACTED]`. Matching is line-bound: an empty
+value hides nothing and never swallows the next line. Tool inputs are redacted by
+key name, recursively. Over-redaction is deliberate (`key: value` in prose goes
+too). The relay pod
 redacts but never cuts: only the harness holds every secret it must hide, so it
 redacts the whole text and then cuts. The file is mode 600, is never printed, and never reaches the
 public termination record. A recorder that fails to build or record never fails

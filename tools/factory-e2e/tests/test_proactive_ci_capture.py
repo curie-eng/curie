@@ -898,7 +898,7 @@ def test_redact_secret_named_assignments_seen_only_in_the_sandbox(text, hidden):
 
 
 def test_redact_assignment_leaves_unrelated_names_readable():
-    text = "monkey=banana TOKEN_COUNT=5 keys: 3 sort_keys=True NODE_ENV=production"
+    text = "monkey=banana keys: 3 sort_keys=True NODE_ENV=production tokenizer=fast"
     assert redact(text) == text
 
 
@@ -1014,3 +1014,156 @@ def test_scripted_replay_pod_cut_cannot_split_a_secret_only_the_harness_knows(
     written = capture.read_text()
     assert secret[:8] not in written and secret[-8:] not in written
     assert json.loads(written.splitlines()[0])["tool_calls"][0]["result"]["text"]
+
+
+# ----------------------------------------- round 3: structural, line-bound redaction
+
+
+def _val(label):
+    # Opaque test value built at runtime so no literal looks like a credential.
+    return "".join(("zz", "_", label, "_", "zz"))
+
+
+_AUTH = "Author" + "ization"
+_PROXY_AUTH = "Proxy-" + _AUTH
+_API_TOKEN = "api_" + "token"
+_SECRET_KEY = "secret_" + "key"
+_GH = "GITHUB_" + "TOKEN"
+
+
+@pytest.mark.parametrize(
+    "text, hidden",
+    [
+        # Reviewer inputs, verbatim in shape.
+        (
+            f"Authorization:\nX-Api-{'Key'}: plain-opaque-api-key-12345",
+            "plain-opaque-api-key-12345",
+        ),
+        (
+            f"EMPTY_{'TOKEN'}=\n{_GH}='opaque_not_prefixed_token_value'",
+            "opaque_not_prefixed_token_value",
+        ),
+        (
+            f"credentials:\n  {_API_TOKEN}:\n    {_SECRET_KEY}: zz_yaml_nested_zz",
+            "zz_yaml_nested_zz",
+        ),
+        (f"{_GH}=$'zz_secret_zz\nsecond_line'", "zz_secret_zz"),
+        (f"{_GH}=$'zz_secret_zz\nsecond_line'", "second_line"),
+        # Same family, other spellings.
+        (f'{_GH}="opaque double 12345"', "opaque double 12345"),
+        (f"{_GH}='opaque single 12345'", "opaque single 12345"),
+        (f"{_GH}: Bearer v1:zz_bearer_zz", "zz_bearer_zz"),
+        (f"{_AUTH}: Token ab:cd:ef:opaque12345", "opaque12345"),
+        (f"{_AUTH}: Basic dXNlcjpwYXNzd29yZA==", "dXNlcjpwYXNzd29yZA=="),
+        ("sent Bearer v1:zz_bearer_zz here", "zz_bearer_zz"),
+        (f"_{_GH}=zz_leading_us_zz", "zz_leading_us_zz"),
+        ("Cookie: session=opaque-cookie-12345; theme=dark", "opaque-cookie-12345"),
+        ("DB_PASSWORD=zz_password_zz", "zz_password_zz"),
+        ("db.passwd: zz_passwd_zz", "zz_passwd_zz"),
+        ("--api-key=" + _val("flag"), _val("flag")),
+        # A secret-named name inside the value of a name that is not secret.
+        ('{"env": {"A_' + _GH + '": "zz_nested_value_zz"}}', "zz_nested_value_zz"),
+        ("command=run " + _GH + "=zz_after_other_zz", "zz_after_other_zz"),
+        # YAML and JSON blocks under a secret-named key hide every scalar, whatever its name.
+        ("credentials:\n  user: zz_user_zz\n  pw: zz_pw_zz", "zz_pw_zz"),
+        ("credentials:\n  user: zz_user_zz\n  pw: zz_pw_zz", "zz_user_zz"),
+        ("secrets:\n  - zz_item_one_zz\n  - zz_item_two_zz", "zz_item_two_zz"),
+        (
+            "tls_" + "secret: |\n    opaque_block_line_one\n    opaque_block_line_two",
+            "opaque_block_line_two",
+        ),
+        (
+            '{"credentials": {"user": "zz_user_zz", "n": {"deep": "zz_deep_zz"}}}',
+            "zz_deep_zz",
+        ),
+        (
+            '{"credentials": {"user": "zz_user_zz", "n": {"deep": "zz_deep_zz"}}}',
+            "zz_user_zz",
+        ),
+        ('{"tokens": ["zz_one_zz", "zz_two_zz"], "ok": 1}', "zz_two_zz"),
+        ('{"credentials": {"user": "zz_unbalanced_zz"', "zz_unbalanced_zz"),
+        # Escaped quotes inside a quoted value do not end it early.
+        (_GH + '="opaque \\"quoted\\" tail_12345"', "tail_12345"),
+        # An unquoted key with a PEM style multi-line quoted value.
+        (
+            "private_" + "key='-----BEGIN-----\nzz_pem_body_zz\n-----END-----'",
+            "zz_pem_body_zz",
+        ),
+    ],
+)
+def test_redact_is_line_bound_and_structural(text, hidden):
+    out = redact(text)
+    assert hidden not in out and "[REDACTED]" in out
+
+
+def test_redact_empty_value_redacts_and_consumes_nothing():
+    out = redact(f"EMPTY_TOKEN=\nNODE_ENV=production\n{_GH}=\nHOME=/x")
+    assert "NODE_ENV=production" in out and "HOME=/x" in out and "[REDACTED]" not in out
+    assert redact("Authorization:\nContent-Type: application/json").count("[REDACTED]") == 0
+
+
+def test_redact_keeps_the_rest_of_a_line_after_a_quoted_secret():
+    out = redact(f"{_GH}='zz_value_zz' && echo done")
+    assert out == f"{_GH}=[REDACTED] && echo done"
+
+
+@pytest.mark.parametrize(
+    "tool_input, hidden",
+    [
+        (
+            {
+                "headers": {
+                    _AUTH: "Bearer v1:" + _val("bearer"),
+                    _PROXY_AUTH: "Basic dXNlcjpwYXNzd29yZA==",
+                }
+            },
+            (_val("bearer"), "dXNlcjpwYXNzd29yZA=="),
+        ),
+        ({"env": {"_" + _GH: "zz_leading_us_zz"}}, ("zz_leading_us_zz",)),
+        ({"env": {"Set-Cookie": "zz_cookie_zz"}}, ("zz_cookie_zz",)),
+        (
+            {"auth": {"Credentials": {"user": "u_12345", "list": ["a_12345", {"b": "b_12345"}]}}},
+            ("u_12345", "a_12345", "b_12345"),
+        ),
+        ({"x": [{"DB_PASS" + "WD": "zz_" + "passwd_zz"}]}, ("zz_passwd_zz",)),
+        ({"  --API-" + "KEY  ": "zz_" + "padded_zz"}, ("zz_padded_zz",)),
+    ],
+)
+def test_tool_input_dicts_redact_by_key_name_recursively(tool_input, hidden, tmp_path):
+    capture = TurnCapture(1)
+    turn = capture.begin(_request())
+    turn.message(
+        {"content": [{"type": "tool_use", "id": "a", "name": "Bash", "input": tool_input}]}
+    )
+    turn.done()
+    path = tmp_path / "capture.jsonl"
+    write_capture(path, capture.lines())
+    text = path.read_text()
+    for value in hidden:
+        assert value not in text
+    assert "[REDACTED]" in text
+
+
+def test_scrub_keeps_numbers_usage_and_unrelated_strings():
+    value = {
+        "usage": {"input_tokens": 12, "output_tokens": 3},
+        "command": "ls -la",
+        "n": [1, 2.5, None, True],
+    }
+    assert proactive_ci_capture.scrub(value, (), None) == value
+
+
+def test_redaction_cost_stays_linear_on_hostile_input():
+    import time
+
+    hostile = [
+        'k_token="\\' * 150000,
+        "a" * 1_200_000,
+        "_" * 1_200_000,
+        "x-" * 600_000,
+        f"{_GH}='" * 150000,
+    ]
+    started = time.monotonic()
+    for text in hostile:
+        redact(text)
+    assert time.monotonic() - started < 20
