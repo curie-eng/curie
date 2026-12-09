@@ -108,7 +108,7 @@ def test_a_failed_scripted_session_keeps_the_tool_results_the_relay_served(tmp_p
     import proactive_ci_live as live
 
     @contextmanager
-    def relay(*_args):
+    def relay(*_args, **_kwargs):
         terminal: dict = {}
         try:
             yield terminal
