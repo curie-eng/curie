@@ -40,6 +40,7 @@ from curie_api.models import (
     Approval,
     ApprovalAuditEntry,
     ApprovalStatus,
+    Principal,
     TenantIdentityProvider,
 )
 from curie_api.schemas.approvals import (
@@ -787,11 +788,14 @@ class _DmCapture:
 class _DmRecipient:
     """The recipient lookup made outside every transaction (plan R2/R2b).
 
-    @spec APPROVER-DM-1.
+    ``authority`` is the tenant's HTTP authority captured immediately before
+    the lookup: the only capture that lookup's facts may be applied under.
+    @spec APPROVER-DM-1 REQUEST-APPROVAL-4.
     """
 
     lookup: LookupRequestV1 = field(repr=False)
     response_bytes: bytes = field(repr=False)
+    authority: principal_authority.AuthorityCapture = field(repr=False)
 
 
 def _dm_route_identity(agent: Agent | None, route: str | None) -> str | None:
@@ -927,11 +931,21 @@ def _recipient_facts(capture: _DmCapture, recipient: _DmRecipient) -> ValidatedF
 
 async def _lookup_recipient(request: Request, capture: _DmCapture) -> _DmRecipient:
     """Look the recipient account up through the HTTP identity owner, outside every
-    transaction, with purpose ``approval``. The result is never applied, so no
-    lifecycle generation moves. @spec APPROVER-DM-1.
+    transaction, with purpose ``approval``. @spec APPROVER-DM-1 REQUEST-APPROVAL-4.
+
+    The tenant's HTTP authority is captured first, after the caller phase has
+    applied its own observation, so the facts can only be applied in the
+    writer at a lifecycle generation nothing has moved since the lookup began
+    (HTTP-PRINCIPAL-ADOPTION-V1-6/7). A capture whose configuration is not the
+    phase-one one is unavailable.
     """
     client = getattr(request.app.state, "http_identity_client", None)
     if not isinstance(client, HttpIdentityClient):
+        _refuse(503, "authority_unavailable")
+    authority = await principal_authority.capture_http_authority(
+        request.app.state.sessionmaker, tenant_id=capture.tenant_id,
+    )
+    if authority.configuration.version != capture.configuration_version:
         _refuse(503, "authority_unavailable")
     registration = capture.registration
     credential = capture.credential
@@ -953,9 +967,63 @@ async def _lookup_recipient(request: Request, capture: _DmCapture) -> _DmRecipie
     )
     if not isinstance(observation, HttpIdentityObservation):
         _refuse(503, "authority_unavailable")
-    recipient = _DmRecipient(lookup, observation.response_bytes)
+    recipient = _DmRecipient(lookup, observation.response_bytes, authority)
     _recipient_facts(capture, recipient)
     return recipient
+
+
+async def _first_recipient_principal(
+    writer: AsyncSession, capture: _DmCapture, recipient: _DmRecipient,
+) -> None:
+    """Record the verified recipient as a principal when it has none yet (ADR 0272).
+
+    In HTTP mode a person's principal row is otherwise written only when they
+    invoke a bot or answer an approval, so a selected approver who never did
+    either could not be sent a first card. Only the recipient lookup's own
+    facts are applied, after they are revalidated as the selected person, an
+    active human, inside the delivery window; and only through
+    ``apply_http_principal`` at the generation captured before that lookup,
+    exactly as invocation admission applies a sender's lookup. Nothing from
+    the ticket is written: the row's issuer, subject, kind and status come from
+    the identity owner's facts, and the facts must name the ticket's person.
+
+    An existing row is left as it is and judged by ``check_selected_approvers``
+    as before, so an approval never reactivates a disabled or revoked
+    principal. Any refusal, stale capture or unexpected application is
+    unavailable, and the writer rolls back everything.
+    @spec APPROVER-DM-1 REQUEST-APPROVAL-4.
+    """
+    try:
+        facts = _recipient_facts(capture, recipient)
+    except HTTPException:
+        _refuse(503, "authority_unavailable")
+    identity = facts.identity
+    assert identity is not None
+    existing = await writer.scalar(
+        select(Principal.id)
+        .where(
+            Principal.tenant_id == capture.tenant_id,
+            Principal.idp_issuer == identity.issuer,
+            Principal.idp_subject == identity.subject,
+        )
+        .execution_options(populate_existing=True)
+    )
+    if existing is not None:
+        return
+    application = await principal_authority.apply_http_principal(
+        writer, capture=recipient.authority, request=recipient.lookup,
+        response_bytes=recipient.response_bytes,
+    )
+    principal = None if application.principal_id is None else await writer.get(
+        Principal, application.principal_id, populate_existing=True,
+    )
+    if (
+        application.outcome != "resolved" or principal is None
+        or principal.tenant_id != capture.tenant_id
+        or (principal.idp_issuer, principal.idp_subject) != capture.approver
+        or principal.type != "human" or principal.status != "active"
+    ):
+        _refuse(503, "authority_unavailable")
 
 
 async def _recheck_dm(
@@ -969,8 +1037,9 @@ async def _recheck_dm(
     rows are current, the provider configuration and credential are the
     captured ones, the stored selection still names the recipient, and the
     recipient facts are still valid and inside their delivery window now. The
-    tenant lifecycle generation is never compared: the caller phase's own
-    lookup moves it. Any change is unavailable. @spec APPROVER-DM-1.
+    tenant lifecycle generation is not compared here: the caller phase and
+    ``_first_recipient_principal`` each guard their own application. Any change
+    is unavailable. @spec APPROVER-DM-1.
     """
     # ``dm_receiver`` picks from ``runtime._receivers``: the same pick proves it is registered.
     if (
@@ -1200,9 +1269,11 @@ async def create_http_approval(
 
     ADR 0272 (@spec APPROVER-DM-1/2): on an approver-DM route phase one also
     captures the one selected recipient, its receiver and the provider
-    configuration; the recipient is looked up outside every transaction; the
-    writer rechecks that capture and the facts' freshness before insert. The
-    response then carries the server-verified ``delivery``.
+    configuration; the recipient is looked up outside every transaction, after
+    the caller phase; the writer records a recipient who has no principal yet
+    from those verified facts, then rechecks that capture and the facts'
+    freshness before insert. The response then carries the server-verified
+    ``delivery``.
     """
     runtime, original, resume = _original(request, body)
     factory, valkey = request.app.state.sessionmaker, request.app.state.valkey
@@ -1265,7 +1336,6 @@ async def create_http_approval(
                 )
         if registration is not None:
             await _serving_gate(request, registration, serving)
-        recipient = None if dm is None else await _lookup_recipient(request, dm)
 
         async def unchanged(session: AsyncSession) -> None:
             """The route and selection snapshots are exactly the phase-one capture."""
@@ -1298,6 +1368,9 @@ async def create_http_approval(
                     requester=requester,
                 )
             await unchanged(caller.session)
+        # After the caller phase, whose own observation moves the lifecycle
+        # generation, so the recipient's facts can be applied (@spec APPROVER-DM-1).
+        recipient = None if dm is None else await _lookup_recipient(request, dm)
         # The read-only caller boundary is closed before acquiring the explicit write owner.
         async with identity_fence.mutation(factory, valkey) as writer:
             async with writer.begin():
@@ -1330,6 +1403,9 @@ async def create_http_approval(
                         _refuse(409, "unsupported_approval")
                     selection = None
                     provenance = None
+                    if dm is not None:
+                        assert recipient is not None
+                        await _first_recipient_principal(writer, dm, recipient)
                     if (
                         isinstance(registration, approver_tickets.StoredRegistration)
                         and ticket is not None
