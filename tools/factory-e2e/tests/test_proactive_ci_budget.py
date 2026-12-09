@@ -304,6 +304,7 @@ def test_failed_relay_load_leaves_rehearsal_ledger_untouched(tmp_path, monkeypat
         "token_limit": 10,
     }))
     config = {
+        "sandbox_npm_egress": True,
         "ledger": str(ledger),
         "fixture": {"repository_id": target.repository_id},
         "install": {"namespace": namespace},

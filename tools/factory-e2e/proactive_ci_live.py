@@ -21,6 +21,7 @@ from urllib.parse import quote
 import factory_e2e as fe
 from proactive_ci_admission import GENUINE_TRIGGER, SUBSTITUTED_TRIGGER
 from proactive_ci_budget import BudgetRefusal, RelayRoute, reserve_session
+from proactive_ci_egress import npm_egress_cidrs, require_npm_egress
 from proactive_ci_observation import (
     SLACK_ANSWER_PENDING,
     SLACK_ANSWER_SUBSTITUTION,
@@ -702,6 +703,7 @@ def _run_repair_turn(candidate: Candidate, item_id: str) -> dict[str, Any]:
 def live_repair(
     config: dict[str, Any], target: FixtureTarget, sha: str, evidence: Path
 ) -> dict[str, Any]:
+    require_npm_egress(config)
     rehearsal = Rehearsal.from_config(config, sha)
     source = relay_source()
 
@@ -715,7 +717,7 @@ def live_repair(
             bundle_dir=ROOT / "examples" / "coder",
         )
         candidate.install(
-            egress_cidrs=(),
+            egress_cidrs=npm_egress_cidrs(config),
             extra_values=lambda values: _repair_values(values, rehearsal.route.max_tokens),
         )
         candidate.port_forward()
@@ -1471,6 +1473,7 @@ def clean_fixture(config: dict[str, Any], sha: str, evidence: Path) -> dict[str,
 
 
 def _scheduled_session(config: dict[str, Any], target: FixtureTarget, sha: str) -> SessionRelay:
+    require_npm_egress(config)
     spec = config["scheduled_repair"]
     slot, limit = spec["slot"], spec["token_limit"]
     try:
@@ -1830,7 +1833,10 @@ def _scheduled_wait_for_turn(
         elif item.get("pr"):
             return item
         if requests[-1].get("status") in {"cancelled", "expired", "failed"}:
-            raise Unverified("scheduled_turn_failed")
+            cause = requests[-1].get("terminal_cause")
+            raise Unverified(
+                f"scheduled_turn_failed: {cause}" if cause else "scheduled_turn_failed"
+            )
         return None
 
     return fe._wait("scheduled model turn", 900, read, 3)
@@ -2181,7 +2187,7 @@ def _install_scheduled(
             return surface_values(release)
         return release
 
-    candidate.install(egress_cidrs=(), extra_values=values)
+    candidate.install(egress_cidrs=npm_egress_cidrs(config), extra_values=values)
     candidate.port_forward()
     _workers(candidate, 0)
     candidate.bind_agent(github_token=False)

@@ -189,7 +189,102 @@ def running_relay(
                 )
 
 
-_SCRIPTED = """
+# A scripted reply cannot read tool output, so a transcript that runs the admitted
+# step's real commands would otherwise publish whatever they printed. The gate
+# does what a live model does: when the previous turn's tool call failed, it
+# stops, proposing and publishing nothing.
+GATE_SOURCE = """
+STOPPED = "A sandbox command failed, so I am stopping without proposing or publishing a repair."
+
+
+def tool_blocks(request):
+    # The tool_result blocks the client sent since the last assistant turn. The
+    # runner appends a trailing system message (its budget line) after them, so
+    # the last message is not the one that carries them.
+    messages = request.get("messages") if isinstance(request, dict) else None
+    blocks = []
+    for message in reversed(messages if isinstance(messages, list) else ()):
+        if not isinstance(message, dict) or message.get("role") == "assistant":
+            break
+        content = message.get("content")
+        for block in content if isinstance(content, list) else ():
+            if isinstance(block, dict) and block.get("type") == "tool_result":
+                blocks.append(block)
+    return blocks
+
+
+def _text(block):
+    body = block.get("content")
+    if isinstance(body, list):
+        body = " ".join(str(b.get("text", "")) for b in body if isinstance(b, dict))
+    return str(body)
+
+
+def tool_failed(request):
+    # The runner's bash tool sets no error flag, so the transcript's commands print
+    # SANDBOX_STEP_FAILED; an error flag from any other tool counts as well.
+    return any(
+        block.get("is_error") is True or "SANDBOX_STEP_FAILED" in _text(block)
+        for block in tool_blocks(request)
+    )
+
+
+def result_facts(request):
+    return [
+        {"is_error": block.get("is_error") is True, "text": _text(block)[-160:]}
+        for block in tool_blocks(request)
+    ]
+
+
+def lane_of(request):
+    # A conversation is its first user message; every later request carries it.
+    messages = request.get("messages") if isinstance(request, dict) else None
+    for message in messages if isinstance(messages, list) else ():
+        if isinstance(message, dict) and message.get("role") == "user":
+            return json.dumps(message.get("content"), sort_keys=True)
+    return None
+
+
+def install_gate(server):
+    match = server._match
+    stopped = []
+    seen = []
+    # A lane the gate stopped stays stopped: the worker re-prompts an unpublished
+    # turn once, and the transcript's later exchanges must not answer it.
+    stopped_lanes = set()
+
+    def gated(method, path, body):
+        try:
+            request = json.loads(body)
+        except ValueError:
+            request = None
+        seen.extend(result_facts(request))
+        lane = lane_of(request)
+        if method == "POST" and path == "/v1/messages" and (
+            tool_failed(request) or (lane is not None and lane in stopped_lanes)
+        ):
+            stopped_lanes.add(lane)
+            stopped.append(1)
+            return {
+                "message": {
+                    "id": "msg_gate_stop",
+                    "type": "message",
+                    "role": "assistant",
+                    "model": "scripted-gate",
+                    "content": [{"type": "text", "text": STOPPED}],
+                    "stop_reason": "end_turn",
+                    "stop_sequence": None,
+                    "usage": {"input_tokens": 1, "output_tokens": 1},
+                }
+            }
+        return match(method, path, body)
+
+    server._match = gated
+    return stopped, seen
+"""
+
+_SCRIPTED = (
+    """
 import json
 import sys
 import tempfile
@@ -197,10 +292,14 @@ from pathlib import Path
 payload = json.loads(sys.stdin.readline())
 env = {"__name__": "proactive_scripted_model"}
 exec(compile(payload["source"], "<scripted model>", "exec"), env)
+"""
+    + GATE_SOURCE
+    + """
 with tempfile.TemporaryDirectory() as scratch:
     path = Path(scratch) / "transcript.json"
     path.write_text(json.dumps(payload["transcript"]))
     server = env["ModelScript"](path, host="0.0.0.0", port=payload["port"])
+    stopped, seen = install_gate(server)
     server.start()
     try:
         print(json.dumps({"port": server.port}), flush=True)
@@ -208,8 +307,10 @@ with tempfile.TemporaryDirectory() as scratch:
             raise RuntimeError("model relay input closed")
     finally:
         server.close()
-    print(json.dumps({"served": len(server._used)}), flush=True)
+    report = {"served": len(server._used), "stopped": len(stopped), "tool_results": seen[-12:]}
+    print(json.dumps(report), flush=True)
 """
+)
 
 
 @contextmanager
