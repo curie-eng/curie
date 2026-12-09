@@ -315,4 +315,5 @@ read verbatim from its `Status:` line. **Do not hand-edit it.** Run
 | 0297 | [Connectors verify the caller and the human decision](0297-connectors-verify-the-caller-and-the-human-decision.md) | Accepted |
 | 0298 | [The runner loads no Claude settings source](0298-the-runner-loads-no-claude-settings-source.md) | Accepted |
 | 0300 | [Connectors can verify inbound attachment bytes](0300-connectors-can-verify-inbound-attachment-bytes.md) | Accepted |
+| 0303 | [Hosted connectors can cancel their own pending approvals](0303-hosted-connectors-can-cancel-their-own-pending-approvals.md) | Draft |
 <!-- END GENERATED: adr-index -->
