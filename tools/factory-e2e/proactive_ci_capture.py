@@ -21,8 +21,9 @@ import time
 RESULT_LIMIT = 8192
 # The system prompt, model text and tool inputs get a wider cut than tool results.
 TEXT_LIMIT = 32768
-# A sanity bound on what crosses the pod boundary before the final cut.
-TRANSPORT_LIMIT = 1 << 20
+# What one session's recorder may hold in memory. Past it, whole entries are dropped
+# (never cut), so a partial credential can never reach the harness.
+MAX_CAPTURE_BYTES = 32 << 20
 MIN_SECRET_LENGTH = 6
 REDACTED = "[REDACTED]"
 _MARKER = "\n[... truncated ...]\n"
@@ -43,9 +44,37 @@ _SHAPES = (
     re.compile(r"\bxapp-[A-Za-z0-9-]{8,}"),
     re.compile(r"\bsk-ant-[A-Za-z0-9_-]{8,}"),
 )
-_BEARER = re.compile(r"(?i)\b(bearer)\s+[A-Za-z0-9._~+/=-]{8,}")
+# A quote, possibly backslash-escaped (JSON text printed inside a JSON string).
+_QUOTE = r"""\\?["']"""
+# A value: quoted up to the matching quote, or bare up to whitespace, a quote, a
+# separator or a closing brace.
+_VALUE = r"""(?:(?P<q>\\?["'])(?:(?!(?P=q))[^\r\n])*(?P=q)|[^\s"',;}\\]+)"""
+_BEARER = re.compile(
+    r"(?i)\b(bearer)\s+(?:(?P<q>\\?[\"'])(?:(?!(?P=q))[^\r\n])*(?P=q)|[A-Za-z0-9._~+/=-]{8,})"
+)
 _AUTH_HEADER = re.compile(
-    r"(?i)\b(authorization|x-api-key|api-key)(\s*[:=]\s*)(?:(?:bearer|basic|token)\s+)?[^\s'\",;]+"
+    r"(?i)(?P<pre>" + _QUOTE + r"?\b(?:authorization|proxy-authorization|x-api-key|api-key|apikey"
+    r"|x-auth-token)" + _QUOTE + r"?\s*[:=]\s*)(?:(?:bearer|basic|token)\s+)?" + _VALUE
+)
+# NAME=VALUE, NAME: VALUE and "NAME": "VALUE" for names ending in token, key or secret
+# (ENV_STYLE, dotted, dashed, or camelCase), with an optional leading `export`.
+_ASSIGNMENTS = (
+    re.compile(
+        r"(?i)(?P<pre>(?<![A-Za-z0-9])(?:[A-Za-z0-9]{1,40}[_.-]){0,8}(?:token|key|secret)"
+        + _QUOTE
+        + r"?\s*[:=]\s*)"
+        + _VALUE
+    ),
+    re.compile(
+        r"(?P<pre>(?<![A-Za-z0-9])[A-Za-z0-9_.-]{0,64}[a-z0-9](?:Token|Key|Secret)"
+        + _QUOTE
+        + r"?\s*[:=]\s*)"
+        + _VALUE
+    ),
+)
+_SECRET_NAME = re.compile(
+    r"(?i:(?:[A-Za-z0-9]{1,40}[_.-]){0,8}(?:token|key|secret))"
+    r"|[A-Za-z0-9_.-]{0,64}[a-z0-9](?:Token|Key|Secret)"
 )
 
 
@@ -68,8 +97,10 @@ def secret_values(environ, extra=()):
 def redact(text, secrets=()):
     for value in secrets:
         text = text.replace(value, REDACTED)
-    text = _AUTH_HEADER.sub(lambda m: m.group(1) + m.group(2) + REDACTED, text)
+    text = _AUTH_HEADER.sub(lambda m: m.group("pre") + REDACTED, text)
     text = _BEARER.sub(lambda m: m.group(1) + " " + REDACTED, text)
+    for assignment in _ASSIGNMENTS:
+        text = assignment.sub(lambda m: m.group("pre") + REDACTED, text)
     for shape in _SHAPES:
         text = shape.sub(REDACTED, text)
     return text
@@ -77,6 +108,8 @@ def redact(text, secrets=()):
 
 def truncate(text, limit=RESULT_LIMIT):
     """Return (text, original_bytes_or_None); keep the head and the tail within limit bytes."""
+    if limit is None:
+        return text, None
     raw = text.encode("utf-8", "replace")
     if len(raw) <= limit:
         return text, None
@@ -92,7 +125,11 @@ def truncate(text, limit=RESULT_LIMIT):
 
 
 def clean_text(text, secrets=(), limit=RESULT_LIMIT):
-    """Redact first, then cut, so a cut never leaves part of a credential."""
+    """Redact first, then cut, so a cut never leaves part of a credential.
+
+    `limit=None` redacts without cutting; the relay pod uses that, because only the
+    harness holds every secret it must hide and so only the harness may cut.
+    """
     return truncate(redact(text, secrets), limit)
 
 
@@ -101,7 +138,11 @@ def scrub(value, secrets=(), limit=RESULT_LIMIT):
         return clean_text(value, secrets, limit)[0]
     if isinstance(value, dict):
         return {
-            clean_text(str(k), secrets, limit)[0]: scrub(v, secrets, limit)
+            clean_text(str(k), secrets, limit)[0]: (
+                REDACTED
+                if isinstance(v, str) and _SECRET_NAME.fullmatch(str(k))
+                else scrub(v, secrets, limit)
+            )
             for k, v in value.items()
         }
     if isinstance(value, (list, tuple)):
@@ -246,12 +287,10 @@ class _Turn:
                     {
                         "id": block["id"],
                         "name": block["name"],
-                        "input": scrub(
-                            tool_input if tool_input is not None else {}, secrets, TEXT_LIMIT
-                        ),
+                        "input": scrub(tool_input if tool_input is not None else {}, secrets, None),
                     }
                 )
-        blocks = [clean_text(t, secrets, TEXT_LIMIT)[0] for t in text if t]
+        blocks = [redact(t, secrets) for t in text if t]
         record = {
             "text": blocks[-1] if blocks else None,
             "text_blocks": blocks,
@@ -278,10 +317,10 @@ class _NoTurn:
 class TurnCapture:
     """Collect model turns in arrival order; results join their call by tool_use_id."""
 
-    def __init__(self, slot, secrets=(), limit=RESULT_LIMIT):
+    def __init__(self, slot, secrets=()):
         self.slot = slot
         self.secrets = list(secrets)
-        self.limit = limit
+        self._held = 0
         self._lock = threading.Lock()
         self._sequence = 0
         self._turns = {}
@@ -304,12 +343,12 @@ class TurnCapture:
             if sequence == 1:
                 self._take_system(payload)
             for block in _trailing_tool_results(payload):
-                text, original = clean_text(_block_text(block), self.secrets, self.limit)
+                text = redact(_block_text(block), self.secrets)
+                if not self._reserve(len(text)):
+                    continue
                 result = {"text": text}
                 if "is_error" in block:
                     result["is_error"] = block["is_error"]
-                if original is not None:
-                    result["truncated_from_bytes"] = original
                 with self._lock:
                     if block.get("tool_use_id") not in self._results:
                         self._arrived[block.get("tool_use_id")] = now
@@ -326,12 +365,22 @@ class TurnCapture:
                 b["text"] for b in system if isinstance(b, dict) and isinstance(b.get("text"), str)
             )
         if isinstance(system, str):
-            text, original = clean_text(system, self.secrets, TEXT_LIMIT)
-            self._system = {"system_prompt": text}
-            if original is not None:
-                self._system["truncated_from_bytes"] = original
+            if self._reserve(len(system)):
+                self._system = {"system_prompt": redact(system, self.secrets)}
+
+    def _reserve(self, size):
+        """Account for `size` held characters; refuse (and note it) past the memory bound."""
+        with self._lock:
+            if self._held + size <= MAX_CAPTURE_BYTES:
+                self._held += size
+                return True
+            if "capture_size_limit" not in self._errors:
+                self._errors.append("capture_size_limit")
+            return False
 
     def finish_turn(self, sequence, record):
+        if not self._reserve(len(json.dumps(record))):
+            return
         with self._lock:
             self._turns[sequence] = record
 
@@ -378,6 +427,11 @@ def _final_cut(line, secrets):
     """Apply the 8 KB result limit, noting the size a result was cut from."""
     if not isinstance(line, dict):
         return line
+    prompt = line.get("system_prompt")
+    if isinstance(prompt, str):
+        line["system_prompt"], original = clean_text(prompt, secrets, TEXT_LIMIT)
+        if original is not None and "truncated_from_bytes" not in line:
+            line["truncated_from_bytes"] = original
     calls = line.get("tool_calls")
     for call in calls if isinstance(calls, list) else ():
         result = call.get("result") if isinstance(call, dict) else None

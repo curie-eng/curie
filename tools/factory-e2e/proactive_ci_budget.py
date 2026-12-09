@@ -506,7 +506,7 @@ def _session_capture(config: dict[str, Any], route: RelayRoute) -> Any:
         secrets = names["secret_values"](
             os.environ, [route.access_token, *route.upstream_headers.values()]
         )
-        return names["TurnCapture"](config.get("slot"), secrets, names["TRANSPORT_LIMIT"])
+        return names["TurnCapture"](config.get("slot"), secrets)
     except Exception:  # noqa: BLE001
         return None
 

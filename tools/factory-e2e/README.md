@@ -1979,9 +1979,12 @@ with its input, the result the runner sent back (`is_error` only when the runner
 set it) and the seconds from the response to that result. Results are cut to 8 KB,
 head and tail; the system prompt, text and inputs to 32 KB. Before anything is
 written, credential shapes (GitHub, Slack and Anthropic tokens, bearer and API-key
-headers) and the values of any environment variable named `*TOKEN`, `*KEY` or
-`*SECRET` of 6 characters or more, in the harness and in the relay, are replaced
-with `[REDACTED]`. The file is mode 600, is never printed, and never reaches the
+headers, quoted or JSON forms included), any `NAME=VALUE`, `NAME: VALUE` or
+`"NAME": "VALUE"` whose name ends in token, key or secret, and the values of any
+environment variable named `*TOKEN`, `*KEY` or `*SECRET` of 6 characters or more,
+in the harness and in the relay, are replaced with `[REDACTED]`. The relay pod
+redacts but never cuts: only the harness holds every secret it must hide, so it
+redacts the whole text and then cuts. The file is mode 600, is never printed, and never reaches the
 public termination record. A recorder that fails to build or record never fails
 the session; it leaves a `capture_error` line.
 

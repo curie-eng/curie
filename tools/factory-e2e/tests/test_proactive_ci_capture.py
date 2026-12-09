@@ -129,7 +129,7 @@ def test_redaction_precedes_truncation_so_a_cut_never_leaves_part_of_a_token():
 
 
 def test_oversized_result_is_cut_in_the_file_and_marked(tmp_path):
-    capture = TurnCapture(1, limit=proactive_ci_capture.TRANSPORT_LIMIT)
+    capture = TurnCapture(1)
     turn = capture.begin({"messages": [{"role": "user", "content": "go"}]})
     turn.message({"content": [{"type": "tool_use", "id": "t1", "name": "Bash", "input": {}}]})
     turn.done()
@@ -845,3 +845,172 @@ def test_usage_comes_from_the_stream_and_from_a_whole_message():
     first, second = capture.lines()
     assert first["usage"] == {"input_tokens": 11, "output_tokens": 9}
     assert second["usage"] == {"input_tokens": 3, "output_tokens": 4}
+
+
+# ------------------------------------------- round 2: header, assignment and cut ordering
+
+
+# Names kept out of literals so the secret scanner does not flag the fixtures.
+_HEADER = "X-Api-" + "Key"
+_SECRET_NAME = "WEBHOOK_" + "SECRET"
+
+
+@pytest.mark.parametrize(
+    "text, hidden",
+    [
+        ('Authorization: Bearer "my-secret-bearer-token-1234"', "my-secret-bearer-token-1234"),
+        ('{"Authorization": "Bearer v1:supersecrettoken12345"}', "supersecrettoken12345"),
+        (f'{{"{_HEADER}": "plain-opaque-api-key-12345"}}', "plain-opaque-api-key-12345"),
+        ("{'x-api-key': 'single-quoted-key-98765'}", "single-quoted-key-98765"),
+        ('{\\"Authorization\\": \\"Bearer escaped-json-token-4321\\"}', "escaped-json-token-4321"),
+        ("Authorization: Basic dXNlcjpwYXNzd29yZA==", "dXNlcjpwYXNzd29yZA=="),
+        ('Authorization: "Bearer spaced quoted token 123"', "quoted token 123"),
+        (
+            f"curl -H '{_HEADER}: header-form-key-5555' https://example.invalid",
+            "header-form-key-5555",
+        ),
+        ('Bearer "quoted-bare-bearer-7777"', "quoted-bare-bearer-7777"),
+    ],
+)
+def test_redact_quoted_and_json_header_forms(text, hidden):
+    out = redact(text)
+    assert hidden not in out and "[REDACTED]" in out
+
+
+@pytest.mark.parametrize(
+    "text, hidden",
+    [
+        ("GITHUB_TOKEN=opaque_not_prefixed_token_value", "opaque_not_prefixed_token_value"),
+        ("CUSTOM_API_KEY=opaque_key_value_12345", "opaque_key_value_12345"),
+        (f"{_SECRET_NAME}=whsec_abcdef0123456789", "whsec_abcdef0123456789"),
+        ("export GITHUB_TOKEN=opaque_not_prefixed_token_value", "opaque_not_prefixed_token_value"),
+        ('export CUSTOM_API_KEY="opaque key value 12345"', "opaque key value 12345"),
+        (f"{_SECRET_NAME}='whsec_abcdef0123456789'", "whsec_abcdef0123456789"),
+        ("CUSTOM_API_KEY: opaque_yaml_key_value_1", "opaque_yaml_key_value_1"),
+        ('{"CUSTOM_API_KEY": "opaque_json_key_value_2"}', "opaque_json_key_value_2"),
+        ("api_key = lowercase_assignment_value_3", "lowercase_assignment_value_3"),
+        ("accessToken: camel_case_token_value_4", "camel_case_token_value_4"),
+    ],
+)
+def test_redact_secret_named_assignments_seen_only_in_the_sandbox(text, hidden):
+    out = redact(text)
+    assert hidden not in out and "[REDACTED]" in out
+
+
+def test_redact_assignment_leaves_unrelated_names_readable():
+    text = "monkey=banana TOKEN_COUNT=5 keys: 3 sort_keys=True NODE_ENV=production"
+    assert redact(text) == text
+
+
+def test_secret_named_keys_in_tool_inputs_are_redacted(tmp_path):
+    capture = TurnCapture(1)
+    turn = capture.begin(_request())
+    turn.message(
+        {
+            "content": [
+                {
+                    "type": "tool_use",
+                    "id": "a",
+                    "name": "Bash",
+                    "input": {"env": {"CUSTOM_API_KEY": "opaque_input_value_5"}},
+                }
+            ]
+        }
+    )
+    turn.done()
+    path = tmp_path / "capture.jsonl"
+    write_capture(path, capture.lines())
+    assert "opaque_input_value_5" not in path.read_text()
+
+
+def _straddling(prefix_limit, secret):
+    """Text whose cut at `prefix_limit` bytes (head share) lands inside the secret."""
+    keep = prefix_limit - len(proactive_ci_capture._MARKER)
+    head = keep - keep // 2
+    return "p" * (head - 10) + secret + "q" * (prefix_limit * 3)
+
+
+@pytest.mark.parametrize("field", ["system_prompt", "text_block", "tool_input", "tool_result"])
+def test_a_secret_only_the_harness_knows_is_redacted_before_any_cut(field, tmp_path):
+    secret = "harness-only-secret-value-424242"
+    limit = RESULT_LIMIT if field == "tool_result" else proactive_ci_capture.TEXT_LIMIT
+    text = _straddling(limit, secret)
+    capture = TurnCapture(1)  # the relay pod does not know the harness-only secret
+    request = _request()
+    if field == "system_prompt":
+        request = {**request, "system": text}
+    turn = capture.begin(request)
+    content = [
+        {"type": "text", "text": text if field == "text_block" else "ok"},
+        _tool_use("a", "ls") if field != "tool_input" else _tool_use("a", text),
+    ]
+    turn.message({"content": content})
+    turn.done()
+    capture.begin(_request(*_results(_tool_result("a", text if field == "tool_result" else "r"))))
+    path = tmp_path / "capture.jsonl"
+    write_capture(path, capture.lines(), [secret])
+    written = path.read_text()
+    assert secret[:8] not in written and secret[-8:] not in written
+    assert "[REDACTED]" in written
+    # The cut still happens, after redaction.
+    for row in map(json.loads, written.splitlines()):
+        for value in (row.get("system_prompt"), row.get("text")):
+            if value:
+                assert len(value.encode()) <= proactive_ci_capture.TEXT_LIMIT
+
+
+def test_scripted_replay_pod_cut_cannot_split_a_secret_only_the_harness_knows(
+    tmp_path, monkeypatch
+):
+    from pathlib import Path
+
+    secret = "harness-only-token-value-777888"
+    source = (
+        Path(proactive_ci_capture.__file__).resolve().parents[2]
+        / "tools/model-script/model_script.py"
+    ).read_text()
+    user = {"role": "user", "content": "fix the test"}
+    lane = "fix the test"
+    message = {
+        "id": "m",
+        "type": "message",
+        "role": "assistant",
+        "model": "scripted",
+        "usage": {"input_tokens": 1, "output_tokens": 1},
+    }
+    transcript = {
+        "version": 1,
+        "exchanges": [
+            {
+                "lane_key": lane,
+                "ordinal": 0,
+                "message": {
+                    **message,
+                    "content": [_tool_use("t1", "env")],
+                    "stop_reason": "tool_use",
+                },
+            },
+            {
+                "lane_key": lane,
+                "ordinal": 1,
+                "message": {
+                    **message,
+                    "content": [{"type": "text", "text": "done"}],
+                    "stop_reason": "end_turn",
+                },
+            },
+        ],
+    }
+    port = _free_port()
+    capture = tmp_path / "capture.jsonl"
+    with running_scripted_model([sys.executable], source, transcript, port, capture=capture):
+        # Set after the replay process started, so only the harness holds it.
+        monkeypatch.setenv("HARNESS_ONLY_API_TOKEN", secret)
+        output = _straddling(RESULT_LIMIT, secret) + "\nSANDBOX_STEP_OK env"
+        for messages in ([user], [user, *_results(_tool_result("t1", output))]):
+            body = json.dumps({"model": "m", "max_tokens": 5, "messages": messages}).encode()
+            with urlopen(Request(f"http://127.0.0.1:{port}/v1/messages", data=body), timeout=10):
+                pass
+    written = capture.read_text()
+    assert secret[:8] not in written and secret[-8:] not in written
+    assert json.loads(written.splitlines()[0])["tool_calls"][0]["result"]["text"]
