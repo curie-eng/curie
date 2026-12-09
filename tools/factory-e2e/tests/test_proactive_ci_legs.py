@@ -3688,6 +3688,18 @@ CONTROLS = ("ineffective", "skipped", "weakened")
 SLOTS = {"service": (3,), "github-once": (4, 5), "slack-always": (6, 7, 8), "unknown": (9, 10)}
 
 
+def proxy_shape(**changes):
+    return {
+        "schema": 1,
+        "generated_at": datetime.now(UTC).isoformat(),
+        "parsed": True,
+        "route_shape": {"request-retry": "int", "providers": [{"name": "str"}]},
+        "payload_rules_present": False,
+        "max_tokens_rewrite": False,
+        **changes,
+    }
+
+
 @pytest.fixture
 def prepared_campaign(tmp_path, monkeypatch):
     directory = tmp_path / "evidence"
@@ -3744,12 +3756,8 @@ def prepared_campaign(tmp_path, monkeypatch):
             "campaign_end_utc": (datetime.now(UTC) + timedelta(hours=3)).isoformat(),
             "slack_app_id": APP_ID,
             "proxy": {
-                "context": "example-proxy",
-                "namespace": "example",
-                "pod": "proxy",
-                "container": "proxy",
-                "config_path": "/config/proxy.yaml",
-                "baseline_ref": file("proxy-baseline.yaml", "request-retry: 3"),
+                "shape_ref": file("proxy-shape.json", json.dumps(proxy_shape())),
+                "baseline_shape_ref": file("proxy-baseline.json", json.dumps(proxy_shape())),
             },
             "route_probe": {"namespace": "example", "pod": "probe", "container": "python"},
         },
@@ -3840,7 +3848,6 @@ def prepared_campaign(tmp_path, monkeypatch):
     authorize("raised-level", 8, plans["slack-always"]["followup"])
 
     replies = {
-        "proxy": "request-retry: 3",
         "model_route": True,
         "pods": [],
         "docker_env": [],
@@ -3925,14 +3932,10 @@ def prepared_campaign(tmp_path, monkeypatch):
         assert args[2:5] == ("get", "secret", "example-app")
         return json.dumps({"data": {"token": base64.b64encode(APP_TOKEN.encode()).decode()}})
 
-    proxy_context = config["campaign_preflight"]["proxy"]["context"]
     docker_context = config["install"]["docker_context"]
     cluster_context = config["install"]["context"]
 
     def provider_run(command):
-        if command[0] == "kubectl":
-            assert command[:3] == ["kubectl", "--context", proxy_context]
-            return replies["proxy"]
         assert command[:3] == ["docker", "--context", docker_context]
         if command[3] == "ps":
             return "fixture-container" if replies["docker_env"] else ""
@@ -4034,7 +4037,6 @@ def prepared_campaign(tmp_path, monkeypatch):
         ("config", "config_equivalence: campaign_rehearsal_configuration_changed"),
         ("receipt", "config_equivalence: campaign_rehearsal_receipt_unverified"),
         ("model_route", "model_route: live_route_authentication_unverified"),
-        ("proxy", "model_route: campaign_model_route_payload_rules_present"),
         ("duplicate_pod", "slack: campaign_slack_app_token_in_use"),
         ("docker_env", "slack: campaign_slack_app_token_in_use"),
         ("slack_app", "slack: campaign_slack_app_identity_unverified"),
@@ -4107,7 +4109,6 @@ def test_live_campaign_preflight_refuses_before_reserving(prepared_campaign, cha
     else:
         replies[change] = {
             "model_route": False,
-            "proxy": "payload:\n  override: [example]",
             "docker_env": [f"SLACK_APP_TOKEN={APP_TOKEN}"],
             "slack_app": {"ok": True, "app_id": "A0EXAMPLE9"},
             "bot_team_id": "T0EXAMPLE9",
@@ -4156,6 +4157,99 @@ def test_live_campaign_preflight_checks_all_eight_slots_and_allows_a_valid_campa
         assert db.execute("SELECT slot FROM reservation ORDER BY slot").fetchall() == [
             (i,) for i in range(1, 11)
         ]
+
+
+def _set_shape(config, shape):
+    Path(config["campaign_preflight"]["proxy"]["shape_ref"]).write_text(json.dumps(shape))
+
+
+@pytest.mark.parametrize(
+    ("change", "reason"),
+    [
+        ("missing", "campaign_model_route_shape_missing"),
+        ("not_json", "campaign_model_route_shape_missing"),
+        ("not_object", "campaign_model_route_shape_missing"),
+        ("unparsed", "campaign_model_route_shape_unparsed"),
+        ("schema", "campaign_model_route_shape_unparsed"),
+        ("old", "campaign_model_route_shape_stale"),
+        ("future", "campaign_model_route_shape_stale"),
+        ("no_time", "campaign_model_route_shape_stale"),
+        ("naive_time", "campaign_model_route_shape_stale"),
+        ("payload", "campaign_model_route_payload_rules_present"),
+        ("payload_absent", "campaign_model_route_payload_rules_present"),
+        ("max_tokens", "campaign_model_route_max_tokens_rewrite"),
+        ("empty_shape", "campaign_model_route_structure_changed"),
+        ("list_shape", "campaign_model_route_structure_changed"),
+        ("baseline_differs", "campaign_model_route_structure_changed"),
+        ("baseline_missing", "campaign_model_route_structure_changed"),
+    ],
+)
+def test_live_campaign_preflight_refuses_an_unusable_proxy_shape(prepared_campaign, change, reason):
+    config, directory, ledger, _replies, timeline, _commits = prepared_campaign
+    proxy = config["campaign_preflight"]["proxy"]
+    now = datetime.now(UTC)
+    shape = {
+        "unparsed": proxy_shape(parsed=False),
+        "schema": proxy_shape(schema=2),
+        "old": proxy_shape(generated_at=(now - timedelta(minutes=31)).isoformat()),
+        "future": proxy_shape(generated_at=(now + timedelta(minutes=3)).isoformat()),
+        "naive_time": proxy_shape(generated_at=now.replace(tzinfo=None).isoformat()),
+        "payload": proxy_shape(payload_rules_present=True),
+        "payload_absent": {
+            key: val for key, val in proxy_shape().items() if key != "payload_rules_present"
+        },
+        "max_tokens": proxy_shape(max_tokens_rewrite=True),
+        "empty_shape": proxy_shape(route_shape={}),
+        "list_shape": proxy_shape(route_shape=["str"]),
+        "baseline_differs": proxy_shape(route_shape={"request-retry": "str"}),
+    }.get(change)
+    if change == "missing":
+        Path(proxy["shape_ref"]).unlink()
+    elif change == "not_json":
+        Path(proxy["shape_ref"]).write_text("request-retry: 3")
+    elif change == "not_object":
+        Path(proxy["shape_ref"]).write_text("[]")
+    elif change == "no_time":
+        _set_shape(config, {k: v for k, v in proxy_shape().items() if k != "generated_at"})
+    elif change == "baseline_missing":
+        Path(proxy["baseline_shape_ref"]).unlink()
+    else:
+        _set_shape(config, shape)
+    with pytest.raises(Unverified, match=f"campaign_preflight_model_route: {reason}"):
+        proactive_ci.execute("verify", CANDIDATE, config, directory, "all")
+    assert timeline == []
+    with sqlite3.connect(ledger) as db:
+        assert db.execute("SELECT slot FROM reservation ORDER BY slot").fetchall() == [(1,), (2,)]
+
+
+def test_live_campaign_preflight_accepts_a_fresh_shape_without_a_baseline(prepared_campaign):
+    config, directory, _ledger, _replies, _timeline, _commits = prepared_campaign
+    proxy = config["campaign_preflight"]["proxy"]
+    del proxy["baseline_shape_ref"]
+    _set_shape(
+        config,
+        proxy_shape(
+            generated_at=(datetime.now(UTC) - timedelta(minutes=29)).isoformat(),
+            route_shape={"anything": "str"},
+        ),
+    )
+    assert proactive_ci.execute("preflight", CANDIDATE, config, directory, "all")["status"] == (
+        "pass"
+    )
+
+
+def test_rehearsal_equivalence_ignores_the_proxy_shape_file(prepared_campaign, monkeypatch):
+    config, *_ = prepared_campaign
+    monkeypatch.setattr(proactive_ci_preflight, "_fixture_tree", lambda _repo, head: head)
+    other = copy.deepcopy(config)
+    other["campaign_preflight"]["proxy"] = {"shape_ref": "/elsewhere/shape.json"}
+    other["campaign_preflight"]["slack_app_id"] = "changed"
+    other["install"]["docker_context"] = "somewhere-else"
+    inputs = proactive_ci_preflight._campaign_inputs
+    assert inputs(config, "example/fixture") == inputs(
+        {**other, "install": config["install"]}, "example/fixture"
+    )
+    assert inputs(config, "example/fixture") != inputs(other, "example/fixture")
 
 
 def test_live_campaign_preflight_on_resume(prepared_campaign):
