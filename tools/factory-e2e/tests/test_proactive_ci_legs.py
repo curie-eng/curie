@@ -5232,8 +5232,7 @@ def test_live_campaign_runs_the_slot_plan_and_reports_the_deferred_follow_up(tmp
     assert read_object(tmp_path / "raised-level" / "deferred.json")["status"] == "pending"
 
 
-def test_fixture_state_chains_the_slot_plan_without_the_deferred_follow_up(monkeypatch):
-    config = slot_plan_config()
+def _fixture_state_config(config):
     config["false_success_runs"] = {
         name: {"head_sha": str(index) * 40} for index, name in enumerate(CONTROLS, 2)
     }
@@ -5243,13 +5242,21 @@ def test_fixture_state_chains_the_slot_plan_without_the_deferred_follow_up(monke
         "already_fixed": 62,
         "cron_not_selected": 63,
     }
+    return config
+
+
+def _stub_fixture_api(monkeypatch, config, chain):
+    """A fixture whose seeds run as one chain in `chain` order, then the
+    controls. The follow-up and any seed left out sit off the chain."""
     plans = config["campaign_seeds"]
     base = config["fixture"]["head_sha"]
-    order = ["service", "github-once", "unknown", "slack-always", *CONTROLS]
+    order = [*chain, *CONTROLS]
     heads = {seed: plans[seed]["head_sha"] for seed in plans}
     heads.update({name: config["false_success_runs"][name]["head_sha"] for name in CONTROLS})
     follow = plans["slack-always"]["followup"]["head_sha"]
     commits = {base: (None, "9" * 40), follow: (heads["slack-always"], "8" * 40)}
+    for index, seed in enumerate(seed for seed in plans if seed not in chain):
+        commits[heads[seed]] = (base, f"{index + 70:040x}")
     before = base
     for index, seed in enumerate(order, 20):
         commits[heads[seed]] = (before, f"{index:040x}")
@@ -5298,7 +5305,13 @@ def test_fixture_state_chains_the_slot_plan_without_the_deferred_follow_up(monke
 
     monkeypatch.setattr(proactive_ci_preflight, "_admin", request)
     monkeypatch.setattr(proactive_ci_preflight, "required_check_names", lambda *_: [TARGET["job"]])
+    return repo, manifest
+
+
+def test_fixture_state_chains_the_slot_plan_without_the_deferred_follow_up(monkeypatch):
+    config = _fixture_state_config(slot_plan_config())
     pending = ("service", "github-once", "unknown", "slack-always")
+    repo, manifest = _stub_fixture_api(monkeypatch, config, pending)
     proactive_ci_preflight._fixture_state(
         config, FixtureTarget(**config["fixture"]), repo, manifest, pending
     )
@@ -5406,3 +5419,108 @@ def test_a_deferred_follow_up_must_be_live_and_slotless():
     ):
         with pytest.raises(Unverified, match="scheduled_followup_deferral_invalid"):
             scope.spec_followup_deferred(spec)
+
+
+def seed_deferral_config():
+    """Campaign 4's shape: slots 7 to 11 for three seeds, slack-always left out."""
+    config = campaign_config()
+    plans = config["campaign_seeds"]
+    for seed, slots in {"service": (7,), "github-once": (8, 9), "unknown": (10, 11)}.items():
+        plans[seed].update(model_mode="live", slot=slots[0])
+        if len(slots) > 1:
+            plans[seed]["resume"] = {"model_mode": "live", "slot": slots[1]}
+    plans["slack-always"]["model_mode"] = "deferred"
+    return config
+
+
+def test_seed_deferral_authorizes_only_the_planned_slots(tmp_path, monkeypatch):
+    config = {**seed_deferral_config(), "ledger": "ledger"}
+    sessions = _stub_slot_sessions(monkeypatch, 7)
+    seen = []
+
+    def preflight(_config, _fixture, _sha, _evidence, _cases, pending):
+        seen.append(pending)
+        return {"slot_authorizations": "pass"}
+
+    monkeypatch.setattr(proactive_ci_preflight, "campaign_preflight", preflight)
+    fixture = FixtureTarget(**config["fixture"])
+    proactive_ci._campaign_preflight(config, fixture, "c" * 40, tmp_path, {})
+    assert seen == [("service", "github-once", "unknown")]
+    routes = proactive_ci_preflight._slot_authorizations(config, fixture, "c" * 40, seen[0])
+    assert [route.seed for route in routes] == ["service", "github-once", "unknown"]
+    # Five slots, 7 to 11. Nothing is authorized at 12, and slack-always and its
+    # follow-up get no session at all.
+    assert sessions == [
+        ("service", 7),
+        ("github-once", 8),
+        ("github-once", 9),
+        ("unknown", 10),
+        ("unknown", 11),
+    ]
+
+
+def test_live_campaign_with_a_deferred_seed_runs_the_rest_and_stays_pending(tmp_path, monkeypatch):
+    config = seed_deferral_config()
+    monkeypatch.setattr(proactive_ci, "_campaign_preflight", lambda *_: {})
+    timeline = stub_campaign(monkeypatch)
+    report = proactive_ci.execute("verify", "c" * 40, config, tmp_path, "all")
+    rows = {row["case"]: row for row in report["cases"]}
+    assert [name for name, _ in timeline] == [
+        "exclusions",
+        "service",
+        "github-once",
+        "unknown",
+        "false-success",
+    ]
+    # The controls stage from unknown: slack-always was never staged.
+    assert timeline[-1] == ("false-success", config["campaign_seeds"]["unknown"]["head_sha"])
+    pending = {name: row for name, row in rows.items() if row["status"] != "pass"}
+    assert set(pending) == {"slack-always", "scope"}
+    for row in pending.values():
+        assert (row["status"], row["reason"]) == ("pending", "seed_deferred")
+        assert row["pending_stages"] == ["slack-always", "raised-level"]
+    assert report["status"] == "pending"
+    assert not (tmp_path / "slack-always").exists()
+    assert not (tmp_path / "raised-level").exists()
+
+
+def test_fixture_state_chains_the_plan_without_a_deferred_seed(tmp_path, monkeypatch):
+    config = _fixture_state_config({**seed_deferral_config(), "ledger": "ledger"})
+    chain = ("service", "github-once", "unknown")
+    repo, manifest = _stub_fixture_api(monkeypatch, config, chain)
+    checked = []
+
+    def preflight(config, fixture, _sha, _evidence, _cases, pending):
+        proactive_ci_preflight._fixture_state(config, fixture, repo, manifest, pending)
+        checked.append(pending)
+        return {"fixture_state": "pass"}
+
+    monkeypatch.setattr(proactive_ci_preflight, "campaign_preflight", preflight)
+    fixture = FixtureTarget(**config["fixture"])
+    proactive_ci._campaign_preflight(config, fixture, "c" * 40, tmp_path, {})
+    assert checked == [chain]
+
+
+@pytest.mark.parametrize("change", ["with_slot", "with_resume_slot", "scripted", "two_deferred"])
+def test_a_deferred_seed_must_be_the_only_one_slotless_and_in_a_live_plan(
+    tmp_path, monkeypatch, change
+):
+    config = {**seed_deferral_config(), "ledger": "ledger"}
+    plans = config["campaign_seeds"]
+    if change == "with_slot":
+        plans["slack-always"]["slot"] = 12
+    elif change == "with_resume_slot":
+        plans["slack-always"]["resume"] = {"model_mode": "live", "slot": 12}
+    elif change == "scripted":
+        for seed in ("service", "github-once", "unknown"):
+            plans[seed]["model_mode"] = "scripted"
+    else:
+        plans["unknown"] = {"head_sha": plans["unknown"]["head_sha"], "model_mode": "deferred"}
+    monkeypatch.setattr(proactive_ci_preflight, "campaign_preflight", lambda *_: {})
+    timeline = stub_campaign(monkeypatch)
+    fixture = FixtureTarget(**config["fixture"])
+    with pytest.raises(Unverified, match="^scheduled_seed_deferral_invalid$"):
+        proactive_ci._campaign_preflight(config, fixture, "c" * 40, tmp_path, {})
+    with pytest.raises(Unverified, match="^scheduled_seed_deferral_invalid$"):
+        proactive_ci.execute("verify", "c" * 40, config, tmp_path, "all")
+    assert timeline == []

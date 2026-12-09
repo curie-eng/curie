@@ -411,6 +411,19 @@ def _campaign_judge(
     return row
 
 
+def _reused_seeds(
+    config: dict[str, Any], fixture: FixtureTarget, candidate: str, evidence: Path
+) -> dict[str, dict[str, Any] | None]:
+    """The recorded seed results a campaign reuses. A deferred seed reuses none."""
+    from proactive_ci_scope import LIVE_SEEDS, deferred_seed, read_seed
+
+    skipped = deferred_seed(config["campaign_seeds"])
+    return {
+        seed: None if seed == skipped else read_seed(evidence, seed, candidate, config, fixture)
+        for seed in LIVE_SEEDS
+    }
+
+
 def _campaign_preflight(
     config: dict[str, Any],
     fixture: FixtureTarget,
@@ -418,14 +431,24 @@ def _campaign_preflight(
     evidence: Path,
     reused: dict[str, dict[str, Any] | None],
 ) -> dict[str, str]:
+    from proactive_ci_scope import (
+        FOLLOWUP,
+        campaign_order,
+        deferred_seed,
+        followup_deferred,
+        read_followup,
+    )
+
     plans = config["campaign_seeds"]
+    # Only a live plan may defer a seed, so a deferral is judged before a
+    # scripted plan skips the campaign checks.
+    skipped = deferred_seed(plans)
     if not any(plan.get("model_mode") == "live" for plan in plans.values()):
         return {}
 
     from proactive_ci_preflight import campaign_preflight
-    from proactive_ci_scope import FOLLOWUP, campaign_order, followup_deferred, read_followup
 
-    if any(plan.get("model_mode") != "live" for plan in plans.values()):
+    if any(plan.get("model_mode") != "live" for seed, plan in plans.items() if seed != skipped):
         raise Unverified("campaign_preflight_slot_authorizations_mixed_models")
     deferred = followup_deferred(plans)
     # A recorded slack-always seed whose raised-level stage is missing keeps
@@ -556,9 +579,10 @@ def verify_live_campaign(
         FOLLOWUP_DEFERRED,
         LIVE_SEEDS,
         SCOPE_SEEDS,
+        SEED_DEFERRED,
         campaign_order,
+        deferred_seed,
         followup_deferred,
-        read_seed,
         record_seed,
     )
 
@@ -568,7 +592,8 @@ def verify_live_campaign(
         raise Unverified("scheduled_campaign_seed_set_invalid")
     order = tuple(seed for seed in campaign_order(plans) if not only_scope or seed in SCOPE_SEEDS)
     deferred = followup_deferred(plans)
-    reused = {seed: read_seed(evidence, seed, candidate, config, fixture) for seed in LIVE_SEEDS}
+    skipped = deferred_seed(plans)
+    reused = _reused_seeds(config, fixture, candidate, evidence)
     preflight = _campaign_preflight(config, fixture, candidate, evidence, reused)
     schedule = run_leg("schedule-read", "live", candidate, config, evidence)
     if schedule["status"] != "pass":
@@ -603,6 +628,15 @@ def verify_live_campaign(
         "slack-always": ("slack-always",),
         "unknown": ("unknown",),
     }
+    if skipped is not None and (not only_scope or skipped in SCOPE_SEEDS):
+        # A deferred seed is never staged or run: its rows stay pending.
+        stages = [skipped, FOLLOWUP] if skipped == "slack-always" else [skipped]
+        for name in seed_rows[skipped]:
+            rows[name] = {
+                **_step(name, candidate, "scheduled fixture", []),
+                "reason": SEED_DEFERRED,
+                "pending_stages": stages,
+            }
     for seed in order:
         prior = reused[seed]
         if prior is not None:
@@ -801,13 +835,11 @@ def execute(
     fixture = FixtureTarget(**config["fixture"])
     if phase == "preflight":
         if "campaign_seeds" in config:
-            from proactive_ci_scope import LIVE_SEEDS, read_seed
+            from proactive_ci_scope import LIVE_SEEDS
 
             if set(config["campaign_seeds"]) != set(LIVE_SEEDS):
                 raise Unverified("scheduled_campaign_seed_set_invalid")
-            reused = {
-                seed: read_seed(evidence, seed, candidate, config, fixture) for seed in LIVE_SEEDS
-            }
+            reused = _reused_seeds(config, fixture, candidate, evidence)
             checks = _campaign_preflight(config, fixture, candidate, evidence, reused)
             if checks:
                 return {"status": "pass", "observations": checks}
