@@ -1830,7 +1830,10 @@ def _scheduled_wait_for_turn(
         elif item.get("pr"):
             return item
         if requests[-1].get("status") in {"cancelled", "expired", "failed"}:
-            raise Unverified("scheduled_turn_failed")
+            cause = requests[-1].get("terminal_cause")
+            raise Unverified(
+                f"scheduled_turn_failed: {cause}" if cause else "scheduled_turn_failed"
+            )
         return None
 
     return fe._wait("scheduled model turn", 900, read, 3)

@@ -249,3 +249,29 @@ def test_install_step_prints_a_failed_verdict_when_npm_cannot_install(tmp_path):
         ["bash", "-c", command], capture_output=True, text=True, env=env, check=False
     )
     assert "SANDBOX_STEP_OK npm-ci" in out.stdout
+
+
+class _Candidate:
+    def __init__(self, request):
+        self.request = request
+
+    def work_item_detail(self, _item_id):
+        return {"requests": [self.request], "decision": None, "pr": None}
+
+
+def _wait(request):
+    import proactive_ci_live
+
+    admission = {"admission": {"work_item_id": "item"}}
+    return proactive_ci_live._scheduled_wait_for_turn(
+        _Candidate(request), admission, needs_decision=False
+    )
+
+
+def test_a_failed_turn_reports_the_cause_the_product_recorded():
+    request = {"status": "failed", "terminal_cause": "no_pull_request"}
+    with pytest.raises(Unverified, match="scheduled_turn_failed: no_pull_request"):
+        _wait(request)
+    with pytest.raises(Unverified) as bare:
+        _wait({"status": "failed"})
+    assert str(bare.value) == "scheduled_turn_failed"
