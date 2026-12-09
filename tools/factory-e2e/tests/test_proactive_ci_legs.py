@@ -4049,7 +4049,6 @@ def test_rehearsal_equivalence_ignores_the_proxy_shape_file(prepared_campaign, m
     other = copy.deepcopy(config)
     other["campaign_preflight"]["proxy"] = {"shape_ref": "/elsewhere/shape.json"}
     other["campaign_preflight"]["slack_app_id"] = "changed"
-    other["campaign_preflight"]["proxy"] = {"shape_ref": "/elsewhere/shape.json"}
     other["install"]["docker_context"] = "somewhere-else"
     inputs = proactive_ci_preflight._campaign_inputs
     assert inputs(config, "example/fixture") == inputs(

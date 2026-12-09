@@ -17,12 +17,26 @@ from datetime import UTC, datetime
 from typing import Any
 
 SCHEMA = 1
-_MAX_TOKENS = re.compile(r"(?i)^max[_-]?tokens$")
+_MAX_TOKENS = re.compile(r"(?i)^max[_-]?(output[_-]?|completion[_-]?)?tokens$")
+# A map key can be a credential, so only a plain structural name survives.
+_PLAIN_KEY = re.compile(r"[a-z][a-z_-]{0,39}")
+_HIDDEN = "<key>"
 
 
 def _shape(value: Any) -> Any:
     if isinstance(value, dict):
-        return {str(key): _shape(child) for key, child in value.items() if key != "payload"}
+        out: dict[str, Any] = {}
+        hidden = 0
+        for key, child in value.items():
+            if key == "payload":
+                continue
+            if isinstance(key, str) and _PLAIN_KEY.fullmatch(key):
+                name = key
+            else:
+                hidden += 1
+                name = _HIDDEN if hidden == 1 else f"{_HIDDEN}#{hidden}"
+            out[name] = _shape(child)
+        return out
     if isinstance(value, list):
         return [_shape(child) for child in value]
     return type(value).__name__

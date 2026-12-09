@@ -85,6 +85,10 @@ def test_an_empty_payload_is_not_a_rule(empty):
         "MaxTokens: 1\n",
         "providers:\n  - max_tokens: 9\n",
         "payload:\n  override:\n    - max_tokens: 9\n",
+        "max_output_tokens: 1\n",
+        "providers:\n  - maxOutputTokens: 1\n",
+        "max_completion_tokens: 1\n",
+        "max-completion-tokens: 1\n",
     ],
 )
 def test_a_max_tokens_key_anywhere_is_flagged(text):
@@ -147,3 +151,38 @@ def test_the_script_writes_nothing_to_disk(tmp_path):
     )
     assert result.returncode == 0
     assert sorted(tmp_path.rglob("*")) == before
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        f"{SENTINEL}:\n  weight: 1\n",
+        f"clients:\n  {SENTINEL}:\n    weight: 1\n",
+        f"clients:\n  - {SENTINEL}: 1\n    name: x\n  - other:\n      {SENTINEL}-2: [a]\n",
+        f"payload:\n  {SENTINEL}: 1\nclients:\n  {SENTINEL}: 2\n",
+        f"{SENTINEL}: 1\nmax_tokens: 5\n",
+    ],
+)
+def test_a_credential_used_as_a_map_key_is_never_printed(text):
+    result = run(text)
+    assert result.returncode == 0
+    assert SENTINEL not in result.stdout
+    assert result.stderr == ""
+    assert "sk-" not in result.stdout
+
+
+def test_keys_that_are_not_plain_names_are_hidden_and_stay_distinct():
+    out = shape(
+        f"clients:\n  {SENTINEL}: 1\n  Other_Key: 2\n  name2: 3\n  7: 4\n  ok-name: 5\n"
+        f"  {'a' * 41}: 6\n  {'a' * 40}: 7\n"
+    )
+    assert out["route_shape"]["clients"] == {
+        "<key>": "int",
+        "<key>#2": "int",
+        "<key>#3": "int",
+        "<key>#4": "int",
+        "<key>#5": "int",
+        "ok-name": "int",
+        "a" * 40: "int",
+    }
+    assert out["max_tokens_rewrite"] is False
