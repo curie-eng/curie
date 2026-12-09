@@ -77,6 +77,7 @@ from .factory_run_handoff import (
     fallback_summary,
     format_handoff,
     safe_tracker_line,
+    successful_summary,
 )
 from .factory_tracker_attention import live_lines
 from .factory_usage import format_usd, request_usage, usage_line
@@ -104,6 +105,7 @@ from .models import (
     ExecutionRequestPhaseReport,
     FactoryBaseTransition,
     FactoryCiObservation,
+    FactoryMaintenanceEvent,
     FactoryQuestionRound,
     FactoryStatusComment,
     FactoryWorkItemDecision,
@@ -1637,6 +1639,110 @@ def _lineage_pr_link(
     return stored_url
 
 
+async def _delivered_line(
+    session: AsyncSession,
+    work_item: WorkItem,
+    request: ExecutionRequest,
+    *,
+    unchanged: bool,
+    target_kind: str,
+    pr_url: str | None,
+) -> str:
+    """The lead sentence naming what a successful run delivered, and where.
+
+    The classification is the lineage's own (#5832 decision 1): a request that
+    owns the lineage's first succeeded publication opened the pull request, a
+    later one pushed a revision to it, and an unchanged continuation pushed
+    nothing. The reply target never decides this; an issue-targeted
+    continuation can carry revisions with no reply target at all.
+    """
+
+    url = pr_url.strip() if isinstance(pr_url, str) and pr_url.strip() else None
+    pr_number = (
+        await session.scalar(
+            select(ThreadPublicationLineage.pr_number).where(
+                ThreadPublicationLineage.id == work_item.publication_lineage_id
+            )
+        )
+        if work_item.publication_lineage_id is not None
+        else None
+    )
+    if url is not None and pr_number is not None:
+        link = f"[{work_item.repository_path}#{pr_number}]({url})"
+    elif url is not None:
+        link = f"[pull request]({url})"
+    else:
+        link = "the pull request"
+    if unchanged:
+        if target_kind == "issue":
+            return f"no change — the existing pull request {link} already covers this request"
+        return "no change — this pull request is unchanged"
+    first = (
+        await session.scalar(
+            select(Publication.execution_request_id)
+            .where(
+                Publication.lineage_id == work_item.publication_lineage_id,
+                Publication.status == "succeeded",
+            )
+            .order_by(Publication.created_at, Publication.id)
+            .limit(1)
+        )
+        if work_item.publication_lineage_id is not None
+        else None
+    )
+    if first == request.id:
+        return f"a new pull request — {link}"
+    return f"a revision pushed to the existing pull request — {link}"
+
+
+async def _recorded_checks_line(
+    session: AsyncSession, request: ExecutionRequest, ci_observation: FactoryCiObservation | None
+) -> str:
+    """The platform's own CI state of a successful run, as the lead shows it.
+
+    A normal success records its CI settlement (`ci_settlement`); the bounded
+    recovery observation covers a run whose checks were still watched after it
+    ended. Neither existing means exactly that: not recorded.
+    """
+
+    observed = await session.scalar(
+        select(FactoryMaintenanceEvent)
+        .where(
+            FactoryMaintenanceEvent.source_request_id == request.id,
+            FactoryMaintenanceEvent.reason == "ci_settlement",
+        )
+        .order_by(FactoryMaintenanceEvent.id.desc())
+        .limit(1)
+    )
+    if observed is not None:
+        if observed.outcome == "green":
+            return (
+                f"passed on head {code_span(observed.head_sha[:7])} "
+                "(platform recorded CI settlement)"
+            )
+        return "none on this pull request (platform recorded CI settlement)"
+    if ci_observation is not None:
+        if ci_observation.status == "completed":
+            if ci_observation.observed_at is not None:
+                when = utc_text(ci_observation.observed_at)
+                return (
+                    f"passed on head {code_span(ci_observation.head_sha)}, "
+                    f"observed {when} after the run ended (platform observed CI)"
+                )
+        elif ci_observation.status == "observing":
+            return (
+                f"still being watched until {utc_text(ci_observation.expires_at)} "
+                "(platform observed CI)"
+            )
+        elif ci_observation.status == "expired":
+            return "not verified within 24 hours (platform observed CI)"
+        return (
+            f"not verified: {code_span(ci_observation.reason or 'invalidated')} "
+            "(platform observed CI)"
+        )
+    return "not recorded by the platform"
+
+
 def github_status_mention(settings: Settings, tracker_kind: str) -> str | None:
     """The GitHub tracker's mention, or None for every other tracker kind.
 
@@ -1929,6 +2035,10 @@ async def _render(
             f"**{safe_tracker_line(state_line[:120])}**  \n{safe_tracker_line(update_line[:200])}"
         )
     ci_observation = await session.get(FactoryCiObservation, request.id)
+    # A successful run (#5832): the comment opens with what was delivered,
+    # where to inspect it, the recorded publication and CI state, and the
+    # attributed owner and action, before any supporting detail.
+    success = result is not None and request.status == "completed" and cause == "completed"
     if result is not None:
         platform_checks: list[tuple[str, str | None, str, str]] = []
         try:
@@ -1960,10 +2070,35 @@ async def _render(
                 run_handoff = RunHandoff.model_validate(row.run_handoff)
             except ValueError:
                 logger.warning("invalid stored run handoff request=%s", request.id)
+        # Only a valid handoff can attribute an answer; without one the lead
+        # names the owner and action unknown and no agent text joins it.
         agent_answer = (
-            agent_no_change_answer(row.detail) if target.kind == "issue" and unchanged else None
+            agent_no_change_answer(row.detail)
+            if target.kind == "issue" and unchanged and run_handoff is not None
+            else None
         )
-        if run_handoff is not None:
+        if success:
+            summary = successful_summary(
+                delivered=await _delivered_line(
+                    session,
+                    work_item,
+                    request,
+                    unchanged=unchanged,
+                    target_kind=target.kind,
+                    pr_url=pr_url,
+                ),
+                publication=(
+                    "none recorded for this request"
+                    if unchanged
+                    else "recorded as succeeded by the platform"
+                ),
+                checks=await _recorded_checks_line(session, request, ci_observation),
+                handoff=run_handoff,
+                platform_checks=platform_checks,
+                agent_answer=agent_answer,
+            )
+            result = summary + "\n### Recorded result\n" + result
+        elif run_handoff is not None:
             summary = format_handoff(
                 run_handoff,
                 no_pull_request=cause == "no_pull_request" and target.kind == "issue",
@@ -2037,7 +2172,9 @@ async def _render(
     elif answer_started and (lead_line is None or result is not None):
         # A final body carries no lead line.
         body = redact_factory_comment(f"{ANSWER_RECEIVED_LINE}\n\n{body}")
-    if ci_observation is not None:
+    # A successful run shows its CI state in the lead (#5832); every other
+    # outcome keeps the closing line.
+    if ci_observation is not None and not success:
         until = ci_observation.expires_at.astimezone(UTC).strftime("%Y-%m-%d %H:%M:%S UTC")
         if ci_observation.status == "observing":
             line = f"Checks are still being watched until {until}."

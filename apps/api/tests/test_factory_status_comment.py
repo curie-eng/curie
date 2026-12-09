@@ -2581,8 +2581,21 @@ def test_merged_lineage_state_refreshes_previously_finalized_comments_idempotent
     assert updated["id"] == comment["id"]
     if terminal == "completed":
         merged_line = f"Pull request merged: https://github.com/{REPO}/pull/77"
-        assert updated["body"].startswith("Completed:")
-        assert "## Run outcome" not in updated["body"]
+        # The successful run (#5832) opens with its outcome lead: what was
+        # delivered, the recorded publication and CI state, and the unknowns
+        # named, before the recorded result and its merge line.
+        assert updated["body"].startswith("## Run outcome\n")
+        assert "- **Delivered:** a new pull request — " in updated["body"]
+        assert "- **Publication:** recorded as succeeded by the platform" in updated["body"]
+        assert "- **Checks:** not recorded by the platform" in updated["body"]
+        assert "- **Next owner:** unknown (nothing reported)" in updated["body"]
+        assert "- **Next action:** unknown (nothing reported)" in updated["body"]
+        assert (
+            updated["body"].index("- **Delivered:**")
+            < updated["body"].index("### Recorded result")
+            < updated["body"].index(f"Completed: https://github.com/{REPO}/pull/77")
+        )
+        assert "### Acceptance-criteria evidence" not in updated["body"]
         assert updated["body"].splitlines().count(merged_line) == 1
         assert updated["body"].index(merged_line) < updated["body"].index("Status:")
     else:
