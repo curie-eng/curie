@@ -21,6 +21,7 @@ from urllib.parse import quote
 import factory_e2e as fe
 from proactive_ci_admission import GENUINE_TRIGGER, SUBSTITUTED_TRIGGER
 from proactive_ci_budget import BudgetRefusal, RelayRoute, reserve_session
+from proactive_ci_bundle import verified_bundle
 from proactive_ci_egress import npm_egress_cidrs, require_npm_egress
 from proactive_ci_observation import (
     SLACK_ANSWER_PENDING,
@@ -715,7 +716,7 @@ def live_repair(
             model=rehearsal.route.model,
             model_base_url=f"http://{pod_ip}:{_RELAY_PORT}",
             model_api_key=rehearsal.route.access_token,
-            bundle_dir=ROOT / "examples" / "coder",
+            bundle_dir=verified_bundle(ROOT, candidate.workdir, config),
         )
         candidate.install(
             egress_cidrs=npm_egress_cidrs(config),
@@ -1539,10 +1540,24 @@ def _scheduled_model(
         directory = evidence / "sessions" / label
         directory.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         directory.mkdir(mode=0o700, exist_ok=True)
-        with running_scripted_model(
-            command, source, transcript, _RELAY_PORT, capture=directory / CAPTURE_FILE
-        ) as usage:
-            yield usage
+        usage: dict[str, Any] = {}
+        try:
+            with running_scripted_model(
+                command, source, transcript, _RELAY_PORT, capture=directory / CAPTURE_FILE
+            ) as usage:
+                yield usage
+        finally:
+            # A session that fails before publishing never reaches the success report, so
+            # keep which tool results the relay served, in order, to show where it stopped.
+            if usage.get("tool_results") is not None:
+                write_observation(
+                    evidence / ("relay-continuation.json" if continuation else "relay.json"),
+                    {
+                        "served": usage.get("served"),
+                        "stopped": usage.get("stopped"),
+                        "tool_results": usage["tool_results"],
+                    },
+                )
         if type(usage.get("served")) is not int or usage["served"] <= 0:
             raise Unverified("scripted_model_transcript_unverified")
         return
@@ -2176,7 +2191,7 @@ def _install_scheduled(
         model=session.route.model if session else fe.DEFAULT_MODEL,
         model_base_url=f"http://{address}:{_RELAY_PORT}",
         model_api_key=session.route.access_token if session else secrets.token_urlsafe(32),
-        bundle_dir=ROOT / "examples" / "coder",
+        bundle_dir=verified_bundle(ROOT, candidate.workdir, config),
     )
     limit = session.route.max_tokens if session else 8192
     if needs_decision:

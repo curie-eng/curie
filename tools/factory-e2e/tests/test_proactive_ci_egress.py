@@ -12,7 +12,7 @@ from proactive_ci_egress import NPM_REGISTRY_HOST, npm_egress_cidrs
 from proactive_ci_fixture import TEMPLATE
 from proactive_ci_observation import Unverified
 from proactive_ci_relay_live import GATE_SOURCE
-from proactive_ci_transcripts import SPECS, build, install_command, status_command
+from proactive_ci_transcripts import SPECS, build, status_command
 
 
 def _resolver(*addresses: str):
@@ -145,7 +145,6 @@ def test_transcripts_run_the_real_commands_in_order_and_publish_only_after_them(
         order = [
             next(i for i, c in enumerate(commands) if marker in c)
             for marker in (
-                "npm ci",
                 "npm test 2>&1); rc=$?",
                 "git diff --cached",
                 "git status --short --untracked",
@@ -231,24 +230,6 @@ def test_gate_reads_the_step_verdict_the_runner_bash_tool_prints():
         == "scripted"
     )
     assert stopped == []
-
-
-def test_install_step_prints_a_failed_verdict_when_npm_cannot_install(tmp_path):
-    fake = tmp_path / "fakebin"
-    fake.mkdir()
-    (fake / "npm").write_text("#!/bin/sh\necho 'npm error code ENOTCACHED' >&2\nexit 1\n")
-    (fake / "npm").chmod(0o755)
-    command = install_command().replace("/workspace", str(tmp_path))
-    env = {"PATH": f"{fake}:/usr/bin:/bin"}
-    out = subprocess.run(
-        ["bash", "-c", command], capture_output=True, text=True, env=env, check=False
-    )
-    assert "SANDBOX_STEP_FAILED npm-ci" in out.stdout
-    (fake / "npm").write_text("#!/bin/sh\necho added 56 packages\n")
-    out = subprocess.run(
-        ["bash", "-c", command], capture_output=True, text=True, env=env, check=False
-    )
-    assert "SANDBOX_STEP_OK npm-ci" in out.stdout
 
 
 class _Candidate:

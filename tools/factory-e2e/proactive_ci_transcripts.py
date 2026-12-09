@@ -1,10 +1,13 @@
 """Scripted-model transcripts for the scheduled CI fixture seeds.
 
-Each turn runs the admitted step's real commands in the sandbox: ``npm ci``,
-``npm test`` red on the seeded failure, the repair, ``npm test`` green, and a
-clean ``git status`` before publication. The relay's gate stops the session when
-any of them fails, so a sandbox that cannot install dependencies ends with no
-pull request, the way a live model's session does. Run:
+Each turn runs the admitted step's real commands in the sandbox. The runner
+installs the dependencies itself before the model starts, from the check the
+harness declares in the bundle (``npm ci``), and its preamble authorizes nothing
+else, so no turn installs anything: ``npm test`` red on the seeded failure, the
+repair, ``npm test`` green, and a clean ``git status`` before publication. The
+relay's gate stops the session when any of them fails, so a sandbox without the
+installed dependencies ends at the red-test step with no pull request, the way a
+live model's session does. Run:
 
     proactive_ci_transcripts.py OUT_DIR [--resume-lane FILE]
 
@@ -231,12 +234,6 @@ def _verdict(condition: str, step: str) -> str:
     return f"if {condition}; then echo {OK} {step}; else echo {FAILED} {step}; fi"
 
 
-def install_command() -> str:
-    return "cd /workspace && npm ci --no-audit --no-fund 2>&1 | tail -5; " + _verdict(
-        '[ "${PIPESTATUS[0]}" -eq 0 ]', "npm-ci"
-    )
-
-
 def red_command() -> str:
     # Red for the seeded reason only: a missing vitest exits nonzero with no FAIL line.
     return (
@@ -310,7 +307,7 @@ def _turn(name: str, spec: Spec, prefix: str, *, resume: bool) -> list[dict[str,
         }
 
     body = (
-        f"{spec.why} Verified in the sandbox: npm ci installed the dependencies, npm test failed "
+        f"{spec.why} Verified in the sandbox: npm test failed "
         "before the change and passes after it, and the working tree holds only the repair."
     )
     out: list[dict[str, Any]] = [
@@ -337,12 +334,6 @@ def _turn(name: str, spec: Spec, prefix: str, *, resume: bool) -> list[dict[str,
             ],
             "stop_reason": "tool_use",
         },
-        bash(
-            "02",
-            "Install the dependencies",
-            install_command(),
-            "Installing the dependencies the workflow's Vitest step needs.",
-        ),
         bash(
             "03",
             "Run the Unit tests (vitest) step command",
