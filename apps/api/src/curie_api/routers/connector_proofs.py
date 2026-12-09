@@ -14,7 +14,7 @@ import math
 import time
 import uuid
 from dataclasses import dataclass
-from datetime import UTC
+from datetime import UTC, datetime
 from typing import Annotated
 
 from curie_connector_auth import ProofRefused
@@ -57,7 +57,6 @@ from ..schemas.connectors import (
     WorkloadExchangeRequest,
     WorkloadExchangeResponse,
 )
-from .approvals import _expired as approval_expired
 
 router = APIRouter(prefix="/v1/connector-proofs", tags=["connector proofs"])
 internal_router = APIRouter(
@@ -534,7 +533,13 @@ async def read_approval_status(
             headers={"Cache-Control": "no-store"},
         )
     stored, resolved_at = approval.status, approval.resolved_at
-    lapsed = stored == ApprovalStatus.pending and approval_expired(approval)
+    # The resolve path's deadline rule: naive UTC, as the column stores it.
+    now = datetime.now(UTC).replace(tzinfo=None)
+    lapsed = (
+        stored == ApprovalStatus.pending
+        and approval.expires_at is not None
+        and approval.expires_at <= now
+    )
     await session.rollback()
     if lapsed:
         return ApprovalStatusResponse(status="expired", terminal=True, resolved_at=None)
