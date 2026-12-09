@@ -80,24 +80,14 @@ _COOKIE_BARE = re.compile(r"[^\r\n\"']+")
 _BEARER = re.compile(
     r"(?i)\b(bearer)[ \t]+(?:(?P<q>\\?[\"'])(?:(?!(?P=q))[^\r\n])*(?P=q)|[^\s\"',;]{8,})"
 )
+# YAML header: `name:` or `name: |` with nothing else on the line. Matched on a body
+# that has no leading or trailing blanks, so no pattern has to absorb them.
 _BLOCK_HEADER = re.compile(
-    r"^(?P<indent>[ \t]*)(?:-[ \t]+)?[\"']?(?P<name>[A-Za-z_][\w.\-]{0,127})[\"']?[ \t]*:"
-    r"(?P<rest>[ \t]*(?:[|>][+-]?[0-9]?)?)[ \t]*$"
+    r"(?:-[ \t]+)?[\"']?(?P<name>[A-Za-z_][\w.\-]{0,127})[\"']?:(?:[ \t]+[|>][+-]?[0-9]?)?"
 )
-_BLOCK_LINE = re.compile(
-    r"^(?P<lead>[ \t]*(?:-[ \t]+)*"
-    r"(?:[\"']?[A-Za-z_][\w.\-]{0,127}[\"']?[ \t]*:(?=[ \t]+\S))?[ \t]*)"
-    r"(?P<value>\S.*?)[ \t]*$"
-)
-_MAPPING_KEY_ONLY = re.compile(
-    r"^[ \t]*(?:-[ \t]+)?[\"']?[A-Za-z_][\w.\-]{0,127}[\"']?[ \t]*:[ \t]*$"
-)
-_JSON_SCALAR = re.compile(
-    r'(?P<key>"(?:[^"\\]|\\.)*"(?=[ \t\r\n]*:))|(?P<str>"(?:[^"\\]|\\.)*")'
-    r"|(?P<num>-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)"
-)
+_KEY_COLON = re.compile(r"[\"']?[A-Za-z_][\w.\-]{0,127}[\"']?[ \t]*:(?=[ \t]|$)")
 BLOCK_LIMIT = 65536
-BLOCK_BUDGET = 8 << 20
+BLOCK_BUDGET = 2 << 20
 
 
 def names_a_secret(name):
@@ -160,12 +150,31 @@ def _json_block_end(text, start, budget):
 
 
 def _redact_json_block(block):
-    def hide(m):
-        return (
-            m.group(0) if m.group("key") else '"' + REDACTED + '"' if m.group("str") else REDACTED
-        )
-
-    return _JSON_SCALAR.sub(hide, block)
+    """Hide every string value and number in a JSON (or flow YAML) block; keep keys."""
+    out, i, n = [], 0, len(block)
+    while i < n:
+        ch = block[i]
+        if ch == '"':
+            j = i + 1
+            while j < n and block[j] != '"':
+                j += 2 if block[j] == "\\" else 1
+            j = min(j + 1, n)
+            k = j
+            while k < n and block[k] in " \t\r\n":
+                k += 1
+            is_key = k < n and block[k] == ":"
+            out.append(block[i:j] if is_key else '"' + REDACTED + '"')
+            i = j
+        elif ch.isdigit() or (ch == "-" and i + 1 < n and block[i + 1].isdigit()):
+            j = i + 1
+            while j < n and (block[j].isdigit() or block[j] in ".eE+-"):
+                j += 1
+            out.append(REDACTED)
+            i = j
+        else:
+            out.append(ch)
+            i += 1
+    return "".join(out)
 
 
 def _value_end(text, at, name, budget):
@@ -218,24 +227,42 @@ def _redact_bindings(text):
     return "".join(out)
 
 
+def _scalar_start(body):
+    """Index in `body` where a YAML line's scalar begins, or None for a key-only line."""
+    i, n = 0, len(body)
+    while True:
+        while i < n and body[i] in " \t":
+            i += 1
+        if i < n - 1 and body[i] == "-" and body[i + 1] in " \t":
+            i += 1
+            continue
+        key = _KEY_COLON.match(body, i)
+        if key is None:
+            break
+        i = key.end()
+    return i if i < n else None
+
+
 def _redact_yaml_blocks(text):
     """Hide every scalar nested under a YAML key whose name is secret."""
     lines = text.split("\n")
     out, i = [], 0
     while i < len(lines):
         out.append(lines[i])
-        header = _BLOCK_HEADER.match(lines[i].rstrip("\r"))
+        body = lines[i].strip(" \t\r")
+        header = _BLOCK_HEADER.fullmatch(body)
+        indent = len(lines[i]) - len(lines[i].lstrip(" \t"))
         i += 1
         if header is None or not names_a_secret(header.group("name")):
             continue
-        indent = len(header.group("indent").expandtabs())
         while i < len(lines):
-            line = lines[i].rstrip("\r")
-            if line.strip() and len(line) - len(line.lstrip()) <= indent:
+            line = lines[i].rstrip(" \t\r")
+            body = line.lstrip(" \t")
+            if body and len(line) - len(body) <= indent:
                 break
-            if line.strip() and not _MAPPING_KEY_ONLY.match(line):
-                m = _BLOCK_LINE.match(line)
-                lines[i] = m.group("lead") + REDACTED if m else lines[i]
+            start = _scalar_start(body) if body else None
+            if start is not None:
+                lines[i] = line[: len(line) - len(body) + start] + REDACTED
             out.append(lines[i])
             i += 1
     return "\n".join(out)

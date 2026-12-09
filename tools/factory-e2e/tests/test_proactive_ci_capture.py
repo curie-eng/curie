@@ -1153,17 +1153,34 @@ def test_scrub_keeps_numbers_usage_and_unrelated_strings():
     assert proactive_ci_capture.scrub(value, (), None) == value
 
 
-def test_redaction_cost_stays_linear_on_hostile_input():
+@pytest.mark.parametrize(
+    "build",
+    [
+        # The inputs CodeQL named for the redaction patterns, plus the other hostile shapes.
+        lambda n: "token=" + '"' + '\\"' * n,
+        lambda n: '{"credentials": {"a": "' + '\\"' * n,
+        lambda n: "secrets:\nA:" + "\t" * n,
+        lambda n: "secrets:\n  - !" + "\t" * n,
+        lambda n: "secrets:\n" + "\t" * n + "x",
+        lambda n: "secrets:\n  k:" + "\t" * n + "v",
+        lambda n: "secrets:" + "\t" * n + "x",
+        lambda n: "secrets:\n  a: b" + "\t" * n + "x",
+        lambda n: "tok" + "\t" * n,
+        lambda n: "Bearer " + "\t" * n,
+        lambda n: "_" * n,
+        lambda n: "x-" * n,
+        lambda n: "k_" + 'token="\\' * n,
+        lambda n: "_GH='".replace("_GH", "GITHUB_TOKEN") * n,
+        lambda n: "token={" * n,
+        lambda n: "token:\n" * n,
+        lambda n: "secrets:\n" + "  - a\n" * n,
+    ],
+)
+def test_redaction_cost_stays_linear_on_hostile_input(build):
     import time
 
-    hostile = [
-        'k_token="\\' * 150000,
-        "a" * 1_200_000,
-        "_" * 1_200_000,
-        "x-" * 600_000,
-        f"{_GH}='" * 150000,
-    ]
+    text = build(150_000)
     started = time.monotonic()
-    for text in hostile:
-        redact(text)
-    assert time.monotonic() - started < 20
+    redact(text)
+    # A quadratic pattern needs minutes on this size; linear code needs well under a second.
+    assert time.monotonic() - started < 5
