@@ -85,6 +85,7 @@ SCOPE_SCHEMA: dict[str, Any] = {
             "description": "The autonomy level the change needs, 0 to 4, or unknown.",
             "anyOf": [
                 {"type": "integer", "minimum": 0, "maximum": LEVEL_MAX},
+                {"type": "string", "pattern": r"^\s*[0-4]\s*$"},
                 {"type": "string", "enum": ["unknown"]},
             ],
         },
@@ -108,11 +109,48 @@ _PENDING_ENDING = (
 )
 
 
+_LEVEL_ERROR = (
+    'required_level must be an integer from 0 to 4 (for example 1, not "1"), or the string unknown'
+)
+
+
+def normalize_required_level(level: Any) -> Any:
+    """Coerce string ``"0"``..``"4"`` (surrounding whitespace allowed) to ``int``."""
+
+    if isinstance(level, str) and level != "unknown":
+        stripped = level.strip()
+        if len(stripped) == 1 and "0" <= stripped <= "4":
+            return int(stripped)
+    return level
+
+
+def normalize_scope_args(args: Any) -> Any:
+    """Return ``args`` with numeric-string ``required_level`` normalized to ``int``."""
+
+    if not isinstance(args, dict) or "required_level" not in args:
+        return args
+    normalized_level = normalize_required_level(args["required_level"])
+    if normalized_level is args["required_level"]:
+        return args
+    return {**args, "required_level": normalized_level}
+
+
+def scope_bounds_error(issues: list[str]) -> str:
+    """Format bounds violations into the plain tool error message."""
+
+    return (
+        "The scope was not checked, because the input is outside its bounds: "
+        + "; ".join(issues)
+        + ". Correct it and call again before publishing."
+    )
+
+
 def scope_input_issues(args: Any) -> list[str]:
     """The bounds ``args`` violates, as plain sentences; empty when it is valid."""
 
     if not isinstance(args, dict):
         return ["the input must be an object with patch, category, evidence and required_level"]
+    args = normalize_scope_args(args)
     issues: list[str] = []
     expected = {"patch", "category", "evidence", "required_level"}
     if set(args) - expected:
@@ -144,7 +182,7 @@ def scope_input_issues(args: Any) -> list[str]:
         )
     level = args.get("required_level")
     if level != "unknown" and not (type(level) is int and 0 <= level <= LEVEL_MAX):
-        issues.append("required_level must be an integer from 0 to 4, or unknown")
+        issues.append(_LEVEL_ERROR)
     return issues
 
 
@@ -204,22 +242,19 @@ def scope_handler(
             return await _propose(args)
 
     async def _propose(args: dict[str, Any]) -> dict[str, Any]:
-        issues = scope_input_issues(args)
+        normalized = normalize_scope_args(args)
+        issues = scope_input_issues(normalized)
         if issues:
-            return _error(
-                "The scope was not checked, because the input is outside its bounds: "
-                + "; ".join(issues)
-                + ". Correct it and call again before publishing."
-            )
+            return _error(scope_bounds_error(issues))
         try:
             status, raw = await _post(
                 url,
                 token,
                 {
-                    "patch": args["patch"],
-                    "category": args["category"],
-                    "evidence": list(args["evidence"]),
-                    "required_level": args["required_level"],
+                    "patch": normalized["patch"],
+                    "category": normalized["category"],
+                    "evidence": list(normalized["evidence"]),
+                    "required_level": normalized["required_level"],
                 },
                 timeout=_SCOPE_TIMEOUT_SECONDS,
                 limit=_SCOPE_MAX_BYTES,
