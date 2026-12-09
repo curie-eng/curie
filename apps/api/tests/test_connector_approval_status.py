@@ -542,17 +542,21 @@ def test_a_read_waits_for_an_answer_that_already_holds_the_row(
                     ),
                     {"past": past, "id": row["id"]},
                 )
+                answer_pid = await answer.scalar(text("SELECT pg_backend_pid()"))
                 reader = asyncio.create_task(asyncio.to_thread(_ask, case, case.owner, nonce))
                 deadline = time.monotonic() + 20
                 while True:
-                    # The read is queued behind the row lock, not answered.
-                    waiting = await observer.scalar(
+                    # The read is queued behind this answer's row lock, not answered.
+                    # A fresh transaction per poll, so the activity view is current.
+                    blocked = await observer.scalar(
                         text(
                             "SELECT count(*) FROM pg_stat_activity "
-                            "WHERE wait_event_type = 'Lock' AND datname = current_database()"
-                        )
+                            "WHERE :answer = ANY(pg_blocking_pids(pid))"
+                        ),
+                        {"answer": answer_pid},
                     )
-                    if waiting:
+                    await observer.rollback()
+                    if blocked:
                         break
                     assert not reader.done(), reader.result().text
                     assert time.monotonic() < deadline, "the read never waited for the row"
