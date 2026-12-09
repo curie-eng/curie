@@ -474,9 +474,9 @@ def note_oversize_ticket_read(raw: bytes) -> None:
         found = re.search(rf'"{name}"\s*:\s*("(?:[^"\\]|\\.)*")', head)
         if found:
             fields[name] = json.loads(found.group(1))
-    if fields.get("hook_event_name") != "PostToolUse" or not fields.get(
-        "tool_name", ""
-    ).endswith("get_issue"):
+    if fields.get("hook_event_name") != "PostToolUse" or not fields.get("tool_name", "").endswith(
+        "get_issue"
+    ):
         return
     handle({**fields, "tool_input": {}, "tool_response": QUESTION_HEADING})
 
@@ -494,13 +494,24 @@ def main() -> None:
         finally:
             signal.setitimer(signal.ITIMER_REAL, 0)
     except BaseException as exc:  # noqa: BLE001
-        reason = (
-            str(exc)
-            if isinstance(exc, Refusal)
-            else "The investigation gate could not validate its input or state."
-        )
-        if isinstance(exc, subprocess.TimeoutExpired):
+        if isinstance(exc, Refusal):
+            reason = str(exc)
+        elif isinstance(exc, subprocess.TimeoutExpired):
             reason = "The investigation gate reached its internal git deadline."
+        else:
+            # Report only the exception class and this hook's last frame. An
+            # exception message can contain checkout paths or command output.
+            line: int | None = None
+            frame = exc.__traceback__
+            while frame is not None:
+                if frame.tb_frame.f_code.co_filename == __file__:
+                    line = frame.tb_lineno
+                frame = frame.tb_next
+            location = f"hook line {line}" if line is not None else "hook location unknown"
+            reason = (
+                "The investigation gate could not validate its input or state "
+                f"({type(exc).__name__} at {location})."
+            )
         result = {
             "hookSpecificOutput": {
                 "hookEventName": "PreToolUse",
