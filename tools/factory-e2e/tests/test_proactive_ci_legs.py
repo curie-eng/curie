@@ -1916,6 +1916,7 @@ def test_live_scheduled_repair_uses_the_exact_head_and_model_mode(
     secret_ref.write_text("fixture-only-secret")
 
     class Candidate:
+        workdir = tmp_path
         config = live.fe.load_config(
             {
                 "CURIE_FACTORY_APP_ID": "1",
