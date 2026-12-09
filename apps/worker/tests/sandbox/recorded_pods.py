@@ -134,11 +134,12 @@ def startup_events(pod_name: str, containers: list[str], *, uid: str, start: dat
 def client(api: Any) -> KubernetesSandboxClient:
     """The production client over ``api``, which answers both API groups."""
 
-    built = KubernetesSandboxClient.__new__(KubernetesSandboxClient)
-    built._api = api  # type: ignore[attr-defined]
-    built._core_api = api  # type: ignore[attr-defined]
-    built._namespace = NAMESPACE  # type: ignore[attr-defined]
-    return built
+    return KubernetesSandboxClient(
+        NAMESPACE,
+        api=api,
+        core_api=api,
+        inventory_api_factory=lambda: (api, api),
+    )
 
 
 def templates(spec: dict[str, Any]) -> dict[tuple[str, str], dict[str, Any]]:

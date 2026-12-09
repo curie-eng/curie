@@ -4,10 +4,13 @@ from __future__ import annotations
 
 import copy
 import json
+import logging
+import re
 import sys
 import threading
 import time as real_time
 from collections.abc import Callable, Iterator, Mapping
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
@@ -35,8 +38,9 @@ from otel_fixtures import install  # noqa: E402
 
 
 class InventoryAPI(_FakeApi):
-    def __init__(self) -> None:
+    def __init__(self, *, max_timeout: float = 5.0) -> None:
         super().__init__()
+        self.max_timeout = max_timeout
         self.pods: list[kube.V1Pod] = []
         self.pod_list_error: Exception | None = None
         self.pod_list_calls: list[float] = []
@@ -46,14 +50,14 @@ class InventoryAPI(_FakeApi):
 
     def list_namespaced_pod(self, namespace: str, **kwargs: Any) -> SimpleNamespace:
         assert namespace == "test-ns"
-        assert 0 < kwargs["_request_timeout"] <= 1.0
+        assert 0 < kwargs["_request_timeout"] <= self.max_timeout
         self.pod_list_calls.append(kwargs["_request_timeout"])
         if self.pod_list_error is not None:
             raise self.pod_list_error
         return SimpleNamespace(items=self.pods)
 
     def read_runtime_class(self, name: str, *, _request_timeout: float) -> SimpleNamespace:
-        assert 0 < _request_timeout <= 1.0
+        assert 0 < _request_timeout <= self.max_timeout
         self.runtime_reads.append(name)
         if self.runtime_error is not None:
             raise self.runtime_error
@@ -812,7 +816,11 @@ def test_reap_with_slow_healthy_lists_reconciles_admission(
     }
     config = replace(
         _substrate_config(
-            {"CURIE_NAMESPACE": "test-ns", "CURIE_SANDBOX_ADMISSION": json.dumps(admission)}
+            {
+                "CURIE_NAMESPACE": "test-ns",
+                "CURIE_SANDBOX_ADMISSION": json.dumps(admission),
+                "CURIE_CAPACITY_INVENTORY_TIMEOUT_SECONDS": "1.0",
+            }
         ),
         namespace="test-ns",
         key_prefix=key_prefix,
@@ -942,22 +950,15 @@ def _streaming_inventory_server(
     serving.start()
     configuration = kube.Configuration()
     configuration.host = f"http://127.0.0.1:{server.server_address[1]}"
-    # As KubernetesSandboxClient.__init__ sets it: no urllib3 retries.
-    configuration.retries = 0
-    api_client = kube.ApiClient(configuration=configuration)
-    client = k8s_module.KubernetesSandboxClient.__new__(k8s_module.KubernetesSandboxClient)
-    client._configuration = configuration  # type: ignore[attr-defined]
-    client._api = kube.CustomObjectsApi(api_client)  # type: ignore[attr-defined]
-    client._core_api = kube.CoreV1Api(api_client)  # type: ignore[attr-defined]
-    client._namespace = "test-ns"  # type: ignore[attr-defined]
+    client = k8s_module.KubernetesSandboxClient("test-ns", configuration=configuration)
     try:
         yield client, release
     finally:
         release.set()
+        client.close()
         server.shutdown()
         server.server_close()
         serving.join(timeout=5)
-        api_client.close()
 
 
 def test_inventory_fast_failure_does_not_wait_for_slow_siblings_over_real_sockets() -> None:
@@ -992,3 +993,410 @@ def test_inventory_slow_healthy_lists_end_at_the_deadline_over_real_sockets() ->
         elapsed = real_time.monotonic() - started
         release.set()
     assert 0.9 <= elapsed < 1.5
+
+
+# -- #6161: per-thread ApiClients, configurable timeout, and timeout warning --
+
+
+class _EmptyAdmissionAffinity:
+    """Minimal AffinityStore stub for admission reconciliation without Valkey."""
+
+    def admission_entries(self, namespace: str, quota_name: str) -> dict[str, Any]:
+        del namespace, quota_name
+        return {}
+
+
+def _admission_env(extra: Mapping[str, str] | None = None) -> dict[str, str]:
+    hard = {
+        "pods": "4",
+        "requests.cpu": "2",
+        "requests.memory": "2Gi",
+        "limits.cpu": "4",
+        "limits.memory": "4Gi",
+    }
+    admission = {
+        "quota_name": "acme-sandbox-quota",
+        "priority_class": "acme-sandbox",
+        "ceiling": 4,
+        "hard": hard,
+    }
+    return {
+        "CURIE_NAMESPACE": "test-ns",
+        "CURIE_SANDBOX_ADMISSION": json.dumps(admission),
+        **(dict(extra) if extra is not None else {}),
+    }
+
+
+def _write_local_kubeconfig(path: Path, host: str, token: str) -> Path:
+    kubeconfig = {
+        "apiVersion": "v1",
+        "kind": "Config",
+        "clusters": [{"name": "local", "cluster": {"server": host}}],
+        "users": [{"name": "local", "user": {"token": token}}],
+        "contexts": [{"name": "local", "context": {"cluster": "local", "user": "local"}}],
+        "current-context": "local",
+    }
+    path.write_text(json.dumps(kubeconfig), encoding="utf-8")
+    return path
+
+
+def test_concurrent_inventory_does_not_starve_on_shared_api_client_or_one_second_cap(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # A fast local API server holds each LIST for 50 ms, and each ApiClient's
+    # RESTClientObject is gated to 2 concurrent requests (modeling shared-client
+    # contention rather than urllib3's block=False connection churn verbatim).
+    # Sharing one ApiClient across 16 concurrent calls (48 LISTs) serializes
+    # them past 1.0 s and times out, while per-thread ApiClients complete all
+    # calls without timing out.
+    stop = threading.Event()
+    body = b'{"kind": "List", "apiVersion": "v1", "metadata": {}, "items": []}'
+
+    class _FastHandler(BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            stop.wait(timeout=0.05)
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            try:
+                self.wfile.write(body)
+            except OSError:
+                return
+
+        def log_message(self, format: str, *args: object) -> None:
+            return
+
+    class _LargeBacklogHTTPServer(ThreadingHTTPServer):
+        # Default TCPServer.request_queue_size is 5, which drops SYNs under 48
+        # simultaneous connects and triggers a 1 s kernel SYN retransmit.
+        request_queue_size = 128
+
+    server = _LargeBacklogHTTPServer(("127.0.0.1", 0), _FastHandler)
+    serving = threading.Thread(target=server.serve_forever, daemon=True)
+    serving.start()
+    previous_default = kube.Configuration.get_default_copy()
+    kubeconfig = _write_local_kubeconfig(
+        tmp_path / "kubeconfig.json",
+        f"http://127.0.0.1:{server.server_address[1]}",
+        "inventory-test-token-PLACEHOLDER",
+    )
+    client: k8s_module.KubernetesSandboxClient | None = None
+    shared_client: k8s_module.KubernetesSandboxClient | None = None
+    try:
+        # Force the kubeconfig branch even if a test host sets in-cluster env.
+        monkeypatch.setattr(
+            k8s_module.k8s_config,
+            "load_incluster_config",
+            lambda: (_ for _ in ()).throw(k8s_module.k8s_config.ConfigException("local test")),
+        )
+        client = k8s_module.KubernetesSandboxClient("test-ns", kubeconfig=str(kubeconfig))
+
+        real_request = kube.rest.RESTClientObject.request
+        gate_lock = threading.Lock()
+        per_client_gates: dict[int, threading.BoundedSemaphore] = {}
+        seen_rest_clients: set[int] = set()
+
+        def gated_request(rest_self: Any, *args: Any, **kwargs: Any) -> Any:
+            client_id = id(rest_self)
+            with gate_lock:
+                seen_rest_clients.add(client_id)
+                sem = per_client_gates.setdefault(client_id, threading.BoundedSemaphore(2))
+            with sem:
+                return real_request(rest_self, *args, **kwargs)
+
+        monkeypatch.setattr(kube.rest.RESTClientObject, "request", gated_request)
+
+        recorded_timeouts: list[float] = []
+        timeouts_lock = threading.Lock()
+        real_inventory = client.capacity_inventory
+
+        def recording_inventory(**kwargs: Any) -> CapacityInventory:
+            with timeouts_lock:
+                recorded_timeouts.append(float(kwargs["request_timeout_seconds"]))
+            return real_inventory(**kwargs)
+
+        monkeypatch.setattr(client, "capacity_inventory", recording_inventory)
+
+        config = _substrate_config(_admission_env())
+        substrate = SandboxSubstrate(
+            client,
+            _EmptyAdmissionAffinity(),  # type: ignore[arg-type]
+            config,
+        )
+        concurrency = 16
+        start_barrier = threading.Barrier(concurrency, timeout=5)
+
+        def run_one(_index: int) -> CapacityInventory:
+            start_barrier.wait()
+            return substrate._reconcile_admission()  # noqa: SLF001
+
+        with ThreadPoolExecutor(max_workers=concurrency) as callers:
+            results = list(callers.map(run_one, range(concurrency)))
+
+        assert len(results) == concurrency
+        assert all(isinstance(item, CapacityInventory) for item in results)
+        main_rest_client_id = id(client._api.api_client.rest_client)  # noqa: SLF001
+        assert main_rest_client_id not in seen_rest_clients
+        assert len(seen_rest_clients) >= 3
+        assert recorded_timeouts == [5.0] * concurrency
+
+        # Control on the exact same server and per-client gate: sharing one
+        # ApiClient with a 1.0 s budget (the old shape) times out.
+        shared_seen: set[int] = set()
+        seen_rest_clients.clear()
+        shared_config = copy.copy(client._configuration)  # noqa: SLF001
+        assert shared_config is not None
+        shared_api_client = kube.ApiClient(configuration=shared_config)
+        shared_custom = kube.CustomObjectsApi(shared_api_client)
+        shared_core = kube.CoreV1Api(shared_api_client)
+        shared_client = k8s_module.KubernetesSandboxClient(
+            "test-ns",
+            configuration=shared_config,
+            api=shared_custom,
+            core_api=shared_core,
+            inventory_api_factory=lambda: (shared_custom, shared_core),
+        )
+        control_barrier = threading.Barrier(concurrency, timeout=5)
+
+        def run_shared(_index: int) -> CapacityInventory | BaseException:
+            control_barrier.wait()
+            try:
+                assert shared_client is not None
+                return shared_client.capacity_inventory(
+                    priority_class="acme-sandbox",
+                    known_claim_resources={},
+                    request_timeout_seconds=1.0,
+                )
+            except BaseException as exc:  # noqa: BLE001 - assert control timed out
+                return exc
+
+        try:
+            with ThreadPoolExecutor(max_workers=concurrency) as callers:
+                control_outcomes = list(callers.map(run_shared, range(concurrency)))
+        finally:
+            shared_api_client.close()
+        shared_seen.update(seen_rest_clients)
+        assert shared_seen == {id(shared_api_client.rest_client)}
+        assert any(isinstance(outcome, TimeoutError) for outcome in control_outcomes)
+    finally:
+        stop.set()
+        if shared_client is not None:
+            shared_client.close()
+        if client is not None:
+            close = getattr(client, "close", None)
+            if callable(close):
+                close()
+            else:
+                client._api.api_client.close()  # noqa: SLF001
+        server.shutdown()
+        server.server_close()
+        serving.join(timeout=5)
+        kube.Configuration.set_default(previous_default)
+
+
+def test_capacity_inventory_timeout_configurable_via_substrate_config(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def run_case(
+        *,
+        env_extra: Mapping[str, str] | None,
+        list_latency: float,
+        deadline_seconds: float | None = None,
+    ) -> tuple[CapacityInventory, float]:
+        api = InventoryAPI(max_timeout=10.0)
+        _seed_owned_inventory(api)
+        client = _client(api)
+        bounds: list[float] = []
+        real_inventory = client.capacity_inventory
+
+        def recording_inventory(**kwargs: Any) -> CapacityInventory:
+            bounds.append(float(kwargs["request_timeout_seconds"]))
+            return real_inventory(**kwargs)
+
+        monkeypatch.setattr(client, "capacity_inventory", recording_inventory)
+        clock = _SimulatedClock()
+        _slow_inventory_lists(
+            api, monkeypatch, clock, dict.fromkeys(_INVENTORY_LISTS, list_latency)
+        )
+        substrate = SandboxSubstrate(
+            client,
+            _EmptyAdmissionAffinity(),  # type: ignore[arg-type]
+            _substrate_config(_admission_env(env_extra)),
+        )
+        deadline = (
+            None if deadline_seconds is None else real_time.monotonic() + deadline_seconds
+        )
+        inventory = substrate._reconcile_admission(deadline=deadline)  # noqa: SLF001
+        assert len(bounds) == 1
+        return inventory, bounds[0]
+
+    # 1. Default (5.0 s) completes 1.5 s LISTs that would fail under the 1.0 s cap.
+    inventory, default_bound = run_case(env_extra=None, list_latency=1.5)
+    assert inventory.claims == frozenset({"pending-claim"})
+    assert default_bound == 5.0
+
+    # 2. Custom override above default (7.5 s) completes 6.0 s LISTs.
+    inventory_long, long_bound = run_case(
+        env_extra={"CURIE_CAPACITY_INVENTORY_TIMEOUT_SECONDS": "7.5"},
+        list_latency=6.0,
+    )
+    assert inventory_long.claims == frozenset({"pending-claim"})
+    assert long_bound == 7.5
+
+    # 3. Tighter caller deadline still bounds the request below the configured timeout.
+    inventory_tight, tight_bound = run_case(
+        env_extra={"CURIE_CAPACITY_INVENTORY_TIMEOUT_SECONDS": "7.5"},
+        list_latency=0.2,
+        deadline_seconds=0.4,
+    )
+    assert inventory_tight.claims == frozenset({"pending-claim"})
+    assert 0 < tight_bound <= 0.4
+
+
+def test_capacity_inventory_timeout_logs_elapsed_and_configured_timeout_without_secrets(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    secret_token = "secret-bearer-token-PLACEHOLDER"
+    secret_body_marker = "SECRET-OBJECT-BODY-MARKER"
+    secret_url_marker = "secret-query-token-PLACEHOLDER"
+    release = threading.Event()
+
+    class _SlowSecretHandler(BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Connection", "close")
+            self.end_headers()
+            try:
+                payload = (
+                    '{"kind": "List", "apiVersion": "v1", "metadata": {"marker": "'
+                    + secret_body_marker
+                    + '"}, "items": ['
+                ).encode()
+                self.wfile.write(payload)
+                self.wfile.flush()
+                for _ in range(4):
+                    if release.wait(timeout=0.15):
+                        break
+                    self.wfile.write(b" ")
+                    self.wfile.flush()
+                self.wfile.write(b"]}")
+            except OSError:
+                return
+
+        def log_message(self, format: str, *args: object) -> None:
+            return
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _SlowSecretHandler)
+    serving = threading.Thread(target=server.serve_forever, daemon=True)
+    serving.start()
+    configuration = kube.Configuration()
+    configuration.host = f"http://127.0.0.1:{server.server_address[1]}"
+    configuration.api_key = {"authorization": f"Bearer {secret_token}"}
+    client = k8s_module.KubernetesSandboxClient("test-ns", configuration=configuration)
+    try:
+        caplog.set_level(logging.WARNING, logger="curie_worker.sandbox.k8s")
+        with pytest.raises(TimeoutError, match="capacity inventory deadline expired"):
+            client.capacity_inventory(
+                priority_class="acme-sandbox",
+                known_claim_resources={},
+                request_timeout_seconds=0.25,
+            )
+    finally:
+        release.set()
+        client.close()
+        server.shutdown()
+        server.server_close()
+        serving.join(timeout=5)
+
+    timeout_warnings = [
+        record.getMessage()
+        for record in caplog.records
+        if record.levelno == logging.WARNING and "timed out after" in record.getMessage()
+    ]
+    assert len(timeout_warnings) == 1
+    match = re.search(
+        r"timed out after ([0-9]+\.[0-9]+)s \(configured timeout ([0-9]+\.[0-9]+)s",
+        timeout_warnings[0],
+    )
+    assert match is not None, timeout_warnings[0]
+    assert float(match.group(1)) >= 0.2
+    assert float(match.group(2)) == pytest.approx(0.25)
+    for record in caplog.records:
+        msg = record.getMessage()
+        assert secret_token not in msg
+        assert secret_body_marker not in msg
+
+    # Case 2: urllib3 MaxRetryError wrapping ReadTimeoutError also logs warning
+    # without leaking any secret-bearing URL or reason text.
+    caplog.clear()
+    api = InventoryAPI()
+    cause = ReadTimeoutError(
+        None, f"/api/v1/namespaces/test-ns/pods?token={secret_url_marker}", "read timed out"
+    )
+    api.pod_list_error = MaxRetryError(None, cause.url, cause)
+    _slow_inventory_lists(api, monkeypatch, _SimulatedClock(), dict.fromkeys(_INVENTORY_LISTS, 0.0))
+    with pytest.raises(MaxRetryError):
+        _client(api).capacity_inventory(
+            priority_class="acme-sandbox",
+            known_claim_resources={},
+            request_timeout_seconds=0.35,
+        )
+    retry_warnings = [
+        record.getMessage()
+        for record in caplog.records
+        if record.levelno == logging.WARNING and "timed out after" in record.getMessage()
+    ]
+    assert len(retry_warnings) == 1
+    assert "configured timeout 0.350s" in retry_warnings[0]
+    assert secret_url_marker not in retry_warnings[0]
+
+    # Case 3 (negative control): non-timeout API errors do not emit a timeout warning.
+    caplog.clear()
+    api_err = InventoryAPI()
+    api_err.pod_list_error = kube.ApiException(status=503, body=secret_body_marker)
+    with pytest.raises(KubeTransientError):
+        _client(api_err).capacity_inventory(
+            priority_class="acme-sandbox",
+            known_claim_resources={},
+            request_timeout_seconds=0.5,
+        )
+    assert not any("timed out after" in record.getMessage() for record in caplog.records)
+
+
+def test_inventory_api_factory_seam_supplies_per_thread_apis() -> None:
+    api = InventoryAPI()
+    _seed_owned_inventory(api)
+    factory_calls: list[int] = []
+
+    def make_apis() -> tuple[Any, Any]:
+        factory_calls.append(threading.get_ident())
+        return api, api
+
+    client = k8s_module.KubernetesSandboxClient(
+        "test-ns",
+        api=api,
+        core_api=api,
+        inventory_api_factory=make_apis,
+    )
+    try:
+        inventory = client.capacity_inventory(
+            priority_class="acme-sandbox",
+            known_claim_resources={},
+            request_timeout_seconds=5.0,
+        )
+    finally:
+        client.close()
+    assert inventory.claims == frozenset({"pending-claim"})
+    assert len(factory_calls) >= 1
+
+    # Injected API doubles without inventory_api_factory fail closed rather than
+    # silently sharing self._api / self._core_api across the inventory pool.
+    unwired = k8s_module.KubernetesSandboxClient("test-ns", api=api, core_api=api)
+    with pytest.raises(RuntimeError, match="inventory_api_factory"):
+        unwired.capacity_inventory(
+            priority_class="acme-sandbox",
+            known_claim_resources={},
+            request_timeout_seconds=5.0,
+        )

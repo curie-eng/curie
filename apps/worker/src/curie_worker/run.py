@@ -376,6 +376,11 @@ def _substrate_config(env: Mapping[str, str]) -> SubstrateConfig:
     suspended_route_ttl = _bounded_seconds(env, "CURIE_SUSPENDED_ROUTE_TTL_SECONDS", int)
     if suspended_route_ttl is not None:
         overrides["suspended_route_ttl_seconds"] = suspended_route_ttl
+    capacity_inventory_timeout = _bounded_seconds(
+        env, "CURIE_CAPACITY_INVENTORY_TIMEOUT_SECONDS", float
+    )
+    if capacity_inventory_timeout is not None:
+        overrides["capacity_inventory_timeout_seconds"] = capacity_inventory_timeout
     return SubstrateConfig(
         namespace=env.get("CURIE_NAMESPACE", "default"),
         warm_pool=env.get("CURIE_WARM_POOL", "curie-runner-pool"),
