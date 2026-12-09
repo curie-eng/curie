@@ -601,8 +601,16 @@ async def decisions_needing_github(
 
 
 async def close_removed_binding_decisions(session: AsyncSession) -> None:
-    """Close unanswered questions when the exact binding that admitted them is gone."""
-    original_binding = exists().where(AgentChannel.id == FactoryScheduledItem.binding_id)
+    """Close unanswered questions when the exact binding that admitted them is gone
+    or no longer serves the item's repository."""
+    # The same identity `recheck` holds: a binding moved in place keeps its id
+    # but no longer serves the repository, so the id alone is not enough.
+    original_binding = exists().where(
+        AgentChannel.id == FactoryScheduledItem.binding_id,
+        AgentChannel.agent_id == FactoryScheduledItem.agent_id,
+        AgentChannel.kind == SURFACE_KIND[GITHUB],
+        AgentChannel.address == FactoryScheduledItem.repository_path,
+    )
     binding_removed = exists().where(
         FactoryScheduledItem.work_item_id == FactoryWorkItemDecision.work_item_id,
         ~original_binding,

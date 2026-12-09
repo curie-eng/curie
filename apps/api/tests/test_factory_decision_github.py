@@ -563,9 +563,11 @@ def test_decision_comment_offers_both_replies_and_mentions_no_one(site: Site) ->
     assert _decision_comments(site, job, view) == [posted]
 
 
-@pytest.mark.parametrize("rebind", [False, True], ids=["removed", "replaced"])
+@pytest.mark.parametrize(
+    "mode", ["removed", "replaced", "moved_address", "moved_kind", "unchanged"]
+)
 def test_reconciliation_closes_question_after_binding_removal(
-    site: Site, monkeypatch: pytest.MonkeyPatch, rebind: bool
+    site: Site, monkeypatch: pytest.MonkeyPatch, mode: str
 ) -> None:
     number = 7020
     job, view = _decided(site, number)
@@ -609,11 +611,22 @@ def test_reconciliation_closes_question_after_binding_removal(
     assert _decision(view)["state"] == "outstanding"
     assert _once(view) in initial["body"]
 
-    tr._exec(
-        "DELETE FROM curie.agent_channels WHERE agent_id = :agent AND kind = 'github'",
-        {"agent": site.agent_id},
-    )
-    if rebind:
+    where = "WHERE agent_id = :agent AND kind = 'github'"
+    if mode in ("removed", "replaced"):
+        tr._exec(f"DELETE FROM curie.agent_channels {where}", {"agent": site.agent_id})
+    elif mode == "moved_address":
+        # What PATCH /agents/{agent_id}/channels does: the id stays.
+        tr._exec(
+            f"UPDATE curie.agent_channels SET address = 'other/repo', "
+            f"generation = generation + 1 {where}",
+            {"agent": site.agent_id},
+        )
+    elif mode == "moved_kind":
+        tr._exec(
+            f"UPDATE curie.agent_channels SET kind = 'gitlab', generation = generation + 1 {where}",
+            {"agent": site.agent_id},
+        )
+    if mode == "replaced":
         tr._exec(
             "INSERT INTO curie.agent_channels (id, agent_id, kind, address) "
             "VALUES (gen_random_uuid(), :agent, 'github', :repo)",
@@ -621,6 +634,9 @@ def test_reconciliation_closes_question_after_binding_removal(
         )
 
     site.call(delivery_tick)
+    if mode == "unchanged":
+        assert _decision(view)["state"] == "outstanding"
+        return
     closed = _decision(view)
     assert closed["state"] == "binding_removed"
     assert closed["resolved_at"] is not None and closed["continuation_request_id"] is None
