@@ -1945,6 +1945,7 @@ The config is a JSON object. A live config uses these fields.
 | `nightly` | The real nightly for leg 1: `repository` path and numeric `repository_id`, `wrapper_workflow_id`, `child_workflow_id`, the configured `cron`, `target_ref`, `job`, `test_step`, `workflow_path` (`.github/workflows/nightly-kind.yaml`) and `lookback_hours`. |
 | `token_ref` | File holding a GitHub token for the read-only leg 1 reads and for recording. It is never printed or written. |
 | `verdict_timeout_seconds` | Optional positive integer deadline for each live scheduled repair verdict, in seconds; defaults to 1800. A timeout reports `scheduled_repair_verdict_timeout`. |
+| `sandbox_npm_egress` | Optional boolean, default `false` (sandbox egress closed, the product default). When `true`, the repair-capable installs (the rehearsal and the scheduled repair cases) resolve `registry.npmjs.org` on the harness side and pass its current IPv4 addresses as /32 entries in the candidate's egress CIDRs, so the fixture's `npm ci` can run in the sandbox. A resolution failure, an empty answer or a non-public address refuses the install with `sandbox_npm_egress_unresolved`; it never opens egress. A non-boolean value is refused with `sandbox_npm_egress_invalid`. |
 | `admission_passes` | Optional bound (1 to 20, default 3) on the scheduled poll passes leg 2 runs inside the candidate. |
 | `genuine_wrapper_run_id` | Optional genuine schedule-event run of the fixture wrapper, never leg 2's own run. After leg 2, the unpatched production scheduled step runs once more and its result is reported apart, as `genuine_admission`; it never decides leg 2. That pass refuses unless GitHub shows the run's event as `schedule` and no earlier pass observed it. |
 
@@ -1954,6 +1955,17 @@ for the dedicated fixture with this command.
 ```sh
 python3 tools/factory-e2e/proactive_ci_fixture.py --seed service --output NEW_DIRECTORY
 ```
+
+The fixture carries a `.gitignore` for `node_modules/`, `dist/`, `test-results/` and
+`playwright-report/`, so an `npm ci` in the sandbox never reaches the publication
+snapshot. Scripted-model transcripts come from
+`python3 tools/factory-e2e/proactive_ci_transcripts.py OUT_DIR [--resume-lane FILE]`.
+Each turn runs the admitted step's real commands in the sandbox (`npm ci`, `npm test`
+red on the seeded failure, the repair, `npm test` green, a `git status` that lists
+only the repair). The scripted relay stops the session, with no proposal and no
+pull request, when a tool call fails, the way a live model's session ends when the
+sandbox cannot install dependencies; the termination report counts these as `stopped`.
+Set `sandbox_npm_egress` for any run that uses these transcripts.
 
 The other seeds are `github-once`, `slack-always`, `raised-level`, and `unknown`.
 Each tree has one failing assertion in a separate test file. The directory map

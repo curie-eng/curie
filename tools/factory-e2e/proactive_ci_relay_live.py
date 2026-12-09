@@ -189,6 +189,57 @@ def running_relay(
                 )
 
 
+# A scripted reply cannot read tool output, so a transcript that runs the admitted
+# step's real commands would otherwise publish whatever they printed. The gate
+# does what a live model does: when the previous turn's tool call failed, it
+# stops, proposing and publishing nothing.
+GATE_SOURCE = """
+STOPPED = "A sandbox command failed, so I am stopping without proposing or publishing a repair."
+
+
+def tool_failed(request):
+    messages = request.get("messages") if isinstance(request, dict) else None
+    if not isinstance(messages, list) or not messages:
+        return False
+    last = messages[-1]
+    content = last.get("content") if isinstance(last, dict) else None
+    if not isinstance(content, list):
+        return False
+    return any(
+        isinstance(block, dict) and block.get("type") == "tool_result" and block.get("is_error") is True
+        for block in content
+    )
+
+
+def install_gate(server):
+    match = server._match
+    stopped = []
+
+    def gated(method, path, body):
+        try:
+            request = json.loads(body)
+        except ValueError:
+            request = None
+        if method == "POST" and path == "/v1/messages" and tool_failed(request):
+            stopped.append(1)
+            return {
+                "message": {
+                    "id": "msg_gate_stop",
+                    "type": "message",
+                    "role": "assistant",
+                    "model": "scripted-gate",
+                    "content": [{"type": "text", "text": STOPPED}],
+                    "stop_reason": "end_turn",
+                    "stop_sequence": None,
+                    "usage": {"input_tokens": 1, "output_tokens": 1},
+                }
+            }
+        return match(method, path, body)
+
+    server._match = gated
+    return stopped
+"""
+
 _SCRIPTED = """
 import json
 import sys
@@ -197,10 +248,12 @@ from pathlib import Path
 payload = json.loads(sys.stdin.readline())
 env = {"__name__": "proactive_scripted_model"}
 exec(compile(payload["source"], "<scripted model>", "exec"), env)
+""" + GATE_SOURCE + """
 with tempfile.TemporaryDirectory() as scratch:
     path = Path(scratch) / "transcript.json"
     path.write_text(json.dumps(payload["transcript"]))
     server = env["ModelScript"](path, host="0.0.0.0", port=payload["port"])
+    stopped = install_gate(server)
     server.start()
     try:
         print(json.dumps({"port": server.port}), flush=True)
@@ -208,7 +261,7 @@ with tempfile.TemporaryDirectory() as scratch:
             raise RuntimeError("model relay input closed")
     finally:
         server.close()
-    print(json.dumps({"served": len(server._used)}), flush=True)
+    print(json.dumps({"served": len(server._used), "stopped": len(stopped)}), flush=True)
 """
 
 

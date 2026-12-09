@@ -21,6 +21,7 @@ from urllib.parse import quote
 import factory_e2e as fe
 from proactive_ci_admission import GENUINE_TRIGGER, SUBSTITUTED_TRIGGER
 from proactive_ci_budget import BudgetRefusal, RelayRoute, reserve_session
+from proactive_ci_egress import npm_egress_cidrs
 from proactive_ci_observation import (
     SLACK_ANSWER_PENDING,
     SLACK_ANSWER_SUBSTITUTION,
@@ -715,7 +716,7 @@ def live_repair(
             bundle_dir=ROOT / "examples" / "coder",
         )
         candidate.install(
-            egress_cidrs=(),
+            egress_cidrs=npm_egress_cidrs(config),
             extra_values=lambda values: _repair_values(values, rehearsal.route.max_tokens),
         )
         candidate.port_forward()
@@ -2179,7 +2180,7 @@ def _install_scheduled(
             return surface_values(release)
         return release
 
-    candidate.install(egress_cidrs=(), extra_values=values)
+    candidate.install(egress_cidrs=npm_egress_cidrs(config), extra_values=values)
     candidate.port_forward()
     _workers(candidate, 0)
     candidate.bind_agent(github_token=False)
