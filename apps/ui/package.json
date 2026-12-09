@@ -52,7 +52,7 @@
       "postcss": ">=8.5.23",
       "nanoid": "^3.3.17",
       "source-map-js": ">=1.2.2",
-      "cross-spawn": "7.1.0"
+      "cross-spawn": "7.1.2"
     }
   }
 }
