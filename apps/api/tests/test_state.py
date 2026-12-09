@@ -658,38 +658,47 @@ def test_many_threads_for_one_agent_all_persist_and_resume_past_the_old_namespac
 ) -> None:
     """ADR-0170 (#3070): transcripts are capped per thread, never per agent.
 
-    Before the move every thread shared the agent's 1 MiB transcript namespace,
+    Before the move every thread shared the agent's transcript namespace cap,
     so a factory agent failed every new run once about 30 issues filled it. Here
     one agent writes threads whose total is well past that old cap, each close to
     its own per-thread cap, and every thread still appends and reads back.
     """
     aid = _agent(client, auth_headers)
     settings = get_settings()
+    # Scale the caps down so the test exercises the exact same 24-thread
+    # invariant past the old per-namespace cap without writing hundreds of MiB.
+    settings.transcript_max_thread_bytes = 4 * 1024
+    settings.state_max_namespace_bytes = 16 * 1024
     thread_cap = settings.transcript_max_thread_bytes
     old_namespace_cap = settings.state_max_namespace_bytes
     turn = {"role": "assistant", "content": "x" * (thread_cap // 4)}
     threads = [f"issue-{n}" for n in range(24)]
 
-    written: dict[str, Any] = {}
-    for thread in threads:
-        url = f"/agents/{aid}/state/transcript/{thread}"
-        for _ in range(3):
-            appended = client.post(f"{url}/append", json={"item": turn}, headers=auth_headers)
-            assert appended.status_code == 200, appended.text
-        written[thread] = appended.json()["value"]
+    try:
+        written: dict[str, Any] = {}
+        for thread in threads:
+            url = f"/agents/{aid}/state/transcript/{thread}"
+            for _ in range(3):
+                appended = client.post(
+                    f"{url}/append", json={"item": turn}, headers=auth_headers
+                )
+                assert appended.status_code == 200, appended.text
+            written[thread] = appended.json()["value"]
 
-    total = sum(_json_size(value) for value in written.values())
-    assert total > old_namespace_cap, (total, old_namespace_cap)
-    for thread, value in written.items():
-        url = f"/agents/{aid}/state/transcript/{thread}"
-        resumed = client.get(url, headers=auth_headers)
-        assert resumed.status_code == 200, resumed.text
-        assert resumed.json()["value"] == value
-        assert resumed.json()["version"] == 3
-    # No thread lives in the capped state store any more.
-    listed = client.get(f"/agents/{aid}/state/transcript", headers=auth_headers).json()
-    assert {row["key"] for row in listed} == set(threads)
-    assert _history_failure_points(history_failure_metrics) == []
+        total = sum(_json_size(value) for value in written.values())
+        assert total > old_namespace_cap, (total, old_namespace_cap)
+        for thread, value in written.items():
+            url = f"/agents/{aid}/state/transcript/{thread}"
+            resumed = client.get(url, headers=auth_headers)
+            assert resumed.status_code == 200, resumed.text
+            assert resumed.json()["value"] == value
+            assert resumed.json()["version"] == 3
+        # No thread lives in the capped state store any more.
+        listed = client.get(f"/agents/{aid}/state/transcript", headers=auth_headers).json()
+        assert {row["key"] for row in listed} == set(threads)
+        assert _history_failure_points(history_failure_metrics) == []
+    finally:
+        get_settings.cache_clear()
 
 
 def test_one_thread_over_its_cap_is_refused_without_touching_its_siblings(

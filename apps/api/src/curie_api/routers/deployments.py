@@ -38,38 +38,23 @@ async def create_deployment(
     version = await crud_versions.get_version(session, data.version_id)
     if version is None or version.agent_id != data.agent_id:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "version not found")
-    # Revalidate the stored bundle against the CURRENT size/ratio caps before
-    # this version becomes deployable -- catches a bundle stored before these
-    # caps existed, or under looser ones (ADR-0059 decision 3).
+    # Revalidate the stored bundle against current size/ratio caps (ADR-0059
+    # decision 3), intake rules (@spec ACTION-EXECUTOR-16 sealing key custody
+    # and retired result declarations), and the declared/bound approval-route
+    # join + ADR 0271 gate ownership (#2436) in a single fetch and extraction.
     try:
-        await deploy.revalidate_stored_bundle(store, version)
-    except deploy.BundleTooLarge as exc:
-        raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, str(exc)) from exc
-    # @spec ACTION-EXECUTOR-16: a bundle stored before intake refused a
-    # non-SecretRef sealing key declaration is refused here too, before any row.
-    # So is a stored bundle that still carries the retired result declaration.
-    try:
-        await deploy.check_stored_bundle_intake(store, version)
-    except (deploy.BundleTooLarge, deploy.SealingKeyCustody) as exc:
+        await deploy.check_stored_bundle_for_deploy(store, version, agent.approval_routes)
+    except (
+        deploy.BundleTooLarge,
+        deploy.SealingKeyCustody,
+        deploy.ApprovalRoutesUnbound,
+    ) as exc:
         raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, str(exc)) from exc
     except deploy.BundleInvalid as exc:
         raise HTTPException(
             status.HTTP_422_UNPROCESSABLE_ENTITY,
             {"detail": "bundle failed validation", "errors": exc.errors},
         ) from exc
-    # The declared/bound approval-route join (#2436): this is the first moment
-    # both halves are known for a specific agent, and the moment the version
-    # becomes the thing that boots. AFTER the bounds check above, so an over-cap
-    # legacy bundle keeps reporting `bundle.too_large` rather than surfacing as
-    # an extraction failure in here (ADR-0059 decision 3's error contract), and
-    # in FRONT of the row creation, so a refusal leaves nothing behind.
-    #
-    # The same read judges ADR 0271 gate ownership: a version whose bundle would
-    # move or drop the gate of a registered approver_ticket pair never serves.
-    try:
-        await deploy.check_approval_route_bindings(store, version, agent.approval_routes)
-    except deploy.ApprovalRoutesUnbound as exc:
-        raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, str(exc)) from exc
     except approver_tickets.BundleGateMismatch as exc:
         raise HTTPException(
             status.HTTP_422_UNPROCESSABLE_ENTITY, {"code": exc.code, "message": str(exc)}

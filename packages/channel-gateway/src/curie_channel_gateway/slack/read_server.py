@@ -24,7 +24,7 @@ from ..reply_delivery import ReplyDeliveryStore
 from ..request_replay import RequestReplayStore
 from .account_profiles import SlackAccountProfiles
 from .canvas import SlackCanvasReader
-from .files import SlackFileClient
+from .files import SlackFileClient, build_file_http_client
 from .groups import SlackUserGroupClient
 from .reads import SlackChannelReader
 from .senders import SlackSenderIdentities
@@ -98,6 +98,7 @@ def lookup_registry(
 async def application(config: GatewayConfig, slack: SlackProviderConfig) -> web.Application:
     tokens = slack_bot_tokens(slack)
     http = httpx.AsyncClient(timeout=30.0, follow_redirects=False)
+    file_http = build_file_http_client()
     try:
         # @spec GATEWAY-USER-EMAIL-8, -9: only the user email read sees these.
         lookups = lookup_email_sources(
@@ -106,6 +107,7 @@ async def application(config: GatewayConfig, slack: SlackProviderConfig) -> web.
             declared=declared_slack_identity_names(slack.slack_identities),
         )
     except Exception:
+        file_http.close()
         await http.aclose()
         raise
     sink = SlackReplyAdapter(
@@ -131,7 +133,11 @@ async def application(config: GatewayConfig, slack: SlackProviderConfig) -> web.
                 for name, token in tokens.items()
                 if token
             },
-            files={name: SlackFileClient(token=token) for name, token in tokens.items() if token},
+            files={
+                name: SlackFileClient(token=token, client=file_http)
+                for name, token in tokens.items()
+                if token
+            },
             providers=GatewayProviders(
                 public_channel=sink.verify_public_channel,
                 voice=SlackVoiceGateway(http, tokens, base_url=config.slack_api_base_url or None),
@@ -156,10 +162,12 @@ async def application(config: GatewayConfig, slack: SlackProviderConfig) -> web.
             allow_insecure_http=config.allow_insecure_http,
         )
     except Exception:
+        file_http.close()
         await http.aclose()
         raise
 
     async def cleanup(_app: web.Application) -> None:
+        file_http.close()
         await http.aclose()
 
     app.on_cleanup.append(cleanup)

@@ -1207,7 +1207,7 @@ def test_install_collector_images_are_pinned_like_their_sources() -> None:
     busybox = re.search(r"busybox:[^\s\"]+@sha256:[0-9a-f]{64}", lifecycle_text)
     assert busybox is not None
     assert docker_driver.PROBE_IMAGE == busybox[0]
-    assert docker_driver.COMPOSE_IMAGE.startswith("python:3.13.15-slim-bookworm@sha256:")
+    assert docker_driver.COMPOSE_IMAGE.startswith("python:3.13.18-slim-bookworm@sha256:")
     assert f"FROM {docker_driver.COMPOSE_IMAGE}" in (REPO_ROOT / "runner/Dockerfile").read_text()
 
 

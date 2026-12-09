@@ -39,6 +39,7 @@ from curie_telemetry import (
     deployment_environment,
     service_instance_id,
 )
+from curie_telemetry.redact import held_secrets_version
 from curie_telemetry_schema import SpanAttributeKey as SpanAttributeKey
 from opentelemetry import trace
 from opentelemetry.attributes import BoundedAttributes
@@ -154,6 +155,29 @@ def _observation_text(parts: list[str], prompts: list[str]) -> str | None:
     return text
 
 
+_REDACTED_ATTRS_SLOT = "_curie_redacted_attrs"
+
+
+def _record_redacted(span: Any, key_name: str, value: object, version: int) -> None:
+    """Stamp an already-redacted immutable attribute on ``span._attributes``."""
+
+    if not isinstance(value, (str, int, float, bool)):
+        return
+    # Span.end() constructs a fresh ReadableSpan sharing the same BoundedAttributes
+    # instance (span._attributes), so attaching metadata there survives into on_end().
+    target = getattr(span, "_attributes", None)
+    if target is None:
+        return
+    stamped = getattr(target, _REDACTED_ATTRS_SLOT, None)
+    if stamped is None:
+        stamped = {}
+        try:
+            setattr(target, _REDACTED_ATTRS_SLOT, stamped)
+        except AttributeError:
+            return
+    stamped[key_name] = (version, value)
+
+
 def _set(span: Any, key: SpanAttributeKey, value: object) -> None:
     """Set a span attribute through the redaction pass.
 
@@ -163,7 +187,17 @@ def _set(span: Any, key: SpanAttributeKey, value: object) -> None:
     attached by construction (ADR-0076).
     """
 
-    span.set_attribute(key.value, redact_span_attribute(value))
+    version = held_secrets_version()
+    scrubbed = redact_span_attribute(value)
+    span.set_attribute(key.value, scrubbed)
+    _record_redacted(span, key.value, scrubbed, version)
+
+
+def _set_pre_redacted(span: Any, key: SpanAttributeKey, value: str, *, version: int) -> None:
+    """Attach a string already redacted under ``version`` without re-scanning it."""
+
+    span.set_attribute(key.value, value)
+    _record_redacted(span, key.value, value, version)
 
 
 def _still_leaks(value: object) -> bool:
@@ -220,11 +254,22 @@ class _SchemaValidatingSpanProcessor(SpanProcessor):
         attributes = cast(BoundedAttributes, raw)
         was_immutable = attributes._immutable  # noqa: SLF001
         attributes._immutable = False  # noqa: SLF001
+        current_version = held_secrets_version()
+        stamped = getattr(attributes, _REDACTED_ATTRS_SLOT, None)
         try:
             for key in list(attributes.keys()):
+                if key not in self._ALLOWED_KEYS:
+                    del attributes[key]
+                    continue
                 value = attributes[key]
-                still_leaks = _still_leaks(value)
-                if key not in self._ALLOWED_KEYS or still_leaks:
+                if (
+                    isinstance(stamped, dict)
+                    and (entry := stamped.get(key)) is not None
+                    and entry[0] == current_version
+                    and entry[1] is value
+                ):
+                    continue
+                if _still_leaks(value):
                     del attributes[key]
         finally:
             attributes._immutable = was_immutable  # noqa: SLF001
@@ -977,9 +1022,10 @@ class _GenerationSpan:
             (SpanAttributeKey.OBSERVATION_INPUT, self._generation_input),
             (SpanAttributeKey.OBSERVATION_OUTPUT, self._generation_output),
         ):
+            version = held_secrets_version()
             text = _observation_text(parts, self._prompts)
             if text is not None:
-                _set(span, key, text)
+                _set_pre_redacted(span, key, text, version=version)
         self._generation_input = []
         self._generation_output = []
         _set(span, SpanAttributeKey.PHASE_END_KIND, end_kind)

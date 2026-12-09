@@ -34,6 +34,7 @@ from __future__ import annotations
 import logging
 import tempfile
 import uuid
+from collections import OrderedDict
 from collections.abc import Iterable, Sequence
 from pathlib import Path
 
@@ -104,28 +105,49 @@ def _sealed_connectors(data: bytes) -> frozenset[str]:
     )
 
 
+# Sealed connector sets of stored bundles, keyed by their immutable object key
+# (write-once, ``deploy.store_bundle``), so read-time custody checks query the
+# in-force version on every call without re-downloading and re-extracting the
+# same immutable archive. Unreadable bundles are never cached so custody fails
+# closed on transient store errors. Bounded: least recently used entries fall out.
+_SEALED_CONNECTORS: OrderedDict[str, frozenset[str]] = OrderedDict()
+_SEALED_CONNECTORS_LIMIT = 128
+
+
 async def sealing_custody(
     session: AsyncSession, store: ObjectStore, agent_ids: Iterable[uuid.UUID]
 ) -> dict[uuid.UUID, frozenset[str]]:
     """Per agent, the connectors its in-force version gives sealing key custody.
 
-    @spec ACTION-EXECUTOR-16. Read from the stored bundle of the version in
-    force now, on every call. An agent with no in-force version, or whose
-    stored bundle cannot be read, has custody of nothing: custody fails closed.
+    @spec ACTION-EXECUTOR-16. Resolves the in-force version on every call; the
+    parsed sealed-connector set is cached per immutable ``bundle_ref``. An agent
+    with no in-force version, or whose stored bundle cannot be read, has custody
+    of nothing: custody fails closed and transient errors are never cached.
     """
 
     wanted = sorted(set(agent_ids))
     custody: dict[uuid.UUID, frozenset[str]] = dict.fromkeys(wanted, frozenset())
     for agent_id, bundle_ref in (await in_force_bundle_refs(session, wanted)).items():
+        cached = _SEALED_CONNECTORS.get(bundle_ref)
+        if cached is not None:
+            _SEALED_CONNECTORS.move_to_end(bundle_ref)
+            custody[agent_id] = cached
+            continue
         try:
             data = await store.get(bundle_ref)
-            custody[agent_id] = await run_in_threadpool(_sealed_connectors, data)
+            sealed = await run_in_threadpool(_sealed_connectors, data)
         except Exception as exc:  # noqa: BLE001 - an unreadable bundle is no custody
             # The exception type only: a parser error could echo bundle input.
             logger.warning(
                 "in-force bundle unreadable; treating sealing key custody as absent",
                 extra={"agent_id": str(agent_id), "error": type(exc).__name__},
             )
+        else:
+            _SEALED_CONNECTORS[bundle_ref] = sealed
+            _SEALED_CONNECTORS.move_to_end(bundle_ref)
+            while len(_SEALED_CONNECTORS) > _SEALED_CONNECTORS_LIMIT:
+                _SEALED_CONNECTORS.popitem(last=False)
+            custody[agent_id] = sealed
     return custody
 
 

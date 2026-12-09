@@ -2,13213 +2,7015 @@
 // Do not edit by hand. Run `pnpm gen:manifest` (or any pre* script) to refresh.
 /* eslint-disable */
 export const commandManifest = {
-  "about": "Curie CLI: run `curie` for the interactive terminal, or pass a subcommand for scripts",
+  "name": "curie",
   "args": [
     {
-      "global": true,
-      "help": "Show verbose plumbing (helm/kubectl/rollout/port-forward)",
       "id": "debug",
       "long": "debug",
-      "positional": false,
-      "possible_values": [
-        "true",
-        "false"
-      ],
-      "required": false
+      "positional": false
     },
     {
-      "global": true,
-      "help": "Payload only; suppress progress and diagnostics",
       "id": "quiet",
       "long": "quiet",
-      "positional": false,
-      "possible_values": [
-        "true",
-        "false"
-      ],
-      "required": false,
-      "short": "q"
+      "positional": false
     },
     {
-      "default_values": [
-        "auto"
-      ],
-      "global": true,
-      "help": "Colorize output",
       "id": "color",
       "long": "color",
-      "positional": false,
-      "possible_values": [
-        "auto",
-        "always",
-        "never"
-      ],
-      "required": false
+      "positional": false
     },
     {
-      "global": true,
-      "help": "Machine-readable JSON to stdout; human/log text to stderr",
       "id": "json",
       "long": "json",
-      "positional": false,
-      "possible_values": [
-        "true",
-        "false"
-      ],
-      "required": false
+      "positional": false
     }
   ],
-  "hidden": false,
-  "name": "curie",
   "subcommands": [
     {
-      "about": "Migrate a protected worker process.json from v1 to v2 offline",
+      "name": "migrate-protected-process",
       "args": [
         {
-          "global": false,
-          "help": "Directory containing the stopped worker's process.json",
           "id": "runtime_dir",
           "long": "runtime-dir",
-          "positional": false,
-          "required": true
+          "positional": false
         },
         {
-          "global": false,
-          "help": "Private v2 channel_gateway JSON object",
           "id": "gateway_config",
           "long": "gateway-config",
-          "positional": false,
-          "required": true
+          "positional": false
         }
-      ],
-      "hidden": false,
-      "name": "migrate-protected-process"
+      ]
     },
     {
-      "about": "Scaffold a keyless first reply, using a saved or environment model credential when available",
+      "name": "try",
       "args": [
         {
-          "global": false,
-          "help": "Keep the standard scaffold in ./curie-demo for normal skill commands",
           "id": "keep",
           "long": "keep",
-          "positional": false,
-          "possible_values": [
-            "true",
-            "false"
-          ],
-          "required": false
+          "positional": false
         }
-      ],
-      "hidden": false,
-      "name": "try"
+      ]
     },
     {
-      "about": "Scaffold a new plugin bundle (Claude Code plugin shape)",
+      "name": "init",
       "args": [
         {
-          "global": false,
-          "help": "Kebab-case plugin name (e.g. deal-desk). Omit when using --from-spec",
           "id": "name",
-          "positional": true,
-          "required": false
+          "positional": true
         },
         {
-          "global": false,
-          "help": "Target directory; defaults to ./<name>",
           "id": "dir",
           "long": "dir",
-          "positional": false,
-          "required": false
+          "positional": false
         },
         {
-          "global": false,
-          "help": "Scaffold non-interactively from an agent-authored spec file (JSON). The bundle name comes from the spec",
           "id": "from_spec",
           "long": "from-spec",
-          "positional": false,
-          "required": false
+          "positional": false
         },
         {
-          "global": false,
-          "help": "Adopt an existing non-plugin directory: scaffold the plugin skeleton INTO it (alongside your code, never overwriting existing files), deriving the name from the directory unless a NAME is given. The on-ramp for a pre-plugin (agent-ss-template) bundle; port the logic by hand afterward (docs/adopting-a-bundle.md, #745)",
           "id": "adopt",
           "long": "adopt",
-          "positional": false,
-          "required": false
+          "positional": false
         }
-      ],
-      "hidden": false,
-      "name": "init"
+      ]
     },
     {
-      "about": "Work with the runner only tier for a plugin bundle. `skill` names that tier, not a bundle skill artifact at `skills/<name>/SKILL.md`. Subcommands: `skill <up|down|status|message|eval|approvals>`. `versions` and `memory` are answered here too, reporting that this tier has neither",
-      "hidden": false,
       "name": "skill",
       "subcommands": [
         {
-          "about": "Boot a local runner container for the bundle and print the env summary",
+          "name": "up",
           "args": [
             {
-              "default_values": [
-                "."
-              ],
-              "global": false,
-              "help": "Plugin bundle directory",
               "id": "plugin_dir",
               "long": "plugin-dir",
-              "positional": false,
-              "required": false
+              "positional": false
             },
             {
-              "global": false,
-              "help": "Runner image. Default: version-pinned `ghcr.io/curie-eng/curie-runner:<version>` on release builds; local `curie-runner` on dev builds. Pass to override",
               "id": "image",
               "long": "image",
-              "positional": false,
-              "required": false
+              "positional": false
             },
             {
-              "default_values": [
-                "7245"
-              ],
-              "global": false,
-              "help": "Host port for the local bot",
               "id": "port",
               "long": "port",
-              "positional": false,
-              "required": false
+              "positional": false
             },
             {
-              "default_values": [
-                "curie-runner-local"
-              ],
-              "global": false,
-              "help": "Container name",
               "id": "name",
               "long": "name",
-              "positional": false,
-              "required": false
+              "positional": false
             },
             {
-              "global": false,
-              "help": "Use the runner's scripted fake model (offline; no credential)",
               "id": "fake_model",
               "long": "fake-model",
-              "positional": false,
-              "possible_values": [
-                "true",
-                "false"
-              ],
-              "required": false
+              "positional": false
             },
             {
-              "global": false,
-              "help": "Docker network to join (e.g. curie_default for the dev stack)",
               "id": "network",
               "long": "network",
-              "positional": false,
-              "required": false
+              "positional": false
             },
             {
-              "global": false,
-              "help": "OTLP endpoint for traces (e.g. http://otel-collector:4318)",
               "id": "otel_endpoint",
               "long": "otel-endpoint",
-              "positional": false,
-              "required": false
+              "positional": false
             },
             {
-              "default_values": [
-                "{\"max_output_tokens_per_run\":100000,\"max_usd_per_day\":5.0}"
-              ],
-              "global": false,
-              "help": "ACI budget JSON for the session",
               "id": "budget",
               "long": "budget",
-              "positional": false,
-              "required": false
+              "positional": false
             },
             {
-              "global": false,
-              "help": "Model id, forwarded as CURIE_MODEL. Omit for the SDK default. Setting it makes token usage attributable in Langfuse traces",
               "id": "model",
               "long": "model",
-              "positional": false,
-              "required": false
+              "positional": false
             },
             {
-              "global": false,
-              "help": "Run the named model through local Ollama",
               "id": "local_model",
               "long": "local-model",
-              "num_args": {
-                "max": 1,
-                "min": 0
-              },
-              "positional": false,
-              "required": false
+              "positional": false
             },
             {
-              "global": false,
-              "help": "Allow --local-model to DOWNLOAD its assets on this run. Without it, `up` refuses when the pinned Ollama image (~8.9 GB) or the requested model is not already on the machine, rather than fetching them implicitly (ADR 0093)",
               "id": "pull_model",
               "long": "pull-model",
-              "positional": false,
-              "possible_values": [
-                "true",
-                "false"
-              ],
-              "required": false
+              "positional": false
             },
             {
-              "global": false,
-              "help": "Forward an environment variable BY NAME into the runner sandbox, so a bundle's authed MCP server can read a secret (e.g. an API token) the same way model credentials are forwarded: the value is read from your environment by docker and never placed in argv. Repeatable. Example: `--secret GITHUB_PERSONAL_ACCESS_TOKEN` with that var exported",
               "id": "secret",
               "long": "secret",
-              "positional": false,
-              "required": false
+              "positional": false
             },
             {
-              "global": false,
-              "help": "Opt-in: read a bundle-local `.env` (any dotenv path) as the LOWEST- priority model-credential source, so the bundle boots live with no `set -a; source .env` step. Precedence: shell env > stored secret (`curie secrets set`) > this file. Only CURIE_CREDENTIALS, CLAUDE_CODE_OAUTH_TOKEN, and ANTHROPIC_API_KEY are read; every other key in the file is ignored (#749)",
               "id": "env_file",
               "long": "env-file",
-              "positional": false,
-              "required": false
+              "positional": false
             },
             {
-              "global": false,
-              "help": "Remove a leftover container of the same name before booting, instead of failing on the conflict",
               "id": "replace",
               "long": "replace",
-              "positional": false,
-              "possible_values": [
-                "true",
-                "false"
-              ],
-              "required": false
-            }
-          ],
-          "hidden": false,
-          "name": "up"
-        },
-        {
-          "about": "Check that the bundle's MCP servers load in an offline runner container",
-          "args": [
-            {
-              "default_values": [
-                "."
-              ],
-              "global": false,
-              "help": "Plugin bundle directory",
-              "id": "plugin_dir",
-              "long": "plugin-dir",
-              "positional": false,
-              "required": false
-            },
-            {
-              "global": false,
-              "help": "Runner image. Defaults to the same image resolution as `skill up`",
-              "id": "image",
-              "long": "image",
-              "positional": false,
-              "required": false
-            },
-            {
-              "default_values": [
-                "30"
-              ],
-              "global": false,
-              "help": "Check deadline in seconds, forwarded to the runner container",
-              "id": "timeout",
-              "long": "timeout",
-              "positional": false,
-              "required": false
-            }
-          ],
-          "hidden": false,
-          "name": "check"
-        },
-        {
-          "about": "View the bundle's declared approval gates, or print the env assignment that sets or clears the runner's override (nothing is mutated)",
-          "args": [
-            {
-              "default_values": [
-                "."
-              ],
-              "global": false,
-              "help": "Plugin bundle directory",
-              "id": "plugin_dir",
-              "long": "plugin-dir",
-              "positional": false,
-              "required": false
-            },
-            {
-              "global": false,
-              "help": "Tool name to gate. Repeatable. Omit (with no --clear) to view the bundle's declared gates",
-              "id": "gate",
-              "long": "gate",
-              "positional": false,
-              "required": false
-            },
-            {
-              "global": false,
-              "help": "Print the assignment that clears the env override",
-              "id": "clear",
-              "long": "clear",
-              "positional": false,
-              "possible_values": [
-                "true",
-                "false"
-              ],
-              "required": false
-            },
-            {
-              "global": false,
-              "help": "List pending approval RECORDS (not gate config). Accepted so it can be DECLINED with a reason at this tier rather than error like a typo: the skill tier's local runner keeps no durable approval store (ADR-0063, ADR-0077). Use `curie local/cluster approvals --list`",
-              "id": "list",
-              "long": "list",
-              "positional": false,
-              "possible_values": [
-                "true",
-                "false"
-              ],
-              "required": false
-            },
-            {
-              "global": false,
-              "help": "Resolve the approval with this id. Not available at the skill tier for the same reason as --list; declined with that reason",
-              "id": "resolve",
-              "long": "resolve",
-              "positional": false,
-              "required": false
-            },
-            {
-              "global": false,
-              "help": "Reject instead of approve (paired with --resolve). Accepted only to be declined cleanly at this tier",
-              "id": "reject",
-              "long": "reject",
-              "positional": false,
-              "possible_values": [
-                "true",
-                "false"
-              ],
-              "required": false
-            },
-            {
-              "global": false,
-              "help": "Bind a route's verified Slack resolution card. Accepted so it can be DECLINED with a reason: the skill tier has no platform agent record",
-              "id": "route_resolution",
-              "long": "route-resolution",
-              "positional": false,
-              "required": false
-            },
-            {
-              "global": false,
-              "help": "Narrow a route's approvers. Declined at this tier for the same reason as --route-resolution",
-              "id": "route_approvers",
-              "long": "route-approvers",
-              "positional": false,
-              "required": false
-            },
-            {
-              "global": false,
-              "help": "Read the complete route map, including optional notifications, from JSON. Declined at this tier for the same reason as --route-resolution",
-              "id": "routes_from",
-              "long": "routes-from",
-              "positional": false,
-              "required": false
-            },
-            {
-              "global": false,
-              "help": "Show the agent's route bindings. Declined at this tier for the same reason as --route-resolution",
-              "id": "list_routes",
-              "long": "list-routes",
-              "positional": false,
-              "possible_values": [
-                "true",
-                "false"
-              ],
-              "required": false
-            },
-            {
-              "global": false,
-              "help": "Remove every route binding. Declined at this tier for the same reason as --route-resolution",
-              "id": "clear_routes",
-              "long": "clear-routes",
-              "positional": false,
-              "possible_values": [
-                "true",
-                "false"
-              ],
-              "required": false
-            },
-            {
-              "global": false,
-              "help": "Report installation-wide approval identity FACTS, plus the declaration skeleton to fill in and feed back to the upgrade. A pure read: no agent lookup, no principal, nothing mutated",
-              "id": "report_identity",
-              "long": "report-identity",
-              "positional": false,
-              "possible_values": [
-                "true",
-                "false"
-              ],
-              "required": false
-            },
-            {
-              "global": false,
-              "help": "Administratively reject this approval under the installation-wide recovery grant (`api.approvalRecovery.enabled`). Requires --reason and --recovery-key; every use is audited",
-              "id": "recover",
-              "long": "recover",
-              "positional": false,
-              "required": false
-            },
-            {
-              "global": false,
-              "help": "Why this administrative recovery is being performed. Written verbatim to the durable audit row. Required by --recover",
-              "id": "reason",
-              "long": "reason",
-              "positional": false,
-              "required": false
-            },
-            {
-              "global": false,
-              "help": "The caller-chosen idempotency key for --recover. Retrying the identical command with the same key is absorbed by the server as one act; the CLI never generates or decorates it",
-              "id": "recovery_key",
-              "long": "recovery-key",
-              "positional": false,
-              "required": false
-            }
-          ],
-          "hidden": false,
-          "name": "approvals"
-        },
-        {
-          "about": "Not available at this tier: `skill up` runs a local snapshot of the bundle on disk (its digest is on `skill status`), and nothing is deployed, so no version is assigned; use `curie local versions <agent>` or `curie cluster versions <agent>` for a deployed agent",
-          "hidden": false,
-          "name": "versions"
-        },
-        {
-          "about": "Not available at this tier: this tier configures no memory namespace: `skill up` never sets a memory ref, and there is no platform here to own or address one; use `curie local memory <agent>` or `curie cluster memory <agent>` for a deployed agent",
-          "hidden": false,
-          "name": "memory"
-        },
-        {
-          "about": "Not available at this tier: the skill tier runs one bundle against a local runner and admits no factory work items; there is no platform API here to own them; use `curie local work-items` or `curie cluster work-items` against a platform API",
-          "args": [
-            {
-              "global": false,
-              "help": "Accepts any arguments so every form reaches the exit-4 capability refusal instead of a clap usage error (#2577, like #1955)",
-              "id": "_rest",
-              "num_args": {
-                "max": 18446744073709552000,
-                "min": 1
-              },
-              "positional": true,
-              "required": false
-            }
-          ],
-          "hidden": false,
-          "name": "work-items"
-        },
-        {
-          "about": "Not available at this tier: the skill tier runs one bundle against a local runner and has no platform API or hook run record; use `curie local schedules` or `curie cluster schedules` against a platform API",
-          "args": [
-            {
-              "global": false,
-              "help": "Accepts any arguments so every form reaches the exit-4 capability refusal instead of a clap usage error",
-              "id": "_rest",
-              "num_args": {
-                "max": 18446744073709552000,
-                "min": 1
-              },
-              "positional": true,
-              "required": false
-            }
-          ],
-          "hidden": false,
-          "name": "schedules"
-        },
-        {
-          "about": "Not available at this tier: the skill tier runs only a bundle runner and has no platform API or observability read service; `--otel-endpoint` can export telemetry but does not create a query API; use `curie local observability runs|run|metrics` or `curie cluster observability runs|run|metrics`; to export this skill runner's telemetry, restart it with `curie skill up --otel-endpoint <OTLP_URL>` and query through a platform API",
-          "hidden": false,
-          "name": "observability",
-          "subcommands": [
-            {
-              "about": "Explain why recent runs cannot be queried at the skill tier",
-              "args": [
-                {
-                  "default_values": [
-                    "20"
-                  ],
-                  "global": false,
-                  "help": "Maximum newest-first trace rows to return (1-100)",
-                  "id": "limit",
-                  "long": "limit",
-                  "positional": false,
-                  "required": false
-                },
-                {
-                  "global": false,
-                  "help": "Restrict traces to one agent id",
-                  "id": "agent_id",
-                  "long": "agent-id",
-                  "positional": false,
-                  "required": false
-                }
-              ],
-              "hidden": false,
-              "name": "runs"
-            },
-            {
-              "about": "Explain why a run cannot be queried by trace id at the skill tier",
-              "args": [
-                {
-                  "global": false,
-                  "help": "Trace id previously returned by `observability runs` or a completed turn",
-                  "id": "trace_id",
-                  "positional": true,
-                  "required": true
-                }
-              ],
-              "hidden": false,
-              "name": "run"
-            },
-            {
-              "about": "Explain why metrics cannot be queried at the skill tier",
-              "args": [
-                {
-                  "global": false,
-                  "help": "Return a time series for this metric; omit for the scalar summary",
-                  "id": "metric",
-                  "long": "metric",
-                  "positional": false,
-                  "possible_values": [
-                    "runs",
-                    "latency_p95_ms",
-                    "tokens",
-                    "cost_usd",
-                    "error_rate"
-                  ],
-                  "required": false
-                },
-                {
-                  "global": false,
-                  "help": "Series bucket size. Defaults to day when --metric is present",
-                  "id": "granularity",
-                  "long": "granularity",
-                  "positional": false,
-                  "possible_values": [
-                    "hour",
-                    "day",
-                    "week"
-                  ],
-                  "required": false
-                },
-                {
-                  "global": false,
-                  "help": "Optional metrics-window start accepted by the platform API",
-                  "id": "start",
-                  "long": "start",
-                  "positional": false,
-                  "required": false
-                },
-                {
-                  "global": false,
-                  "help": "Optional metrics-window end accepted by the platform API",
-                  "id": "end",
-                  "long": "end",
-                  "positional": false,
-                  "required": false
-                },
-                {
-                  "global": false,
-                  "help": "Restrict metrics to one deployment environment",
-                  "id": "environment",
-                  "long": "environment",
-                  "positional": false,
-                  "required": false
-                },
-                {
-                  "global": false,
-                  "help": "Restrict metrics to one agent name",
-                  "id": "agent",
-                  "long": "agent",
-                  "positional": false,
-                  "required": false
-                }
-              ],
-              "hidden": false,
-              "name": "metrics"
+              "positional": false
             }
           ]
         },
         {
-          "about": "Stop and remove the local runner container",
+          "name": "check",
           "args": [
             {
-              "global": false,
-              "help": "Container name to remove. Defaults to the recorded runner, then to `curie-runner-local`. Pass it to clear a leftover container from a directory with no `.curie/runner.json`",
-              "id": "name",
-              "long": "name",
-              "positional": false,
-              "required": false
-            }
-          ],
-          "hidden": false,
-          "name": "down"
-        },
-        {
-          "about": "Show the local runner's session status",
-          "args": [
-            {
-              "global": false,
-              "help": "Runner base URL (defaults to the started runner, then localhost)",
-              "id": "url",
-              "long": "url",
-              "positional": false,
-              "required": false
-            }
-          ],
-          "hidden": false,
-          "name": "status"
-        },
-        {
-          "about": "Send a synthetic event to the local runner and stream the reply",
-          "args": [
-            {
-              "global": false,
-              "help": "The message text",
-              "id": "text",
-              "positional": true,
-              "required": true
+              "id": "plugin_dir",
+              "long": "plugin-dir",
+              "positional": false
             },
             {
-              "default_values": [
-                "U-local"
-              ],
-              "global": false,
-              "help": "Synthetic Slack user id",
-              "id": "user",
-              "long": "user",
-              "positional": false,
-              "required": false
-            },
-            {
-              "default_values": [
-                "message"
-              ],
-              "global": false,
-              "help": "ACI event type",
-              "id": "event_type",
-              "long": "event-type",
-              "positional": false,
-              "possible_values": [
-                "message",
-                "job",
-                "eval-case"
-              ],
-              "required": false
-            },
-            {
-              "global": false,
-              "help": "Runner base URL (defaults to the started runner, then localhost)",
-              "id": "url",
-              "long": "url",
-              "positional": false,
-              "required": false
-            },
-            {
-              "global": false,
-              "help": "Reuse the runner's current conversation instead of starting fresh",
-              "id": "continue",
-              "long": "continue",
-              "positional": false,
-              "possible_values": [
-                "true",
-                "false"
-              ],
-              "required": false
-            }
-          ],
-          "hidden": false,
-          "name": "message"
-        },
-        {
-          "about": "Run the bundle's eval cases through the local runner",
-          "args": [
-            {
-              "global": false,
-              "help": "Eval case file (default: evals/cases.json here, then the running bundle's)",
-              "id": "cases",
-              "long": "cases",
-              "positional": false,
-              "required": false
-            },
-            {
-              "global": false,
-              "help": "Run only the case(s) with these ids; repeat to select several. Omit to run the whole suite. A value that matches no case in the suite exits 2 (usage), so a mistyped selector fails the gate instead of greening an empty run",
-              "id": "case_id",
-              "long": "case-id",
-              "positional": false,
-              "required": false
-            },
-            {
-              "global": false,
-              "help": "Runner base URL (defaults to the started runner, then localhost)",
-              "id": "url",
-              "long": "url",
-              "positional": false,
-              "required": false
-            },
-            {
-              "global": false,
-              "help": "Run the suite against this model in a throwaway runner instead of the already-running one. Repeatable: pass it N times to sweep N models and report pass-rate per model (#526). Needs a model credential + Docker",
-              "id": "model",
-              "long": "model",
-              "positional": false,
-              "required": false
-            },
-            {
-              "global": false,
-              "help": "Forward a connector secret BY NAME into each sweep runner (as `skill up --secret`), so an authed-MCP bundle can run under `--model`",
-              "id": "secret",
-              "long": "secret",
-              "positional": false,
-              "required": false
-            },
-            {
-              "global": false,
-              "help": "Runner image for the sweep runners. Defaults to the same image resolution as `skill up`",
               "id": "image",
               "long": "image",
-              "positional": false,
-              "required": false
+              "positional": false
             },
             {
-              "default_values": [
-                "1"
-              ],
-              "env": "CURIE_EVAL_SAMPLES",
-              "global": false,
-              "help": "Independent samples per case for live-model grading. Default: 1. A single sample is not proof of tier drift; raise this to distinguish variance from a real miss. Same policy on skill, local, and cluster",
-              "id": "samples",
-              "long": "samples",
-              "positional": false,
-              "required": false
-            },
-            {
-              "default_values": [
-                "majority"
-              ],
-              "env": "CURIE_EVAL_AGGREGATION",
-              "global": false,
-              "help": "How to reduce N sample verdicts. Default: majority",
-              "id": "aggregation",
-              "long": "aggregation",
-              "positional": false,
-              "possible_values": [
-                "majority",
-                "pass_at_k"
-              ],
-              "required": false
-            },
-            {
-              "default_values": [
-                "1"
-              ],
-              "env": "CURIE_EVAL_PASS_AT_K",
-              "global": false,
-              "help": "Pass@k threshold when --aggregation pass_at_k. Default: 1",
-              "id": "pass_at_k",
-              "long": "pass-at-k",
-              "positional": false,
-              "required": false
+              "id": "timeout",
+              "long": "timeout",
+              "positional": false
             }
-          ],
-          "hidden": false,
-          "name": "eval"
+          ]
         },
         {
-          "about": "Run a declared cron hook against the local runner, or report that a durable schedule or record is unavailable at this tier (ADR-0099)",
-          "hidden": false,
+          "name": "approvals",
+          "args": [
+            {
+              "id": "plugin_dir",
+              "long": "plugin-dir",
+              "positional": false
+            },
+            {
+              "id": "gate",
+              "long": "gate",
+              "positional": false
+            },
+            {
+              "id": "clear",
+              "long": "clear",
+              "positional": false
+            },
+            {
+              "id": "list",
+              "long": "list",
+              "positional": false
+            },
+            {
+              "id": "resolve",
+              "long": "resolve",
+              "positional": false
+            },
+            {
+              "id": "reject",
+              "long": "reject",
+              "positional": false
+            },
+            {
+              "id": "route_resolution",
+              "long": "route-resolution",
+              "positional": false
+            },
+            {
+              "id": "route_approvers",
+              "long": "route-approvers",
+              "positional": false
+            },
+            {
+              "id": "routes_from",
+              "long": "routes-from",
+              "positional": false
+            },
+            {
+              "id": "list_routes",
+              "long": "list-routes",
+              "positional": false
+            },
+            {
+              "id": "clear_routes",
+              "long": "clear-routes",
+              "positional": false
+            },
+            {
+              "id": "report_identity",
+              "long": "report-identity",
+              "positional": false
+            },
+            {
+              "id": "recover",
+              "long": "recover",
+              "positional": false
+            },
+            {
+              "id": "reason",
+              "long": "reason",
+              "positional": false
+            },
+            {
+              "id": "recovery_key",
+              "long": "recovery-key",
+              "positional": false
+            }
+          ]
+        },
+        {
+          "name": "versions"
+        },
+        {
+          "name": "memory"
+        },
+        {
+          "name": "work-items",
+          "args": [
+            {
+              "id": "_rest",
+              "positional": true
+            }
+          ]
+        },
+        {
+          "name": "schedules",
+          "args": [
+            {
+              "id": "_rest",
+              "positional": true
+            }
+          ]
+        },
+        {
+          "name": "observability",
+          "subcommands": [
+            {
+              "name": "runs",
+              "args": [
+                {
+                  "id": "limit",
+                  "long": "limit",
+                  "positional": false
+                },
+                {
+                  "id": "agent_id",
+                  "long": "agent-id",
+                  "positional": false
+                }
+              ]
+            },
+            {
+              "name": "run",
+              "args": [
+                {
+                  "id": "trace_id",
+                  "positional": true
+                }
+              ]
+            },
+            {
+              "name": "metrics",
+              "args": [
+                {
+                  "id": "metric",
+                  "long": "metric",
+                  "positional": false
+                },
+                {
+                  "id": "granularity",
+                  "long": "granularity",
+                  "positional": false
+                },
+                {
+                  "id": "start",
+                  "long": "start",
+                  "positional": false
+                },
+                {
+                  "id": "end",
+                  "long": "end",
+                  "positional": false
+                },
+                {
+                  "id": "environment",
+                  "long": "environment",
+                  "positional": false
+                },
+                {
+                  "id": "agent",
+                  "long": "agent",
+                  "positional": false
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "name": "down",
+          "args": [
+            {
+              "id": "name",
+              "long": "name",
+              "positional": false
+            }
+          ]
+        },
+        {
+          "name": "status",
+          "args": [
+            {
+              "id": "url",
+              "long": "url",
+              "positional": false
+            }
+          ]
+        },
+        {
+          "name": "message",
+          "args": [
+            {
+              "id": "text",
+              "positional": true
+            },
+            {
+              "id": "user",
+              "long": "user",
+              "positional": false
+            },
+            {
+              "id": "event_type",
+              "long": "event-type",
+              "positional": false
+            },
+            {
+              "id": "url",
+              "long": "url",
+              "positional": false
+            },
+            {
+              "id": "continue",
+              "long": "continue",
+              "positional": false
+            }
+          ]
+        },
+        {
+          "name": "eval",
+          "args": [
+            {
+              "id": "cases",
+              "long": "cases",
+              "positional": false
+            },
+            {
+              "id": "case_id",
+              "long": "case-id",
+              "positional": false
+            },
+            {
+              "id": "url",
+              "long": "url",
+              "positional": false
+            },
+            {
+              "id": "model",
+              "long": "model",
+              "positional": false
+            },
+            {
+              "id": "secret",
+              "long": "secret",
+              "positional": false
+            },
+            {
+              "id": "image",
+              "long": "image",
+              "positional": false
+            },
+            {
+              "id": "samples",
+              "long": "samples",
+              "positional": false
+            },
+            {
+              "id": "aggregation",
+              "long": "aggregation",
+              "positional": false
+            },
+            {
+              "id": "pass_at_k",
+              "long": "pass-at-k",
+              "positional": false
+            }
+          ]
+        },
+        {
           "name": "hook",
           "subcommands": [
             {
-              "about": "Run the named cron hook now against the local runner. No durable record",
+              "name": "fire",
               "args": [
                 {
-                  "global": false,
-                  "help": "Trigger name from `.claude-plugin/plugin.json`",
                   "id": "name",
-                  "positional": true,
-                  "required": true
+                  "positional": true
                 },
                 {
-                  "default_values": [
-                    "."
-                  ],
-                  "global": false,
-                  "help": "Plugin bundle directory",
                   "id": "plugin_dir",
                   "long": "plugin-dir",
-                  "positional": false,
-                  "required": false
+                  "positional": false
                 },
                 {
-                  "global": false,
-                  "help": "Runner base URL. Default: the URL recorded by `skill up`",
                   "id": "url",
                   "long": "url",
-                  "positional": false,
-                  "required": false
+                  "positional": false
                 }
-              ],
-              "hidden": false,
-              "name": "fire"
+              ]
             },
             {
-              "about": "Not available at this tier: there is no scheduler",
-              "hidden": false,
               "name": "schedule"
             },
             {
-              "about": "Not available at this tier: there is no hook run record",
-              "hidden": false,
               "name": "record"
             },
             {
-              "about": "Not available at this tier: there is no durable wake key",
+              "name": "wake-key",
               "args": [
                 {
-                  "global": false,
-                  "help": "Trigger name",
                   "id": "name",
-                  "positional": true,
-                  "required": false
+                  "positional": true
                 }
               ],
-              "hidden": false,
-              "name": "wake-key",
               "subcommands": [
                 {
-                  "about": "Not available at this tier: there is no durable wake key",
+                  "name": "rotate",
                   "args": [
                     {
-                      "global": false,
-                      "help": "Trigger name",
                       "id": "name",
-                      "positional": true,
-                      "required": true
+                      "positional": true
                     }
-                  ],
-                  "hidden": false,
-                  "name": "rotate"
+                  ]
                 }
               ]
             }
           ]
         },
         {
-          "about": "Interview to generate a starter `evals/cases.json` (guided eval generation)",
+          "name": "eval-init",
           "args": [
             {
-              "default_values": [
-                "evals/cases.json"
-              ],
-              "global": false,
-              "help": "Where to write the suite (default: evals/cases.json)",
               "id": "out",
               "long": "out",
-              "positional": false,
-              "required": false
+              "positional": false
             },
             {
-              "global": false,
-              "help": "Overwrite an existing suite file instead of refusing",
               "id": "force",
               "long": "force",
-              "positional": false,
-              "possible_values": [
-                "true",
-                "false"
-              ],
-              "required": false
+              "positional": false
             }
-          ],
-          "hidden": false,
-          "name": "eval-init"
+          ]
         }
       ]
     },
     {
-      "about": "Work with the local compose stack and local platform API",
-      "hidden": false,
       "name": "local",
       "subcommands": [
         {
-          "about": "Bootstrap access to the Curie Console",
-          "hidden": false,
           "name": "console",
           "subcommands": [
             {
-              "about": "Mint a Console login code using the stored local installation credential",
+              "name": "login",
               "args": [
                 {
-                  "global": false,
-                  "help": "Subject bound to the Console session created from this code",
                   "id": "subject",
                   "long": "subject",
-                  "positional": false,
-                  "required": true
+                  "positional": false
                 },
                 {
-                  "default_values": [
-                    "http://localhost:28000"
-                  ],
-                  "env": "CURIE_API_URL",
-                  "global": false,
-                  "help": "Platform API base URL",
                   "id": "api_url",
                   "long": "api-url",
-                  "positional": false,
-                  "required": false
+                  "positional": false
                 },
                 {
-                  "global": false,
-                  "help": "Print the request plan without minting a code",
                   "id": "dry_run",
                   "long": "dry-run",
-                  "positional": false,
-                  "possible_values": [
-                    "true",
-                    "false"
-                  ],
-                  "required": false
-                }
-              ],
-              "hidden": false,
-              "name": "login"
-            }
-          ]
-        },
-        {
-          "about": "Bring the dev stack up (`core` with `--minimal`, else `full`) and print URLs. Add `--slack` for the optional dispatcher",
-          "args": [
-            {
-              "env": "COMPOSE_PROJECT_NAME",
-              "global": false,
-              "help": "Compose project. Default: `curie`. Isolation requires this with ordered `-f` files and matching host endpoints",
-              "id": "project",
-              "long": "project",
-              "positional": false,
-              "required": false
-            },
-            {
-              "global": false,
-              "help": "Ordered compose files. Repeat `-f` for a base then override. Default: version-pinned `compose.release.yaml` from the remote on release builds; local `compose.dev.yaml` on dev builds",
-              "id": "files",
-              "long": "file",
-              "positional": false,
-              "required": false,
-              "short": "f"
-            },
-            {
-              "global": false,
-              "help": "Print the docker compose command and exit without executing",
-              "id": "dry_run",
-              "long": "dry-run",
-              "positional": false,
-              "possible_values": [
-                "true",
-                "false"
-              ],
-              "required": false
-            },
-            {
-              "global": false,
-              "help": "Bring up only the 7 core services (skip Langfuse/ClickHouse/OTel/UI)",
-              "id": "minimal",
-              "long": "minimal",
-              "positional": false,
-              "possible_values": [
-                "true",
-                "false"
-              ],
-              "required": false
-            },
-            {
-              "global": false,
-              "help": "Model id, forwarded as CURIE_MODEL. Omit for the SDK default. Setting it makes token usage attributable in Langfuse traces",
-              "id": "model",
-              "long": "model",
-              "positional": false,
-              "required": false
-            },
-            {
-              "global": false,
-              "help": "Run the named model through local Ollama",
-              "id": "local_model",
-              "long": "local-model",
-              "num_args": {
-                "max": 1,
-                "min": 0
-              },
-              "positional": false,
-              "required": false
-            },
-            {
-              "global": false,
-              "help": "Allow --local-model to DOWNLOAD its assets on this run. Without it, `up` refuses when the pinned Ollama image (~8.9 GB) or the requested model is not already on the machine, rather than fetching them implicitly (ADR 0093)",
-              "id": "pull_model",
-              "long": "pull-model",
-              "positional": false,
-              "possible_values": [
-                "true",
-                "false"
-              ],
-              "required": false
-            },
-            {
-              "global": false,
-              "help": "Also start the optional Slack dispatcher (adds --profile slack)",
-              "id": "slack",
-              "long": "slack",
-              "positional": false,
-              "possible_values": [
-                "true",
-                "false"
-              ],
-              "required": false
-            },
-            {
-              "global": false,
-              "help": "Opt-in: read a bundle-local `.env` (any dotenv path) as the LOWEST- priority model-credential source, so the compose stack boots live with no `set -a; source .env` step. Precedence: shell env > this file. Only CURIE_CREDENTIALS, CLAUDE_CODE_OAUTH_TOKEN, and ANTHROPIC_API_KEY are read; every other key in the file is ignored, and the value never reaches argv or logs (#749)",
-              "id": "env_file",
-              "long": "env-file",
-              "positional": false,
-              "required": false
-            },
-            {
-              "global": false,
-              "help": "Build the stack's images from THIS checkout instead of pulling the published ones, and run them (#1915)",
-              "id": "build",
-              "long": "build",
-              "positional": false,
-              "possible_values": [
-                "true",
-                "false"
-              ],
-              "required": false
-            }
-          ],
-          "hidden": false,
-          "long_about": "Bring the dev stack up (`core` with `--minimal`, else `full`) and print URLs. Add `--slack` for the optional dispatcher.\n\nModel parity with `curie skill up`: `local up` runs the real model when a model credential is present in the shell, and the offline fake model otherwise. Providers are first-class beyond Anthropic: an Anthropic key (`ANTHROPIC_API_KEY` / `CLAUDE_CODE_OAUTH_TOKEN`) OR the provider-agnostic `CURIE_CREDENTIALS` (with `ANTHROPIC_BASE_URL` for an OpenAI-compatible endpoint such as OpenRouter). Set `CURIE_FAKE_MODEL=1` to force the fake even with a credential; set `CURIE_FAKE_MODEL=0` (or provide a credential) to go live.",
-          "name": "up"
-        },
-        {
-          "about": "Rebuild + recreate ONE compose service (e.g. after a code change) without losing the stack's already-resolved credential/model-mode wiring",
-          "args": [
-            {
-              "global": false,
-              "help": "The compose service to rebuild, e.g. `curie-worker`",
-              "id": "service",
-              "positional": true,
-              "required": true
-            },
-            {
-              "env": "COMPOSE_PROJECT_NAME",
-              "global": false,
-              "help": "Compose project. Default: `curie`. Isolation requires this with ordered `-f` files and matching host endpoints",
-              "id": "project",
-              "long": "project",
-              "positional": false,
-              "required": false
-            },
-            {
-              "global": false,
-              "help": "Ordered compose files. Repeat `-f` for a base then override. Default: version-pinned `compose.release.yaml` from the remote on release builds; local `compose.dev.yaml` on dev builds",
-              "id": "files",
-              "long": "file",
-              "positional": false,
-              "required": false,
-              "short": "f"
-            },
-            {
-              "global": false,
-              "help": "Print the docker compose command and exit without executing",
-              "id": "dry_run",
-              "long": "dry-run",
-              "positional": false,
-              "possible_values": [
-                "true",
-                "false"
-              ],
-              "required": false
-            },
-            {
-              "global": false,
-              "help": "Match how `local up` brought the stack up (core-only vs full)",
-              "id": "minimal",
-              "long": "minimal",
-              "positional": false,
-              "possible_values": [
-                "true",
-                "false"
-              ],
-              "required": false
-            },
-            {
-              "global": false,
-              "help": "Model id, forwarded as CURIE_MODEL. Omit for the SDK default. Match the explicit model used by `local up`",
-              "id": "model",
-              "long": "model",
-              "positional": false,
-              "required": false
-            },
-            {
-              "global": false,
-              "help": "Match how `local up` brought the stack up (--local-model, if used)",
-              "id": "local_model",
-              "long": "local-model",
-              "num_args": {
-                "max": 1,
-                "min": 0
-              },
-              "positional": false,
-              "required": false
-            },
-            {
-              "global": false,
-              "help": "Match how `local up` brought the stack up (--slack, if used)",
-              "id": "slack",
-              "long": "slack",
-              "positional": false,
-              "possible_values": [
-                "true",
-                "false"
-              ],
-              "required": false
-            },
-            {
-              "global": false,
-              "help": "Match how `local up` brought the stack up (--env-file, if used): read a bundle-local `.env` as the LOWEST-priority model-credential source so the rebuilt service comes back on the SAME model as the rest of the stack, instead of reverting to compose's fake default (#853). Precedence (shell env > this file), the recognized keys, and the never-in-argv/logs masking are identical to `local up --env-file`",
-              "id": "env_file",
-              "long": "env-file",
-              "positional": false,
-              "required": false
-            }
-          ],
-          "hidden": false,
-          "long_about": "Rebuild + recreate ONE compose service (e.g. after a code change) without losing the stack's already-resolved credential/model-mode wiring.\n\nA raw `docker compose up --no-deps <service>` silently reverts that one service to compose's fake-model/dev-stub defaults, because compose's `${VAR-default}` substitution reads THIS invocation's shell, not what the rest of the stack is running with -- export the same credential / CURIE_FAKE_MODEL you want, same as `local up`.\n\nThe image tag is the exception: it is read back off the running api container rather than the shell, so a service rebuilt against a stack started with `local up --build` comes back on that build's tag (#1925).",
-          "name": "rebuild"
-        },
-        {
-          "about": "Stop the dev stack (docker compose down), keeping volumes",
-          "args": [
-            {
-              "env": "COMPOSE_PROJECT_NAME",
-              "global": false,
-              "help": "Compose project. Default: `curie`. Isolation requires this with ordered `-f` files and matching host endpoints",
-              "id": "project",
-              "long": "project",
-              "positional": false,
-              "required": false
-            },
-            {
-              "global": false,
-              "help": "Ordered compose files. Repeat `-f` for a base then override. Default: version-pinned `compose.release.yaml` from the remote on release builds; local `compose.dev.yaml` on dev builds",
-              "id": "files",
-              "long": "file",
-              "positional": false,
-              "required": false,
-              "short": "f"
-            },
-            {
-              "global": false,
-              "help": "Also destroy volumes (adds -v). Prompts for confirmation unless --yes",
-              "id": "wipe",
-              "long": "wipe",
-              "positional": false,
-              "possible_values": [
-                "true",
-                "false"
-              ],
-              "required": false
-            },
-            {
-              "global": false,
-              "help": "Skip the --wipe confirmation prompt",
-              "id": "yes",
-              "long": "yes",
-              "positional": false,
-              "possible_values": [
-                "true",
-                "false"
-              ],
-              "required": false
-            },
-            {
-              "global": false,
-              "help": "Print the docker compose command and exit without executing",
-              "id": "dry_run",
-              "long": "dry-run",
-              "positional": false,
-              "possible_values": [
-                "true",
-                "false"
-              ],
-              "required": false
-            }
-          ],
-          "hidden": false,
-          "name": "down"
-        },
-        {
-          "about": "Show the dev stack's service status (docker compose ps)",
-          "args": [
-            {
-              "env": "COMPOSE_PROJECT_NAME",
-              "global": false,
-              "help": "Compose project. Default: `curie`. Isolation requires this with ordered `-f` files and matching host endpoints",
-              "id": "project",
-              "long": "project",
-              "positional": false,
-              "required": false
-            },
-            {
-              "global": false,
-              "help": "Ordered compose files. Repeat `-f` for a base then override. Default: version-pinned `compose.release.yaml` from the remote on release builds; local `compose.dev.yaml` on dev builds",
-              "id": "files",
-              "long": "file",
-              "positional": false,
-              "required": false,
-              "short": "f"
-            },
-            {
-              "global": false,
-              "help": "Print the docker compose command and exit without executing",
-              "id": "dry_run",
-              "long": "dry-run",
-              "positional": false,
-              "possible_values": [
-                "true",
-                "false"
-              ],
-              "required": false
-            }
-          ],
-          "hidden": false,
-          "name": "status"
-        },
-        {
-          "about": "Connect or disconnect the local compose stack from a real Slack workspace. Exactly one Curie release may connect to a given Slack app",
-          "args": [
-            {
-              "global": false,
-              "help": "Chat surface to configure. Required until the CLI grows more than one comms target",
-              "id": "slack",
-              "long": "slack",
-              "positional": false,
-              "possible_values": [
-                "true",
-                "false"
-              ],
-              "required": false
-            },
-            {
-              "global": false,
-              "help": "Clear Slack from the local stack instead of connecting it",
-              "id": "disconnect",
-              "long": "disconnect",
-              "positional": false,
-              "possible_values": [
-                "true",
-                "false"
-              ],
-              "required": false
-            },
-            {
-              "global": false,
-              "help": "The stack runs only the 7 core services (skip Langfuse/ClickHouse/OTel/UI). Must match how `local up` brought it up",
-              "id": "minimal",
-              "long": "minimal",
-              "positional": false,
-              "possible_values": [
-                "true",
-                "false"
-              ],
-              "required": false
-            },
-            {
-              "env": "CURIE_MODEL",
-              "global": false,
-              "help": "Match the explicit model used by `local up`. Defaults from CURIE_MODEL",
-              "id": "model",
-              "long": "model",
-              "positional": false,
-              "required": false
-            },
-            {
-              "env": "SLACK_APP_TOKEN",
-              "global": false,
-              "help": "Slack app token. Defaults from SLACK_APP_TOKEN",
-              "id": "app_token",
-              "long": "app-token",
-              "positional": false,
-              "required": false
-            },
-            {
-              "env": "SLACK_BOT_TOKEN",
-              "global": false,
-              "help": "Slack bot token. Defaults from SLACK_BOT_TOKEN",
-              "id": "bot_token",
-              "long": "bot-token",
-              "positional": false,
-              "required": false
-            },
-            {
-              "env": "COMPOSE_PROJECT_NAME",
-              "global": false,
-              "help": "Compose project. Default: `curie`. Isolation requires this with ordered `-f` files and matching host endpoints",
-              "id": "project",
-              "long": "project",
-              "positional": false,
-              "required": false
-            },
-            {
-              "global": false,
-              "help": "Ordered compose files. Repeat `-f` for a base then override. Default: version-pinned `compose.release.yaml` from the remote on release builds; local `compose.dev.yaml` on dev builds",
-              "id": "files",
-              "long": "file",
-              "positional": false,
-              "required": false,
-              "short": "f"
-            },
-            {
-              "global": false,
-              "help": "Print the docker compose command(s) that would run and exit without executing",
-              "id": "dry_run",
-              "long": "dry-run",
-              "positional": false,
-              "possible_values": [
-                "true",
-                "false"
-              ],
-              "required": false
-            }
-          ],
-          "hidden": false,
-          "name": "comms"
-        },
-        {
-          "about": "Drive the local compose stack end to end with zero Slack contact",
-          "args": [
-            {
-              "global": false,
-              "help": "The user message text",
-              "id": "text",
-              "positional": true,
-              "required": true
-            },
-            {
-              "global": false,
-              "help": "Slack channel id to send as; must match one of the target agent's channels. Omit when exactly one channel is bound across all deployed agents (errors on zero or several)",
-              "id": "channel",
-              "long": "channel",
-              "positional": false,
-              "required": false
-            },
-            {
-              "global": false,
-              "help": "Send as this agent's Slack binding (ADR-0168 decision 8): the channel and the identity come from the binding. Pair with --channel when the agent answers on several",
-              "id": "agent",
-              "long": "agent",
-              "positional": false,
-              "required": false
-            },
-            {
-              "global": false,
-              "help": "Existing thread ts to continue a conversation; omit to start a new thread. Pair with --channel to keep multi-turn context",
-              "id": "thread",
-              "long": "thread",
-              "positional": false,
-              "required": false
-            },
-            {
-              "global": false,
-              "help": "Reuse the last turn's context (channel, thread, transport) recorded in .curie/last-turn.json in the working directory; type only the new message text",
-              "id": "continue",
-              "long": "continue",
-              "positional": false,
-              "possible_values": [
-                "true",
-                "false"
-              ],
-              "required": false
-            },
-            {
-              "env": "CURIE_VALKEY_PASSWORD",
-              "global": false,
-              "help": "Valkey password (compose default `valkeypass`). Prefer the CURIE_VALKEY_PASSWORD env var over passing a real secret on the command line, where it leaks via `ps` and shell history",
-              "id": "valkey_password",
-              "long": "valkey-password",
-              "positional": false,
-              "required": false
-            },
-            {
-              "global": false,
-              "help": "Local mode only: platform API base URL for the channel lookup",
-              "id": "api_url",
-              "long": "api-url",
-              "positional": false,
-              "required": false
-            },
-            {
-              "env": "CURIE_API_KEY",
-              "global": false,
-              "help": "Platform API key for the default-channel lookup",
-              "id": "api_key",
-              "long": "api-key",
-              "positional": false,
-              "required": false
-            },
-            {
-              "default_values": [
-                "U-curie-message"
-              ],
-              "global": false,
-              "help": "Synthetic Slack user id for the enqueued event",
-              "id": "user",
-              "long": "user",
-              "positional": false,
-              "required": false
-            },
-            {
-              "default_values": [
-                "curie:runs"
-              ],
-              "env": "CURIE_STREAM",
-              "global": false,
-              "help": "Stream the dispatcher enqueues onto",
-              "id": "stream",
-              "long": "stream",
-              "positional": false,
-              "required": false
-            },
-            {
-              "global": false,
-              "help": "How long to wait for the worker's reply before printing diagnostics. Default: 300 seconds",
-              "id": "timeout_secs",
-              "long": "timeout-secs",
-              "positional": false,
-              "required": false
-            },
-            {
-              "global": false,
-              "help": "Print the queue and stub plan that a real run would produce, and exit",
-              "id": "dry_run",
-              "long": "dry-run",
-              "positional": false,
-              "possible_values": [
-                "true",
-                "false"
-              ],
-              "required": false
-            }
-          ],
-          "hidden": false,
-          "name": "message"
-        },
-        {
-          "about": "Run the bundle's `evals/cases.json` through the local tier and grade with the same grader `skill eval` uses (the per-tier parity gate)",
-          "args": [
-            {
-              "global": false,
-              "help": "Eval case file (default: `evals/cases.json` here, then the recorded bundle's)",
-              "id": "cases",
-              "long": "cases",
-              "positional": false,
-              "required": false
-            },
-            {
-              "global": false,
-              "help": "Run only the case(s) with these ids; repeat to select several. Omit to run the whole suite. A value that matches no case in the suite exits 2 (usage), so a mistyped selector fails the gate instead of greening an empty run",
-              "id": "case_id",
-              "long": "case-id",
-              "positional": false,
-              "required": false
-            },
-            {
-              "global": false,
-              "help": "Slack channel id to send as; must match one of the target agent's channels. Omit when exactly one channel is bound across all deployed agents",
-              "id": "channel",
-              "long": "channel",
-              "positional": false,
-              "required": false
-            },
-            {
-              "global": false,
-              "help": "Send as this agent's Slack binding (ADR-0168 decision 8): the channel and the identity come from the binding. Pair with --channel when the agent answers on several",
-              "id": "agent",
-              "long": "agent",
-              "positional": false,
-              "required": false
-            },
-            {
-              "env": "CURIE_VALKEY_PASSWORD",
-              "global": false,
-              "help": "Valkey password (compose default `valkeypass`). Prefer the CURIE_VALKEY_PASSWORD env var over passing a real secret on the command line, where it leaks via `ps` and shell history",
-              "id": "valkey_password",
-              "long": "valkey-password",
-              "positional": false,
-              "required": false
-            },
-            {
-              "global": false,
-              "help": "Platform API base URL for the channel lookup",
-              "id": "api_url",
-              "long": "api-url",
-              "positional": false,
-              "required": false
-            },
-            {
-              "env": "CURIE_API_KEY",
-              "global": false,
-              "help": "Platform API key for the default-channel lookup",
-              "id": "api_key",
-              "long": "api-key",
-              "positional": false,
-              "required": false
-            },
-            {
-              "default_values": [
-                "U-curie-message"
-              ],
-              "global": false,
-              "help": "Synthetic Slack user id for the enqueued events",
-              "id": "user",
-              "long": "user",
-              "positional": false,
-              "required": false
-            },
-            {
-              "default_values": [
-                "curie:runs"
-              ],
-              "env": "CURIE_STREAM",
-              "global": false,
-              "help": "Stream the dispatcher enqueues onto",
-              "id": "stream",
-              "long": "stream",
-              "positional": false,
-              "required": false
-            },
-            {
-              "default_values": [
-                "300"
-              ],
-              "global": false,
-              "help": "How long to wait for each case's reply. Default: 300 seconds",
-              "id": "timeout_secs",
-              "long": "timeout-secs",
-              "positional": false,
-              "required": false
-            },
-            {
-              "global": false,
-              "help": "Evaluate under this model instead of the deployed one; repeat to sweep several models in one run (#526). A sweep triggers a platform eval per model and reports the per-model pass-rate from `GET /evals/matrix`",
-              "id": "model",
-              "long": "model",
-              "positional": false,
-              "required": false
-            },
-            {
-              "default_values": [
-                "1"
-              ],
-              "global": false,
-              "help": "Number of eval cases to run concurrently. Sequential (1) is the only supported value today; parallel dispatch is tracked in #709, so any value above 1 is refused rather than silently run sequentially",
-              "id": "concurrency",
-              "long": "concurrency",
-              "positional": false,
-              "required": false
-            },
-            {
-              "default_values": [
-                "1"
-              ],
-              "env": "CURIE_EVAL_SAMPLES",
-              "global": false,
-              "help": "Independent samples per case for live-model grading. Default: 1. A single sample is not proof of tier drift; raise this to distinguish variance from a real miss. Same policy on skill, local, and cluster",
-              "id": "samples",
-              "long": "samples",
-              "positional": false,
-              "required": false
-            },
-            {
-              "default_values": [
-                "majority"
-              ],
-              "env": "CURIE_EVAL_AGGREGATION",
-              "global": false,
-              "help": "How to reduce N sample verdicts. Default: majority",
-              "id": "aggregation",
-              "long": "aggregation",
-              "positional": false,
-              "possible_values": [
-                "majority",
-                "pass_at_k"
-              ],
-              "required": false
-            },
-            {
-              "default_values": [
-                "1"
-              ],
-              "env": "CURIE_EVAL_PASS_AT_K",
-              "global": false,
-              "help": "Pass@k threshold when --aggregation pass_at_k. Default: 1",
-              "id": "pass_at_k",
-              "long": "pass-at-k",
-              "positional": false,
-              "required": false
-            },
-            {
-              "global": false,
-              "help": "Print the plan that a real run would produce, and exit",
-              "id": "dry_run",
-              "long": "dry-run",
-              "positional": false,
-              "possible_values": [
-                "true",
-                "false"
-              ],
-              "required": false
-            }
-          ],
-          "hidden": false,
-          "name": "eval"
-        },
-        {
-          "about": "Push the bundle to the local platform API and deploy it",
-          "args": [
-            {
-              "global": false,
-              "help": "Resolve the agent, environment, and channel from a target declared in the bundle's `deploy.yaml` (ADR-0089)",
-              "id": "target",
-              "long": "target",
-              "positional": false,
-              "required": false
-            },
-            {
-              "global": false,
-              "help": "Deploy under this agent name instead of the manifest's `name`",
-              "id": "agent",
-              "long": "agent",
-              "positional": false,
-              "required": false
-            },
-            {
-              "default_values": [
-                "."
-              ],
-              "global": false,
-              "help": "Plugin bundle directory",
-              "id": "plugin_dir",
-              "long": "plugin-dir",
-              "positional": false,
-              "required": false
-            },
-            {
-              "default_values": [
-                "http://localhost:28000"
-              ],
-              "env": "CURIE_API_URL",
-              "global": false,
-              "help": "Platform API base URL",
-              "id": "api_url",
-              "long": "api-url",
-              "positional": false,
-              "required": false
-            },
-            {
-              "env": "CURIE_API_KEY",
-              "global": false,
-              "help": "Platform API key",
-              "id": "api_key",
-              "long": "api-key",
-              "positional": false,
-              "required": false
-            },
-            {
-              "global": false,
-              "help": "Slack channel to bind the agent to. On first create it defaults to C0LOCALDEV; on redeploy the channel is ADDED when the agent is not already bound to it, never moved and never removed, so omitting the flag leaves the deployed agent's binding set untouched",
-              "id": "slack_channel",
-              "long": "slack-channel",
-              "positional": false,
-              "required": false
-            },
-            {
-              "global": false,
-              "help": "Identity (bot) the Slack binding this deploy writes speaks through (ADR-0168 decision 8). Overrides the target's `identity`; omitted, the target's is used, else the installation's own. Needs a channel: --slack-channel, or the target's slack_channel",
-              "id": "identity",
-              "long": "identity",
-              "positional": false,
-              "required": false
-            },
-            {
-              "global": false,
-              "help": "Bind this agent to a GitHub repository (`owner/name`) so pushes to its dev/prod branches deploy it (ADR-0014)",
-              "id": "repo",
-              "long": "repo",
-              "positional": false,
-              "required": false
-            },
-            {
-              "global": false,
-              "help": "Deprecated compatibility no-op: coding tools are built in, and an allowed root GitHub URL in the opening message drives managed /workspace acquisition",
-              "id": "workspace",
-              "long": "workspace",
-              "positional": false,
-              "possible_values": [
-                "true",
-                "false"
-              ],
-              "required": false
-            },
-            {
-              "global": false,
-              "help": "Deprecated compatibility no-op: coding tools are built in, and an allowed root GitHub URL in the opening message drives managed /workspace acquisition",
-              "id": "no_workspace",
-              "long": "no-workspace",
-              "positional": false,
-              "possible_values": [
-                "true",
-                "false"
-              ],
-              "required": false
-            },
-            {
-              "global": false,
-              "help": "Target environment. Defaults to dev; a `--target` supplies it instead, and an explicit value here still wins over the target",
-              "id": "env",
-              "long": "env",
-              "positional": false,
-              "possible_values": [
-                "dev",
-                "prod"
-              ],
-              "required": false
-            },
-            {
-              "global": false,
-              "help": "Version label; defaults to <manifest version>-<unix time>",
-              "id": "label",
-              "long": "label",
-              "positional": false,
-              "required": false
-            },
-            {
-              "global": false,
-              "help": "Bind a per-agent connector secret by NAME (ADR-0009, #429). The value is resolved from your environment or the host secret vault (`curie secrets set <NAME>`) and sent to the platform, which stores it on the agent so the worker forwards it into the sandbox for a bundle's authed MCP server. The value never appears in argv. Repeatable. A hosted connector's Bearer secret (`bearer_secret`, or its single `secrets:` name) is bound automatically (from the value this deploy already resolved for the connector) so the runner can expand the derived header and drop the name from the sandbox env; this flag is for names beyond that (#2503, #2559)",
-              "id": "secret",
-              "long": "secret",
-              "positional": false,
-              "required": false
-            }
-          ],
-          "hidden": false,
-          "name": "deploy"
-        },
-        {
-          "about": "List an agent's immutable versions (`GET /agents/{id}/versions`)",
-          "args": [
-            {
-              "global": false,
-              "help": "Agent name or id",
-              "id": "agent",
-              "positional": true,
-              "required": true
-            },
-            {
-              "default_values": [
-                "http://localhost:28000"
-              ],
-              "env": "CURIE_API_URL",
-              "global": false,
-              "id": "api_url",
-              "long": "api-url",
-              "positional": false,
-              "required": false
-            },
-            {
-              "env": "CURIE_API_KEY",
-              "global": false,
-              "id": "api_key",
-              "long": "api-key",
-              "positional": false,
-              "required": false
-            },
-            {
-              "global": false,
-              "id": "dry_run",
-              "long": "dry-run",
-              "positional": false,
-              "possible_values": [
-                "true",
-                "false"
-              ],
-              "required": false
-            }
-          ],
-          "hidden": false,
-          "name": "versions"
-        },
-        {
-          "about": "Manage an agent's webhook partitions and source bindings. Not cron triggers: see `schedules` and `hook fire`",
-          "hidden": false,
-          "name": "hooks",
-          "subcommands": [
-            {
-              "about": "Show an agent's hook partition and source binding maps",
-              "args": [
-                {
-                  "global": false,
-                  "help": "Agent name or id",
-                  "id": "agent",
-                  "positional": true,
-                  "required": true
-                },
-                {
-                  "default_values": [
-                    "http://localhost:28000"
-                  ],
-                  "env": "CURIE_API_URL",
-                  "global": false,
-                  "id": "api_url",
-                  "long": "api-url",
-                  "positional": false,
-                  "required": false
-                },
-                {
-                  "env": "CURIE_API_KEY",
-                  "global": false,
-                  "id": "api_key",
-                  "long": "api-key",
-                  "positional": false,
-                  "required": false
-                },
-                {
-                  "global": false,
-                  "id": "dry_run",
-                  "long": "dry-run",
-                  "positional": false,
-                  "possible_values": [
-                    "true",
-                    "false"
-                  ],
-                  "required": false
-                }
-              ],
-              "hidden": false,
-              "name": "show"
-            },
-            {
-              "about": "Replace one or both hook maps from a JSON file. An empty map clears it",
-              "args": [
-                {
-                  "global": false,
-                  "help": "Agent name or id",
-                  "id": "agent",
-                  "positional": true,
-                  "required": true
-                },
-                {
-                  "default_values": [
-                    "http://localhost:28000"
-                  ],
-                  "env": "CURIE_API_URL",
-                  "global": false,
-                  "id": "api_url",
-                  "long": "api-url",
-                  "positional": false,
-                  "required": false
-                },
-                {
-                  "env": "CURIE_API_KEY",
-                  "global": false,
-                  "id": "api_key",
-                  "long": "api-key",
-                  "positional": false,
-                  "required": false
-                },
-                {
-                  "global": false,
-                  "id": "dry_run",
-                  "long": "dry-run",
-                  "positional": false,
-                  "possible_values": [
-                    "true",
-                    "false"
-                  ],
-                  "required": false
-                },
-                {
-                  "global": false,
-                  "id": "file",
-                  "long": "file",
-                  "positional": false,
-                  "required": true
-                }
-              ],
-              "hidden": false,
-              "name": "configure"
-            },
-            {
-              "about": "Read the derived hook signing secret for an agent",
-              "args": [
-                {
-                  "global": false,
-                  "help": "Agent name or id",
-                  "id": "agent",
-                  "positional": true,
-                  "required": true
-                },
-                {
-                  "default_values": [
-                    "http://localhost:28000"
-                  ],
-                  "env": "CURIE_API_URL",
-                  "global": false,
-                  "id": "api_url",
-                  "long": "api-url",
-                  "positional": false,
-                  "required": false
-                },
-                {
-                  "env": "CURIE_API_KEY",
-                  "global": false,
-                  "id": "api_key",
-                  "long": "api-key",
-                  "positional": false,
-                  "required": false
-                },
-                {
-                  "global": false,
-                  "id": "dry_run",
-                  "long": "dry-run",
-                  "positional": false,
-                  "possible_values": [
-                    "true",
-                    "false"
-                  ],
-                  "required": false
-                }
-              ],
-              "hidden": false,
-              "name": "secret"
-            }
-          ]
-        },
-        {
-          "about": "List an agent's individual facts and memory log. `--channel KIND=ADDRESS` selects one bound channel; `--delete FACT_ID` removes one fact. `--add <content>` seeds an operator-authored record; a fresh session is required before it is injected at boot. `--guidance` shows the guidance the agent gets beside its memory tools, `--guidance-from <file>` replaces it and `--reset-guidance` restores the platform default",
-          "args": [
-            {
-              "global": false,
-              "help": "Agent name or id",
-              "id": "agent",
-              "positional": true,
-              "required": true
-            },
-            {
-              "default_values": [
-                "http://localhost:28000"
-              ],
-              "env": "CURIE_API_URL",
-              "global": false,
-              "id": "api_url",
-              "long": "api-url",
-              "positional": false,
-              "required": false
-            },
-            {
-              "env": "CURIE_API_KEY",
-              "global": false,
-              "id": "api_key",
-              "long": "api-key",
-              "positional": false,
-              "required": false
-            },
-            {
-              "global": false,
-              "id": "dry_run",
-              "long": "dry-run",
-              "positional": false,
-              "possible_values": [
-                "true",
-                "false"
-              ],
-              "required": false
-            },
-            {
-              "global": false,
-              "help": "Append this content as an operator-authored memory record",
-              "id": "add",
-              "long": "add",
-              "positional": false,
-              "required": false
-            },
-            {
-              "global": false,
-              "help": "Delete this fact from agent memory, or the selected channel",
-              "id": "delete",
-              "long": "delete",
-              "positional": false,
-              "required": false
-            },
-            {
-              "global": false,
-              "help": "Select the facts of this exact bound channel pair",
-              "id": "channel",
-              "long": "channel",
-              "positional": false,
-              "required": false
-            },
-            {
-              "global": false,
-              "help": "Show the guidance the agent gets beside its memory tools, and whether it is the platform default or operator-set (`GET /agents/{id}/memory/guidance`)",
-              "id": "guidance",
-              "long": "guidance",
-              "positional": false,
-              "possible_values": [
-                "true",
-                "false"
-              ],
-              "required": false
-            },
-            {
-              "global": false,
-              "help": "Replace the agent's memory guidance with this file's text (`PUT /agents/{id}/memory/guidance`). An empty file is refused",
-              "id": "guidance_from",
-              "long": "guidance-from",
-              "positional": false,
-              "required": false
-            },
-            {
-              "global": false,
-              "help": "Remove operator guidance so the platform default applies again (`DELETE /agents/{id}/memory/guidance`)",
-              "id": "reset_guidance",
-              "long": "reset-guidance",
-              "positional": false,
-              "possible_values": [
-                "true",
-                "false"
-              ],
-              "required": false
-            }
-          ],
-          "hidden": false,
-          "name": "memory"
-        },
-        {
-          "about": "The action ledger and its undo: list and read an agent's recorded actions, ask for an undo, and read an execution's receipt",
-          "hidden": false,
-          "name": "actions",
-          "subcommands": [
-            {
-              "about": "List recorded actions (`GET /actions`), each with whether it can be undone",
-              "args": [
-                {
-                  "global": false,
-                  "help": "Scope to one agent (name or id)",
-                  "id": "agent",
-                  "long": "agent",
-                  "positional": false,
-                  "required": false
-                },
-                {
-                  "global": false,
-                  "help": "Scope to one conversation (thread) id",
-                  "id": "conversation",
-                  "long": "conversation",
-                  "positional": false,
-                  "required": false
-                },
-                {
-                  "default_values": [
-                    "http://localhost:28000"
-                  ],
-                  "env": "CURIE_API_URL",
-                  "global": false,
-                  "help": "Platform API base URL",
-                  "id": "api_url",
-                  "long": "api-url",
-                  "positional": false,
-                  "required": false
-                },
-                {
-                  "env": "CURIE_API_KEY",
-                  "global": false,
-                  "help": "Platform API key",
-                  "id": "api_key",
-                  "long": "api-key",
-                  "positional": false,
-                  "required": false
-                }
-              ],
-              "hidden": false,
-              "name": "list"
-            },
-            {
-              "about": "Read one recorded action (`GET /actions/{id}`). Snapshot material is never shown",
-              "args": [
-                {
-                  "global": false,
-                  "help": "Action id",
-                  "id": "id",
-                  "positional": true,
-                  "required": true
-                },
-                {
-                  "default_values": [
-                    "http://localhost:28000"
-                  ],
-                  "env": "CURIE_API_URL",
-                  "global": false,
-                  "help": "Platform API base URL",
-                  "id": "api_url",
-                  "long": "api-url",
-                  "positional": false,
-                  "required": false
-                },
-                {
-                  "env": "CURIE_API_KEY",
-                  "global": false,
-                  "help": "Platform API key",
-                  "id": "api_key",
-                  "long": "api-key",
-                  "positional": false,
-                  "required": false
-                }
-              ],
-              "hidden": false,
-              "name": "show"
-            },
-            {
-              "about": "Ask for an undo of one action (`POST /actions/{id}/undo`) and print the execution it created. Authentication comes from CURIE_APPROVAL_PRINCIPAL_TOKEN",
-              "args": [
-                {
-                  "global": false,
-                  "help": "Action id",
-                  "id": "id",
-                  "positional": true,
-                  "required": true
-                },
-                {
-                  "default_values": [
-                    "http://localhost:28000"
-                  ],
-                  "env": "CURIE_API_URL",
-                  "global": false,
-                  "help": "Platform API base URL",
-                  "id": "api_url",
-                  "long": "api-url",
-                  "positional": false,
-                  "required": false
-                },
-                {
-                  "env": "CURIE_API_KEY",
-                  "global": false,
-                  "help": "Platform API key",
-                  "id": "api_key",
-                  "long": "api-key",
-                  "positional": false,
-                  "required": false
-                }
-              ],
-              "hidden": false,
-              "name": "undo"
-            },
-            {
-              "about": "Read an execution's receipt (`GET /action-executions/{id}`): its state and its refusal or failure code",
-              "args": [
-                {
-                  "global": false,
-                  "help": "Execution id",
-                  "id": "id",
-                  "positional": true,
-                  "required": true
-                },
-                {
-                  "default_values": [
-                    "http://localhost:28000"
-                  ],
-                  "env": "CURIE_API_URL",
-                  "global": false,
-                  "help": "Platform API base URL",
-                  "id": "api_url",
-                  "long": "api-url",
-                  "positional": false,
-                  "required": false
-                },
-                {
-                  "env": "CURIE_API_KEY",
-                  "global": false,
-                  "help": "Platform API key",
-                  "id": "api_key",
-                  "long": "api-key",
-                  "positional": false,
-                  "required": false
-                }
-              ],
-              "hidden": false,
-              "name": "execution"
-            }
-          ]
-        },
-        {
-          "about": "A protected hook's remediation policy: show it, apply a document, arm, disarm or remove it, or close an open circuit breaker. Writes run as the operator principal in CURIE_APPROVAL_PRINCIPAL_TOKEN; apply and arm also need the remediation authority in CURIE_REMEDIATION_AUTHORITY_KEY",
-          "hidden": false,
-          "name": "remediation-policy",
-          "subcommands": [
-            {
-              "about": "Read a hook's current remediation policy generation (`GET /agents/{id}/hooks/{hook}/remediation-policy`)",
-              "args": [
-                {
-                  "global": false,
-                  "help": "Agent name or id",
-                  "id": "agent",
-                  "positional": true,
-                  "required": true
-                },
-                {
-                  "global": false,
-                  "help": "Protected hook name",
-                  "id": "hook",
-                  "positional": true,
-                  "required": true
-                },
-                {
-                  "default_values": [
-                    "http://localhost:28000"
-                  ],
-                  "env": "CURIE_API_URL",
-                  "global": false,
-                  "help": "Platform API base URL",
-                  "id": "api_url",
-                  "long": "api-url",
-                  "positional": false,
-                  "required": false
-                },
-                {
-                  "env": "CURIE_API_KEY",
-                  "global": false,
-                  "help": "Platform API key",
-                  "id": "api_key",
-                  "long": "api-key",
-                  "positional": false,
-                  "required": false
-                }
-              ],
-              "hidden": false,
-              "name": "show"
-            },
-            {
-              "about": "Bind or replace a hook's policy from a JSON document (`PUT`). The document is validated with the platform's rules before any request. Needs the remediation authority in CURIE_REMEDIATION_AUTHORITY_KEY",
-              "args": [
-                {
-                  "global": false,
-                  "help": "Agent name or id",
-                  "id": "agent",
-                  "positional": true,
-                  "required": true
-                },
-                {
-                  "global": false,
-                  "help": "Protected hook name",
-                  "id": "hook",
-                  "positional": true,
-                  "required": true
-                },
-                {
-                  "global": false,
-                  "help": "The policy document: route, limits and actions",
-                  "id": "file",
-                  "long": "file",
-                  "positional": false,
-                  "required": true
-                },
-                {
-                  "global": false,
-                  "help": "The generation this write replaces, as `show` prints it (`0` binds a hook with no policy). A stale generation is refused",
-                  "id": "expected_generation",
-                  "long": "expected-generation",
-                  "positional": false,
-                  "required": true
-                },
-                {
-                  "global": false,
-                  "help": "Idempotency key (a UUID): a retry with the same id is the same intent. Omitted, a fresh one is minted",
-                  "id": "operation_id",
-                  "long": "operation-id",
-                  "positional": false,
-                  "required": false
-                },
-                {
-                  "default_values": [
-                    "http://localhost:28000"
-                  ],
-                  "env": "CURIE_API_URL",
-                  "global": false,
-                  "help": "Platform API base URL",
-                  "id": "api_url",
-                  "long": "api-url",
-                  "positional": false,
-                  "required": false
-                },
-                {
-                  "env": "CURIE_API_KEY",
-                  "global": false,
-                  "help": "Platform API key",
-                  "id": "api_key",
-                  "long": "api-key",
-                  "positional": false,
-                  "required": false
-                }
-              ],
-              "hidden": false,
-              "name": "apply"
-            },
-            {
-              "about": "Arm the current policy so its automatic actions may run (`POST .../arm`). Needs the remediation authority in CURIE_REMEDIATION_AUTHORITY_KEY",
-              "args": [
-                {
-                  "global": false,
-                  "help": "Agent name or id",
-                  "id": "agent",
-                  "positional": true,
-                  "required": true
-                },
-                {
-                  "global": false,
-                  "help": "Protected hook name",
-                  "id": "hook",
-                  "positional": true,
-                  "required": true
-                },
-                {
-                  "global": false,
-                  "help": "The generation this write replaces, as `show` prints it (`0` binds a hook with no policy). A stale generation is refused",
-                  "id": "expected_generation",
-                  "long": "expected-generation",
-                  "positional": false,
-                  "required": true
-                },
-                {
-                  "global": false,
-                  "help": "Idempotency key (a UUID): a retry with the same id is the same intent. Omitted, a fresh one is minted",
-                  "id": "operation_id",
-                  "long": "operation-id",
-                  "positional": false,
-                  "required": false
-                },
-                {
-                  "default_values": [
-                    "http://localhost:28000"
-                  ],
-                  "env": "CURIE_API_URL",
-                  "global": false,
-                  "help": "Platform API base URL",
-                  "id": "api_url",
-                  "long": "api-url",
-                  "positional": false,
-                  "required": false
-                },
-                {
-                  "env": "CURIE_API_KEY",
-                  "global": false,
-                  "help": "Platform API key",
-                  "id": "api_key",
-                  "long": "api-key",
-                  "positional": false,
-                  "required": false
-                }
-              ],
-              "hidden": false,
-              "name": "arm"
-            },
-            {
-              "about": "Disarm the current policy (`POST .../disarm`)",
-              "args": [
-                {
-                  "global": false,
-                  "help": "Agent name or id",
-                  "id": "agent",
-                  "positional": true,
-                  "required": true
-                },
-                {
-                  "global": false,
-                  "help": "Protected hook name",
-                  "id": "hook",
-                  "positional": true,
-                  "required": true
-                },
-                {
-                  "global": false,
-                  "help": "The generation this write replaces, as `show` prints it (`0` binds a hook with no policy). A stale generation is refused",
-                  "id": "expected_generation",
-                  "long": "expected-generation",
-                  "positional": false,
-                  "required": true
-                },
-                {
-                  "global": false,
-                  "help": "Idempotency key (a UUID): a retry with the same id is the same intent. Omitted, a fresh one is minted",
-                  "id": "operation_id",
-                  "long": "operation-id",
-                  "positional": false,
-                  "required": false
-                },
-                {
-                  "default_values": [
-                    "http://localhost:28000"
-                  ],
-                  "env": "CURIE_API_URL",
-                  "global": false,
-                  "help": "Platform API base URL",
-                  "id": "api_url",
-                  "long": "api-url",
-                  "positional": false,
-                  "required": false
-                },
-                {
-                  "env": "CURIE_API_KEY",
-                  "global": false,
-                  "help": "Platform API key",
-                  "id": "api_key",
-                  "long": "api-key",
-                  "positional": false,
-                  "required": false
-                }
-              ],
-              "hidden": false,
-              "name": "disarm"
-            },
-            {
-              "about": "Remove the policy (`DELETE`): a new generation, inactive and disarmed",
-              "args": [
-                {
-                  "global": false,
-                  "help": "Agent name or id",
-                  "id": "agent",
-                  "positional": true,
-                  "required": true
-                },
-                {
-                  "global": false,
-                  "help": "Protected hook name",
-                  "id": "hook",
-                  "positional": true,
-                  "required": true
-                },
-                {
-                  "global": false,
-                  "help": "The generation this write replaces, as `show` prints it (`0` binds a hook with no policy). A stale generation is refused",
-                  "id": "expected_generation",
-                  "long": "expected-generation",
-                  "positional": false,
-                  "required": true
-                },
-                {
-                  "global": false,
-                  "help": "Idempotency key (a UUID): a retry with the same id is the same intent. Omitted, a fresh one is minted",
-                  "id": "operation_id",
-                  "long": "operation-id",
-                  "positional": false,
-                  "required": false
-                },
-                {
-                  "default_values": [
-                    "http://localhost:28000"
-                  ],
-                  "env": "CURIE_API_URL",
-                  "global": false,
-                  "help": "Platform API base URL",
-                  "id": "api_url",
-                  "long": "api-url",
-                  "positional": false,
-                  "required": false
-                },
-                {
-                  "env": "CURIE_API_KEY",
-                  "global": false,
-                  "help": "Platform API key",
-                  "id": "api_key",
-                  "long": "api-key",
-                  "positional": false,
-                  "required": false
-                }
-              ],
-              "hidden": false,
-              "name": "remove"
-            },
-            {
-              "about": "List a hook's circuit breakers, newest first, so the id `close-breaker` needs can be found (`GET .../remediation-policy/breakers`). Read only",
-              "args": [
-                {
-                  "global": false,
-                  "help": "Agent name or id",
-                  "id": "agent",
-                  "positional": true,
-                  "required": true
-                },
-                {
-                  "global": false,
-                  "help": "Protected hook name",
-                  "id": "hook",
-                  "positional": true,
-                  "required": true
-                },
-                {
-                  "global": false,
-                  "help": "`open` (the default), `closed` or `all`; checked by the verb so a bad value is one ADR-0021 error object",
-                  "id": "state",
-                  "long": "state",
-                  "positional": false,
-                  "required": false
-                },
-                {
-                  "default_values": [
-                    "http://localhost:28000"
-                  ],
-                  "env": "CURIE_API_URL",
-                  "global": false,
-                  "help": "Platform API base URL",
-                  "id": "api_url",
-                  "long": "api-url",
-                  "positional": false,
-                  "required": false
-                },
-                {
-                  "env": "CURIE_API_KEY",
-                  "global": false,
-                  "help": "Platform API key",
-                  "id": "api_key",
-                  "long": "api-key",
-                  "positional": false,
-                  "required": false
-                }
-              ],
-              "hidden": false,
-              "name": "breakers"
-            },
-            {
-              "about": "Close an open circuit breaker so automatic remediation of its target may resume (`POST .../remediation-policy/breakers/{id}/close`)",
-              "args": [
-                {
-                  "global": false,
-                  "help": "Agent name or id",
-                  "id": "agent",
-                  "positional": true,
-                  "required": true
-                },
-                {
-                  "global": false,
-                  "help": "Protected hook name",
-                  "id": "hook",
-                  "positional": true,
-                  "required": true
-                },
-                {
-                  "global": false,
-                  "help": "The breaker's id (a UUID)",
-                  "id": "breaker_id",
-                  "positional": true,
-                  "required": true
-                },
-                {
-                  "global": false,
-                  "help": "Why the breaker may close, recorded with the closing operator. Required and never blank; checked by the verb so its absence is one ADR-0021 error object like every other input refusal",
-                  "id": "reason",
-                  "long": "reason",
-                  "positional": false,
-                  "required": false
-                },
-                {
-                  "default_values": [
-                    "http://localhost:28000"
-                  ],
-                  "env": "CURIE_API_URL",
-                  "global": false,
-                  "help": "Platform API base URL",
-                  "id": "api_url",
-                  "long": "api-url",
-                  "positional": false,
-                  "required": false
-                },
-                {
-                  "env": "CURIE_API_KEY",
-                  "global": false,
-                  "help": "Platform API key",
-                  "id": "api_key",
-                  "long": "api-key",
-                  "positional": false,
-                  "required": false
-                }
-              ],
-              "hidden": false,
-              "name": "close-breaker"
-            }
-          ]
-        },
-        {
-          "about": "The operator receipt of each remediation nomination: list them, or show one with its stage, authority and code. Read only",
-          "hidden": false,
-          "name": "remediation",
-          "subcommands": [
-            {
-              "about": "List nominations, newest first (`GET /remediation-nominations`): the operator receipt of each decision and verification outcome",
-              "args": [
-                {
-                  "global": false,
-                  "help": "Agent name or id; omitted, every agent's nominations are listed",
-                  "id": "agent",
-                  "positional": true,
-                  "required": false
-                },
-                {
-                  "global": false,
-                  "help": "Only this nomination state (for example `refused` or `finished`)",
-                  "id": "state",
-                  "long": "state",
-                  "positional": false,
-                  "required": false
-                },
-                {
-                  "global": false,
-                  "help": "The most nominations to list, 1 to 200 (default 50)",
-                  "id": "limit",
-                  "long": "limit",
-                  "positional": false,
-                  "required": false
-                },
-                {
-                  "default_values": [
-                    "http://localhost:28000"
-                  ],
-                  "env": "CURIE_API_URL",
-                  "global": false,
-                  "help": "Platform API base URL",
-                  "id": "api_url",
-                  "long": "api-url",
-                  "positional": false,
-                  "required": false
-                },
-                {
-                  "env": "CURIE_API_KEY",
-                  "global": false,
-                  "help": "Platform API key",
-                  "id": "api_key",
-                  "long": "api-key",
-                  "positional": false,
-                  "required": false
-                }
-              ],
-              "hidden": false,
-              "name": "list"
-            },
-            {
-              "about": "Show one nomination's receipt (`GET /remediation-nominations/{id}`)",
-              "args": [
-                {
-                  "global": false,
-                  "help": "The nomination id (a UUID)",
-                  "id": "nomination_id",
-                  "positional": true,
-                  "required": true
-                },
-                {
-                  "default_values": [
-                    "http://localhost:28000"
-                  ],
-                  "env": "CURIE_API_URL",
-                  "global": false,
-                  "help": "Platform API base URL",
-                  "id": "api_url",
-                  "long": "api-url",
-                  "positional": false,
-                  "required": false
-                },
-                {
-                  "env": "CURIE_API_KEY",
-                  "global": false,
-                  "help": "Platform API key",
-                  "id": "api_key",
-                  "long": "api-key",
-                  "positional": false,
-                  "required": false
-                }
-              ],
-              "hidden": false,
-              "name": "show"
-            }
-          ]
-        },
-        {
-          "about": "Record a remediation qualification and run its verifier against an allowed target. Writes run as the operator principal in CURIE_APPROVAL_PRINCIPAL_TOKEN",
-          "hidden": false,
-          "name": "remediation-qualification",
-          "subcommands": [
-            {
-              "about": "Record a qualification of an action declaration (`PUT /agents/{id}/remediation-qualifications/{qualification id}`)",
-              "args": [
-                {
-                  "global": false,
-                  "help": "Agent name or id",
-                  "id": "agent",
-                  "positional": true,
-                  "required": true
-                },
-                {
-                  "global": false,
-                  "help": "The qualification's id (a UUID you choose)",
-                  "id": "qualification_id",
-                  "positional": true,
-                  "required": true
-                },
-                {
-                  "global": false,
-                  "help": "Protected hook name",
-                  "id": "hook",
-                  "long": "hook",
-                  "positional": false,
-                  "required": true
-                },
-                {
-                  "global": false,
-                  "help": "The action the policy declares",
-                  "id": "action",
-                  "long": "action",
-                  "positional": false,
-                  "required": true
-                },
-                {
-                  "global": false,
-                  "help": "The policy generation whose declaration was qualified",
-                  "id": "generation",
-                  "long": "generation",
-                  "positional": false,
-                  "required": true
-                },
-                {
-                  "global": false,
-                  "help": "A JSON object of the execution and run ids that are the evidence",
-                  "id": "evidence_file",
-                  "long": "evidence-file",
-                  "positional": false,
-                  "required": true
-                },
-                {
-                  "global": false,
-                  "help": "The worst case of the action, in a sentence",
-                  "id": "worst_case",
-                  "long": "worst-case",
-                  "positional": false,
-                  "required": true
-                },
-                {
-                  "default_values": [
-                    "http://localhost:28000"
-                  ],
-                  "env": "CURIE_API_URL",
-                  "global": false,
-                  "help": "Platform API base URL",
-                  "id": "api_url",
-                  "long": "api-url",
-                  "positional": false,
-                  "required": false
-                },
-                {
-                  "env": "CURIE_API_KEY",
-                  "global": false,
-                  "help": "Platform API key",
-                  "id": "api_key",
-                  "long": "api-key",
-                  "positional": false,
-                  "required": false
-                }
-              ],
-              "hidden": false,
-              "name": "record"
-            },
-            {
-              "about": "Start a run of the action's declared verifier against one allowed target (`POST .../verifier-runs`)",
-              "args": [
-                {
-                  "global": false,
-                  "help": "Agent name or id",
-                  "id": "agent",
-                  "positional": true,
-                  "required": true
-                },
-                {
-                  "global": false,
-                  "help": "The qualification's id (a UUID)",
-                  "id": "qualification_id",
-                  "positional": true,
-                  "required": true
-                },
-                {
-                  "global": false,
-                  "help": "Protected hook name",
-                  "id": "hook",
-                  "long": "hook",
-                  "positional": false,
-                  "required": true
-                },
-                {
-                  "global": false,
-                  "help": "The action the policy declares",
-                  "id": "action",
-                  "long": "action",
-                  "positional": false,
-                  "required": true
-                },
-                {
-                  "global": false,
-                  "help": "A literal member of the action's allowed targets; a number or boolean literal is sent as that type",
-                  "id": "target",
-                  "long": "target",
-                  "positional": false,
-                  "required": true
-                },
-                {
-                  "default_values": [
-                    "http://localhost:28000"
-                  ],
-                  "env": "CURIE_API_URL",
-                  "global": false,
-                  "help": "Platform API base URL",
-                  "id": "api_url",
-                  "long": "api-url",
-                  "positional": false,
-                  "required": false
-                },
-                {
-                  "env": "CURIE_API_KEY",
-                  "global": false,
-                  "help": "Platform API key",
-                  "id": "api_key",
-                  "long": "api-key",
-                  "positional": false,
-                  "required": false
-                }
-              ],
-              "hidden": false,
-              "name": "start-run"
-            },
-            {
-              "about": "Read a verifier run and its outcome (`GET .../verifier-runs/{run id}`). Read only",
-              "args": [
-                {
-                  "global": false,
-                  "help": "Agent name or id",
-                  "id": "agent",
-                  "positional": true,
-                  "required": true
-                },
-                {
-                  "global": false,
-                  "help": "The qualification's id (a UUID)",
-                  "id": "qualification_id",
-                  "positional": true,
-                  "required": true
-                },
-                {
-                  "global": false,
-                  "help": "The run's id (a UUID)",
-                  "id": "run_id",
-                  "positional": true,
-                  "required": true
-                },
-                {
-                  "default_values": [
-                    "http://localhost:28000"
-                  ],
-                  "env": "CURIE_API_URL",
-                  "global": false,
-                  "help": "Platform API base URL",
-                  "id": "api_url",
-                  "long": "api-url",
-                  "positional": false,
-                  "required": false
-                },
-                {
-                  "env": "CURIE_API_KEY",
-                  "global": false,
-                  "help": "Platform API key",
-                  "id": "api_key",
-                  "long": "api-key",
-                  "positional": false,
-                  "required": false
-                }
-              ],
-              "hidden": false,
-              "name": "show-run"
-            }
-          ]
-        },
-        {
-          "about": "The human-in-the-loop plane: list and resolve pending approval records, and view or set the tools whose calls require approval. Which channel an approval posts to, and who may resolve it, come from the agent's approval route bindings; `curie guide` explains the whole plane",
-          "args": [
-            {
-              "global": false,
-              "help": "Agent name or id",
-              "id": "agent",
-              "positional": true,
-              "required": true
-            },
-            {
-              "default_values": [
-                "http://localhost:28000"
-              ],
-              "env": "CURIE_API_URL",
-              "global": false,
-              "id": "api_url",
-              "long": "api-url",
-              "positional": false,
-              "required": false
-            },
-            {
-              "env": "CURIE_API_KEY",
-              "global": false,
-              "id": "api_key",
-              "long": "api-key",
-              "positional": false,
-              "required": false
-            },
-            {
-              "global": false,
-              "id": "dry_run",
-              "long": "dry-run",
-              "positional": false,
-              "possible_values": [
-                "true",
-                "false"
-              ],
-              "required": false
-            },
-            {
-              "global": false,
-              "help": "Tool name to gate behind approval (repeatable). Omit to show current gates",
-              "id": "gate",
-              "long": "gate",
-              "positional": false,
-              "required": false
-            },
-            {
-              "global": false,
-              "help": "Clear all approval gates on the agent",
-              "id": "clear",
-              "long": "clear",
-              "positional": false,
-              "possible_values": [
-                "true",
-                "false"
-              ],
-              "required": false
-            },
-            {
-              "global": false,
-              "help": "List the agent's pending approval records instead of the gate config",
-              "id": "list",
-              "long": "list",
-              "positional": false,
-              "possible_values": [
-                "true",
-                "false"
-              ],
-              "required": false
-            },
-            {
-              "global": false,
-              "help": "Resolve the approval with this id (approve by default). Authentication comes from CURIE_APPROVAL_PRINCIPAL_TOKEN",
-              "id": "resolve",
-              "long": "resolve",
-              "positional": false,
-              "required": false
-            },
-            {
-              "global": false,
-              "help": "Reject instead of approve (with --resolve)",
-              "id": "reject",
-              "long": "reject",
-              "positional": false,
-              "possible_values": [
-                "true",
-                "false"
-              ],
-              "required": false
-            },
-            {
-              "global": false,
-              "help": "Optional note recorded with the resolution (with --resolve)",
-              "id": "note",
-              "long": "note",
-              "positional": false,
-              "required": false
-            },
-            {
-              "global": false,
-              "help": "The source revision you verified against the source document (with --resolve). Required to approve an approval whose signed preparation flags AI-transcribed content; it must equal the revision shown by --list",
-              "id": "source_revision",
-              "long": "source-revision",
-              "positional": false,
-              "required": false
-            },
-            {
-              "global": false,
-              "help": "Administratively mint a reusable, subject-bound operator principal. The token is delivered once; export it as CURIE_APPROVAL_PRINCIPAL_TOKEN before resolving",
-              "id": "mint_operator_principal",
-              "long": "mint-operator-principal",
-              "positional": false,
-              "required": false
-            },
-            {
-              "global": false,
-              "help": "Administratively mint a reusable, subject-bound remediation operator principal (scope remediation.administer) for remediation policy, breaker, and qualification writes. The token is delivered once; export it as CURIE_APPROVAL_PRINCIPAL_TOKEN for those writes. It cannot resolve approvals",
-              "id": "mint_remediation_principal",
-              "long": "mint-remediation-principal",
-              "positional": false,
-              "required": false
-            },
-            {
-              "global": false,
-              "help": "Administratively mint a single-use, subject-bound Console login code",
-              "id": "mint_console_login_code",
-              "long": "mint-console-login-code",
-              "positional": false,
-              "required": false
-            },
-            {
-              "global": false,
-              "help": "Bind a manifest route's verified Slack resolution card, as NAME=CHANNEL (e.g. deal_desk=C0123ABCD). Repeatable. A write REPLACES the whole route map, like --gate does for tool gates",
-              "id": "route_resolution",
-              "long": "route-resolution",
-              "positional": false,
-              "required": false
-            },
-            {
-              "global": false,
-              "help": "Narrow WHO may resolve a route, independently of its resolution target, as NAME=users:U1,U2 or NAME=group:S1. Repeatable. Omit to leave the resolution card's channel members as the approvers",
-              "id": "route_approvers",
-              "long": "route-approvers",
-              "positional": false,
-              "required": false
-            },
-            {
-              "global": false,
-              "help": "Read the whole route map from a JSON file, e.g. {\"deal_desk\":{\"resolution\":{\"kind\":\"slack\",\"address\":\"C0123ABCD\"}}}. Notifications, including endpoint+adapter transport, are declared in this strict map. The repeatable override flags apply on top of it",
-              "id": "routes_from",
-              "long": "routes-from",
-              "positional": false,
-              "required": false
-            },
-            {
-              "global": false,
-              "help": "Show the agent's approval route bindings instead of its tool gates",
-              "id": "list_routes",
-              "long": "list-routes",
-              "positional": false,
-              "possible_values": [
-                "true",
-                "false"
-              ],
-              "required": false
-            },
-            {
-              "global": false,
-              "help": "Remove every approval route binding on the agent",
-              "id": "clear_routes",
-              "long": "clear-routes",
-              "positional": false,
-              "possible_values": [
-                "true",
-                "false"
-              ],
-              "required": false
-            },
-            {
-              "global": false,
-              "help": "Report installation-wide approval identity FACTS, plus the declaration skeleton to fill in and feed back to the upgrade. A pure read: no agent lookup, no principal, nothing mutated",
-              "id": "report_identity",
-              "long": "report-identity",
-              "positional": false,
-              "possible_values": [
-                "true",
-                "false"
-              ],
-              "required": false
-            },
-            {
-              "global": false,
-              "help": "Administratively reject this approval under the installation-wide recovery grant (`api.approvalRecovery.enabled`). Requires --reason and --recovery-key; every use is audited",
-              "id": "recover",
-              "long": "recover",
-              "positional": false,
-              "required": false
-            },
-            {
-              "global": false,
-              "help": "Why this administrative recovery is being performed. Written verbatim to the durable audit row. Required by --recover",
-              "id": "reason",
-              "long": "reason",
-              "positional": false,
-              "required": false
-            },
-            {
-              "global": false,
-              "help": "The caller-chosen idempotency key for --recover. Retrying the identical command with the same key is absorbed by the server as one act; the CLI never generates or decorates it",
-              "id": "recovery_key",
-              "long": "recovery-key",
-              "positional": false,
-              "required": false
-            },
-            {
-              "global": false,
-              "help": "The connector requester identity version a route write compares against, as `--requester-identity show` reports it. Omit to use the version read from the agent in the same command. Only valid with --route-resolution, --route-approvers, --routes-from or --clear-routes",
-              "id": "routes_expected_version",
-              "long": "routes-expected-version",
-              "positional": false,
-              "required": false
-            },
-            {
-              "global": false,
-              "help": "Show or set whether this agent's hosted connector calls carry the verified human requester. `on` requires the tenant's HTTP identity selection and an operator receiver registration listing one of the agent's bindings. Experimental in this release: keep it off outside test installs. When on, the agent's hosted connector caller tokens carry the verified human requester. On a cluster install the connector proxy verifies it and passes it to hosted connectors as `X-Curie-Principal`; the local tier runs no caller proxy, so its connectors never receive the requester. The worker replaces a sandbox before serving a different requester, and a different person's message that arrives during a live turn waits for that turn to end, for up to the capacity wait budget (24 hours by default); a message still waiting then ends without running. A person's turn runs for at most the one-hour life of their connector credential, less the boot grace and the sandbox claim time; a turn still working then is stopped and reported as `requester-window`. Precondition: the api, the worker and the agent's connector proxies must all run this release (redeploy the agent if its connector proxies predate it); a partial rollout refuses the agent's HTTP turns or connector calls",
-              "id": "requester_identity",
-              "long": "requester-identity",
-              "positional": false,
-              "possible_values": [
-                "on",
-                "off",
-                "show"
-              ],
-              "required": false
-            },
-            {
-              "global": false,
-              "help": "The connector requester identity version an on/off write compares against, as `--requester-identity show` reports it. Omit to use the version read from the agent just before the write",
-              "id": "expected_version",
-              "long": "expected-version",
-              "positional": false,
-              "required": false
-            }
-          ],
-          "hidden": false,
-          "name": "approvals"
-        },
-        {
-          "about": "Show the local observability surfaces (Curie Console + Langfuse traces/cost + API base)",
-          "args": [
-            {
-              "global": false,
-              "help": "Also open the browsable surfaces in a browser. Off by default: the URLs are printed and nothing is opened unless --open is passed, and --json never opens a browser",
-              "id": "open",
-              "long": "open",
-              "positional": false,
-              "possible_values": [
-                "true",
-                "false"
-              ],
-              "required": false
-            }
-          ],
-          "hidden": false,
-          "name": "observability",
-          "subcommands": [
-            {
-              "about": "List recent runs, newest first",
-              "args": [
-                {
-                  "default_values": [
-                    "20"
-                  ],
-                  "global": false,
-                  "help": "Maximum newest-first trace rows to return (1-100)",
-                  "id": "limit",
-                  "long": "limit",
-                  "positional": false,
-                  "required": false
-                },
-                {
-                  "global": false,
-                  "help": "Restrict traces to one agent id",
-                  "id": "agent_id",
-                  "long": "agent-id",
-                  "positional": false,
-                  "required": false
-                },
-                {
-                  "default_values": [
-                    "http://localhost:28000"
-                  ],
-                  "env": "CURIE_API_URL",
-                  "global": false,
-                  "help": "Platform API base URL",
-                  "id": "api_url",
-                  "long": "api-url",
-                  "positional": false,
-                  "required": false
-                },
-                {
-                  "env": "CURIE_API_KEY",
-                  "global": false,
-                  "help": "Platform API key",
-                  "id": "api_key",
-                  "long": "api-key",
-                  "positional": false,
-                  "required": false
-                }
-              ],
-              "hidden": false,
-              "name": "runs"
-            },
-            {
-              "about": "Read one complete run by trace id",
-              "args": [
-                {
-                  "global": false,
-                  "help": "Trace id previously returned by `observability runs` or a completed turn",
-                  "id": "trace_id",
-                  "positional": true,
-                  "required": true
-                },
-                {
-                  "default_values": [
-                    "http://localhost:28000"
-                  ],
-                  "env": "CURIE_API_URL",
-                  "global": false,
-                  "help": "Platform API base URL",
-                  "id": "api_url",
-                  "long": "api-url",
-                  "positional": false,
-                  "required": false
-                },
-                {
-                  "env": "CURIE_API_KEY",
-                  "global": false,
-                  "help": "Platform API key",
-                  "id": "api_key",
-                  "long": "api-key",
-                  "positional": false,
-                  "required": false
-                }
-              ],
-              "hidden": false,
-              "name": "run"
-            },
-            {
-              "about": "Read the metrics summary or one bounded metric series",
-              "args": [
-                {
-                  "global": false,
-                  "help": "Return a time series for this metric; omit for the scalar summary",
-                  "id": "metric",
-                  "long": "metric",
-                  "positional": false,
-                  "possible_values": [
-                    "runs",
-                    "latency_p95_ms",
-                    "tokens",
-                    "cost_usd",
-                    "error_rate"
-                  ],
-                  "required": false
-                },
-                {
-                  "global": false,
-                  "help": "Series bucket size. Defaults to day when --metric is present",
-                  "id": "granularity",
-                  "long": "granularity",
-                  "positional": false,
-                  "possible_values": [
-                    "hour",
-                    "day",
-                    "week"
-                  ],
-                  "required": false
-                },
-                {
-                  "global": false,
-                  "help": "Optional metrics-window start accepted by the platform API",
-                  "id": "start",
-                  "long": "start",
-                  "positional": false,
-                  "required": false
-                },
-                {
-                  "global": false,
-                  "help": "Optional metrics-window end accepted by the platform API",
-                  "id": "end",
-                  "long": "end",
-                  "positional": false,
-                  "required": false
-                },
-                {
-                  "global": false,
-                  "help": "Restrict metrics to one deployment environment",
-                  "id": "environment",
-                  "long": "environment",
-                  "positional": false,
-                  "required": false
-                },
-                {
-                  "global": false,
-                  "help": "Restrict metrics to one agent name",
-                  "id": "agent",
-                  "long": "agent",
-                  "positional": false,
-                  "required": false
-                },
-                {
-                  "default_values": [
-                    "http://localhost:28000"
-                  ],
-                  "env": "CURIE_API_URL",
-                  "global": false,
-                  "help": "Platform API base URL",
-                  "id": "api_url",
-                  "long": "api-url",
-                  "positional": false,
-                  "required": false
-                },
-                {
-                  "env": "CURIE_API_KEY",
-                  "global": false,
-                  "help": "Platform API key",
-                  "id": "api_key",
-                  "long": "api-key",
-                  "positional": false,
-                  "required": false
-                }
-              ],
-              "hidden": false,
-              "name": "metrics"
-            }
-          ]
-        },
-        {
-          "about": "Read or change an agent's model and thinking overrides (`PATCH /agents/{id}`)",
-          "args": [
-            {
-              "global": false,
-              "help": "Agent name or id",
-              "id": "agent",
-              "positional": true,
-              "required": true
-            },
-            {
-              "global": false,
-              "help": "Pin this model for the agent (forwarded as CURIE_MODEL at boot)",
-              "id": "model",
-              "long": "model",
-              "positional": false,
-              "required": false
-            },
-            {
-              "global": false,
-              "help": "Clear the model override back to the platform default",
-              "id": "clear_model",
-              "long": "clear-model",
-              "positional": false,
-              "possible_values": [
-                "true",
-                "false"
-              ],
-              "required": false
-            },
-            {
-              "global": false,
-              "help": "Pin the reviewer model used at boot",
-              "id": "reviewer_model",
-              "long": "reviewer-model",
-              "positional": false,
-              "required": false
-            },
-            {
-              "global": false,
-              "help": "Clear the reviewer model override",
-              "id": "clear_reviewer_model",
-              "long": "clear-reviewer-model",
-              "positional": false,
-              "possible_values": [
-                "true",
-                "false"
-              ],
-              "required": false
-            },
-            {
-              "global": false,
-              "help": "Pin this thinking depth (e.g. `disabled`, `adaptive`, `enabled:2000`)",
-              "id": "thinking",
-              "long": "thinking",
-              "positional": false,
-              "required": false
-            },
-            {
-              "global": false,
-              "help": "Clear the thinking override back to the platform default",
-              "id": "clear_thinking",
-              "long": "clear-thinking",
-              "positional": false,
-              "possible_values": [
-                "true",
-                "false"
-              ],
-              "required": false
-            },
-            {
-              "global": false,
-              "help": "Pin this agent's run deadline in seconds (60-43200; platform default is 1800s)",
-              "id": "execution_deadline",
-              "long": "execution-deadline",
-              "positional": false,
-              "required": false
-            },
-            {
-              "global": false,
-              "help": "Clear the execution-deadline override back to the platform default",
-              "id": "clear_execution_deadline",
-              "long": "clear-execution-deadline",
-              "positional": false,
-              "possible_values": [
-                "true",
-                "false"
-              ],
-              "required": false
-            },
-            {
-              "global": false,
-              "help": "Pin runner cpu, memory, and ephemeral-storage. JSON object with requests and limits. Null on the API means the chart block",
-              "id": "runner_resources",
-              "long": "runner-resources",
-              "positional": false,
-              "required": false
-            },
-            {
-              "global": false,
-              "help": "Clear the runner resource override back to the chart block",
-              "id": "clear_runner_resources",
-              "long": "clear-runner-resources",
-              "positional": false,
-              "possible_values": [
-                "true",
-                "false"
-              ],
-              "required": false
-            },
-            {
-              "global": false,
-              "help": "Turn the agent's remember/update/forget memory tools on or off (`memory_writes`, #1461). Off stops saving only: stored agent and channel memory stays readable. Takes effect at the next sandbox boot",
-              "id": "memory_writes",
-              "long": "memory-writes",
-              "positional": false,
-              "possible_values": [
-                "on",
-                "off"
-              ],
-              "required": false
-            },
-            {
-              "default_values": [
-                "http://localhost:28000"
-              ],
-              "env": "CURIE_API_URL",
-              "global": false,
-              "id": "api_url",
-              "long": "api-url",
-              "positional": false,
-              "required": false
-            },
-            {
-              "env": "CURIE_API_KEY",
-              "global": false,
-              "id": "api_key",
-              "long": "api-key",
-              "positional": false,
-              "required": false
-            },
-            {
-              "global": false,
-              "id": "dry_run",
-              "long": "dry-run",
-              "positional": false,
-              "possible_values": [
-                "true",
-                "false"
-              ],
-              "required": false
-            }
-          ],
-          "hidden": false,
-          "long_about": "Read or change an agent's model and thinking overrides (`PATCH /agents/{id}`).\n\nWith no flags this inspects. Both fields are nullable operator overrides of a platform default, so clearing is `--clear-<field>` (which sends JSON null) and never an empty value, which would skip the platform default rather than restore it.",
-          "name": "overrides"
-        },
-        {
-          "about": "Read or set one agent's publication policy (`PATCH /agents/{id}`)",
-          "args": [
-            {
-              "global": false,
-              "help": "Agent name or id",
-              "id": "agent",
-              "positional": true,
-              "required": true
-            },
-            {
-              "global": false,
-              "help": "`approve` or `auto`",
-              "id": "policy",
-              "long": "policy",
-              "positional": false,
-              "possible_values": [
-                "approve",
-                "auto"
-              ],
-              "required": false
-            },
-            {
-              "global": false,
-              "help": "Open the pull request as a draft. Only applied while policy is auto",
-              "id": "draft",
-              "long": "draft",
-              "positional": false,
-              "possible_values": [
-                "true",
-                "false"
-              ],
-              "required": false
-            },
-            {
-              "global": false,
-              "help": "Open the pull request ready for review",
-              "id": "no_draft",
-              "long": "no-draft",
-              "positional": false,
-              "possible_values": [
-                "true",
-                "false"
-              ],
-              "required": false
-            },
-            {
-              "global": false,
-              "help": "Required branch prefix, ending in `/`",
-              "id": "branch_prefix",
-              "long": "branch-prefix",
-              "positional": false,
-              "required": false
-            },
-            {
-              "global": false,
-              "help": "Remove the branch prefix",
-              "id": "clear_branch_prefix",
-              "long": "clear-branch-prefix",
-              "positional": false,
-              "possible_values": [
-                "true",
-                "false"
-              ],
-              "required": false
-            },
-            {
-              "default_values": [
-                "http://localhost:28000"
-              ],
-              "env": "CURIE_API_URL",
-              "global": false,
-              "id": "api_url",
-              "long": "api-url",
-              "positional": false,
-              "required": false
-            },
-            {
-              "env": "CURIE_API_KEY",
-              "global": false,
-              "id": "api_key",
-              "long": "api-key",
-              "positional": false,
-              "required": false
-            },
-            {
-              "global": false,
-              "id": "dry_run",
-              "long": "dry-run",
-              "positional": false,
-              "possible_values": [
-                "true",
-                "false"
-              ],
-              "required": false
-            }
-          ],
-          "hidden": false,
-          "long_about": "Read or set one agent's publication policy (`PATCH /agents/{id}`).\n\nWith no change flags this inspects. `approve` is the default and keeps the human gate. `auto` lets the platform resolve that same approval.",
-          "name": "publication-policy"
-        },
-        {
-          "about": "Read or set the Slack channel one agent's factory runs post progress to (`PATCH /agents/{id}`, `factory_slack_channel`)",
-          "args": [
-            {
-              "global": false,
-              "help": "Agent name or id",
-              "id": "agent",
-              "positional": true,
-              "required": true
-            },
-            {
-              "global": false,
-              "help": "Post progress to this Slack channel id (public C..., private G...)",
-              "id": "slack_channel",
-              "long": "slack-channel",
-              "positional": false,
-              "required": false
-            },
-            {
-              "global": false,
-              "help": "Clear the configured progress channel",
-              "id": "no_slack_channel",
-              "long": "no-slack-channel",
-              "positional": false,
-              "possible_values": [
-                "true",
-                "false"
-              ],
-              "required": false
-            },
-            {
-              "global": false,
-              "help": "Use this workspace-public Slack channel for run progress and steering. This clears the previous progress channel",
-              "id": "public_slack_channel",
-              "long": "public-slack-channel",
-              "positional": false,
-              "required": false
-            },
-            {
-              "global": false,
-              "help": "Clear the workspace-public run channel",
-              "id": "no_public_slack_channel",
-              "long": "no-public-slack-channel",
-              "positional": false,
-              "possible_values": [
-                "true",
-                "false"
-              ],
-              "required": false
-            },
-            {
-              "default_values": [
-                "http://localhost:28000"
-              ],
-              "env": "CURIE_API_URL",
-              "global": false,
-              "id": "api_url",
-              "long": "api-url",
-              "positional": false,
-              "required": false
-            },
-            {
-              "env": "CURIE_API_KEY",
-              "global": false,
-              "id": "api_key",
-              "long": "api-key",
-              "positional": false,
-              "required": false
-            },
-            {
-              "global": false,
-              "id": "dry_run",
-              "long": "dry-run",
-              "positional": false,
-              "possible_values": [
-                "true",
-                "false"
-              ],
-              "required": false
-            }
-          ],
-          "hidden": false,
-          "long_about": "Read or set the Slack channel one agent's factory runs post progress to (`PATCH /agents/{id}`, `factory_slack_channel`).\n\nThis is its own verb, not a flag on `curie cluster factory`: that command configures release-wide Helm intake, has no API connection and no agent argument, so a per-agent setting there would be ambiguous.\n\nWith no destination flag this inspects. The agent must already hold exactly one Slack binding with an identity for the channel; add it first with `curie local surfaces <agent> --add slack=<CHANNEL_ID>` (when another agent already holds the default Slack identity on that channel, add it under a free declared identity with `--adapter <identity>`), or, when the channel is bound under several identities, remove the extra with `curie local surfaces <agent> --remove slack=<CHANNEL_ID> --adapter <identity>`. Binding it is a separate decision because it also makes the agent answer there.\n\n`--no-slack-channel` clears the configured progress channel: the progress lane stops rooting runs there and stops replying and editing cards in the threads it already rooted. A thread that a Slack kickoff started keeps its own progress either way.",
-          "name": "factory-progress"
-        },
-        {
-          "about": "Read or change one factory's autonomy policy (`/agents/{id}/factory-autonomy`, ADR 0299)",
-          "args": [
-            {
-              "global": false,
-              "help": "Factory agent id. A name is also accepted and resolved through the agent list",
-              "id": "agent",
-              "long": "agent",
-              "positional": false,
-              "required": true
-            },
-            {
-              "global": false,
-              "help": "Set the factory default level: off, supervised, guided, trusted, autonomous, or 0 to 4",
-              "id": "default_level",
-              "long": "default",
-              "positional": false,
-              "required": false
-            },
-            {
-              "global": false,
-              "help": "Set one enrolled workflow's override: inherit (follow the factory default), off, supervised, guided, trusted, autonomous, or 0 to 4. Needs --workflow-id and the repository identity flags",
-              "id": "override_level",
-              "long": "override",
-              "positional": false,
-              "required": false
-            },
-            {
-              "global": false,
-              "help": "Enroll the factory's one pilot CI workflow; it starts at the pilot override. Needs --workflow-id, the repository identity flags and --repository-path",
-              "id": "enroll",
-              "long": "enroll",
-              "positional": false,
-              "possible_values": [
-                "true",
-                "false"
-              ],
-              "required": false
-            },
-            {
-              "global": false,
-              "help": "The CI workflow's numeric id",
-              "id": "workflow_id",
-              "long": "workflow-id",
-              "positional": false,
-              "required": false
-            },
-            {
-              "global": false,
-              "help": "Repository forge kind, as the forges config names it (e.g. github)",
-              "id": "repository_kind",
-              "long": "repository-kind",
-              "positional": false,
-              "required": false
-            },
-            {
-              "global": false,
-              "help": "Repository forge host (e.g. github.com)",
-              "id": "repository_host",
-              "long": "repository-host",
-              "positional": false,
-              "required": false
-            },
-            {
-              "global": false,
-              "help": "Repository project id on the forge: its immutable identity",
-              "id": "repository_id",
-              "long": "repository-id",
-              "positional": false,
-              "required": false
-            },
-            {
-              "global": false,
-              "help": "Repository path for display, OWNER/NAME (--enroll only; never identity)",
-              "id": "repository_path",
-              "long": "repository-path",
-              "positional": false,
-              "required": false
-            },
-            {
-              "global": false,
-              "help": "The policy version this change is based on. Omit to read the policy first and send the version read; the API refuses either when the policy has moved since",
-              "id": "expected_version",
-              "long": "expected-version",
-              "positional": false,
-              "required": false
-            },
-            {
-              "default_values": [
-                "http://localhost:28000"
-              ],
-              "env": "CURIE_API_URL",
-              "global": false,
-              "id": "api_url",
-              "long": "api-url",
-              "positional": false,
-              "required": false
-            },
-            {
-              "env": "CURIE_API_KEY",
-              "global": false,
-              "id": "api_key",
-              "long": "api-key",
-              "positional": false,
-              "required": false
-            },
-            {
-              "global": false,
-              "help": "Read the policy and print the request without writing",
-              "id": "dry_run",
-              "long": "dry-run",
-              "positional": false,
-              "possible_values": [
-                "true",
-                "false"
-              ],
-              "required": false
-            }
-          ],
-          "hidden": false,
-          "long_about": "Read or change one factory's autonomy policy (`/agents/{id}/factory-autonomy`, ADR 0299).\n\nWith no change flag this reads: the factory default, each enrolled CI workflow with its effective level and whether it is inherited or an explicit override, who changed each and when, and what every level means. Each write is a compare-and-set on the policy version; a stale write changes nothing, prints the current version and value and the command to retry, and exits 5. `--dry-run` reads the policy and prints the request it would send without writing.",
-          "name": "factory-autonomy"
-        },
-        {
-          "about": "List, add, or remove an agent's surfaces (`/agents/{id}/channels`)",
-          "args": [
-            {
-              "global": false,
-              "help": "Agent name or id",
-              "id": "agent",
-              "positional": true,
-              "required": true
-            },
-            {
-              "default_values": [
-                "http://localhost:28000"
-              ],
-              "env": "CURIE_API_URL",
-              "global": false,
-              "id": "api_url",
-              "long": "api-url",
-              "positional": false,
-              "required": false
-            },
-            {
-              "env": "CURIE_API_KEY",
-              "global": false,
-              "id": "api_key",
-              "long": "api-key",
-              "positional": false,
-              "required": false
-            },
-            {
-              "global": false,
-              "id": "dry_run",
-              "long": "dry-run",
-              "positional": false,
-              "possible_values": [
-                "true",
-                "false"
-              ],
-              "required": false
-            },
-            {
-              "global": false,
-              "help": "Add this surface, as KIND=ADDRESS (e.g. slack=C0EXAMPLE1)",
-              "id": "add",
-              "long": "add",
-              "positional": false,
-              "required": false
-            },
-            {
-              "global": false,
-              "help": "Reply HTTP endpoint for a non-Slack adapter. Requires --adapter",
-              "id": "endpoint",
-              "long": "endpoint",
-              "positional": false,
-              "required": false
-            },
-            {
-              "global": false,
-              "help": "Identity for a Slack surface (default: default), or the worker credential selector for a non-Slack adapter",
-              "id": "adapter",
-              "long": "adapter",
-              "positional": false,
-              "required": false
-            },
-            {
-              "global": false,
-              "help": "The label that starts factory work through the added tracker surface (github, gitlab or jira), so two agents can share one location. Without it the surface serves the configured tracker label. Set only when a surface is added",
-              "id": "label",
-              "long": "label",
-              "positional": false,
-              "required": false
-            },
-            {
-              "global": false,
-              "help": "Remove this surface, as KIND=ADDRESS. The API refuses to remove an agent's final surface",
-              "id": "remove",
-              "long": "remove",
-              "positional": false,
-              "required": false
-            }
-          ],
-          "hidden": false,
-          "long_about": "List, add, or remove an agent's surfaces (`/agents/{id}/channels`).\n\nWith no flags this lists. An agent holds one or more bindings (ADR-0118), so exactly one `--add` OR one `--remove` is applied per invocation: the API has no batch endpoint, and a half-applied batch would leave the operator guessing what took.",
-          "name": "surfaces"
-        },
-        {
-          "about": "Show, set, or clear who may talk to the bot through one surface (`PUT /agents/{id}/channels/callers`, ADR 0175)",
-          "args": [
-            {
-              "global": false,
-              "help": "Agent name or id",
-              "id": "agent",
-              "positional": true,
-              "required": true
-            },
-            {
-              "default_values": [
-                "http://localhost:28000"
-              ],
-              "env": "CURIE_API_URL",
-              "global": false,
-              "id": "api_url",
-              "long": "api-url",
-              "positional": false,
-              "required": false
-            },
-            {
-              "env": "CURIE_API_KEY",
-              "global": false,
-              "id": "api_key",
-              "long": "api-key",
-              "positional": false,
-              "required": false
-            },
-            {
-              "global": false,
-              "id": "dry_run",
-              "long": "dry-run",
-              "positional": false,
-              "possible_values": [
-                "true",
-                "false"
-              ],
-              "required": false
-            },
-            {
-              "global": false,
-              "help": "The surface, as KIND=ADDRESS (e.g. slack=C0EXAMPLE1)",
-              "id": "surface",
-              "long": "surface",
-              "positional": false,
-              "required": true
-            },
-            {
-              "global": false,
-              "help": "The Slack identity whose route to select when several share the surface (default: the one route on it)",
-              "id": "adapter",
-              "long": "adapter",
-              "positional": false,
-              "required": false
-            },
-            {
-              "global": false,
-              "help": "Allow exactly these caller ids, comma separated: Slack user or bot ids for a Slack surface, bare email addresses for an email one. Replaces the whole list",
-              "id": "set",
-              "long": "set",
-              "positional": false,
-              "required": false
-            },
-            {
-              "global": false,
-              "help": "Remove the list, so everyone may talk to the bot again",
-              "id": "clear",
-              "long": "clear",
-              "positional": false,
-              "possible_values": [
-                "true",
-                "false"
-              ],
-              "required": false
-            }
-          ],
-          "hidden": false,
-          "long_about": "Show, set, or clear who may talk to the bot through one surface (`PUT /agents/{id}/channels/callers`, ADR 0175).\n\nWith neither `--set` nor `--clear` this shows the list. `--set` replaces it with exactly the ids given; `--clear` removes it so everyone may talk to the bot again. Anyone not on a list gets no reply at all. Editing the list does not revoke the surface's adapter token.",
-          "name": "callers"
-        },
-        {
-          "about": "Update an agent's budget, preserving unspecified limits",
-          "args": [
-            {
-              "global": false,
-              "help": "Agent name or id",
-              "id": "agent",
-              "positional": true,
-              "required": true
-            },
-            {
-              "global": false,
-              "help": "Daily spend cap in USD. Must be > 0",
-              "id": "limit",
-              "long": "limit",
-              "positional": false,
-              "required": false
-            },
-            {
-              "global": false,
-              "help": "Output token cap for each run. Must be > 0",
-              "id": "output_tokens",
-              "long": "output-tokens",
-              "positional": false,
-              "required": false
-            },
-            {
-              "default_values": [
-                "http://localhost:28000"
-              ],
-              "env": "CURIE_API_URL",
-              "global": false,
-              "id": "api_url",
-              "long": "api-url",
-              "positional": false,
-              "required": false
-            },
-            {
-              "env": "CURIE_API_KEY",
-              "global": false,
-              "id": "api_key",
-              "long": "api-key",
-              "positional": false,
-              "required": false
-            },
-            {
-              "global": false,
-              "id": "dry_run",
-              "long": "dry-run",
-              "positional": false,
-              "possible_values": [
-                "true",
-                "false"
-              ],
-              "required": false
-            }
-          ],
-          "hidden": false,
-          "name": "budget"
-        },
-        {
-          "about": "Kill an agent (stop its runs; `POST /agents/{id}/kill`)",
-          "args": [
-            {
-              "global": false,
-              "help": "Agent name or id",
-              "id": "agent",
-              "positional": true,
-              "required": true
-            },
-            {
-              "default_values": [
-                "http://localhost:28000"
-              ],
-              "env": "CURIE_API_URL",
-              "global": false,
-              "id": "api_url",
-              "long": "api-url",
-              "positional": false,
-              "required": false
-            },
-            {
-              "env": "CURIE_API_KEY",
-              "global": false,
-              "id": "api_key",
-              "long": "api-key",
-              "positional": false,
-              "required": false
-            },
-            {
-              "global": false,
-              "help": "Confirm the action",
-              "id": "yes",
-              "long": "yes",
-              "positional": false,
-              "possible_values": [
-                "true",
-                "false"
-              ],
-              "required": false
-            },
-            {
-              "global": false,
-              "id": "dry_run",
-              "long": "dry-run",
-              "positional": false,
-              "possible_values": [
-                "true",
-                "false"
-              ],
-              "required": false
-            }
-          ],
-          "hidden": false,
-          "name": "kill"
-        },
-        {
-          "about": "Resume a killed agent (`POST /agents/{id}/resume`)",
-          "args": [
-            {
-              "global": false,
-              "help": "Agent name or id",
-              "id": "agent",
-              "positional": true,
-              "required": true
-            },
-            {
-              "default_values": [
-                "http://localhost:28000"
-              ],
-              "env": "CURIE_API_URL",
-              "global": false,
-              "id": "api_url",
-              "long": "api-url",
-              "positional": false,
-              "required": false
-            },
-            {
-              "env": "CURIE_API_KEY",
-              "global": false,
-              "id": "api_key",
-              "long": "api-key",
-              "positional": false,
-              "required": false
-            },
-            {
-              "global": false,
-              "id": "dry_run",
-              "long": "dry-run",
-              "positional": false,
-              "possible_values": [
-                "true",
-                "false"
-              ],
-              "required": false
-            }
-          ],
-          "hidden": false,
-          "name": "resume"
-        },
-        {
-          "about": "Force a stuck thread's sandbox to be released (`POST /agents/{id}/threads/{thread_key}/reset`, #737). The worker's next maintenance tick deletes the thread's claim and route, so its next message cold-creates a fresh sandbox instead of adopting one that may be running stale env. Interrupts a live turn on the thread first, so it requires --yes; does not delete conversation history",
-          "args": [
-            {
-              "global": false,
-              "help": "Agent name or id (scopes the action; the release is thread-keyed)",
-              "id": "agent",
-              "positional": true,
-              "required": true
-            },
-            {
-              "global": false,
-              "help": "The worker's composed key: kind[:identity]:channel:thread-ts, each part percent-encoded; identity only when the route names one other than `default` (e.g. slack:C0EXAMPLE1:1700000000.000100)",
-              "id": "thread_key",
-              "long": "thread-key",
-              "positional": false,
-              "required": true
-            },
-            {
-              "default_values": [
-                "http://localhost:28000"
-              ],
-              "env": "CURIE_API_URL",
-              "global": false,
-              "id": "api_url",
-              "long": "api-url",
-              "positional": false,
-              "required": false
-            },
-            {
-              "env": "CURIE_API_KEY",
-              "global": false,
-              "id": "api_key",
-              "long": "api-key",
-              "positional": false,
-              "required": false
-            },
-            {
-              "global": false,
-              "help": "Confirm the action; it interrupts any live turn on the thread",
-              "id": "yes",
-              "long": "yes",
-              "positional": false,
-              "possible_values": [
-                "true",
-                "false"
-              ],
-              "required": false
-            },
-            {
-              "global": false,
-              "id": "dry_run",
-              "long": "dry-run",
-              "positional": false,
-              "possible_values": [
-                "true",
-                "false"
-              ],
-              "required": false
-            }
-          ],
-          "hidden": false,
-          "name": "reset-thread"
-        },
-        {
-          "about": "List factory work item outcomes (`GET /work-items`), or read one with its live CI (`GET /work-items/{id}`)",
-          "args": [
-            {
-              "global": false,
-              "help": "Work item id to read. Omit to list",
-              "id": "id",
-              "positional": true,
-              "required": false
-            },
-            {
-              "global": false,
-              "help": "Scope to one agent (name or id)",
-              "id": "agent",
-              "long": "agent",
-              "positional": false,
-              "required": false
-            },
-            {
-              "default_values": [
-                "http://localhost:28000"
-              ],
-              "env": "CURIE_API_URL",
-              "global": false,
-              "id": "api_url",
-              "long": "api-url",
-              "positional": false,
-              "required": false
-            },
-            {
-              "env": "CURIE_API_KEY",
-              "global": false,
-              "id": "api_key",
-              "long": "api-key",
-              "positional": false,
-              "required": false
-            },
-            {
-              "global": false,
-              "help": "Print what would be requested and exit without making a request",
-              "id": "dry_run",
-              "long": "dry-run",
-              "positional": false,
-              "possible_values": [
-                "true",
-                "false"
-              ],
-              "required": false
-            }
-          ],
-          "hidden": false,
-          "name": "work-items"
-        },
-        {
-          "about": "List each cron hook on the in-force deployment (`GET /schedules`)",
-          "args": [
-            {
-              "global": false,
-              "help": "Scope to one agent (name or id). Omit to list every deployed agent",
-              "id": "agent",
-              "long": "agent",
-              "positional": false,
-              "required": false
-            },
-            {
-              "global": false,
-              "help": "Pause one named cron hook on the selected agent",
-              "id": "pause",
-              "long": "pause",
-              "positional": false,
-              "required": false
-            },
-            {
-              "global": false,
-              "help": "Resume one named cron hook on the selected agent",
-              "id": "resume",
-              "long": "resume",
-              "positional": false,
-              "required": false
-            },
-            {
-              "default_values": [
-                "http://localhost:28000"
-              ],
-              "env": "CURIE_API_URL",
-              "global": false,
-              "id": "api_url",
-              "long": "api-url",
-              "positional": false,
-              "required": false
-            },
-            {
-              "env": "CURIE_API_KEY",
-              "global": false,
-              "id": "api_key",
-              "long": "api-key",
-              "positional": false,
-              "required": false
-            },
-            {
-              "global": false,
-              "help": "Print what would be requested and exit without making a request",
-              "id": "dry_run",
-              "long": "dry-run",
-              "positional": false,
-              "possible_values": [
-                "true",
-                "false"
-              ],
-              "required": false
-            }
-          ],
-          "hidden": false,
-          "name": "schedules"
-        },
-        {
-          "about": "Fire a declared cron hook now or read a durable run record",
-          "hidden": false,
-          "name": "hook",
-          "subcommands": [
-            {
-              "about": "Run one cron hook now, bypassing its schedule, and print the run record",
-              "args": [
-                {
-                  "global": false,
-                  "help": "Agent name or id",
-                  "id": "agent",
-                  "positional": true,
-                  "required": true
-                },
-                {
-                  "global": false,
-                  "help": "Trigger name on the in-force bundle",
-                  "id": "name",
-                  "positional": true,
-                  "required": true
-                },
-                {
-                  "default_values": [
-                    "120"
-                  ],
-                  "global": false,
-                  "help": "How long to wait for the turn to settle, in seconds",
-                  "id": "wait_secs",
-                  "long": "wait-secs",
-                  "positional": false,
-                  "required": false
-                },
-                {
-                  "default_values": [
-                    "http://localhost:28000"
-                  ],
-                  "env": "CURIE_API_URL",
-                  "global": false,
-                  "id": "api_url",
-                  "long": "api-url",
-                  "positional": false,
-                  "required": false
-                },
-                {
-                  "env": "CURIE_API_KEY",
-                  "global": false,
-                  "id": "api_key",
-                  "long": "api-key",
-                  "positional": false,
-                  "required": false
-                },
-                {
-                  "global": false,
-                  "help": "Print what would be requested and exit without making a request",
-                  "id": "dry_run",
-                  "long": "dry-run",
-                  "positional": false,
-                  "possible_values": [
-                    "true",
-                    "false"
-                  ],
-                  "required": false
-                }
-              ],
-              "hidden": false,
-              "name": "fire"
-            },
-            {
-              "about": "Read one durable hook run, including a run that is still in flight",
-              "args": [
-                {
-                  "global": false,
-                  "help": "Agent name or id",
-                  "id": "agent",
-                  "positional": true,
-                  "required": true
-                },
-                {
-                  "global": false,
-                  "help": "Trigger name on the in-force bundle",
-                  "id": "name",
-                  "positional": true,
-                  "required": true
-                },
-                {
-                  "global": false,
-                  "help": "Hook run id",
-                  "id": "id",
-                  "positional": true,
-                  "required": true
-                },
-                {
-                  "default_values": [
-                    "http://localhost:28000"
-                  ],
-                  "env": "CURIE_API_URL",
-                  "global": false,
-                  "id": "api_url",
-                  "long": "api-url",
-                  "positional": false,
-                  "required": false
-                },
-                {
-                  "env": "CURIE_API_KEY",
-                  "global": false,
-                  "id": "api_key",
-                  "long": "api-key",
-                  "positional": false,
-                  "required": false
-                },
-                {
-                  "global": false,
-                  "help": "Print what would be requested and exit without making a request",
-                  "id": "dry_run",
-                  "long": "dry-run",
-                  "positional": false,
-                  "possible_values": [
-                    "true",
-                    "false"
-                  ],
-                  "required": false
-                }
-              ],
-              "hidden": false,
-              "name": "record"
-            },
-            {
-              "about": "Read or rotate the targetless wake key for one named webhook",
-              "args": [
-                {
-                  "global": false,
-                  "help": "Agent name or id",
-                  "id": "agent",
-                  "positional": true,
-                  "required": false
-                },
-                {
-                  "global": false,
-                  "help": "Trigger name on the in-force bundle",
-                  "id": "name",
-                  "positional": true,
-                  "required": false
-                },
-                {
-                  "default_values": [
-                    "http://localhost:28000"
-                  ],
-                  "env": "CURIE_API_URL",
-                  "global": true,
-                  "id": "api_url",
-                  "long": "api-url",
-                  "positional": false,
-                  "required": false
-                },
-                {
-                  "env": "CURIE_API_KEY",
-                  "global": true,
-                  "id": "api_key",
-                  "long": "api-key",
-                  "positional": false,
-                  "required": false
-                },
-                {
-                  "global": true,
-                  "help": "Print the route and the word redacted, and exit without making a request",
-                  "id": "dry_run",
-                  "long": "dry-run",
-                  "positional": false,
-                  "possible_values": [
-                    "true",
-                    "false"
-                  ],
-                  "required": false
-                }
-              ],
-              "hidden": false,
-              "name": "wake-key",
-              "subcommands": [
-                {
-                  "about": "Rotate the wake key. The new secret is not printed",
-                  "args": [
-                    {
-                      "global": false,
-                      "help": "Agent name or id",
-                      "id": "agent",
-                      "positional": true,
-                      "required": true
-                    },
-                    {
-                      "global": false,
-                      "help": "Trigger name on the in-force bundle",
-                      "id": "name",
-                      "positional": true,
-                      "required": true
-                    }
-                  ],
-                  "hidden": false,
-                  "name": "rotate"
+                  "positional": false
                 }
               ]
             }
           ]
         },
         {
-          "about": "Delete an agent via the local platform API",
+          "name": "up",
           "args": [
             {
-              "global": false,
-              "help": "Agent name or id to delete",
-              "id": "agent",
-              "positional": true,
-              "required": true
+              "id": "project",
+              "long": "project",
+              "positional": false
             },
             {
-              "default_values": [
-                "http://localhost:28000"
-              ],
-              "env": "CURIE_API_URL",
-              "global": false,
-              "id": "api_url",
-              "long": "api-url",
-              "positional": false,
-              "required": false
+              "id": "files",
+              "long": "file",
+              "positional": false
             },
             {
-              "env": "CURIE_API_KEY",
-              "global": false,
-              "id": "api_key",
-              "long": "api-key",
-              "positional": false,
-              "required": false
-            },
-            {
-              "global": false,
-              "help": "Confirm this destructive action",
-              "id": "yes",
-              "long": "yes",
-              "positional": false,
-              "possible_values": [
-                "true",
-                "false"
-              ],
-              "required": false
-            },
-            {
-              "global": false,
-              "help": "Print what would be done and exit without making a request",
               "id": "dry_run",
               "long": "dry-run",
-              "positional": false,
-              "possible_values": [
-                "true",
-                "false"
-              ],
-              "required": false
-            }
-          ],
-          "hidden": false,
-          "name": "delete"
-        }
-      ]
-    },
-    {
-      "about": "Work with the deployed cluster release and platform API",
-      "args": [
-        {
-          "global": true,
-          "help": "Kubernetes context for every helm and kubectl call. Defaults to the kubeconfig current-context, which is resolved once and pinned",
-          "id": "context",
-          "long": "context",
-          "positional": false,
-          "required": false
-        }
-      ],
-      "hidden": false,
-      "name": "cluster",
-      "subcommands": [
-        {
-          "about": "Bootstrap access to the Curie Console",
-          "hidden": false,
-          "name": "console",
-          "subcommands": [
+              "positional": false
+            },
             {
-              "about": "Mint a Console login code using the selected release credential",
-              "args": [
-                {
-                  "global": false,
-                  "help": "Subject bound to the Console session created from this code",
-                  "id": "subject",
-                  "long": "subject",
-                  "positional": false,
-                  "required": true
-                },
-                {
-                  "env": "CURIE_API_URL",
-                  "global": false,
-                  "help": "Platform API base URL. Omit to reach the release API over loopback",
-                  "id": "api_url",
-                  "long": "api-url",
-                  "positional": false,
-                  "required": false
-                },
-                {
-                  "default_values": [
-                    "curie"
-                  ],
-                  "env": "CURIE_NAMESPACE",
-                  "global": false,
-                  "help": "Kubernetes namespace of the release. Default: curie",
-                  "id": "namespace",
-                  "long": "namespace",
-                  "positional": false,
-                  "required": false
-                },
-                {
-                  "default_values": [
-                    "curie"
-                  ],
-                  "global": false,
-                  "help": "Helm release name. Default: curie",
-                  "id": "release",
-                  "long": "release",
-                  "positional": false,
-                  "required": false
-                },
-                {
-                  "global": false,
-                  "help": "Print the request plan without minting a code",
-                  "id": "dry_run",
-                  "long": "dry-run",
-                  "positional": false,
-                  "possible_values": [
-                    "true",
-                    "false"
-                  ],
-                  "required": false
-                }
-              ],
-              "hidden": false,
-              "name": "login"
+              "id": "minimal",
+              "long": "minimal",
+              "positional": false
+            },
+            {
+              "id": "model",
+              "long": "model",
+              "positional": false
+            },
+            {
+              "id": "local_model",
+              "long": "local-model",
+              "positional": false
+            },
+            {
+              "id": "pull_model",
+              "long": "pull-model",
+              "positional": false
+            },
+            {
+              "id": "slack",
+              "long": "slack",
+              "positional": false
+            },
+            {
+              "id": "env_file",
+              "long": "env-file",
+              "positional": false
+            },
+            {
+              "id": "build",
+              "long": "build",
+              "positional": false
             }
           ]
         },
         {
-          "about": "Enroll, replace, reconnect or disconnect your own personal Claude grant, authenticated by your Console session. The token is read from a private file and is never printed",
-          "hidden": false,
+          "name": "rebuild",
+          "args": [
+            {
+              "id": "service",
+              "positional": true
+            },
+            {
+              "id": "project",
+              "long": "project",
+              "positional": false
+            },
+            {
+              "id": "files",
+              "long": "file",
+              "positional": false
+            },
+            {
+              "id": "dry_run",
+              "long": "dry-run",
+              "positional": false
+            },
+            {
+              "id": "minimal",
+              "long": "minimal",
+              "positional": false
+            },
+            {
+              "id": "model",
+              "long": "model",
+              "positional": false
+            },
+            {
+              "id": "local_model",
+              "long": "local-model",
+              "positional": false
+            },
+            {
+              "id": "slack",
+              "long": "slack",
+              "positional": false
+            },
+            {
+              "id": "env_file",
+              "long": "env-file",
+              "positional": false
+            }
+          ]
+        },
+        {
+          "name": "down",
+          "args": [
+            {
+              "id": "project",
+              "long": "project",
+              "positional": false
+            },
+            {
+              "id": "files",
+              "long": "file",
+              "positional": false
+            },
+            {
+              "id": "wipe",
+              "long": "wipe",
+              "positional": false
+            },
+            {
+              "id": "yes",
+              "long": "yes",
+              "positional": false
+            },
+            {
+              "id": "dry_run",
+              "long": "dry-run",
+              "positional": false
+            }
+          ]
+        },
+        {
+          "name": "status",
+          "args": [
+            {
+              "id": "project",
+              "long": "project",
+              "positional": false
+            },
+            {
+              "id": "files",
+              "long": "file",
+              "positional": false
+            },
+            {
+              "id": "dry_run",
+              "long": "dry-run",
+              "positional": false
+            }
+          ]
+        },
+        {
+          "name": "comms",
+          "args": [
+            {
+              "id": "slack",
+              "long": "slack",
+              "positional": false
+            },
+            {
+              "id": "disconnect",
+              "long": "disconnect",
+              "positional": false
+            },
+            {
+              "id": "minimal",
+              "long": "minimal",
+              "positional": false
+            },
+            {
+              "id": "model",
+              "long": "model",
+              "positional": false
+            },
+            {
+              "id": "app_token",
+              "long": "app-token",
+              "positional": false
+            },
+            {
+              "id": "bot_token",
+              "long": "bot-token",
+              "positional": false
+            },
+            {
+              "id": "project",
+              "long": "project",
+              "positional": false
+            },
+            {
+              "id": "files",
+              "long": "file",
+              "positional": false
+            },
+            {
+              "id": "dry_run",
+              "long": "dry-run",
+              "positional": false
+            }
+          ]
+        },
+        {
+          "name": "message",
+          "args": [
+            {
+              "id": "text",
+              "positional": true
+            },
+            {
+              "id": "channel",
+              "long": "channel",
+              "positional": false
+            },
+            {
+              "id": "agent",
+              "long": "agent",
+              "positional": false
+            },
+            {
+              "id": "thread",
+              "long": "thread",
+              "positional": false
+            },
+            {
+              "id": "continue",
+              "long": "continue",
+              "positional": false
+            },
+            {
+              "id": "valkey_password",
+              "long": "valkey-password",
+              "positional": false
+            },
+            {
+              "id": "api_url",
+              "long": "api-url",
+              "positional": false
+            },
+            {
+              "id": "api_key",
+              "long": "api-key",
+              "positional": false
+            },
+            {
+              "id": "user",
+              "long": "user",
+              "positional": false
+            },
+            {
+              "id": "stream",
+              "long": "stream",
+              "positional": false
+            },
+            {
+              "id": "timeout_secs",
+              "long": "timeout-secs",
+              "positional": false
+            },
+            {
+              "id": "dry_run",
+              "long": "dry-run",
+              "positional": false
+            }
+          ]
+        },
+        {
+          "name": "eval",
+          "args": [
+            {
+              "id": "cases",
+              "long": "cases",
+              "positional": false
+            },
+            {
+              "id": "case_id",
+              "long": "case-id",
+              "positional": false
+            },
+            {
+              "id": "channel",
+              "long": "channel",
+              "positional": false
+            },
+            {
+              "id": "agent",
+              "long": "agent",
+              "positional": false
+            },
+            {
+              "id": "valkey_password",
+              "long": "valkey-password",
+              "positional": false
+            },
+            {
+              "id": "api_url",
+              "long": "api-url",
+              "positional": false
+            },
+            {
+              "id": "api_key",
+              "long": "api-key",
+              "positional": false
+            },
+            {
+              "id": "user",
+              "long": "user",
+              "positional": false
+            },
+            {
+              "id": "stream",
+              "long": "stream",
+              "positional": false
+            },
+            {
+              "id": "timeout_secs",
+              "long": "timeout-secs",
+              "positional": false
+            },
+            {
+              "id": "model",
+              "long": "model",
+              "positional": false
+            },
+            {
+              "id": "concurrency",
+              "long": "concurrency",
+              "positional": false
+            },
+            {
+              "id": "samples",
+              "long": "samples",
+              "positional": false
+            },
+            {
+              "id": "aggregation",
+              "long": "aggregation",
+              "positional": false
+            },
+            {
+              "id": "pass_at_k",
+              "long": "pass-at-k",
+              "positional": false
+            },
+            {
+              "id": "dry_run",
+              "long": "dry-run",
+              "positional": false
+            }
+          ]
+        },
+        {
+          "name": "deploy",
+          "args": [
+            {
+              "id": "target",
+              "long": "target",
+              "positional": false
+            },
+            {
+              "id": "agent",
+              "long": "agent",
+              "positional": false
+            },
+            {
+              "id": "plugin_dir",
+              "long": "plugin-dir",
+              "positional": false
+            },
+            {
+              "id": "api_url",
+              "long": "api-url",
+              "positional": false
+            },
+            {
+              "id": "api_key",
+              "long": "api-key",
+              "positional": false
+            },
+            {
+              "id": "slack_channel",
+              "long": "slack-channel",
+              "positional": false
+            },
+            {
+              "id": "identity",
+              "long": "identity",
+              "positional": false
+            },
+            {
+              "id": "repo",
+              "long": "repo",
+              "positional": false
+            },
+            {
+              "id": "workspace",
+              "long": "workspace",
+              "positional": false
+            },
+            {
+              "id": "no_workspace",
+              "long": "no-workspace",
+              "positional": false
+            },
+            {
+              "id": "env",
+              "long": "env",
+              "positional": false
+            },
+            {
+              "id": "label",
+              "long": "label",
+              "positional": false
+            },
+            {
+              "id": "secret",
+              "long": "secret",
+              "positional": false
+            }
+          ]
+        },
+        {
+          "name": "versions",
+          "args": [
+            {
+              "id": "agent",
+              "positional": true
+            },
+            {
+              "id": "api_url",
+              "long": "api-url",
+              "positional": false
+            },
+            {
+              "id": "api_key",
+              "long": "api-key",
+              "positional": false
+            },
+            {
+              "id": "dry_run",
+              "long": "dry-run",
+              "positional": false
+            }
+          ]
+        },
+        {
+          "name": "hooks",
+          "subcommands": [
+            {
+              "name": "show",
+              "args": [
+                {
+                  "id": "agent",
+                  "positional": true
+                },
+                {
+                  "id": "api_url",
+                  "long": "api-url",
+                  "positional": false
+                },
+                {
+                  "id": "api_key",
+                  "long": "api-key",
+                  "positional": false
+                },
+                {
+                  "id": "dry_run",
+                  "long": "dry-run",
+                  "positional": false
+                }
+              ]
+            },
+            {
+              "name": "configure",
+              "args": [
+                {
+                  "id": "agent",
+                  "positional": true
+                },
+                {
+                  "id": "api_url",
+                  "long": "api-url",
+                  "positional": false
+                },
+                {
+                  "id": "api_key",
+                  "long": "api-key",
+                  "positional": false
+                },
+                {
+                  "id": "dry_run",
+                  "long": "dry-run",
+                  "positional": false
+                },
+                {
+                  "id": "file",
+                  "long": "file",
+                  "positional": false
+                }
+              ]
+            },
+            {
+              "name": "secret",
+              "args": [
+                {
+                  "id": "agent",
+                  "positional": true
+                },
+                {
+                  "id": "api_url",
+                  "long": "api-url",
+                  "positional": false
+                },
+                {
+                  "id": "api_key",
+                  "long": "api-key",
+                  "positional": false
+                },
+                {
+                  "id": "dry_run",
+                  "long": "dry-run",
+                  "positional": false
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "name": "memory",
+          "args": [
+            {
+              "id": "agent",
+              "positional": true
+            },
+            {
+              "id": "api_url",
+              "long": "api-url",
+              "positional": false
+            },
+            {
+              "id": "api_key",
+              "long": "api-key",
+              "positional": false
+            },
+            {
+              "id": "dry_run",
+              "long": "dry-run",
+              "positional": false
+            },
+            {
+              "id": "add",
+              "long": "add",
+              "positional": false
+            },
+            {
+              "id": "delete",
+              "long": "delete",
+              "positional": false
+            },
+            {
+              "id": "channel",
+              "long": "channel",
+              "positional": false
+            },
+            {
+              "id": "guidance",
+              "long": "guidance",
+              "positional": false
+            },
+            {
+              "id": "guidance_from",
+              "long": "guidance-from",
+              "positional": false
+            },
+            {
+              "id": "reset_guidance",
+              "long": "reset-guidance",
+              "positional": false
+            }
+          ]
+        },
+        {
+          "name": "actions",
+          "subcommands": [
+            {
+              "name": "list",
+              "args": [
+                {
+                  "id": "agent",
+                  "long": "agent",
+                  "positional": false
+                },
+                {
+                  "id": "conversation",
+                  "long": "conversation",
+                  "positional": false
+                },
+                {
+                  "id": "api_url",
+                  "long": "api-url",
+                  "positional": false
+                },
+                {
+                  "id": "api_key",
+                  "long": "api-key",
+                  "positional": false
+                }
+              ]
+            },
+            {
+              "name": "show",
+              "args": [
+                {
+                  "id": "id",
+                  "positional": true
+                },
+                {
+                  "id": "api_url",
+                  "long": "api-url",
+                  "positional": false
+                },
+                {
+                  "id": "api_key",
+                  "long": "api-key",
+                  "positional": false
+                }
+              ]
+            },
+            {
+              "name": "undo",
+              "args": [
+                {
+                  "id": "id",
+                  "positional": true
+                },
+                {
+                  "id": "api_url",
+                  "long": "api-url",
+                  "positional": false
+                },
+                {
+                  "id": "api_key",
+                  "long": "api-key",
+                  "positional": false
+                }
+              ]
+            },
+            {
+              "name": "execution",
+              "args": [
+                {
+                  "id": "id",
+                  "positional": true
+                },
+                {
+                  "id": "api_url",
+                  "long": "api-url",
+                  "positional": false
+                },
+                {
+                  "id": "api_key",
+                  "long": "api-key",
+                  "positional": false
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "name": "remediation-policy",
+          "subcommands": [
+            {
+              "name": "show",
+              "args": [
+                {
+                  "id": "agent",
+                  "positional": true
+                },
+                {
+                  "id": "hook",
+                  "positional": true
+                },
+                {
+                  "id": "api_url",
+                  "long": "api-url",
+                  "positional": false
+                },
+                {
+                  "id": "api_key",
+                  "long": "api-key",
+                  "positional": false
+                }
+              ]
+            },
+            {
+              "name": "apply",
+              "args": [
+                {
+                  "id": "agent",
+                  "positional": true
+                },
+                {
+                  "id": "hook",
+                  "positional": true
+                },
+                {
+                  "id": "file",
+                  "long": "file",
+                  "positional": false
+                },
+                {
+                  "id": "expected_generation",
+                  "long": "expected-generation",
+                  "positional": false
+                },
+                {
+                  "id": "operation_id",
+                  "long": "operation-id",
+                  "positional": false
+                },
+                {
+                  "id": "api_url",
+                  "long": "api-url",
+                  "positional": false
+                },
+                {
+                  "id": "api_key",
+                  "long": "api-key",
+                  "positional": false
+                }
+              ]
+            },
+            {
+              "name": "arm",
+              "args": [
+                {
+                  "id": "agent",
+                  "positional": true
+                },
+                {
+                  "id": "hook",
+                  "positional": true
+                },
+                {
+                  "id": "expected_generation",
+                  "long": "expected-generation",
+                  "positional": false
+                },
+                {
+                  "id": "operation_id",
+                  "long": "operation-id",
+                  "positional": false
+                },
+                {
+                  "id": "api_url",
+                  "long": "api-url",
+                  "positional": false
+                },
+                {
+                  "id": "api_key",
+                  "long": "api-key",
+                  "positional": false
+                }
+              ]
+            },
+            {
+              "name": "disarm",
+              "args": [
+                {
+                  "id": "agent",
+                  "positional": true
+                },
+                {
+                  "id": "hook",
+                  "positional": true
+                },
+                {
+                  "id": "expected_generation",
+                  "long": "expected-generation",
+                  "positional": false
+                },
+                {
+                  "id": "operation_id",
+                  "long": "operation-id",
+                  "positional": false
+                },
+                {
+                  "id": "api_url",
+                  "long": "api-url",
+                  "positional": false
+                },
+                {
+                  "id": "api_key",
+                  "long": "api-key",
+                  "positional": false
+                }
+              ]
+            },
+            {
+              "name": "remove",
+              "args": [
+                {
+                  "id": "agent",
+                  "positional": true
+                },
+                {
+                  "id": "hook",
+                  "positional": true
+                },
+                {
+                  "id": "expected_generation",
+                  "long": "expected-generation",
+                  "positional": false
+                },
+                {
+                  "id": "operation_id",
+                  "long": "operation-id",
+                  "positional": false
+                },
+                {
+                  "id": "api_url",
+                  "long": "api-url",
+                  "positional": false
+                },
+                {
+                  "id": "api_key",
+                  "long": "api-key",
+                  "positional": false
+                }
+              ]
+            },
+            {
+              "name": "breakers",
+              "args": [
+                {
+                  "id": "agent",
+                  "positional": true
+                },
+                {
+                  "id": "hook",
+                  "positional": true
+                },
+                {
+                  "id": "state",
+                  "long": "state",
+                  "positional": false
+                },
+                {
+                  "id": "api_url",
+                  "long": "api-url",
+                  "positional": false
+                },
+                {
+                  "id": "api_key",
+                  "long": "api-key",
+                  "positional": false
+                }
+              ]
+            },
+            {
+              "name": "close-breaker",
+              "args": [
+                {
+                  "id": "agent",
+                  "positional": true
+                },
+                {
+                  "id": "hook",
+                  "positional": true
+                },
+                {
+                  "id": "breaker_id",
+                  "positional": true
+                },
+                {
+                  "id": "reason",
+                  "long": "reason",
+                  "positional": false
+                },
+                {
+                  "id": "api_url",
+                  "long": "api-url",
+                  "positional": false
+                },
+                {
+                  "id": "api_key",
+                  "long": "api-key",
+                  "positional": false
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "name": "remediation",
+          "subcommands": [
+            {
+              "name": "list",
+              "args": [
+                {
+                  "id": "agent",
+                  "positional": true
+                },
+                {
+                  "id": "state",
+                  "long": "state",
+                  "positional": false
+                },
+                {
+                  "id": "limit",
+                  "long": "limit",
+                  "positional": false
+                },
+                {
+                  "id": "api_url",
+                  "long": "api-url",
+                  "positional": false
+                },
+                {
+                  "id": "api_key",
+                  "long": "api-key",
+                  "positional": false
+                }
+              ]
+            },
+            {
+              "name": "show",
+              "args": [
+                {
+                  "id": "nomination_id",
+                  "positional": true
+                },
+                {
+                  "id": "api_url",
+                  "long": "api-url",
+                  "positional": false
+                },
+                {
+                  "id": "api_key",
+                  "long": "api-key",
+                  "positional": false
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "name": "remediation-qualification",
+          "subcommands": [
+            {
+              "name": "record",
+              "args": [
+                {
+                  "id": "agent",
+                  "positional": true
+                },
+                {
+                  "id": "qualification_id",
+                  "positional": true
+                },
+                {
+                  "id": "hook",
+                  "long": "hook",
+                  "positional": false
+                },
+                {
+                  "id": "action",
+                  "long": "action",
+                  "positional": false
+                },
+                {
+                  "id": "generation",
+                  "long": "generation",
+                  "positional": false
+                },
+                {
+                  "id": "evidence_file",
+                  "long": "evidence-file",
+                  "positional": false
+                },
+                {
+                  "id": "worst_case",
+                  "long": "worst-case",
+                  "positional": false
+                },
+                {
+                  "id": "api_url",
+                  "long": "api-url",
+                  "positional": false
+                },
+                {
+                  "id": "api_key",
+                  "long": "api-key",
+                  "positional": false
+                }
+              ]
+            },
+            {
+              "name": "start-run",
+              "args": [
+                {
+                  "id": "agent",
+                  "positional": true
+                },
+                {
+                  "id": "qualification_id",
+                  "positional": true
+                },
+                {
+                  "id": "hook",
+                  "long": "hook",
+                  "positional": false
+                },
+                {
+                  "id": "action",
+                  "long": "action",
+                  "positional": false
+                },
+                {
+                  "id": "target",
+                  "long": "target",
+                  "positional": false
+                },
+                {
+                  "id": "api_url",
+                  "long": "api-url",
+                  "positional": false
+                },
+                {
+                  "id": "api_key",
+                  "long": "api-key",
+                  "positional": false
+                }
+              ]
+            },
+            {
+              "name": "show-run",
+              "args": [
+                {
+                  "id": "agent",
+                  "positional": true
+                },
+                {
+                  "id": "qualification_id",
+                  "positional": true
+                },
+                {
+                  "id": "run_id",
+                  "positional": true
+                },
+                {
+                  "id": "api_url",
+                  "long": "api-url",
+                  "positional": false
+                },
+                {
+                  "id": "api_key",
+                  "long": "api-key",
+                  "positional": false
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "name": "approvals",
+          "args": [
+            {
+              "id": "agent",
+              "positional": true
+            },
+            {
+              "id": "api_url",
+              "long": "api-url",
+              "positional": false
+            },
+            {
+              "id": "api_key",
+              "long": "api-key",
+              "positional": false
+            },
+            {
+              "id": "dry_run",
+              "long": "dry-run",
+              "positional": false
+            },
+            {
+              "id": "gate",
+              "long": "gate",
+              "positional": false
+            },
+            {
+              "id": "clear",
+              "long": "clear",
+              "positional": false
+            },
+            {
+              "id": "list",
+              "long": "list",
+              "positional": false
+            },
+            {
+              "id": "resolve",
+              "long": "resolve",
+              "positional": false
+            },
+            {
+              "id": "reject",
+              "long": "reject",
+              "positional": false
+            },
+            {
+              "id": "note",
+              "long": "note",
+              "positional": false
+            },
+            {
+              "id": "source_revision",
+              "long": "source-revision",
+              "positional": false
+            },
+            {
+              "id": "mint_operator_principal",
+              "long": "mint-operator-principal",
+              "positional": false
+            },
+            {
+              "id": "mint_remediation_principal",
+              "long": "mint-remediation-principal",
+              "positional": false
+            },
+            {
+              "id": "mint_console_login_code",
+              "long": "mint-console-login-code",
+              "positional": false
+            },
+            {
+              "id": "route_resolution",
+              "long": "route-resolution",
+              "positional": false
+            },
+            {
+              "id": "route_approvers",
+              "long": "route-approvers",
+              "positional": false
+            },
+            {
+              "id": "routes_from",
+              "long": "routes-from",
+              "positional": false
+            },
+            {
+              "id": "list_routes",
+              "long": "list-routes",
+              "positional": false
+            },
+            {
+              "id": "clear_routes",
+              "long": "clear-routes",
+              "positional": false
+            },
+            {
+              "id": "report_identity",
+              "long": "report-identity",
+              "positional": false
+            },
+            {
+              "id": "recover",
+              "long": "recover",
+              "positional": false
+            },
+            {
+              "id": "reason",
+              "long": "reason",
+              "positional": false
+            },
+            {
+              "id": "recovery_key",
+              "long": "recovery-key",
+              "positional": false
+            },
+            {
+              "id": "routes_expected_version",
+              "long": "routes-expected-version",
+              "positional": false
+            },
+            {
+              "id": "requester_identity",
+              "long": "requester-identity",
+              "positional": false
+            },
+            {
+              "id": "expected_version",
+              "long": "expected-version",
+              "positional": false
+            }
+          ]
+        },
+        {
+          "name": "observability",
+          "args": [
+            {
+              "id": "open",
+              "long": "open",
+              "positional": false
+            }
+          ],
+          "subcommands": [
+            {
+              "name": "runs",
+              "args": [
+                {
+                  "id": "limit",
+                  "long": "limit",
+                  "positional": false
+                },
+                {
+                  "id": "agent_id",
+                  "long": "agent-id",
+                  "positional": false
+                },
+                {
+                  "id": "api_url",
+                  "long": "api-url",
+                  "positional": false
+                },
+                {
+                  "id": "api_key",
+                  "long": "api-key",
+                  "positional": false
+                }
+              ]
+            },
+            {
+              "name": "run",
+              "args": [
+                {
+                  "id": "trace_id",
+                  "positional": true
+                },
+                {
+                  "id": "api_url",
+                  "long": "api-url",
+                  "positional": false
+                },
+                {
+                  "id": "api_key",
+                  "long": "api-key",
+                  "positional": false
+                }
+              ]
+            },
+            {
+              "name": "metrics",
+              "args": [
+                {
+                  "id": "metric",
+                  "long": "metric",
+                  "positional": false
+                },
+                {
+                  "id": "granularity",
+                  "long": "granularity",
+                  "positional": false
+                },
+                {
+                  "id": "start",
+                  "long": "start",
+                  "positional": false
+                },
+                {
+                  "id": "end",
+                  "long": "end",
+                  "positional": false
+                },
+                {
+                  "id": "environment",
+                  "long": "environment",
+                  "positional": false
+                },
+                {
+                  "id": "agent",
+                  "long": "agent",
+                  "positional": false
+                },
+                {
+                  "id": "api_url",
+                  "long": "api-url",
+                  "positional": false
+                },
+                {
+                  "id": "api_key",
+                  "long": "api-key",
+                  "positional": false
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "name": "overrides",
+          "args": [
+            {
+              "id": "agent",
+              "positional": true
+            },
+            {
+              "id": "model",
+              "long": "model",
+              "positional": false
+            },
+            {
+              "id": "clear_model",
+              "long": "clear-model",
+              "positional": false
+            },
+            {
+              "id": "reviewer_model",
+              "long": "reviewer-model",
+              "positional": false
+            },
+            {
+              "id": "clear_reviewer_model",
+              "long": "clear-reviewer-model",
+              "positional": false
+            },
+            {
+              "id": "thinking",
+              "long": "thinking",
+              "positional": false
+            },
+            {
+              "id": "clear_thinking",
+              "long": "clear-thinking",
+              "positional": false
+            },
+            {
+              "id": "execution_deadline",
+              "long": "execution-deadline",
+              "positional": false
+            },
+            {
+              "id": "clear_execution_deadline",
+              "long": "clear-execution-deadline",
+              "positional": false
+            },
+            {
+              "id": "runner_resources",
+              "long": "runner-resources",
+              "positional": false
+            },
+            {
+              "id": "clear_runner_resources",
+              "long": "clear-runner-resources",
+              "positional": false
+            },
+            {
+              "id": "memory_writes",
+              "long": "memory-writes",
+              "positional": false
+            },
+            {
+              "id": "api_url",
+              "long": "api-url",
+              "positional": false
+            },
+            {
+              "id": "api_key",
+              "long": "api-key",
+              "positional": false
+            },
+            {
+              "id": "dry_run",
+              "long": "dry-run",
+              "positional": false
+            }
+          ]
+        },
+        {
+          "name": "publication-policy",
+          "args": [
+            {
+              "id": "agent",
+              "positional": true
+            },
+            {
+              "id": "policy",
+              "long": "policy",
+              "positional": false
+            },
+            {
+              "id": "draft",
+              "long": "draft",
+              "positional": false
+            },
+            {
+              "id": "no_draft",
+              "long": "no-draft",
+              "positional": false
+            },
+            {
+              "id": "branch_prefix",
+              "long": "branch-prefix",
+              "positional": false
+            },
+            {
+              "id": "clear_branch_prefix",
+              "long": "clear-branch-prefix",
+              "positional": false
+            },
+            {
+              "id": "api_url",
+              "long": "api-url",
+              "positional": false
+            },
+            {
+              "id": "api_key",
+              "long": "api-key",
+              "positional": false
+            },
+            {
+              "id": "dry_run",
+              "long": "dry-run",
+              "positional": false
+            }
+          ]
+        },
+        {
+          "name": "factory-progress",
+          "args": [
+            {
+              "id": "agent",
+              "positional": true
+            },
+            {
+              "id": "slack_channel",
+              "long": "slack-channel",
+              "positional": false
+            },
+            {
+              "id": "no_slack_channel",
+              "long": "no-slack-channel",
+              "positional": false
+            },
+            {
+              "id": "public_slack_channel",
+              "long": "public-slack-channel",
+              "positional": false
+            },
+            {
+              "id": "no_public_slack_channel",
+              "long": "no-public-slack-channel",
+              "positional": false
+            },
+            {
+              "id": "api_url",
+              "long": "api-url",
+              "positional": false
+            },
+            {
+              "id": "api_key",
+              "long": "api-key",
+              "positional": false
+            },
+            {
+              "id": "dry_run",
+              "long": "dry-run",
+              "positional": false
+            }
+          ]
+        },
+        {
+          "name": "factory-autonomy",
+          "args": [
+            {
+              "id": "agent",
+              "long": "agent",
+              "positional": false
+            },
+            {
+              "id": "default_level",
+              "long": "default",
+              "positional": false
+            },
+            {
+              "id": "override_level",
+              "long": "override",
+              "positional": false
+            },
+            {
+              "id": "enroll",
+              "long": "enroll",
+              "positional": false
+            },
+            {
+              "id": "workflow_id",
+              "long": "workflow-id",
+              "positional": false
+            },
+            {
+              "id": "repository_kind",
+              "long": "repository-kind",
+              "positional": false
+            },
+            {
+              "id": "repository_host",
+              "long": "repository-host",
+              "positional": false
+            },
+            {
+              "id": "repository_id",
+              "long": "repository-id",
+              "positional": false
+            },
+            {
+              "id": "repository_path",
+              "long": "repository-path",
+              "positional": false
+            },
+            {
+              "id": "expected_version",
+              "long": "expected-version",
+              "positional": false
+            },
+            {
+              "id": "api_url",
+              "long": "api-url",
+              "positional": false
+            },
+            {
+              "id": "api_key",
+              "long": "api-key",
+              "positional": false
+            },
+            {
+              "id": "dry_run",
+              "long": "dry-run",
+              "positional": false
+            }
+          ]
+        },
+        {
+          "name": "surfaces",
+          "args": [
+            {
+              "id": "agent",
+              "positional": true
+            },
+            {
+              "id": "api_url",
+              "long": "api-url",
+              "positional": false
+            },
+            {
+              "id": "api_key",
+              "long": "api-key",
+              "positional": false
+            },
+            {
+              "id": "dry_run",
+              "long": "dry-run",
+              "positional": false
+            },
+            {
+              "id": "add",
+              "long": "add",
+              "positional": false
+            },
+            {
+              "id": "endpoint",
+              "long": "endpoint",
+              "positional": false
+            },
+            {
+              "id": "adapter",
+              "long": "adapter",
+              "positional": false
+            },
+            {
+              "id": "label",
+              "long": "label",
+              "positional": false
+            },
+            {
+              "id": "remove",
+              "long": "remove",
+              "positional": false
+            }
+          ]
+        },
+        {
+          "name": "callers",
+          "args": [
+            {
+              "id": "agent",
+              "positional": true
+            },
+            {
+              "id": "api_url",
+              "long": "api-url",
+              "positional": false
+            },
+            {
+              "id": "api_key",
+              "long": "api-key",
+              "positional": false
+            },
+            {
+              "id": "dry_run",
+              "long": "dry-run",
+              "positional": false
+            },
+            {
+              "id": "surface",
+              "long": "surface",
+              "positional": false
+            },
+            {
+              "id": "adapter",
+              "long": "adapter",
+              "positional": false
+            },
+            {
+              "id": "set",
+              "long": "set",
+              "positional": false
+            },
+            {
+              "id": "clear",
+              "long": "clear",
+              "positional": false
+            }
+          ]
+        },
+        {
+          "name": "budget",
+          "args": [
+            {
+              "id": "agent",
+              "positional": true
+            },
+            {
+              "id": "limit",
+              "long": "limit",
+              "positional": false
+            },
+            {
+              "id": "output_tokens",
+              "long": "output-tokens",
+              "positional": false
+            },
+            {
+              "id": "api_url",
+              "long": "api-url",
+              "positional": false
+            },
+            {
+              "id": "api_key",
+              "long": "api-key",
+              "positional": false
+            },
+            {
+              "id": "dry_run",
+              "long": "dry-run",
+              "positional": false
+            }
+          ]
+        },
+        {
+          "name": "kill",
+          "args": [
+            {
+              "id": "agent",
+              "positional": true
+            },
+            {
+              "id": "api_url",
+              "long": "api-url",
+              "positional": false
+            },
+            {
+              "id": "api_key",
+              "long": "api-key",
+              "positional": false
+            },
+            {
+              "id": "yes",
+              "long": "yes",
+              "positional": false
+            },
+            {
+              "id": "dry_run",
+              "long": "dry-run",
+              "positional": false
+            }
+          ]
+        },
+        {
+          "name": "resume",
+          "args": [
+            {
+              "id": "agent",
+              "positional": true
+            },
+            {
+              "id": "api_url",
+              "long": "api-url",
+              "positional": false
+            },
+            {
+              "id": "api_key",
+              "long": "api-key",
+              "positional": false
+            },
+            {
+              "id": "dry_run",
+              "long": "dry-run",
+              "positional": false
+            }
+          ]
+        },
+        {
+          "name": "reset-thread",
+          "args": [
+            {
+              "id": "agent",
+              "positional": true
+            },
+            {
+              "id": "thread_key",
+              "long": "thread-key",
+              "positional": false
+            },
+            {
+              "id": "api_url",
+              "long": "api-url",
+              "positional": false
+            },
+            {
+              "id": "api_key",
+              "long": "api-key",
+              "positional": false
+            },
+            {
+              "id": "yes",
+              "long": "yes",
+              "positional": false
+            },
+            {
+              "id": "dry_run",
+              "long": "dry-run",
+              "positional": false
+            }
+          ]
+        },
+        {
+          "name": "work-items",
+          "args": [
+            {
+              "id": "id",
+              "positional": true
+            },
+            {
+              "id": "agent",
+              "long": "agent",
+              "positional": false
+            },
+            {
+              "id": "api_url",
+              "long": "api-url",
+              "positional": false
+            },
+            {
+              "id": "api_key",
+              "long": "api-key",
+              "positional": false
+            },
+            {
+              "id": "dry_run",
+              "long": "dry-run",
+              "positional": false
+            }
+          ]
+        },
+        {
+          "name": "schedules",
+          "args": [
+            {
+              "id": "agent",
+              "long": "agent",
+              "positional": false
+            },
+            {
+              "id": "pause",
+              "long": "pause",
+              "positional": false
+            },
+            {
+              "id": "resume",
+              "long": "resume",
+              "positional": false
+            },
+            {
+              "id": "api_url",
+              "long": "api-url",
+              "positional": false
+            },
+            {
+              "id": "api_key",
+              "long": "api-key",
+              "positional": false
+            },
+            {
+              "id": "dry_run",
+              "long": "dry-run",
+              "positional": false
+            }
+          ]
+        },
+        {
+          "name": "hook",
+          "subcommands": [
+            {
+              "name": "fire",
+              "args": [
+                {
+                  "id": "agent",
+                  "positional": true
+                },
+                {
+                  "id": "name",
+                  "positional": true
+                },
+                {
+                  "id": "wait_secs",
+                  "long": "wait-secs",
+                  "positional": false
+                },
+                {
+                  "id": "api_url",
+                  "long": "api-url",
+                  "positional": false
+                },
+                {
+                  "id": "api_key",
+                  "long": "api-key",
+                  "positional": false
+                },
+                {
+                  "id": "dry_run",
+                  "long": "dry-run",
+                  "positional": false
+                }
+              ]
+            },
+            {
+              "name": "record",
+              "args": [
+                {
+                  "id": "agent",
+                  "positional": true
+                },
+                {
+                  "id": "name",
+                  "positional": true
+                },
+                {
+                  "id": "id",
+                  "positional": true
+                },
+                {
+                  "id": "api_url",
+                  "long": "api-url",
+                  "positional": false
+                },
+                {
+                  "id": "api_key",
+                  "long": "api-key",
+                  "positional": false
+                },
+                {
+                  "id": "dry_run",
+                  "long": "dry-run",
+                  "positional": false
+                }
+              ]
+            },
+            {
+              "name": "wake-key",
+              "args": [
+                {
+                  "id": "agent",
+                  "positional": true
+                },
+                {
+                  "id": "name",
+                  "positional": true
+                },
+                {
+                  "id": "api_url",
+                  "long": "api-url",
+                  "positional": false
+                },
+                {
+                  "id": "api_key",
+                  "long": "api-key",
+                  "positional": false
+                },
+                {
+                  "id": "dry_run",
+                  "long": "dry-run",
+                  "positional": false
+                }
+              ],
+              "subcommands": [
+                {
+                  "name": "rotate",
+                  "args": [
+                    {
+                      "id": "agent",
+                      "positional": true
+                    },
+                    {
+                      "id": "name",
+                      "positional": true
+                    }
+                  ]
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "name": "delete",
+          "args": [
+            {
+              "id": "agent",
+              "positional": true
+            },
+            {
+              "id": "api_url",
+              "long": "api-url",
+              "positional": false
+            },
+            {
+              "id": "api_key",
+              "long": "api-key",
+              "positional": false
+            },
+            {
+              "id": "yes",
+              "long": "yes",
+              "positional": false
+            },
+            {
+              "id": "dry_run",
+              "long": "dry-run",
+              "positional": false
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "cluster",
+      "args": [
+        {
+          "id": "context",
+          "long": "context",
+          "positional": false
+        }
+      ],
+      "subcommands": [
+        {
+          "name": "console",
+          "subcommands": [
+            {
+              "name": "login",
+              "args": [
+                {
+                  "id": "subject",
+                  "long": "subject",
+                  "positional": false
+                },
+                {
+                  "id": "api_url",
+                  "long": "api-url",
+                  "positional": false
+                },
+                {
+                  "id": "namespace",
+                  "long": "namespace",
+                  "positional": false
+                },
+                {
+                  "id": "release",
+                  "long": "release",
+                  "positional": false
+                },
+                {
+                  "id": "dry_run",
+                  "long": "dry-run",
+                  "positional": false
+                }
+              ]
+            }
+          ]
+        },
+        {
           "name": "subscription",
           "subcommands": [
             {
-              "about": "Show your personal Claude enrollment: state, generation, version and pending teardown",
+              "name": "status",
               "args": [
                 {
-                  "global": false,
-                  "help": "Private file (mode 0600 or stricter) holding only the value of your Console session cookie, __Host-curie_console_session",
                   "id": "session_file",
                   "long": "session-file",
-                  "positional": false,
-                  "required": true
+                  "positional": false
                 },
                 {
-                  "env": "CURIE_API_URL",
-                  "global": false,
-                  "help": "Platform API base URL. Omit to reach the release API over loopback. A direct URL must use HTTPS unless it is loopback",
                   "id": "api_url",
                   "long": "api-url",
-                  "positional": false,
-                  "required": false
+                  "positional": false
                 },
                 {
-                  "default_values": [
-                    "curie"
-                  ],
-                  "env": "CURIE_NAMESPACE",
-                  "global": false,
-                  "help": "Kubernetes namespace of the release. Default: curie",
                   "id": "namespace",
                   "long": "namespace",
-                  "positional": false,
-                  "required": false
+                  "positional": false
                 },
                 {
-                  "default_values": [
-                    "curie"
-                  ],
-                  "global": false,
-                  "help": "Helm release name. Default: curie",
                   "id": "release",
                   "long": "release",
-                  "positional": false,
-                  "required": false
+                  "positional": false
                 },
                 {
-                  "global": false,
-                  "help": "Validate the files and print the request plan without making a request",
                   "id": "dry_run",
                   "long": "dry-run",
-                  "positional": false,
-                  "possible_values": [
-                    "true",
-                    "false"
-                  ],
-                  "required": false
+                  "positional": false
                 }
-              ],
-              "hidden": false,
-              "name": "status"
+              ]
             },
             {
-              "about": "Enroll a personal Claude grant for the first time (generation 1)",
+              "name": "enroll",
               "args": [
                 {
-                  "global": false,
-                  "help": "Private file (mode 0600 or stricter) holding only the value of your Console session cookie, __Host-curie_console_session",
                   "id": "session_file",
                   "long": "session-file",
-                  "positional": false,
-                  "required": true
+                  "positional": false
                 },
                 {
-                  "env": "CURIE_API_URL",
-                  "global": false,
-                  "help": "Platform API base URL. Omit to reach the release API over loopback. A direct URL must use HTTPS unless it is loopback",
                   "id": "api_url",
                   "long": "api-url",
-                  "positional": false,
-                  "required": false
+                  "positional": false
                 },
                 {
-                  "default_values": [
-                    "curie"
-                  ],
-                  "env": "CURIE_NAMESPACE",
-                  "global": false,
-                  "help": "Kubernetes namespace of the release. Default: curie",
                   "id": "namespace",
                   "long": "namespace",
-                  "positional": false,
-                  "required": false
+                  "positional": false
                 },
                 {
-                  "default_values": [
-                    "curie"
-                  ],
-                  "global": false,
-                  "help": "Helm release name. Default: curie",
                   "id": "release",
                   "long": "release",
-                  "positional": false,
-                  "required": false
+                  "positional": false
                 },
                 {
-                  "global": false,
-                  "help": "Validate the files and print the request plan without making a request",
                   "id": "dry_run",
                   "long": "dry-run",
-                  "positional": false,
-                  "possible_values": [
-                    "true",
-                    "false"
-                  ],
-                  "required": false
+                  "positional": false
                 },
                 {
-                  "global": false,
-                  "help": "Private file (mode 0600 or stricter) holding only the token printed by `claude setup-token`. One trailing newline is ignored",
                   "id": "token_file",
                   "long": "token-file",
-                  "positional": false,
-                  "required": true
+                  "positional": false
                 }
-              ],
-              "hidden": false,
-              "name": "enroll"
+              ]
             },
             {
-              "about": "Replace the active grant. Runtimes using the old grant are stopped",
+              "name": "replace",
               "args": [
                 {
-                  "global": false,
-                  "help": "Private file (mode 0600 or stricter) holding only the value of your Console session cookie, __Host-curie_console_session",
                   "id": "session_file",
                   "long": "session-file",
-                  "positional": false,
-                  "required": true
+                  "positional": false
                 },
                 {
-                  "env": "CURIE_API_URL",
-                  "global": false,
-                  "help": "Platform API base URL. Omit to reach the release API over loopback. A direct URL must use HTTPS unless it is loopback",
                   "id": "api_url",
                   "long": "api-url",
-                  "positional": false,
-                  "required": false
+                  "positional": false
                 },
                 {
-                  "default_values": [
-                    "curie"
-                  ],
-                  "env": "CURIE_NAMESPACE",
-                  "global": false,
-                  "help": "Kubernetes namespace of the release. Default: curie",
                   "id": "namespace",
                   "long": "namespace",
-                  "positional": false,
-                  "required": false
+                  "positional": false
                 },
                 {
-                  "default_values": [
-                    "curie"
-                  ],
-                  "global": false,
-                  "help": "Helm release name. Default: curie",
                   "id": "release",
                   "long": "release",
-                  "positional": false,
-                  "required": false
+                  "positional": false
                 },
                 {
-                  "global": false,
-                  "help": "Validate the files and print the request plan without making a request",
                   "id": "dry_run",
                   "long": "dry-run",
-                  "positional": false,
-                  "possible_values": [
-                    "true",
-                    "false"
-                  ],
-                  "required": false
+                  "positional": false
                 },
                 {
-                  "global": false,
-                  "help": "Private file (mode 0600 or stricter) holding only the token printed by `claude setup-token`. One trailing newline is ignored",
                   "id": "token_file",
                   "long": "token-file",
-                  "positional": false,
-                  "required": true
+                  "positional": false
                 },
                 {
-                  "global": false,
-                  "help": "Enrollment version to change, as `status` reports it. Omit to read the current version first",
                   "id": "expected_version",
                   "long": "expected-version",
-                  "positional": false,
-                  "required": false
+                  "positional": false
                 }
-              ],
-              "hidden": false,
-              "name": "replace"
+              ]
             },
             {
-              "about": "Reconnect a disconnected enrollment with a new grant",
+              "name": "reconnect",
               "args": [
                 {
-                  "global": false,
-                  "help": "Private file (mode 0600 or stricter) holding only the value of your Console session cookie, __Host-curie_console_session",
                   "id": "session_file",
                   "long": "session-file",
-                  "positional": false,
-                  "required": true
+                  "positional": false
                 },
                 {
-                  "env": "CURIE_API_URL",
-                  "global": false,
-                  "help": "Platform API base URL. Omit to reach the release API over loopback. A direct URL must use HTTPS unless it is loopback",
                   "id": "api_url",
                   "long": "api-url",
-                  "positional": false,
-                  "required": false
+                  "positional": false
                 },
                 {
-                  "default_values": [
-                    "curie"
-                  ],
-                  "env": "CURIE_NAMESPACE",
-                  "global": false,
-                  "help": "Kubernetes namespace of the release. Default: curie",
                   "id": "namespace",
                   "long": "namespace",
-                  "positional": false,
-                  "required": false
+                  "positional": false
                 },
                 {
-                  "default_values": [
-                    "curie"
-                  ],
-                  "global": false,
-                  "help": "Helm release name. Default: curie",
                   "id": "release",
                   "long": "release",
-                  "positional": false,
-                  "required": false
+                  "positional": false
                 },
                 {
-                  "global": false,
-                  "help": "Validate the files and print the request plan without making a request",
                   "id": "dry_run",
                   "long": "dry-run",
-                  "positional": false,
-                  "possible_values": [
-                    "true",
-                    "false"
-                  ],
-                  "required": false
+                  "positional": false
                 },
                 {
-                  "global": false,
-                  "help": "Private file (mode 0600 or stricter) holding only the token printed by `claude setup-token`. One trailing newline is ignored",
                   "id": "token_file",
                   "long": "token-file",
-                  "positional": false,
-                  "required": true
+                  "positional": false
                 },
                 {
-                  "global": false,
-                  "help": "Enrollment version to change, as `status` reports it. Omit to read the current version first",
                   "id": "expected_version",
                   "long": "expected-version",
-                  "positional": false,
-                  "required": false
+                  "positional": false
                 }
-              ],
-              "hidden": false,
-              "name": "reconnect"
+              ]
             },
             {
-              "about": "Disconnect the active grant and stop its runtimes. This does not revoke the grant at the provider",
+              "name": "disconnect",
               "args": [
                 {
-                  "global": false,
-                  "help": "Private file (mode 0600 or stricter) holding only the value of your Console session cookie, __Host-curie_console_session",
                   "id": "session_file",
                   "long": "session-file",
-                  "positional": false,
-                  "required": true
+                  "positional": false
                 },
                 {
-                  "env": "CURIE_API_URL",
-                  "global": false,
-                  "help": "Platform API base URL. Omit to reach the release API over loopback. A direct URL must use HTTPS unless it is loopback",
                   "id": "api_url",
                   "long": "api-url",
-                  "positional": false,
-                  "required": false
+                  "positional": false
                 },
                 {
-                  "default_values": [
-                    "curie"
-                  ],
-                  "env": "CURIE_NAMESPACE",
-                  "global": false,
-                  "help": "Kubernetes namespace of the release. Default: curie",
                   "id": "namespace",
                   "long": "namespace",
-                  "positional": false,
-                  "required": false
+                  "positional": false
                 },
                 {
-                  "default_values": [
-                    "curie"
-                  ],
-                  "global": false,
-                  "help": "Helm release name. Default: curie",
                   "id": "release",
                   "long": "release",
-                  "positional": false,
-                  "required": false
+                  "positional": false
                 },
                 {
-                  "global": false,
-                  "help": "Validate the files and print the request plan without making a request",
                   "id": "dry_run",
                   "long": "dry-run",
-                  "positional": false,
-                  "possible_values": [
-                    "true",
-                    "false"
-                  ],
-                  "required": false
+                  "positional": false
                 },
                 {
-                  "global": false,
-                  "help": "Enrollment version to change, as `status` reports it. Omit to read the current version first",
                   "id": "expected_version",
                   "long": "expected-version",
-                  "positional": false,
-                  "required": false
-                }
-              ],
-              "hidden": false,
-              "name": "disconnect"
-            }
-          ]
-        },
-        {
-          "about": "Manage your own coding instructions using a Console principal session. The content reaches the model provider and must not contain credentials. The response reports whether this deployment applies them to factory runs",
-          "hidden": false,
-          "name": "coding-instructions",
-          "subcommands": [
-            {
-              "about": "Read your coding instructions and current revision. The response reports whether this deployment applies them to factory runs",
-              "args": [
-                {
-                  "global": false,
-                  "help": "Private file (mode 0600 or stricter) holding only the value of your Console session cookie, __Host-curie_console_session",
-                  "id": "session_file",
-                  "long": "session-file",
-                  "positional": false,
-                  "required": true
-                },
-                {
-                  "env": "CURIE_API_URL",
-                  "global": false,
-                  "help": "Platform API base URL. Omit to reach the release API over loopback. A direct URL must use HTTPS unless it is loopback",
-                  "id": "api_url",
-                  "long": "api-url",
-                  "positional": false,
-                  "required": false
-                },
-                {
-                  "default_values": [
-                    "curie"
-                  ],
-                  "env": "CURIE_NAMESPACE",
-                  "global": false,
-                  "help": "Kubernetes namespace of the release. Default: curie",
-                  "id": "namespace",
-                  "long": "namespace",
-                  "positional": false,
-                  "required": false
-                },
-                {
-                  "default_values": [
-                    "curie"
-                  ],
-                  "global": false,
-                  "help": "Helm release name. Default: curie",
-                  "id": "release",
-                  "long": "release",
-                  "positional": false,
-                  "required": false
-                },
-                {
-                  "global": false,
-                  "help": "Validate the files and print the request plan without making a request",
-                  "id": "dry_run",
-                  "long": "dry-run",
-                  "positional": false,
-                  "possible_values": [
-                    "true",
-                    "false"
-                  ],
-                  "required": false
-                }
-              ],
-              "hidden": false,
-              "name": "get"
-            },
-            {
-              "about": "Replace your coding instructions from a UTF-8 file, preserving its whitespace. An empty file clears the document. The content reaches the model provider and must not contain credentials. The response reports whether this deployment applies them to factory runs",
-              "args": [
-                {
-                  "global": false,
-                  "help": "Private file (mode 0600 or stricter) holding only the value of your Console session cookie, __Host-curie_console_session",
-                  "id": "session_file",
-                  "long": "session-file",
-                  "positional": false,
-                  "required": true
-                },
-                {
-                  "env": "CURIE_API_URL",
-                  "global": false,
-                  "help": "Platform API base URL. Omit to reach the release API over loopback. A direct URL must use HTTPS unless it is loopback",
-                  "id": "api_url",
-                  "long": "api-url",
-                  "positional": false,
-                  "required": false
-                },
-                {
-                  "default_values": [
-                    "curie"
-                  ],
-                  "env": "CURIE_NAMESPACE",
-                  "global": false,
-                  "help": "Kubernetes namespace of the release. Default: curie",
-                  "id": "namespace",
-                  "long": "namespace",
-                  "positional": false,
-                  "required": false
-                },
-                {
-                  "default_values": [
-                    "curie"
-                  ],
-                  "global": false,
-                  "help": "Helm release name. Default: curie",
-                  "id": "release",
-                  "long": "release",
-                  "positional": false,
-                  "required": false
-                },
-                {
-                  "global": false,
-                  "help": "Validate the files and print the request plan without making a request",
-                  "id": "dry_run",
-                  "long": "dry-run",
-                  "positional": false,
-                  "possible_values": [
-                    "true",
-                    "false"
-                  ],
-                  "required": false
-                },
-                {
-                  "global": false,
-                  "help": "UTF-8 instruction file. Its bytes are sent unchanged to the API",
-                  "id": "file",
-                  "long": "file",
-                  "positional": false,
-                  "required": true
-                },
-                {
-                  "global": false,
-                  "help": "Revision returned by get. Use 0 when no document has been created",
-                  "id": "expected_revision",
-                  "long": "expected-revision",
-                  "positional": false,
-                  "required": true
-                }
-              ],
-              "hidden": false,
-              "name": "set"
-            },
-            {
-              "about": "Clear your document while preserving its revision history",
-              "args": [
-                {
-                  "global": false,
-                  "help": "Private file (mode 0600 or stricter) holding only the value of your Console session cookie, __Host-curie_console_session",
-                  "id": "session_file",
-                  "long": "session-file",
-                  "positional": false,
-                  "required": true
-                },
-                {
-                  "env": "CURIE_API_URL",
-                  "global": false,
-                  "help": "Platform API base URL. Omit to reach the release API over loopback. A direct URL must use HTTPS unless it is loopback",
-                  "id": "api_url",
-                  "long": "api-url",
-                  "positional": false,
-                  "required": false
-                },
-                {
-                  "default_values": [
-                    "curie"
-                  ],
-                  "env": "CURIE_NAMESPACE",
-                  "global": false,
-                  "help": "Kubernetes namespace of the release. Default: curie",
-                  "id": "namespace",
-                  "long": "namespace",
-                  "positional": false,
-                  "required": false
-                },
-                {
-                  "default_values": [
-                    "curie"
-                  ],
-                  "global": false,
-                  "help": "Helm release name. Default: curie",
-                  "id": "release",
-                  "long": "release",
-                  "positional": false,
-                  "required": false
-                },
-                {
-                  "global": false,
-                  "help": "Validate the files and print the request plan without making a request",
-                  "id": "dry_run",
-                  "long": "dry-run",
-                  "positional": false,
-                  "possible_values": [
-                    "true",
-                    "false"
-                  ],
-                  "required": false
-                },
-                {
-                  "global": false,
-                  "help": "Revision returned by get. Use 0 when no document has been created",
-                  "id": "expected_revision",
-                  "long": "expected-revision",
-                  "positional": false,
-                  "required": true
-                }
-              ],
-              "hidden": false,
-              "name": "clear"
-            }
-          ]
-        },
-        {
-          "about": "Report value paths that differ between a release and pending Helm files. A nonempty report is advisory and exits successfully",
-          "args": [
-            {
-              "global": false,
-              "help": "Pending Helm values files in application order",
-              "id": "files",
-              "long": "values",
-              "positional": false,
-              "required": true,
-              "short": "f"
-            },
-            {
-              "default_values": [
-                "curie"
-              ],
-              "env": "CURIE_NAMESPACE",
-              "global": false,
-              "help": "Kubernetes namespace",
-              "id": "namespace",
-              "long": "namespace",
-              "positional": false,
-              "required": false
-            },
-            {
-              "default_values": [
-                "curie"
-              ],
-              "global": false,
-              "help": "Helm release name",
-              "id": "release",
-              "long": "release",
-              "positional": false,
-              "required": false
-            }
-          ],
-          "hidden": false,
-          "name": "lint-values"
-        },
-        {
-          "about": "Install or upgrade the Curie release via Helm (helm upgrade --install). By default it puts the UI and Langfuse on node ports for tailnet/LAN access; pass --no-expose to keep them ClusterIP-only. Set CURIE_CREDENTIALS to a supported model provider credential (CURIE_MODEL_CREDENTIALS is a deprecated alias) to install with the real model. A fresh install without it uses fake mode. A rerun preserves the recorded model configuration. Use --fake-model to explicitly downgrade to fake mode. An sk-ant- or sk-or- credential infers its provider egress when --allow-egress-host is absent. Other credential shapes remain sealed until their provider or a raw range is explicit. A controller owned by another Helm release is reused. A healthy unowned controller whose image matches the chart is reused. An unhealthy or different unowned controller stops the install and names the kubectl repair. A direct GET that returns NotFound applies security.gvisor.mode=off before the first install and prints the inference. A forbidden lookup still applies that override from the exact admission result and retries once. Every inferred value is printed",
-          "args": [
-            {
-              "global": false,
-              "help": "Ordered Helm values files (repeatable); explicit flags take precedence",
-              "id": "values_files",
-              "long": "values-file",
-              "positional": false,
-              "required": false,
-              "short": "f"
-            },
-            {
-              "default_values": [
-                "curie"
-              ],
-              "env": "CURIE_NAMESPACE",
-              "global": false,
-              "help": "Kubernetes namespace",
-              "id": "namespace",
-              "long": "namespace",
-              "positional": false,
-              "required": false
-            },
-            {
-              "default_values": [
-                "curie"
-              ],
-              "global": false,
-              "help": "Helm release name",
-              "id": "release",
-              "long": "release",
-              "positional": false,
-              "required": false
-            },
-            {
-              "global": false,
-              "help": "Helm chart. Default: the version-pinned chart release asset on release builds; local `charts/curie` on dev builds. Pass a path or ref to override",
-              "id": "chart",
-              "long": "chart",
-              "positional": false,
-              "required": false
-            },
-            {
-              "global": false,
-              "help": "Keep the UI and Langfuse services ClusterIP instead of NodePort",
-              "id": "no_expose",
-              "long": "no-expose",
-              "positional": false,
-              "possible_values": [
-                "true",
-                "false"
-              ],
-              "required": false
-            },
-            {
-              "global": false,
-              "help": "Adopt a pre-existing namespace that already has its own labels or objects. Without this, such a namespace is refused. The adoption is recorded on the namespace (curietech.ai/adopted-by, adopted-in, and the adopted-at/adopted-labels/adopted-contents annotations), and an adopted namespace is RETAINED by cluster down rather than deleted, so your pre-existing objects are never swept. It never adopts the shared agent-sandbox-system namespace or a terminating one, and it never admits a namespace whose contents cannot be read",
-              "id": "adopt",
-              "long": "adopt",
-              "positional": false,
-              "possible_values": [
-                "true",
-                "false"
-              ],
-              "required": false
-            },
-            {
-              "global": false,
-              "help": "Force the sealed fake-model install even when CURIE_CREDENTIALS is set (dev/CI escape hatch); suppresses the fake-model warning",
-              "id": "fake_model",
-              "long": "fake-model",
-              "positional": false,
-              "possible_values": [
-                "true",
-                "false"
-              ],
-              "required": false
-            },
-            {
-              "global": false,
-              "help": "Model id, forwarded as CURIE_MODEL. Omit for the SDK default. Setting it makes token usage attributable in Langfuse traces",
-              "id": "model",
-              "long": "model",
-              "positional": false,
-              "required": false
-            },
-            {
-              "global": false,
-              "help": "Run the named model through the chart inference deployment",
-              "id": "local_model",
-              "long": "local-model",
-              "num_args": {
-                "max": 1,
-                "min": 0
-              },
-              "positional": false,
-              "required": false
-            },
-            {
-              "global": false,
-              "help": "Explicitly open runner egress to a named model provider's API host(s), resolved to narrow host routes at install time (repeatable). An sk-ant- or sk-or- credential infers anthropic or openrouter when this flag is absent. An explicit list that omits the detected provider is an error. One of: anthropic, openrouter, zhipu, moonshot, deepseek. Provider native Zhipu, Moonshot, and DeepSeek also need their matching worker runtime base URL; a credential plus egress alone does not reach them. For a raw CIDR, use --allow-web-egress",
-              "id": "allow_egress_host",
-              "long": "allow-egress-host",
-              "positional": false,
-              "required": false
-            },
-            {
-              "global": false,
-              "help": "Open runner egress to a declared destination for skill web access, repeatable CIDR, TCP 443. Additive to provider egress. Omit to keep general web egress sealed",
-              "id": "allow_web_egress",
-              "long": "allow-web-egress",
-              "positional": false,
-              "required": false
-            },
-            {
-              "env": "CURIE_GITHUB_TOKEN",
-              "global": false,
-              "help": "GitHub credential the API uses for the git-flow bundle clone and the eval commit status, needed for private repositories. Passed to helm through a private 0600 values file, not as an argument, so it stays out of the helm command line and the printed plan. Supply it through CURIE_GITHUB_TOKEN to also keep it out of your shell history and the process table: a value typed after this flag is in curie's own argv. Omit it and a later cluster up preserves whatever was recorded",
-              "id": "github_token",
-              "long": "github-token",
-              "positional": false,
-              "required": false
-            },
-            {
-              "global": false,
-              "help": "Remove the recorded GitHub credential from the release. An empty --github-token does NOT clear it; this flag is the only way, so an empty environment variable cannot destroy a working credential",
-              "id": "clear_github_token",
-              "long": "clear-github-token",
-              "positional": false,
-              "possible_values": [
-                "true",
-                "false"
-              ],
-              "required": false
-            },
-            {
-              "global": false,
-              "help": "Extra `--set KEY=VAL` passed through to helm verbatim (repeatable)",
-              "id": "set",
-              "long": "set",
-              "positional": false,
-              "required": false
-            },
-            {
-              "global": false,
-              "help": "Install with the chart's built-in dev-default secrets instead of generating strong per-release randoms. Deterministic, for local dev and CI only -- these defaults are published in the public repo. Applies to a fresh install or a release already on dev defaults; it is refused against a release installed without it, since switching an existing release onto the published defaults breaks authentication against the credentials its PVCs still hold",
-              "id": "dev",
-              "long": "dev",
-              "positional": false,
-              "possible_values": [
-                "true",
-                "false"
-              ],
-              "required": false
-            },
-            {
-              "global": false,
-              "help": "Print the helm command that would run and exit without executing",
-              "id": "dry_run",
-              "long": "dry-run",
-              "positional": false,
-              "possible_values": [
-                "true",
-                "false"
-              ],
-              "required": false
-            },
-            {
-              "global": false,
-              "help": "Apply contract or irreversible schema migrations. Without this flag the upgrade Job refuses those migrations before mutation so a patch rollback window stays intact (#2300)",
-              "id": "forward_only",
-              "long": "forward-only",
-              "positional": false,
-              "possible_values": [
-                "true",
-                "false"
-              ],
-              "required": false
-            },
-            {
-              "global": false,
-              "help": "Install the end to end connector's identity on this release's cluster (ADR 0176 decision 4). Pass it only on the owner release of a separate TEST cluster. It renders a service account that may create and delete only namespaces carrying the connector's prefix and ownership label, may act only inside them, and holds no cluster scoped write; a ValidatingAdmissionPolicy enforces the prefix and label at the API server (Kubernetes 1.30 or newer). A later `cluster up` without this flag removes the identity",
-              "id": "e2e_connector_identity",
-              "long": "e2e-connector-identity",
-              "positional": false,
-              "possible_values": [
-                "true",
-                "false"
-              ],
-              "required": false
-            }
-          ],
-          "hidden": false,
-          "name": "up"
-        },
-        {
-          "about": "Uninstall the release and sweep its runtime namespaces, running helm uninstall followed by kubectl delete namespace. The namespace delete is scoped to namespaces this release created, matched by both its release name and install namespace, so another release's namespaces on the same cluster are never touched. Pre-existing namespaces and the agents.x-k8s.io CRDs are left in place. The sweep waits at most 300s, plus up to 300s more while only namespace-controller objects (events, endpoints, endpoint slices, kube-root-ca.crt) remain. If owned namespaces remain, the command exits 3 and does not remove finalizers",
-          "args": [
-            {
-              "default_values": [
-                "curie"
-              ],
-              "env": "CURIE_NAMESPACE",
-              "global": false,
-              "help": "Kubernetes namespace",
-              "id": "namespace",
-              "long": "namespace",
-              "positional": false,
-              "required": false
-            },
-            {
-              "default_values": [
-                "curie"
-              ],
-              "global": false,
-              "help": "Helm release name",
-              "id": "release",
-              "long": "release",
-              "positional": false,
-              "required": false
-            },
-            {
-              "global": false,
-              "help": "Skip the interactive confirmation prompt",
-              "id": "yes",
-              "long": "yes",
-              "positional": false,
-              "possible_values": [
-                "true",
-                "false"
-              ],
-              "required": false
-            },
-            {
-              "global": false,
-              "help": "Print the commands that would run and exit without executing",
-              "id": "dry_run",
-              "long": "dry-run",
-              "positional": false,
-              "possible_values": [
-                "true",
-                "false"
-              ],
-              "required": false
-            }
-          ],
-          "hidden": false,
-          "name": "down"
-        },
-        {
-          "about": "Roll the release back to the newest revision that is actually known good",
-          "args": [
-            {
-              "global": false,
-              "help": "Roll back to this exact revision instead of the newest safe one. A revision that is not `deployed` or `superseded` is refused unless --allow-failed-revision is also passed",
-              "id": "revision",
-              "long": "revision",
-              "positional": false,
-              "required": false
-            },
-            {
-              "global": false,
-              "help": "Permit --revision to name a revision helm never finished applying (`failed`, `pending-*`, `uninstalling`). Off by default. Requires --revision -- auto-select never chooses an ineligible revision, so this flag alone would otherwise be a silent no-op",
-              "id": "allow_failed_revision",
-              "long": "allow-failed-revision",
-              "positional": false,
-              "possible_values": [
-                "true",
-                "false"
-              ],
-              "required": false
-            },
-            {
-              "global": false,
-              "help": "Assert the live Alembic revision instead of reading it from the API pod. The schema-window check still runs against this value. Use when every API replica is unexecutable (CrashLoopBackOff, Init, ImagePullBackOff)",
-              "id": "live_schema_revision",
-              "long": "live-schema-revision",
-              "positional": false,
-              "required": false
-            },
-            {
-              "default_values": [
-                "curie"
-              ],
-              "env": "CURIE_NAMESPACE",
-              "global": false,
-              "help": "Kubernetes namespace",
-              "id": "namespace",
-              "long": "namespace",
-              "positional": false,
-              "required": false
-            },
-            {
-              "default_values": [
-                "curie"
-              ],
-              "global": false,
-              "help": "Helm release name",
-              "id": "release",
-              "long": "release",
-              "positional": false,
-              "required": false
-            },
-            {
-              "global": false,
-              "help": "Skip the interactive confirmation prompt",
-              "id": "yes",
-              "long": "yes",
-              "positional": false,
-              "possible_values": [
-                "true",
-                "false"
-              ],
-              "required": false
-            },
-            {
-              "global": false,
-              "help": "Read Helm history and print the selected revision and commands without probing the live schema or running the rollback",
-              "id": "dry_run",
-              "long": "dry-run",
-              "positional": false,
-              "possible_values": [
-                "true",
-                "false"
-              ],
-              "required": false
-            }
-          ],
-          "hidden": false,
-          "long_about": "Roll the release back to the newest revision that is actually known good.\n\nA bare `helm rollback` targets the immediately preceding revision. On a cluster with no `runsc` RuntimeClass that is the wrong one: `cluster up` records a FAILED revision before its successful gVisor-off retry, so the history alternates failed/superseded and the preceding revision is a failed one, a manifest Helm never finished applying.\n\nWhen the newest revision is above the newest `deployed` serving revision with a status other than `deployed` or `superseded`, this verb rolls back to that serving revision. Otherwise it selects the newest prior `deployed` or `superseded` revision, printing which ineligible revisions it passed over. See issues #1899 and #4335. A dry run reads Helm history and prints the resolved target without probing the live schema or running the rollback.",
-          "name": "rollback"
-        },
-        {
-          "about": "Run the resumable cluster upgrade lifecycle to a target version",
-          "args": [
-            {
-              "global": false,
-              "help": "Ordered Helm values files (repeatable); explicit flags take precedence",
-              "id": "values_files",
-              "long": "values-file",
-              "positional": false,
-              "required": false,
-              "short": "f"
-            },
-            {
-              "global": false,
-              "help": "Target Curie version (chart/app version) to upgrade to",
-              "id": "to",
-              "long": "to",
-              "positional": false,
-              "required": true
-            },
-            {
-              "default_values": [
-                "curie"
-              ],
-              "env": "CURIE_NAMESPACE",
-              "global": false,
-              "help": "Kubernetes namespace",
-              "id": "namespace",
-              "long": "namespace",
-              "positional": false,
-              "required": false
-            },
-            {
-              "default_values": [
-                "curie"
-              ],
-              "global": false,
-              "help": "Helm release name",
-              "id": "release",
-              "long": "release",
-              "positional": false,
-              "required": false
-            },
-            {
-              "global": false,
-              "help": "Helm chart. An explicit path or ref overrides the default. Default: the version-pinned release asset for `--to` on release builds; local `charts/curie` on dev builds",
-              "id": "chart",
-              "long": "chart",
-              "positional": false,
-              "required": false
-            },
-            {
-              "global": false,
-              "help": "Skip the interactive confirmation prompt",
-              "id": "yes",
-              "long": "yes",
-              "positional": false,
-              "possible_values": [
-                "true",
-                "false"
-              ],
-              "required": false
-            },
-            {
-              "global": false,
-              "help": "Print the redacted upgrade plan and exit without mutating",
-              "id": "dry_run",
-              "long": "dry-run",
-              "positional": false,
-              "possible_values": [
-                "true",
-                "false"
-              ],
-              "required": false
-            },
-            {
-              "global": false,
-              "help": "Apply contract or irreversible schema migrations. Without this flag the upgrade Job refuses those migrations before mutation so a patch rollback window stays intact (#2300)",
-              "id": "forward_only",
-              "long": "forward-only",
-              "positional": false,
-              "possible_values": [
-                "true",
-                "false"
-              ],
-              "required": false
-            },
-            {
-              "global": false,
-              "help": "Proceed when a stock dark factory runner layer cannot be rebound for --to: clear its binding so the agent runs the platform runner without its layer until it is rebound. Refused by default",
-              "id": "allow_stock_layer_clear",
-              "long": "allow-stock-layer-clear",
-              "positional": false,
-              "possible_values": [
-                "true",
-                "false"
-              ],
-              "required": false
-            },
-            {
-              "global": false,
-              "help": "Take over this exact holder after verifying its CLI and Helm action have stopped. Refuses while a release hook Job is running; recovers an orphaned pending upgrade by rolling back to the serving revision",
-              "id": "take_over",
-              "long": "take-over",
-              "positional": false,
-              "required": false
-            }
-          ],
-          "hidden": false,
-          "long_about": "Run the resumable cluster upgrade lifecycle to a target version.\n\nPlans, validates, checks the worker workload is reachable, checkpoints, migrates, applies, proves exact convergence, runs a target-version canary, and records the new known-good revision. The worker drain gate itself is the chart's own pre-upgrade Helm hook, which runs during apply and is observed at the convergence step. The operator does not pass Helm merge flags. A failed attempt either leaves the previous known-good version serving or returns one fail-forward command. See issue #2301.",
-          "name": "upgrade"
-        },
-        {
-          "about": "Carry bundle objects across a chart upgrade that renames the object store (issue #1324)",
-          "args": [
-            {
-              "global": false,
-              "help": "Run only one half. Omit for the whole migration -- export, upgrade, import and verify -- which is the safe default: the halfway state is an empty store, and that stops the bot answering. The split phases exist for recovery, when an upgrade already happened or a run was interrupted",
-              "id": "phase",
-              "long": "phase",
-              "positional": false,
-              "possible_values": [
-                "export",
-                "import"
-              ],
-              "required": false
-            },
-            {
-              "default_values": [
-                "curie"
-              ],
-              "env": "CURIE_NAMESPACE",
-              "global": false,
-              "help": "Kubernetes namespace",
-              "id": "namespace",
-              "long": "namespace",
-              "positional": false,
-              "required": false
-            },
-            {
-              "default_values": [
-                "curie"
-              ],
-              "global": false,
-              "help": "Helm release name",
-              "id": "release",
-              "long": "release",
-              "positional": false,
-              "required": false
-            },
-            {
-              "global": false,
-              "help": "Chart reference, used by `export` to see which store the upgrade would render",
-              "id": "chart",
-              "long": "chart",
-              "positional": false,
-              "required": false
-            },
-            {
-              "default_values": [
-                "curie-bundles"
-              ],
-              "global": false,
-              "help": "Bundle bucket name, matching the platform's BUNDLE_BUCKET",
-              "id": "bucket",
-              "long": "bucket",
-              "positional": false,
-              "required": false
-            },
-            {
-              "global": false,
-              "help": "Keep the staging pod after a successful import, instead of deleting it. The staged copy is the only thing standing between a failed import and an empty store, so keep it until you have verified a turn",
-              "id": "keep_staging",
-              "long": "keep-staging",
-              "positional": false,
-              "possible_values": [
-                "true",
-                "false"
-              ],
-              "required": false
-            },
-            {
-              "global": false,
-              "help": "Print the commands that would run and exit without executing",
-              "id": "dry_run",
-              "long": "dry-run",
-              "positional": false,
-              "possible_values": [
-                "true",
-                "false"
-              ],
-              "required": false
-            }
-          ],
-          "hidden": false,
-          "long_about": "Carry bundle objects across a chart upgrade that renames the object store (issue #1324).\n\nChart 0.6.0 renamed the in-cluster store from `minio` to `rustfs`. Helm does a full upgrade, so the old StatefulSet -- and the bundles in it -- are deleted. Every sandbox downloads its bundle from that store at start, so an empty one stops the bot answering rather than merely breaking rollbacks.\n\nOne command does the whole thing:\n\ncurie cluster migrate-store\n\nIt stages every object into a pod Helm does not own, upgrades the release, loads them into the new store, and verifies per object -- a concurrent push can legitimately add one mid-migration, and only a per-object diff tells that from data loss.\n\nRunning it as one operation is the safe default because the halfway state is an empty store, which stops the bot answering. It also means no `--allow-stateful-removal`: that override exists so a human confirms the data is safe, and here the command staged it itself moments earlier.\n\n`--phase export` / `--phase import` run a single half, for recovery when an upgrade already happened or a run was interrupted.",
-          "name": "migrate-store"
-        },
-        {
-          "about": "Report release health and access URLs (read-only: helm status + kubectl)",
-          "args": [
-            {
-              "default_values": [
-                "curie"
-              ],
-              "env": "CURIE_NAMESPACE",
-              "global": false,
-              "help": "Kubernetes namespace",
-              "id": "namespace",
-              "long": "namespace",
-              "positional": false,
-              "required": false
-            },
-            {
-              "default_values": [
-                "curie"
-              ],
-              "global": false,
-              "help": "Helm release name",
-              "id": "release",
-              "long": "release",
-              "positional": false,
-              "required": false
-            },
-            {
-              "global": false,
-              "help": "Print the read-only commands that would run and exit",
-              "id": "dry_run",
-              "long": "dry-run",
-              "positional": false,
-              "possible_values": [
-                "true",
-                "false"
-              ],
-              "required": false
-            }
-          ],
-          "hidden": false,
-          "name": "status"
-        },
-        {
-          "about": "Open loopback port-forwards to the Console and Langfuse of a release whose services are ClusterIP (`cluster up --no-expose`, and what `factory quickstart` installs). Runs in the foreground; the forwards exist only while it runs. Press Ctrl-C to stop them",
-          "args": [
-            {
-              "default_values": [
-                "curie"
-              ],
-              "env": "CURIE_NAMESPACE",
-              "global": false,
-              "help": "Kubernetes namespace",
-              "id": "namespace",
-              "long": "namespace",
-              "positional": false,
-              "required": false
-            },
-            {
-              "default_values": [
-                "curie"
-              ],
-              "global": false,
-              "help": "Helm release name",
-              "id": "release",
-              "long": "release",
-              "positional": false,
-              "required": false
-            },
-            {
-              "global": false,
-              "help": "Local port for the Console. Default: derived from the service port the way `cluster status` names it (18080 for the default UI port)",
-              "id": "ui_port",
-              "long": "ui-port",
-              "positional": false,
-              "required": false
-            },
-            {
-              "global": false,
-              "help": "Local port for Langfuse. Default: 23000, the port the chart's Langfuse sign-in URL (`langfuse.nextauthUrl`) names",
-              "id": "langfuse_port",
-              "long": "langfuse-port",
-              "positional": false,
-              "required": false
-            },
-            {
-              "global": false,
-              "help": "Print the commands that would run and exit without executing",
-              "id": "dry_run",
-              "long": "dry-run",
-              "positional": false,
-              "possible_values": [
-                "true",
-                "false"
-              ],
-              "required": false
-            }
-          ],
-          "hidden": false,
-          "name": "access"
-        },
-        {
-          "about": "Show the release's observability surfaces (Curie Console + Langfuse traces/cost + API base)",
-          "args": [
-            {
-              "default_values": [
-                "curie"
-              ],
-              "env": "CURIE_NAMESPACE",
-              "global": true,
-              "help": "Kubernetes namespace",
-              "id": "namespace",
-              "long": "namespace",
-              "positional": false,
-              "required": false
-            },
-            {
-              "default_values": [
-                "curie"
-              ],
-              "global": true,
-              "help": "Helm release name",
-              "id": "release",
-              "long": "release",
-              "positional": false,
-              "required": false
-            },
-            {
-              "global": false,
-              "help": "Print the read-only discovery commands that would run and exit",
-              "id": "dry_run",
-              "long": "dry-run",
-              "positional": false,
-              "possible_values": [
-                "true",
-                "false"
-              ],
-              "required": false
-            },
-            {
-              "global": false,
-              "help": "Also open the browsable surfaces in a browser. Off by default: the URLs are printed and nothing is opened unless --open is passed, and --json never opens a browser",
-              "id": "open",
-              "long": "open",
-              "positional": false,
-              "possible_values": [
-                "true",
-                "false"
-              ],
-              "required": false
-            }
-          ],
-          "hidden": false,
-          "name": "observability",
-          "subcommands": [
-            {
-              "about": "List recent runs, newest first",
-              "args": [
-                {
-                  "default_values": [
-                    "20"
-                  ],
-                  "global": false,
-                  "help": "Maximum newest-first trace rows to return (1-100)",
-                  "id": "limit",
-                  "long": "limit",
-                  "positional": false,
-                  "required": false
-                },
-                {
-                  "global": false,
-                  "help": "Restrict traces to one agent id",
-                  "id": "agent_id",
-                  "long": "agent-id",
-                  "positional": false,
-                  "required": false
-                },
-                {
-                  "env": "CURIE_API_URL",
-                  "global": false,
-                  "help": "Platform API base URL. Omit to self-plumb the release API over loopback",
-                  "id": "api_url",
-                  "long": "api-url",
-                  "positional": false,
-                  "required": false
-                },
-                {
-                  "env": "CURIE_API_KEY",
-                  "global": false,
-                  "help": "Platform API key. Required with --api-url; omit both for release discovery",
-                  "id": "api_key",
-                  "long": "api-key",
-                  "positional": false,
-                  "required": false
-                }
-              ],
-              "hidden": false,
-              "name": "runs"
-            },
-            {
-              "about": "Read one complete run by trace id",
-              "args": [
-                {
-                  "global": false,
-                  "help": "Trace id previously returned by `observability runs` or a completed turn",
-                  "id": "trace_id",
-                  "positional": true,
-                  "required": true
-                },
-                {
-                  "env": "CURIE_API_URL",
-                  "global": false,
-                  "help": "Platform API base URL. Omit to self-plumb the release API over loopback",
-                  "id": "api_url",
-                  "long": "api-url",
-                  "positional": false,
-                  "required": false
-                },
-                {
-                  "env": "CURIE_API_KEY",
-                  "global": false,
-                  "help": "Platform API key. Required with --api-url; omit both for release discovery",
-                  "id": "api_key",
-                  "long": "api-key",
-                  "positional": false,
-                  "required": false
-                }
-              ],
-              "hidden": false,
-              "name": "run"
-            },
-            {
-              "about": "Read the metrics summary or one bounded metric series",
-              "args": [
-                {
-                  "global": false,
-                  "help": "Return a time series for this metric; omit for the scalar summary",
-                  "id": "metric",
-                  "long": "metric",
-                  "positional": false,
-                  "possible_values": [
-                    "runs",
-                    "latency_p95_ms",
-                    "tokens",
-                    "cost_usd",
-                    "error_rate"
-                  ],
-                  "required": false
-                },
-                {
-                  "global": false,
-                  "help": "Series bucket size. Defaults to day when --metric is present",
-                  "id": "granularity",
-                  "long": "granularity",
-                  "positional": false,
-                  "possible_values": [
-                    "hour",
-                    "day",
-                    "week"
-                  ],
-                  "required": false
-                },
-                {
-                  "global": false,
-                  "help": "Optional metrics-window start accepted by the platform API",
-                  "id": "start",
-                  "long": "start",
-                  "positional": false,
-                  "required": false
-                },
-                {
-                  "global": false,
-                  "help": "Optional metrics-window end accepted by the platform API",
-                  "id": "end",
-                  "long": "end",
-                  "positional": false,
-                  "required": false
-                },
-                {
-                  "global": false,
-                  "help": "Restrict metrics to one deployment environment",
-                  "id": "environment",
-                  "long": "environment",
-                  "positional": false,
-                  "required": false
-                },
-                {
-                  "global": false,
-                  "help": "Restrict metrics to one agent name",
-                  "id": "agent",
-                  "long": "agent",
-                  "positional": false,
-                  "required": false
-                },
-                {
-                  "env": "CURIE_API_URL",
-                  "global": false,
-                  "help": "Platform API base URL. Omit to self-plumb the release API over loopback",
-                  "id": "api_url",
-                  "long": "api-url",
-                  "positional": false,
-                  "required": false
-                },
-                {
-                  "env": "CURIE_API_KEY",
-                  "global": false,
-                  "help": "Platform API key. Required with --api-url; omit both for release discovery",
-                  "id": "api_key",
-                  "long": "api-key",
-                  "positional": false,
-                  "required": false
-                }
-              ],
-              "hidden": false,
-              "name": "metrics"
-            }
-          ]
-        },
-        {
-          "about": "Connect or disconnect the cluster release from a real Slack workspace. Exactly one Curie release may connect to a given Slack app",
-          "args": [
-            {
-              "global": false,
-              "help": "Chat surface to configure. Required until the CLI grows more than one comms target",
-              "id": "slack",
-              "long": "slack",
-              "positional": false,
-              "possible_values": [
-                "true",
-                "false"
-              ],
-              "required": false
-            },
-            {
-              "global": false,
-              "help": "Clear the Slack tokens from the release instead of setting them",
-              "id": "disconnect",
-              "long": "disconnect",
-              "positional": false,
-              "possible_values": [
-                "true",
-                "false"
-              ],
-              "required": false
-            },
-            {
-              "env": "SLACK_APP_TOKEN",
-              "global": false,
-              "help": "Slack app token. Defaults from SLACK_APP_TOKEN",
-              "id": "app_token",
-              "long": "app-token",
-              "positional": false,
-              "required": false
-            },
-            {
-              "env": "SLACK_BOT_TOKEN",
-              "global": false,
-              "help": "Slack bot token. Defaults from SLACK_BOT_TOKEN",
-              "id": "bot_token",
-              "long": "bot-token",
-              "positional": false,
-              "required": false
-            },
-            {
-              "default_values": [
-                "curie"
-              ],
-              "env": "CURIE_NAMESPACE",
-              "global": false,
-              "help": "Kubernetes namespace",
-              "id": "namespace",
-              "long": "namespace",
-              "positional": false,
-              "required": false
-            },
-            {
-              "default_values": [
-                "curie"
-              ],
-              "global": false,
-              "help": "Helm release name",
-              "id": "release",
-              "long": "release",
-              "positional": false,
-              "required": false
-            },
-            {
-              "global": false,
-              "help": "Helm chart. Default: the version-pinned chart release asset on release builds; local `charts/curie` on dev builds. Pass a path or ref to override",
-              "id": "chart",
-              "long": "chart",
-              "positional": false,
-              "required": false
-            },
-            {
-              "global": false,
-              "help": "Print the helm command that would run and exit without executing",
-              "id": "dry_run",
-              "long": "dry-run",
-              "positional": false,
-              "possible_values": [
-                "true",
-                "false"
-              ],
-              "required": false
-            }
-          ],
-          "hidden": false,
-          "name": "comms"
-        },
-        {
-          "about": "Give the platform its own GitHub identity so agent repos need no deploy workflow (ADR-0092)",
-          "args": [
-            {
-              "default_values": [
-                ""
-              ],
-              "global": false,
-              "help": "The App's numeric id, from its GitHub settings page",
-              "id": "app_id",
-              "long": "app-id",
-              "positional": false,
-              "required": false
-            },
-            {
-              "global": false,
-              "help": "Path to the App's PEM private key file. The path is passed to helm with --set-file, so the key's contents never enter argv",
-              "id": "private_key",
-              "long": "private-key",
-              "positional": false,
-              "required": false
-            },
-            {
-              "default_values": [
-                ""
-              ],
-              "global": false,
-              "help": "Name of a Secret you manage that holds the App's PEM. The chart only references it, so the key never enters helm release history. The recommended path; mutually exclusive with --private-key",
-              "id": "existing_secret",
-              "long": "existing-secret",
-              "positional": false,
-              "required": false
-            },
-            {
-              "default_values": [
-                "privateKey"
-              ],
-              "global": false,
-              "help": "Data key inside --existing-secret holding the PEM",
-              "id": "existing_secret_key",
-              "long": "existing-secret-key",
-              "positional": false,
-              "required": false
-            },
-            {
-              "default_values": [
-                "https://github.com"
-              ],
-              "global": false,
-              "help": "Where the platform clones from. Change only for GitHub Enterprise",
-              "id": "clone_base",
-              "long": "clone-base",
-              "positional": false,
-              "required": false
-            },
-            {
-              "global": false,
-              "help": "Clear the App credentials, falling back to api.githubToken",
-              "id": "disconnect",
-              "long": "disconnect",
-              "positional": false,
-              "possible_values": [
-                "true",
-                "false"
-              ],
-              "required": false
-            },
-            {
-              "default_values": [
-                "curie"
-              ],
-              "env": "CURIE_NAMESPACE",
-              "global": false,
-              "help": "Kubernetes namespace",
-              "id": "namespace",
-              "long": "namespace",
-              "positional": false,
-              "required": false
-            },
-            {
-              "default_values": [
-                "curie"
-              ],
-              "global": false,
-              "help": "Helm release name",
-              "id": "release",
-              "long": "release",
-              "positional": false,
-              "required": false
-            },
-            {
-              "global": false,
-              "help": "Helm chart. Default: the version-pinned chart release asset on release builds; local `charts/curie` on dev builds. Pass a path or ref to override",
-              "id": "chart",
-              "long": "chart",
-              "positional": false,
-              "required": false
-            },
-            {
-              "global": false,
-              "help": "Print the helm command that would run and exit without executing",
-              "id": "dry_run",
-              "long": "dry-run",
-              "positional": false,
-              "possible_values": [
-                "true",
-                "false"
-              ],
-              "required": false
-            }
-          ],
-          "hidden": false,
-          "name": "github-app"
-        },
-        {
-          "about": "Configure GitHub factory intake or update already bound repository runners and Docker access on an existing release",
-          "args": [
-            {
-              "global": false,
-              "help": "Select polling or webhook intake. Omit to keep the recorded mode",
-              "id": "intake",
-              "long": "intake",
-              "positional": false,
-              "possible_values": [
-                "poll",
-                "webhook"
-              ],
-              "required": false
-            },
-            {
-              "global": false,
-              "help": "Select the installation's model auth mode (factory.modelAuthMode): service or personal. Personal needs the Kubernetes sandbox substrate. Given alone, it writes only the mode and leaves intake as recorded. Omit to keep the recorded mode",
-              "id": "model_auth_mode",
-              "long": "model-auth-mode",
-              "positional": false,
-              "possible_values": [
-                "service",
-                "personal"
-              ],
-              "required": false
-            },
-            {
-              "global": false,
-              "help": "Allow this GitHub repository (`owner/repo` or `owner/*`). Repeatable. Sets `api.githubRepoAllowlist`. With --app-id, pass at least one --repo or use --all-installed-repos to allow the whole installation. With --repo-runner/--repo-docker, selects advisory discovery only; the recorded intake allowlist stays unchanged",
-              "id": "repos",
-              "long": "repo",
-              "positional": false,
-              "required": false
-            },
-            {
-              "global": false,
-              "help": "Allow every repository the GitHub App is installed on. Requires --app-id and cannot be combined with --repo",
-              "id": "all_installed_repos",
-              "long": "all-installed-repos",
-              "positional": false,
-              "possible_values": [
-                "true",
-                "false"
-              ],
-              "required": false
-            },
-            {
-              "global": false,
-              "help": "Issue label that hands an issue to the factory. Required (here or already recorded on the release); no whitespace, 50 chars max",
-              "id": "label",
-              "long": "label",
-              "positional": false,
-              "required": false
-            },
-            {
-              "global": false,
-              "help": "GitHub App login (the app slug, no '@', e.g. `my-app-slug`) whose comment mention hands an issue to the factory. Required (here or already recorded on the release)",
-              "id": "mention",
-              "long": "mention",
-              "positional": false,
-              "required": false
-            },
-            {
-              "global": false,
-              "help": "Public base URL the factory links its progress cards to",
-              "id": "card_base_url",
-              "long": "card-base-url",
-              "positional": false,
-              "required": false
-            },
-            {
-              "global": false,
-              "help": "File holding the GitHub webhook secret. Alternatively set CURIE_GITHUB_WEBHOOK_SECRET; never both. The secret never enters argv",
-              "id": "webhook_secret_file",
-              "long": "webhook-secret-file",
-              "positional": false,
-              "required": false
-            },
-            {
-              "global": false,
-              "help": "Give this agent's sandboxes egress to the configured code hosts and trackers (factory.sandboxEgress.<AGENT>). Repeatable",
-              "id": "forge_egress",
-              "long": "forge-egress",
-              "positional": false,
-              "required": false
-            },
-            {
-              "global": false,
-              "help": "Turn the factory intake off; changes nothing else",
-              "id": "disable",
-              "long": "disable",
-              "positional": false,
-              "possible_values": [
-                "true",
-                "false"
-              ],
-              "required": false
-            },
-            {
-              "global": false,
-              "help": "The factory GitHub App's numeric App ID. Pair with --private-key-file. Without both, and with no App recorded on the release, the command prints the App registration link and applies nothing. Mention and label default from the App. Choose the allowlist with --repo (repeatable) or --all-installed-repos. Repository updates accept this only for optional advisory discovery",
-              "id": "app_id",
-              "long": "app-id",
-              "positional": false,
-              "required": false
-            },
-            {
-              "global": false,
-              "help": "File holding the App's PEM private key. Stored in a Kubernetes Secret through kubectl stdin; the key never enters argv. Repository updates use it for discovery and do not store it",
-              "id": "private_key_file",
-              "long": "private-key-file",
-              "positional": false,
-              "required": false
-            },
-            {
-              "global": false,
-              "help": "Print the registration link for this GitHub organization instead of your personal account",
-              "id": "org",
-              "long": "org",
-              "positional": false,
-              "required": false
-            },
-            {
-              "global": false,
-              "help": "Helm `--timeout` in seconds for the upgrade. Default: the release's own drain contract, the `curie.ai/minimum-helm-timeout-seconds` annotation on its pre-upgrade worker drain hook (worker deliveryBudgetSeconds + reserve + Job and grace slack), never below 900. A factory install with a 10800s budget needs about 21900s",
-              "id": "timeout",
-              "long": "timeout",
-              "positional": false,
-              "required": false
-            },
-            {
-              "global": false,
-              "help": "Bind this digest-pinned runner image in the same helm upgrade as the intake settings (`AGENT=ghcr.io/example/runner@sha256:<digest>`). The chart is still `--chart`. The values mode stays `--reuse-values`",
-              "id": "runner_image",
-              "long": "runner-image",
-              "positional": false,
-              "required": false
-            },
-            {
-              "global": false,
-              "help": "Build and replace an already bound repository's runner from SPEC. Repeatable; repository updates preserve the intake allowlist",
-              "id": "repo_runners",
-              "long": "repo-runner",
-              "positional": false,
-              "required": false
-            },
-            {
-              "global": false,
-              "help": "Registry for repository runner builds, such as ghcr.io/acme-corp",
-              "id": "registry",
-              "long": "registry",
-              "positional": false,
-              "required": false
-            },
-            {
-              "global": false,
-              "help": "Enable Docker for an already bound repository. Repeatable; requires the catalog docker-cli in its replacement or recorded runner",
-              "id": "repo_docker",
-              "long": "repo-docker",
-              "positional": false,
-              "required": false
-            },
-            {
-              "default_values": [
-                "curie"
-              ],
-              "env": "CURIE_NAMESPACE",
-              "global": false,
-              "help": "Kubernetes namespace",
-              "id": "namespace",
-              "long": "namespace",
-              "positional": false,
-              "required": false
-            },
-            {
-              "default_values": [
-                "curie"
-              ],
-              "global": false,
-              "help": "Helm release name",
-              "id": "release",
-              "long": "release",
-              "positional": false,
-              "required": false
-            },
-            {
-              "global": false,
-              "help": "Helm chart. Default: the version-pinned chart release asset on release builds; local `charts/curie` on dev builds. Pass a path or ref to override",
-              "id": "chart",
-              "long": "chart",
-              "positional": false,
-              "required": false
-            },
-            {
-              "global": false,
-              "help": "Print the commands that would run and exit without executing",
-              "id": "dry_run",
-              "long": "dry-run",
-              "positional": false,
-              "possible_values": [
-                "true",
-                "false"
-              ],
-              "required": false
-            }
-          ],
-          "hidden": false,
-          "name": "factory"
-        },
-        {
-          "about": "Drive the deployed Kubernetes release end to end with zero Slack contact",
-          "args": [
-            {
-              "global": false,
-              "help": "The user message text",
-              "id": "text",
-              "positional": true,
-              "required": true
-            },
-            {
-              "global": false,
-              "help": "Slack channel id to send as; must match one of the target agent's channels. Omit when exactly one channel is bound across all deployed agents (errors on zero or several)",
-              "id": "channel",
-              "long": "channel",
-              "positional": false,
-              "required": false
-            },
-            {
-              "global": false,
-              "help": "Send as this agent's Slack binding (ADR-0168 decision 8): the channel and the identity come from the binding. Pair with --channel when the agent answers on several",
-              "id": "agent",
-              "long": "agent",
-              "positional": false,
-              "required": false
-            },
-            {
-              "global": false,
-              "help": "Existing thread ts to continue a conversation; omit to start a new thread. Pair with --channel to keep multi-turn context",
-              "id": "thread",
-              "long": "thread",
-              "positional": false,
-              "required": false
-            },
-            {
-              "global": false,
-              "help": "Reuse the last turn's context (channel, thread, transport) recorded in .curie/last-turn.json in the working directory; type only the new message text",
-              "id": "continue",
-              "long": "continue",
-              "positional": false,
-              "possible_values": [
-                "true",
-                "false"
-              ],
-              "required": false
-            },
-            {
-              "env": "CURIE_NAMESPACE",
-              "global": false,
-              "help": "Kubernetes namespace of the release. Default: curie",
-              "id": "namespace",
-              "long": "namespace",
-              "positional": false,
-              "required": false
-            },
-            {
-              "global": false,
-              "help": "Helm release name. Default: curie",
-              "id": "release",
-              "long": "release",
-              "positional": false,
-              "required": false
-            },
-            {
-              "global": false,
-              "help": "Helm chart. Default: the version-pinned chart release asset on release builds; local `charts/curie` on dev builds. Pass a path or ref to override",
-              "id": "chart",
-              "long": "chart",
-              "positional": false,
-              "required": false
-            },
-            {
-              "global": false,
-              "help": "Host the in-cluster worker uses to reach the stub. Omit to auto-detect the local IP the kernel would use to reach the cluster",
-              "id": "listen_host",
-              "long": "listen-host",
-              "positional": false,
-              "required": false
-            },
-            {
-              "default_values": [
-                "0"
-              ],
-              "global": false,
-              "help": "Port the stub binds (0.0.0.0); the worker posts here",
-              "id": "listen_port",
-              "long": "listen-port",
-              "positional": false,
-              "required": false
-            },
-            {
-              "default_values": [
-                "0"
-              ],
-              "global": false,
-              "help": "Local port the Valkey port-forward binds",
-              "id": "valkey_local_port",
-              "long": "valkey-local-port",
-              "positional": false,
-              "required": false
-            },
-            {
-              "env": "CURIE_VALKEY_PASSWORD",
-              "global": false,
-              "help": "Valkey password. Omit to read the release's own password from its chart Secret. Prefer the CURIE_VALKEY_PASSWORD env var over passing a real secret on the command line, where it leaks via `ps` and shell history",
-              "id": "valkey_password",
-              "long": "valkey-password",
-              "positional": false,
-              "required": false
-            },
-            {
-              "default_values": [
-                "0"
-              ],
-              "global": false,
-              "help": "Local port the API port-forward binds (default-channel lookup)",
-              "id": "api_local_port",
-              "long": "api-local-port",
-              "positional": false,
-              "required": false
-            },
-            {
-              "env": "CURIE_API_KEY",
-              "global": false,
-              "help": "Platform API key for the default-channel lookup. Omit to read the release's own key from its chart Secret",
-              "id": "api_key",
-              "long": "api-key",
-              "positional": false,
-              "required": false
-            },
-            {
-              "default_values": [
-                "U-curie-message"
-              ],
-              "global": false,
-              "help": "Synthetic Slack user id for the enqueued event",
-              "id": "user",
-              "long": "user",
-              "positional": false,
-              "required": false
-            },
-            {
-              "default_values": [
-                "curie:runs"
-              ],
-              "env": "CURIE_STREAM",
-              "global": false,
-              "help": "Stream the dispatcher enqueues onto",
-              "id": "stream",
-              "long": "stream",
-              "positional": false,
-              "required": false
-            },
-            {
-              "global": false,
-              "help": "How long to wait for the worker's reply before printing diagnostics. Defaults high because the worker kernel can retry a run up to 3 times with a 90s sandbox-claim timeout each (worst case near 270s of claim waits alone), so a shorter ceiling can time out while it is still working. Default: 300 seconds",
-              "id": "timeout_secs",
-              "long": "timeout-secs",
-              "positional": false,
-              "required": false
-            },
-            {
-              "global": false,
-              "help": "Print the kubectl commands, stub URL, and enqueue description that a real run would produce, and exit without executing anything",
-              "id": "dry_run",
-              "long": "dry-run",
-              "positional": false,
-              "possible_values": [
-                "true",
-                "false"
-              ],
-              "required": false
-            }
-          ],
-          "hidden": false,
-          "name": "message"
-        },
-        {
-          "about": "Run the bundle's `evals/cases.json` through the deployed Kubernetes release and grade with the same grader `skill eval` uses (the per-tier parity gate)",
-          "args": [
-            {
-              "global": false,
-              "help": "Eval case file (default: `evals/cases.json` here, then the recorded bundle's)",
-              "id": "cases",
-              "long": "cases",
-              "positional": false,
-              "required": false
-            },
-            {
-              "global": false,
-              "help": "Run only the case(s) with these ids; repeat to select several. Omit to run the whole suite. A value that matches no case in the suite exits 2 (usage), so a mistyped selector fails the gate instead of greening an empty run",
-              "id": "case_id",
-              "long": "case-id",
-              "positional": false,
-              "required": false
-            },
-            {
-              "global": false,
-              "help": "Slack channel id to send as; must match one of the target agent's channels. Omit when exactly one channel is bound across all deployed agents",
-              "id": "channel",
-              "long": "channel",
-              "positional": false,
-              "required": false
-            },
-            {
-              "global": false,
-              "help": "Send as this agent's Slack binding (ADR-0168 decision 8): the channel and the identity come from the binding. Pair with --channel when the agent answers on several",
-              "id": "agent",
-              "long": "agent",
-              "positional": false,
-              "required": false
-            },
-            {
-              "default_values": [
-                "curie"
-              ],
-              "env": "CURIE_NAMESPACE",
-              "global": false,
-              "help": "Kubernetes namespace of the release. Default: curie",
-              "id": "namespace",
-              "long": "namespace",
-              "positional": false,
-              "required": false
-            },
-            {
-              "default_values": [
-                "curie"
-              ],
-              "global": false,
-              "help": "Helm release name. Default: curie",
-              "id": "release",
-              "long": "release",
-              "positional": false,
-              "required": false
-            },
-            {
-              "global": false,
-              "help": "Accepted so older command lines still parse. Text-graded cluster eval does not use it: replies go through the cluster message relay",
-              "id": "listen_host",
-              "long": "listen-host",
-              "positional": false,
-              "required": false
-            },
-            {
-              "default_values": [
-                "0"
-              ],
-              "global": false,
-              "help": "Accepted so older command lines still parse. Text-graded cluster eval does not use it: replies go through the cluster message relay",
-              "id": "listen_port",
-              "long": "listen-port",
-              "positional": false,
-              "required": false
-            },
-            {
-              "default_values": [
-                "0"
-              ],
-              "global": false,
-              "help": "Local port the Valkey port-forward binds. Default 0 lets kubectl assign an ephemeral local port",
-              "id": "valkey_local_port",
-              "long": "valkey-local-port",
-              "positional": false,
-              "required": false
-            },
-            {
-              "env": "CURIE_VALKEY_PASSWORD",
-              "global": false,
-              "help": "Valkey password. Omit to read the release's own password from its chart Secret. Prefer the CURIE_VALKEY_PASSWORD env var over passing a real secret on the command line, where it leaks via `ps` and shell history",
-              "id": "valkey_password",
-              "long": "valkey-password",
-              "positional": false,
-              "required": false
-            },
-            {
-              "default_values": [
-                "0"
-              ],
-              "global": false,
-              "help": "Local port the API port-forward binds. The relay poll and a missing channel lookup both use it. Default 0 is kernel-assigned, matching `cluster message`",
-              "id": "api_local_port",
-              "long": "api-local-port",
-              "positional": false,
-              "required": false
-            },
-            {
-              "env": "CURIE_API_KEY",
-              "global": false,
-              "help": "Platform API key. It authenticates the relay poll and a missing-channel lookup. Omit to read the release's own key from its chart Secret",
-              "id": "api_key",
-              "long": "api-key",
-              "positional": false,
-              "required": false
-            },
-            {
-              "default_values": [
-                "U-curie-message"
-              ],
-              "global": false,
-              "help": "Synthetic Slack user id for the enqueued events",
-              "id": "user",
-              "long": "user",
-              "positional": false,
-              "required": false
-            },
-            {
-              "default_values": [
-                "curie:runs"
-              ],
-              "env": "CURIE_STREAM",
-              "global": false,
-              "help": "Stream the dispatcher enqueues onto",
-              "id": "stream",
-              "long": "stream",
-              "positional": false,
-              "required": false
-            },
-            {
-              "default_values": [
-                "300"
-              ],
-              "global": false,
-              "help": "How long to wait for each case's reply. Default: 300 seconds",
-              "id": "timeout_secs",
-              "long": "timeout-secs",
-              "positional": false,
-              "required": false
-            },
-            {
-              "global": false,
-              "help": "Evaluate under this model instead of the deployed one; repeat to sweep several models in one run (#526). A sweep triggers a platform eval per model and reports the per-model pass-rate from `GET /evals/matrix`",
-              "id": "model",
-              "long": "model",
-              "positional": false,
-              "required": false
-            },
-            {
-              "default_values": [
-                "1"
-              ],
-              "global": false,
-              "help": "Number of eval cases to run concurrently. Sequential (1) is the only supported value today; parallel dispatch is tracked in #709, so any value above 1 is refused rather than silently run sequentially",
-              "id": "concurrency",
-              "long": "concurrency",
-              "positional": false,
-              "required": false
-            },
-            {
-              "default_values": [
-                "1"
-              ],
-              "env": "CURIE_EVAL_SAMPLES",
-              "global": false,
-              "help": "Independent samples per case for live-model grading. Default: 1. A single sample is not proof of tier drift; raise this to distinguish variance from a real miss. Same policy on skill, local, and cluster",
-              "id": "samples",
-              "long": "samples",
-              "positional": false,
-              "required": false
-            },
-            {
-              "default_values": [
-                "majority"
-              ],
-              "env": "CURIE_EVAL_AGGREGATION",
-              "global": false,
-              "help": "How to reduce N sample verdicts. Default: majority",
-              "id": "aggregation",
-              "long": "aggregation",
-              "positional": false,
-              "possible_values": [
-                "majority",
-                "pass_at_k"
-              ],
-              "required": false
-            },
-            {
-              "default_values": [
-                "1"
-              ],
-              "env": "CURIE_EVAL_PASS_AT_K",
-              "global": false,
-              "help": "Pass@k threshold when --aggregation pass_at_k. Default: 1",
-              "id": "pass_at_k",
-              "long": "pass-at-k",
-              "positional": false,
-              "required": false
-            },
-            {
-              "global": false,
-              "help": "Print the kubectl port-forwards and relay poll a real run would use, and exit without executing anything",
-              "id": "dry_run",
-              "long": "dry-run",
-              "positional": false,
-              "possible_values": [
-                "true",
-                "false"
-              ],
-              "required": false
-            }
-          ],
-          "hidden": false,
-          "name": "eval"
-        },
-        {
-          "about": "Push the bundle to the platform API and deploy it",
-          "args": [
-            {
-              "global": false,
-              "help": "Resolve the agent, environment, and channel from a target declared in the bundle's `deploy.yaml` (ADR-0089)",
-              "id": "target",
-              "long": "target",
-              "positional": false,
-              "required": false
-            },
-            {
-              "global": false,
-              "help": "Deploy EVERY target `deploy.yaml` declares, dev before prod",
-              "id": "all_targets",
-              "long": "all-targets",
-              "positional": false,
-              "possible_values": [
-                "true",
-                "false"
-              ],
-              "required": false
-            },
-            {
-              "global": false,
-              "help": "Deploy under this agent name instead of the manifest's `name`",
-              "id": "agent",
-              "long": "agent",
-              "positional": false,
-              "required": false
-            },
-            {
-              "default_values": [
-                "."
-              ],
-              "global": false,
-              "help": "Plugin bundle directory",
-              "id": "plugin_dir",
-              "long": "plugin-dir",
-              "positional": false,
-              "required": false
-            },
-            {
-              "env": "CURIE_API_URL",
-              "global": false,
-              "help": "Platform API base URL. Omit to self-plumb a kubectl port-forward to the release's api service (a loopback tunnel); CURIE_API_URL or an explicit value direct-dials the given URL with no tunnel",
-              "id": "api_url",
-              "long": "api-url",
-              "positional": false,
-              "required": false
-            },
-            {
-              "default_values": [
-                "curie"
-              ],
-              "env": "CURIE_NAMESPACE",
-              "global": false,
-              "help": "Kubernetes namespace of the release (for the port-forward + key discovery). Default: curie",
-              "id": "namespace",
-              "long": "namespace",
-              "positional": false,
-              "required": false
-            },
-            {
-              "default_values": [
-                "curie"
-              ],
-              "global": false,
-              "help": "Helm release name (for the port-forward + key discovery). Default: curie",
-              "id": "release",
-              "long": "release",
-              "positional": false,
-              "required": false
-            },
-            {
-              "global": false,
-              "help": "Helm chart used to write per-agent connector Secrets. Default: the version-pinned chart release asset on release builds; local `charts/curie` on dev builds",
-              "id": "chart",
-              "long": "chart",
-              "positional": false,
-              "required": false
-            },
-            {
-              "env": "CURIE_API_KEY",
-              "global": false,
-              "help": "Platform API key. Omit to auto-discover the release Secret key (`<release>-secrets`); the discovered key travels only in the X-API-Key header over the loopback tunnel, never over the cleartext NodePort proxy (ADR-0057). An explicit value wins",
-              "id": "api_key",
-              "long": "api-key",
-              "positional": false,
-              "required": false
-            },
-            {
-              "global": false,
-              "help": "Slack channel to bind the agent to. On first create it defaults to C0LOCALDEV; on redeploy the channel is ADDED when the agent is not already bound to it, never moved and never removed, so omitting the flag leaves the deployed agent's binding set untouched",
-              "id": "slack_channel",
-              "long": "slack-channel",
-              "positional": false,
-              "required": false
-            },
-            {
-              "global": false,
-              "help": "Identity (bot) the Slack binding this deploy writes speaks through (ADR-0168 decision 8). Overrides the target's `identity`; omitted, the target's is used, else the installation's own. Needs a channel: --slack-channel, or the target's slack_channel",
-              "id": "identity",
-              "long": "identity",
-              "positional": false,
-              "required": false
-            },
-            {
-              "global": false,
-              "help": "Bind this agent to a GitHub repository (`owner/name`) so pushes to its dev/prod branches deploy it (ADR-0014)",
-              "id": "repo",
-              "long": "repo",
-              "positional": false,
-              "required": false
-            },
-            {
-              "global": false,
-              "help": "Deprecated compatibility no-op: coding tools are built in, and an allowed root GitHub URL in the opening message drives managed /workspace acquisition",
-              "id": "workspace",
-              "long": "workspace",
-              "positional": false,
-              "possible_values": [
-                "true",
-                "false"
-              ],
-              "required": false
-            },
-            {
-              "global": false,
-              "help": "Deprecated compatibility no-op: coding tools are built in, and an allowed root GitHub URL in the opening message drives managed /workspace acquisition",
-              "id": "no_workspace",
-              "long": "no-workspace",
-              "positional": false,
-              "possible_values": [
-                "true",
-                "false"
-              ],
-              "required": false
-            },
-            {
-              "global": false,
-              "help": "Target environment. Infers the sole active deployment on redeploy, or defaults to dev on a first deploy. A `--target` supplies it instead, and an explicit value wins over the target",
-              "id": "env",
-              "long": "env",
-              "positional": false,
-              "possible_values": [
-                "dev",
-                "prod"
-              ],
-              "required": false
-            },
-            {
-              "global": false,
-              "help": "Version label; defaults to <manifest version>-<unix time>",
-              "id": "label",
-              "long": "label",
-              "positional": false,
-              "required": false
-            },
-            {
-              "global": false,
-              "help": "Per-agent connector secrets: values are written to the agent's Helm Secret through a private values file (never argv). The SandboxClaim stays names-only. See ADR-0009 / #1488",
-              "id": "secret",
-              "long": "secret",
-              "positional": false,
-              "required": false
-            },
-            {
-              "default_values": [
-                "0"
-              ],
-              "global": false,
-              "help": "Local port the self-plumbed API port-forward binds. Default 0 lets the kernel assign an ephemeral port, matching `cluster message` and `cluster eval` (#1652 / #1740), so concurrent deploys cannot collide and a squatted port cannot be inherited",
-              "id": "api_local_port",
-              "long": "api-local-port",
-              "positional": false,
-              "required": false
-            }
-          ],
-          "hidden": false,
-          "name": "deploy"
-        },
-        {
-          "about": "Kill an agent (stop its runs) via the platform API (`POST /agents/{id}/kill`)",
-          "args": [
-            {
-              "global": false,
-              "help": "Agent name or id to kill",
-              "id": "agent",
-              "positional": true,
-              "required": true
-            },
-            {
-              "env": "CURIE_API_URL",
-              "global": false,
-              "help": "Platform API base URL. Omit to self-plumb a loopback tunnel to the release API",
-              "id": "api_url",
-              "long": "api-url",
-              "positional": false,
-              "required": false
-            },
-            {
-              "env": "CURIE_API_KEY",
-              "global": false,
-              "help": "Platform API key. Omit to read the release's `api.apiKey` from its Secret",
-              "id": "api_key",
-              "long": "api-key",
-              "positional": false,
-              "required": false
-            },
-            {
-              "default_values": [
-                "curie"
-              ],
-              "env": "CURIE_NAMESPACE",
-              "global": false,
-              "help": "Kubernetes namespace of the release. Default: curie",
-              "id": "namespace",
-              "long": "namespace",
-              "positional": false,
-              "required": false
-            },
-            {
-              "default_values": [
-                "curie"
-              ],
-              "global": false,
-              "help": "Helm release name. Default: curie",
-              "id": "release",
-              "long": "release",
-              "positional": false,
-              "required": false
-            },
-            {
-              "global": false,
-              "help": "Confirm this destructive action (required; it stops the agent's runs)",
-              "id": "yes",
-              "long": "yes",
-              "positional": false,
-              "possible_values": [
-                "true",
-                "false"
-              ],
-              "required": false
-            },
-            {
-              "global": false,
-              "help": "Print what would be done and exit without making a request",
-              "id": "dry_run",
-              "long": "dry-run",
-              "positional": false,
-              "possible_values": [
-                "true",
-                "false"
-              ],
-              "required": false
-            }
-          ],
-          "hidden": false,
-          "name": "kill"
-        },
-        {
-          "about": "Resume a killed agent via the platform API (`POST /agents/{id}/resume`)",
-          "args": [
-            {
-              "global": false,
-              "help": "Agent name or id to resume",
-              "id": "agent",
-              "positional": true,
-              "required": true
-            },
-            {
-              "env": "CURIE_API_URL",
-              "global": false,
-              "help": "Platform API base URL. Omit to self-plumb a loopback tunnel to the release API",
-              "id": "api_url",
-              "long": "api-url",
-              "positional": false,
-              "required": false
-            },
-            {
-              "env": "CURIE_API_KEY",
-              "global": false,
-              "help": "Platform API key. Omit to read the release's `api.apiKey` from its Secret",
-              "id": "api_key",
-              "long": "api-key",
-              "positional": false,
-              "required": false
-            },
-            {
-              "default_values": [
-                "curie"
-              ],
-              "env": "CURIE_NAMESPACE",
-              "global": false,
-              "help": "Kubernetes namespace of the release. Default: curie",
-              "id": "namespace",
-              "long": "namespace",
-              "positional": false,
-              "required": false
-            },
-            {
-              "default_values": [
-                "curie"
-              ],
-              "global": false,
-              "help": "Helm release name. Default: curie",
-              "id": "release",
-              "long": "release",
-              "positional": false,
-              "required": false
-            },
-            {
-              "global": false,
-              "help": "Print what would be done and exit without making a request",
-              "id": "dry_run",
-              "long": "dry-run",
-              "positional": false,
-              "possible_values": [
-                "true",
-                "false"
-              ],
-              "required": false
-            }
-          ],
-          "hidden": false,
-          "name": "resume"
-        },
-        {
-          "about": "Read or change an agent's model and thinking overrides (`PATCH /agents/{id}`)",
-          "args": [
-            {
-              "global": false,
-              "help": "Agent name or id",
-              "id": "agent",
-              "positional": true,
-              "required": true
-            },
-            {
-              "global": false,
-              "help": "Pin this model for the agent (forwarded as CURIE_MODEL at boot)",
-              "id": "model",
-              "long": "model",
-              "positional": false,
-              "required": false
-            },
-            {
-              "global": false,
-              "help": "Clear the model override back to the platform default",
-              "id": "clear_model",
-              "long": "clear-model",
-              "positional": false,
-              "possible_values": [
-                "true",
-                "false"
-              ],
-              "required": false
-            },
-            {
-              "global": false,
-              "help": "Pin the reviewer model used at boot",
-              "id": "reviewer_model",
-              "long": "reviewer-model",
-              "positional": false,
-              "required": false
-            },
-            {
-              "global": false,
-              "help": "Clear the reviewer model override",
-              "id": "clear_reviewer_model",
-              "long": "clear-reviewer-model",
-              "positional": false,
-              "possible_values": [
-                "true",
-                "false"
-              ],
-              "required": false
-            },
-            {
-              "global": false,
-              "help": "Pin this thinking depth (e.g. `disabled`, `adaptive`, `enabled:2000`)",
-              "id": "thinking",
-              "long": "thinking",
-              "positional": false,
-              "required": false
-            },
-            {
-              "global": false,
-              "help": "Clear the thinking override back to the platform default",
-              "id": "clear_thinking",
-              "long": "clear-thinking",
-              "positional": false,
-              "possible_values": [
-                "true",
-                "false"
-              ],
-              "required": false
-            },
-            {
-              "global": false,
-              "help": "Pin this agent's run deadline in seconds (60-43200; platform default is 1800s)",
-              "id": "execution_deadline",
-              "long": "execution-deadline",
-              "positional": false,
-              "required": false
-            },
-            {
-              "global": false,
-              "help": "Clear the execution-deadline override back to the platform default",
-              "id": "clear_execution_deadline",
-              "long": "clear-execution-deadline",
-              "positional": false,
-              "possible_values": [
-                "true",
-                "false"
-              ],
-              "required": false
-            },
-            {
-              "global": false,
-              "help": "Pin runner cpu, memory, and ephemeral-storage. JSON object with requests and limits. Null on the API means the chart block",
-              "id": "runner_resources",
-              "long": "runner-resources",
-              "positional": false,
-              "required": false
-            },
-            {
-              "global": false,
-              "help": "Clear the runner resource override back to the chart block",
-              "id": "clear_runner_resources",
-              "long": "clear-runner-resources",
-              "positional": false,
-              "possible_values": [
-                "true",
-                "false"
-              ],
-              "required": false
-            },
-            {
-              "global": false,
-              "help": "Turn the agent's remember/update/forget memory tools on or off (`memory_writes`, #1461). Off stops saving only: stored agent and channel memory stays readable. Takes effect at the next sandbox boot",
-              "id": "memory_writes",
-              "long": "memory-writes",
-              "positional": false,
-              "possible_values": [
-                "on",
-                "off"
-              ],
-              "required": false
-            },
-            {
-              "global": false,
-              "help": "Let the agent propose memory rules on or off (`memory_rule_proposals`, #5796, #5801). A factory run reads it at its next request's completion contract; any other agent at its next session in a channel, where it also needs --memory-writes on. A person still accepts any proposed rule; the agent never activates one itself",
-              "id": "memory_rule_proposals",
-              "long": "memory-rule-proposals",
-              "positional": false,
-              "possible_values": [
-                "on",
-                "off"
-              ],
-              "required": false
-            },
-            {
-              "env": "CURIE_API_URL",
-              "global": false,
-              "help": "Platform API base URL. Omit to self-plumb a loopback tunnel to the release API",
-              "id": "api_url",
-              "long": "api-url",
-              "positional": false,
-              "required": false
-            },
-            {
-              "env": "CURIE_API_KEY",
-              "global": false,
-              "help": "Platform API key. Omit to read the release's `api.apiKey` from its Secret",
-              "id": "api_key",
-              "long": "api-key",
-              "positional": false,
-              "required": false
-            },
-            {
-              "default_values": [
-                "curie"
-              ],
-              "env": "CURIE_NAMESPACE",
-              "global": false,
-              "help": "Kubernetes namespace of the release. Default: curie",
-              "id": "namespace",
-              "long": "namespace",
-              "positional": false,
-              "required": false
-            },
-            {
-              "default_values": [
-                "curie"
-              ],
-              "global": false,
-              "help": "Helm release name. Default: curie",
-              "id": "release",
-              "long": "release",
-              "positional": false,
-              "required": false
-            },
-            {
-              "global": false,
-              "help": "Print what would be done and exit without making a request",
-              "id": "dry_run",
-              "long": "dry-run",
-              "positional": false,
-              "possible_values": [
-                "true",
-                "false"
-              ],
-              "required": false
-            }
-          ],
-          "hidden": false,
-          "long_about": "Read or change an agent's model and thinking overrides (`PATCH /agents/{id}`).\n\nWith no flags this inspects. Both fields are nullable operator overrides of a platform default, so clearing is `--clear-<field>` (which sends JSON null) and never an empty value, which would skip the platform default rather than restore it.",
-          "name": "overrides"
-        },
-        {
-          "about": "Read or set one agent's publication policy (`PATCH /agents/{id}`)",
-          "args": [
-            {
-              "global": false,
-              "help": "Agent name or id",
-              "id": "agent",
-              "positional": true,
-              "required": true
-            },
-            {
-              "global": false,
-              "help": "`approve` or `auto`",
-              "id": "policy",
-              "long": "policy",
-              "positional": false,
-              "possible_values": [
-                "approve",
-                "auto"
-              ],
-              "required": false
-            },
-            {
-              "global": false,
-              "help": "Open the pull request as a draft. Only applied while policy is auto",
-              "id": "draft",
-              "long": "draft",
-              "positional": false,
-              "possible_values": [
-                "true",
-                "false"
-              ],
-              "required": false
-            },
-            {
-              "global": false,
-              "help": "Open the pull request ready for review",
-              "id": "no_draft",
-              "long": "no-draft",
-              "positional": false,
-              "possible_values": [
-                "true",
-                "false"
-              ],
-              "required": false
-            },
-            {
-              "global": false,
-              "help": "Required branch prefix, ending in `/`",
-              "id": "branch_prefix",
-              "long": "branch-prefix",
-              "positional": false,
-              "required": false
-            },
-            {
-              "global": false,
-              "help": "Remove the branch prefix",
-              "id": "clear_branch_prefix",
-              "long": "clear-branch-prefix",
-              "positional": false,
-              "possible_values": [
-                "true",
-                "false"
-              ],
-              "required": false
-            },
-            {
-              "env": "CURIE_API_URL",
-              "global": false,
-              "help": "Platform API base URL. Omit to self-plumb a loopback tunnel to the release API",
-              "id": "api_url",
-              "long": "api-url",
-              "positional": false,
-              "required": false
-            },
-            {
-              "env": "CURIE_API_KEY",
-              "global": false,
-              "help": "Platform API key. Omit to read the release's `api.apiKey` from its Secret",
-              "id": "api_key",
-              "long": "api-key",
-              "positional": false,
-              "required": false
-            },
-            {
-              "default_values": [
-                "curie"
-              ],
-              "env": "CURIE_NAMESPACE",
-              "global": false,
-              "help": "Kubernetes namespace of the release. Default: curie",
-              "id": "namespace",
-              "long": "namespace",
-              "positional": false,
-              "required": false
-            },
-            {
-              "default_values": [
-                "curie"
-              ],
-              "global": false,
-              "help": "Helm release name. Default: curie",
-              "id": "release",
-              "long": "release",
-              "positional": false,
-              "required": false
-            },
-            {
-              "global": false,
-              "help": "Print what would be done and exit without making a request",
-              "id": "dry_run",
-              "long": "dry-run",
-              "positional": false,
-              "possible_values": [
-                "true",
-                "false"
-              ],
-              "required": false
-            }
-          ],
-          "hidden": false,
-          "long_about": "Read or set one agent's publication policy (`PATCH /agents/{id}`).\n\nWith no change flags this inspects. `approve` is the default and keeps the human gate. `auto` lets the platform resolve that same approval.",
-          "name": "publication-policy"
-        },
-        {
-          "about": "Read or set the Slack channel one agent's factory runs post progress to (`PATCH /agents/{id}`, `factory_slack_channel`)",
-          "args": [
-            {
-              "global": false,
-              "help": "Agent name or id",
-              "id": "agent",
-              "positional": true,
-              "required": true
-            },
-            {
-              "global": false,
-              "help": "Post progress to this Slack channel id (public C..., private G...)",
-              "id": "slack_channel",
-              "long": "slack-channel",
-              "positional": false,
-              "required": false
-            },
-            {
-              "global": false,
-              "help": "Clear the configured progress channel",
-              "id": "no_slack_channel",
-              "long": "no-slack-channel",
-              "positional": false,
-              "possible_values": [
-                "true",
-                "false"
-              ],
-              "required": false
-            },
-            {
-              "global": false,
-              "help": "Use this workspace-public Slack channel for run progress and steering. This clears the previous progress channel",
-              "id": "public_slack_channel",
-              "long": "public-slack-channel",
-              "positional": false,
-              "required": false
-            },
-            {
-              "global": false,
-              "help": "Clear the workspace-public run channel",
-              "id": "no_public_slack_channel",
-              "long": "no-public-slack-channel",
-              "positional": false,
-              "possible_values": [
-                "true",
-                "false"
-              ],
-              "required": false
-            },
-            {
-              "env": "CURIE_API_URL",
-              "global": false,
-              "help": "Platform API base URL. Omit to self-plumb a loopback tunnel to the release API",
-              "id": "api_url",
-              "long": "api-url",
-              "positional": false,
-              "required": false
-            },
-            {
-              "env": "CURIE_API_KEY",
-              "global": false,
-              "help": "Platform API key. Omit to read the release's `api.apiKey` from its Secret",
-              "id": "api_key",
-              "long": "api-key",
-              "positional": false,
-              "required": false
-            },
-            {
-              "default_values": [
-                "curie"
-              ],
-              "env": "CURIE_NAMESPACE",
-              "global": false,
-              "help": "Kubernetes namespace of the release. Default: curie",
-              "id": "namespace",
-              "long": "namespace",
-              "positional": false,
-              "required": false
-            },
-            {
-              "default_values": [
-                "curie"
-              ],
-              "global": false,
-              "help": "Helm release name. Default: curie",
-              "id": "release",
-              "long": "release",
-              "positional": false,
-              "required": false
-            },
-            {
-              "global": false,
-              "help": "Print what would be done and exit without making a request",
-              "id": "dry_run",
-              "long": "dry-run",
-              "positional": false,
-              "possible_values": [
-                "true",
-                "false"
-              ],
-              "required": false
-            }
-          ],
-          "hidden": false,
-          "long_about": "Read or set the Slack channel one agent's factory runs post progress to (`PATCH /agents/{id}`, `factory_slack_channel`).\n\nThis is its own verb, not a flag on `curie cluster factory`: that command configures release-wide Helm intake, has no API connection and no agent argument, so a per-agent setting there would be ambiguous.\n\nWith no destination flag this inspects. The agent must already hold exactly one Slack binding with an identity for the channel; add it first with `curie cluster surfaces <agent> --add slack=<CHANNEL_ID>` (when another agent already holds the default Slack identity on that channel, add it under a free declared identity with `--adapter <identity>`), or, when the channel is bound under several identities, remove the extra with `curie cluster surfaces <agent> --remove slack=<CHANNEL_ID> --adapter <identity>`. Binding it is a separate decision because it also makes the agent answer there.\n\n`--no-slack-channel` clears the configured progress channel: the progress lane stops rooting runs there and stops replying and editing cards in the threads it already rooted. A thread that a Slack kickoff started keeps its own progress either way.",
-          "name": "factory-progress"
-        },
-        {
-          "about": "Read or change one factory's autonomy policy (`/agents/{id}/factory-autonomy`, ADR 0299)",
-          "args": [
-            {
-              "global": false,
-              "help": "Factory agent id. A name is also accepted and resolved through the agent list",
-              "id": "agent",
-              "long": "agent",
-              "positional": false,
-              "required": true
-            },
-            {
-              "global": false,
-              "help": "Set the factory default level: off, supervised, guided, trusted, autonomous, or 0 to 4",
-              "id": "default_level",
-              "long": "default",
-              "positional": false,
-              "required": false
-            },
-            {
-              "global": false,
-              "help": "Set one enrolled workflow's override: inherit (follow the factory default), off, supervised, guided, trusted, autonomous, or 0 to 4. Needs --workflow-id and the repository identity flags",
-              "id": "override_level",
-              "long": "override",
-              "positional": false,
-              "required": false
-            },
-            {
-              "global": false,
-              "help": "Enroll the factory's one pilot CI workflow; it starts at the pilot override. Needs --workflow-id, the repository identity flags and --repository-path",
-              "id": "enroll",
-              "long": "enroll",
-              "positional": false,
-              "possible_values": [
-                "true",
-                "false"
-              ],
-              "required": false
-            },
-            {
-              "global": false,
-              "help": "The CI workflow's numeric id",
-              "id": "workflow_id",
-              "long": "workflow-id",
-              "positional": false,
-              "required": false
-            },
-            {
-              "global": false,
-              "help": "Repository forge kind, as the forges config names it (e.g. github)",
-              "id": "repository_kind",
-              "long": "repository-kind",
-              "positional": false,
-              "required": false
-            },
-            {
-              "global": false,
-              "help": "Repository forge host (e.g. github.com)",
-              "id": "repository_host",
-              "long": "repository-host",
-              "positional": false,
-              "required": false
-            },
-            {
-              "global": false,
-              "help": "Repository project id on the forge: its immutable identity",
-              "id": "repository_id",
-              "long": "repository-id",
-              "positional": false,
-              "required": false
-            },
-            {
-              "global": false,
-              "help": "Repository path for display, OWNER/NAME (--enroll only; never identity)",
-              "id": "repository_path",
-              "long": "repository-path",
-              "positional": false,
-              "required": false
-            },
-            {
-              "global": false,
-              "help": "The policy version this change is based on. Omit to read the policy first and send the version read; the API refuses either when the policy has moved since",
-              "id": "expected_version",
-              "long": "expected-version",
-              "positional": false,
-              "required": false
-            },
-            {
-              "env": "CURIE_API_URL",
-              "global": false,
-              "help": "Platform API base URL. Omit to self-plumb a loopback tunnel to the release API",
-              "id": "api_url",
-              "long": "api-url",
-              "positional": false,
-              "required": false
-            },
-            {
-              "env": "CURIE_API_KEY",
-              "global": false,
-              "help": "Platform API key. Omit to read the release's `api.apiKey` from its Secret",
-              "id": "api_key",
-              "long": "api-key",
-              "positional": false,
-              "required": false
-            },
-            {
-              "default_values": [
-                "curie"
-              ],
-              "env": "CURIE_NAMESPACE",
-              "global": false,
-              "help": "Kubernetes namespace of the release. Default: curie",
-              "id": "namespace",
-              "long": "namespace",
-              "positional": false,
-              "required": false
-            },
-            {
-              "default_values": [
-                "curie"
-              ],
-              "global": false,
-              "help": "Helm release name. Default: curie",
-              "id": "release",
-              "long": "release",
-              "positional": false,
-              "required": false
-            },
-            {
-              "global": false,
-              "help": "Read the policy and print the request without writing",
-              "id": "dry_run",
-              "long": "dry-run",
-              "positional": false,
-              "possible_values": [
-                "true",
-                "false"
-              ],
-              "required": false
-            }
-          ],
-          "hidden": false,
-          "long_about": "Read or change one factory's autonomy policy (`/agents/{id}/factory-autonomy`, ADR 0299).\n\nWith no change flag this reads: the factory default, each enrolled CI workflow with its effective level and whether it is inherited or an explicit override, who changed each and when, and what every level means. Each write is a compare-and-set on the policy version; a stale write changes nothing, prints the current version and value and the command to retry, and exits 5. `--dry-run` reads the policy and prints the request it would send without writing.",
-          "name": "factory-autonomy"
-        },
-        {
-          "about": "List, add, or remove an agent's surfaces (`/agents/{id}/channels`)",
-          "args": [
-            {
-              "global": false,
-              "help": "Agent name or id",
-              "id": "agent",
-              "positional": true,
-              "required": true
-            },
-            {
-              "global": false,
-              "help": "Add this surface, as KIND=ADDRESS (e.g. slack=C0EXAMPLE1)",
-              "id": "add",
-              "long": "add",
-              "positional": false,
-              "required": false
-            },
-            {
-              "global": false,
-              "help": "Reply HTTP endpoint for a non-Slack adapter. Requires --adapter",
-              "id": "endpoint",
-              "long": "endpoint",
-              "positional": false,
-              "required": false
-            },
-            {
-              "global": false,
-              "help": "Identity for a Slack surface (default: default), or the worker credential selector for a non-Slack adapter",
-              "id": "adapter",
-              "long": "adapter",
-              "positional": false,
-              "required": false
-            },
-            {
-              "global": false,
-              "help": "The label that starts factory work through the added tracker surface (github, gitlab or jira), so two agents can share one location. Without it the surface serves the configured tracker label. Set only when a surface is added",
-              "id": "label",
-              "long": "label",
-              "positional": false,
-              "required": false
-            },
-            {
-              "global": false,
-              "help": "Remove this surface, as KIND=ADDRESS. The API refuses to remove an agent's final surface",
-              "id": "remove",
-              "long": "remove",
-              "positional": false,
-              "required": false
-            },
-            {
-              "env": "CURIE_API_URL",
-              "global": false,
-              "help": "Platform API base URL. Omit to self-plumb a loopback tunnel to the release API",
-              "id": "api_url",
-              "long": "api-url",
-              "positional": false,
-              "required": false
-            },
-            {
-              "env": "CURIE_API_KEY",
-              "global": false,
-              "help": "Platform API key. Omit to read the release's `api.apiKey` from its Secret",
-              "id": "api_key",
-              "long": "api-key",
-              "positional": false,
-              "required": false
-            },
-            {
-              "default_values": [
-                "curie"
-              ],
-              "env": "CURIE_NAMESPACE",
-              "global": false,
-              "help": "Kubernetes namespace of the release. Default: curie",
-              "id": "namespace",
-              "long": "namespace",
-              "positional": false,
-              "required": false
-            },
-            {
-              "default_values": [
-                "curie"
-              ],
-              "global": false,
-              "help": "Helm release name. Default: curie",
-              "id": "release",
-              "long": "release",
-              "positional": false,
-              "required": false
-            },
-            {
-              "global": false,
-              "help": "Print what would be done and exit without making a request",
-              "id": "dry_run",
-              "long": "dry-run",
-              "positional": false,
-              "possible_values": [
-                "true",
-                "false"
-              ],
-              "required": false
-            }
-          ],
-          "hidden": false,
-          "long_about": "List, add, or remove an agent's surfaces (`/agents/{id}/channels`).\n\nWith no flags this lists. An agent holds one or more bindings (ADR-0118), so exactly one `--add` OR one `--remove` is applied per invocation: the API has no batch endpoint, and a half-applied batch would leave the operator guessing what took.",
-          "name": "surfaces"
-        },
-        {
-          "about": "Show, set, or clear who may talk to the bot through one surface (`PUT /agents/{id}/channels/callers`, ADR 0175)",
-          "args": [
-            {
-              "global": false,
-              "help": "Agent name or id",
-              "id": "agent",
-              "positional": true,
-              "required": true
-            },
-            {
-              "global": false,
-              "help": "The surface, as KIND=ADDRESS (e.g. slack=C0EXAMPLE1)",
-              "id": "surface",
-              "long": "surface",
-              "positional": false,
-              "required": true
-            },
-            {
-              "global": false,
-              "help": "The Slack identity whose route to select when several share the surface (default: the one route on it)",
-              "id": "adapter",
-              "long": "adapter",
-              "positional": false,
-              "required": false
-            },
-            {
-              "global": false,
-              "help": "Allow exactly these caller ids, comma separated: Slack user or bot ids for a Slack surface, bare email addresses for an email one. Replaces the whole list",
-              "id": "set",
-              "long": "set",
-              "positional": false,
-              "required": false
-            },
-            {
-              "global": false,
-              "help": "Remove the list, so everyone may talk to the bot again",
-              "id": "clear",
-              "long": "clear",
-              "positional": false,
-              "possible_values": [
-                "true",
-                "false"
-              ],
-              "required": false
-            },
-            {
-              "env": "CURIE_API_URL",
-              "global": false,
-              "help": "Platform API base URL. Omit to self-plumb a loopback tunnel to the release API",
-              "id": "api_url",
-              "long": "api-url",
-              "positional": false,
-              "required": false
-            },
-            {
-              "env": "CURIE_API_KEY",
-              "global": false,
-              "help": "Platform API key. Omit to read the release's `api.apiKey` from its Secret",
-              "id": "api_key",
-              "long": "api-key",
-              "positional": false,
-              "required": false
-            },
-            {
-              "default_values": [
-                "curie"
-              ],
-              "env": "CURIE_NAMESPACE",
-              "global": false,
-              "help": "Kubernetes namespace of the release. Default: curie",
-              "id": "namespace",
-              "long": "namespace",
-              "positional": false,
-              "required": false
-            },
-            {
-              "default_values": [
-                "curie"
-              ],
-              "global": false,
-              "help": "Helm release name. Default: curie",
-              "id": "release",
-              "long": "release",
-              "positional": false,
-              "required": false
-            },
-            {
-              "global": false,
-              "help": "Print what would be done and exit without making a request",
-              "id": "dry_run",
-              "long": "dry-run",
-              "positional": false,
-              "possible_values": [
-                "true",
-                "false"
-              ],
-              "required": false
-            }
-          ],
-          "hidden": false,
-          "long_about": "Show, set, or clear who may talk to the bot through one surface (`PUT /agents/{id}/channels/callers`, ADR 0175).\n\nWith neither `--set` nor `--clear` this shows the list. `--set` replaces it with exactly the ids given; `--clear` removes it so everyone may talk to the bot again. Anyone not on a list gets no reply at all. Editing the list does not revoke the surface's adapter token.",
-          "name": "callers"
-        },
-        {
-          "about": "Show or change which IdP teams may invoke the agent and approve for it (`GET`/`PUT /agents/{id}/access-policy`, ADR 0220)",
-          "args": [
-            {
-              "global": false,
-              "help": "Agent name or id",
-              "id": "agent",
-              "positional": true,
-              "required": true
-            },
-            {
-              "global": false,
-              "help": "The team whose members may start a turn with the agent",
-              "id": "invocation_team",
-              "long": "invocation-team",
-              "positional": false,
-              "required": false
-            },
-            {
-              "global": false,
-              "help": "The team whose members may resolve the agent's approvals",
-              "id": "approver_team",
-              "long": "approver-team",
-              "positional": false,
-              "required": false
-            },
-            {
-              "global": false,
-              "help": "Remove the invocation team, so today's caller rules apply",
-              "id": "clear_invocation_team",
-              "long": "clear-invocation-team",
-              "positional": false,
-              "possible_values": [
-                "true",
-                "false"
-              ],
-              "required": false
-            },
-            {
-              "global": false,
-              "help": "Remove the approver team, so each route's approvers apply",
-              "id": "clear_approver_team",
-              "long": "clear-approver-team",
-              "positional": false,
-              "possible_values": [
-                "true",
-                "false"
-              ],
-              "required": false
-            },
-            {
-              "env": "CURIE_API_URL",
-              "global": false,
-              "help": "Platform API base URL. Omit to self-plumb a loopback tunnel to the release API",
-              "id": "api_url",
-              "long": "api-url",
-              "positional": false,
-              "required": false
-            },
-            {
-              "env": "CURIE_API_KEY",
-              "global": false,
-              "help": "Platform API key. Omit to read the release's `api.apiKey` from its Secret",
-              "id": "api_key",
-              "long": "api-key",
-              "positional": false,
-              "required": false
-            },
-            {
-              "default_values": [
-                "curie"
-              ],
-              "env": "CURIE_NAMESPACE",
-              "global": false,
-              "help": "Kubernetes namespace of the release. Default: curie",
-              "id": "namespace",
-              "long": "namespace",
-              "positional": false,
-              "required": false
-            },
-            {
-              "default_values": [
-                "curie"
-              ],
-              "global": false,
-              "help": "Helm release name. Default: curie",
-              "id": "release",
-              "long": "release",
-              "positional": false,
-              "required": false
-            },
-            {
-              "global": false,
-              "help": "Print what would be done and exit without making a request",
-              "id": "dry_run",
-              "long": "dry-run",
-              "positional": false,
-              "possible_values": [
-                "true",
-                "false"
-              ],
-              "required": false
-            }
-          ],
-          "hidden": false,
-          "long_about": "Show or change which IdP teams may invoke the agent and approve for it (`GET`/`PUT /agents/{id}/access-policy`, ADR 0220).\n\nWith no team flag this shows the policy. A team is named by its id, as `GET /teams` lists it, and must be an IdP group team of the agent's tenant. A role left unmentioned keeps its team. The write sends back the version it read, so a concurrent change is refused rather than overwritten. Each configured role is enforced on every channel.",
-          "name": "access-policy"
-        },
-        {
-          "about": "Adopt, inspect, replace or retire a tenant HTTP identity authority",
-          "args": [
-            {
-              "global": false,
-              "id": "action",
-              "positional": true,
-              "possible_values": [
-                "list",
-                "get",
-                "adopt",
-                "replace",
-                "retire"
-              ],
-              "required": true
-            },
-            {
-              "global": false,
-              "id": "tenant",
-              "long": "tenant",
-              "positional": false,
-              "required": false
-            },
-            {
-              "global": false,
-              "help": "Mutation JSON with request_id and expected versions. Never a literal bearer",
-              "id": "apply",
-              "long": "apply",
-              "positional": false,
-              "required": false
-            },
-            {
-              "global": false,
-              "id": "after",
-              "long": "after",
-              "positional": false,
-              "required": false
-            },
-            {
-              "env": "CURIE_API_URL",
-              "global": false,
-              "help": "Platform API base URL. Omit to self-plumb a loopback tunnel to the release API",
-              "id": "api_url",
-              "long": "api-url",
-              "positional": false,
-              "required": false
-            },
-            {
-              "env": "CURIE_API_KEY",
-              "global": false,
-              "help": "Platform API key. Omit to read the release's `api.apiKey` from its Secret",
-              "id": "api_key",
-              "long": "api-key",
-              "positional": false,
-              "required": false
-            },
-            {
-              "default_values": [
-                "curie"
-              ],
-              "env": "CURIE_NAMESPACE",
-              "global": false,
-              "help": "Kubernetes namespace of the release. Default: curie",
-              "id": "namespace",
-              "long": "namespace",
-              "positional": false,
-              "required": false
-            },
-            {
-              "default_values": [
-                "curie"
-              ],
-              "global": false,
-              "help": "Helm release name. Default: curie",
-              "id": "release",
-              "long": "release",
-              "positional": false,
-              "required": false
-            },
-            {
-              "global": false,
-              "id": "dry_run",
-              "long": "dry-run",
-              "positional": false,
-              "possible_values": [
-                "true",
-                "false"
-              ],
-              "required": false
-            }
-          ],
-          "hidden": false,
-          "name": "identity-authority"
-        },
-        {
-          "about": "Set, inspect or remove issuer group filters for an agent role",
-          "args": [
-            {
-              "global": false,
-              "id": "action",
-              "positional": true,
-              "possible_values": [
-                "list",
-                "set",
-                "remove"
-              ],
-              "required": true
-            },
-            {
-              "global": false,
-              "id": "tenant",
-              "long": "tenant",
-              "positional": false,
-              "required": true
-            },
-            {
-              "global": false,
-              "id": "agent",
-              "long": "agent",
-              "positional": false,
-              "required": true
-            },
-            {
-              "global": false,
-              "id": "role",
-              "long": "role",
-              "positional": false,
-              "possible_values": [
-                "invocation",
-                "approver"
-              ],
-              "required": false
-            },
-            {
-              "global": false,
-              "help": "Mutation JSON with request_id, expected_version and groups for set",
-              "id": "apply",
-              "long": "apply",
-              "positional": false,
-              "required": false
-            },
-            {
-              "env": "CURIE_API_URL",
-              "global": false,
-              "help": "Platform API base URL. Omit to self-plumb a loopback tunnel to the release API",
-              "id": "api_url",
-              "long": "api-url",
-              "positional": false,
-              "required": false
-            },
-            {
-              "env": "CURIE_API_KEY",
-              "global": false,
-              "help": "Platform API key. Omit to read the release's `api.apiKey` from its Secret",
-              "id": "api_key",
-              "long": "api-key",
-              "positional": false,
-              "required": false
-            },
-            {
-              "default_values": [
-                "curie"
-              ],
-              "env": "CURIE_NAMESPACE",
-              "global": false,
-              "help": "Kubernetes namespace of the release. Default: curie",
-              "id": "namespace",
-              "long": "namespace",
-              "positional": false,
-              "required": false
-            },
-            {
-              "default_values": [
-                "curie"
-              ],
-              "global": false,
-              "help": "Helm release name. Default: curie",
-              "id": "release",
-              "long": "release",
-              "positional": false,
-              "required": false
-            },
-            {
-              "global": false,
-              "id": "dry_run",
-              "long": "dry-run",
-              "positional": false,
-              "possible_values": [
-                "true",
-                "false"
-              ],
-              "required": false
-            }
-          ],
-          "hidden": false,
-          "name": "role-filter"
-        },
-        {
-          "about": "Inspect tenant identities or apply IdP configuration, namespace or team JSON. Writes use the API's expected-version contract; links and people are read-only",
-          "args": [
-            {
-              "global": false,
-              "id": "tenant",
-              "long": "tenant",
-              "positional": false,
-              "required": true
-            },
-            {
-              "global": false,
-              "id": "resource",
-              "long": "resource",
-              "positional": false,
-              "possible_values": [
-                "config",
-                "people",
-                "links",
-                "namespaces",
-                "teams"
-              ],
-              "required": true
-            },
-            {
-              "global": false,
-              "help": "JSON request file. Config uses PUT; namespaces and teams use POST",
-              "id": "apply",
-              "long": "apply",
-              "positional": false,
-              "required": false
-            },
-            {
-              "global": false,
-              "help": "Continue a bounded people, links or namespaces page",
-              "id": "after",
-              "long": "after",
-              "positional": false,
-              "required": false
-            },
-            {
-              "env": "CURIE_API_URL",
-              "global": false,
-              "help": "Platform API base URL. Omit to self-plumb a loopback tunnel to the release API",
-              "id": "api_url",
-              "long": "api-url",
-              "positional": false,
-              "required": false
-            },
-            {
-              "env": "CURIE_API_KEY",
-              "global": false,
-              "help": "Platform API key. Omit to read the release's `api.apiKey` from its Secret",
-              "id": "api_key",
-              "long": "api-key",
-              "positional": false,
-              "required": false
-            },
-            {
-              "default_values": [
-                "curie"
-              ],
-              "env": "CURIE_NAMESPACE",
-              "global": false,
-              "help": "Kubernetes namespace of the release. Default: curie",
-              "id": "namespace",
-              "long": "namespace",
-              "positional": false,
-              "required": false
-            },
-            {
-              "default_values": [
-                "curie"
-              ],
-              "global": false,
-              "help": "Helm release name. Default: curie",
-              "id": "release",
-              "long": "release",
-              "positional": false,
-              "required": false
-            },
-            {
-              "global": false,
-              "id": "dry_run",
-              "long": "dry-run",
-              "positional": false,
-              "possible_values": [
-                "true",
-                "false"
-              ],
-              "required": false
-            }
-          ],
-          "hidden": false,
-          "name": "directory"
-        },
-        {
-          "about": "Mint or inspect the mail adapter's channel token (`POST /channels/token`)",
-          "args": [
-            {
-              "global": false,
-              "help": "Agent name or id that owns the binding",
-              "id": "agent",
-              "positional": true,
-              "required": true
-            },
-            {
-              "global": false,
-              "help": "Channel kind to mint for (e.g. email). Required unless --show-exp",
-              "id": "kind",
-              "long": "kind",
-              "positional": false,
-              "required": false
-            },
-            {
-              "global": false,
-              "help": "Channel address to mint for (e.g. the inbox). Required unless --show-exp",
-              "id": "address",
-              "long": "address",
-              "positional": false,
-              "required": false
-            },
-            {
-              "default_values": [
-                "7d"
-              ],
-              "global": false,
-              "help": "Token lifetime: 7d, 24h, 60m, or seconds. Default 7d; at most 7 days",
-              "id": "ttl",
-              "long": "ttl",
-              "positional": false,
-              "required": false
-            },
-            {
-              "global": false,
-              "help": "Print the installed token's exp and whether the platform still accepts it. Read-only: no mint, no write",
-              "id": "show_exp",
-              "long": "show-exp",
-              "positional": false,
-              "possible_values": [
-                "true",
-                "false"
-              ],
-              "required": false
-            },
-            {
-              "env": "CURIE_API_URL",
-              "global": false,
-              "help": "Platform API base URL. Omit to self-plumb a loopback tunnel to the release API",
-              "id": "api_url",
-              "long": "api-url",
-              "positional": false,
-              "required": false
-            },
-            {
-              "env": "CURIE_API_KEY",
-              "global": false,
-              "help": "Platform API key. Omit to read the release's `api.apiKey` from its Secret",
-              "id": "api_key",
-              "long": "api-key",
-              "positional": false,
-              "required": false
-            },
-            {
-              "default_values": [
-                "curie"
-              ],
-              "env": "CURIE_NAMESPACE",
-              "global": false,
-              "help": "Kubernetes namespace of the release. Default: curie",
-              "id": "namespace",
-              "long": "namespace",
-              "positional": false,
-              "required": false
-            },
-            {
-              "default_values": [
-                "curie"
-              ],
-              "global": false,
-              "help": "Helm release name. Default: curie",
-              "id": "release",
-              "long": "release",
-              "positional": false,
-              "required": false
-            },
-            {
-              "global": false,
-              "help": "Print what would be done and exit without making a request",
-              "id": "dry_run",
-              "long": "dry-run",
-              "positional": false,
-              "possible_values": [
-                "true",
-                "false"
-              ],
-              "required": false
-            }
-          ],
-          "hidden": false,
-          "long_about": "Mint or inspect the mail adapter's channel token (`POST /channels/token`).\n\nWrites the Secret the adapter actually reads (chart Secret or `mailAdapter.channelTokenExistingSecret`), rolls the adapter, prints `exp`, and never prints the token. `--show-exp` is read-only.",
-          "name": "channel-token"
-        },
-        {
-          "about": "Update an agent's budget, preserving unspecified limits",
-          "args": [
-            {
-              "global": false,
-              "help": "Agent name or id",
-              "id": "agent",
-              "positional": true,
-              "required": true
-            },
-            {
-              "global": false,
-              "help": "Daily spend cap in USD (BudgetConfig.max_usd_per_day). Must be > 0",
-              "id": "limit",
-              "long": "limit",
-              "positional": false,
-              "required": false
-            },
-            {
-              "global": false,
-              "help": "Output token cap for each run (BudgetConfig.max_output_tokens_per_run). Must be > 0",
-              "id": "output_tokens",
-              "long": "output-tokens",
-              "positional": false,
-              "required": false
-            },
-            {
-              "env": "CURIE_API_URL",
-              "global": false,
-              "help": "Platform API base URL. Omit to self-plumb a loopback tunnel to the release API",
-              "id": "api_url",
-              "long": "api-url",
-              "positional": false,
-              "required": false
-            },
-            {
-              "env": "CURIE_API_KEY",
-              "global": false,
-              "help": "Platform API key. Omit to read the release's `api.apiKey` from its Secret",
-              "id": "api_key",
-              "long": "api-key",
-              "positional": false,
-              "required": false
-            },
-            {
-              "default_values": [
-                "curie"
-              ],
-              "env": "CURIE_NAMESPACE",
-              "global": false,
-              "help": "Kubernetes namespace of the release. Default: curie",
-              "id": "namespace",
-              "long": "namespace",
-              "positional": false,
-              "required": false
-            },
-            {
-              "default_values": [
-                "curie"
-              ],
-              "global": false,
-              "help": "Helm release name. Default: curie",
-              "id": "release",
-              "long": "release",
-              "positional": false,
-              "required": false
-            },
-            {
-              "global": false,
-              "help": "Print what would be done and exit without making a request",
-              "id": "dry_run",
-              "long": "dry-run",
-              "positional": false,
-              "possible_values": [
-                "true",
-                "false"
-              ],
-              "required": false
-            }
-          ],
-          "hidden": false,
-          "name": "budget"
-        },
-        {
-          "about": "Force a stuck thread's sandbox to be released via the platform API (`POST /agents/{id}/threads/{thread_key}/reset`, #737). The worker's next maintenance tick deletes the thread's claim and route, so its next message cold-creates a fresh sandbox instead of adopting one that may be running stale env. Interrupts a live turn on the thread first, so it requires --yes; does not delete conversation history",
-          "args": [
-            {
-              "global": false,
-              "help": "Agent name or id (scopes the action; the release is thread-keyed)",
-              "id": "agent",
-              "positional": true,
-              "required": true
-            },
-            {
-              "global": false,
-              "help": "The worker's composed key: kind[:identity]:channel:thread-ts, each part percent-encoded; identity only when the route names one other than `default` (e.g. slack:C0EXAMPLE1:1700000000.000100)",
-              "id": "thread_key",
-              "long": "thread-key",
-              "positional": false,
-              "required": true
-            },
-            {
-              "env": "CURIE_API_URL",
-              "global": false,
-              "help": "Platform API base URL. Omit to self-plumb a loopback tunnel to the release API",
-              "id": "api_url",
-              "long": "api-url",
-              "positional": false,
-              "required": false
-            },
-            {
-              "env": "CURIE_API_KEY",
-              "global": false,
-              "help": "Platform API key. Omit to read the release's `api.apiKey` from its Secret",
-              "id": "api_key",
-              "long": "api-key",
-              "positional": false,
-              "required": false
-            },
-            {
-              "default_values": [
-                "curie"
-              ],
-              "env": "CURIE_NAMESPACE",
-              "global": false,
-              "help": "Kubernetes namespace of the release. Default: curie",
-              "id": "namespace",
-              "long": "namespace",
-              "positional": false,
-              "required": false
-            },
-            {
-              "default_values": [
-                "curie"
-              ],
-              "global": false,
-              "help": "Helm release name. Default: curie",
-              "id": "release",
-              "long": "release",
-              "positional": false,
-              "required": false
-            },
-            {
-              "global": false,
-              "help": "Confirm the action; it interrupts any live turn on the thread",
-              "id": "yes",
-              "long": "yes",
-              "positional": false,
-              "possible_values": [
-                "true",
-                "false"
-              ],
-              "required": false
-            },
-            {
-              "global": false,
-              "help": "Print what would be done and exit without making a request",
-              "id": "dry_run",
-              "long": "dry-run",
-              "positional": false,
-              "possible_values": [
-                "true",
-                "false"
-              ],
-              "required": false
-            }
-          ],
-          "hidden": false,
-          "name": "reset-thread"
-        },
-        {
-          "about": "Delete an agent via the platform API (`DELETE /agents/{id}`)",
-          "args": [
-            {
-              "global": false,
-              "help": "Agent name or id to delete",
-              "id": "agent",
-              "positional": true,
-              "required": true
-            },
-            {
-              "env": "CURIE_API_URL",
-              "global": false,
-              "help": "Platform API base URL. Omit to self-plumb a loopback tunnel to the release API",
-              "id": "api_url",
-              "long": "api-url",
-              "positional": false,
-              "required": false
-            },
-            {
-              "env": "CURIE_API_KEY",
-              "global": false,
-              "help": "Platform API key. Omit to read the release's `api.apiKey` from its Secret",
-              "id": "api_key",
-              "long": "api-key",
-              "positional": false,
-              "required": false
-            },
-            {
-              "default_values": [
-                "curie"
-              ],
-              "env": "CURIE_NAMESPACE",
-              "global": false,
-              "help": "Kubernetes namespace of the release. Default: curie",
-              "id": "namespace",
-              "long": "namespace",
-              "positional": false,
-              "required": false
-            },
-            {
-              "default_values": [
-                "curie"
-              ],
-              "global": false,
-              "help": "Helm release name. Default: curie",
-              "id": "release",
-              "long": "release",
-              "positional": false,
-              "required": false
-            },
-            {
-              "global": false,
-              "help": "Confirm this destructive action (required; it permanently deletes the agent)",
-              "id": "yes",
-              "long": "yes",
-              "positional": false,
-              "possible_values": [
-                "true",
-                "false"
-              ],
-              "required": false
-            },
-            {
-              "global": false,
-              "help": "Print what would be done and exit without making a request",
-              "id": "dry_run",
-              "long": "dry-run",
-              "positional": false,
-              "possible_values": [
-                "true",
-                "false"
-              ],
-              "required": false
-            }
-          ],
-          "hidden": false,
-          "name": "delete"
-        },
-        {
-          "about": "List factory work item outcomes (`GET /work-items`), or read one with its live CI (`GET /work-items/{id}`)",
-          "args": [
-            {
-              "global": false,
-              "help": "Work item id to read. Omit to list",
-              "id": "id",
-              "positional": true,
-              "required": false
-            },
-            {
-              "global": false,
-              "help": "Scope to one agent (name or id)",
-              "id": "agent",
-              "long": "agent",
-              "positional": false,
-              "required": false
-            },
-            {
-              "global": false,
-              "help": "Operator retry of the work item's failed request (`POST /work-items/{id}/retry`). Requires the ID, --request-id, --expected-version and --reason, and --yes for a real call",
-              "id": "rerun",
-              "long": "rerun",
-              "positional": false,
-              "possible_values": [
-                "true",
-                "false"
-              ],
-              "required": false
-            },
-            {
-              "global": false,
-              "help": "Idempotency key (a UUID) for --rerun; replaying it returns the stored result",
-              "id": "request_id",
-              "long": "request-id",
-              "positional": false,
-              "required": false
-            },
-            {
-              "global": false,
-              "help": "The work item version you read (--rerun refuses when it moved)",
-              "id": "expected_version",
-              "long": "expected-version",
-              "positional": false,
-              "required": false
-            },
-            {
-              "global": false,
-              "help": "Why the operator reruns it, 1 to 500 characters (--rerun)",
-              "id": "reason",
-              "long": "reason",
-              "positional": false,
-              "required": false
-            },
-            {
-              "env": "CURIE_API_URL",
-              "global": false,
-              "help": "Platform API base URL. Omit to self-plumb a loopback tunnel to the release API",
-              "id": "api_url",
-              "long": "api-url",
-              "positional": false,
-              "required": false
-            },
-            {
-              "env": "CURIE_API_KEY",
-              "global": false,
-              "help": "Platform API key. Omit to read the release's `api.apiKey` from its Secret",
-              "id": "api_key",
-              "long": "api-key",
-              "positional": false,
-              "required": false
-            },
-            {
-              "default_values": [
-                "curie"
-              ],
-              "env": "CURIE_NAMESPACE",
-              "global": false,
-              "help": "Kubernetes namespace of the release. Default: curie",
-              "id": "namespace",
-              "long": "namespace",
-              "positional": false,
-              "required": false
-            },
-            {
-              "default_values": [
-                "curie"
-              ],
-              "global": false,
-              "help": "Helm release name. Default: curie",
-              "id": "release",
-              "long": "release",
-              "positional": false,
-              "required": false
-            },
-            {
-              "global": false,
-              "help": "Confirm a real --rerun; without it the call is refused",
-              "id": "yes",
-              "long": "yes",
-              "positional": false,
-              "possible_values": [
-                "true",
-                "false"
-              ],
-              "required": false
-            },
-            {
-              "global": false,
-              "help": "Print what would be requested and exit without making a request. With --rerun, ask the API for the exact plan and write nothing",
-              "id": "dry_run",
-              "long": "dry-run",
-              "positional": false,
-              "possible_values": [
-                "true",
-                "false"
-              ],
-              "required": false
-            }
-          ],
-          "hidden": false,
-          "name": "work-items"
-        },
-        {
-          "about": "List each cron hook on the in-force deployment (`GET /schedules`)",
-          "args": [
-            {
-              "global": false,
-              "help": "Scope to one agent (name or id). Omit to list every deployed agent",
-              "id": "agent",
-              "long": "agent",
-              "positional": false,
-              "required": false
-            },
-            {
-              "global": false,
-              "help": "Pause one named cron hook on the selected agent",
-              "id": "pause",
-              "long": "pause",
-              "positional": false,
-              "required": false
-            },
-            {
-              "global": false,
-              "help": "Resume one named cron hook on the selected agent",
-              "id": "resume",
-              "long": "resume",
-              "positional": false,
-              "required": false
-            },
-            {
-              "env": "CURIE_API_URL",
-              "global": false,
-              "help": "Platform API base URL. Omit to self-plumb a loopback tunnel to the release API",
-              "id": "api_url",
-              "long": "api-url",
-              "positional": false,
-              "required": false
-            },
-            {
-              "env": "CURIE_API_KEY",
-              "global": false,
-              "help": "Platform API key. Omit to read the release's `api.apiKey` from its Secret",
-              "id": "api_key",
-              "long": "api-key",
-              "positional": false,
-              "required": false
-            },
-            {
-              "default_values": [
-                "curie"
-              ],
-              "env": "CURIE_NAMESPACE",
-              "global": false,
-              "help": "Kubernetes namespace of the release. Default: curie",
-              "id": "namespace",
-              "long": "namespace",
-              "positional": false,
-              "required": false
-            },
-            {
-              "default_values": [
-                "curie"
-              ],
-              "global": false,
-              "help": "Helm release name. Default: curie",
-              "id": "release",
-              "long": "release",
-              "positional": false,
-              "required": false
-            },
-            {
-              "global": false,
-              "help": "Print what would be requested and exit without making a request",
-              "id": "dry_run",
-              "long": "dry-run",
-              "positional": false,
-              "possible_values": [
-                "true",
-                "false"
-              ],
-              "required": false
-            }
-          ],
-          "hidden": false,
-          "name": "schedules"
-        },
-        {
-          "about": "Fire a declared cron hook now or read a durable run record",
-          "args": [
-            {
-              "env": "CURIE_API_URL",
-              "global": true,
-              "help": "Platform API base URL. Omit to self-plumb a loopback tunnel to the release API",
-              "id": "api_url",
-              "long": "api-url",
-              "positional": false,
-              "required": false
-            },
-            {
-              "env": "CURIE_API_KEY",
-              "global": true,
-              "help": "Platform API key. Omit to read the release's `api.apiKey` from its Secret",
-              "id": "api_key",
-              "long": "api-key",
-              "positional": false,
-              "required": false
-            },
-            {
-              "default_values": [
-                "curie"
-              ],
-              "env": "CURIE_NAMESPACE",
-              "global": true,
-              "help": "Kubernetes namespace of the release. Default: curie",
-              "id": "namespace",
-              "long": "namespace",
-              "positional": false,
-              "required": false
-            },
-            {
-              "default_values": [
-                "curie"
-              ],
-              "global": true,
-              "help": "Helm release name. Default: curie",
-              "id": "release",
-              "long": "release",
-              "positional": false,
-              "required": false
-            }
-          ],
-          "hidden": false,
-          "name": "hook",
-          "subcommands": [
-            {
-              "about": "Run one cron hook now, bypassing its schedule, and print the run record",
-              "args": [
-                {
-                  "global": false,
-                  "help": "Agent name or id",
-                  "id": "agent",
-                  "positional": true,
-                  "required": true
-                },
-                {
-                  "global": false,
-                  "help": "Trigger name on the in-force bundle",
-                  "id": "name",
-                  "positional": true,
-                  "required": true
-                },
-                {
-                  "default_values": [
-                    "120"
-                  ],
-                  "global": false,
-                  "help": "How long to wait for the turn to settle, in seconds",
-                  "id": "wait_secs",
-                  "long": "wait-secs",
-                  "positional": false,
-                  "required": false
-                },
-                {
-                  "global": false,
-                  "help": "Print what would be requested and exit without making a request",
-                  "id": "dry_run",
-                  "long": "dry-run",
-                  "positional": false,
-                  "possible_values": [
-                    "true",
-                    "false"
-                  ],
-                  "required": false
-                }
-              ],
-              "hidden": false,
-              "name": "fire"
-            },
-            {
-              "about": "Read one durable hook run, including a run that is still in flight",
-              "args": [
-                {
-                  "global": false,
-                  "help": "Agent name or id",
-                  "id": "agent",
-                  "positional": true,
-                  "required": true
-                },
-                {
-                  "global": false,
-                  "help": "Trigger name on the in-force bundle",
-                  "id": "name",
-                  "positional": true,
-                  "required": true
-                },
-                {
-                  "global": false,
-                  "help": "Hook run id",
-                  "id": "id",
-                  "positional": true,
-                  "required": true
-                },
-                {
-                  "global": false,
-                  "help": "Print what would be requested and exit without making a request",
-                  "id": "dry_run",
-                  "long": "dry-run",
-                  "positional": false,
-                  "possible_values": [
-                    "true",
-                    "false"
-                  ],
-                  "required": false
-                }
-              ],
-              "hidden": false,
-              "name": "record"
-            },
-            {
-              "about": "Read or rotate the targetless wake key for one named webhook",
-              "args": [
-                {
-                  "global": false,
-                  "help": "Agent name or id",
-                  "id": "agent",
-                  "positional": true,
-                  "required": false
-                },
-                {
-                  "global": false,
-                  "help": "Trigger name on the in-force bundle",
-                  "id": "name",
-                  "positional": true,
-                  "required": false
-                },
-                {
-                  "global": true,
-                  "help": "Print the route and the word redacted, and exit without making a request",
-                  "id": "dry_run",
-                  "long": "dry-run",
-                  "positional": false,
-                  "possible_values": [
-                    "true",
-                    "false"
-                  ],
-                  "required": false
-                }
-              ],
-              "hidden": false,
-              "name": "wake-key",
-              "subcommands": [
-                {
-                  "about": "Rotate the wake key. The new secret is not printed",
-                  "args": [
-                    {
-                      "global": false,
-                      "help": "Agent name or id",
-                      "id": "agent",
-                      "positional": true,
-                      "required": true
-                    },
-                    {
-                      "global": false,
-                      "help": "Trigger name on the in-force bundle",
-                      "id": "name",
-                      "positional": true,
-                      "required": true
-                    }
-                  ],
-                  "hidden": false,
-                  "name": "rotate"
+                  "positional": false
                 }
               ]
             }
           ]
         },
         {
-          "about": "List an agent's immutable versions (`GET /agents/{id}/versions`)",
-          "args": [
-            {
-              "global": false,
-              "help": "Agent name or id",
-              "id": "agent",
-              "positional": true,
-              "required": true
-            },
-            {
-              "env": "CURIE_API_URL",
-              "global": false,
-              "help": "Platform API base URL. Omit to self-plumb a loopback tunnel to the release API",
-              "id": "api_url",
-              "long": "api-url",
-              "positional": false,
-              "required": false
-            },
-            {
-              "env": "CURIE_API_KEY",
-              "global": false,
-              "help": "Platform API key. Omit to read the release's `api.apiKey` from its Secret",
-              "id": "api_key",
-              "long": "api-key",
-              "positional": false,
-              "required": false
-            },
-            {
-              "default_values": [
-                "curie"
-              ],
-              "env": "CURIE_NAMESPACE",
-              "global": false,
-              "help": "Kubernetes namespace of the release. Default: curie",
-              "id": "namespace",
-              "long": "namespace",
-              "positional": false,
-              "required": false
-            },
-            {
-              "default_values": [
-                "curie"
-              ],
-              "global": false,
-              "help": "Helm release name. Default: curie",
-              "id": "release",
-              "long": "release",
-              "positional": false,
-              "required": false
-            },
-            {
-              "global": false,
-              "id": "dry_run",
-              "long": "dry-run",
-              "positional": false,
-              "possible_values": [
-                "true",
-                "false"
-              ],
-              "required": false
-            }
-          ],
-          "hidden": false,
-          "name": "versions"
-        },
-        {
-          "about": "Manage an agent's webhook partitions and source bindings. Not cron triggers: see `schedules` and `hook fire`",
-          "hidden": false,
-          "name": "hooks",
+          "name": "coding-instructions",
           "subcommands": [
             {
-              "about": "Show an agent's hook partition and source binding maps",
+              "name": "get",
               "args": [
                 {
-                  "global": false,
-                  "help": "Agent name or id",
-                  "id": "agent",
-                  "positional": true,
-                  "required": true
+                  "id": "session_file",
+                  "long": "session-file",
+                  "positional": false
                 },
                 {
-                  "env": "CURIE_API_URL",
-                  "global": false,
-                  "help": "Platform API base URL. Omit to self-plumb a loopback tunnel to the release API",
                   "id": "api_url",
                   "long": "api-url",
-                  "positional": false,
-                  "required": false
+                  "positional": false
                 },
                 {
-                  "env": "CURIE_API_KEY",
-                  "global": false,
-                  "help": "Platform API key. Omit to read the release's `api.apiKey` from its Secret",
-                  "id": "api_key",
-                  "long": "api-key",
-                  "positional": false,
-                  "required": false
-                },
-                {
-                  "default_values": [
-                    "curie"
-                  ],
-                  "env": "CURIE_NAMESPACE",
-                  "global": false,
-                  "help": "Kubernetes namespace of the release. Default: curie",
                   "id": "namespace",
                   "long": "namespace",
-                  "positional": false,
-                  "required": false
+                  "positional": false
                 },
                 {
-                  "default_values": [
-                    "curie"
-                  ],
-                  "global": false,
-                  "help": "Helm release name. Default: curie",
                   "id": "release",
                   "long": "release",
-                  "positional": false,
-                  "required": false
+                  "positional": false
                 },
                 {
-                  "global": false,
                   "id": "dry_run",
                   "long": "dry-run",
-                  "positional": false,
-                  "possible_values": [
-                    "true",
-                    "false"
-                  ],
-                  "required": false
+                  "positional": false
                 }
-              ],
-              "hidden": false,
-              "name": "show"
+              ]
             },
             {
-              "about": "Replace one or both hook maps from a JSON file. An empty map clears it",
+              "name": "set",
               "args": [
                 {
-                  "global": false,
-                  "help": "Agent name or id",
-                  "id": "agent",
-                  "positional": true,
-                  "required": true
+                  "id": "session_file",
+                  "long": "session-file",
+                  "positional": false
                 },
                 {
-                  "env": "CURIE_API_URL",
-                  "global": false,
-                  "help": "Platform API base URL. Omit to self-plumb a loopback tunnel to the release API",
                   "id": "api_url",
                   "long": "api-url",
-                  "positional": false,
-                  "required": false
+                  "positional": false
                 },
                 {
-                  "env": "CURIE_API_KEY",
-                  "global": false,
-                  "help": "Platform API key. Omit to read the release's `api.apiKey` from its Secret",
-                  "id": "api_key",
-                  "long": "api-key",
-                  "positional": false,
-                  "required": false
-                },
-                {
-                  "default_values": [
-                    "curie"
-                  ],
-                  "env": "CURIE_NAMESPACE",
-                  "global": false,
-                  "help": "Kubernetes namespace of the release. Default: curie",
                   "id": "namespace",
                   "long": "namespace",
-                  "positional": false,
-                  "required": false
+                  "positional": false
                 },
                 {
-                  "default_values": [
-                    "curie"
-                  ],
-                  "global": false,
-                  "help": "Helm release name. Default: curie",
                   "id": "release",
                   "long": "release",
-                  "positional": false,
-                  "required": false
+                  "positional": false
                 },
                 {
-                  "global": false,
                   "id": "dry_run",
                   "long": "dry-run",
-                  "positional": false,
-                  "possible_values": [
-                    "true",
-                    "false"
-                  ],
-                  "required": false
+                  "positional": false
                 },
                 {
-                  "global": false,
                   "id": "file",
                   "long": "file",
-                  "positional": false,
-                  "required": true
+                  "positional": false
+                },
+                {
+                  "id": "expected_revision",
+                  "long": "expected-revision",
+                  "positional": false
                 }
-              ],
-              "hidden": false,
-              "name": "configure"
+              ]
             },
             {
-              "about": "Read the derived hook signing secret for an agent",
+              "name": "clear",
               "args": [
                 {
-                  "global": false,
-                  "help": "Agent name or id",
-                  "id": "agent",
-                  "positional": true,
-                  "required": true
+                  "id": "session_file",
+                  "long": "session-file",
+                  "positional": false
                 },
                 {
-                  "env": "CURIE_API_URL",
-                  "global": false,
-                  "help": "Platform API base URL. Omit to self-plumb a loopback tunnel to the release API",
                   "id": "api_url",
                   "long": "api-url",
-                  "positional": false,
-                  "required": false
+                  "positional": false
                 },
                 {
-                  "env": "CURIE_API_KEY",
-                  "global": false,
-                  "help": "Platform API key. Omit to read the release's `api.apiKey` from its Secret",
-                  "id": "api_key",
-                  "long": "api-key",
-                  "positional": false,
-                  "required": false
-                },
-                {
-                  "default_values": [
-                    "curie"
-                  ],
-                  "env": "CURIE_NAMESPACE",
-                  "global": false,
-                  "help": "Kubernetes namespace of the release. Default: curie",
                   "id": "namespace",
                   "long": "namespace",
-                  "positional": false,
-                  "required": false
+                  "positional": false
                 },
                 {
-                  "default_values": [
-                    "curie"
-                  ],
-                  "global": false,
-                  "help": "Helm release name. Default: curie",
                   "id": "release",
                   "long": "release",
-                  "positional": false,
-                  "required": false
+                  "positional": false
                 },
                 {
-                  "global": false,
                   "id": "dry_run",
                   "long": "dry-run",
-                  "positional": false,
-                  "possible_values": [
-                    "true",
-                    "false"
-                  ],
-                  "required": false
+                  "positional": false
+                },
+                {
+                  "id": "expected_revision",
+                  "long": "expected-revision",
+                  "positional": false
                 }
-              ],
-              "hidden": false,
-              "name": "secret"
+              ]
             }
           ]
         },
         {
-          "about": "List an agent's individual facts and memory log. `--channel KIND=ADDRESS` selects one bound channel; `--delete FACT_ID` removes one fact. `--add <content>` seeds an operator-authored record; a fresh session is required before it is injected at boot. `--guidance` shows the guidance the agent gets beside its memory tools, `--guidance-from <file>` replaces it and `--reset-guidance` restores the platform default",
+          "name": "lint-values",
           "args": [
             {
-              "global": false,
-              "help": "Agent name or id",
-              "id": "agent",
-              "positional": true,
-              "required": true
+              "id": "files",
+              "long": "values",
+              "positional": false
             },
             {
-              "env": "CURIE_API_URL",
-              "global": false,
-              "help": "Platform API base URL. Omit to self-plumb a loopback tunnel to the release API",
-              "id": "api_url",
-              "long": "api-url",
-              "positional": false,
-              "required": false
-            },
-            {
-              "env": "CURIE_API_KEY",
-              "global": false,
-              "help": "Platform API key. Omit to read the release's `api.apiKey` from its Secret",
-              "id": "api_key",
-              "long": "api-key",
-              "positional": false,
-              "required": false
-            },
-            {
-              "default_values": [
-                "curie"
-              ],
-              "env": "CURIE_NAMESPACE",
-              "global": false,
-              "help": "Kubernetes namespace of the release. Default: curie",
               "id": "namespace",
               "long": "namespace",
-              "positional": false,
-              "required": false
+              "positional": false
             },
             {
-              "default_values": [
-                "curie"
-              ],
-              "global": false,
-              "help": "Helm release name. Default: curie",
               "id": "release",
               "long": "release",
-              "positional": false,
-              "required": false
-            },
-            {
-              "global": false,
-              "id": "dry_run",
-              "long": "dry-run",
-              "positional": false,
-              "possible_values": [
-                "true",
-                "false"
-              ],
-              "required": false
-            },
-            {
-              "global": false,
-              "help": "Append this content as an operator-authored memory record",
-              "id": "add",
-              "long": "add",
-              "positional": false,
-              "required": false
-            },
-            {
-              "global": false,
-              "help": "Delete this fact from agent memory, or the selected channel",
-              "id": "delete",
-              "long": "delete",
-              "positional": false,
-              "required": false
-            },
-            {
-              "global": false,
-              "help": "Select the facts of this exact bound channel pair",
-              "id": "channel",
-              "long": "channel",
-              "positional": false,
-              "required": false
-            },
-            {
-              "global": false,
-              "help": "Show the guidance the agent gets beside its memory tools, and whether it is the platform default or operator-set (`GET /agents/{id}/memory/guidance`)",
-              "id": "guidance",
-              "long": "guidance",
-              "positional": false,
-              "possible_values": [
-                "true",
-                "false"
-              ],
-              "required": false
-            },
-            {
-              "global": false,
-              "help": "Replace the agent's memory guidance with this file's text (`PUT /agents/{id}/memory/guidance`). An empty file is refused",
-              "id": "guidance_from",
-              "long": "guidance-from",
-              "positional": false,
-              "required": false
-            },
-            {
-              "global": false,
-              "help": "Remove operator guidance so the platform default applies again (`DELETE /agents/{id}/memory/guidance`)",
-              "id": "reset_guidance",
-              "long": "reset-guidance",
-              "positional": false,
-              "possible_values": [
-                "true",
-                "false"
-              ],
-              "required": false
-            },
-            {
-              "global": false,
-              "help": "List learned rules (`GET /agents/{id}/memory/rules`)",
-              "id": "rules",
-              "long": "rules",
-              "positional": false,
-              "possible_values": [
-                "true",
-                "false"
-              ],
-              "required": false
-            },
-            {
-              "global": false,
-              "help": "With --rules, show only rules in this state: proposed, accepted, rejected or removed",
-              "id": "rule_state",
-              "long": "rule-state",
-              "positional": false,
-              "required": false
-            },
-            {
-              "global": false,
-              "help": "With --rules, show only rules of this exact scope key",
-              "id": "scope_key",
-              "long": "scope-key",
-              "positional": false,
-              "required": false
-            },
-            {
-              "global": false,
-              "help": "With --rules, show only the agent scope rules (not a channel's or a repository's). `--channel KIND=ADDRESS` with --rules selects one bound channel instead",
-              "id": "agent_scope",
-              "long": "agent-scope",
-              "positional": false,
-              "possible_values": [
-                "true",
-                "false"
-              ],
-              "required": false
-            },
-            {
-              "global": false,
-              "help": "Accept this proposed rule. With --channel KIND=ADDRESS or --agent-scope the rule must be in that scope or nothing is sent. Needs --expected-version and --session-file",
-              "id": "accept",
-              "long": "accept",
-              "positional": false,
-              "required": false
-            },
-            {
-              "global": false,
-              "help": "Reject this proposed rule. Needs --expected-version and --session-file",
-              "id": "reject",
-              "long": "reject",
-              "positional": false,
-              "required": false
-            },
-            {
-              "global": false,
-              "help": "Remove this accepted rule. Needs --expected-version and --session-file",
-              "id": "remove",
-              "long": "remove",
-              "positional": false,
-              "required": false
-            },
-            {
-              "global": false,
-              "help": "Version of the rule to change, as `--rules` reports it",
-              "id": "expected_version",
-              "long": "expected-version",
-              "positional": false,
-              "required": false
-            },
-            {
-              "global": false,
-              "help": "Private file (mode 0600 or stricter) holding only the value of your Console session cookie, __Host-curie_console_session. Used by --accept, --reject and --remove, which never send the platform key. With --rules it lists with the session instead of the platform key",
-              "id": "session_file",
-              "long": "session-file",
-              "positional": false,
-              "required": false
+              "positional": false
             }
-          ],
-          "hidden": false,
-          "name": "memory"
+          ]
         },
         {
-          "about": "The action ledger and its undo: list and read an agent's recorded actions, ask for an undo, and read an execution's receipt",
-          "hidden": false,
+          "name": "up",
+          "args": [
+            {
+              "id": "values_files",
+              "long": "values-file",
+              "positional": false
+            },
+            {
+              "id": "namespace",
+              "long": "namespace",
+              "positional": false
+            },
+            {
+              "id": "release",
+              "long": "release",
+              "positional": false
+            },
+            {
+              "id": "chart",
+              "long": "chart",
+              "positional": false
+            },
+            {
+              "id": "no_expose",
+              "long": "no-expose",
+              "positional": false
+            },
+            {
+              "id": "adopt",
+              "long": "adopt",
+              "positional": false
+            },
+            {
+              "id": "fake_model",
+              "long": "fake-model",
+              "positional": false
+            },
+            {
+              "id": "model",
+              "long": "model",
+              "positional": false
+            },
+            {
+              "id": "local_model",
+              "long": "local-model",
+              "positional": false
+            },
+            {
+              "id": "allow_egress_host",
+              "long": "allow-egress-host",
+              "positional": false
+            },
+            {
+              "id": "allow_web_egress",
+              "long": "allow-web-egress",
+              "positional": false
+            },
+            {
+              "id": "github_token",
+              "long": "github-token",
+              "positional": false
+            },
+            {
+              "id": "clear_github_token",
+              "long": "clear-github-token",
+              "positional": false
+            },
+            {
+              "id": "set",
+              "long": "set",
+              "positional": false
+            },
+            {
+              "id": "dev",
+              "long": "dev",
+              "positional": false
+            },
+            {
+              "id": "dry_run",
+              "long": "dry-run",
+              "positional": false
+            },
+            {
+              "id": "forward_only",
+              "long": "forward-only",
+              "positional": false
+            },
+            {
+              "id": "e2e_connector_identity",
+              "long": "e2e-connector-identity",
+              "positional": false
+            }
+          ]
+        },
+        {
+          "name": "down",
+          "args": [
+            {
+              "id": "namespace",
+              "long": "namespace",
+              "positional": false
+            },
+            {
+              "id": "release",
+              "long": "release",
+              "positional": false
+            },
+            {
+              "id": "yes",
+              "long": "yes",
+              "positional": false
+            },
+            {
+              "id": "dry_run",
+              "long": "dry-run",
+              "positional": false
+            }
+          ]
+        },
+        {
+          "name": "rollback",
+          "args": [
+            {
+              "id": "revision",
+              "long": "revision",
+              "positional": false
+            },
+            {
+              "id": "allow_failed_revision",
+              "long": "allow-failed-revision",
+              "positional": false
+            },
+            {
+              "id": "live_schema_revision",
+              "long": "live-schema-revision",
+              "positional": false
+            },
+            {
+              "id": "namespace",
+              "long": "namespace",
+              "positional": false
+            },
+            {
+              "id": "release",
+              "long": "release",
+              "positional": false
+            },
+            {
+              "id": "yes",
+              "long": "yes",
+              "positional": false
+            },
+            {
+              "id": "dry_run",
+              "long": "dry-run",
+              "positional": false
+            }
+          ]
+        },
+        {
+          "name": "upgrade",
+          "args": [
+            {
+              "id": "values_files",
+              "long": "values-file",
+              "positional": false
+            },
+            {
+              "id": "to",
+              "long": "to",
+              "positional": false
+            },
+            {
+              "id": "namespace",
+              "long": "namespace",
+              "positional": false
+            },
+            {
+              "id": "release",
+              "long": "release",
+              "positional": false
+            },
+            {
+              "id": "chart",
+              "long": "chart",
+              "positional": false
+            },
+            {
+              "id": "yes",
+              "long": "yes",
+              "positional": false
+            },
+            {
+              "id": "dry_run",
+              "long": "dry-run",
+              "positional": false
+            },
+            {
+              "id": "forward_only",
+              "long": "forward-only",
+              "positional": false
+            },
+            {
+              "id": "allow_stock_layer_clear",
+              "long": "allow-stock-layer-clear",
+              "positional": false
+            },
+            {
+              "id": "take_over",
+              "long": "take-over",
+              "positional": false
+            }
+          ]
+        },
+        {
+          "name": "migrate-store",
+          "args": [
+            {
+              "id": "phase",
+              "long": "phase",
+              "positional": false
+            },
+            {
+              "id": "namespace",
+              "long": "namespace",
+              "positional": false
+            },
+            {
+              "id": "release",
+              "long": "release",
+              "positional": false
+            },
+            {
+              "id": "chart",
+              "long": "chart",
+              "positional": false
+            },
+            {
+              "id": "bucket",
+              "long": "bucket",
+              "positional": false
+            },
+            {
+              "id": "keep_staging",
+              "long": "keep-staging",
+              "positional": false
+            },
+            {
+              "id": "dry_run",
+              "long": "dry-run",
+              "positional": false
+            }
+          ]
+        },
+        {
+          "name": "status",
+          "args": [
+            {
+              "id": "namespace",
+              "long": "namespace",
+              "positional": false
+            },
+            {
+              "id": "release",
+              "long": "release",
+              "positional": false
+            },
+            {
+              "id": "dry_run",
+              "long": "dry-run",
+              "positional": false
+            }
+          ]
+        },
+        {
+          "name": "access",
+          "args": [
+            {
+              "id": "namespace",
+              "long": "namespace",
+              "positional": false
+            },
+            {
+              "id": "release",
+              "long": "release",
+              "positional": false
+            },
+            {
+              "id": "ui_port",
+              "long": "ui-port",
+              "positional": false
+            },
+            {
+              "id": "langfuse_port",
+              "long": "langfuse-port",
+              "positional": false
+            },
+            {
+              "id": "dry_run",
+              "long": "dry-run",
+              "positional": false
+            }
+          ]
+        },
+        {
+          "name": "observability",
+          "args": [
+            {
+              "id": "namespace",
+              "long": "namespace",
+              "positional": false
+            },
+            {
+              "id": "release",
+              "long": "release",
+              "positional": false
+            },
+            {
+              "id": "dry_run",
+              "long": "dry-run",
+              "positional": false
+            },
+            {
+              "id": "open",
+              "long": "open",
+              "positional": false
+            }
+          ],
+          "subcommands": [
+            {
+              "name": "runs",
+              "args": [
+                {
+                  "id": "limit",
+                  "long": "limit",
+                  "positional": false
+                },
+                {
+                  "id": "agent_id",
+                  "long": "agent-id",
+                  "positional": false
+                },
+                {
+                  "id": "api_url",
+                  "long": "api-url",
+                  "positional": false
+                },
+                {
+                  "id": "api_key",
+                  "long": "api-key",
+                  "positional": false
+                }
+              ]
+            },
+            {
+              "name": "run",
+              "args": [
+                {
+                  "id": "trace_id",
+                  "positional": true
+                },
+                {
+                  "id": "api_url",
+                  "long": "api-url",
+                  "positional": false
+                },
+                {
+                  "id": "api_key",
+                  "long": "api-key",
+                  "positional": false
+                }
+              ]
+            },
+            {
+              "name": "metrics",
+              "args": [
+                {
+                  "id": "metric",
+                  "long": "metric",
+                  "positional": false
+                },
+                {
+                  "id": "granularity",
+                  "long": "granularity",
+                  "positional": false
+                },
+                {
+                  "id": "start",
+                  "long": "start",
+                  "positional": false
+                },
+                {
+                  "id": "end",
+                  "long": "end",
+                  "positional": false
+                },
+                {
+                  "id": "environment",
+                  "long": "environment",
+                  "positional": false
+                },
+                {
+                  "id": "agent",
+                  "long": "agent",
+                  "positional": false
+                },
+                {
+                  "id": "api_url",
+                  "long": "api-url",
+                  "positional": false
+                },
+                {
+                  "id": "api_key",
+                  "long": "api-key",
+                  "positional": false
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "name": "comms",
+          "args": [
+            {
+              "id": "slack",
+              "long": "slack",
+              "positional": false
+            },
+            {
+              "id": "disconnect",
+              "long": "disconnect",
+              "positional": false
+            },
+            {
+              "id": "app_token",
+              "long": "app-token",
+              "positional": false
+            },
+            {
+              "id": "bot_token",
+              "long": "bot-token",
+              "positional": false
+            },
+            {
+              "id": "namespace",
+              "long": "namespace",
+              "positional": false
+            },
+            {
+              "id": "release",
+              "long": "release",
+              "positional": false
+            },
+            {
+              "id": "chart",
+              "long": "chart",
+              "positional": false
+            },
+            {
+              "id": "dry_run",
+              "long": "dry-run",
+              "positional": false
+            }
+          ]
+        },
+        {
+          "name": "github-app",
+          "args": [
+            {
+              "id": "app_id",
+              "long": "app-id",
+              "positional": false
+            },
+            {
+              "id": "private_key",
+              "long": "private-key",
+              "positional": false
+            },
+            {
+              "id": "existing_secret",
+              "long": "existing-secret",
+              "positional": false
+            },
+            {
+              "id": "existing_secret_key",
+              "long": "existing-secret-key",
+              "positional": false
+            },
+            {
+              "id": "clone_base",
+              "long": "clone-base",
+              "positional": false
+            },
+            {
+              "id": "disconnect",
+              "long": "disconnect",
+              "positional": false
+            },
+            {
+              "id": "namespace",
+              "long": "namespace",
+              "positional": false
+            },
+            {
+              "id": "release",
+              "long": "release",
+              "positional": false
+            },
+            {
+              "id": "chart",
+              "long": "chart",
+              "positional": false
+            },
+            {
+              "id": "dry_run",
+              "long": "dry-run",
+              "positional": false
+            }
+          ]
+        },
+        {
+          "name": "factory",
+          "args": [
+            {
+              "id": "intake",
+              "long": "intake",
+              "positional": false
+            },
+            {
+              "id": "model_auth_mode",
+              "long": "model-auth-mode",
+              "positional": false
+            },
+            {
+              "id": "repos",
+              "long": "repo",
+              "positional": false
+            },
+            {
+              "id": "all_installed_repos",
+              "long": "all-installed-repos",
+              "positional": false
+            },
+            {
+              "id": "label",
+              "long": "label",
+              "positional": false
+            },
+            {
+              "id": "mention",
+              "long": "mention",
+              "positional": false
+            },
+            {
+              "id": "card_base_url",
+              "long": "card-base-url",
+              "positional": false
+            },
+            {
+              "id": "webhook_secret_file",
+              "long": "webhook-secret-file",
+              "positional": false
+            },
+            {
+              "id": "forge_egress",
+              "long": "forge-egress",
+              "positional": false
+            },
+            {
+              "id": "disable",
+              "long": "disable",
+              "positional": false
+            },
+            {
+              "id": "app_id",
+              "long": "app-id",
+              "positional": false
+            },
+            {
+              "id": "private_key_file",
+              "long": "private-key-file",
+              "positional": false
+            },
+            {
+              "id": "org",
+              "long": "org",
+              "positional": false
+            },
+            {
+              "id": "timeout",
+              "long": "timeout",
+              "positional": false
+            },
+            {
+              "id": "runner_image",
+              "long": "runner-image",
+              "positional": false
+            },
+            {
+              "id": "repo_runners",
+              "long": "repo-runner",
+              "positional": false
+            },
+            {
+              "id": "registry",
+              "long": "registry",
+              "positional": false
+            },
+            {
+              "id": "repo_docker",
+              "long": "repo-docker",
+              "positional": false
+            },
+            {
+              "id": "namespace",
+              "long": "namespace",
+              "positional": false
+            },
+            {
+              "id": "release",
+              "long": "release",
+              "positional": false
+            },
+            {
+              "id": "chart",
+              "long": "chart",
+              "positional": false
+            },
+            {
+              "id": "dry_run",
+              "long": "dry-run",
+              "positional": false
+            }
+          ]
+        },
+        {
+          "name": "message",
+          "args": [
+            {
+              "id": "text",
+              "positional": true
+            },
+            {
+              "id": "channel",
+              "long": "channel",
+              "positional": false
+            },
+            {
+              "id": "agent",
+              "long": "agent",
+              "positional": false
+            },
+            {
+              "id": "thread",
+              "long": "thread",
+              "positional": false
+            },
+            {
+              "id": "continue",
+              "long": "continue",
+              "positional": false
+            },
+            {
+              "id": "namespace",
+              "long": "namespace",
+              "positional": false
+            },
+            {
+              "id": "release",
+              "long": "release",
+              "positional": false
+            },
+            {
+              "id": "chart",
+              "long": "chart",
+              "positional": false
+            },
+            {
+              "id": "listen_host",
+              "long": "listen-host",
+              "positional": false
+            },
+            {
+              "id": "listen_port",
+              "long": "listen-port",
+              "positional": false
+            },
+            {
+              "id": "valkey_local_port",
+              "long": "valkey-local-port",
+              "positional": false
+            },
+            {
+              "id": "valkey_password",
+              "long": "valkey-password",
+              "positional": false
+            },
+            {
+              "id": "api_local_port",
+              "long": "api-local-port",
+              "positional": false
+            },
+            {
+              "id": "api_key",
+              "long": "api-key",
+              "positional": false
+            },
+            {
+              "id": "user",
+              "long": "user",
+              "positional": false
+            },
+            {
+              "id": "stream",
+              "long": "stream",
+              "positional": false
+            },
+            {
+              "id": "timeout_secs",
+              "long": "timeout-secs",
+              "positional": false
+            },
+            {
+              "id": "dry_run",
+              "long": "dry-run",
+              "positional": false
+            }
+          ]
+        },
+        {
+          "name": "eval",
+          "args": [
+            {
+              "id": "cases",
+              "long": "cases",
+              "positional": false
+            },
+            {
+              "id": "case_id",
+              "long": "case-id",
+              "positional": false
+            },
+            {
+              "id": "channel",
+              "long": "channel",
+              "positional": false
+            },
+            {
+              "id": "agent",
+              "long": "agent",
+              "positional": false
+            },
+            {
+              "id": "namespace",
+              "long": "namespace",
+              "positional": false
+            },
+            {
+              "id": "release",
+              "long": "release",
+              "positional": false
+            },
+            {
+              "id": "listen_host",
+              "long": "listen-host",
+              "positional": false
+            },
+            {
+              "id": "listen_port",
+              "long": "listen-port",
+              "positional": false
+            },
+            {
+              "id": "valkey_local_port",
+              "long": "valkey-local-port",
+              "positional": false
+            },
+            {
+              "id": "valkey_password",
+              "long": "valkey-password",
+              "positional": false
+            },
+            {
+              "id": "api_local_port",
+              "long": "api-local-port",
+              "positional": false
+            },
+            {
+              "id": "api_key",
+              "long": "api-key",
+              "positional": false
+            },
+            {
+              "id": "user",
+              "long": "user",
+              "positional": false
+            },
+            {
+              "id": "stream",
+              "long": "stream",
+              "positional": false
+            },
+            {
+              "id": "timeout_secs",
+              "long": "timeout-secs",
+              "positional": false
+            },
+            {
+              "id": "model",
+              "long": "model",
+              "positional": false
+            },
+            {
+              "id": "concurrency",
+              "long": "concurrency",
+              "positional": false
+            },
+            {
+              "id": "samples",
+              "long": "samples",
+              "positional": false
+            },
+            {
+              "id": "aggregation",
+              "long": "aggregation",
+              "positional": false
+            },
+            {
+              "id": "pass_at_k",
+              "long": "pass-at-k",
+              "positional": false
+            },
+            {
+              "id": "dry_run",
+              "long": "dry-run",
+              "positional": false
+            }
+          ]
+        },
+        {
+          "name": "deploy",
+          "args": [
+            {
+              "id": "target",
+              "long": "target",
+              "positional": false
+            },
+            {
+              "id": "all_targets",
+              "long": "all-targets",
+              "positional": false
+            },
+            {
+              "id": "agent",
+              "long": "agent",
+              "positional": false
+            },
+            {
+              "id": "plugin_dir",
+              "long": "plugin-dir",
+              "positional": false
+            },
+            {
+              "id": "api_url",
+              "long": "api-url",
+              "positional": false
+            },
+            {
+              "id": "namespace",
+              "long": "namespace",
+              "positional": false
+            },
+            {
+              "id": "release",
+              "long": "release",
+              "positional": false
+            },
+            {
+              "id": "chart",
+              "long": "chart",
+              "positional": false
+            },
+            {
+              "id": "api_key",
+              "long": "api-key",
+              "positional": false
+            },
+            {
+              "id": "slack_channel",
+              "long": "slack-channel",
+              "positional": false
+            },
+            {
+              "id": "identity",
+              "long": "identity",
+              "positional": false
+            },
+            {
+              "id": "repo",
+              "long": "repo",
+              "positional": false
+            },
+            {
+              "id": "workspace",
+              "long": "workspace",
+              "positional": false
+            },
+            {
+              "id": "no_workspace",
+              "long": "no-workspace",
+              "positional": false
+            },
+            {
+              "id": "env",
+              "long": "env",
+              "positional": false
+            },
+            {
+              "id": "label",
+              "long": "label",
+              "positional": false
+            },
+            {
+              "id": "secret",
+              "long": "secret",
+              "positional": false
+            },
+            {
+              "id": "api_local_port",
+              "long": "api-local-port",
+              "positional": false
+            }
+          ]
+        },
+        {
+          "name": "kill",
+          "args": [
+            {
+              "id": "agent",
+              "positional": true
+            },
+            {
+              "id": "api_url",
+              "long": "api-url",
+              "positional": false
+            },
+            {
+              "id": "api_key",
+              "long": "api-key",
+              "positional": false
+            },
+            {
+              "id": "namespace",
+              "long": "namespace",
+              "positional": false
+            },
+            {
+              "id": "release",
+              "long": "release",
+              "positional": false
+            },
+            {
+              "id": "yes",
+              "long": "yes",
+              "positional": false
+            },
+            {
+              "id": "dry_run",
+              "long": "dry-run",
+              "positional": false
+            }
+          ]
+        },
+        {
+          "name": "resume",
+          "args": [
+            {
+              "id": "agent",
+              "positional": true
+            },
+            {
+              "id": "api_url",
+              "long": "api-url",
+              "positional": false
+            },
+            {
+              "id": "api_key",
+              "long": "api-key",
+              "positional": false
+            },
+            {
+              "id": "namespace",
+              "long": "namespace",
+              "positional": false
+            },
+            {
+              "id": "release",
+              "long": "release",
+              "positional": false
+            },
+            {
+              "id": "dry_run",
+              "long": "dry-run",
+              "positional": false
+            }
+          ]
+        },
+        {
+          "name": "overrides",
+          "args": [
+            {
+              "id": "agent",
+              "positional": true
+            },
+            {
+              "id": "model",
+              "long": "model",
+              "positional": false
+            },
+            {
+              "id": "clear_model",
+              "long": "clear-model",
+              "positional": false
+            },
+            {
+              "id": "reviewer_model",
+              "long": "reviewer-model",
+              "positional": false
+            },
+            {
+              "id": "clear_reviewer_model",
+              "long": "clear-reviewer-model",
+              "positional": false
+            },
+            {
+              "id": "thinking",
+              "long": "thinking",
+              "positional": false
+            },
+            {
+              "id": "clear_thinking",
+              "long": "clear-thinking",
+              "positional": false
+            },
+            {
+              "id": "execution_deadline",
+              "long": "execution-deadline",
+              "positional": false
+            },
+            {
+              "id": "clear_execution_deadline",
+              "long": "clear-execution-deadline",
+              "positional": false
+            },
+            {
+              "id": "runner_resources",
+              "long": "runner-resources",
+              "positional": false
+            },
+            {
+              "id": "clear_runner_resources",
+              "long": "clear-runner-resources",
+              "positional": false
+            },
+            {
+              "id": "memory_writes",
+              "long": "memory-writes",
+              "positional": false
+            },
+            {
+              "id": "memory_rule_proposals",
+              "long": "memory-rule-proposals",
+              "positional": false
+            },
+            {
+              "id": "api_url",
+              "long": "api-url",
+              "positional": false
+            },
+            {
+              "id": "api_key",
+              "long": "api-key",
+              "positional": false
+            },
+            {
+              "id": "namespace",
+              "long": "namespace",
+              "positional": false
+            },
+            {
+              "id": "release",
+              "long": "release",
+              "positional": false
+            },
+            {
+              "id": "dry_run",
+              "long": "dry-run",
+              "positional": false
+            }
+          ]
+        },
+        {
+          "name": "publication-policy",
+          "args": [
+            {
+              "id": "agent",
+              "positional": true
+            },
+            {
+              "id": "policy",
+              "long": "policy",
+              "positional": false
+            },
+            {
+              "id": "draft",
+              "long": "draft",
+              "positional": false
+            },
+            {
+              "id": "no_draft",
+              "long": "no-draft",
+              "positional": false
+            },
+            {
+              "id": "branch_prefix",
+              "long": "branch-prefix",
+              "positional": false
+            },
+            {
+              "id": "clear_branch_prefix",
+              "long": "clear-branch-prefix",
+              "positional": false
+            },
+            {
+              "id": "api_url",
+              "long": "api-url",
+              "positional": false
+            },
+            {
+              "id": "api_key",
+              "long": "api-key",
+              "positional": false
+            },
+            {
+              "id": "namespace",
+              "long": "namespace",
+              "positional": false
+            },
+            {
+              "id": "release",
+              "long": "release",
+              "positional": false
+            },
+            {
+              "id": "dry_run",
+              "long": "dry-run",
+              "positional": false
+            }
+          ]
+        },
+        {
+          "name": "factory-progress",
+          "args": [
+            {
+              "id": "agent",
+              "positional": true
+            },
+            {
+              "id": "slack_channel",
+              "long": "slack-channel",
+              "positional": false
+            },
+            {
+              "id": "no_slack_channel",
+              "long": "no-slack-channel",
+              "positional": false
+            },
+            {
+              "id": "public_slack_channel",
+              "long": "public-slack-channel",
+              "positional": false
+            },
+            {
+              "id": "no_public_slack_channel",
+              "long": "no-public-slack-channel",
+              "positional": false
+            },
+            {
+              "id": "api_url",
+              "long": "api-url",
+              "positional": false
+            },
+            {
+              "id": "api_key",
+              "long": "api-key",
+              "positional": false
+            },
+            {
+              "id": "namespace",
+              "long": "namespace",
+              "positional": false
+            },
+            {
+              "id": "release",
+              "long": "release",
+              "positional": false
+            },
+            {
+              "id": "dry_run",
+              "long": "dry-run",
+              "positional": false
+            }
+          ]
+        },
+        {
+          "name": "factory-autonomy",
+          "args": [
+            {
+              "id": "agent",
+              "long": "agent",
+              "positional": false
+            },
+            {
+              "id": "default_level",
+              "long": "default",
+              "positional": false
+            },
+            {
+              "id": "override_level",
+              "long": "override",
+              "positional": false
+            },
+            {
+              "id": "enroll",
+              "long": "enroll",
+              "positional": false
+            },
+            {
+              "id": "workflow_id",
+              "long": "workflow-id",
+              "positional": false
+            },
+            {
+              "id": "repository_kind",
+              "long": "repository-kind",
+              "positional": false
+            },
+            {
+              "id": "repository_host",
+              "long": "repository-host",
+              "positional": false
+            },
+            {
+              "id": "repository_id",
+              "long": "repository-id",
+              "positional": false
+            },
+            {
+              "id": "repository_path",
+              "long": "repository-path",
+              "positional": false
+            },
+            {
+              "id": "expected_version",
+              "long": "expected-version",
+              "positional": false
+            },
+            {
+              "id": "api_url",
+              "long": "api-url",
+              "positional": false
+            },
+            {
+              "id": "api_key",
+              "long": "api-key",
+              "positional": false
+            },
+            {
+              "id": "namespace",
+              "long": "namespace",
+              "positional": false
+            },
+            {
+              "id": "release",
+              "long": "release",
+              "positional": false
+            },
+            {
+              "id": "dry_run",
+              "long": "dry-run",
+              "positional": false
+            }
+          ]
+        },
+        {
+          "name": "surfaces",
+          "args": [
+            {
+              "id": "agent",
+              "positional": true
+            },
+            {
+              "id": "add",
+              "long": "add",
+              "positional": false
+            },
+            {
+              "id": "endpoint",
+              "long": "endpoint",
+              "positional": false
+            },
+            {
+              "id": "adapter",
+              "long": "adapter",
+              "positional": false
+            },
+            {
+              "id": "label",
+              "long": "label",
+              "positional": false
+            },
+            {
+              "id": "remove",
+              "long": "remove",
+              "positional": false
+            },
+            {
+              "id": "api_url",
+              "long": "api-url",
+              "positional": false
+            },
+            {
+              "id": "api_key",
+              "long": "api-key",
+              "positional": false
+            },
+            {
+              "id": "namespace",
+              "long": "namespace",
+              "positional": false
+            },
+            {
+              "id": "release",
+              "long": "release",
+              "positional": false
+            },
+            {
+              "id": "dry_run",
+              "long": "dry-run",
+              "positional": false
+            }
+          ]
+        },
+        {
+          "name": "callers",
+          "args": [
+            {
+              "id": "agent",
+              "positional": true
+            },
+            {
+              "id": "surface",
+              "long": "surface",
+              "positional": false
+            },
+            {
+              "id": "adapter",
+              "long": "adapter",
+              "positional": false
+            },
+            {
+              "id": "set",
+              "long": "set",
+              "positional": false
+            },
+            {
+              "id": "clear",
+              "long": "clear",
+              "positional": false
+            },
+            {
+              "id": "api_url",
+              "long": "api-url",
+              "positional": false
+            },
+            {
+              "id": "api_key",
+              "long": "api-key",
+              "positional": false
+            },
+            {
+              "id": "namespace",
+              "long": "namespace",
+              "positional": false
+            },
+            {
+              "id": "release",
+              "long": "release",
+              "positional": false
+            },
+            {
+              "id": "dry_run",
+              "long": "dry-run",
+              "positional": false
+            }
+          ]
+        },
+        {
+          "name": "access-policy",
+          "args": [
+            {
+              "id": "agent",
+              "positional": true
+            },
+            {
+              "id": "invocation_team",
+              "long": "invocation-team",
+              "positional": false
+            },
+            {
+              "id": "approver_team",
+              "long": "approver-team",
+              "positional": false
+            },
+            {
+              "id": "clear_invocation_team",
+              "long": "clear-invocation-team",
+              "positional": false
+            },
+            {
+              "id": "clear_approver_team",
+              "long": "clear-approver-team",
+              "positional": false
+            },
+            {
+              "id": "api_url",
+              "long": "api-url",
+              "positional": false
+            },
+            {
+              "id": "api_key",
+              "long": "api-key",
+              "positional": false
+            },
+            {
+              "id": "namespace",
+              "long": "namespace",
+              "positional": false
+            },
+            {
+              "id": "release",
+              "long": "release",
+              "positional": false
+            },
+            {
+              "id": "dry_run",
+              "long": "dry-run",
+              "positional": false
+            }
+          ]
+        },
+        {
+          "name": "identity-authority",
+          "args": [
+            {
+              "id": "action",
+              "positional": true
+            },
+            {
+              "id": "tenant",
+              "long": "tenant",
+              "positional": false
+            },
+            {
+              "id": "apply",
+              "long": "apply",
+              "positional": false
+            },
+            {
+              "id": "after",
+              "long": "after",
+              "positional": false
+            },
+            {
+              "id": "api_url",
+              "long": "api-url",
+              "positional": false
+            },
+            {
+              "id": "api_key",
+              "long": "api-key",
+              "positional": false
+            },
+            {
+              "id": "namespace",
+              "long": "namespace",
+              "positional": false
+            },
+            {
+              "id": "release",
+              "long": "release",
+              "positional": false
+            },
+            {
+              "id": "dry_run",
+              "long": "dry-run",
+              "positional": false
+            }
+          ]
+        },
+        {
+          "name": "role-filter",
+          "args": [
+            {
+              "id": "action",
+              "positional": true
+            },
+            {
+              "id": "tenant",
+              "long": "tenant",
+              "positional": false
+            },
+            {
+              "id": "agent",
+              "long": "agent",
+              "positional": false
+            },
+            {
+              "id": "role",
+              "long": "role",
+              "positional": false
+            },
+            {
+              "id": "apply",
+              "long": "apply",
+              "positional": false
+            },
+            {
+              "id": "api_url",
+              "long": "api-url",
+              "positional": false
+            },
+            {
+              "id": "api_key",
+              "long": "api-key",
+              "positional": false
+            },
+            {
+              "id": "namespace",
+              "long": "namespace",
+              "positional": false
+            },
+            {
+              "id": "release",
+              "long": "release",
+              "positional": false
+            },
+            {
+              "id": "dry_run",
+              "long": "dry-run",
+              "positional": false
+            }
+          ]
+        },
+        {
+          "name": "directory",
+          "args": [
+            {
+              "id": "tenant",
+              "long": "tenant",
+              "positional": false
+            },
+            {
+              "id": "resource",
+              "long": "resource",
+              "positional": false
+            },
+            {
+              "id": "apply",
+              "long": "apply",
+              "positional": false
+            },
+            {
+              "id": "after",
+              "long": "after",
+              "positional": false
+            },
+            {
+              "id": "api_url",
+              "long": "api-url",
+              "positional": false
+            },
+            {
+              "id": "api_key",
+              "long": "api-key",
+              "positional": false
+            },
+            {
+              "id": "namespace",
+              "long": "namespace",
+              "positional": false
+            },
+            {
+              "id": "release",
+              "long": "release",
+              "positional": false
+            },
+            {
+              "id": "dry_run",
+              "long": "dry-run",
+              "positional": false
+            }
+          ]
+        },
+        {
+          "name": "channel-token",
+          "args": [
+            {
+              "id": "agent",
+              "positional": true
+            },
+            {
+              "id": "kind",
+              "long": "kind",
+              "positional": false
+            },
+            {
+              "id": "address",
+              "long": "address",
+              "positional": false
+            },
+            {
+              "id": "ttl",
+              "long": "ttl",
+              "positional": false
+            },
+            {
+              "id": "show_exp",
+              "long": "show-exp",
+              "positional": false
+            },
+            {
+              "id": "api_url",
+              "long": "api-url",
+              "positional": false
+            },
+            {
+              "id": "api_key",
+              "long": "api-key",
+              "positional": false
+            },
+            {
+              "id": "namespace",
+              "long": "namespace",
+              "positional": false
+            },
+            {
+              "id": "release",
+              "long": "release",
+              "positional": false
+            },
+            {
+              "id": "dry_run",
+              "long": "dry-run",
+              "positional": false
+            }
+          ]
+        },
+        {
+          "name": "budget",
+          "args": [
+            {
+              "id": "agent",
+              "positional": true
+            },
+            {
+              "id": "limit",
+              "long": "limit",
+              "positional": false
+            },
+            {
+              "id": "output_tokens",
+              "long": "output-tokens",
+              "positional": false
+            },
+            {
+              "id": "api_url",
+              "long": "api-url",
+              "positional": false
+            },
+            {
+              "id": "api_key",
+              "long": "api-key",
+              "positional": false
+            },
+            {
+              "id": "namespace",
+              "long": "namespace",
+              "positional": false
+            },
+            {
+              "id": "release",
+              "long": "release",
+              "positional": false
+            },
+            {
+              "id": "dry_run",
+              "long": "dry-run",
+              "positional": false
+            }
+          ]
+        },
+        {
+          "name": "reset-thread",
+          "args": [
+            {
+              "id": "agent",
+              "positional": true
+            },
+            {
+              "id": "thread_key",
+              "long": "thread-key",
+              "positional": false
+            },
+            {
+              "id": "api_url",
+              "long": "api-url",
+              "positional": false
+            },
+            {
+              "id": "api_key",
+              "long": "api-key",
+              "positional": false
+            },
+            {
+              "id": "namespace",
+              "long": "namespace",
+              "positional": false
+            },
+            {
+              "id": "release",
+              "long": "release",
+              "positional": false
+            },
+            {
+              "id": "yes",
+              "long": "yes",
+              "positional": false
+            },
+            {
+              "id": "dry_run",
+              "long": "dry-run",
+              "positional": false
+            }
+          ]
+        },
+        {
+          "name": "delete",
+          "args": [
+            {
+              "id": "agent",
+              "positional": true
+            },
+            {
+              "id": "api_url",
+              "long": "api-url",
+              "positional": false
+            },
+            {
+              "id": "api_key",
+              "long": "api-key",
+              "positional": false
+            },
+            {
+              "id": "namespace",
+              "long": "namespace",
+              "positional": false
+            },
+            {
+              "id": "release",
+              "long": "release",
+              "positional": false
+            },
+            {
+              "id": "yes",
+              "long": "yes",
+              "positional": false
+            },
+            {
+              "id": "dry_run",
+              "long": "dry-run",
+              "positional": false
+            }
+          ]
+        },
+        {
+          "name": "work-items",
+          "args": [
+            {
+              "id": "id",
+              "positional": true
+            },
+            {
+              "id": "agent",
+              "long": "agent",
+              "positional": false
+            },
+            {
+              "id": "rerun",
+              "long": "rerun",
+              "positional": false
+            },
+            {
+              "id": "request_id",
+              "long": "request-id",
+              "positional": false
+            },
+            {
+              "id": "expected_version",
+              "long": "expected-version",
+              "positional": false
+            },
+            {
+              "id": "reason",
+              "long": "reason",
+              "positional": false
+            },
+            {
+              "id": "api_url",
+              "long": "api-url",
+              "positional": false
+            },
+            {
+              "id": "api_key",
+              "long": "api-key",
+              "positional": false
+            },
+            {
+              "id": "namespace",
+              "long": "namespace",
+              "positional": false
+            },
+            {
+              "id": "release",
+              "long": "release",
+              "positional": false
+            },
+            {
+              "id": "yes",
+              "long": "yes",
+              "positional": false
+            },
+            {
+              "id": "dry_run",
+              "long": "dry-run",
+              "positional": false
+            }
+          ]
+        },
+        {
+          "name": "schedules",
+          "args": [
+            {
+              "id": "agent",
+              "long": "agent",
+              "positional": false
+            },
+            {
+              "id": "pause",
+              "long": "pause",
+              "positional": false
+            },
+            {
+              "id": "resume",
+              "long": "resume",
+              "positional": false
+            },
+            {
+              "id": "api_url",
+              "long": "api-url",
+              "positional": false
+            },
+            {
+              "id": "api_key",
+              "long": "api-key",
+              "positional": false
+            },
+            {
+              "id": "namespace",
+              "long": "namespace",
+              "positional": false
+            },
+            {
+              "id": "release",
+              "long": "release",
+              "positional": false
+            },
+            {
+              "id": "dry_run",
+              "long": "dry-run",
+              "positional": false
+            }
+          ]
+        },
+        {
+          "name": "hook",
+          "args": [
+            {
+              "id": "api_url",
+              "long": "api-url",
+              "positional": false
+            },
+            {
+              "id": "api_key",
+              "long": "api-key",
+              "positional": false
+            },
+            {
+              "id": "namespace",
+              "long": "namespace",
+              "positional": false
+            },
+            {
+              "id": "release",
+              "long": "release",
+              "positional": false
+            }
+          ],
+          "subcommands": [
+            {
+              "name": "fire",
+              "args": [
+                {
+                  "id": "agent",
+                  "positional": true
+                },
+                {
+                  "id": "name",
+                  "positional": true
+                },
+                {
+                  "id": "wait_secs",
+                  "long": "wait-secs",
+                  "positional": false
+                },
+                {
+                  "id": "dry_run",
+                  "long": "dry-run",
+                  "positional": false
+                }
+              ]
+            },
+            {
+              "name": "record",
+              "args": [
+                {
+                  "id": "agent",
+                  "positional": true
+                },
+                {
+                  "id": "name",
+                  "positional": true
+                },
+                {
+                  "id": "id",
+                  "positional": true
+                },
+                {
+                  "id": "dry_run",
+                  "long": "dry-run",
+                  "positional": false
+                }
+              ]
+            },
+            {
+              "name": "wake-key",
+              "args": [
+                {
+                  "id": "agent",
+                  "positional": true
+                },
+                {
+                  "id": "name",
+                  "positional": true
+                },
+                {
+                  "id": "dry_run",
+                  "long": "dry-run",
+                  "positional": false
+                }
+              ],
+              "subcommands": [
+                {
+                  "name": "rotate",
+                  "args": [
+                    {
+                      "id": "agent",
+                      "positional": true
+                    },
+                    {
+                      "id": "name",
+                      "positional": true
+                    }
+                  ]
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "name": "versions",
+          "args": [
+            {
+              "id": "agent",
+              "positional": true
+            },
+            {
+              "id": "api_url",
+              "long": "api-url",
+              "positional": false
+            },
+            {
+              "id": "api_key",
+              "long": "api-key",
+              "positional": false
+            },
+            {
+              "id": "namespace",
+              "long": "namespace",
+              "positional": false
+            },
+            {
+              "id": "release",
+              "long": "release",
+              "positional": false
+            },
+            {
+              "id": "dry_run",
+              "long": "dry-run",
+              "positional": false
+            }
+          ]
+        },
+        {
+          "name": "hooks",
+          "subcommands": [
+            {
+              "name": "show",
+              "args": [
+                {
+                  "id": "agent",
+                  "positional": true
+                },
+                {
+                  "id": "api_url",
+                  "long": "api-url",
+                  "positional": false
+                },
+                {
+                  "id": "api_key",
+                  "long": "api-key",
+                  "positional": false
+                },
+                {
+                  "id": "namespace",
+                  "long": "namespace",
+                  "positional": false
+                },
+                {
+                  "id": "release",
+                  "long": "release",
+                  "positional": false
+                },
+                {
+                  "id": "dry_run",
+                  "long": "dry-run",
+                  "positional": false
+                }
+              ]
+            },
+            {
+              "name": "configure",
+              "args": [
+                {
+                  "id": "agent",
+                  "positional": true
+                },
+                {
+                  "id": "api_url",
+                  "long": "api-url",
+                  "positional": false
+                },
+                {
+                  "id": "api_key",
+                  "long": "api-key",
+                  "positional": false
+                },
+                {
+                  "id": "namespace",
+                  "long": "namespace",
+                  "positional": false
+                },
+                {
+                  "id": "release",
+                  "long": "release",
+                  "positional": false
+                },
+                {
+                  "id": "dry_run",
+                  "long": "dry-run",
+                  "positional": false
+                },
+                {
+                  "id": "file",
+                  "long": "file",
+                  "positional": false
+                }
+              ]
+            },
+            {
+              "name": "secret",
+              "args": [
+                {
+                  "id": "agent",
+                  "positional": true
+                },
+                {
+                  "id": "api_url",
+                  "long": "api-url",
+                  "positional": false
+                },
+                {
+                  "id": "api_key",
+                  "long": "api-key",
+                  "positional": false
+                },
+                {
+                  "id": "namespace",
+                  "long": "namespace",
+                  "positional": false
+                },
+                {
+                  "id": "release",
+                  "long": "release",
+                  "positional": false
+                },
+                {
+                  "id": "dry_run",
+                  "long": "dry-run",
+                  "positional": false
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "name": "memory",
+          "args": [
+            {
+              "id": "agent",
+              "positional": true
+            },
+            {
+              "id": "api_url",
+              "long": "api-url",
+              "positional": false
+            },
+            {
+              "id": "api_key",
+              "long": "api-key",
+              "positional": false
+            },
+            {
+              "id": "namespace",
+              "long": "namespace",
+              "positional": false
+            },
+            {
+              "id": "release",
+              "long": "release",
+              "positional": false
+            },
+            {
+              "id": "dry_run",
+              "long": "dry-run",
+              "positional": false
+            },
+            {
+              "id": "add",
+              "long": "add",
+              "positional": false
+            },
+            {
+              "id": "delete",
+              "long": "delete",
+              "positional": false
+            },
+            {
+              "id": "channel",
+              "long": "channel",
+              "positional": false
+            },
+            {
+              "id": "guidance",
+              "long": "guidance",
+              "positional": false
+            },
+            {
+              "id": "guidance_from",
+              "long": "guidance-from",
+              "positional": false
+            },
+            {
+              "id": "reset_guidance",
+              "long": "reset-guidance",
+              "positional": false
+            },
+            {
+              "id": "rules",
+              "long": "rules",
+              "positional": false
+            },
+            {
+              "id": "rule_state",
+              "long": "rule-state",
+              "positional": false
+            },
+            {
+              "id": "scope_key",
+              "long": "scope-key",
+              "positional": false
+            },
+            {
+              "id": "agent_scope",
+              "long": "agent-scope",
+              "positional": false
+            },
+            {
+              "id": "accept",
+              "long": "accept",
+              "positional": false
+            },
+            {
+              "id": "reject",
+              "long": "reject",
+              "positional": false
+            },
+            {
+              "id": "remove",
+              "long": "remove",
+              "positional": false
+            },
+            {
+              "id": "expected_version",
+              "long": "expected-version",
+              "positional": false
+            },
+            {
+              "id": "session_file",
+              "long": "session-file",
+              "positional": false
+            }
+          ]
+        },
+        {
           "name": "actions",
           "subcommands": [
             {
-              "about": "List recorded actions (`GET /actions`), each with whether it can be undone",
+              "name": "list",
               "args": [
                 {
-                  "global": false,
-                  "help": "Scope to one agent (name or id)",
                   "id": "agent",
                   "long": "agent",
-                  "positional": false,
-                  "required": false
+                  "positional": false
                 },
                 {
-                  "global": false,
-                  "help": "Scope to one conversation (thread) id",
                   "id": "conversation",
                   "long": "conversation",
-                  "positional": false,
-                  "required": false
+                  "positional": false
                 },
                 {
-                  "env": "CURIE_API_URL",
-                  "global": false,
-                  "help": "Platform API base URL. Omit to self-plumb a loopback tunnel to the release API",
                   "id": "api_url",
                   "long": "api-url",
-                  "positional": false,
-                  "required": false
+                  "positional": false
                 },
                 {
-                  "env": "CURIE_API_KEY",
-                  "global": false,
-                  "help": "Platform API key. Omit to read the release's `api.apiKey` from its Secret",
                   "id": "api_key",
                   "long": "api-key",
-                  "positional": false,
-                  "required": false
+                  "positional": false
                 },
                 {
-                  "default_values": [
-                    "curie"
-                  ],
-                  "env": "CURIE_NAMESPACE",
-                  "global": false,
-                  "help": "Kubernetes namespace of the release. Default: curie",
                   "id": "namespace",
                   "long": "namespace",
-                  "positional": false,
-                  "required": false
+                  "positional": false
                 },
                 {
-                  "default_values": [
-                    "curie"
-                  ],
-                  "global": false,
-                  "help": "Helm release name. Default: curie",
                   "id": "release",
                   "long": "release",
-                  "positional": false,
-                  "required": false
+                  "positional": false
                 }
-              ],
-              "hidden": false,
-              "name": "list"
+              ]
             },
             {
-              "about": "Read one recorded action (`GET /actions/{id}`). Snapshot material is never shown",
+              "name": "show",
               "args": [
                 {
-                  "global": false,
-                  "help": "Action id",
                   "id": "id",
-                  "positional": true,
-                  "required": true
+                  "positional": true
                 },
                 {
-                  "env": "CURIE_API_URL",
-                  "global": false,
-                  "help": "Platform API base URL. Omit to self-plumb a loopback tunnel to the release API",
                   "id": "api_url",
                   "long": "api-url",
-                  "positional": false,
-                  "required": false
+                  "positional": false
                 },
                 {
-                  "env": "CURIE_API_KEY",
-                  "global": false,
-                  "help": "Platform API key. Omit to read the release's `api.apiKey` from its Secret",
                   "id": "api_key",
                   "long": "api-key",
-                  "positional": false,
-                  "required": false
+                  "positional": false
                 },
                 {
-                  "default_values": [
-                    "curie"
-                  ],
-                  "env": "CURIE_NAMESPACE",
-                  "global": false,
-                  "help": "Kubernetes namespace of the release. Default: curie",
                   "id": "namespace",
                   "long": "namespace",
-                  "positional": false,
-                  "required": false
+                  "positional": false
                 },
                 {
-                  "default_values": [
-                    "curie"
-                  ],
-                  "global": false,
-                  "help": "Helm release name. Default: curie",
                   "id": "release",
                   "long": "release",
-                  "positional": false,
-                  "required": false
+                  "positional": false
                 }
-              ],
-              "hidden": false,
-              "name": "show"
+              ]
             },
             {
-              "about": "Ask for an undo of one action (`POST /actions/{id}/undo`) and print the execution it created. Authentication comes from CURIE_APPROVAL_PRINCIPAL_TOKEN",
+              "name": "undo",
               "args": [
                 {
-                  "global": false,
-                  "help": "Action id",
                   "id": "id",
-                  "positional": true,
-                  "required": true
+                  "positional": true
                 },
                 {
-                  "env": "CURIE_API_URL",
-                  "global": false,
-                  "help": "Platform API base URL. Omit to self-plumb a loopback tunnel to the release API",
                   "id": "api_url",
                   "long": "api-url",
-                  "positional": false,
-                  "required": false
+                  "positional": false
                 },
                 {
-                  "env": "CURIE_API_KEY",
-                  "global": false,
-                  "help": "Platform API key. Omit to read the release's `api.apiKey` from its Secret",
                   "id": "api_key",
                   "long": "api-key",
-                  "positional": false,
-                  "required": false
+                  "positional": false
                 },
                 {
-                  "default_values": [
-                    "curie"
-                  ],
-                  "env": "CURIE_NAMESPACE",
-                  "global": false,
-                  "help": "Kubernetes namespace of the release. Default: curie",
                   "id": "namespace",
                   "long": "namespace",
-                  "positional": false,
-                  "required": false
+                  "positional": false
                 },
                 {
-                  "default_values": [
-                    "curie"
-                  ],
-                  "global": false,
-                  "help": "Helm release name. Default: curie",
                   "id": "release",
                   "long": "release",
-                  "positional": false,
-                  "required": false
+                  "positional": false
                 }
-              ],
-              "hidden": false,
-              "name": "undo"
+              ]
             },
             {
-              "about": "Read an execution's receipt (`GET /action-executions/{id}`): its state and its refusal or failure code",
+              "name": "execution",
               "args": [
                 {
-                  "global": false,
-                  "help": "Execution id",
                   "id": "id",
-                  "positional": true,
-                  "required": true
+                  "positional": true
                 },
                 {
-                  "env": "CURIE_API_URL",
-                  "global": false,
-                  "help": "Platform API base URL. Omit to self-plumb a loopback tunnel to the release API",
                   "id": "api_url",
                   "long": "api-url",
-                  "positional": false,
-                  "required": false
+                  "positional": false
                 },
                 {
-                  "env": "CURIE_API_KEY",
-                  "global": false,
-                  "help": "Platform API key. Omit to read the release's `api.apiKey` from its Secret",
                   "id": "api_key",
                   "long": "api-key",
-                  "positional": false,
-                  "required": false
+                  "positional": false
                 },
                 {
-                  "default_values": [
-                    "curie"
-                  ],
-                  "env": "CURIE_NAMESPACE",
-                  "global": false,
-                  "help": "Kubernetes namespace of the release. Default: curie",
                   "id": "namespace",
                   "long": "namespace",
-                  "positional": false,
-                  "required": false
+                  "positional": false
                 },
                 {
-                  "default_values": [
-                    "curie"
-                  ],
-                  "global": false,
-                  "help": "Helm release name. Default: curie",
                   "id": "release",
                   "long": "release",
-                  "positional": false,
-                  "required": false
+                  "positional": false
                 }
-              ],
-              "hidden": false,
-              "name": "execution"
+              ]
             }
           ]
         },
         {
-          "about": "A protected hook's remediation policy: show it, apply a document, arm, disarm or remove it, or close an open circuit breaker. Writes run as the operator principal in CURIE_APPROVAL_PRINCIPAL_TOKEN; apply and arm also need the remediation authority in CURIE_REMEDIATION_AUTHORITY_KEY",
-          "hidden": false,
           "name": "remediation-policy",
           "subcommands": [
             {
-              "about": "Read a hook's current remediation policy generation (`GET /agents/{id}/hooks/{hook}/remediation-policy`)",
+              "name": "show",
               "args": [
                 {
-                  "global": false,
-                  "help": "Agent name or id",
                   "id": "agent",
-                  "positional": true,
-                  "required": true
+                  "positional": true
                 },
                 {
-                  "global": false,
-                  "help": "Protected hook name",
                   "id": "hook",
-                  "positional": true,
-                  "required": true
+                  "positional": true
                 },
                 {
-                  "env": "CURIE_API_URL",
-                  "global": false,
-                  "help": "Platform API base URL. Omit to self-plumb a loopback tunnel to the release API",
                   "id": "api_url",
                   "long": "api-url",
-                  "positional": false,
-                  "required": false
+                  "positional": false
                 },
                 {
-                  "env": "CURIE_API_KEY",
-                  "global": false,
-                  "help": "Platform API key. Omit to read the release's `api.apiKey` from its Secret",
                   "id": "api_key",
                   "long": "api-key",
-                  "positional": false,
-                  "required": false
+                  "positional": false
                 },
                 {
-                  "default_values": [
-                    "curie"
-                  ],
-                  "env": "CURIE_NAMESPACE",
-                  "global": false,
-                  "help": "Kubernetes namespace of the release. Default: curie",
                   "id": "namespace",
                   "long": "namespace",
-                  "positional": false,
-                  "required": false
+                  "positional": false
                 },
                 {
-                  "default_values": [
-                    "curie"
-                  ],
-                  "global": false,
-                  "help": "Helm release name. Default: curie",
                   "id": "release",
                   "long": "release",
-                  "positional": false,
-                  "required": false
+                  "positional": false
                 }
-              ],
-              "hidden": false,
-              "name": "show"
+              ]
             },
             {
-              "about": "Bind or replace a hook's policy from a JSON document (`PUT`). The document is validated with the platform's rules before any request. Needs the remediation authority in CURIE_REMEDIATION_AUTHORITY_KEY",
+              "name": "apply",
               "args": [
                 {
-                  "global": false,
-                  "help": "Agent name or id",
                   "id": "agent",
-                  "positional": true,
-                  "required": true
+                  "positional": true
                 },
                 {
-                  "global": false,
-                  "help": "Protected hook name",
                   "id": "hook",
-                  "positional": true,
-                  "required": true
+                  "positional": true
                 },
                 {
-                  "global": false,
-                  "help": "The policy document: route, limits and actions",
                   "id": "file",
                   "long": "file",
-                  "positional": false,
-                  "required": true
+                  "positional": false
                 },
                 {
-                  "global": false,
-                  "help": "The generation this write replaces, as `show` prints it (`0` binds a hook with no policy). A stale generation is refused",
                   "id": "expected_generation",
                   "long": "expected-generation",
-                  "positional": false,
-                  "required": true
+                  "positional": false
                 },
                 {
-                  "global": false,
-                  "help": "Idempotency key (a UUID): a retry with the same id is the same intent. Omitted, a fresh one is minted",
                   "id": "operation_id",
                   "long": "operation-id",
-                  "positional": false,
-                  "required": false
+                  "positional": false
                 },
                 {
-                  "env": "CURIE_API_URL",
-                  "global": false,
-                  "help": "Platform API base URL. Omit to self-plumb a loopback tunnel to the release API",
                   "id": "api_url",
                   "long": "api-url",
-                  "positional": false,
-                  "required": false
+                  "positional": false
                 },
                 {
-                  "env": "CURIE_API_KEY",
-                  "global": false,
-                  "help": "Platform API key. Omit to read the release's `api.apiKey` from its Secret",
                   "id": "api_key",
                   "long": "api-key",
-                  "positional": false,
-                  "required": false
+                  "positional": false
                 },
                 {
-                  "default_values": [
-                    "curie"
-                  ],
-                  "env": "CURIE_NAMESPACE",
-                  "global": false,
-                  "help": "Kubernetes namespace of the release. Default: curie",
                   "id": "namespace",
                   "long": "namespace",
-                  "positional": false,
-                  "required": false
+                  "positional": false
                 },
                 {
-                  "default_values": [
-                    "curie"
-                  ],
-                  "global": false,
-                  "help": "Helm release name. Default: curie",
                   "id": "release",
                   "long": "release",
-                  "positional": false,
-                  "required": false
+                  "positional": false
                 }
-              ],
-              "hidden": false,
-              "name": "apply"
+              ]
             },
             {
-              "about": "Arm the current policy so its automatic actions may run (`POST .../arm`). Needs the remediation authority in CURIE_REMEDIATION_AUTHORITY_KEY",
+              "name": "arm",
               "args": [
                 {
-                  "global": false,
-                  "help": "Agent name or id",
                   "id": "agent",
-                  "positional": true,
-                  "required": true
+                  "positional": true
                 },
                 {
-                  "global": false,
-                  "help": "Protected hook name",
                   "id": "hook",
-                  "positional": true,
-                  "required": true
+                  "positional": true
                 },
                 {
-                  "global": false,
-                  "help": "The generation this write replaces, as `show` prints it (`0` binds a hook with no policy). A stale generation is refused",
                   "id": "expected_generation",
                   "long": "expected-generation",
-                  "positional": false,
-                  "required": true
+                  "positional": false
                 },
                 {
-                  "global": false,
-                  "help": "Idempotency key (a UUID): a retry with the same id is the same intent. Omitted, a fresh one is minted",
                   "id": "operation_id",
                   "long": "operation-id",
-                  "positional": false,
-                  "required": false
+                  "positional": false
                 },
                 {
-                  "env": "CURIE_API_URL",
-                  "global": false,
-                  "help": "Platform API base URL. Omit to self-plumb a loopback tunnel to the release API",
                   "id": "api_url",
                   "long": "api-url",
-                  "positional": false,
-                  "required": false
+                  "positional": false
                 },
                 {
-                  "env": "CURIE_API_KEY",
-                  "global": false,
-                  "help": "Platform API key. Omit to read the release's `api.apiKey` from its Secret",
                   "id": "api_key",
                   "long": "api-key",
-                  "positional": false,
-                  "required": false
+                  "positional": false
                 },
                 {
-                  "default_values": [
-                    "curie"
-                  ],
-                  "env": "CURIE_NAMESPACE",
-                  "global": false,
-                  "help": "Kubernetes namespace of the release. Default: curie",
                   "id": "namespace",
                   "long": "namespace",
-                  "positional": false,
-                  "required": false
+                  "positional": false
                 },
                 {
-                  "default_values": [
-                    "curie"
-                  ],
-                  "global": false,
-                  "help": "Helm release name. Default: curie",
                   "id": "release",
                   "long": "release",
-                  "positional": false,
-                  "required": false
+                  "positional": false
                 }
-              ],
-              "hidden": false,
-              "name": "arm"
+              ]
             },
             {
-              "about": "Disarm the current policy (`POST .../disarm`)",
+              "name": "disarm",
               "args": [
                 {
-                  "global": false,
-                  "help": "Agent name or id",
                   "id": "agent",
-                  "positional": true,
-                  "required": true
+                  "positional": true
                 },
                 {
-                  "global": false,
-                  "help": "Protected hook name",
                   "id": "hook",
-                  "positional": true,
-                  "required": true
+                  "positional": true
                 },
                 {
-                  "global": false,
-                  "help": "The generation this write replaces, as `show` prints it (`0` binds a hook with no policy). A stale generation is refused",
                   "id": "expected_generation",
                   "long": "expected-generation",
-                  "positional": false,
-                  "required": true
+                  "positional": false
                 },
                 {
-                  "global": false,
-                  "help": "Idempotency key (a UUID): a retry with the same id is the same intent. Omitted, a fresh one is minted",
                   "id": "operation_id",
                   "long": "operation-id",
-                  "positional": false,
-                  "required": false
+                  "positional": false
                 },
                 {
-                  "env": "CURIE_API_URL",
-                  "global": false,
-                  "help": "Platform API base URL. Omit to self-plumb a loopback tunnel to the release API",
                   "id": "api_url",
                   "long": "api-url",
-                  "positional": false,
-                  "required": false
+                  "positional": false
                 },
                 {
-                  "env": "CURIE_API_KEY",
-                  "global": false,
-                  "help": "Platform API key. Omit to read the release's `api.apiKey` from its Secret",
                   "id": "api_key",
                   "long": "api-key",
-                  "positional": false,
-                  "required": false
+                  "positional": false
                 },
                 {
-                  "default_values": [
-                    "curie"
-                  ],
-                  "env": "CURIE_NAMESPACE",
-                  "global": false,
-                  "help": "Kubernetes namespace of the release. Default: curie",
                   "id": "namespace",
                   "long": "namespace",
-                  "positional": false,
-                  "required": false
+                  "positional": false
                 },
                 {
-                  "default_values": [
-                    "curie"
-                  ],
-                  "global": false,
-                  "help": "Helm release name. Default: curie",
                   "id": "release",
                   "long": "release",
-                  "positional": false,
-                  "required": false
+                  "positional": false
                 }
-              ],
-              "hidden": false,
-              "name": "disarm"
+              ]
             },
             {
-              "about": "Remove the policy (`DELETE`): a new generation, inactive and disarmed",
+              "name": "remove",
               "args": [
                 {
-                  "global": false,
-                  "help": "Agent name or id",
                   "id": "agent",
-                  "positional": true,
-                  "required": true
+                  "positional": true
                 },
                 {
-                  "global": false,
-                  "help": "Protected hook name",
                   "id": "hook",
-                  "positional": true,
-                  "required": true
+                  "positional": true
                 },
                 {
-                  "global": false,
-                  "help": "The generation this write replaces, as `show` prints it (`0` binds a hook with no policy). A stale generation is refused",
                   "id": "expected_generation",
                   "long": "expected-generation",
-                  "positional": false,
-                  "required": true
+                  "positional": false
                 },
                 {
-                  "global": false,
-                  "help": "Idempotency key (a UUID): a retry with the same id is the same intent. Omitted, a fresh one is minted",
                   "id": "operation_id",
                   "long": "operation-id",
-                  "positional": false,
-                  "required": false
+                  "positional": false
                 },
                 {
-                  "env": "CURIE_API_URL",
-                  "global": false,
-                  "help": "Platform API base URL. Omit to self-plumb a loopback tunnel to the release API",
                   "id": "api_url",
                   "long": "api-url",
-                  "positional": false,
-                  "required": false
+                  "positional": false
                 },
                 {
-                  "env": "CURIE_API_KEY",
-                  "global": false,
-                  "help": "Platform API key. Omit to read the release's `api.apiKey` from its Secret",
                   "id": "api_key",
                   "long": "api-key",
-                  "positional": false,
-                  "required": false
+                  "positional": false
                 },
                 {
-                  "default_values": [
-                    "curie"
-                  ],
-                  "env": "CURIE_NAMESPACE",
-                  "global": false,
-                  "help": "Kubernetes namespace of the release. Default: curie",
                   "id": "namespace",
                   "long": "namespace",
-                  "positional": false,
-                  "required": false
+                  "positional": false
                 },
                 {
-                  "default_values": [
-                    "curie"
-                  ],
-                  "global": false,
-                  "help": "Helm release name. Default: curie",
                   "id": "release",
                   "long": "release",
-                  "positional": false,
-                  "required": false
+                  "positional": false
                 }
-              ],
-              "hidden": false,
-              "name": "remove"
+              ]
             },
             {
-              "about": "List a hook's circuit breakers, newest first, so the id `close-breaker` needs can be found (`GET .../remediation-policy/breakers`). Read only",
+              "name": "breakers",
               "args": [
                 {
-                  "global": false,
-                  "help": "Agent name or id",
                   "id": "agent",
-                  "positional": true,
-                  "required": true
+                  "positional": true
                 },
                 {
-                  "global": false,
-                  "help": "Protected hook name",
                   "id": "hook",
-                  "positional": true,
-                  "required": true
+                  "positional": true
                 },
                 {
-                  "global": false,
-                  "help": "`open` (the default), `closed` or `all`; checked by the verb so a bad value is one ADR-0021 error object",
                   "id": "state",
                   "long": "state",
-                  "positional": false,
-                  "required": false
+                  "positional": false
                 },
                 {
-                  "env": "CURIE_API_URL",
-                  "global": false,
-                  "help": "Platform API base URL. Omit to self-plumb a loopback tunnel to the release API",
                   "id": "api_url",
                   "long": "api-url",
-                  "positional": false,
-                  "required": false
+                  "positional": false
                 },
                 {
-                  "env": "CURIE_API_KEY",
-                  "global": false,
-                  "help": "Platform API key. Omit to read the release's `api.apiKey` from its Secret",
                   "id": "api_key",
                   "long": "api-key",
-                  "positional": false,
-                  "required": false
+                  "positional": false
                 },
                 {
-                  "default_values": [
-                    "curie"
-                  ],
-                  "env": "CURIE_NAMESPACE",
-                  "global": false,
-                  "help": "Kubernetes namespace of the release. Default: curie",
                   "id": "namespace",
                   "long": "namespace",
-                  "positional": false,
-                  "required": false
+                  "positional": false
                 },
                 {
-                  "default_values": [
-                    "curie"
-                  ],
-                  "global": false,
-                  "help": "Helm release name. Default: curie",
                   "id": "release",
                   "long": "release",
-                  "positional": false,
-                  "required": false
+                  "positional": false
                 }
-              ],
-              "hidden": false,
-              "name": "breakers"
+              ]
             },
             {
-              "about": "Close an open circuit breaker so automatic remediation of its target may resume (`POST .../remediation-policy/breakers/{id}/close`)",
+              "name": "close-breaker",
               "args": [
                 {
-                  "global": false,
-                  "help": "Agent name or id",
                   "id": "agent",
-                  "positional": true,
-                  "required": true
+                  "positional": true
                 },
                 {
-                  "global": false,
-                  "help": "Protected hook name",
                   "id": "hook",
-                  "positional": true,
-                  "required": true
+                  "positional": true
                 },
                 {
-                  "global": false,
-                  "help": "The breaker's id (a UUID)",
                   "id": "breaker_id",
-                  "positional": true,
-                  "required": true
+                  "positional": true
                 },
                 {
-                  "global": false,
-                  "help": "Why the breaker may close, recorded with the closing operator. Required and never blank; checked by the verb so its absence is one ADR-0021 error object like every other input refusal",
                   "id": "reason",
                   "long": "reason",
-                  "positional": false,
-                  "required": false
+                  "positional": false
                 },
                 {
-                  "env": "CURIE_API_URL",
-                  "global": false,
-                  "help": "Platform API base URL. Omit to self-plumb a loopback tunnel to the release API",
                   "id": "api_url",
                   "long": "api-url",
-                  "positional": false,
-                  "required": false
+                  "positional": false
                 },
                 {
-                  "env": "CURIE_API_KEY",
-                  "global": false,
-                  "help": "Platform API key. Omit to read the release's `api.apiKey` from its Secret",
                   "id": "api_key",
                   "long": "api-key",
-                  "positional": false,
-                  "required": false
+                  "positional": false
                 },
                 {
-                  "default_values": [
-                    "curie"
-                  ],
-                  "env": "CURIE_NAMESPACE",
-                  "global": false,
-                  "help": "Kubernetes namespace of the release. Default: curie",
                   "id": "namespace",
                   "long": "namespace",
-                  "positional": false,
-                  "required": false
+                  "positional": false
                 },
                 {
-                  "default_values": [
-                    "curie"
-                  ],
-                  "global": false,
-                  "help": "Helm release name. Default: curie",
                   "id": "release",
                   "long": "release",
-                  "positional": false,
-                  "required": false
+                  "positional": false
                 }
-              ],
-              "hidden": false,
-              "name": "close-breaker"
+              ]
             }
           ]
         },
         {
-          "about": "The operator receipt of each remediation nomination: list them, or show one with its stage, authority and code. Read only",
-          "hidden": false,
           "name": "remediation",
           "subcommands": [
             {
-              "about": "List nominations, newest first (`GET /remediation-nominations`): the operator receipt of each decision and verification outcome",
+              "name": "list",
               "args": [
                 {
-                  "global": false,
-                  "help": "Agent name or id; omitted, every agent's nominations are listed",
                   "id": "agent",
-                  "positional": true,
-                  "required": false
+                  "positional": true
                 },
                 {
-                  "global": false,
-                  "help": "Only this nomination state (for example `refused` or `finished`)",
                   "id": "state",
                   "long": "state",
-                  "positional": false,
-                  "required": false
+                  "positional": false
                 },
                 {
-                  "global": false,
-                  "help": "The most nominations to list, 1 to 200 (default 50)",
                   "id": "limit",
                   "long": "limit",
-                  "positional": false,
-                  "required": false
+                  "positional": false
                 },
                 {
-                  "env": "CURIE_API_URL",
-                  "global": false,
-                  "help": "Platform API base URL. Omit to self-plumb a loopback tunnel to the release API",
                   "id": "api_url",
                   "long": "api-url",
-                  "positional": false,
-                  "required": false
+                  "positional": false
                 },
                 {
-                  "env": "CURIE_API_KEY",
-                  "global": false,
-                  "help": "Platform API key. Omit to read the release's `api.apiKey` from its Secret",
                   "id": "api_key",
                   "long": "api-key",
-                  "positional": false,
-                  "required": false
+                  "positional": false
                 },
                 {
-                  "default_values": [
-                    "curie"
-                  ],
-                  "env": "CURIE_NAMESPACE",
-                  "global": false,
-                  "help": "Kubernetes namespace of the release. Default: curie",
                   "id": "namespace",
                   "long": "namespace",
-                  "positional": false,
-                  "required": false
+                  "positional": false
                 },
                 {
-                  "default_values": [
-                    "curie"
-                  ],
-                  "global": false,
-                  "help": "Helm release name. Default: curie",
                   "id": "release",
                   "long": "release",
-                  "positional": false,
-                  "required": false
+                  "positional": false
                 }
-              ],
-              "hidden": false,
-              "name": "list"
+              ]
             },
             {
-              "about": "Show one nomination's receipt (`GET /remediation-nominations/{id}`)",
+              "name": "show",
               "args": [
                 {
-                  "global": false,
-                  "help": "The nomination id (a UUID)",
                   "id": "nomination_id",
-                  "positional": true,
-                  "required": true
+                  "positional": true
                 },
                 {
-                  "env": "CURIE_API_URL",
-                  "global": false,
-                  "help": "Platform API base URL. Omit to self-plumb a loopback tunnel to the release API",
                   "id": "api_url",
                   "long": "api-url",
-                  "positional": false,
-                  "required": false
+                  "positional": false
                 },
                 {
-                  "env": "CURIE_API_KEY",
-                  "global": false,
-                  "help": "Platform API key. Omit to read the release's `api.apiKey` from its Secret",
                   "id": "api_key",
                   "long": "api-key",
-                  "positional": false,
-                  "required": false
+                  "positional": false
                 },
                 {
-                  "default_values": [
-                    "curie"
-                  ],
-                  "env": "CURIE_NAMESPACE",
-                  "global": false,
-                  "help": "Kubernetes namespace of the release. Default: curie",
                   "id": "namespace",
                   "long": "namespace",
-                  "positional": false,
-                  "required": false
+                  "positional": false
                 },
                 {
-                  "default_values": [
-                    "curie"
-                  ],
-                  "global": false,
-                  "help": "Helm release name. Default: curie",
                   "id": "release",
                   "long": "release",
-                  "positional": false,
-                  "required": false
+                  "positional": false
                 }
-              ],
-              "hidden": false,
-              "name": "show"
+              ]
             }
           ]
         },
         {
-          "about": "Record a remediation qualification and run its verifier against an allowed target. Writes run as the operator principal in CURIE_APPROVAL_PRINCIPAL_TOKEN",
-          "hidden": false,
           "name": "remediation-qualification",
           "subcommands": [
             {
-              "about": "Record a qualification of an action declaration (`PUT /agents/{id}/remediation-qualifications/{qualification id}`)",
+              "name": "record",
               "args": [
                 {
-                  "global": false,
-                  "help": "Agent name or id",
                   "id": "agent",
-                  "positional": true,
-                  "required": true
+                  "positional": true
                 },
                 {
-                  "global": false,
-                  "help": "The qualification's id (a UUID you choose)",
                   "id": "qualification_id",
-                  "positional": true,
-                  "required": true
+                  "positional": true
                 },
                 {
-                  "global": false,
-                  "help": "Protected hook name",
                   "id": "hook",
                   "long": "hook",
-                  "positional": false,
-                  "required": true
+                  "positional": false
                 },
                 {
-                  "global": false,
-                  "help": "The action the policy declares",
                   "id": "action",
                   "long": "action",
-                  "positional": false,
-                  "required": true
+                  "positional": false
                 },
                 {
-                  "global": false,
-                  "help": "The policy generation whose declaration was qualified",
                   "id": "generation",
                   "long": "generation",
-                  "positional": false,
-                  "required": true
+                  "positional": false
                 },
                 {
-                  "global": false,
-                  "help": "A JSON object of the execution and run ids that are the evidence",
                   "id": "evidence_file",
                   "long": "evidence-file",
-                  "positional": false,
-                  "required": true
+                  "positional": false
                 },
                 {
-                  "global": false,
-                  "help": "The worst case of the action, in a sentence",
                   "id": "worst_case",
                   "long": "worst-case",
-                  "positional": false,
-                  "required": true
+                  "positional": false
                 },
                 {
-                  "env": "CURIE_API_URL",
-                  "global": false,
-                  "help": "Platform API base URL. Omit to self-plumb a loopback tunnel to the release API",
                   "id": "api_url",
                   "long": "api-url",
-                  "positional": false,
-                  "required": false
+                  "positional": false
                 },
                 {
-                  "env": "CURIE_API_KEY",
-                  "global": false,
-                  "help": "Platform API key. Omit to read the release's `api.apiKey` from its Secret",
                   "id": "api_key",
                   "long": "api-key",
-                  "positional": false,
-                  "required": false
+                  "positional": false
                 },
                 {
-                  "default_values": [
-                    "curie"
-                  ],
-                  "env": "CURIE_NAMESPACE",
-                  "global": false,
-                  "help": "Kubernetes namespace of the release. Default: curie",
                   "id": "namespace",
                   "long": "namespace",
-                  "positional": false,
-                  "required": false
+                  "positional": false
                 },
                 {
-                  "default_values": [
-                    "curie"
-                  ],
-                  "global": false,
-                  "help": "Helm release name. Default: curie",
                   "id": "release",
                   "long": "release",
-                  "positional": false,
-                  "required": false
+                  "positional": false
                 }
-              ],
-              "hidden": false,
-              "name": "record"
+              ]
             },
             {
-              "about": "Start a run of the action's declared verifier against one allowed target (`POST .../verifier-runs`)",
+              "name": "start-run",
               "args": [
                 {
-                  "global": false,
-                  "help": "Agent name or id",
                   "id": "agent",
-                  "positional": true,
-                  "required": true
+                  "positional": true
                 },
                 {
-                  "global": false,
-                  "help": "The qualification's id (a UUID)",
                   "id": "qualification_id",
-                  "positional": true,
-                  "required": true
+                  "positional": true
                 },
                 {
-                  "global": false,
-                  "help": "Protected hook name",
                   "id": "hook",
                   "long": "hook",
-                  "positional": false,
-                  "required": true
+                  "positional": false
                 },
                 {
-                  "global": false,
-                  "help": "The action the policy declares",
                   "id": "action",
                   "long": "action",
-                  "positional": false,
-                  "required": true
+                  "positional": false
                 },
                 {
-                  "global": false,
-                  "help": "A literal member of the action's allowed targets; a number or boolean literal is sent as that type",
                   "id": "target",
                   "long": "target",
-                  "positional": false,
-                  "required": true
+                  "positional": false
                 },
                 {
-                  "env": "CURIE_API_URL",
-                  "global": false,
-                  "help": "Platform API base URL. Omit to self-plumb a loopback tunnel to the release API",
                   "id": "api_url",
                   "long": "api-url",
-                  "positional": false,
-                  "required": false
+                  "positional": false
                 },
                 {
-                  "env": "CURIE_API_KEY",
-                  "global": false,
-                  "help": "Platform API key. Omit to read the release's `api.apiKey` from its Secret",
                   "id": "api_key",
                   "long": "api-key",
-                  "positional": false,
-                  "required": false
+                  "positional": false
                 },
                 {
-                  "default_values": [
-                    "curie"
-                  ],
-                  "env": "CURIE_NAMESPACE",
-                  "global": false,
-                  "help": "Kubernetes namespace of the release. Default: curie",
                   "id": "namespace",
                   "long": "namespace",
-                  "positional": false,
-                  "required": false
+                  "positional": false
                 },
                 {
-                  "default_values": [
-                    "curie"
-                  ],
-                  "global": false,
-                  "help": "Helm release name. Default: curie",
                   "id": "release",
                   "long": "release",
-                  "positional": false,
-                  "required": false
+                  "positional": false
                 }
-              ],
-              "hidden": false,
-              "name": "start-run"
+              ]
             },
             {
-              "about": "Read a verifier run and its outcome (`GET .../verifier-runs/{run id}`). Read only",
+              "name": "show-run",
               "args": [
                 {
-                  "global": false,
-                  "help": "Agent name or id",
                   "id": "agent",
-                  "positional": true,
-                  "required": true
+                  "positional": true
                 },
                 {
-                  "global": false,
-                  "help": "The qualification's id (a UUID)",
                   "id": "qualification_id",
-                  "positional": true,
-                  "required": true
+                  "positional": true
                 },
                 {
-                  "global": false,
-                  "help": "The run's id (a UUID)",
                   "id": "run_id",
-                  "positional": true,
-                  "required": true
+                  "positional": true
                 },
                 {
-                  "env": "CURIE_API_URL",
-                  "global": false,
-                  "help": "Platform API base URL. Omit to self-plumb a loopback tunnel to the release API",
                   "id": "api_url",
                   "long": "api-url",
-                  "positional": false,
-                  "required": false
+                  "positional": false
                 },
                 {
-                  "env": "CURIE_API_KEY",
-                  "global": false,
-                  "help": "Platform API key. Omit to read the release's `api.apiKey` from its Secret",
                   "id": "api_key",
                   "long": "api-key",
-                  "positional": false,
-                  "required": false
+                  "positional": false
                 },
                 {
-                  "default_values": [
-                    "curie"
-                  ],
-                  "env": "CURIE_NAMESPACE",
-                  "global": false,
-                  "help": "Kubernetes namespace of the release. Default: curie",
                   "id": "namespace",
                   "long": "namespace",
-                  "positional": false,
-                  "required": false
+                  "positional": false
                 },
                 {
-                  "default_values": [
-                    "curie"
-                  ],
-                  "global": false,
-                  "help": "Helm release name. Default: curie",
                   "id": "release",
                   "long": "release",
-                  "positional": false,
-                  "required": false
+                  "positional": false
                 }
-              ],
-              "hidden": false,
-              "name": "show-run"
+              ]
             }
           ]
         },
         {
-          "about": "The human-in-the-loop plane: list and resolve pending approval records, and view or set the tools whose calls require approval. Which channel an approval posts to, and who may resolve it, come from the agent's approval route bindings; `curie guide` explains the whole plane",
+          "name": "approvals",
           "args": [
             {
-              "global": false,
-              "help": "Agent name or id",
               "id": "agent",
-              "positional": true,
-              "required": true
+              "positional": true
             },
             {
-              "env": "CURIE_API_URL",
-              "global": false,
-              "help": "Platform API base URL. Omit to self-plumb a loopback tunnel to the release API",
               "id": "api_url",
               "long": "api-url",
-              "positional": false,
-              "required": false
+              "positional": false
             },
             {
-              "env": "CURIE_API_KEY",
-              "global": false,
-              "help": "Platform API key. Omit to read the release's `api.apiKey` from its Secret",
               "id": "api_key",
               "long": "api-key",
-              "positional": false,
-              "required": false
+              "positional": false
             },
             {
-              "default_values": [
-                "curie"
-              ],
-              "env": "CURIE_NAMESPACE",
-              "global": false,
-              "help": "Kubernetes namespace of the release. Default: curie",
               "id": "namespace",
               "long": "namespace",
-              "positional": false,
-              "required": false
+              "positional": false
             },
             {
-              "default_values": [
-                "curie"
-              ],
-              "global": false,
-              "help": "Helm release name. Default: curie",
               "id": "release",
               "long": "release",
-              "positional": false,
-              "required": false
+              "positional": false
             },
             {
-              "global": false,
               "id": "dry_run",
               "long": "dry-run",
-              "positional": false,
-              "possible_values": [
-                "true",
-                "false"
-              ],
-              "required": false
+              "positional": false
             },
             {
-              "global": false,
-              "help": "Tool name to gate behind approval (repeatable). Omit to show current gates",
               "id": "gate",
               "long": "gate",
-              "positional": false,
-              "required": false
+              "positional": false
             },
             {
-              "global": false,
-              "help": "Clear all approval gates on the agent",
               "id": "clear",
               "long": "clear",
-              "positional": false,
-              "possible_values": [
-                "true",
-                "false"
-              ],
-              "required": false
+              "positional": false
             },
             {
-              "global": false,
-              "help": "List the agent's pending approval records instead of the gate config",
               "id": "list",
               "long": "list",
-              "positional": false,
-              "possible_values": [
-                "true",
-                "false"
-              ],
-              "required": false
+              "positional": false
             },
             {
-              "global": false,
-              "help": "Resolve the approval with this id (approve by default). Authentication comes from CURIE_APPROVAL_PRINCIPAL_TOKEN",
               "id": "resolve",
               "long": "resolve",
-              "positional": false,
-              "required": false
+              "positional": false
             },
             {
-              "global": false,
-              "help": "Reject instead of approve (with --resolve)",
               "id": "reject",
               "long": "reject",
-              "positional": false,
-              "possible_values": [
-                "true",
-                "false"
-              ],
-              "required": false
+              "positional": false
             },
             {
-              "global": false,
-              "help": "Optional note recorded with the resolution (with --resolve)",
               "id": "note",
               "long": "note",
-              "positional": false,
-              "required": false
+              "positional": false
             },
             {
-              "global": false,
-              "help": "The source revision you verified against the source document (with --resolve). Required to approve an approval whose signed preparation flags AI-transcribed content; it must equal the revision shown by --list",
               "id": "source_revision",
               "long": "source-revision",
-              "positional": false,
-              "required": false
+              "positional": false
             },
             {
-              "global": false,
-              "help": "Administratively mint a reusable, subject-bound operator principal. The token is delivered once; export it as CURIE_APPROVAL_PRINCIPAL_TOKEN before resolving",
               "id": "mint_operator_principal",
               "long": "mint-operator-principal",
-              "positional": false,
-              "required": false
+              "positional": false
             },
             {
-              "global": false,
-              "help": "Administratively mint a reusable, subject-bound remediation operator principal (scope remediation.administer) for remediation policy, breaker, and qualification writes. The token is delivered once; export it as CURIE_APPROVAL_PRINCIPAL_TOKEN for those writes. It cannot resolve approvals",
               "id": "mint_remediation_principal",
               "long": "mint-remediation-principal",
-              "positional": false,
-              "required": false
+              "positional": false
             },
             {
-              "global": false,
-              "help": "Administratively mint a single-use, subject-bound Console login code",
               "id": "mint_console_login_code",
               "long": "mint-console-login-code",
-              "positional": false,
-              "required": false
+              "positional": false
             },
             {
-              "global": false,
-              "help": "Bind a manifest route's verified Slack resolution card, as NAME=CHANNEL (e.g. deal_desk=C0123ABCD). Repeatable. A write REPLACES the whole route map, like --gate does for tool gates",
               "id": "route_resolution",
               "long": "route-resolution",
-              "positional": false,
-              "required": false
+              "positional": false
             },
             {
-              "global": false,
-              "help": "Narrow WHO may resolve a route, independently of its resolution target, as NAME=users:U1,U2 or NAME=group:S1. Repeatable. Omit to leave the resolution card's channel members as the approvers",
               "id": "route_approvers",
               "long": "route-approvers",
-              "positional": false,
-              "required": false
+              "positional": false
             },
             {
-              "global": false,
-              "help": "Read the whole route map from a JSON file, e.g. {\"deal_desk\":{\"resolution\":{\"kind\":\"slack\",\"address\":\"C0123ABCD\"}}}. Notifications, including endpoint+adapter transport, are declared in this strict map. The repeatable override flags apply on top of it",
               "id": "routes_from",
               "long": "routes-from",
-              "positional": false,
-              "required": false
+              "positional": false
             },
             {
-              "global": false,
-              "help": "Show the agent's approval route bindings instead of its tool gates",
               "id": "list_routes",
               "long": "list-routes",
-              "positional": false,
-              "possible_values": [
-                "true",
-                "false"
-              ],
-              "required": false
+              "positional": false
             },
             {
-              "global": false,
-              "help": "Remove every approval route binding on the agent",
               "id": "clear_routes",
               "long": "clear-routes",
-              "positional": false,
-              "possible_values": [
-                "true",
-                "false"
-              ],
-              "required": false
+              "positional": false
             },
             {
-              "global": false,
-              "help": "Report installation-wide approval identity FACTS, plus the declaration skeleton to fill in and feed back to the upgrade. A pure read: no agent lookup, no principal, nothing mutated",
               "id": "report_identity",
               "long": "report-identity",
-              "positional": false,
-              "possible_values": [
-                "true",
-                "false"
-              ],
-              "required": false
+              "positional": false
             },
             {
-              "global": false,
-              "help": "Administratively reject this approval under the installation-wide recovery grant (`api.approvalRecovery.enabled`). Requires --reason and --recovery-key; every use is audited",
               "id": "recover",
               "long": "recover",
-              "positional": false,
-              "required": false
+              "positional": false
             },
             {
-              "global": false,
-              "help": "Why this administrative recovery is being performed. Written verbatim to the durable audit row. Required by --recover",
               "id": "reason",
               "long": "reason",
-              "positional": false,
-              "required": false
+              "positional": false
             },
             {
-              "global": false,
-              "help": "The caller-chosen idempotency key for --recover. Retrying the identical command with the same key is absorbed by the server as one act; the CLI never generates or decorates it",
               "id": "recovery_key",
               "long": "recovery-key",
-              "positional": false,
-              "required": false
+              "positional": false
             },
             {
-              "global": false,
-              "help": "The connector requester identity version a route write compares against, as `--requester-identity show` reports it. Omit to use the version read from the agent in the same command. Only valid with --route-resolution, --route-approvers, --routes-from or --clear-routes",
               "id": "routes_expected_version",
               "long": "routes-expected-version",
-              "positional": false,
-              "required": false
+              "positional": false
             },
             {
-              "global": false,
-              "help": "Show or set whether this agent's hosted connector calls carry the verified human requester. `on` requires the tenant's HTTP identity selection and an operator receiver registration listing one of the agent's bindings. Experimental in this release: keep it off outside test installs. When on, the agent's hosted connector caller tokens carry the verified human requester. On a cluster install the connector proxy verifies it and passes it to hosted connectors as `X-Curie-Principal`; the local tier runs no caller proxy, so its connectors never receive the requester. The worker replaces a sandbox before serving a different requester, and a different person's message that arrives during a live turn waits for that turn to end, for up to the capacity wait budget (24 hours by default); a message still waiting then ends without running. A person's turn runs for at most the one-hour life of their connector credential, less the boot grace and the sandbox claim time; a turn still working then is stopped and reported as `requester-window`. Precondition: the api, the worker and the agent's connector proxies must all run this release (redeploy the agent if its connector proxies predate it); a partial rollout refuses the agent's HTTP turns or connector calls",
               "id": "requester_identity",
               "long": "requester-identity",
-              "positional": false,
-              "possible_values": [
-                "on",
-                "off",
-                "show"
-              ],
-              "required": false
+              "positional": false
             },
             {
-              "global": false,
-              "help": "The connector requester identity version an on/off write compares against, as `--requester-identity show` reports it. Omit to use the version read from the agent just before the write",
               "id": "expected_version",
               "long": "expected-version",
-              "positional": false,
-              "required": false
+              "positional": false
             }
-          ],
-          "hidden": false,
-          "name": "approvals"
+          ]
         }
       ]
     },
     {
-      "about": "Set up a Software Factory or install its local skills",
-      "hidden": false,
       "name": "factory",
       "subcommands": [
         {
-          "about": "Read the factory pull requests that record why a GitHub issue changed",
+          "name": "explain",
           "args": [
             {
-              "global": false,
-              "help": "GitHub issue, as owner/repo#number or a github.com issue URL",
               "id": "reference",
-              "positional": true,
-              "required": true
+              "positional": true
             },
             {
-              "default_values": [
-                "https://api.github.com"
-              ],
-              "global": false,
-              "help": "GitHub API root. Any host other than api.github.com is passed to `gh auth token --hostname`",
               "id": "api_url",
               "long": "api-url",
-              "positional": false,
-              "required": false
+              "positional": false
             }
-          ],
-          "hidden": false,
-          "long_about": "Read the factory pull requests that record why a GitHub issue changed.\n\nISSUE is owner/repo#number or a github.com issue URL. Login is GH_TOKEN, then GITHUB_TOKEN, then `gh auth token`. This command never reads the Curie platform key.",
-          "name": "explain"
+          ]
         },
         {
-          "about": "Install the local Software Factory preparation, review, and admin skills",
-          "hidden": false,
           "name": "skills",
           "subcommands": [
             {
-              "about": "Install all bundled Software Factory skills offline, without a running Curie service",
+              "name": "install",
               "args": [
                 {
-                  "global": false,
-                  "help": "Coding agent that will discover the skill",
                   "id": "agent",
                   "long": "agent",
-                  "positional": false,
-                  "possible_values": [
-                    "codex",
-                    "claude-code",
-                    "copilot",
-                    "gemini",
-                    "cursor"
-                  ],
-                  "required": true
+                  "positional": false
                 },
                 {
-                  "global": false,
-                  "help": "Install in your personal skill directory for use across repositories",
                   "id": "global",
                   "long": "global",
-                  "positional": false,
-                  "possible_values": [
-                    "true",
-                    "false"
-                  ],
-                  "required": false
+                  "positional": false
                 },
                 {
-                  "global": false,
-                  "help": "Install in exactly this existing directory. Default: current repository root or cwd",
                   "id": "dir",
                   "long": "dir",
-                  "positional": false,
-                  "required": false
+                  "positional": false
                 },
                 {
-                  "global": false,
-                  "help": "Show the destination and client instructions without writing files",
                   "id": "dry_run",
                   "long": "dry-run",
-                  "positional": false,
-                  "possible_values": [
-                    "true",
-                    "false"
-                  ],
-                  "required": false
+                  "positional": false
                 }
-              ],
-              "hidden": false,
-              "name": "install"
+              ]
             }
           ]
         },
         {
-          "about": "Create a cluster when none is targeted, install Curie, register the GitHub App, and on the second run deploy the published dark factory. Never opens a browser and never runs gh",
+          "name": "quickstart",
           "args": [
             {
-              "global": false,
-              "help": "GitHub repositories the factory serves, as a comma separated owner/name list (repeatable). The first is the agent's git-flow repository, and each is bound to the one agent",
               "id": "repo",
               "long": "repo",
-              "positional": false,
-              "required": true
+              "positional": false
             },
             {
-              "global": false,
-              "help": "Numeric GitHub App ID. Pair with --private-key-file. Without both, the command prints the registration link and exits after cluster up",
               "id": "app_id",
               "long": "app-id",
-              "positional": false,
-              "required": false
+              "positional": false
             },
             {
-              "global": false,
-              "help": "PEM private key downloaded from the App. The path is passed through; the key contents never enter argv",
               "id": "private_key_file",
               "long": "private-key-file",
-              "positional": false,
-              "required": false
+              "positional": false
             },
             {
-              "global": false,
-              "help": "Kubernetes context. An explicit name is used with no prompt. When omitted, a current kind context proceeds with no prompt, and no current context creates a kind cluster. Any other current context requires confirmation in a terminal and is refused without one. Pass this flag to proceed without a prompt",
               "id": "context",
               "long": "context",
-              "positional": false,
-              "required": false
+              "positional": false
             },
             {
-              "default_values": [
-                "curie"
-              ],
-              "env": "CURIE_NAMESPACE",
-              "global": false,
-              "help": "Kubernetes namespace. Default: curie",
               "id": "namespace",
               "long": "namespace",
-              "positional": false,
-              "required": false
+              "positional": false
             },
             {
-              "default_values": [
-                "curie"
-              ],
-              "global": false,
-              "help": "Helm release name. Default: curie",
               "id": "release",
               "long": "release",
-              "positional": false,
-              "required": false
+              "positional": false
             },
             {
-              "global": false,
-              "help": "Print the registration link for this GitHub organization instead of a personal account",
               "id": "org",
               "long": "org",
-              "positional": false,
-              "required": false
+              "positional": false
             },
             {
-              "default_values": [
-                "curie-factory"
-              ],
-              "global": false,
-              "help": "Kind cluster name used only when no kube context is targeted",
               "id": "kind_name",
               "long": "kind-name",
-              "positional": false,
-              "required": false
+              "positional": false
             },
             {
-              "global": false,
-              "help": "Model id installed by cluster up. Defaults to Claude Sonnet for Anthropic credentials, or GLM Flash for OpenRouter credentials",
               "id": "model",
               "long": "model",
-              "positional": false,
-              "required": false
+              "positional": false
             },
             {
-              "default_values": [
-                "10800"
-              ],
-              "global": false,
-              "help": "Per run execution deadline in seconds for the deployed agent",
               "id": "execution_deadline",
               "long": "execution-deadline",
-              "positional": false,
-              "required": false
+              "positional": false
             },
             {
-              "default_values": [
-                "5"
-              ],
-              "global": false,
-              "help": "Daily USD budget for the deployed agent",
               "id": "budget",
               "long": "budget",
-              "positional": false,
-              "required": false
+              "positional": false
             },
             {
-              "default_values": [
-                "250000"
-              ],
-              "global": false,
-              "help": "Output token allowance for each run of the deployed agent (max_output_tokens_per_run). Must be > 0",
               "id": "output_tokens",
               "long": "output-tokens",
-              "positional": false,
-              "required": false
+              "positional": false
             },
             {
-              "default_values": [
-                "dark-factory"
-              ],
-              "global": false,
-              "help": "Agent to deploy. On a release that already records factory intake and with no App flags, the agent is added to that install: no cluster up, App registration, or intake",
               "id": "agent",
               "long": "agent",
-              "positional": false,
-              "required": false
+              "positional": false
             },
             {
-              "global": false,
-              "help": "Trigger label for this agent's GitHub bindings. Default: none, so the install label serves them",
               "id": "label",
               "long": "label",
-              "positional": false,
-              "required": false
+              "positional": false
             },
             {
-              "global": false,
-              "help": "Operator bundle to deploy as given, with its locked runner image or the platform runner. Default: the published dark factory bundle",
               "id": "plugin_dir",
               "long": "plugin-dir",
-              "positional": false,
-              "required": false
+              "positional": false
             },
             {
-              "global": false,
-              "help": "Helm chart. Default: the version pinned chart on release builds; local charts/curie on dev builds",
               "id": "chart",
               "long": "chart",
-              "positional": false,
-              "required": false
+              "positional": false
             },
             {
-              "global": false,
-              "help": "Install published sha images for a full 40 character lowercase hex commit, including an unreleased commit from next. Only full commit tags are published. Example: --candidate 0123456789abcdef0123456789abcdef01234567",
               "id": "candidate",
               "long": "candidate",
-              "positional": false,
-              "required": false
+              "positional": false
             },
             {
-              "global": false,
-              "help": "Print the steps and exit without creating a cluster or applying anything",
               "id": "dry_run",
               "long": "dry-run",
-              "positional": false,
-              "possible_values": [
-                "true",
-                "false"
-              ],
-              "required": false
+              "positional": false
             },
             {
-              "default_values": [
-                "github"
-              ],
-              "global": false,
-              "help": "Code host the factory publishes to: github, gitlab with --tracker gitlab, or bitbucket-cloud or bitbucket-dc with --tracker jira-cloud",
               "id": "code_host",
               "long": "code-host",
-              "positional": false,
-              "possible_values": [
-                "github",
-                "gitlab",
-                "bitbucket-cloud",
-                "bitbucket-dc"
-              ],
-              "required": false
+              "positional": false
             },
             {
-              "default_values": [
-                "github"
-              ],
-              "global": false,
-              "help": "Tracker the factory takes issues from: github, gitlab, or jira-cloud with --code-host github, bitbucket-cloud or bitbucket-dc",
               "id": "tracker",
               "long": "tracker",
-              "positional": false,
-              "possible_values": [
-                "github",
-                "gitlab",
-                "jira-cloud"
-              ],
-              "required": false
+              "positional": false
             },
             {
-              "global": false,
-              "help": "Base URL of a non-GitHub forge. Refused for github",
               "id": "forge_url",
               "long": "forge-url",
-              "positional": false,
-              "required": false
+              "positional": false
             },
             {
-              "global": false,
-              "help": "File holding a non-GitHub forge's access token. The path is passed through; the token never enters argv. Refused for github",
               "id": "token_file",
               "long": "token-file",
-              "positional": false,
-              "required": false
+              "positional": false
             },
             {
-              "global": false,
-              "help": "CA bundle for a non-GitHub forge with a private certificate. Refused for github",
               "id": "ca_file",
               "long": "ca-file",
-              "positional": false,
-              "required": false
+              "positional": false
             },
             {
-              "global": false,
-              "help": "Account whose reviews a non-GitHub forge counts (repeatable). Refused for github",
               "id": "review_accounts",
               "long": "review-account",
-              "positional": false,
-              "required": false
+              "positional": false
             },
             {
-              "global": false,
-              "help": "Email of the account a Jira token authenticates as. Refused for github",
               "id": "forge_username",
               "long": "forge-username",
-              "positional": false,
-              "required": false
+              "positional": false
             },
             {
-              "global": false,
-              "help": "Jira accountId allowed to start work (repeatable). Refused for github",
               "id": "start_accounts",
               "long": "start-account",
-              "positional": false,
-              "required": false
+              "positional": false
             },
             {
-              "global": false,
-              "help": "Jira groupId whose members may start work. Refused for github",
               "id": "start_group",
               "long": "start-group",
-              "positional": false,
-              "required": false
+              "positional": false
             },
             {
-              "global": false,
-              "help": "Jira Cloud site or API gateway URL beside a Bitbucket code host, whose own URL is --forge-url. Refused for any other pairing",
               "id": "tracker_url",
               "long": "tracker-url",
-              "positional": false,
-              "required": false
+              "positional": false
             },
             {
-              "global": false,
-              "help": "File holding the Jira API token beside a Bitbucket code host, whose own token is --token-file. Refused for any other pairing",
               "id": "tracker_token_file",
               "long": "tracker-token-file",
-              "positional": false,
-              "required": false
+              "positional": false
             }
-          ],
-          "hidden": false,
-          "name": "quickstart"
+          ]
         }
       ]
     },
     {
-      "about": "Install a complete first party example workflow",
+      "name": "example",
       "args": [
         {
-          "global": true,
-          "help": "Kubernetes context for every helm and kubectl call. Defaults to the kubeconfig current-context, which is resolved once and pinned",
           "id": "context",
           "long": "context",
-          "positional": false,
-          "required": false
+          "positional": false
         }
       ],
-      "hidden": false,
-      "name": "example",
       "subcommands": [
         {
-          "about": "Install the self referential SRE bot example",
-          "hidden": false,
           "name": "sre-bot",
           "subcommands": [
             {
-              "about": "Install Curie, its observability stack, and the SRE bot bundle",
+              "name": "install",
               "args": [
                 {
-                  "global": false,
-                  "help": "Install the fixed self referential Grafana, Loki, Alloy, Tempo, and Prometheus stack",
                   "id": "observability",
                   "long": "observability",
-                  "positional": false,
-                  "possible_values": [
-                    "true",
-                    "false"
-                  ],
-                  "required": false
+                  "positional": false
                 },
                 {
-                  "global": false,
-                  "help": "Install only the observability stack; do not change the Curie release or deploy the bot",
                   "id": "observability_only",
                   "long": "observability-only",
-                  "positional": false,
-                  "possible_values": [
-                    "true",
-                    "false"
-                  ],
-                  "required": false
+                  "positional": false
                 },
                 {
-                  "global": false,
-                  "help": "Print the ordered plan without mutating the cluster",
                   "id": "dry_run",
                   "long": "dry-run",
-                  "positional": false,
-                  "possible_values": [
-                    "true",
-                    "false"
-                  ],
-                  "required": false
+                  "positional": false
                 },
                 {
-                  "global": false,
-                  "help": "Bind the installed bot to this Slack channel",
                   "id": "slack_channel",
                   "long": "slack-channel",
-                  "positional": false,
-                  "required": false
+                  "positional": false
                 },
                 {
-                  "global": false,
-                  "help": "Slack user IDs allowed to resolve the bot's Kubernetes mutation gates (route sre-approvals). Comma separated and repeatable. At least one explicit user is required",
                   "id": "approvers",
                   "long": "approvers",
-                  "positional": false,
-                  "required": false
+                  "positional": false
                 },
                 {
-                  "global": false,
-                  "help": "Install the upgrade path: the self-upgrade connector, the platform upgrade Job, and the two identities behind them. Applies upgrade-role.yaml, platform-upgrade-role.yaml, and the rendered platform-upgrade ConfigMap and suspended CronJob. Arms only upgrade_platform: no self-upgrade CronJob is applied, so upgrade_self stays unarmed",
                   "id": "platform_upgrade",
                   "long": "platform-upgrade",
-                  "positional": false,
-                  "possible_values": [
-                    "true",
-                    "false"
-                  ],
-                  "required": false
+                  "positional": false
                 },
                 {
-                  "default_values": [
-                    "curie"
-                  ],
-                  "env": "CURIE_NAMESPACE",
-                  "global": false,
-                  "help": "Kubernetes namespace of the Curie release. Default: curie",
                   "id": "namespace",
                   "long": "namespace",
-                  "positional": false,
-                  "required": false
+                  "positional": false
                 },
                 {
-                  "default_values": [
-                    "curie"
-                  ],
-                  "global": false,
-                  "help": "Helm release name of the Curie install. Default: curie",
                   "id": "release",
                   "long": "release",
-                  "positional": false,
-                  "required": false
+                  "positional": false
                 },
                 {
-                  "default_values": [
-                    "observability"
-                  ],
-                  "global": false,
-                  "help": "Kubernetes namespace of the retained observability stack. Default: observability",
                   "id": "observability_namespace",
                   "long": "observability-namespace",
-                  "positional": false,
-                  "required": false
+                  "positional": false
                 },
                 {
-                  "global": false,
-                  "help": "Allow this GitHub repository, or `owner/*`, for runtime workspace selection. Repeatable. Sets `api.githubRepoAllowlist` on the Curie install",
                   "id": "workspace_repo",
                   "long": "workspace-repo",
-                  "positional": false,
-                  "required": false
+                  "positional": false
                 }
-              ],
-              "hidden": false,
-              "name": "install"
+              ]
             },
             {
-              "about": "Render the deployable SRE bot bundle without changing a cluster",
+              "name": "render",
               "args": [
                 {
-                  "global": false,
-                  "help": "New directory where the runtime bundle will be written; existing paths are refused",
                   "id": "out",
                   "long": "out",
-                  "positional": false,
-                  "required": true
+                  "positional": false
                 },
                 {
-                  "global": false,
-                  "help": "Include the gated platform-upgrade connector and rendered manifests",
                   "id": "platform_upgrade",
                   "long": "platform-upgrade",
-                  "positional": false,
-                  "possible_values": [
-                    "true",
-                    "false"
-                  ],
-                  "required": false
+                  "positional": false
                 },
                 {
-                  "default_values": [
-                    "curie"
-                  ],
-                  "env": "CURIE_NAMESPACE",
-                  "global": false,
-                  "help": "Kubernetes namespace of the Curie release. Default: curie",
                   "id": "namespace",
                   "long": "namespace",
-                  "positional": false,
-                  "required": false
+                  "positional": false
                 },
                 {
-                  "default_values": [
-                    "curie"
-                  ],
-                  "global": false,
-                  "help": "Helm release name of the Curie install. Default: curie",
                   "id": "release",
                   "long": "release",
-                  "positional": false,
-                  "required": false
+                  "positional": false
                 },
                 {
-                  "default_values": [
-                    "observability"
-                  ],
-                  "global": false,
-                  "help": "Kubernetes namespace of the retained observability stack. Default: observability",
                   "id": "observability_namespace",
                   "long": "observability-namespace",
-                  "positional": false,
-                  "required": false
+                  "positional": false
                 }
-              ],
-              "hidden": false,
-              "name": "render"
+              ]
             },
             {
-              "about": "Provision the observability stack on an existing Curie release and require the Grafana connector token. Does not install the platform and does not deploy the SRE bot",
+              "name": "provision-observability",
               "args": [
                 {
-                  "default_values": [
-                    "curie"
-                  ],
-                  "env": "CURIE_NAMESPACE",
-                  "global": false,
-                  "help": "Kubernetes namespace of the Curie release. Default: curie",
                   "id": "namespace",
                   "long": "namespace",
-                  "positional": false,
-                  "required": false
+                  "positional": false
                 },
                 {
-                  "default_values": [
-                    "curie"
-                  ],
-                  "global": false,
-                  "help": "Helm release name of the Curie install. Default: curie",
                   "id": "release",
                   "long": "release",
-                  "positional": false,
-                  "required": false
+                  "positional": false
                 },
                 {
-                  "default_values": [
-                    "observability"
-                  ],
-                  "global": false,
-                  "help": "Kubernetes namespace of the retained observability stack. Default: observability",
                   "id": "observability_namespace",
                   "long": "observability-namespace",
-                  "positional": false,
-                  "required": false
+                  "positional": false
                 },
                 {
-                  "global": false,
-                  "help": "Chart directory. When omitted, use the same chart resolution as install",
                   "id": "chart",
                   "long": "chart",
-                  "positional": false,
-                  "required": false
+                  "positional": false
                 },
                 {
-                  "global": false,
-                  "help": "Print the ordered plan without calling kubectl or helm",
                   "id": "dry_run",
                   "long": "dry-run",
-                  "positional": false,
-                  "possible_values": [
-                    "true",
-                    "false"
-                  ],
-                  "required": false
+                  "positional": false
                 }
-              ],
-              "hidden": false,
-              "name": "provision-observability"
+              ]
             }
           ]
         },
         {
-          "about": "Work with the dark-factory example bundle",
-          "hidden": false,
           "name": "dark-factory",
           "subcommands": [
             {
-              "about": "Write the dark-factory bundle into a new or empty directory. Touches no cluster",
+              "name": "render",
               "args": [
                 {
-                  "global": false,
-                  "help": "Directory to write the bundle into. Must not exist or be empty",
                   "id": "out",
                   "long": "out",
-                  "positional": false,
-                  "required": true
+                  "positional": false
                 }
-              ],
-              "hidden": false,
-              "name": "render"
+              ]
             }
           ]
         }
       ]
     },
     {
-      "about": "List locally-authored agent bundles under `agents/` (source checkout only) -- a personal, gitignored directory (sibling of `examples/`) for in-progress agent projects ready to hand to `deploy-local`. Empty, not an error, when the directory doesn't exist",
-      "hidden": false,
       "name": "list-agents"
     },
     {
-      "about": "Deploy an `agents/<folder>` bundle to the local platform by name -- shorthand for `local deploy --plugin-dir agents/<folder>` (same underlying operation, just resolved by name). Local tier only; use `cluster deploy --plugin-dir agents/<folder>` for the cluster tier. (Bare `deploy` is a retired pre-tier-split verb name -- see `retired.rs` -- so this spells out the tier it targets.)",
+      "name": "deploy-local",
       "args": [
         {
-          "global": false,
-          "help": "Bundle folder name under `agents/`",
           "id": "folder",
-          "positional": true,
-          "required": true
+          "positional": true
         },
         {
-          "default_values": [
-            "http://localhost:28000"
-          ],
-          "env": "CURIE_API_URL",
-          "global": false,
-          "help": "Platform API base URL",
           "id": "api_url",
           "long": "api-url",
-          "positional": false,
-          "required": false
+          "positional": false
         },
         {
-          "env": "CURIE_API_KEY",
-          "global": false,
-          "help": "Platform API key",
           "id": "api_key",
           "long": "api-key",
-          "positional": false,
-          "required": false
+          "positional": false
         },
         {
-          "global": false,
-          "help": "Slack channel to bind the agent to. On first create it defaults to C0LOCALDEV; on redeploy the channel is ADDED when the agent is not already bound to it, never moved and never removed, so omitting the flag leaves the deployed agent's binding set untouched",
           "id": "slack_channel",
           "long": "slack-channel",
-          "positional": false,
-          "required": false
+          "positional": false
         },
         {
-          "global": false,
-          "help": "Bind this agent to a GitHub repository (`owner/name`) so pushes to its dev/prod branches deploy it (ADR-0014)",
           "id": "repo",
           "long": "repo",
-          "positional": false,
-          "required": false
+          "positional": false
         },
         {
-          "global": false,
-          "help": "Target environment. Defaults to dev",
           "id": "env",
           "long": "env",
-          "positional": false,
-          "possible_values": [
-            "dev",
-            "prod"
-          ],
-          "required": false
+          "positional": false
         },
         {
-          "global": false,
-          "help": "Version label; defaults to <manifest version>-<unix time>",
           "id": "label",
           "long": "label",
-          "positional": false,
-          "required": false
+          "positional": false
         },
         {
-          "global": false,
-          "help": "Bind a per-agent connector secret by NAME (ADR-0009, #429). The value is resolved from your environment or the host secret vault (`curie secrets set <NAME>`) and sent to the platform. Repeatable",
           "id": "secret",
           "long": "secret",
-          "positional": false,
-          "required": false
-        }
-      ],
-      "hidden": false,
-      "name": "deploy-local"
-    },
-    {
-      "about": "Build the runner image, or an agent bundle's declared connectors",
-      "args": [
-        {
-          "default_values": [
-            "curie-runner"
-          ],
-          "global": false,
-          "help": "Image tag to build",
-          "id": "tag",
-          "long": "tag",
-          "positional": false,
-          "required": false
-        },
-        {
-          "global": false,
-          "help": "Build the connectors this agent bundle declares",
-          "id": "plugin_dir",
-          "long": "plugin-dir",
-          "positional": false,
-          "required": false
-        },
-        {
-          "global": false,
-          "help": "Build a repository runner image from this input file (YAML or JSON; requires `--registry`). Needs a docker-container builder (`docker buildx use` or `BUILDX_BUILDER`) for the two-platform push",
-          "id": "repo_runner",
-          "long": "repo-runner",
-          "positional": false,
-          "required": false
-        },
-        {
-          "global": false,
-          "help": "Push every declared platform (or the `--platform` subset) to this registry (e.g. ghcr.io/acme-corp). With `--repo-runner`, the registry the repository runner image is pushed to",
-          "id": "registry",
-          "long": "registry",
-          "positional": false,
-          "required": false
-        },
-        {
-          "global": false,
-          "help": "The platform runner a declared runner layer or a repository runner builds on (default: the runner `curie skill up` uses). Resolved to a digest before building",
-          "id": "runner_image",
-          "long": "runner-image",
-          "positional": false,
-          "required": false
-        },
-        {
-          "global": false,
-          "help": "Replace a registry lock with a local-daemon one deliberately",
-          "id": "force",
-          "long": "force",
-          "positional": false,
-          "possible_values": [
-            "true",
-            "false"
-          ],
-          "required": false
-        },
-        {
-          "global": false,
-          "help": "Push only these declared platforms (repeatable; requires `--registry`), e.g. the one architecture a laptop cluster runs. The default Docker driver can push a single platform; a multi-platform push needs a docker-container builder. Without `--registry` the build is the host platform only, so `--platform` is refused there",
-          "id": "platform",
-          "long": "platform",
-          "positional": false,
-          "required": false
-        }
-      ],
-      "hidden": false,
-      "long_about": "Build the runner image, or an agent bundle's declared connectors.\n\nWith no flags it runs `docker build -f runner/Dockerfile -t <tag> .` from the repo root (source checkout only; a release binary pulls the pinned runner image from GHCR automatically and never needs this).\n\nWith `--plugin-dir <PATH>` it builds every connector that bundle's `connectors.yaml` declares from source and writes `connectors.lock.yaml` beside it. With `--registry <REF>` it builds every declared platform, pushes, and records the registry manifest digest, which is what a cluster deploy requires. Without `--registry` it builds the host platform only into the local Docker daemon and records the local image id, which is usable at the skill and local tiers and refused at cluster.\n\nWith `--repo-runner <PATH> --registry <REF>` it builds a repository runner image (ADR 0216) from a YAML or JSON input file naming catalog `tools`, an optional `dockerfile` beside the file built on `${CURIE_RUNNER_IMAGE}`, and extra `probes`. Both linux/amd64 and linux/arm64 are built in one buildx bake, every tool is probed inside the image (a failing probe fails the build), the probe manifest lands at /etc/curie/tool-manifest.json, and the image is pushed to `<REF>/curie-repo-runner`. It prints the `runner` block to paste under `factory.bindings[].repos[].runner`. The multi-platform push needs a docker-container builder: select one with `docker buildx use` or `BUILDX_BUILDER`.",
-      "name": "build"
-    },
-    {
-      "about": "Bootstrap or update a dev checkout: install deps and build, start nothing (source checkout only)",
-      "args": [
-        {
-          "global": false,
-          "help": "Reuse already-present artifacts while refreshing dependencies and builds",
-          "id": "update",
-          "long": "update",
-          "positional": false,
-          "possible_values": [
-            "true",
-            "false"
-          ],
-          "required": false
-        }
-      ],
-      "hidden": false,
-      "long_about": "Bootstrap or update a dev checkout: install deps and build, start nothing (source checkout only).\n\nFrom the repo root, runs (each idempotent, streaming output): copy `.env.example` to `.env` if missing, `uv sync`, `pnpm install` in `apps/ui`, `cargo install --path cli` (builds AND puts `curie` on PATH, so re-running install refreshes the live CLI), then builds the runner image. With `--update`, already-present heavyweight artifacts like the runner image are reused. `curie update` is the fast CLI-only subset. A release binary has no source tree to install and errors clearly; a missing tool (uv/pnpm/cargo/docker) prints a pointer and stops.",
-      "name": "install"
-    },
-    {
-      "about": "Rebuild this CLI from the source checkout and reinstall it on PATH (source checkout only)",
-      "args": [
-        {
-          "global": false,
-          "help": "Also rebuild the local runner image (for runner/ changes)",
-          "id": "image",
-          "long": "image",
-          "positional": false,
-          "possible_values": [
-            "true",
-            "false"
-          ],
-          "required": false
-        }
-      ],
-      "hidden": false,
-      "long_about": "Rebuild this CLI from the source checkout and reinstall it on PATH (source checkout only).\n\nThe fast per-change refresh: runs `cargo install --path cli --force` from the repo root so a code change to the CLI is live on the next `curie` invocation, without re-running the bootstrap script. Pass `--image` to also rebuild the local runner image (for `runner/` changes). A release binary cannot rebuild itself and errors clearly.",
-      "name": "update"
-    },
-    {
-      "about": "Open the interactive terminal interface",
-      "hidden": false,
-      "long_about": "Open the interactive terminal interface.\n\nA keyboard-driven terminal UI for humans: browse targets and actions, preview exact commands, fill required values, and run workflows without memorizing the full command surface.",
-      "name": "interactive"
-    },
-    {
-      "about": "Store and manage local secrets in Curie private storage",
-      "hidden": false,
-      "name": "secrets",
-      "subcommands": [
-        {
-          "about": "Save a secret in Curie private storage. Prompts with hidden input by default",
-          "args": [
-            {
-              "global": false,
-              "help": "Environment-variable-style secret name, e.g. GITHUB_PERSONAL_ACCESS_TOKEN",
-              "id": "name",
-              "positional": true,
-              "required": true
-            },
-            {
-              "global": false,
-              "help": "Read the value from another environment variable instead of prompting",
-              "id": "from_env",
-              "long": "from-env",
-              "positional": false,
-              "required": false
-            },
-            {
-              "global": false,
-              "help": "Cluster identity fingerprint from `kubectl config view`. Required with --release and --namespace to scope a connector secret to one cluster",
-              "id": "cluster_identity",
-              "long": "cluster-identity",
-              "positional": false,
-              "required": false
-            },
-            {
-              "global": false,
-              "help": "Helm release the secret may be injected into",
-              "id": "release",
-              "long": "release",
-              "positional": false,
-              "required": false
-            },
-            {
-              "global": false,
-              "help": "Kubernetes namespace the secret may be injected into",
-              "id": "namespace",
-              "long": "namespace",
-              "positional": false,
-              "required": false
-            },
-            {
-              "global": false,
-              "help": "Compare-and-set version from `curie secrets list --json`. Required to replace an existing cluster-scoped secret",
-              "id": "expected_version",
-              "long": "expected-version",
-              "positional": false,
-              "required": false
-            }
-          ],
-          "hidden": false,
-          "name": "set"
-        },
-        {
-          "about": "List saved Curie secret names. Values are never printed",
-          "hidden": false,
-          "name": "list"
-        },
-        {
-          "about": "Remove a saved secret",
-          "args": [
-            {
-              "global": false,
-              "help": "Environment-variable-style secret name",
-              "id": "name",
-              "positional": true,
-              "required": true
-            },
-            {
-              "global": false,
-              "help": "Cluster identity fingerprint. Required with --release and --namespace to remove one scoped entry without deleting the unscoped value",
-              "id": "cluster_identity",
-              "long": "cluster-identity",
-              "positional": false,
-              "required": false
-            },
-            {
-              "global": false,
-              "help": "Helm release of the scoped entry to remove",
-              "id": "release",
-              "long": "release",
-              "positional": false,
-              "required": false
-            },
-            {
-              "global": false,
-              "help": "Kubernetes namespace of the scoped entry to remove",
-              "id": "namespace",
-              "long": "namespace",
-              "positional": false,
-              "required": false
-            }
-          ],
-          "hidden": false,
-          "name": "unset"
+          "positional": false
         }
       ]
     },
     {
-      "about": "Run a repo dev script (contracts, chart-check, e2e) -- source checkout only",
-      "hidden": false,
-      "long_about": "Run a repo dev script (contracts, chart-check, e2e) -- source checkout only.\n\nThin wrappers over the repo's dev scripts so contributors get a unified `curie <command>` surface; the scripts stay the implementation. A release binary has no scripts and errors clearly.",
-      "name": "dev",
+      "name": "build",
+      "args": [
+        {
+          "id": "tag",
+          "long": "tag",
+          "positional": false
+        },
+        {
+          "id": "plugin_dir",
+          "long": "plugin-dir",
+          "positional": false
+        },
+        {
+          "id": "repo_runner",
+          "long": "repo-runner",
+          "positional": false
+        },
+        {
+          "id": "registry",
+          "long": "registry",
+          "positional": false
+        },
+        {
+          "id": "runner_image",
+          "long": "runner-image",
+          "positional": false
+        },
+        {
+          "id": "force",
+          "long": "force",
+          "positional": false
+        },
+        {
+          "id": "platform",
+          "long": "platform",
+          "positional": false
+        }
+      ]
+    },
+    {
+      "name": "install",
+      "args": [
+        {
+          "id": "update",
+          "long": "update",
+          "positional": false
+        }
+      ]
+    },
+    {
+      "name": "update",
+      "args": [
+        {
+          "id": "image",
+          "long": "image",
+          "positional": false
+        }
+      ]
+    },
+    {
+      "name": "interactive"
+    },
+    {
+      "name": "secrets",
       "subcommands": [
         {
-          "about": "Check or regenerate the shrinking test-time baselines",
+          "name": "set",
           "args": [
             {
-              "global": false,
-              "help": "Regenerate baselines and prune stale entries",
-              "id": "regenerate",
-              "long": "regenerate",
-              "positional": false,
-              "possible_values": [
-                "true",
-                "false"
-              ],
-              "required": false
+              "id": "name",
+              "positional": true
             },
             {
-              "global": false,
-              "help": "Pytest call-phase artifacts from at least two CI runs",
-              "id": "durations",
-              "long": "durations",
-              "positional": false,
-              "required": false
-            }
-          ],
-          "hidden": false,
-          "name": "test-ratchets"
-        },
-        {
-          "about": "Regenerate the synthetic factory voice fixtures from a Curie source checkout",
-          "args": [
+              "id": "from_env",
+              "long": "from-env",
+              "positional": false
+            },
             {
-              "global": false,
-              "help": "Compare generated bytes to the fixtures without writing files",
-              "id": "check",
-              "long": "check",
-              "positional": false,
-              "possible_values": [
-                "true",
-                "false"
-              ],
-              "required": false
-            }
-          ],
-          "hidden": false,
-          "name": "regenerate-voice-fixtures"
-        },
-        {
-          "about": "Run commands with private backing services",
-          "hidden": false,
-          "name": "test-env",
-          "subcommands": [
+              "id": "cluster_identity",
+              "long": "cluster-identity",
+              "positional": false
+            },
             {
-              "about": "Run COMMAND with isolated backing services and verified cleanup",
-              "args": [
-                {
-                  "default_values": [
-                    "core"
-                  ],
-                  "global": false,
-                  "help": "Backing service profile: core or full",
-                  "id": "profile",
-                  "long": "profile",
-                  "positional": false,
-                  "required": false
-                },
-                {
-                  "global": false,
-                  "help": "Command and arguments to run after --",
-                  "id": "command",
-                  "num_args": {
-                    "max": 18446744073709552000,
-                    "min": 1
-                  },
-                  "positional": true,
-                  "required": false
-                }
-              ],
-              "hidden": false,
-              "name": "run"
+              "id": "release",
+              "long": "release",
+              "positional": false
+            },
+            {
+              "id": "namespace",
+              "long": "namespace",
+              "positional": false
+            },
+            {
+              "id": "expected_version",
+              "long": "expected-version",
+              "positional": false
             }
           ]
         },
         {
-          "about": "Check the committed change before opening or updating a pull request",
-          "args": [
-            {
-              "global": false,
-              "help": "Run only the fast tier; the full tier is the default",
-              "id": "fast",
-              "long": "fast",
-              "positional": false,
-              "possible_values": [
-                "true",
-                "false"
-              ],
-              "required": false
-            },
-            {
-              "default_values": [
-                "main"
-              ],
-              "global": false,
-              "help": "Origin branch to compare against (for example, main or next)",
-              "id": "base",
-              "long": "base",
-              "positional": false,
-              "required": false
-            },
-            {
-              "global": false,
-              "help": "Print the selected checks without running them",
-              "id": "dry_run",
-              "long": "dry-run",
-              "positional": false,
-              "possible_values": [
-                "true",
-                "false"
-              ],
-              "required": false
-            },
-            {
-              "global": false,
-              "help": "File containing the proposed pull request body",
-              "id": "pr_body",
-              "long": "pr-body",
-              "positional": false,
-              "required": false
-            },
-            {
-              "global": false,
-              "help": "Proposed pull request title used by the body guard",
-              "id": "title",
-              "long": "title",
-              "positional": false,
-              "required": false
-            }
-          ],
-          "hidden": false,
-          "name": "preflight"
+          "name": "list"
         },
         {
-          "about": "Manage hooks for this source checkout",
-          "hidden": false,
+          "name": "unset",
+          "args": [
+            {
+              "id": "name",
+              "positional": true
+            },
+            {
+              "id": "cluster_identity",
+              "long": "cluster-identity",
+              "positional": false
+            },
+            {
+              "id": "release",
+              "long": "release",
+              "positional": false
+            },
+            {
+              "id": "namespace",
+              "long": "namespace",
+              "positional": false
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "dev",
+      "subcommands": [
+        {
+          "name": "test-ratchets",
+          "args": [
+            {
+              "id": "regenerate",
+              "long": "regenerate",
+              "positional": false
+            },
+            {
+              "id": "durations",
+              "long": "durations",
+              "positional": false
+            }
+          ]
+        },
+        {
+          "name": "regenerate-voice-fixtures",
+          "args": [
+            {
+              "id": "check",
+              "long": "check",
+              "positional": false
+            }
+          ]
+        },
+        {
+          "name": "test-env",
+          "subcommands": [
+            {
+              "name": "run",
+              "args": [
+                {
+                  "id": "profile",
+                  "long": "profile",
+                  "positional": false
+                },
+                {
+                  "id": "command",
+                  "positional": true
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "name": "preflight",
+          "args": [
+            {
+              "id": "fast",
+              "long": "fast",
+              "positional": false
+            },
+            {
+              "id": "base",
+              "long": "base",
+              "positional": false
+            },
+            {
+              "id": "dry_run",
+              "long": "dry-run",
+              "positional": false
+            },
+            {
+              "id": "pr_body",
+              "long": "pr-body",
+              "positional": false
+            },
+            {
+              "id": "title",
+              "long": "title",
+              "positional": false
+            }
+          ]
+        },
+        {
           "name": "hooks",
           "subcommands": [
             {
-              "about": "Install the tracked Git hooks in this checkout",
-              "hidden": false,
               "name": "install"
             }
           ]
         },
         {
-          "about": "Check the frozen contracts (`bash scripts/check-contracts.sh`)",
-          "hidden": false,
           "name": "contracts"
         },
         {
-          "about": "Render-assert the Helm chart: discover and run every executable assertion script in `charts/curie/ci/`, the same set helm-ci runs on a `charts/curie/**` change (#1481). Reports per-script pass or fail and exits non-zero if any failed, so one run surfaces every problem",
-          "hidden": false,
           "name": "chart-check"
         },
         {
-          "about": "Prove a changed test fails when only the change's product hunks are reversed",
+          "name": "verify-fix-pin",
           "args": [
             {
-              "global": false,
-              "help": "Commit or pull request to verify",
               "id": "change",
-              "positional": true,
-              "required": true
+              "positional": true
             },
             {
-              "global": false,
-              "help": "Changed test selector to run before and after reversal",
               "id": "selector",
-              "positional": true,
-              "required": true
+              "positional": true
             }
-          ],
-          "hidden": false,
-          "name": "verify-fix-pin"
+          ]
         },
         {
-          "about": "Run the scripted CLI end-to-end test (`bash cli/scripts/e2e.sh`)",
-          "hidden": false,
           "name": "e2e"
         },
         {
-          "about": "Run the cold-start parity ladder across the skill, local, and cluster tiers, fake model by default (#690, `bash cli/scripts/e2e-ladder.sh`)",
-          "hidden": false,
           "name": "e2e-ladder"
         },
         {
-          "about": "Two Helm releases on one kind cluster, one Slack app, owner-only approval without retry-until-acked (#2307, `bash cli/scripts/two-release-approval-e2e.sh`)",
-          "hidden": false,
           "name": "two-release-approval-e2e"
         },
         {
-          "about": "Drive the dark factory against a disposable install on a named kube context, a real GitHub App and a fixture repository (#2966, `python3 tools/factory-e2e/factory_e2e.py`). `preflight` installs the candidate's published images with factory intake on, tunnels the api webhook, labels one issue, asserts the delivery is accepted and a WorkItem is admitted, then undoes every change and writes JSON evidence. `run --scenario <name>` adds one scenario driver after the preflight. Every identity comes from CURIE_FACTORY_* variables or files",
+          "name": "factory-e2e",
           "args": [
             {
-              "global": false,
-              "help": "`preflight` or `run --scenario <name>`, then driver flags; see `curie dev factory-e2e -- --help`",
               "id": "args",
-              "num_args": {
-                "max": 18446744073709552000,
-                "min": 1
-              },
-              "positional": true,
-              "required": true
+              "positional": true
             }
-          ],
-          "hidden": false,
-          "name": "factory-e2e"
+          ]
         },
         {
-          "about": "Start, self-test, or stop a local forge fixture (#4398, `bash cli/scripts/forge-fixture.sh`). Each fixture is `tools/forge-fixtures/<kind>/fixture.py` and keeps its state under `--state-dir`. A kind whose fixture is not installed fails with a \"not installed\" message and creates no state",
+          "name": "forge-fixture",
           "args": [
             {
-              "global": false,
-              "help": "Forge to run: `gitlab` or `bitbucket-dc`",
               "id": "kind",
-              "positional": true,
-              "possible_values": [
-                "gitlab",
-                "bitbucket-dc"
-              ],
-              "required": true
+              "positional": true
             },
             {
-              "global": false,
-              "help": "`up` starts the fixture, `self-test` checks a running one, `down` stops it and removes its state",
               "id": "action",
-              "positional": true,
-              "possible_values": [
-                "up",
-                "self-test",
-                "down"
-              ],
-              "required": true
+              "positional": true
             },
             {
-              "global": false,
-              "help": "Directory that holds the fixture's state and connection details",
               "id": "state_dir",
               "long": "state-dir",
-              "positional": false,
-              "required": true
+              "positional": false
             },
             {
-              "global": false,
-              "help": "Host name or address the fixture advertises to clients, such as cluster pods that reach it over the network",
               "id": "advertise_host",
               "long": "advertise-host",
-              "positional": false,
-              "required": false
+              "positional": false
             },
             {
-              "global": false,
-              "help": "Port the fixture listens on; the fixture picks one when omitted",
               "id": "port",
               "long": "port",
-              "positional": false,
-              "required": false
+              "positional": false
             }
-          ],
-          "hidden": false,
-          "name": "forge-fixture"
+          ]
         },
         {
-          "about": "Serve or record a scripted Anthropic Messages endpoint (#3814). `serve` replays a transcript and fails on an unexpected request. `record` proxies to a provider and writes the transcript",
+          "name": "model-script",
           "args": [
             {
-              "global": false,
-              "help": "`serve` or `record`, followed by endpoint flags",
               "id": "args",
-              "num_args": {
-                "max": 18446744073709552000,
-                "min": 1
-              },
-              "positional": true,
-              "required": true
+              "positional": true
             }
-          ],
-          "hidden": false,
-          "name": "model-script"
+          ]
         },
         {
-          "about": "Check the OpenRouter credit on CURIE_CREDENTIALS before a graded ladder spends a build",
-          "hidden": false,
           "name": "model-credit"
         },
         {
-          "about": "Drive generic OIDC console login end to end against a real Dex IdP (#2908, #3800, `python3 tools/oidc-e2e/oidc_e2e.py`). Boots this checkout's API and console UI as an isolated compose project beside Dex, logs in through the console's /api proxy, and asserts PKCE and cookie flags, callback binding and replay, logout's Origin check, required claims, issuer binding, the rate limit, and that the login-code console login still resolves an approval with OIDC off. Removes everything on exit and writes JSON evidence. Needs Docker; no credentials",
+          "name": "oidc-e2e",
           "args": [
             {
-              "global": false,
-              "help": "Driver flags (`--build`, `--keep`, `--evidence <path>`); see `curie dev oidc-e2e -- --help`",
               "id": "args",
-              "num_args": {
-                "max": 18446744073709552000,
-                "min": 1
-              },
-              "positional": true,
-              "required": false
+              "positional": true
             }
-          ],
-          "hidden": false,
-          "name": "oidc-e2e"
+          ]
         },
         {
-          "about": "Verify approval deadlines and reference retention in a disposable install",
+          "name": "approval-schedule-e2e",
           "args": [
             {
-              "global": false,
               "id": "args",
-              "num_args": {
-                "max": 18446744073709552000,
-                "min": 1
-              },
-              "positional": true,
-              "required": true
+              "positional": true
             }
-          ],
-          "hidden": false,
-          "name": "approval-schedule-e2e"
+          ]
         },
         {
-          "about": "Drive real HTTP identity turns against a disposable install (`python3 tools/identity-e2e/identity_e2e.py`). `up` overlays a TLS test identity provider, the API's HTTP identity runtime and one email binding per agent onto an existing release; `send` posts a signed email turn; `observe` decodes the turn's connector caller token with the signature redacted; `prove --scenario <name>` runs a scripted scenario and writes JSON evidence; `down` removes it all. Every action takes an explicit --context, --namespace, --release and --state-dir",
+          "name": "identity-e2e",
           "args": [
             {
-              "global": false,
-              "help": "`up`, `send`, `observe`, `prove` or `down`, then driver flags; see `curie dev identity-e2e -- --help`",
               "id": "args",
-              "num_args": {
-                "max": 18446744073709552000,
-                "min": 1
-              },
-              "positional": true,
-              "required": true
+              "positional": true
             }
-          ],
-          "hidden": false,
-          "name": "identity-e2e"
+          ]
         },
         {
-          "about": "Serve a TLS GitHub fixture or capture public check lifecycle recordings",
+          "name": "github-stub",
           "args": [
             {
-              "global": false,
-              "help": "`serve` or `capture`, followed by fixture flags",
               "id": "args",
-              "num_args": {
-                "max": 18446744073709552000,
-                "min": 1
-              },
-              "positional": true,
-              "required": true
+              "positional": true
             }
-          ],
-          "hidden": false,
-          "name": "github-stub"
+          ]
         },
         {
-          "about": "Select the end to end tiers CI would run for paths or revisions",
+          "name": "e2e-ci-selection",
           "args": [
             {
-              "global": false,
-              "help": "Changed path. Repeat for every path in the candidate change",
               "id": "path",
               "long": "path",
-              "positional": false,
-              "required": false
+              "positional": false
             },
             {
-              "global": false,
-              "help": "Base revision for a local branch comparison",
               "id": "base",
               "long": "base",
-              "positional": false,
-              "required": false
+              "positional": false
             },
             {
-              "global": false,
-              "help": "Head revision for a local branch comparison",
               "id": "head",
               "long": "head",
-              "positional": false,
-              "required": false
+              "positional": false
             },
             {
-              "global": false,
-              "help": "Select every tier, matching a push event",
               "id": "push",
               "long": "push",
-              "positional": false,
-              "possible_values": [
-                "true",
-                "false"
-              ],
-              "required": false
+              "positional": false
             }
-          ],
-          "hidden": false,
-          "name": "e2e-ci-selection"
+          ]
         },
         {
-          "about": "Runtime E2E the Helm chart on a local cluster: install a trimmed slice, seed a bundle into RustFS, run the sandbox bundle-fetch init pair, and exec-assert the runner's view -- the one-command way to satisfy a chart/sandbox runtime acceptance criterion static checks cannot (#199, `bash scripts/chart-runtime-e2e.sh`)",
+          "name": "chart-runtime-e2e",
           "args": [
             {
-              "env": "CURIE_E2E_KUBE_CONTEXT",
-              "global": false,
-              "help": "Explicit disposable cluster context",
               "id": "context",
               "long": "context",
-              "positional": false,
-              "required": true
+              "positional": false
             },
             {
-              "global": false,
-              "help": "Confirm use of a context outside the disposable-cluster patterns",
               "id": "force",
               "long": "force",
-              "positional": false,
-              "possible_values": [
-                "true",
-                "false"
-              ],
-              "required": false
+              "positional": false
             }
-          ],
-          "hidden": false,
-          "name": "chart-runtime-e2e"
+          ]
         },
         {
-          "about": "Reject hardcoded kube-context flag values in the context-policy sources",
+          "name": "kube-context-check",
           "args": [
             {
-              "global": false,
-              "help": "Exercise rejecting literals and accepting caller variables",
               "id": "self_test",
               "long": "self-test",
-              "positional": false,
-              "possible_values": [
-                "true",
-                "false"
-              ],
-              "required": false
+              "positional": false
             }
-          ],
-          "hidden": false,
-          "name": "kube-context-check"
+          ]
         },
         {
-          "about": "Lint the interface catalog docs (`bash scripts/check-docs.sh`)",
-          "hidden": false,
           "name": "docs-lint"
         },
         {
-          "about": "Validate every `examples/` bundle against Claude Code (`bash scripts/check-plugin-compat.sh`)",
-          "hidden": false,
           "name": "plugin-compat"
         },
         {
-          "about": "Validate every Curie-owned skill against the Agent Skills reference validator, pinned to `skills-ref==0.1.1` so the gate is deterministic (`bash scripts/check-agent-skills.sh`). The inbound spec-conformance twin of `plugin-compat`: that one proves our bundles are accepted by Claude Code, this one proves our skills satisfy the published spec",
-          "hidden": false,
           "name": "agent-skills"
         },
         {
-          "about": "Run the committed eval suites through the fake model and assert every case goes RED -- the falsifiability gate's real-path negative control (#619, `bash cli/scripts/eval-falsifiability.sh`). Offline, no credential",
-          "hidden": false,
           "name": "eval-falsifiability"
         },
         {
-          "about": "Assert every `Deserialize` struct in `cli/src/api.rs` is declared in `cli/api-mirrors.json` and covers its API model's fields (#691, `bash cli/scripts/check-field-parity.sh`). Offline, no credential",
-          "hidden": false,
           "name": "field-parity"
         },
         {
-          "about": "Assert every declared `emits` projection in `cli/api-mirrors.json` -- a `CliOutput::to_json` that hand-projects a mirror struct into a `json!` literal -- covers that struct's fields (#699, one hop downstream of `field-parity`, `bash cli/scripts/check-emit-parity.sh`). Offline, no credential",
-          "hidden": false,
           "name": "emit-parity"
         },
         {
-          "about": "Assert sibling CLI verbs expose matching conversation controls across the skill, local, and cluster tiers (#1666, `bash cli/scripts/check-verb-parity.sh`). Offline, no credential",
-          "hidden": false,
           "name": "verb-parity"
         },
         {
-          "about": "Refresh the ADR-0101 schema compatibility baseline (cli/schema/baseline/). Refuses when a schema changed shape without a version bump",
-          "hidden": false,
           "name": "schema-baseline"
         },
         {
-          "about": "Isolated worker/runner recovery drills (#2425, `bash cli/scripts/recovery-drill.sh`): worker death mid-turn, runner death, a configured deadline plus follow-up, Valkey outage, and API restart on a task-owned local or cluster install. Refuses the permanent soak namespace/release. Checkout-only",
+          "name": "recovery-drill",
           "args": [
             {
-              "default_values": [
-                "local"
-              ],
-              "global": false,
-              "help": "`local` compose stack or a task-owned `cluster` Helm install",
               "id": "surface",
               "long": "surface",
-              "positional": false,
-              "required": false
+              "positional": false
             },
             {
-              "default_values": [
-                "all"
-              ],
-              "global": false,
-              "help": "Scenario to run, or `all`",
               "id": "scenario",
               "long": "scenario",
-              "positional": false,
-              "required": false
+              "positional": false
             },
             {
-              "default_values": [
-                "120"
-              ],
-              "global": false,
-              "help": "Recovery bound in seconds after a healthy worker replacement is available",
               "id": "bound_seconds",
               "long": "bound-seconds",
-              "positional": false,
-              "required": false
+              "positional": false
             },
             {
-              "env": "CURIE_E2E_KUBE_CONTEXT",
-              "global": false,
-              "help": "Explicit context for the cluster surface",
               "id": "context",
               "long": "context",
-              "positional": false,
-              "required": false
+              "positional": false
             },
             {
-              "global": false,
-              "help": "Confirm use of a context outside the disposable-cluster patterns",
               "id": "force",
               "long": "force",
-              "positional": false,
-              "possible_values": [
-                "true",
-                "false"
-              ],
-              "required": false
+              "positional": false
             }
-          ],
-          "hidden": false,
-          "name": "recovery-drill"
+          ]
         },
         {
-          "about": "Disposable two-worker cluster proof for lease-expiry reclaim (#2453, `bash cli/scripts/lease-expiry-cluster-proof.sh`): default `reclaim_min_idle_ms` 900000, three concurrent test Slack mentions, in-place placeholder edits, XPENDING delivery increments, the no-lease 900 s backstop control, and SIGKILL takeover. Refuses the permanent soak. Checkout-only. Never shortens the backstop",
+          "name": "lease-expiry-cluster-proof",
           "args": [
             {
-              "global": false,
-              "help": "Allow recreating a leftover task-owned kind cluster of the same name",
               "id": "force",
               "long": "force",
-              "positional": false,
-              "possible_values": [
-                "true",
-                "false"
-              ],
-              "required": false
+              "positional": false
             },
             {
-              "global": false,
-              "help": "Leave the kind cluster and Helm release running after the proof",
               "id": "keep",
               "long": "keep",
-              "positional": false,
-              "possible_values": [
-                "true",
-                "false"
-              ],
-              "required": false
+              "positional": false
             },
             {
-              "global": false,
-              "help": "Guard checks only: soak refusal, default backstop, missing Slack",
               "id": "self_test",
               "long": "self-test",
-              "positional": false,
-              "possible_values": [
-                "true",
-                "false"
-              ],
-              "required": false
+              "positional": false
             }
-          ],
-          "hidden": false,
-          "name": "lease-expiry-cluster-proof"
+          ]
         },
         {
-          "about": "Isolated retained-upgrade and interrupted-upgrade recovery drill (#2426, `bash cli/scripts/upgrade-drill.sh`): published v0.8.6 CLI/chart/images on a task-owned kind install, candidate CLI upgrade, drain/apply interrupt recovery, leftover-hook non-quiesce, compatible rollback that serves a new turn, and incompatible 0.8.4 schema rollback refused before Helm mutates. Refuses the permanent soak. Checkout-only. Live provider/channel rows fail closed when credential references are absent",
+          "name": "upgrade-drill",
           "args": [
             {
-              "default_values": [
-                "all"
-              ],
-              "global": false,
-              "help": "Scenario to run, or `all` (0.8.6 baseline matrix)",
               "id": "scenario",
               "long": "scenario",
-              "positional": false,
-              "required": false
+              "positional": false
             },
             {
-              "global": false,
-              "help": "Also run the published v0.8.7 predecessor happy-path (latest stable when it differs from the required 0.8.6 baseline)",
               "id": "also_predecessor",
               "long": "also-predecessor",
-              "positional": false,
-              "possible_values": [
-                "true",
-                "false"
-              ],
-              "required": false
+              "positional": false
             },
             {
-              "global": false,
-              "help": "Recreate a leftover task-owned kind cluster of the same name",
               "id": "force",
               "long": "force",
-              "positional": false,
-              "possible_values": [
-                "true",
-                "false"
-              ],
-              "required": false
+              "positional": false
             },
             {
-              "global": false,
-              "help": "Leave the kind cluster and Helm release running after the drill",
               "id": "keep",
               "long": "keep",
-              "positional": false,
-              "possible_values": [
-                "true",
-                "false"
-              ],
-              "required": false
+              "positional": false
             },
             {
-              "global": false,
-              "help": "Guard checks only: soak refusal, checksum pins, missing live creds",
               "id": "self_test",
               "long": "self-test",
-              "positional": false,
-              "possible_values": [
-                "true",
-                "false"
-              ],
-              "required": false
+              "positional": false
             }
-          ],
-          "hidden": false,
-          "name": "upgrade-drill"
+          ]
         },
         {
-          "about": "Isolated next-train `cluster upgrade` matrix (#2590, `bash cli/scripts/cluster-upgrade-matrix.sh`): published v0.8.8 on a task-owned kind install, packaged candidate charts, fail-at and interrupt-after hooks, migration crash retry, image/object convergence, and compatible plus published-window rollback. Refuses the permanent soak. Checkout-only",
+          "name": "cluster-upgrade-matrix",
           "args": [
             {
-              "default_values": [
-                "all"
-              ],
-              "global": false,
-              "help": "Scenario to run, or `all`",
               "id": "scenario",
               "long": "scenario",
-              "positional": false,
-              "required": false
+              "positional": false
             },
             {
-              "global": false,
-              "help": "Recreate a leftover task-owned kind cluster of the same name",
               "id": "force",
               "long": "force",
-              "positional": false,
-              "possible_values": [
-                "true",
-                "false"
-              ],
-              "required": false
+              "positional": false
             },
             {
-              "global": false,
-              "help": "Leave the kind cluster and Helm release running after the matrix",
               "id": "keep",
               "long": "keep",
-              "positional": false,
-              "possible_values": [
-                "true",
-                "false"
-              ],
-              "required": false
+              "positional": false
             },
             {
-              "global": false,
-              "help": "Guard checks only: soak refusal, checksum pins, mutator verb",
               "id": "self_test",
               "long": "self-test",
-              "positional": false,
-              "possible_values": [
-                "true",
-                "false"
-              ],
-              "required": false
+              "positional": false
             }
-          ],
-          "hidden": false,
-          "name": "cluster-upgrade-matrix"
+          ]
         },
         {
-          "about": "Assert Rail 1 (ADR-0067) actually ENFORCES on the cluster kubectl points at, not merely that its NetworkPolicies are applied (#1153, `bash scripts/check-netpol-enforcement.sh`). Structured as a non-vacuity check: it proves a DENIED direction is genuinely blocked before trusting any allowed one, so a CNI that ignores NetworkPolicy (kindnet, minikube's default) FAILS rather than passing green",
-          "hidden": false,
           "name": "netpol-check"
         },
         {
-          "about": "Assert the release-coupled versions agree: cli/Cargo.toml, Chart.yaml version, and appVersion (`bash scripts/check-version-consistency.sh`)",
-          "hidden": false,
           "name": "version-check"
         },
         {
-          "about": "Assert every direct `ClassName.model_validate*(...)` call on an `_AciModel` subclass threads `READER_CONTEXT` or is a declared exception in `tools/wire-tolerance-gate/allowlist.json` (#625, following #492's forgotten-context bug, `bash scripts/check-wire-tolerance.sh`). Offline, no credential",
-          "hidden": false,
           "name": "wire-tolerance"
         },
         {
-          "about": "Bounded synthetic restore drill for #2427: back up postgres, bundles, mail SQLite, and Valkey from a disposable compose install, restore onto a distinct target, and refuse an omitted or corrupt component (`bash cli/scripts/restore-drill.sh`). Not a production backup product and not an RPO/RTO claim",
+          "name": "restore-drill",
           "args": [
             {
-              "global": false,
-              "help": "Validate an existing backup directory without starting a stack",
               "id": "check_backup",
               "long": "check-backup",
-              "positional": false,
-              "required": false
+              "positional": false
             },
             {
-              "global": false,
-              "help": "JSON object of separately supplied key names. Required with --check-backup",
               "id": "supplied_config",
               "long": "supplied-config",
-              "positional": false,
-              "required": false
+              "positional": false
             },
             {
-              "global": false,
-              "help": "Omit this required component and expect the completeness guard to refuse",
               "id": "negative",
               "long": "negative",
-              "positional": false,
-              "required": false
+              "positional": false
             }
-          ],
-          "hidden": false,
-          "name": "restore-drill"
+          ]
         },
         {
-          "about": "Set the release version across cli/Cargo.toml + Chart.yaml version/appVersion (and refresh the CLI lockfile) so a release cut can't leave the three out of sync. Does not commit or tag",
+          "name": "bump-version",
           "args": [
             {
-              "global": false,
-              "help": "The new release version: semver `X.Y.Z` or `X.Y.Z-rc.N`",
               "id": "version",
-              "positional": true,
-              "required": true
+              "positional": true
             },
             {
-              "global": false,
-              "help": "Print the planned edits without writing anything",
               "id": "dry_run",
               "long": "dry-run",
-              "positional": false,
-              "possible_values": [
-                "true",
-                "false"
-              ],
-              "required": false
+              "positional": false
             }
-          ],
-          "hidden": false,
-          "name": "bump-version"
+          ]
         },
         {
-          "about": "Read-only evaluator for the seven-day / 200-canary release gate (#2430)",
+          "name": "release-accept",
           "args": [
             {
-              "global": false,
-              "help": "JSON evidence ledger. Evaluated as a live release result",
               "id": "ledger",
               "long": "ledger",
-              "positional": false,
-              "required": false
+              "positional": false
             },
             {
-              "global": false,
-              "help": "Run committed fixture controls: qualifying pass plus each independent miss. Does not evaluate a live window",
               "id": "self_test",
               "long": "self-test",
-              "positional": false,
-              "possible_values": [
-                "true",
-                "false"
-              ],
-              "required": false
+              "positional": false
             }
-          ],
-          "hidden": false,
-          "long_about": "Read-only evaluator for the seven-day / 200-canary release gate (#2430).\n\nScores a private evidence ledger against pinned window, candidate, workload, and percentile-method fields. A synthetic qualifying fixture passes `--self-test`; independently missing each campaign criterion fails closed with that criterion id. Fixture or source proof cannot qualify as a live release result. Does not start a seven-day campaign, rotate credentials, mutate the permanent soak, merge, or close #2430. Checkout-only.",
-          "name": "release-accept"
+          ]
         }
       ]
     },
     {
-      "about": "Print the machine-readable command manifest (JSON) to stdout",
-      "hidden": true,
-      "long_about": "Print the machine-readable command manifest (JSON) to stdout.\n\nHidden, developer-facing: regenerates `cli/command-manifest.json`, which a CI drift gate keeps in lockstep with the CLI grammar. Also reachable as `dump-commands`.",
       "name": "schema"
     },
     {
-      "about": "Print the committed, versioned JSON Schemas for `--json` results and the `curie.yaml` installation input (`curie-yaml`)",
+      "name": "schema-index",
       "args": [
         {
-          "global": false,
-          "help": "The schema to print (short name like `kill`, or `kill.schema.json`). Omit to print the inventory index of all result schemas",
           "id": "name",
-          "positional": true,
-          "required": false
+          "positional": true
         }
-      ],
-      "hidden": false,
-      "long_about": "Print the committed, versioned JSON Schemas for `--json` results and the `curie.yaml` installation input (`curie-yaml`).\n\nWith no NAME, emits the schema inventory index (`cli/schema/index.json`): every agent-facing result family, the schema file it maps to, and its version. With a NAME (e.g. `kill`, or `kill.schema.json`, or `curie-yaml`), emits that schema. The schemas are embedded in the binary, so this works from a released `curie` with no source checkout (issue #634).",
-      "name": "schema-index"
+      ]
     },
     {
-      "about": "Print a self-contained primer for a coding agent driving the harness (ADR-0021)",
-      "hidden": false,
-      "long_about": "Print a self-contained primer for a coding agent driving the harness (ADR-0021).\n\nOrdered by what the agent needs first (roughly 100 lines), carrying only non-discoverable knowledge: the parity ladder, when/which decision logic, the landmines, and verify-first. Human-readable Markdown by default; The global `--json` emits a structured variant (data on stdout, human text on stderr).",
       "name": "guide"
     },
     {
-      "about": "Converge a cluster to a `curie.yaml` installation file (ADR-0097)",
+      "name": "apply",
       "args": [
         {
-          "default_values": [
-            "curie.yaml"
-          ],
-          "global": false,
-          "help": "Path to the installation file",
           "id": "file",
           "long": "file",
-          "positional": false,
-          "required": false,
-          "short": "f"
+          "positional": false
         },
         {
-          "global": false,
-          "help": "Write a starter `curie.yaml` from this binary and exit. Refuses to overwrite an existing file",
           "id": "init",
           "long": "init",
-          "positional": false,
-          "possible_values": [
-            "true",
-            "false"
-          ],
-          "required": false
+          "positional": false
         },
         {
-          "global": false,
-          "help": "Kubernetes context for every helm and kubectl call. Wins over `install.context` in the file. Defaults to the kubeconfig current-context, which is resolved once and pinned",
           "id": "context",
           "long": "context",
-          "positional": false,
-          "required": false
+          "positional": false
         },
         {
-          "global": false,
-          "help": "Print the plan without touching the cluster",
           "id": "dry_run",
           "long": "dry-run",
-          "positional": false,
-          "possible_values": [
-            "true",
-            "false"
-          ],
-          "required": false
+          "positional": false
         },
         {
-          "global": false,
-          "help": "Chart reference override, as `cluster up` takes",
           "id": "chart",
           "long": "chart",
-          "positional": false,
-          "required": false
+          "positional": false
         },
         {
-          "global": false,
-          "help": "Carry the object store's contents across a chart that renames it, instead of refusing. Apply then stages every object, upgrades, loads them back, and verifies per object -- one command, no separate procedure and no safety override",
           "id": "migrate_store",
           "long": "migrate-store",
-          "positional": false,
-          "possible_values": [
-            "true",
-            "false"
-          ],
-          "required": false
+          "positional": false
         },
         {
-          "global": false,
-          "help": "Proceed even when the upgrade would DELETE a stateful component the release is running, WITHOUT its data. Refused by default. Prefer --migrate-store, which keeps the data; this flag is for a store you genuinely intend to discard",
           "id": "allow_stateful_removal",
           "long": "allow-stateful-removal",
-          "positional": false,
-          "possible_values": [
-            "true",
-            "false"
-          ],
-          "required": false
+          "positional": false
         }
-      ],
-      "hidden": false,
-      "long_about": "Converge a cluster to a `curie.yaml` installation file (ADR-0097).\n\nThe file states the whole intent, so `apply` never has to be told what it was told last time -- the gap behind the dropped-settings failures the `--set`/`--reuse-values` shape kept producing.\n\nA worked common installation is available at `examples/curie.yaml` in the Curie repository. A released binary writes the same starter with `curie apply --init`.",
-      "name": "apply"
+      ]
     },
     {
-      "about": "Encrypt a connector credential to a cluster (ADR-0094)",
+      "name": "seal",
       "args": [
         {
-          "global": false,
-          "help": "The connector in connectors.yaml that reads this value",
           "id": "connector",
           "long": "connector",
-          "positional": false,
-          "required": true
+          "positional": false
         },
         {
-          "global": false,
-          "help": "The environment variable name the connector reads it as",
           "id": "env_name",
-          "positional": true,
-          "required": true
+          "positional": true
         },
         {
-          "default_values": [
-            "curie"
-          ],
-          "env": "CURIE_NAMESPACE",
-          "global": false,
           "id": "namespace",
           "long": "namespace",
-          "positional": false,
-          "required": false
+          "positional": false
         },
         {
-          "default_values": [
-            "curie"
-          ],
-          "global": false,
           "id": "release",
           "long": "release",
-          "positional": false,
-          "required": false
+          "positional": false
         },
         {
-          "global": false,
-          "help": "Seal against this public key instead of reading one from a cluster, so an author with no cluster access can still seal",
           "id": "public_key",
           "long": "public-key",
-          "positional": false,
-          "required": false
+          "positional": false
         },
         {
-          "global": false,
-          "help": "Read the value from this environment variable instead of prompting",
           "id": "from_env",
           "long": "from-env",
-          "positional": false,
-          "required": false
+          "positional": false
         }
-      ],
-      "hidden": false,
-      "long_about": "Encrypt a connector credential to a cluster (ADR-0094).\n\nThe blob is safe to commit: only a cluster holding the matching private key can read it. The value is never taken as an argument -- it comes from a hidden prompt, a pipe, or `--from-env` -- so it cannot land in a shell history or the process table.",
-      "name": "seal"
+      ]
     },
     {
-      "about": "Report what is set up, what is missing, and the command that fixes it",
+      "name": "doctor",
       "args": [
         {
-          "global": false,
-          "help": "Kubernetes context for every helm and kubectl call. Wins over `install.context` in `curie.yaml`. Defaults to the kubeconfig current-context, which is resolved once and pinned",
           "id": "context",
           "long": "context",
-          "positional": false,
-          "required": false
+          "positional": false
         },
         {
-          "global": false,
-          "help": "Kubernetes namespace to inspect. Defaults to `curie.yaml`'s `install:` block when one is present in this directory, otherwise `curie`",
           "id": "namespace",
           "long": "namespace",
-          "positional": false,
-          "required": false
+          "positional": false
         },
         {
-          "global": false,
-          "help": "Helm release to inspect. Defaults to `curie.yaml`'s `install:` block when one is present in this directory, otherwise `curie`",
           "id": "release",
           "long": "release",
-          "positional": false,
-          "required": false
+          "positional": false
         },
         {
-          "env": "CURIE_API_URL",
-          "global": false,
-          "help": "Platform API, to include the repo-binding check. Optional: omitted values are discovered from the release, same as sibling cluster verbs",
           "id": "api_url",
           "long": "api-url",
-          "positional": false,
-          "required": false
+          "positional": false
         },
         {
-          "env": "CURIE_API_KEY",
-          "global": false,
-          "help": "API key for `--api-url`. Optional: discovered from the release Secret when omitted",
           "id": "api_key",
           "long": "api-key",
-          "positional": false,
-          "required": false
+          "positional": false
         }
-      ],
-      "hidden": false,
-      "long_about": "Report what is set up, what is missing, and the command that fixes it.\n\nThe required inputs are otherwise learned one failure at a time -- boot succeeds and the next command fails on a credential; a deploy works and the next push silently does nothing. This states the whole list, and reports only what is actually observable rather than what a doc claims.\n\nRead-only. Safe to run anywhere, including against production.",
-      "name": "doctor"
+      ]
     },
     {
-      "about": "Show what `curie apply` would change about the live release (ADR-0097)",
+      "name": "diff",
       "args": [
         {
-          "default_values": [
-            "curie.yaml"
-          ],
-          "global": false,
-          "help": "Path to the installation file",
           "id": "file",
           "long": "file",
-          "positional": false,
-          "required": false,
-          "short": "f"
+          "positional": false
         },
         {
-          "global": false,
-          "help": "Kubernetes context for every helm and kubectl call. Wins over `install.context` in the file. Defaults to the kubeconfig current-context, which is resolved once and pinned. Diff prints the cluster this context names",
           "id": "context",
           "long": "context",
-          "positional": false,
-          "required": false
+          "positional": false
         },
         {
-          "global": false,
-          "help": "Chart reference override, as `cluster up` takes. Diff RENDERS this chart to detect stateful components the apply would delete, so point it at the same chart `curie apply --chart` would use",
           "id": "chart",
           "long": "chart",
-          "positional": false,
-          "required": false
+          "positional": false
         }
-      ],
-      "hidden": false,
-      "long_about": "Show what `curie apply` would change about the live release (ADR-0097).\n\nRead-only, and resolves no credential: \"what would change?\" is most urgent while an install is still incomplete. A value the release carries that the file does not declare is reported as preserved or as a reset according to what `up` actually does with it, never guessed.",
-      "name": "diff"
+      ]
     }
   ]
 } as const;

@@ -8,6 +8,8 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from .ingress import DiscordBinding
 
+_BINDINGS_ADAPTER: TypeAdapter[list[DiscordBinding]] = TypeAdapter(list[DiscordBinding])
+
 
 class DiscordConfig(BaseSettings):
     model_config = SettingsConfigDict(
@@ -50,4 +52,4 @@ class DiscordConfig(BaseSettings):
         if self.bindings_path is None:
             return list(self.bindings)
         raw = json.loads(self.bindings_path.read_text())
-        return TypeAdapter(list[DiscordBinding]).validate_python(raw)
+        return _BINDINGS_ADAPTER.validate_python(raw)

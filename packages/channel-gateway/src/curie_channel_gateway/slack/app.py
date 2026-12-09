@@ -9,6 +9,7 @@ authorize to keep the dispatch path offline.
 
 import json
 import logging
+import socket
 import threading
 import time
 from collections import deque
@@ -19,6 +20,14 @@ import redis
 from curie_telemetry import record_metric
 from slack_bolt import App
 from slack_bolt.adapter.socket_mode import SocketModeHandler
+from slack_sdk.socket_mode.builtin import client as sdk_builtin_client
+from slack_sdk.socket_mode.builtin.client import SocketModeClient
+from slack_sdk.socket_mode.builtin.connection import (
+    Connection as BuiltinConnection,
+)
+from slack_sdk.socket_mode.builtin.connection import (
+    ConnectionState,
+)
 from slack_sdk.web import WebClient
 
 from curie_channel_gateway.slack.admission import AdmissionGate
@@ -149,8 +158,25 @@ def build_app(
 # (slack_sdk's builtin ``Connection`` defaults it to 3 seconds) or a 0.2 second
 # idle sleep; past this, the daemon thread is left rather than hanging shutdown.
 _SESSION_RUNNER_JOIN_S = 5.0
+_SUPERSEDED_CLOSE_TIMEOUT_S = 5.0
 _SESSION_FAILURE_LIMIT = 3
 _SESSION_FAILURE_WINDOW_S = 300
+
+
+def _force_close_session(session: BuiltinConnection) -> None:
+    """Tear down a superseded builtin websocket session when close failed or timed out."""
+    sock = session.sock
+    if sock is None:
+        return
+    try:
+        sock.shutdown(socket.SHUT_RDWR)
+    except OSError:
+        pass
+    try:
+        sock.close()
+    except Exception:  # noqa: BLE001 - best-effort forced socket teardown
+        pass
+    session.sock = None
 
 
 def _stop_session_runner(client: Any) -> None:
@@ -220,6 +246,7 @@ class SocketModeConnection(Connection):
         identity_name: str | None = None,
         presence: SocketPresence | None = None,
         clock: Callable[[], float] = time.monotonic,
+        superseded_close_timeout_s: float = _SUPERSEDED_CLOSE_TIMEOUT_S,
     ) -> None:
         self._logger = logger or logging.getLogger(__name__)
         self._slack_identity = slack_identity
@@ -233,8 +260,10 @@ class SocketModeConnection(Connection):
         )
         self._presence = presence
         self._clock = clock
+        self._superseded_close_timeout_s = superseded_close_timeout_s
         self._closed = threading.Event()
         self._wakeup = threading.Event()
+        self._connect_lock = threading.RLock()
         self._session_condition = threading.Condition()
         self._has_connected = False
         self._session_failures: deque[float] = deque()
@@ -247,6 +276,152 @@ class SocketModeConnection(Connection):
         self._hello_own_sockets_lock = threading.Lock()
         self._track_own_sockets_for_hello()
         self._handler.client.message_listeners.append(self._on_socket_message)
+
+    def _close_superseded_session(
+        self,
+        session: Any,
+        state: Any,
+        *,
+        reason: str,
+    ) -> None:
+        """Close a superseded session with a bounded wait and force-close fallback."""
+        if state is not None:
+            state.terminated = True
+        if session is None:
+            return
+        is_active = getattr(session, "is_active", None)
+        session_active = callable(is_active) and bool(is_active())
+        if not session_active and getattr(session, "sock", None) is None:
+            return
+
+        session_id = getattr(session, "session_id", "unknown")
+        close_error: list[BaseException] = []
+
+        def _graceful_close() -> None:
+            try:
+                session.close()
+            except BaseException as exc:  # noqa: BLE001 - report close failure to caller
+                close_error.append(exc)
+
+        closer = threading.Thread(
+            target=_graceful_close,
+            name=f"socket-close-{self._identity_name}",
+            daemon=True,
+        )
+        closer.start()
+        closer.join(timeout=self._superseded_close_timeout_s)
+
+        timed_out = closer.is_alive()
+        error = close_error[0] if close_error else None
+        still_active = (callable(is_active) and bool(is_active())) or getattr(
+            session, "sock", None
+        ) is not None
+
+        if (
+            not timed_out
+            and error is not None
+            and isinstance(error, AttributeError)
+            and not still_active
+        ):
+            # slack_sdk's Connection.disconnect checks self.sock outside its
+            # locks and can raise AttributeError if another thread closed the
+            # same socket concurrently. The socket is already gone.
+            return
+
+        if not timed_out and error is None and not still_active:
+            return
+
+        if isinstance(session, BuiltinConnection):
+            _force_close_session(session)
+        if timed_out:
+            closer.join(timeout=0.5)
+            detail = f"close timed out after {self._superseded_close_timeout_s:.2f}s"
+        elif error is not None:
+            detail = f"close raised {type(error).__name__}: {error}"
+        else:
+            detail = "connection remained active after close"
+
+        self._logger.warning(
+            "socket mode superseded connection force-closed identity=%s slack_identity=%s "
+            "session_id=%s reason=%s detail=%s",
+            release_identity(),
+            self._identity_name,
+            session_id,
+            reason,
+            detail,
+        )
+
+    def _connect_builtin_client(self, client: SocketModeClient) -> None:
+        """Open a replacement session and close the superseded one atomically.
+
+        Replaces slack_sdk's ``SocketModeClient.connect`` body so:
+        1. Concurrent refreshes and reconnects serialize on ``self._connect_lock``.
+        2. Any superseded session is closed (or force-closed on error/timeout)
+           before adopting the replacement, so a close failure cannot orphan
+           either the old or the new socket.
+        3. The fresh ``ConnectionState`` is installed before ``current_session``
+           so ``current_session_runner`` never runs the new socket under the
+           previous session's state.
+        """
+        with self._connect_lock:
+            if self._closed.is_set():
+                return
+            old_session = client.current_session
+            old_state = client.current_session_state
+
+            if client.wss_uri is None:
+                client.wss_uri = client.issue_new_wss_url()
+
+            connection_cls: Any = sdk_builtin_client.Connection  # type: ignore[attr-defined]
+            new_session = connection_cls(
+                url=client.wss_uri,
+                logger=client.logger,
+                ping_interval=client.ping_interval,
+                trace_enabled=client.trace_enabled,
+                all_message_trace_enabled=client.all_message_trace_enabled,
+                ping_pong_trace_enabled=client.ping_pong_trace_enabled,
+                receive_buffer_size=client.receive_buffer_size,
+                proxy=client.proxy,
+                proxy_headers=client.proxy_headers,
+                on_message_listener=client._on_message,
+                on_error_listener=client._on_error,
+                on_close_listener=client._on_close,
+                ssl_context=client.web_client.ssl,
+            )
+            try:
+                new_session.connect()
+            except BaseException:
+                self._close_superseded_session(new_session, None, reason="failed_connect")
+                raise
+
+            if self._closed.is_set():
+                self._close_superseded_session(old_session, old_state, reason="connection_closed")
+                self._close_superseded_session(new_session, None, reason="connection_closed")
+                return
+
+            with client.connect_operation_lock:
+                if self._closed.is_set():
+                    self._close_superseded_session(
+                        old_session, old_state, reason="connection_closed"
+                    )
+                    self._close_superseded_session(new_session, None, reason="connection_closed")
+                    return
+                if old_session is not None:
+                    self._close_superseded_session(old_session, old_state, reason="refresh")
+                elif old_state is not None:
+                    old_state.terminated = True
+
+                client.current_session_state = ConnectionState()  # type: ignore[no-untyped-call]
+                client.current_session = new_session
+                client.auto_reconnect_enabled = client.default_auto_reconnect_enabled
+
+            if not client.current_app_monitor_started:
+                client.current_app_monitor_started = True
+                client.current_app_monitor.start()
+
+            client.logger.info(
+                "A new session has been established (session id: %s)", client.session_id()
+            )
 
     def _track_own_sockets_for_hello(self) -> None:
         """Bind each hello to the number of our sockets when the SDK receives it.
@@ -264,30 +439,34 @@ class SocketModeConnection(Connection):
         sdk_enqueue_message = getattr(client, "enqueue_message", None)
 
         def connect() -> None:
-            with self._session_condition:
-                if self._closed.is_set():
-                    return
-                if self._has_connected:
-                    now = self._clock()
-                    cutoff = now - _SESSION_FAILURE_WINDOW_S
-                    while self._session_failures and self._session_failures[0] < cutoff:
-                        self._session_failures.popleft()
-                    self._session_failures.append(now)
-                    if len(self._session_failures) >= _SESSION_FAILURE_LIMIT:
-                        self._sessions_failing = True
-                        self._wakeup.set()
-                self._connects_in_flight += 1
-            try:
-                self._own_sockets = 2 if client.is_connected() else 1
-                sdk_connect()
+            with self._connect_lock:
                 with self._session_condition:
-                    self._has_connected = True
-            finally:
-                with self._session_condition:
-                    self._connects_in_flight -= 1
                     if self._closed.is_set():
-                        self._connect_finished_after_close = True
-                    self._session_condition.notify_all()
+                        return
+                    if self._has_connected:
+                        now = self._clock()
+                        cutoff = now - _SESSION_FAILURE_WINDOW_S
+                        while self._session_failures and self._session_failures[0] < cutoff:
+                            self._session_failures.popleft()
+                        self._session_failures.append(now)
+                        if len(self._session_failures) >= _SESSION_FAILURE_LIMIT:
+                            self._sessions_failing = True
+                            self._wakeup.set()
+                    self._connects_in_flight += 1
+                try:
+                    self._own_sockets = 2 if client.is_connected() else 1
+                    if isinstance(client, SocketModeClient):
+                        self._connect_builtin_client(client)
+                    else:
+                        sdk_connect()
+                    with self._session_condition:
+                        self._has_connected = True
+                finally:
+                    with self._session_condition:
+                        self._connects_in_flight -= 1
+                        if self._closed.is_set():
+                            self._connect_finished_after_close = True
+                        self._session_condition.notify_all()
 
         def enqueue_message(raw_message: str) -> None:
             assert sdk_enqueue_message is not None
@@ -319,6 +498,64 @@ class SocketModeConnection(Connection):
                 raise
 
         client.connect = connect  # type: ignore[method-assign]
+        if isinstance(client, SocketModeClient):
+
+            def connect_to_new_endpoint(force: bool = False) -> None:
+                if self._closed.is_set():
+                    return
+                seen_session = client.current_session
+                with self._connect_lock:
+                    if self._closed.is_set():
+                        return
+                    if not force and client.is_connected():
+                        return
+                    if (
+                        force
+                        and seen_session is not None
+                        and client.current_session is not seen_session
+                        and client.is_connected()
+                    ):
+                        return
+                    client.logger.info("Connecting to a new endpoint...")
+                    client.wss_uri = client.issue_new_wss_url()
+                    client.connect()
+                    client.logger.info("Connected to a new endpoint...")
+
+            client.connect_to_new_endpoint = connect_to_new_endpoint  # type: ignore[method-assign]
+
+            def run_current_session() -> None:
+                if self._closed.is_set() or client.closed:
+                    return
+                with client.connect_operation_lock:
+                    if self._closed.is_set() or client.closed:
+                        return
+                    session = client.current_session
+                    state = client.current_session_state
+                    if session is None or not session.is_active():
+                        return
+                    state.terminated = False
+                session_id = session.session_id
+                try:
+                    client.logger.info(
+                        "Starting to receive messages from a new connection (session id: %s)",
+                        session_id,
+                    )
+                    session.run_until_completion(state)
+                    client.logger.info(
+                        "Stopped receiving messages from a connection (session id: %s)",
+                        session_id,
+                    )
+                except Exception as exc:  # noqa: BLE001 - matches slack_sdk runner loop
+                    error_message = (
+                        f"Failed to start or stop the current session "
+                        f"(session id: {session_id}, error: {exc})"
+                    )
+                    if client.trace_enabled:
+                        client.logger.exception(error_message)
+                    else:
+                        client.logger.error(error_message)
+
+            client.current_session_runner.target = run_current_session
         if sdk_enqueue_message is not None:
             client.enqueue_message = enqueue_message  # type: ignore[assignment]
 
@@ -435,12 +672,23 @@ class SocketModeConnection(Connection):
     def close(self) -> None:
         self._closed.set()
         self._wakeup.set()
+        client = self._handler.client
+        if isinstance(client, SocketModeClient):
+            # Shutdown can wait up to ~5.5 s on connect_operation_lock while a refresh force-closes.
+            with client.connect_operation_lock:
+                client.closed = True
+                client.auto_reconnect_enabled = False
+                client.current_session_state.terminated = True
         try:
             self._handler.close()  # type: ignore[no-untyped-call]
         except Exception:  # pragma: no cover - best-effort teardown
             self._logger.exception("error closing socket mode handler")
+        if isinstance(client, SocketModeClient) and isinstance(
+            client.current_session, BuiltinConnection
+        ):
+            _force_close_session(client.current_session)
         try:
-            _stop_session_runner(self._handler.client)
+            _stop_session_runner(client)
         except Exception:  # pragma: no cover - best-effort teardown
             self._logger.exception("error stopping the socket mode session runner")
         if self._presence is not None:

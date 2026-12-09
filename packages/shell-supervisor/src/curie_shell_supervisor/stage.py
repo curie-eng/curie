@@ -194,18 +194,25 @@ def unpack(
 def _own(path: Path, uid: int | None, gid: int | None, *, dir_mode: int, file_mode: int) -> None:
     """Give ``path``'s tree to the child, owner-only, never following a link."""
 
-    for root, dirs, files in os.walk(path):
-        for name in dirs + files:
-            target = Path(root) / name
-            if uid is not None:
-                os.chown(target, uid, gid if gid is not None else -1, follow_symlinks=False)
-            if not target.is_symlink():
-                mode = (
-                    dir_mode if target.is_dir() else (os.lstat(target).st_mode & 0o100) | file_mode
-                )
-                os.chmod(target, mode)
+    target_gid = gid if gid is not None else -1
+    stack = [os.fspath(path)]
+    while stack:
+        directory = stack.pop()
+        with os.scandir(directory) as entries:
+            for entry in entries:
+                entry_path = entry.path
+                if uid is not None:
+                    os.chown(entry_path, uid, target_gid, follow_symlinks=False)
+                mode = entry.stat(follow_symlinks=False).st_mode
+                if stat.S_ISLNK(mode):
+                    continue
+                if stat.S_ISDIR(mode):
+                    os.chmod(entry_path, dir_mode)
+                    stack.append(entry_path)
+                else:
+                    os.chmod(entry_path, (mode & 0o100) | file_mode)
     if uid is not None:
-        os.chown(path, uid, gid if gid is not None else -1)
+        os.chown(path, uid, target_gid)
     os.chmod(path, dir_mode)
 
 

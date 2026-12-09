@@ -28,7 +28,7 @@ import logging
 import re
 import uuid
 from collections import OrderedDict
-from collections.abc import Callable, Coroutine
+from collections.abc import Callable, Coroutine, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Annotated, Any, Final, Literal, NoReturn
@@ -44,6 +44,7 @@ from pydantic import ValidationError
 from sqlalchemy import Text, cast, delete, func, select, text
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import AsyncSession
+from starlette.concurrency import run_in_threadpool
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from curie_api.crud import agents as crud_agents
@@ -635,6 +636,11 @@ async def _namespace_exists(
     return found is not None
 
 
+def _measure_sibling_sizes(rows: Sequence[Any]) -> dict[str, int]:
+    """Compute exact compact-JSON byte lengths for sibling rows off the event loop."""
+    return {other_key: _json_size(v) for other_key, v in rows}
+
+
 async def enforce_caps(
     session: AsyncSession,
     agent_id: uuid.UUID,
@@ -677,10 +683,15 @@ async def enforce_caps(
         )
 
     # Cap unit is compact json.dumps (ensure_ascii=True). jsonb::text is not
-    # byte-identical: object whitespace makes it an *upper* bound for ASCII
-    # JSON, but UTF-8 output is shorter than ensure_ascii escapes, so a
-    # multibyte sibling must take the exact fallback. The aggregates return
-    # two scalars; fetching sibling values is only the over-bound path.
+    # byte-identical: object whitespace makes it an upper bound for ASCII JSON,
+    # while non-ASCII UTF-8 characters expand under ensure_ascii (\uXXXX is 6
+    # bytes for 2- and 3-byte UTF-8, and surrogate pairs are 12 bytes for
+    # 4-byte UTF-8). Across every non-DEL Unicode code point,
+    # octet_length + 4 * (octet_length - length) = 5 * octet_length - 4 * length
+    # is an exact upper bound (1->1, 2->6, 3->11>=6, 4->16>=12). DEL (0x7f) is
+    # 1 byte in UTF-8 but escapes to \u007f (6 bytes) under ensure_ascii, so
+    # has_del triggers the exact fallback. Fetching sibling payloads only runs
+    # when that upper bound exceeds the cap (or DEL is present).
     sibling_filter = (
         WorkflowStateEntry.agent_id == agent_id,
         WorkflowStateEntry.binding_scope == scope,
@@ -692,29 +703,30 @@ async def enforce_caps(
         .where(*sibling_filter)
         .subquery()
     )
-    sibling_bound, has_multibyte = (
+    total_octets, total_chars, has_del = (
         await session.execute(
             select(
                 func.coalesce(func.sum(func.octet_length(sibling_text.c.json_text)), 0),
+                func.coalesce(func.sum(func.length(sibling_text.c.json_text)), 0),
                 func.coalesce(
-                    func.bool_or(
-                        func.octet_length(sibling_text.c.json_text)
-                        != func.length(sibling_text.c.json_text)
-                    ),
+                    func.bool_or(func.strpos(sibling_text.c.json_text, "\x7f") > 0),
                     False,
                 ),
             )
         )
     ).one()
-    sibling_bound_bytes = int(sibling_bound or 0)
-    if bool(has_multibyte) or (
+    sibling_bound_bytes = 5 * int(total_octets or 0) - 4 * int(total_chars or 0)
+    if bool(has_del) or (
         value_bytes + sibling_bound_bytes > settings.state_max_namespace_bytes
     ):
-        others = await session.execute(
-            select(WorkflowStateEntry.key, WorkflowStateEntry.value).where(*sibling_filter)
-        )
+        others = (
+            await session.execute(
+                select(WorkflowStateEntry.key, WorkflowStateEntry.value).where(*sibling_filter)
+            )
+        ).all()
         sizes = {key: value_bytes}
-        sizes.update((other_key, _json_size(v)) for other_key, v in others)
+        if others:
+            sizes.update(await run_in_threadpool(_measure_sibling_sizes, others))
         namespace_bytes = sum(sizes.values())
         if namespace_bytes > settings.state_max_namespace_bytes:
             # Name the key holding the most bytes (#2820), which is often not

@@ -354,6 +354,18 @@
       "schema_head": "0202",
       "schema_min": "0202"
     },
+    "0.17.7": {
+      "schema_head": "0202",
+      "schema_min": "0202"
+    },
+    "0.17.8": {
+      "schema_head": "0202",
+      "schema_min": "0202"
+    },
+    "0.17.9": {
+      "schema_head": "0202",
+      "schema_min": "0202"
+    },
     "0.8.0": {
       "schema_head": "0036",
       "schema_min": "0001"

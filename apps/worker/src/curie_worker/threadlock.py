@@ -276,6 +276,14 @@ class ThreadLock:
         finally:
             self._held_tokens.discard(token)
 
+    async def _release_owned(self, key: str, token: str) -> bool:
+        """Atomically verify token ownership and delete the lock in one Lua RTT."""
+        try:
+            released = await self._redis.eval(_RELEASE_LUA, 1, key, token)
+            return bool(released)
+        finally:
+            self._held_tokens.discard(token)
+
     async def _renew(self, key: str, token: str) -> bool:
         renewed = await self._redis.eval(_RENEW_LUA, 1, key, token, self._ttl_ms)
         return bool(renewed)
@@ -307,8 +315,17 @@ class ThreadLock:
             renewer.cancel()
             with suppress(asyncio.CancelledError):
                 await renewer
-            try:
-                if not body_failed:
-                    await lease.ensure_owned()
-            finally:
+            if body_failed:
                 await self.release(key, token)
+            elif lease.lost:
+                await self.release(key, token)
+                raise LockLeaseLost(key)
+            else:
+                try:
+                    released = await self._release_owned(key, token)
+                except Exception as exc:
+                    lease.mark_lost()
+                    raise LockLeaseLost(key) from exc
+                if not released:
+                    lease.mark_lost()
+                    raise LockLeaseLost(key)

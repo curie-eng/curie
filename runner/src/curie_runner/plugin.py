@@ -26,6 +26,7 @@ import logging
 import os
 import re
 from collections.abc import Callable, Mapping
+from functools import lru_cache
 from pathlib import Path
 from typing import Any, cast
 
@@ -106,15 +107,35 @@ class PluginBundleError(RuntimeError):
     """Raised when the mounted plugin bundle fails validation."""
 
 
-def _load_bundle_config(plugin_dir: str | None) -> dict[str, Any]:
-    """Strict Curie sidecar, separate from the frozen plugin manifest."""
+@lru_cache(maxsize=32)
+def _read_plugin_manifest_cached(
+    path_str: str, mtime_ns: int, ctime_ns: int, size: int, ino: int
+) -> PluginManifest:
+    del mtime_ns, ctime_ns, size, ino
+    return PluginManifest.model_validate(json.loads(Path(path_str).read_text(encoding="utf-8")))
+
+
+def load_plugin_manifest(plugin_dir: str | Path | None) -> PluginManifest | None:
+    """Read and validate the bundle's ``plugin.json`` with a stat-keyed cache."""
     if not plugin_dir:
-        return {}
-    config_path = Path(plugin_dir) / BUNDLE_CONFIG_NAME
+        return None
+    manifest_path = resolve_manifest(plugin_dir)
+    if manifest_path is None:
+        return None
+    st = manifest_path.stat()
+    return _read_plugin_manifest_cached(
+        str(manifest_path), st.st_mtime_ns, st.st_ctime_ns, st.st_size, st.st_ino
+    )
+
+
+@lru_cache(maxsize=32)
+def _read_bundle_config_cached(
+    path_str: str, mtime_ns: int, ctime_ns: int, size: int, ino: int
+) -> tuple[bool, FinalAnswerPolicy | None, dict[str, Any]]:
+    del mtime_ns, ctime_ns, size, ino
+    config_path = Path(path_str)
     try:
         raw = config_path.read_text(encoding="utf-8")
-    except FileNotFoundError:
-        return {}
     except (OSError, UnicodeError) as exc:
         raise PluginBundleError(f"cannot read {config_path}") from exc
     try:
@@ -126,25 +147,51 @@ def _load_bundle_config(plugin_dir: str | None) -> dict[str, Any]:
     unknown = sorted(set(loaded) - {"webSearch", "finalAnswer"})
     if unknown:
         raise PluginBundleError(f"invalid {config_path}: unknown key(s): {', '.join(unknown)}")
-    if not isinstance(loaded.get("webSearch", True), bool):
+    web_search = loaded.get("webSearch", True)
+    if not isinstance(web_search, bool):
         raise PluginBundleError(f"invalid {config_path}: webSearch must be a JSON boolean")
+    final_answer: FinalAnswerPolicy | None = None
     if "finalAnswer" in loaded:
         try:
-            FinalAnswerPolicy.parse(loaded["finalAnswer"])
+            final_answer = FinalAnswerPolicy.parse(loaded["finalAnswer"])
         except ValueError as exc:
             raise PluginBundleError(f"invalid {config_path}: {exc}") from exc
-    return loaded
+    return web_search, final_answer, loaded
+
+
+def _load_bundle_config_parsed(
+    plugin_dir: str | None,
+) -> tuple[bool, FinalAnswerPolicy | None, dict[str, Any]]:
+    if not plugin_dir:
+        return True, None, {}
+    config_path = Path(plugin_dir) / BUNDLE_CONFIG_NAME
+    try:
+        st = config_path.stat()
+    except FileNotFoundError:
+        return True, None, {}
+    except OSError as exc:
+        raise PluginBundleError(f"cannot read {config_path}") from exc
+    return _read_bundle_config_cached(
+        str(config_path), st.st_mtime_ns, st.st_ctime_ns, st.st_size, st.st_ino
+    )
+
+
+def _load_bundle_config(plugin_dir: str | None) -> dict[str, Any]:
+    """Strict Curie sidecar, separate from the frozen plugin manifest."""
+    _, _, loaded = _load_bundle_config_parsed(plugin_dir)
+    return dict(loaded)
 
 
 def load_bundle_web_search_enabled(plugin_dir: str | None) -> bool:
     """Return provider web-search policy, default on (ADR 0138)."""
-    return bool(_load_bundle_config(plugin_dir).get("webSearch", True))
+    web_search, _, _ = _load_bundle_config_parsed(plugin_dir)
+    return web_search
 
 
 def load_bundle_final_answer(plugin_dir: str | None) -> FinalAnswerPolicy | None:
     """Absent policy preserves unconstrained publication (ADR 0227)."""
-    config = _load_bundle_config(plugin_dir)
-    return FinalAnswerPolicy.parse(config["finalAnswer"]) if "finalAnswer" in config else None
+    _, final_answer, _ = _load_bundle_config_parsed(plugin_dir)
+    return final_answer
 
 
 def load_bundle_platform_slack_grants(plugin_dir: str | None) -> frozenset[str]:
@@ -156,15 +203,11 @@ def load_bundle_platform_slack_grants(plugin_dir: str | None) -> frozenset[str]:
     the gate that refuses such a bundle at startup.
     """
 
-    if not plugin_dir:
-        return frozenset()
-    manifest_path = resolve_manifest(plugin_dir)
-    if manifest_path is None:
-        return frozenset()
     try:
-        data = json.loads(manifest_path.read_text(encoding="utf-8"))
-        manifest = PluginManifest.model_validate(data)
+        manifest = load_plugin_manifest(plugin_dir)
     except (json.JSONDecodeError, ValueError, OSError):
+        return frozenset()
+    if manifest is None:
         return frozenset()
     return manifest.platform_slack_grants()
 
@@ -181,15 +224,11 @@ def load_bundle_system_prompt(plugin_dir: str | None) -> str | None:
     the authoritative validation gate, so this reader stays quiet.
     """
 
-    if not plugin_dir:
-        return None
-    manifest_path = resolve_manifest(plugin_dir)
-    if manifest_path is None:
-        return None
     try:
-        data = json.loads(manifest_path.read_text(encoding="utf-8"))
-        manifest = PluginManifest.model_validate(data)
+        manifest = load_plugin_manifest(plugin_dir)
     except (json.JSONDecodeError, ValueError, OSError):
+        return None
+    if manifest is None:
         return None
     return manifest.systemPrompt
 
@@ -315,10 +354,9 @@ def bundle_mcp_servers(plugin_dir: str | None) -> dict[str, Any]:
     if not plugin_dir:
         return {}
     root = Path(plugin_dir)
-    manifest_path = resolve_manifest(root)
-    if manifest_path is None:
+    manifest = load_plugin_manifest(root)
+    if manifest is None:
         return {}
-    manifest = PluginManifest.model_validate(json.loads(manifest_path.read_text(encoding="utf-8")))
     declarations: list[object] = []
     if isinstance(manifest.mcpServers, dict):
         declarations.append(manifest.mcpServers)
@@ -384,10 +422,9 @@ def bundle_skill_names(plugin_dir: str | None) -> list[str]:
     if not plugin_dir:
         return []
     root = Path(plugin_dir)
-    manifest_path = resolve_manifest(root)
-    if manifest_path is None:
+    manifest = load_plugin_manifest(root)
+    if manifest is None:
         return []
-    manifest = PluginManifest.model_validate(json.loads(manifest_path.read_text(encoding="utf-8")))
     skills_dir = root / "skills"
     if not skills_dir.is_dir():
         return []

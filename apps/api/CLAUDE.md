@@ -19,6 +19,22 @@ worker, Postgres, RustFS/S3, Langfuse, and GitHub.
   independent dispatcher/API key. Resolver identity and channel are derived
   from those credentials, never the request body. Do not add another auth
   scheme without an Accepted ADR.
+- **A console write must name the identity its cookie is live for.** Browser
+  tabs share one session cookie, so a sign-in in one tab swaps the credential
+  under a form open in another. `ExpectedPrincipalMiddleware`
+  (`expected_principal.py`), registered outside the identity fence, is the
+  one place that compares the console's percent-encoded
+  `X-Curie-Expected-Principal` (`<kind>:<subject>` as `GET /console/session`
+  returns it) with the live cookie row on every unsafe method, and refuses a
+  mismatch with 409 `expected_principal_mismatch` before the route runs. A
+  live cookie without the header is refused (409
+  `expected_principal_required`) only when the request carries
+  `Sec-Fetch-Mode`, i.e. a browser sent it: the CLI's owner client
+  authenticates with a copied cookie and `Origin` and must keep working. No
+  cookie, a dead cookie, the login-code exchange and the identity connect
+  confirm form pass through, and a foreign origin passes without a session
+  read so the route's own origin check still refuses it first. Do not repeat
+  this comparison per route.
 - **The `state` router authenticates differently, on purpose (ADR-0033, #410).**
   `require_state_access` (`routers/state.py`) accepts EITHER the platform key OR a
   scoped, path-`agent_id`-bound `state` token minted by the worker for the

@@ -49,7 +49,7 @@ pytestmark = pytest.mark.skipif(
 )
 
 BASE_IMAGE = (
-    "python:3.13.15-slim@sha256:9d2e5553305c7c7b0097999bb17187c69b921ccd6bc9d40e4bb5ebe652c00285"
+    "python:3.13.18-slim@sha256:168d3a5d10f2152f8e8d77b6843ac82c22a846cfefeef7afdf9aa630404e82a7"
 )
 GATEWAY_NS, LAUNCH_NS, ORDINARY_NS = "curie-gw", "curie-launch", "curie-ordinary"
 SERVICE = f"provider-gateway.{GATEWAY_NS}.svc"

@@ -330,3 +330,46 @@ def test_claim_environment_refuses_a_symlink_and_nonregular_file(tmp_path: Path)
     os.mkfifo(source, 0o400)
     with pytest.raises((OSError, ValueError)):
         claim_environment({"CURIE_SHELL_CLAIM_ENV_FILE": str(source)})
+
+
+def test_own_sets_modes_on_dirs_files_and_skips_symlinks_without_lstat(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    tree = tmp_path / "workspace"
+    nested = tree / "sub"
+    nested.mkdir(parents=True)
+    plain = nested / "readme.txt"
+    plain.write_text("hello")
+    plain.chmod(0o644)
+    script = nested / "run.sh"
+    script.write_text("#!/bin/sh\n")
+    script.chmod(0o755)
+
+    outside_file = tmp_path / "outside.txt"
+    outside_file.write_text("outside")
+    outside_file.chmod(0o644)
+    outside_dir = tmp_path / "outside_dir"
+    outside_dir.mkdir()
+    outside_dir.chmod(0o755)
+
+    (nested / "link-to-file").symlink_to(outside_file)
+    (nested / "link-to-dir").symlink_to(outside_dir)
+
+    lstat_calls = 0
+    real_lstat = os.lstat
+
+    def counting_lstat(path: str | os.PathLike[str], *args: object, **kwargs: object) -> object:
+        nonlocal lstat_calls
+        lstat_calls += 1
+        return real_lstat(path, *args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(os, "lstat", counting_lstat)
+    stage._own(tree, None, None, dir_mode=0o700, file_mode=0o600)
+
+    assert lstat_calls == 0
+    assert stat.S_IMODE(tree.stat().st_mode) == 0o700
+    assert stat.S_IMODE(nested.stat().st_mode) == 0o700
+    assert stat.S_IMODE(plain.stat().st_mode) == 0o600
+    assert stat.S_IMODE(script.stat().st_mode) == 0o700
+    assert stat.S_IMODE(outside_file.stat().st_mode) == 0o644
+    assert stat.S_IMODE(outside_dir.stat().st_mode) == 0o755

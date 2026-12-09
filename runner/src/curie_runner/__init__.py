@@ -9,45 +9,93 @@ flags non-idempotent tool calls, loads a validated plugin bundle, exports gen_ai
 OTel spans to the collector, and rehydrates from a history ref on start.
 """
 
-from .adapter import ClaudeAgentSession, ModelSession, build_options
-from .budget import BUDGET_CLASSIFICATION, BudgetTracker
-from .config import RunnerConfig
-from .conformance import conformance_producer
-from .fake import FakeModelSession
-from .harness import HarnessContribution, discover_contributions, resolve_harness
-from .hooks import load_bundle_hooks
-from .memory import (
-    ConsolidationResult,
-    MemoryError,
-    MemoryRecord,
-    MemoryStore,
-    NullMemoryStore,
-    Provenance,
-    StateApiMemoryStore,
-    SupportsReplace,
-    consolidate_memory,
-    consolidate_records,
-    format_memory_preamble,
-    merge_provenance,
-    resolve_memory,
-)
-from .otel import SCHEMA_VERSION, RunTracer, SpanAttributeKey, build_tracer_provider
-from .plugin import (
-    PluginBundleError,
-    load_bundle_system_prompt,
-    load_bundle_web_search_enabled,
-    load_plugins,
-)
-from .server import create_app
-from .session import SessionRunner
-from .side_effects import (
-    CLAUDE_READONLY_TOOLS,
-    DEFAULT_IDEMPOTENT_TOOLS,
-    PLATFORM_IDEMPOTENT_TOOLS,
-    SideEffectClassifier,
-)
+from __future__ import annotations
+
+import importlib
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from .adapter import ClaudeAgentSession, ModelSession, build_options
+    from .budget import BUDGET_CLASSIFICATION, BudgetTracker
+    from .config import RunnerConfig
+    from .conformance import conformance_producer
+    from .fake import FakeModelSession
+    from .harness import HarnessContribution, discover_contributions, resolve_harness
+    from .hooks import load_bundle_hooks
+    from .memory import (
+        ConsolidationResult,
+        MemoryError,
+        MemoryRecord,
+        MemoryStore,
+        NullMemoryStore,
+        Provenance,
+        StateApiMemoryStore,
+        SupportsReplace,
+        consolidate_memory,
+        consolidate_records,
+        format_memory_preamble,
+        merge_provenance,
+        resolve_memory,
+    )
+    from .otel import SCHEMA_VERSION, RunTracer, SpanAttributeKey, build_tracer_provider
+    from .plugin import (
+        PluginBundleError,
+        load_bundle_system_prompt,
+        load_bundle_web_search_enabled,
+        load_plugins,
+    )
+    from .server import create_app
+    from .session import SessionRunner
+    from .side_effects import (
+        CLAUDE_READONLY_TOOLS,
+        DEFAULT_IDEMPOTENT_TOOLS,
+        PLATFORM_IDEMPOTENT_TOOLS,
+        SideEffectClassifier,
+    )
 
 __version__ = "0.0.0"
+
+_LAZY_EXPORTS: dict[str, str] = {
+    "ModelSession": ".adapter",
+    "ClaudeAgentSession": ".adapter",
+    "build_options": ".adapter",
+    "BudgetTracker": ".budget",
+    "BUDGET_CLASSIFICATION": ".budget",
+    "RunnerConfig": ".config",
+    "conformance_producer": ".conformance",
+    "FakeModelSession": ".fake",
+    "RunTracer": ".otel",
+    "build_tracer_provider": ".otel",
+    "SpanAttributeKey": ".otel",
+    "SCHEMA_VERSION": ".otel",
+    "PluginBundleError": ".plugin",
+    "load_plugins": ".plugin",
+    "load_bundle_system_prompt": ".plugin",
+    "load_bundle_web_search_enabled": ".plugin",
+    "load_bundle_hooks": ".hooks",
+    "create_app": ".server",
+    "SessionRunner": ".session",
+    "SideEffectClassifier": ".side_effects",
+    "DEFAULT_IDEMPOTENT_TOOLS": ".side_effects",
+    "CLAUDE_READONLY_TOOLS": ".side_effects",
+    "PLATFORM_IDEMPOTENT_TOOLS": ".side_effects",
+    "MemoryStore": ".memory",
+    "MemoryRecord": ".memory",
+    "Provenance": ".memory",
+    "NullMemoryStore": ".memory",
+    "StateApiMemoryStore": ".memory",
+    "MemoryError": ".memory",
+    "resolve_memory": ".memory",
+    "format_memory_preamble": ".memory",
+    "SupportsReplace": ".memory",
+    "ConsolidationResult": ".memory",
+    "consolidate_memory": ".memory",
+    "consolidate_records": ".memory",
+    "merge_provenance": ".memory",
+    "HarnessContribution": ".harness",
+    "discover_contributions": ".harness",
+    "resolve_harness": ".harness",
+}
 
 __all__ = [
     "ModelSession",
@@ -90,3 +138,17 @@ __all__ = [
     "discover_contributions",
     "resolve_harness",
 ]
+
+
+def __getattr__(name: str) -> Any:
+    module_name = _LAZY_EXPORTS.get(name)
+    if module_name is None:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    module = importlib.import_module(module_name, __name__)
+    value = getattr(module, name)
+    globals()[name] = value
+    return value
+
+
+def __dir__() -> list[str]:
+    return sorted(set(globals()) | set(__all__))

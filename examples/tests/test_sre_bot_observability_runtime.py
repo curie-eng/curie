@@ -43,6 +43,23 @@ RELEASE = "curie"
 AGENT = "sre-bot"
 NAMESPACE = "curie"
 CONNECTOR_PORT = 8000
+CANDIDATE_IMAGES_ENV = "CURIE_C4_CANDIDATE_IMAGES"
+CANDIDATE_RUNNER_IMAGE_ENV = "CURIE_E2E_CANDIDATE_RUNNER_IMAGE"
+
+
+def _supplied_candidate_runner_image() -> str | None:
+    """Resolve a caller-supplied candidate runner image, or None to build from source."""
+    direct = os.environ.get(CANDIDATE_RUNNER_IMAGE_ENV, "").strip()
+    if direct:
+        return direct
+    template = os.environ.get(CANDIDATE_IMAGES_ENV, "").strip()
+    if not template:
+        return None
+    if "{component}" not in template:
+        raise RuntimeError(
+            f"{CANDIDATE_IMAGES_ENV} must include the '{{component}}' placeholder: {template}"
+        )
+    return template.format(component="runner")
 
 
 MCP_PROBE = r"""
@@ -519,6 +536,7 @@ class RuntimeStack:
     tempo_connector_image: str
     candidate_runner_image: str
     invalid_token: str = field(repr=False)
+    owns_candidate_runner_image: bool = True
 
     def connector_url(self, connector: str) -> str:
         return f"http://{service_dns(RELEASE, AGENT, connector, NAMESPACE)}:{CONNECTOR_PORT}/mcp"
@@ -681,6 +699,9 @@ def _run_container(
 
 
 def _build_candidate_runner(stack: RuntimeStack) -> None:
+    if not stack.owns_candidate_runner_image:
+        _docker("image", "inspect", stack.candidate_runner_image, timeout=60)
+        return
     # `curie build --tag` delegates to this exact Dockerfile and build context.
     # The Python CI job does not install the Rust CLI, so the proof invokes the
     # same build directly and gives it a tag owned only by this fixture.
@@ -742,8 +763,9 @@ def _start_runtime_stack(root: Path) -> RuntimeStack:
     back = f"curie-obs-back-{suffix}"
     invalid = f"curie-obs-invalid-{suffix}"
     images, tempo_envelope = _write_runtime_configs(root)
+    supplied_runner_image = _supplied_candidate_runner_image()
     tempo_connector_image = f"curie-sre-bot-tempo-runtime:{suffix}"
-    candidate_runner_image = f"curie-sre-bot-runner-runtime:{suffix}"
+    candidate_runner_image = supplied_runner_image or f"curie-sre-bot-runner-runtime:{suffix}"
     stack = RuntimeStack(
         suffix=suffix,
         front_network=front,
@@ -764,6 +786,7 @@ def _start_runtime_stack(root: Path) -> RuntimeStack:
         tempo_connector_image=tempo_connector_image,
         candidate_runner_image=candidate_runner_image,
         invalid_token=f"invalid-{uuid.uuid4().hex}",
+        owns_candidate_runner_image=supplied_runner_image is None,
     )
     try:
         _docker("network", "create", front)
@@ -1034,7 +1057,8 @@ def _stop_runtime_stack(stack: RuntimeStack) -> None:
     _docker("network", "rm", stack.back_network, check=False, timeout=30)
     _docker("network", "rm", stack.invalid_network, check=False, timeout=30)
     _docker("image", "rm", "-f", stack.tempo_connector_image, check=False, timeout=30)
-    _docker("image", "rm", "-f", stack.candidate_runner_image, check=False, timeout=30)
+    if stack.owns_candidate_runner_image:
+        _docker("image", "rm", "-f", stack.candidate_runner_image, check=False, timeout=30)
     for volume in reversed(stack.volumes):
         _docker("volume", "rm", "-f", volume, check=False, timeout=30)
 
@@ -1045,7 +1069,10 @@ def _stop_runtime_stack(stack: RuntimeStack) -> None:
     for network in (stack.front_network, stack.back_network, stack.invalid_network):
         if _docker("network", "inspect", network, check=False, timeout=15).returncode == 0:
             remaining.append(f"network:{network}")
-    for image_name in (stack.tempo_connector_image, stack.candidate_runner_image):
+    owned_images = [stack.tempo_connector_image]
+    if stack.owns_candidate_runner_image:
+        owned_images.append(stack.candidate_runner_image)
+    for image_name in owned_images:
         if _docker("image", "inspect", image_name, check=False, timeout=15).returncode == 0:
             remaining.append(f"image:{image_name}")
     for volume in stack.volumes:

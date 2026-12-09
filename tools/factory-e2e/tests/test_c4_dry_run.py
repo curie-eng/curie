@@ -54,6 +54,7 @@ from urllib.parse import unquote, urlsplit
 import httpx
 import pytest
 import yaml
+from kind_install import supplied_api_image, supplied_candidate_cli
 
 ROOT = Path(__file__).resolve().parents[3]
 PREFIX = "test-4626"
@@ -328,57 +329,79 @@ def source_candidate(request: pytest.FixtureRequest) -> Candidate:
             shutil.rmtree(directory)
 
     request.addfinalizer(cleanup)
-    source = directory / "source"
-    shutil.copytree(
-        ROOT,
-        source,
-        ignore=shutil.ignore_patterns(
-            ".git",
-            ".worktrees",
-            ".projects",
-            ".venv",
-            "venv",
-            "node_modules",
-            "target",
-            "__pycache__",
-            ".pytest_cache",
-            ".mypy_cache",
-            ".ruff_cache",
-            ".env",
-        ),
-    )
+    try:
+        prebuilt_cli = supplied_candidate_cli()
+        supplied = supplied_api_image()
+    except RuntimeError as error:
+        raise InfrastructureError(str(error)) from None
+    if prebuilt_cli is None or supplied is None:
+        source = directory / "source"
+        shutil.copytree(
+            ROOT,
+            source,
+            ignore=shutil.ignore_patterns(
+                ".git",
+                ".worktrees",
+                ".projects",
+                ".venv",
+                "venv",
+                "node_modules",
+                "target",
+                "__pycache__",
+                ".pytest_cache",
+                ".mypy_cache",
+                ".ruff_cache",
+                ".env",
+            ),
+        )
+    else:
+        source = ROOT
     env.update(
         {
             "CARGO_TARGET_DIR": str(directory / "cargo-target"),
-            "CARGO_BUILD_JOBS": "2",
             "CURIE_CONFIG_DIR": str(directory / "curie-config"),
             "XDG_CONFIG_HOME": str(directory / "config"),
             "XDG_CACHE_HOME": str(directory / "cache"),
         }
     )
-    _command(
-        [
-            "cargo",
-            "build",
-            "--locked",
-            "--manifest-path",
-            str(source / "cli/Cargo.toml"),
-            "--bin",
-            "curie",
-        ],
-        env=env,
-        cwd=source,
-        timeout=1800,
-    )
-    binary = directory / "cargo-target/debug/curie"
+    if prebuilt_cli is not None:
+        binary = prebuilt_cli
+    else:
+        _command(
+            [
+                "cargo",
+                "build",
+                "--locked",
+                "--manifest-path",
+                str(source / "cli/Cargo.toml"),
+                "--bin",
+                "curie",
+            ],
+            env=env,
+            cwd=source,
+            timeout=1800,
+        )
+        binary = directory / "cargo-target/debug/curie"
     _command([str(binary), "--version"], env=env, cwd=source)
-    image_started = True
-    _command(
-        ["docker", "build", "-f", str(source / "apps/api/Dockerfile"), "-t", image, str(source)],
-        env=env,
-        cwd=source,
-        timeout=1800,
-    )
+    if supplied:
+        _command(["docker", "image", "inspect", supplied], env=env, cwd=source)
+        image = supplied
+    else:
+        image_started = True
+        _command(
+            [
+                "docker",
+                "build",
+                "-f",
+                str(source / "apps/api/Dockerfile"),
+                "-t",
+                image,
+                str(source),
+            ],
+            env=env,
+            cwd=source,
+            timeout=1800,
+        )
     return Candidate(directory, source, binary, image, env)
 
 
