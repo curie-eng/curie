@@ -40,6 +40,7 @@ from proactive_ci_relay_live import (
     running_relay,
     running_scripted_model,
 )
+from proactive_ci_scope import DEFERRED
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -2459,6 +2460,9 @@ def live_scheduled_repair(
             assert policy_before is not None
             if on_seed is not None:
                 on_seed(result)
+            if config["scheduled_repair"]["followup"].get("model_mode") == DEFERRED:
+                # The slot plan leaves the follow-up out: no session, no stage.
+                return {**result, "followup": None}
             try:
                 followup = _raised_level_repair(
                     config,
