@@ -684,6 +684,17 @@ The creation response carries `delivery` (mode, identity, installation and the r
 Slack user id). The key is present only for a DM approval, and a duplicate creation
 recomputes it from the stored row.
 
+The selected approver does not need to have messaged a bot first. When the tenant holds no
+principal for them yet, the final write records one from that same verified lookup, through
+the lifecycle application an invocation uses, so the issuer, subject, kind and status come
+from the identity provider and never from the ticket. The lookup runs after the requester's
+own check, at a lifecycle generation the write then requires unchanged. An existing principal
+is left as it is: a disabled or revoked one still refuses
+`approval_ticket_approver_inactive` until the person's own turn or answer observes them
+active. Any later refusal, such as `approval_ticket_outside_ceiling`, rolls the new principal
+back with everything else. A dynamic route that is not a DM route makes no recipient lookup,
+so it still needs each selected person to have an active principal.
+
 The worker posts one card with the recipient's user id as the channel and registers the DM
 channel Slack returns through `POST /v1/internal/identity/approvals/{id}/card` (worker token
 only). Registration binds the approval id, the original creation context, the bot identity
