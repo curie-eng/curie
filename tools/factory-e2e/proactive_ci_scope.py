@@ -95,15 +95,25 @@ DEFERRED = "deferred"
 FOLLOWUP_DEFERRED = "raised_level_deferred"
 
 
+def spec_followup_deferred(spec: dict[str, Any]) -> bool:
+    """Whether a slack-always plan leaves its raised-level follow-up out.
+
+    Only a live plan may defer it, and a deferred follow-up carries no slot."""
+
+    follow = spec.get("followup")
+    if not isinstance(follow, dict) or follow.get("model_mode") != DEFERRED:
+        return False
+    if follow.get("slot") is not None or spec.get("model_mode") != "live":
+        raise Unverified("scheduled_followup_deferral_invalid")
+    return True
+
+
 def followup_deferred(plans: dict[str, Any]) -> bool:
     """Whether the campaign's slot plan leaves the raised-level follow-up out."""
 
-    follow = plans.get("slack-always", {}).get("followup", {})
-    if follow.get("model_mode") != DEFERRED:
+    if not spec_followup_deferred(plans.get("slack-always", {})):
         return False
-    if follow.get("slot") is not None or any(
-        plan.get("model_mode") != "live" for plan in plans.values()
-    ):
+    if any(plan.get("model_mode") != "live" for plan in plans.values()):
         raise Unverified("scheduled_followup_deferral_invalid")
     return True
 

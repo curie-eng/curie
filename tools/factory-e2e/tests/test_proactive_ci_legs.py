@@ -24,6 +24,7 @@ import proactive_ci
 import proactive_ci_admission
 import proactive_ci_live
 import proactive_ci_preflight
+import proactive_ci_scope
 import pytest
 from proactive_ci import ADMISSION_STEPS, ROOT
 from proactive_ci_admission import (
@@ -5142,19 +5143,30 @@ def test_campaign_slot_plan_orders_the_seeds_and_defers_the_follow_up(tmp_path, 
     ]
 
 
-def test_campaign_slot_plan_never_starts_a_two_session_seed_with_one_slot_left(monkeypatch):
+def test_campaign_slot_plan_never_starts_a_two_session_seed_with_one_slot_left(
+    tmp_path, monkeypatch
+):
+    """The plan shifted one slot on: slack-always, last, would start on slot 12
+    with its resume on 13. Every stage before it fits; the plan is refused there."""
     config = {**slot_plan_config(), "ledger": "ledger"}
-    plans = config["campaign_seeds"]
-    plans["github-once"].update(slot=12)
-    plans["github-once"]["resume"]["slot"] = 13
-    _stub_slot_sessions(monkeypatch, 12)
+    for plan in config["campaign_seeds"].values():
+        plan["slot"] += 1
+        if "resume" in plan:
+            plan["resume"]["slot"] += 1
+    sessions = _stub_slot_sessions(monkeypatch, 7)
+    seen = []
+    monkeypatch.setattr(
+        proactive_ci_preflight, "campaign_preflight", lambda *a: seen.append(a[-1]) or {}
+    )
+    fixture = FixtureTarget(**config["fixture"])
+    proactive_ci._campaign_preflight(config, fixture, "c" * 40, tmp_path, {})
     with pytest.raises(
         Unverified,
-        match="campaign_slot_authorization_github-once_resume: authorized_slot_unavailable",
+        match=r"^campaign_slot_authorization_slack-always_resume: authorized_slot_unavailable$",
     ):
-        proactive_ci_preflight._slot_authorizations(
-            config, FixtureTarget(**config["fixture"]), "c" * 40, ("github-once",)
-        )
+        proactive_ci_preflight._slot_authorizations(config, fixture, "c" * 40, seen[0])
+    # The resume's session is built and refused at 13; no later stage is reached.
+    assert sessions[-3:] == [("unknown", 11), ("slack-always", 12), ("slack-always", 13)]
 
 
 def test_campaign_slot_plan_never_authorizes_a_deferred_follow_up(monkeypatch):
@@ -5169,7 +5181,7 @@ def test_campaign_slot_plan_never_authorizes_a_deferred_follow_up(monkeypatch):
 
 @pytest.mark.parametrize(
     "change",
-    ["duplicate_slot", "missing_slot", "deferred_with_slot", "deferred_in_scripted_plan"],
+    ["duplicate_slot", "missing_slot", "deferred_with_slot"],
 )
 def test_campaign_slot_plan_refuses_an_unclear_plan(tmp_path, monkeypatch, change):
     config = {**slot_plan_config(), "ledger": "ledger"}
@@ -5178,18 +5190,14 @@ def test_campaign_slot_plan_refuses_an_unclear_plan(tmp_path, monkeypatch, chang
         plans["unknown"]["slot"] = 6
     elif change == "missing_slot":
         del plans["unknown"]["slot"]
-    elif change == "deferred_with_slot":
-        plans["slack-always"]["followup"]["slot"] = 13
     else:
-        plans["service"]["model_mode"] = "scripted"
+        plans["slack-always"]["followup"]["slot"] = 13
     monkeypatch.setattr(proactive_ci_preflight, "campaign_preflight", lambda *_: {})
     fixture = FixtureTarget(**config["fixture"])
     reason = (
         "scheduled_campaign_slot_plan_invalid"
         if change in ("duplicate_slot", "missing_slot")
         else "scheduled_followup_deferral_invalid"
-        if change == "deferred_with_slot"
-        else "campaign_preflight_slot_authorizations_mixed_models"
     )
     with pytest.raises(Unverified, match=reason):
         proactive_ci._campaign_preflight(config, fixture, "c" * 40, tmp_path, {})
@@ -5307,3 +5315,94 @@ def test_seeded_fixture_delivers_its_repository_guidance_to_the_runner(tmp_path,
     section = WorkspaceInstructions(output).load()
     assert section is not None
     assert "put the scale constant in" in section and "`src/scale.js`" in section
+
+
+def test_scripted_campaign_refuses_a_deferred_follow_up(tmp_path, monkeypatch):
+    """Only a live plan may defer: a scripted rehearsal never skips the follow-up."""
+    config = campaign_config()
+    for plan in config["campaign_seeds"].values():
+        plan["model_mode"] = "scripted"
+    config["campaign_seeds"]["slack-always"]["followup"]["model_mode"] = "deferred"
+    timeline = stub_campaign(monkeypatch)
+    with pytest.raises(Unverified, match="scheduled_followup_deferral_invalid"):
+        proactive_ci.execute("verify", "c" * 40, config, tmp_path, "all")
+    assert timeline == []
+
+
+def test_scope_case_follows_the_slot_plan_order(tmp_path, monkeypatch):
+    config = slot_plan_config()
+    plans = config["campaign_seeds"]
+    plans["slack-always"].update(slot=7)
+    plans["slack-always"]["resume"]["slot"] = 8
+    plans["github-once"].update(slot=9)
+    plans["github-once"]["resume"]["slot"] = 10
+    plans["unknown"].update(slot=11)
+    plans["unknown"]["resume"]["slot"] = 12
+    monkeypatch.setattr(proactive_ci, "_campaign_preflight", lambda *_: {})
+    timeline = stub_campaign(monkeypatch)
+    report = proactive_ci.execute("verify", "c" * 40, config, tmp_path, "scope")
+    assert [name for name, _ in timeline] == ["service", "slack-always", "github-once"]
+    assert report["status"] == "pending"
+
+
+def test_slack_always_case_with_a_deferred_follow_up_is_pending_never_pass(tmp_path, monkeypatch):
+    config = slot_plan_config()
+    monkeypatch.setattr(proactive_ci, "_campaign_preflight", lambda *_: {})
+    stub_campaign(monkeypatch)
+    report = proactive_ci.execute("verify", "c" * 40, config, tmp_path, "slack-always")
+    rows = {row["case"]: row for row in report["cases"]}
+    assert rows["slack-always"]["status"] == "pass"
+    assert (rows["scope"]["status"], rows["scope"]["reason"]) == (
+        "pending",
+        "raised_level_deferred",
+    )
+    assert report["status"] == "pending"
+
+
+def test_standalone_slack_always_repair_with_a_deferred_follow_up_is_pending(tmp_path, monkeypatch):
+    """Without a campaign the row is the seed's own: it cannot pass while its
+    follow-up never ran."""
+    from proactive_ci_fixture import SEEDS
+
+    target = FixtureTarget(**{**TARGET, "assertion": SEEDS["slack-always"].assertion})
+    config = {
+        "mode": "live",
+        "fixture": dataclasses.asdict(target),
+        "scheduled_repair": {
+            "seed": "slack-always",
+            "model_mode": "live",
+            "head_sha": target.head_sha,
+            "followup": {"model_mode": "deferred", "head_sha": "1" * 40},
+        },
+    }
+    seen = []
+
+    def repair(config, target, _sha, _evidence, on_seed=None):
+        seen.append(proactive_ci_scope.spec_followup_deferred(config["scheduled_repair"]))
+        return {
+            **recorded_repair("slack-always", target),
+            "followup": {"status": "pending", "reason": "raised_level_deferred"},
+        }
+
+    monkeypatch.setattr(proactive_ci, "run_leg", lambda *_: {"status": "pass"})
+    monkeypatch.setattr(proactive_ci_live, "live_scheduled_repair", repair)
+    report = proactive_ci.execute("verify", "c" * 40, config, tmp_path, "slack-always")
+    row = next(row for row in report["cases"] if row["case"] == "slack-always")
+    assert seen == [True]
+    assert (row["status"], row["reason"]) == ("pending", "raised_level_deferred")
+    assert row["pending_stages"] == ["raised-level"]
+    assert report["status"] != "pass"
+
+
+def test_a_deferred_follow_up_must_be_live_and_slotless():
+    import proactive_ci_scope as scope
+
+    live = {"model_mode": "live", "followup": {"model_mode": "deferred"}}
+    assert scope.spec_followup_deferred(live) is True
+    assert scope.spec_followup_deferred({"model_mode": "live", "followup": {}}) is False
+    for spec in (
+        {"model_mode": "scripted", "followup": {"model_mode": "deferred"}},
+        {"model_mode": "live", "followup": {"model_mode": "deferred", "slot": 13}},
+    ):
+        with pytest.raises(Unverified, match="scheduled_followup_deferral_invalid"):
+            scope.spec_followup_deferred(spec)

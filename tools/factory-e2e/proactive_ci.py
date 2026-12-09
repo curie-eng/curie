@@ -288,6 +288,19 @@ def verify(
             live_repair = live_scheduled_repair(
                 config, fixture, candidate, evidence / SERVICE_INSTALL
             )
+            follow = live_repair.get("followup")
+            if (
+                seed == "slack-always"
+                and isinstance(follow, dict)
+                and follow.get("status") == "pending"
+            ):
+                # The follow-up never ran, so the row cannot pass on its seed alone.
+                live_repair = {
+                    **live_repair,
+                    "status": "pending",
+                    "reason": follow.get("reason"),
+                    "pending_stages": ["raised-level"],
+                }
             if seed == "unknown" and live_repair["status"] == "pass":
                 from proactive_ci_scope import record_seed
 
@@ -553,7 +566,7 @@ def verify_live_campaign(
     plans = config["campaign_seeds"]
     if not isinstance(plans, dict) or set(plans) != set(LIVE_SEEDS):
         raise Unverified("scheduled_campaign_seed_set_invalid")
-    order = SCOPE_SEEDS if only_scope else campaign_order(plans)
+    order = tuple(seed for seed in campaign_order(plans) if not only_scope or seed in SCOPE_SEEDS)
     deferred = followup_deferred(plans)
     reused = {seed: read_seed(evidence, seed, candidate, config, fixture) for seed in LIVE_SEEDS}
     preflight = _campaign_preflight(config, fixture, candidate, evidence, reused)
@@ -665,6 +678,8 @@ def verify_live_campaign(
                 rows["scope"]["status"]
                 if row_case is None
                 else "fail"
+                if any(row["status"] == "fail" for row in cases)
+                else "pending"
                 if any(row["status"] != "pass" for row in cases)
                 else "pass"
             ),
