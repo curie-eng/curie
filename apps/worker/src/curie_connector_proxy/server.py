@@ -29,7 +29,7 @@ loopback for the decision of an approval its own ticket created, by POSTing
 ``{"nonce": ...}`` to ``/_curie/approval-status``. The proxy signs the API call
 with its own identity, which the implementation never holds, and returns the
 API's closed answer. Every spelling of that path is answered here and never
-forwarded to the implementation.
+forwarded to the implementation, unless the bundle declared a route on it.
 """
 
 from __future__ import annotations
@@ -1281,7 +1281,11 @@ async def _decide_and_forward(
     # asked about answering as though it had been. A middleware runs around
     # routing's result either way, so every request, matched or not, is
     # decided and never silently let through to the router's default.
-    if _spelling(request.rel_url.raw_path) == _spelling(APPROVAL_STATUS_PATH):
+    if _spelling(request.rel_url.raw_path) == _spelling(APPROVAL_STATUS_PATH) and not any(
+        _spelling(declared.path) == _spelling(APPROVAL_STATUS_PATH)
+        for declared in request.app[_CONFIG].routes
+    ):
+        # A route a bundle already declared on this path keeps it (ADR 0301).
         return await _approval_status(request)
     route = _route(request)
     # ADR 0240 decision 3: a declared route admits only a ``ccr``, and every

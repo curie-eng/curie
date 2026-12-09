@@ -58,7 +58,7 @@ from curie_worker.connector_proxy_identity import ProxyIdentitySpec, generate_pr
 from nacl.signing import SigningKey
 from role_policy_support import run
 from sqlalchemy import text
-from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
 from apps.api.tests.test_connector_workload_exchange import _make_tls_bundle, _sign_proxy_auth
 from apps.api.tests.test_http_approval_creation import RECORD_FIELDS, canonical, digest, opened
@@ -324,10 +324,15 @@ def test_only_the_owning_connector_of_the_owning_agent_learns_anything(
     assert _status(case, nonce)["status"] == "rejected"
 
 
-def test_proxy_authentication_is_required_before_the_body_is_read(
+def test_proxy_authentication_is_required_before_any_field_is_looked_up(
     status_case: SimpleNamespace,
 ) -> None:
-    """@spec CONNECTOR-APPROVAL-STATUS-2."""
+    """@spec CONNECTOR-APPROVAL-STATUS-2.
+
+    Without valid proxy authorization nothing about the approval comes back,
+    whatever the body. Unparseable JSON is refused by the framework before
+    authentication, as on the other proof endpoints, and says nothing either.
+    """
     case = status_case
     nonce = dynamic(case, (APPROVER_A,))["selection_nonce"]
     good = {PROXY_AUTH: _auth(case.owner, case.issuer)}
@@ -339,7 +344,7 @@ def test_proxy_authentication_is_required_before_the_body_is_read(
     assert cleartext.status_code == 403, cleartext.text
     assert cleartext.json() == {"detail": "https_required"}
     impostor = SimpleNamespace(**{**vars(case.owner), "key": Ed25519PrivateKey.generate()})
-    refusals = (
+    refusals: tuple[dict[str, str], ...] = (
         {},
         {"X-API-Key": get_settings().api_key},
         {PROXY_AUTH: _auth(impostor, case.issuer)},
@@ -352,7 +357,13 @@ def test_proxy_authentication_is_required_before_the_body_is_read(
             response = case.client.post(STATUS_URL, json=body, headers=headers)
             assert response.status_code == 401, (headers.keys(), response.text)
             assert response.json() == {"detail": "invalid_proxy_auth"}
-            assert "status" not in response.json()
+        broken = case.client.post(
+            STATUS_URL,
+            content=b'{"nonce": "' + nonce.encode() + b'"',
+            headers={**headers, "Content-Type": "application/json"},
+        )
+        assert broken.status_code in (401, 422), broken.text
+        assert "pending" not in broken.text and nonce not in broken.text
 
 
 @pytest.mark.parametrize(
@@ -493,3 +504,64 @@ def test_the_connector_reads_its_decision_through_its_own_proxy(
         return answers
 
     assert asyncio.run(round_trip()) == [(200, expected), (404, NOT_FOUND)]
+
+
+def test_a_read_waits_for_an_answer_that_already_holds_the_row(
+    status_case: SimpleNamespace,
+) -> None:
+    """@spec CONNECTOR-APPROVAL-STATUS-1.
+
+    The answer owner checks the deadline under its row lock and can commit
+    after the deadline. Here a transaction holds that lock, the deadline
+    passes, and the row commits as rejected: the read must wait and say
+    rejected, never expired (which a connector would escalate).
+    """
+    case = status_case
+    row = dynamic(case, (APPROVER_A,))
+    nonce = row["selection_nonce"]
+    past = datetime.now(UTC).replace(tzinfo=None) - timedelta(minutes=1)
+    # The deadline has passed in committed state; only the answer is in flight.
+    sql_rows(
+        "UPDATE curie.approvals SET expires_at = :past WHERE id = :id",
+        {"past": past, "id": row["id"]},
+    )
+
+    async def scenario() -> Any:
+        engine = create_async_engine(get_settings().database_url)
+        try:
+            async with engine.connect() as answer, engine.connect() as observer:
+                transaction = await answer.begin()
+                await answer.execute(
+                    text("SELECT id FROM curie.approvals WHERE id = :id FOR UPDATE"),
+                    {"id": row["id"]},
+                )
+                await answer.execute(
+                    text(
+                        "UPDATE curie.approvals SET status = 'rejected', resolved_at = :past "
+                        "WHERE id = :id"
+                    ),
+                    {"past": past, "id": row["id"]},
+                )
+                reader = asyncio.create_task(asyncio.to_thread(_ask, case, case.owner, nonce))
+                deadline = time.monotonic() + 20
+                while True:
+                    # The read is queued behind the row lock, not answered.
+                    waiting = await observer.scalar(
+                        text(
+                            "SELECT count(*) FROM pg_stat_activity "
+                            "WHERE wait_event_type = 'Lock' AND datname = current_database()"
+                        )
+                    )
+                    if waiting:
+                        break
+                    assert not reader.done(), reader.result().text
+                    assert time.monotonic() < deadline, "the read never waited for the row"
+                assert not reader.done()
+                await transaction.commit()
+                return await reader
+        finally:
+            await engine.dispose()
+
+    response = asyncio.run(scenario())
+    assert response.status_code == 200, response.text
+    assert response.json()["status"] == "rejected"

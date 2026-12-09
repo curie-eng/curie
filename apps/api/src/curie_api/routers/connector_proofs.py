@@ -513,29 +513,36 @@ async def read_approval_status(
     """
     response.headers["Cache-Control"] = "no-store"
     registration = proxy.registration
+    # A share lock waits for an answer that already holds the row: the answer
+    # owner checks the deadline under its row lock and may commit after it, so
+    # an unlocked read could call that row expired and then see it approved.
     approval = await session.scalar(
-        select(Approval).where(
+        select(Approval)
+        .where(
             Approval.agent_id == registration.agent_id,
             Approval.selection_mode == "dynamic",
             Approval.selection_connector == registration.connector,
             Approval.selection_nonce == data.nonce,
         )
+        .with_for_update(read=True)
     )
     if approval is None:
+        await session.rollback()
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="approval_not_found",
             headers={"Cache-Control": "no-store"},
         )
-    stored = approval.status
-    if stored == ApprovalStatus.pending and approval_expired(approval):
+    stored, resolved_at = approval.status, approval.resolved_at
+    lapsed = stored == ApprovalStatus.pending and approval_expired(approval)
+    await session.rollback()
+    if lapsed:
         return ApprovalStatusResponse(status="expired", terminal=True, resolved_at=None)
     if stored == ApprovalStatus.pending:
         return ApprovalStatusResponse(status="pending", terminal=False, resolved_at=None)
     if stored not in _TERMINAL_STATUSES:
         # A status this endpoint does not know is never reported as a decision.
         raise _refused("authority_unavailable")
-    resolved_at = approval.resolved_at
     return ApprovalStatusResponse(
         status=ApprovalStatus(stored).value,
         terminal=True,

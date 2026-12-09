@@ -16,6 +16,7 @@ import asyncio
 import base64
 import json
 import ssl
+import time
 from collections.abc import Awaitable, Callable
 from pathlib import Path
 from typing import Any
@@ -25,11 +26,13 @@ import aiohttp
 import pytest
 from aiohttp import web
 from aiohttp.test_utils import TestServer, make_mocked_request
-from curie_connector_proxy import server
+from curie_connector_proxy import caller, proof, server
+from curie_worker import caller_token
 
 from apps.worker.tests.test_connector_proxy_proof import (
     _AUDIENCE,
     _CALLER_PUBLIC,
+    _CALLER_SEED,
     _ISSUER,
     _https_server,
     _make_tls_bundle,
@@ -39,7 +42,7 @@ from apps.worker.tests.test_connector_proxy_proof import (
 
 _NONCE = "nB5yM3oVq0wq3b8yP1zN5u7lQ2c4e6g8i0k2m4o6q8s"
 _DECIDED = {"status": "rejected", "terminal": True, "resolved_at": "2026-12-09T08:00:00.123456Z"}
-StatusHandler = Callable[[web.Request], Awaitable[web.Response]]
+StatusHandler = Callable[[web.Request], Awaitable[web.StreamResponse]]
 
 
 def _config(tmp_path: Path, ca_file: Path, api_port: int, upstream_port: int) -> server.ProxyConfig:
@@ -79,7 +82,7 @@ async def _round_trip(
     asked: list[dict[str, Any]] = []
     upstream_hits = 0
 
-    async def handle_status(request: web.Request) -> web.Response:
+    async def handle_status(request: web.Request) -> web.StreamResponse:
         asked.append({"headers": dict(request.headers), "body": await request.read()})
         return await status_handler(request)
 
@@ -182,6 +185,9 @@ def test_unknown_approval_is_a_404_and_other_api_answers_fail_closed(tmp_path: P
             web.json_response({**_DECIDED, "resolved_by": "someone@example.com"}),
             web.json_response({"status": "pending", "terminal": True, "resolved_at": None}),
             web.json_response({"status": "cancelled", "terminal": True, "resolved_at": None}),
+            web.json_response({"status": ["pending"], "terminal": False, "resolved_at": None}),
+            web.json_response({**_DECIDED, "resolved_at": "2026-02-31T25:61:61Z"}),
+            web.json_response({**_DECIDED, "terminal": 1}),
             web.json_response({"detail": "Not Found"}, status=404),
             web.json_response({"detail": "invalid_proxy_auth"}, status=401),
             web.json_response({"detail": "authority_unavailable"}, status=503),
@@ -192,19 +198,16 @@ def test_unknown_approval_is_a_404_and_other_api_answers_fail_closed(tmp_path: P
         return next(replies)
 
     answers, asked, upstream_hits = asyncio.run(
-        _round_trip(tmp_path, reply, [_json({"nonce": _NONCE})] * 7)
+        _round_trip(tmp_path, reply, [_json({"nonce": _NONCE})] * 10)
     )
     assert [(status, body) for status, _h, body in answers] == [
         (404, {"detail": "approval_not_found"}),
-        (503, {"detail": "authority_unavailable"}),
-        (503, {"detail": "authority_unavailable"}),
-        (503, {"detail": "authority_unavailable"}),
-        (503, {"detail": "authority_unavailable"}),
+        *[(503, {"detail": "authority_unavailable"})] * 7,
         (403, {"detail": "binding_mismatch"}),
         (503, {"detail": "authority_unavailable"}),
     ]
     assert all(headers["Cache-Control"] == "no-store" for _s, headers, _b in answers)
-    assert len(asked) == 7 and upstream_hits == 0
+    assert len(asked) == 10 and upstream_hits == 0
 
 
 @pytest.mark.parametrize(
@@ -322,3 +325,115 @@ def test_a_proxy_without_proof_identity_cannot_read_status(tmp_path: Path) -> No
                 return resp.status, await resp.json()
 
     assert asyncio.run(run()) == (503, {"detail": "authority_unavailable"})
+
+
+def _chunked(*parts: bytes) -> StatusHandler:
+    """An API answer written in separate chunks, each flushed before the next."""
+
+    async def reply(request: web.Request) -> web.StreamResponse:
+        response = web.StreamResponse(headers={"Content-Type": "application/json"})
+        response.enable_chunked_encoding()
+        await response.prepare(request)
+        for part in parts:
+            await response.write(part)
+        await response.write_eof()
+        return response
+
+    return reply
+
+
+@pytest.mark.parametrize(
+    ("parts", "expected"),
+    [
+        # A valid answer split across chunks is read whole.
+        ((b'{"status": "rejected", "terminal": tr', b'ue, "resolved_at": null}'), 200),
+        # A complete object followed by more bytes is not an answer.
+        ((json.dumps(_DECIDED).encode(), b' {"status": "approved"}'), 503),
+    ],
+)
+def test_the_api_answer_is_read_to_its_end(
+    tmp_path: Path, parts: tuple[bytes, ...], expected: int
+) -> None:
+    """@spec CONNECTOR-APPROVAL-STATUS-4."""
+    answers, _asked, _hits = asyncio.run(
+        _round_trip(tmp_path, _chunked(*parts), [_json({"nonce": _NONCE})])
+    )
+    assert [status for status, _h, _b in answers] == [expected]
+
+
+class _Trickle:
+    """A body stream that hands out one part per read, as a slow network does."""
+
+    def __init__(self, *parts: bytes) -> None:
+        self._parts = list(parts)
+
+    async def read(self, n: int = -1) -> bytes:
+        if not self._parts:
+            return b""
+        part = self._parts.pop(0)
+        if 0 <= n < len(part):
+            self._parts.insert(0, part[n:])
+            part = part[:n]
+        return part
+
+
+def test_the_body_reader_keeps_reading_past_the_first_chunk() -> None:
+    """@spec CONNECTOR-APPROVAL-STATUS-4: a first chunk that parses is not the whole answer."""
+    whole = json.dumps(_DECIDED).encode()
+    assert asyncio.run(proof._read_to_eof(_Trickle(whole, b" trailing"), 4096)) == (
+        whole + b" trailing"
+    )
+    assert asyncio.run(proof._read_to_eof(_Trickle(whole[:9], whole[9:]), 4096)) == whole
+    assert len(asyncio.run(proof._read_to_eof(_Trickle(b"x" * 10, b"y" * 10), 12))) == 13
+
+
+def test_a_route_the_bundle_already_declared_on_the_path_keeps_it(tmp_path: Path) -> None:
+    """@spec CONNECTOR-APPROVAL-STATUS-4: an existing bundle's route is not taken over."""
+
+    async def run() -> tuple[int, Any, list[str]]:
+        hits: list[str] = []
+
+        async def implementation(request: web.Request) -> web.Response:
+            hits.append(request.path)
+            return web.json_response({"from": "implementation"})
+
+        app = web.Application()
+        app.router.add_route("*", "/{tail:.*}", implementation)
+        async with TestServer(app) as upstream_srv:
+            config = server.ProxyConfig.from_env(
+                {
+                    server.LISTEN_PORT_ENV: "8480",
+                    server.UPSTREAM_PORT_ENV: str(upstream_srv.port),
+                    server.PUBLIC_KEYS_ENV: _CALLER_PUBLIC,
+                    server.ADMITS_ENV: '["acme-dev"]',
+                    server.CONNECTOR_ENV: "billing",
+                    server.ROUTES_ENV: json.dumps(
+                        [
+                            {
+                                "path": server.APPROVAL_STATUS_PATH,
+                                "methods": ["POST"],
+                                "max_body_bytes": 1024,
+                            }
+                        ]
+                    ),
+                }
+            )
+            token = caller_token.mint_route(
+                _CALLER_SEED, agent="acme-dev", connector="billing", exp=int(time.time()) + 120
+            )
+            async with (
+                TestServer(server.make_app(config), host="127.0.0.1") as proxy_srv,
+                aiohttp.ClientSession() as client,
+                client.post(
+                    proxy_srv.make_url(server.APPROVAL_STATUS_PATH),
+                    headers={caller.HEADER: token},
+                    json={"nonce": _NONCE},
+                ) as resp,
+            ):
+                return resp.status, await resp.json(), hits
+
+    assert asyncio.run(run()) == (
+        200,
+        {"from": "implementation"},
+        [server.APPROVAL_STATUS_PATH],
+    )

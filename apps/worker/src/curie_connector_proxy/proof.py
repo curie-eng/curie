@@ -8,6 +8,7 @@ import json
 import re
 import ssl
 from dataclasses import dataclass
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
@@ -451,15 +452,37 @@ def _status_body(raw: bytes) -> dict[str, object]:
     if not isinstance(body, dict) or set(body) != {"status", "terminal", "resolved_at"}:
         raise ProofExchangeError(503, "authority_unavailable")
     state, terminal, resolved_at = body["status"], body["terminal"], body["resolved_at"]
-    if state not in APPROVAL_STATUSES or type(terminal) is not bool:
+    if not isinstance(state, str) or state not in APPROVAL_STATUSES:
         raise ProofExchangeError(503, "authority_unavailable")
-    if terminal != (state != "pending"):
+    if type(terminal) is not bool or terminal != (state != "pending"):
         raise ProofExchangeError(503, "authority_unavailable")
-    if resolved_at is not None and not (
-        isinstance(resolved_at, str) and _RESOLVED_AT.fullmatch(resolved_at) and terminal
-    ):
+    if resolved_at is not None and not (terminal and _utc_timestamp(resolved_at)):
         raise ProofExchangeError(503, "authority_unavailable")
     return {"status": state, "terminal": terminal, "resolved_at": resolved_at}
+
+
+def _utc_timestamp(value: object) -> bool:
+    """An ISO 8601 UTC instant that names a real calendar time."""
+
+    if not isinstance(value, str) or not _RESOLVED_AT.fullmatch(value):
+        return False
+    try:
+        datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return False
+    return True
+
+
+async def _read_to_eof(stream: Any, limit: int) -> bytes:
+    """The whole body, or ``limit + 1`` bytes once it runs past ``limit``."""
+
+    raw = bytearray()
+    while len(raw) <= limit:
+        chunk = await stream.read(limit + 1 - len(raw))
+        if not chunk:
+            break
+        raw += chunk
+    return bytes(raw)
 
 
 async def read_approval_status(
@@ -490,7 +513,7 @@ async def read_approval_status(
             allow_redirects=False,
             timeout=ClientTimeout(total=_EXCHANGE_TIMEOUT_S, sock_connect=3.0),
         ) as response:
-            raw = await response.content.read(_MAX_EXCHANGE_RESPONSE_BYTES + 1)
+            raw = await _read_to_eof(response.content, _MAX_EXCHANGE_RESPONSE_BYTES)
             if len(raw) > _MAX_EXCHANGE_RESPONSE_BYTES:
                 raise ProofExchangeError(503, "authority_unavailable")
             if response.status == 200:

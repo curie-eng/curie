@@ -56,7 +56,11 @@ URLs and access logs. The answer is exactly
 
 A stored `pending` row whose `expires_at` has passed reads as `expired`,
 terminal, with a null `resolved_at`, using the same comparison as the resolve
-path. The read writes nothing. Every answer carries `Cache-Control: no-store`.
+path. The read takes a share lock on the row, so it waits for an answer that
+already holds the row lock: that owner checks the deadline under its lock and
+may commit just after it, and an unlocked read could call such a row expired
+before it commits as approved. The read writes nothing. Every answer carries
+`Cache-Control: no-store`.
 
 ### 2. Scoped to the authenticated connector
 
@@ -65,7 +69,8 @@ path. The read writes nothing. Every answer carries `Cache-Control: no-store`.
 The endpoint uses the existing proxy authorization of
 [ADR 0297](0297-connectors-verify-the-caller-and-the-human-decision.md): HTTPS
 only, one `X-Curie-Connector-Proxy-Auth` verified against the registration's
-proxy public key, checked before the body is read. No new credential exists.
+proxy public key, checked before any body field is validated or looked up, as
+on the other proof endpoints. No new credential exists.
 
 The lookup admits only a row whose agent is the registration's agent, whose
 selection mode is `dynamic`, whose stored selection names the registration's
@@ -94,7 +99,9 @@ API answer has exactly the closed shape and returns it, or the API's
 `approval_not_found` as 404. Any other API outcome becomes a bounded refusal
 (`binding_mismatch` 403 or `authority_unavailable` 503). A proxy without a proof
 identity answers 503. Every spelling of the path is answered by the proxy and
-never forwarded to the implementation, so `/_curie/` is reserved on the proxy.
+never forwarded to the implementation. The one exception keeps existing bundles
+working: when a bundle already declared a route on that path, the route keeps
+it and the read is unavailable on that connector.
 
 ### 5. A decision read is not authority
 
