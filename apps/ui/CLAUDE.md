@@ -50,13 +50,14 @@ structure and wiring detail in `apps/ui/README.md`.
   changes, run `pnpm gen:manifest` and commit the regenerated manifest. CI
   checks the manifest for drift.
 
-The browser manifest generator recursively removes `default_values` from
-credential arguments (`api_key`, `valkey_password`, `app_token`, `bot_token`,
-`private_key`, `github_token`, and `recovery_key`). Preserve secret-reference
-metadata such as `existing_secret` and `existing_secret_key`, along with ordinary
-defaults and the host CLI manifest. Browser API requests authenticate with the
-HttpOnly console session cookie; the platform key stays in the CLI or Node test
-harness.
+The browser manifest generator (`scripts/gen-command-manifest.mjs`) projects
+only the command/argument structure `cliCommand.ts` reads (`name`, `subcommands`,
+and `args[].{id, long, positional}`), stripping unused CLI prose and defaults
+(`about`, `help`, `default_values`, `possible_values`, `short`, `global`, and
+`required`) while keeping the host `cli/command-manifest.json` unchanged. This
+keeps credential defaults and CLI help prose out of browser assets. Browser API
+requests authenticate with the HttpOnly console session cookie; the platform key
+stays in the CLI or Node test harness.
 
 ## Playwright ports (do not confuse these)
 

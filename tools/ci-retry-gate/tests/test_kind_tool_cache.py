@@ -17,6 +17,8 @@ from pathlib import Path
 
 import yaml
 
+_YAML_LOADER = getattr(yaml, "CSafeLoader", yaml.SafeLoader)
+
 REPO_ROOT = Path(__file__).resolve().parents[3]
 WORKFLOWS = REPO_ROOT / ".github" / "workflows"
 CACHE_ACTION = REPO_ROOT / ".github" / "actions" / "kind-tool-cache" / "action.yml"
@@ -30,7 +32,7 @@ KUBECTL_VERSION = "v1.37.1"
 
 def _workflow_jobs():
     for path in sorted(WORKFLOWS.glob("*.y*ml")):
-        document = yaml.safe_load(path.read_text())
+        document = yaml.load(path.read_text(), Loader=_YAML_LOADER)
         for job_id, job in (document.get("jobs") or {}).items():
             if isinstance(job, dict) and job.get("steps"):
                 yield path.name, job_id, job["steps"]
@@ -76,7 +78,7 @@ def test_kind_steps_install_the_versions_the_cache_holds() -> None:
 
 
 def test_cache_action_restores_the_kind_action_tool_path_and_pins_hashes() -> None:
-    action = yaml.safe_load(CACHE_ACTION.read_text())
+    action = yaml.load(CACHE_ACTION.read_text(), Loader=_YAML_LOADER)
     restore, verify = action["runs"]["steps"]
     assert restore["uses"].startswith("actions/cache@")
     assert restore["with"]["path"] == f"${{{{ runner.tool_cache }}}}/kind/{KIND_VERSION}/amd64"

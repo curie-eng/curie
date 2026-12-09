@@ -271,9 +271,14 @@ class OutboundRedactor:
         return merged
 
     def _text(self, text: str) -> str:
+        if not self._secrets:
+            return redact_text(text)
+        intervals = self._literal_intervals(text)
+        if not intervals:
+            return redact_text(text)
         parts: list[str] = []
         cursor = 0
-        for start, end in self._literal_intervals(text):
+        for start, end in intervals:
             parts.extend((text[cursor:start], _HELD_PLACEHOLDER))
             cursor = end
         parts.append(text[cursor:])
@@ -293,6 +298,8 @@ class OutboundRedactor:
         """
 
         scrubbed = self._text(text)
+        if not breaks:
+            return scrubbed
         spans = self._literal_intervals(text) + [
             match.span() for rule in REDACTION_RULES for match in rule.pattern.finditer(text)
         ]
@@ -465,26 +472,30 @@ class OutboundRedactor:
         start = len(self._streamed) - shared
         lead = len(text) - shared
         breaks = [lead + at - start for at in self._streamed_breaks if at > start]
-        held = self._literal_intervals(self._streamed)
-        spans = sorted(held + [
-            match.span()
-            for rule in REDACTION_RULES
-            for match in rule.pattern.finditer(self._streamed)
-        ])
-        end = start
-        for first, last in spans:
-            if first < end and last > end:
-                end = last
-        if end > start:
-            # Extend across overlapping spans before masking. Redact the whole
-            # reconstructed final again below, including any notice prefix.
-            placeholder = (
-                _HELD_PLACEHOLDER if any(a < start < b for a, b in held) else "[REDACTED]"
+        if start > 0:
+            held = self._literal_intervals(self._streamed)
+            spans = sorted(
+                held
+                + [
+                    match.span()
+                    for rule in REDACTION_RULES
+                    for match in rule.pattern.finditer(self._streamed)
+                ]
             )
-            cut = lead + end - start
-            text = text[:lead] + placeholder + text[cut:]
-            shift = len(placeholder) - (end - start)
-            breaks = [at + shift for at in breaks if at > cut]
+            end = start
+            for first, last in spans:
+                if first < end and last > end:
+                    end = last
+            if end > start:
+                # Extend across overlapping spans before masking. Redact the whole
+                # reconstructed final again below, including any notice prefix.
+                placeholder = (
+                    _HELD_PLACEHOLDER if any(a < start < b for a, b in held) else "[REDACTED]"
+                )
+                cut = lead + end - start
+                text = text[:lead] + placeholder + text[cut:]
+                shift = len(placeholder) - (end - start)
+                breaks = [at + shift for at in breaks if at > cut]
         return self._scrub_with_breaks(text, breaks, "")
 
     def push(self, line: str) -> tuple[str, ...]:

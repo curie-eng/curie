@@ -32,6 +32,9 @@ from curie_internal.keyspace import (
 )
 
 CHANGE = "dynamic_change.py"
+# The CLI bundled with claude-agent-sdk 0.2.188 rejects standalone `sleep` in
+# Bash. Waiting in Python keeps hold mode live until interrupted or torn down.
+HOLD_COMMAND = "python3 -c 'import select; select.select([], [], [], 300)'"
 SETTLE_SECONDS = 15
 TERMINAL = {"completed", "failed", "cancelled", "expired"}
 
@@ -508,7 +511,7 @@ def dynamic_model_type(module: Any) -> type:
                         "id": identifier,
                         "name": "Bash",
                         "input": {
-                            "command": "sleep 300",
+                            "command": HOLD_COMMAND,
                             "timeout": 310000,
                         },
                     }

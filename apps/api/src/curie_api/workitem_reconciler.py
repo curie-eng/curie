@@ -100,6 +100,23 @@ class WorkItemReconciler:
         self._review_feedback_due: dict[str, float] = {}
         self._step_consecutive_failures: dict[str, int] = {}
         self._steering_cursor = uuid.UUID(int=0)
+        self._http_client: httpx.AsyncClient | None = None
+        self._group_ensured_for: tuple[str, str] | None = None
+
+    def _get_http_client(self) -> httpx.AsyncClient:
+        if self._http_client is None or self._http_client.is_closed:
+            self._http_client = httpx.AsyncClient(
+                timeout=self._settings.github_app_timeout_seconds,
+                verify=code_host_verify(self._settings),
+            )
+        return self._http_client
+
+    async def aclose(self) -> None:
+        if self._http_client is not None:
+            client = self._http_client
+            self._http_client = None
+            if not client.is_closed:
+                await client.aclose()
 
     def _stream(self) -> str:
         return self._settings.runs_stream
@@ -107,8 +124,12 @@ class WorkItemReconciler:
     def _group(self) -> str:
         return self._settings.runs_consumer_group or WORKER_GROUP_DEFAULT
 
-    async def _ensure_group(self) -> None:
-        await ensure_group(self._valkey, self._stream(), self._group(), start_id="$")
+    async def _ensure_group(self, *, force: bool = False) -> None:
+        target = (self._stream(), self._group())
+        if not force and self._group_ensured_for == target:
+            return
+        await ensure_group(self._valkey, target[0], target[1], start_id="$")
+        self._group_ensured_for = target
 
     async def _xadd(self, turn: QueuedTurn, *, marker: tuple[str, int] | None = None) -> None:
         with operation_span(
@@ -125,17 +146,35 @@ class WorkItemReconciler:
                 # already set means the turn is already on the stream.
                 key, ttl = marker
                 await self._ensure_group()
-                await self._valkey.eval(
-                    _MARK_AND_XADD,
-                    2,
-                    key,
-                    self._stream(),
-                    ttl,
-                    STREAM_PAYLOAD_FIELD,
-                    carrier[STREAM_PAYLOAD_FIELD],
-                    TRACEPARENT_STREAM_FIELD if TRACEPARENT_STREAM_FIELD in carrier else "",
-                    carrier.get(TRACEPARENT_STREAM_FIELD, ""),
-                )
+                try:
+                    await self._valkey.eval(
+                        _MARK_AND_XADD,
+                        2,
+                        key,
+                        self._stream(),
+                        ttl,
+                        STREAM_PAYLOAD_FIELD,
+                        carrier[STREAM_PAYLOAD_FIELD],
+                        TRACEPARENT_STREAM_FIELD if TRACEPARENT_STREAM_FIELD in carrier else "",
+                        carrier.get(TRACEPARENT_STREAM_FIELD, ""),
+                    )
+                except ResponseError as exc:
+                    message = str(exc)
+                    if "NOGROUP" in message or "no such key" in message.lower():
+                        await self._ensure_group(force=True)
+                        await self._valkey.eval(
+                            _MARK_AND_XADD,
+                            2,
+                            key,
+                            self._stream(),
+                            ttl,
+                            STREAM_PAYLOAD_FIELD,
+                            carrier[STREAM_PAYLOAD_FIELD],
+                            TRACEPARENT_STREAM_FIELD if TRACEPARENT_STREAM_FIELD in carrier else "",
+                            carrier.get(TRACEPARENT_STREAM_FIELD, ""),
+                        )
+                        return
+                    raise
                 return
             try:
                 await self._ensure_group()
@@ -143,7 +182,7 @@ class WorkItemReconciler:
             except ResponseError as exc:
                 message = str(exc)
                 if "NOGROUP" in message or "no such key" in message.lower():
-                    await self._ensure_group()
+                    await self._ensure_group(force=True)
                     await self._valkey.xadd(self._stream(), fields)
                     return
                 raise
@@ -222,14 +261,17 @@ class WorkItemReconciler:
                         raise RuntimeError("steering persistence unavailable") from None
 
     async def run_forever(self) -> None:
-        while True:
-            try:
-                await self.run_once()
-            except asyncio.CancelledError:
-                raise
-            except Exception:
-                logger.exception("work item reconciler pass failed")
-            await asyncio.sleep(self._settings.work_item_reconciler_interval_seconds)
+        try:
+            while True:
+                try:
+                    await self.run_once()
+                except asyncio.CancelledError:
+                    raise
+                except Exception:
+                    logger.exception("work item reconciler pass failed")
+                await asyncio.sleep(self._settings.work_item_reconciler_interval_seconds)
+        finally:
+            await self.aclose()
 
     async def run_status_comments_forever(self) -> None:
         """Keep GitHub status I/O independent of dispatch and lease reconciliation."""
@@ -247,13 +289,9 @@ class WorkItemReconciler:
 
         if not self._settings.factory_enabled:
             return
-        async with httpx.AsyncClient(
-            timeout=self._settings.github_app_timeout_seconds,
-            verify=code_host_verify(self._settings),
-        ) as client:
-            await reconcile_base_transitions(
-                self._sessionmaker, settings=self._settings, client=client
-            )
+        await reconcile_base_transitions(
+            self._sessionmaker, settings=self._settings, client=self._get_http_client()
+        )
 
     async def _expire_waiting(self) -> None:
         async with self._sessionmaker() as session:
@@ -543,66 +581,52 @@ class WorkItemReconciler:
             self._ci_observed[request_id] = self._ci_pass
             return True
 
-        client: httpx.AsyncClient | None = None
         gated: list[lifecycle.PublicationSettlement] = []
-        try:
-            for _ in range(self._settings.work_item_batch_limit):
-                async with self._sessionmaker() as session:
-                    settlement = await lifecycle.claim_publication_settlement(
-                        session, exclude=frozenset(skip)
-                    )
-                    if settlement is None:
-                        await session.rollback()
-                        break
-                    skip.add(settlement.request_id)
-                    if settlement.cause != "completed":
-                        await lifecycle.fail_execution(
-                            session,
-                            work_item_id=settlement.work_item_id,
-                            request_id=settlement.request_id,
-                            cause=settlement.cause,
-                            expected_work_item_version=settlement.work_item_version,
-                            expected_request_version=settlement.request_version,
-                            retry_safety=None,
-                            retry_condition=None,
-                        )
-                        continue
-                    # No network call under the claim's row lock.
+        for _ in range(self._settings.work_item_batch_limit):
+            async with self._sessionmaker() as session:
+                settlement = await lifecycle.claim_publication_settlement(
+                    session, exclude=frozenset(skip)
+                )
+                if settlement is None:
                     await session.rollback()
-                gated.append(settlement)
-            # Least recently observed first, so slow observations of older
-            # requests cannot keep a later one out of the budget (#3097).
-            gated.sort(key=lambda item: self._ci_observed.get(item.request_id, 0))
-            for settlement in gated:
-                if client is None:
-                    client = httpx.AsyncClient(
-                        timeout=self._settings.github_app_timeout_seconds,
-                        verify=code_host_verify(self._settings),
+                    break
+                skip.add(settlement.request_id)
+                if settlement.cause != "completed":
+                    await lifecycle.fail_execution(
+                        session,
+                        work_item_id=settlement.work_item_id,
+                        request_id=settlement.request_id,
+                        cause=settlement.cause,
+                        expected_work_item_version=settlement.work_item_version,
+                        expected_request_version=settlement.request_version,
+                        retry_safety=None,
+                        retry_condition=None,
                     )
-                result = await factory_ci.gate(
-                    self._sessionmaker,
-                    self._valkey,
-                    self._settings,
-                    client,
-                    settlement,
-                    owner=self._owner,
-                    next_poll=self._ci_next_poll,
-                    dispatch=self._dispatch_ci_turn,
-                    may_observe=may_observe,
-                )
-                if result != "waiting":
-                    self._ci_observed.pop(settlement.request_id, None)
-            if client is None:
-                client = httpx.AsyncClient(
-                    timeout=self._settings.github_app_timeout_seconds,
-                    verify=code_host_verify(self._settings),
-                )
-            await factory_ci_recovery.reconcile(
-                self._sessionmaker, self._valkey, self._settings, client
+                    continue
+                # No network call under the claim's row lock.
+                await session.rollback()
+            gated.append(settlement)
+        # Least recently observed first, so slow observations of older
+        # requests cannot keep a later one out of the budget (#3097).
+        gated.sort(key=lambda item: self._ci_observed.get(item.request_id, 0))
+        client = self._get_http_client()
+        for settlement in gated:
+            result = await factory_ci.gate(
+                self._sessionmaker,
+                self._valkey,
+                self._settings,
+                client,
+                settlement,
+                owner=self._owner,
+                next_poll=self._ci_next_poll,
+                dispatch=self._dispatch_ci_turn,
+                may_observe=may_observe,
             )
-        finally:
-            if client is not None:
-                await client.aclose()
+            if result != "waiting":
+                self._ci_observed.pop(settlement.request_id, None)
+        await factory_ci_recovery.reconcile(
+            self._sessionmaker, self._valkey, self._settings, client
+        )
 
     async def _dispatch_ci_turn(self, request: ExecutionRequest, round_: int, text: str) -> bool:
         """Enqueue a CI fix turn for the same request, like its execute wake."""
@@ -659,12 +683,9 @@ class WorkItemReconciler:
         settings = self._settings
         if not settings.factory_enabled or settings.factory_intake == "poll":
             return
-        async with httpx.AsyncClient(
-            timeout=settings.github_app_timeout_seconds, verify=code_host_verify(settings)
-        ) as client:
-            await factory_label_reconcile.drain_webhook_answer_retries(
-                self._sessionmaker, settings, client
-            )
+        await factory_label_reconcile.drain_webhook_answer_retries(
+            self._sessionmaker, settings, self._get_http_client()
+        )
 
     async def _deliver_decision_comments(self) -> None:
         """Settle removed bindings and deliver the decision comments still owed."""
@@ -693,12 +714,9 @@ class WorkItemReconciler:
         if clock < self._labels_due:
             return
         self._labels_due = clock + interval
-        async with httpx.AsyncClient(
-            timeout=settings.github_app_timeout_seconds, verify=code_host_verify(settings)
-        ) as client:
-            await factory_label_reconcile.reconcile_missed_labels(
-                self._sessionmaker, settings, client, now=datetime.now(UTC)
-            )
+        await factory_label_reconcile.reconcile_missed_labels(
+            self._sessionmaker, settings, self._get_http_client(), now=datetime.now(UTC)
+        )
 
     async def _poll_trackers(self) -> None:
         """Poll every non-GitHub tracker binding through the ports (#4358 plan D1),
@@ -712,26 +730,24 @@ class WorkItemReconciler:
         settings = self._settings
         if not settings.factory_enabled:
             return
-        async with httpx.AsyncClient(
-            timeout=settings.github_app_timeout_seconds, verify=code_host_verify(settings)
-        ) as client:
-            try:
-                await factory_tracker_intake.poll_trackers(
-                    self._sessionmaker,
-                    settings,
-                    client,
-                    due=self._trackers_due,
-                    clock=asyncio.get_running_loop().time(),
-                )
-            finally:
-                await factory_review_feedback.poll_review_feedback(
-                    self._sessionmaker,
-                    settings,
-                    client,
-                    self._valkey,
-                    due=self._review_feedback_due,
-                    clock=asyncio.get_running_loop().time(),
-                )
+        client = self._get_http_client()
+        try:
+            await factory_tracker_intake.poll_trackers(
+                self._sessionmaker,
+                settings,
+                client,
+                due=self._trackers_due,
+                clock=asyncio.get_running_loop().time(),
+            )
+        finally:
+            await factory_review_feedback.poll_review_feedback(
+                self._sessionmaker,
+                settings,
+                client,
+                self._valkey,
+                due=self._review_feedback_due,
+                clock=asyncio.get_running_loop().time(),
+            )
 
     async def _sync_status_comments(self) -> None:
         paused_for_upgrade = False

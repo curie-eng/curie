@@ -616,11 +616,18 @@ fn workspace_flags_remain_accepted_as_deprecated_compatibility_noops_in_every_ma
     .expect("committed manifest JSON");
     let ui_manifest =
         Path::new(env!("CARGO_MANIFEST_DIR")).join("../apps/ui/src/generated/commandManifest.ts");
-    let ui = fs::read_to_string(ui_manifest).expect("committed UI command manifest");
+    let ui_source = fs::read_to_string(ui_manifest).expect("committed UI command manifest");
+    let ui_json_text = ui_source
+        .split_once("export const commandManifest = ")
+        .and_then(|(_, rest)| rest.trim().strip_suffix("as const;"))
+        .expect("extract commandManifest JSON payload")
+        .trim();
+    let ui: Value = serde_json::from_str(ui_json_text).expect("parse UI command manifest JSON");
 
     for tier in ["local", "cluster"] {
         let live_args = deploy_args(&live, tier);
         let committed_args = deploy_args(&committed, tier);
+        let ui_args = deploy_args(&ui, tier);
         for (id, long) in [("workspace", "workspace"), ("no_workspace", "no-workspace")] {
             // Compatibility means old invocations still parse even though the
             // capability is now present independently of either flag.
@@ -657,11 +664,12 @@ fn workspace_flags_remain_accepted_as_deprecated_compatibility_noops_in_every_ma
                     .contains("deprecated compatibility no-op"),
                 "{tier} deploy --{long} must describe its retained semantics as a deprecated compatibility no-op: {help}"
             );
-            let rendered_help = serde_json::to_string(help).expect("serialize flag help");
-            assert!(
-                ui.contains(&rendered_help),
-                "generated UI manifest is missing {tier} deploy --{long} help: {help}"
-            );
+            let ui_arg = ui_args
+                .iter()
+                .find(|arg| arg["id"] == id)
+                .unwrap_or_else(|| panic!("generated UI manifest missing {tier} deploy --{long}"));
+            assert_eq!(ui_arg["long"], long);
+            assert_eq!(ui_arg["positional"], false);
         }
     }
 }

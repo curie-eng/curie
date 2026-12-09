@@ -24,9 +24,13 @@
 # and an amd64 CI runner both work -- a hardcoded tarball URL would not).
 # Floating tags would still pick up upstream OS security patches without a
 # commit; Dependabot's docker ecosystem raises those base moves as PRs instead.
-FROM node:22.23.4-bookworm-slim@sha256:de170b39439eb0e5a3444ad7d60b015614a381e10fecae2e30ec9e735122f38d AS node
+FROM node:22.23.5-bookworm-slim@sha256:be979e5523c76fa4d5ca4ebd3099078f220aa47ec39c48ad5b5df9314debd6eb AS node
+# The npm bundled in the Node image carries a vulnerable cross-spawn; npm 12 no
+# longer bundles it and supports Node 22. Pin the exact npm version.
+RUN npm install -g npm@12.2.3 --no-audit --no-fund \
+    && ! find /usr/local/lib/node_modules -type d -name cross-spawn | grep -q .
 
-FROM python:3.13.15-slim-bookworm@sha256:ed86c82274b3c69b52fb5820f358f0bd7df0b603332063cb5c6e32bd220c3e6e
+FROM python:3.13.18-slim-bookworm@sha256:f0fa218d5b06f9b9235024fa061cde2cb141f726de52134471053d2d9b5324a3
 
 # Only the Node bits, never all of /usr/local: the python base keeps its own
 # interpreter there, so a blanket copy would clobber it.
@@ -61,6 +65,22 @@ RUN python3 -m venv /app/.venv \
 RUN python3 runner/export_dependency_pins.py < uv.lock > /tmp/runner-dependency-pins.txt \
     && /app/.venv/bin/pip install --no-cache-dir --require-hashes --no-deps -r /tmp/runner-dependency-pins.txt
 
+# Same-uid peers cannot read a locked process environ. exec clears that lock.
+# Compiled ahead of the package and runner source copies so Python-only edits
+# reuse this cached layer instead of reinstalling gcc on every build.
+COPY runner/src/curie_runner/proc_dumpable.c /tmp/proc_dumpable.c
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends gcc libc6-dev \
+    && mkdir -p /usr/local/lib/curie \
+    && gcc -shared -fPIC -O2 \
+        -o /usr/local/lib/curie/libproc_dumpable.so \
+        /tmp/proc_dumpable.c \
+    && rm -f /tmp/proc_dumpable.c \
+    && apt-get purge -y gcc libc6-dev \
+    && apt-get autoremove -y \
+    && rm -rf /var/lib/apt/lists/*
+ENV CURIE_PROC_DUMPABLE_PRELOAD=/usr/local/lib/curie/libproc_dumpable.so
+
 COPY packages/aci-protocol ./packages/aci-protocol
 COPY packages/curie-internal ./packages/curie-internal
 COPY packages/plugin-format ./packages/plugin-format
@@ -74,18 +94,6 @@ RUN /app/.venv/bin/pip install --no-cache-dir --no-deps \
         ./packages/telemetry \
         ./packages/telemetry-schema \
     && /app/.venv/bin/pip install --no-cache-dir --no-deps ./runner
-
-# Same-uid peers cannot read a locked process environ. exec clears that lock.
-RUN apt-get update \
-    && apt-get install -y --no-install-recommends gcc libc6-dev \
-    && mkdir -p /usr/local/lib/curie \
-    && gcc -shared -fPIC -O2 \
-        -o /usr/local/lib/curie/libproc_dumpable.so \
-        runner/src/curie_runner/proc_dumpable.c \
-    && apt-get purge -y gcc libc6-dev \
-    && apt-get autoremove -y \
-    && rm -rf /var/lib/apt/lists/*
-ENV CURIE_PROC_DUMPABLE_PRELOAD=/usr/local/lib/curie/libproc_dumpable.so
 
 # Run as a non-root user. The claude-agent-sdk spawns
 # `claude --dangerously-skip-permissions` (permission_mode=bypassPermissions),

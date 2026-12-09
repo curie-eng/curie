@@ -7,8 +7,9 @@ import json
 import os
 import re
 import subprocess
-from collections.abc import Generator
+from collections.abc import Generator, Sequence
 from pathlib import Path
+from typing import Any
 
 import pytest
 from _pytest.terminal import TerminalReporter
@@ -25,6 +26,7 @@ from curie_test_support.ratchets import (
 )
 
 _OBSERVATIONS: pytest.StashKey[DurationObservations] = pytest.StashKey()
+_WORKER_SCOPES_KEY = "curie_duration_budget_scopes"
 
 
 def budget_failure(nodeid: str, duration: float, enforced: set[str]) -> str | None:
@@ -72,13 +74,13 @@ def overlaps(node: ast.FunctionDef | ast.AsyncFunctionDef, start: int, count: in
     return count > 0 and start <= (node.end_lineno or node.lineno) and start + count - 1 >= first
 
 
-def budget_targets(root: Path, collected: list[str]) -> set[str]:
+def _budget_scopes(root: Path) -> list[tuple[list[str], list[str]]] | None:
     event = os.environ.get("GITHUB_EVENT_NAME", "")
     if event and event not in {"pull_request", "pull_request_target"}:
-        return set()
+        return None
     revision = merge_base(root)
     if revision is None:
-        return set()
+        return None
     revisions = {revision}
     for reference in ("origin/main", "origin/next"):
         exists = subprocess.run(
@@ -90,13 +92,32 @@ def budget_targets(root: Path, collected: list[str]) -> set[str]:
             revision = merge_base(root, reference)
             if revision is not None:
                 revisions.add(revision)
+    return [_revision_scope(root, rev) for rev in sorted(revisions)]
+
+
+def _filter_collected(
+    collected: Sequence[str], scopes: Sequence[Sequence[Sequence[str]]]
+) -> set[str]:
     targets = set(collected)
-    for revision in sorted(revisions):
-        targets.intersection_update(_budget_targets(root, collected, revision))
+    for new_files_seq, changed_seq in scopes:
+        new_files = set(new_files_seq)
+        changed = set(changed_seq)
+        targets.intersection_update(
+            nodeid
+            for nodeid in targets
+            if nodeid.split("::", 1)[0] in new_files or nodeid.split("[", 1)[0] in changed
+        )
     return targets
 
 
-def _budget_targets(root: Path, collected: list[str], revision: str) -> set[str]:
+def budget_targets(root: Path, collected: list[str]) -> set[str]:
+    scopes = _budget_scopes(root)
+    if scopes is None:
+        return set()
+    return _filter_collected(collected, scopes)
+
+
+def _revision_scope(root: Path, revision: str) -> tuple[list[str], list[str]]:
     diff = subprocess.run(
         [
             "git",
@@ -171,11 +192,11 @@ def _budget_targets(root: Path, collected: list[str], revision: str) -> set[str]
                 != [ast.dump(node, include_attributes=False) for node in current[name]]
             ):
                 changed.add(file + "::" + name)
-    return {
-        nodeid
-        for nodeid in collected
-        if nodeid.split("::", 1)[0] in new_files or nodeid.split("[", 1)[0] in changed
-    }
+    return sorted(new_files), sorted(changed)
+
+
+def _budget_targets(root: Path, collected: list[str], revision: str) -> set[str]:
+    return _filter_collected(collected, [_revision_scope(root, revision)])
 
 
 def pytest_addoption(parser: pytest.Parser) -> None:
@@ -237,16 +258,44 @@ class DurationObservations:
         self.calls: dict[str, float] = {}
         self.collected: dict[str, list[str]] = {}
         self.sent: set[str] = set()
+        self._worker_payload: dict[str, Any] | None = None
+
+    @pytest.hookimpl(optionalhook=True)
+    def pytest_configure_node(self, node: Any) -> None:
+        """Compute git/AST budget scopes once on the xdist controller for all workers."""
+        if self._worker_payload is None:
+            try:
+                scopes = _budget_scopes(self.root)
+            except (ValueError, OSError, subprocess.CalledProcessError) as error:
+                self._worker_payload = {"ok": False, "error": str(error)}
+            else:
+                self._worker_payload = {
+                    "ok": True,
+                    "scopes": None
+                    if scopes is None
+                    else [[new_files, changed] for new_files, changed in scopes],
+                }
+        node.workerinput[_WORKER_SCOPES_KEY] = self._worker_payload
 
     @pytest.hookimpl(wrapper=True, tryfirst=True)
     def pytest_collection_modifyitems(
         self, config: pytest.Config, items: list[pytest.Item]
     ) -> Generator[None]:
         identities = [canonical_nodeid(item.nodeid) for item in items]
-        try:
-            self.enforced = budget_targets(self.root, identities)
-        except (ValueError, OSError, subprocess.CalledProcessError) as error:
-            raise pytest.UsageError(str(error)) from error
+        workerinput = getattr(config, "workerinput", None)
+        payload = (
+            workerinput.get(_WORKER_SCOPES_KEY) if isinstance(workerinput, dict) else None
+        )
+        if isinstance(payload, dict):
+            if not payload.get("ok"):
+                raise pytest.UsageError(str(payload.get("error", "")))
+            scopes = payload.get("scopes")
+            self.enforced = set() if scopes is None else _filter_collected(identities, scopes)
+        else:
+            try:
+                self.enforced = budget_targets(self.root, identities)
+            except (ValueError, OSError, subprocess.CalledProcessError) as error:
+                raise pytest.UsageError(str(error)) from error
         files = {nodeid.split("::", 1)[0] for nodeid in self.observations}
         if not any("::" in argument for argument in config.args):
             for item in items:

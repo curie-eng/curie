@@ -97,12 +97,14 @@ from aci_protocol import parse_queued_turn
 from curie_telemetry import operation_span, record_metric
 from opentelemetry.trace import SpanKind, StatusCode
 from pydantic import ValidationError
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from curie_api.crud import approvals as crud_approvals
 from curie_api.identity.http_approval import approval_is_selected
 from curie_api.identity.http_invocation import HttpInvocationRuntime
 
+from .models import Approval
 from .resumequeue import (
     ApprovalResumeRefused,
     ResumeQueue,
@@ -507,22 +509,45 @@ class ResumeReconciler:
             )
             return count
 
+        latest_by_approval: dict[uuid.UUID, datetime] = {}
         for _entry_id, fields in entries:
             parsed = _parse_dead_lettered_resume(fields)
             if parsed is None:
                 continue
             approval_id, dead_lettered_at = parsed
-            async with self._sessionmaker() as session:
+            previous = latest_by_approval.get(approval_id)
+            if previous is None or dead_lettered_at > previous:
+                latest_by_approval[approval_id] = dead_lettered_at
+
+        if not latest_by_approval:
+            return count
+
+        async with self._sessionmaker() as session:
+            rows = (
+                await session.execute(
+                    select(Approval.id, Approval.resumed_at).where(
+                        Approval.id.in_(list(latest_by_approval)),
+                        Approval.purpose.not_in(crud_approvals.NO_WAKE_PURPOSES),
+                        Approval.resumed_at.is_not(None),
+                    )
+                )
+            ).all()
+            eligible = [
+                (approval_id, latest_by_approval[approval_id])
+                for approval_id, resumed_at in rows
+                if resumed_at is not None and resumed_at < latest_by_approval[approval_id]
+            ]
+            for approval_id, dead_lettered_at in eligible:
                 reopened = await crud_approvals.reopen_dead_lettered_resume(
                     session, approval_id, dead_lettered_after=dead_lettered_at
                 )
-            if reopened:
-                count += 1
-                logger.info(
-                    "approval %s resume turn was dead-lettered; re-opened as an "
-                    "owed wake",
-                    approval_id,
-                )
+                if reopened:
+                    count += 1
+                    logger.info(
+                        "approval %s resume turn was dead-lettered; re-opened as an "
+                        "owed wake",
+                        approval_id,
+                    )
         return count
 
     async def run_forever(self) -> None:

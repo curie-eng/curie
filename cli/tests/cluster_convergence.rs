@@ -851,3 +851,68 @@ fn denied_alias_node_read_returns_structured_up_recovery() {
     assert!(!String::from_utf8_lossy(&output.stdout).contains("PRIVATE_MESSAGE_SENTINEL"));
     assert!(!String::from_utf8_lossy(&output.stderr).contains("PRIVATE_MESSAGE_SENTINEL"));
 }
+
+#[test]
+fn workload_and_node_reads_agree_for_one_or_many_targets() {
+    // One namespace or Node is read alone; several are read concurrently.
+    // Every read outcome must surface the same way on both paths.
+    let fixture = Fixture::new();
+    let output = fixture.run("status", "alias-shorter-two-nodes");
+    assert!(
+        output.status.success(),
+        "{} / {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(Fixture::json(&output)["healthy"], true);
+    let calls = fs::read_to_string(fixture.0.path().join("calls.jsonl")).unwrap();
+    for node in ["acme-node", "acme-node-b"] {
+        assert!(
+            calls.contains(&format!("\"kubectl\", \"get\", \"node\", \"{node}\"")),
+            "{calls}"
+        );
+    }
+    let workloads = ["alias-healthy", "foreign-hook"];
+    let nodes = ["alias-healthy", "alias-shorter-two-nodes"];
+    for (scenarios, fault, message) in [
+        (
+            workloads,
+            "workloads-denied",
+            "read target workloads and pods",
+        ),
+        (
+            workloads,
+            "workloads-malformed",
+            "target workloads and pods are malformed",
+        ),
+        (
+            workloads,
+            "workloads-no-items",
+            "target workload response has no items",
+        ),
+        (nodes, "node-denied", "get-node read access"),
+        (
+            nodes,
+            "node-malformed",
+            "serving Node image inventory is malformed",
+        ),
+        (
+            nodes,
+            "node-mismatch",
+            "did not identify the serving Pod's Node",
+        ),
+    ] {
+        for scenario in scenarios {
+            let fixture = Fixture::new();
+            fs::write(fixture.0.path().join("read-fault"), fault).unwrap();
+            let output = fixture.run("status", scenario);
+            let text = format!(
+                "{}{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert_eq!(output.status.code(), Some(1), "{scenario}/{fault}: {text}");
+            assert!(text.contains(message), "{scenario}/{fault}: {text}");
+        }
+    }
+}

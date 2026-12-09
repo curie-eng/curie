@@ -1007,6 +1007,46 @@ A cancelled run removes every state label. When the pull request merges, the lab
 
 ## Local kind capacity and recovery
 
+### Kind node startup recovery
+
+If the first quickstart command stops at `Creating kind cluster` with kind's
+`could not find a log line that matches "Reached target ... Multi-User System"`
+error, the node may have failed before Kubernetes started. This is separate
+from Curie installation and GitHub App setup. On an affected Apple Silicon
+Docker Desktop host, the default kind v0.33.0 `kindest/node:v1.37.0` image
+failed even when `/bin/sh` was run directly, while the digest-pinned v1.36.1
+image below started. Check the failure on your host before selecting a recovery:
+
+```bash
+docker image inspect kindest/node:v1.37.0 --format '{{index .RepoDigests 0}} {{.Os}}/{{.Architecture}}'
+docker run --rm --entrypoint /bin/sh kindest/node:v1.37.0 -c 'printf node-started'
+docker version
+kind version
+```
+
+If the shell fails with `accessing a corrupted shared library`, the image
+cannot boot a kind node on that Docker runtime. Keep the same trial kubeconfig
+and context from [target preparation](#choose-the-target-and-run-the-command).
+Create the cluster with the image that started on the affected host, then pass
+its context explicitly to quickstart. For the GitHub path above:
+
+```bash
+kind create cluster --name "${CURIE_CONTEXT#kind-}" \
+  --image 'kindest/node:v1.36.1@sha256:3489c7674813ba5d8b1a9977baea8a6e553784dab7b84759d1014dbd78f7ebd5'
+kubectl --context "$CURIE_CONTEXT" get nodes
+curie factory quickstart --repo "$CURIE_REPO" --context "$CURIE_CONTEXT" \
+  --namespace "$CURIE_NAMESPACE" --release "$CURIE_RELEASE"
+```
+
+For another tracker or code host, add `--context "$CURIE_CONTEXT"` to your
+original first quickstart command and preserve its other flags. If the default
+image's shell succeeds, inspect kind's node logs instead of assuming this image
+failure. Kind normally removes a failed node; reproduce with
+`kind create cluster --name "${CURIE_CONTEXT#kind-}" --retain` in the same
+trial kubeconfig, inspect its retained node with `docker ps -a` and
+`docker logs`, then delete only that trial cluster before retrying. Record the Docker
+and kind versions, image digest, and node log when reporting another failure.
+
 If an admitted issue stays queued or says it is waiting for sandbox capacity,
 inspect the trial context before changing the issue label:
 

@@ -453,7 +453,7 @@ def build_can_use_tool(gate: ApprovalGate) -> CanUseTool:
 # What the operator sees when the hook stops the turn. Short by design: it is
 # surfaced as the CLI's stop reason, not as the approval summary (which is
 # ``pending_summary``, built by ``summarize_tool_call``).
-_HOOK_STOP_REASON = "Paused for human approval: an approval-required tool call was denied."
+APPROVAL_PAUSE_STOP_REASON = "Paused for human approval: an approval-required tool call was denied."
 _QUESTIONS_STOP_REASON = "The questions are posted on the ticket, so this session has ended."
 _NO_PUBLICATION_GATE = (
     "the session carries no publication approval gate, so the request could not be recorded"
@@ -645,7 +645,7 @@ def build_approval_hook(gate: ApprovalGate) -> dict[str, list[HookMatcher]]:
                 "permissionDecisionReason": _DENY_MESSAGE,
             },
             "continue_": False,
-            "stopReason": _HOOK_STOP_REASON,
+            "stopReason": APPROVAL_PAUSE_STOP_REASON,
         }
 
     async def turn_stop(

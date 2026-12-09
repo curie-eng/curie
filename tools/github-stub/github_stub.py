@@ -123,6 +123,11 @@ class GithubStub:
         self._thread: threading.Thread | None = None
         self._real_start: float | None = None
         self._closed = False
+        self.handshake_timeout_s = 10.0
+        # Sockets whose TLS handshake is still running; close() shuts them down
+        # so a stalled peer cannot keep a worker and its socket alive past close.
+        self._handshaking: set[ssl.SSLSocket] = set()
+        self._handshaking_lock = threading.Lock()
         # When set, GET rules/branches answers the plan-gated 403 GitHub Free
         # returns for a private repository, and the repository row is private.
         # https://docs.github.com/en/rest/repos/rules#get-rules-for-a-branch
@@ -323,14 +328,47 @@ class GithubStub:
             def do_DELETE(self) -> None:
                 stub._request(self)
 
-        class Server(ThreadingHTTPServer):
-            address_family = socket.AF_INET6 if ":" in stub.bind else socket.AF_INET
-
-        server = Server((self.bind, self.port), Handler)
         context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         context.minimum_version = ssl.TLSVersion.TLSv1_2
         context.load_cert_chain(self.root / "server.pem", self.root / "server.key")
-        server.socket = context.wrap_socket(server.socket, server_side=True)
+
+        # Keep the listening socket plain TCP and run TLS handshakes on each
+        # connection's worker thread with a bounded timeout so a stalled TCP
+        # peer (such as a cancelled async TLS connect) never freezes accept()
+        # or blocks shutdown().
+        class Server(ThreadingHTTPServer):
+            address_family = socket.AF_INET6 if ":" in stub.bind else socket.AF_INET
+            request_queue_size = 64
+
+            def process_request_thread(self, request: Any, client_address: Any) -> None:
+                request.settimeout(stub.handshake_timeout_s)
+                active: Any = request
+                try:
+                    active = context.wrap_socket(
+                        request, server_side=True, do_handshake_on_connect=False
+                    )
+                    with stub._handshaking_lock:
+                        if stub._closed:
+                            self.shutdown_request(active)
+                            return
+                        stub._handshaking.add(active)
+                    try:
+                        active.do_handshake()
+                    finally:
+                        with stub._handshaking_lock:
+                            stub._handshaking.discard(active)
+                    # Requests keep the blocking behavior the stub had before
+                    # handshakes moved off the accept thread.
+                    active.settimeout(None)
+                except OSError:
+                    self.shutdown_request(active)
+                    return
+                if stub._closed:
+                    self.shutdown_request(active)
+                    return
+                super().process_request_thread(active, client_address)
+
+        server = Server((self.bind, self.port), Handler)
         self.port = server.server_port
         self._server = server
         self._put(
@@ -345,7 +383,16 @@ class GithubStub:
     def close(self) -> None:
         if self._closed:
             return
-        self._closed = True
+        with self._handshaking_lock:
+            self._closed = True
+            stalled = list(self._handshaking)
+        for sock in stalled:
+            try:
+                # Plain socket shutdown: the handshake thread's recv sees EOF and
+                # fails at once instead of waiting out handshake_timeout_s.
+                socket.socket.shutdown(sock, socket.SHUT_RDWR)
+            except OSError:
+                pass
         if self._server is not None:
             self._server.shutdown()
             self._server.server_close()

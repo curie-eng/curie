@@ -2,9 +2,16 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { act, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { useState } from "react";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { StoreProvider } from "./store";
+import { WiredProvider, useWired } from "./wired";
 import { ConsoleSessionGate, useConsoleSession, useConsoleSignOut } from "./session";
 import { getAgents } from "../api/client";
+
+// Mirrors main.tsx: the global 15s staleTime is what makes a stale cache hit visible.
+const queryClient = new QueryClient({
+  defaultOptions: { queries: { retry: false, refetchOnWindowFocus: false, staleTime: 15_000 } },
+});
 
 // The gate is exercised through the real client over a stubbed `fetch`, so the
 // probe, the login exchange, and the unauthorized notification all run their
@@ -62,6 +69,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  queryClient.clear();
   vi.unstubAllGlobals();
 });
 
@@ -97,11 +105,11 @@ function Console() {
 
 function renderGate() {
   return render(
-    <StoreProvider>
+    <QueryClientProvider client={queryClient}>
       <ConsoleSessionGate>
         <Console />
       </ConsoleSessionGate>
-    </StoreProvider>,
+    </QueryClientProvider>,
   );
 }
 
@@ -183,9 +191,11 @@ describe("ConsoleSessionGate: initial probe (#1047)", () => {
     try {
       expect(() =>
         render(
-          <StoreProvider>
-            <Console />
-          </StoreProvider>,
+          <QueryClientProvider client={queryClient}>
+            <StoreProvider>
+              <Console />
+            </StoreProvider>
+          </QueryClientProvider>,
         ),
       ).toThrow("useConsoleSession must be used within ConsoleSessionGate");
     } finally {
@@ -318,11 +328,11 @@ describe("ConsoleSessionGate: principal session", () => {
   it("renders the console for a principal session", async () => {
     routes["GET /api/console/session"] = principalSession;
     render(
-      <StoreProvider>
+      <QueryClientProvider client={queryClient}>
         <ConsoleSessionGate>
           <PrincipalProbe />
         </ConsoleSessionGate>
-      </StoreProvider>,
+      </QueryClientProvider>,
     );
     expect(await screen.findByTestId("whoami")).toHaveTextContent(`principal:${PRINCIPAL_ID}`);
     expect(screen.queryByTestId("console-login")).not.toBeInTheDocument();
@@ -331,11 +341,11 @@ describe("ConsoleSessionGate: principal session", () => {
   it("uses the principal expiry sentence after a mid-session 401", async () => {
     routes["GET /api/console/session"] = principalSession;
     render(
-      <StoreProvider>
+      <QueryClientProvider client={queryClient}>
         <ConsoleSessionGate>
           <Console />
         </ConsoleSessionGate>
-      </StoreProvider>,
+      </QueryClientProvider>,
     );
     expect(await screen.findByTestId("whoami")).toBeInTheDocument();
     routes["GET /api/agents"] = () => json(401, { detail: "missing or invalid API key" });
@@ -351,11 +361,11 @@ describe("ConsoleSessionGate: principal session", () => {
     routes["GET /api/console/session"] = principalSession;
     routes["POST /api/console/logout"] = () => json(500, { detail: "boom" });
     render(
-      <StoreProvider>
+      <QueryClientProvider client={queryClient}>
         <ConsoleSessionGate>
           <PrincipalProbe />
         </ConsoleSessionGate>
-      </StoreProvider>,
+      </QueryClientProvider>,
     );
     expect(await screen.findByTestId("whoami")).toBeInTheDocument();
     await userEvent.click(screen.getByRole("button", { name: "Sign out" }));
@@ -366,5 +376,256 @@ describe("ConsoleSessionGate: principal session", () => {
     await userEvent.click(screen.getByRole("button", { name: "Sign out" }));
     expect(await screen.findByTestId("console-login")).toBeInTheDocument();
     expect(screen.queryByTestId("console-login-notice")).not.toBeInTheDocument();
+  });
+});
+
+function AgentNames() {
+  const { agents } = useWired();
+  const signOut = useConsoleSignOut();
+  return (
+    <div data-testid="console-child">
+      <button type="button" onClick={() => void getAgents().catch(() => undefined)}>
+        probe
+      </button>
+      <span data-testid="agent-names">{agents.map((a) => a.name).join(",")}</span>
+      <button type="button" onClick={() => void signOut?.()}>
+        Sign out
+      </button>
+    </div>
+  );
+}
+
+describe("ConsoleSessionGate: query cache across sessions", () => {
+  it("does not show session A's cached agent list to session B signing in right after sign-out", async () => {
+    routes["GET /api/console/session"] = signedInAs("U0SESSIONA");
+    routes["GET /api/config"] = () => json(200, { org_name: "Example" });
+    routes["GET /api/agents"] = () => json(200, [{ id: "a1", name: "operator-only-agent" }]);
+    render(
+      <QueryClientProvider client={queryClient}>
+        <ConsoleSessionGate>
+          <WiredProvider>
+            <AgentNames />
+          </WiredProvider>
+        </ConsoleSessionGate>
+      </QueryClientProvider>,
+    );
+    await waitFor(() => expect(screen.getByTestId("agent-names")).toHaveTextContent("operator-only-agent"));
+
+    routes["POST /api/console/logout"] = () => new Response(null, { status: 204 });
+    await userEvent.click(screen.getByRole("button", { name: "Sign out" }));
+    expect(await screen.findByTestId("console-login")).toBeInTheDocument();
+
+    // Session B has no agents; well inside the 15s staleTime window.
+    routes["GET /api/agents"] = () => json(200, []);
+    routes["POST /api/console/session"] = signedInAs("U0SESSIONB");
+    await userEvent.type(screen.getByLabelText("login code"), "one-time-example-code");
+    await userEvent.click(screen.getByTestId("console-login-submit"));
+
+    await waitFor(() => expect(screen.getByTestId("agent-names")).toBeInTheDocument());
+    await waitFor(() => expect(screen.getByTestId("agent-names")).toHaveTextContent(/^$/));
+    expect(screen.getByTestId("agent-names")).not.toHaveTextContent("operator-only-agent");
+  });
+
+  it("drops the cached agent list when another tab replaced the session and the next probe returns a different identity", async () => {
+    routes["GET /api/console/session"] = signedInAs("U0OPERATOR");
+    routes["GET /api/config"] = () => json(200, { org_name: "Example" });
+    routes["GET /api/agents"] = () => json(200, [{ id: "a1", name: "operator-only-agent" }]);
+    render(
+      <QueryClientProvider client={queryClient}>
+        <ConsoleSessionGate>
+          <WiredProvider>
+            <AgentNames />
+          </WiredProvider>
+        </ConsoleSessionGate>
+      </QueryClientProvider>,
+    );
+    await waitFor(() => expect(screen.getByTestId("agent-names")).toHaveTextContent("operator-only-agent"));
+
+    // Another tab signed out and signed in as a principal: this tab's next
+    // protected call is refused and its re-probe now sees the new identity.
+    routes["GET /api/console/session"] = principalSession;
+    routes["GET /api/agents"] = () => json(401, { detail: "missing or invalid API key" });
+    await userEvent.click(screen.getByRole("button", { name: "probe" }));
+    routes["GET /api/agents"] = () => json(200, []);
+
+    await waitFor(() => expect(screen.getByTestId("agent-names")).not.toHaveTextContent("operator-only-agent"));
+  });
+
+  describe("re-probe on returning to the tab", () => {
+    function mountOperatorTab() {
+      routes["GET /api/console/session"] = signedInAs("U0OPERATOR");
+      routes["GET /api/config"] = () => json(200, { org_name: "Example" });
+      routes["GET /api/agents"] = () => json(200, [{ id: "a1", name: "operator-only-agent" }]);
+      return render(
+        <QueryClientProvider client={queryClient}>
+          <ConsoleSessionGate>
+            <WiredProvider>
+              <AgentNames />
+            </WiredProvider>
+          </ConsoleSessionGate>
+        </QueryClientProvider>,
+      );
+    }
+
+    let now = 1_000_000;
+    beforeEach(() => {
+      now = 1_000_000;
+      vi.spyOn(Date, "now").mockImplementation(() => now);
+    });
+    afterEach(() => {
+      vi.restoreAllMocks();
+    });
+
+    it("switches identity on focus when another tab swapped the shared session to a principal", async () => {
+      mountOperatorTab();
+      await waitFor(() => expect(screen.getByTestId("agent-names")).toHaveTextContent("operator-only-agent"));
+
+      // The swap produces no 401: GET /agents accepts the principal too.
+      routes["GET /api/console/session"] = principalSession;
+      routes["GET /api/agents"] = () => json(200, []);
+      now += 20_000;
+      act(() => {
+        window.dispatchEvent(new Event("focus"));
+      });
+
+      await waitFor(() => expect(screen.getByTestId("agent-names")).not.toHaveTextContent("operator-only-agent"));
+    });
+
+    it("defers a single return inside the throttle window to the window's end instead of dropping it", async () => {
+      mountOperatorTab();
+      await waitFor(() => expect(screen.getByTestId("agent-names")).toHaveTextContent("operator-only-agent"));
+      expect(sessionProbes()).toBe(1);
+
+      // Another tab swaps the session; the operator comes back once, 5 s after
+      // the last probe, and does nothing else.
+      routes["GET /api/console/session"] = principalSession;
+      routes["GET /api/agents"] = () => json(200, []);
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+      try {
+        now += 5_000;
+        act(() => {
+          window.dispatchEvent(new Event("focus"));
+        });
+        expect(sessionProbes()).toBe(1); // still throttled
+        act(() => {
+          vi.advanceTimersByTime(9_999);
+        });
+        expect(sessionProbes()).toBe(1);
+        now += 10_000;
+        act(() => {
+          vi.advanceTimersByTime(1);
+        });
+      } finally {
+        vi.useRealTimers();
+      }
+      await waitFor(() => expect(sessionProbes()).toBe(2));
+      await waitFor(() => expect(screen.getByTestId("agent-names")).not.toHaveTextContent("operator-only-agent"));
+    });
+
+    it("probes once for one return that fires visibilitychange and focus together, and still defers a separate return", async () => {
+      mountOperatorTab();
+      await waitFor(() => expect(screen.getByTestId("agent-names")).toHaveTextContent("operator-only-agent"));
+      expect(sessionProbes()).toBe(1);
+      const settle = () =>
+        act(async () => {
+          await new Promise<void>((r) => queueMicrotask(r));
+        });
+      const returnToTab = (...events: ("visibilitychange" | "focus")[]) =>
+        act(() => {
+          for (const e of events) {
+            if (e === "focus") window.dispatchEvent(new Event("focus"));
+            else document.dispatchEvent(new Event("visibilitychange"));
+          }
+        });
+
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+      try {
+        // One return after 20 s idle: the browser fires both events at once.
+        now += 20_000;
+        returnToTab("visibilitychange", "focus");
+        expect(sessionProbes()).toBe(2);
+        await settle();
+        now += 16_000;
+        act(() => {
+          vi.advanceTimersByTime(16_000);
+        });
+        await settle();
+        expect(sessionProbes()).toBe(2); // the paired focus left no trailing probe
+
+        // A later return outside the window probes at once.
+        returnToTab("focus");
+        expect(sessionProbes()).toBe(3);
+        await settle();
+
+        // A separate return 5 s into that window is deferred to its end, not dropped.
+        now += 5_000;
+        returnToTab("visibilitychange");
+        expect(sessionProbes()).toBe(3);
+        now += 10_000;
+        act(() => {
+          vi.advanceTimersByTime(10_000);
+        });
+        expect(sessionProbes()).toBe(4);
+        await settle();
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it("schedules a trailing probe for a second focus 500 ms after the first while the document stays visible", async () => {
+      mountOperatorTab();
+      await waitFor(() => expect(screen.getByTestId("agent-names")).toHaveTextContent("operator-only-agent"));
+      expect(sessionProbes()).toBe(1);
+      const settle = () =>
+        act(async () => {
+          await new Promise<void>((r) => queueMicrotask(r));
+        });
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+      try {
+        now += 20_000;
+        act(() => {
+          window.dispatchEvent(new Event("focus"));
+        });
+        expect(sessionProbes()).toBe(2);
+        await settle();
+        // Another window changed the session; the user refocuses 500 ms later.
+        now += 500;
+        act(() => {
+          window.dispatchEvent(new Event("focus"));
+        });
+        expect(sessionProbes()).toBe(2);
+        now += 15_000;
+        act(() => {
+          vi.advanceTimersByTime(15_000);
+        });
+        expect(sessionProbes()).toBe(3);
+        await settle();
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it("keeps the cache when focus finds the same identity, and throttles to one probe per 15 s", async () => {
+      mountOperatorTab();
+      await waitFor(() => expect(screen.getByTestId("agent-names")).toHaveTextContent("operator-only-agent"));
+      const agentFetches = () => fetchMock.mock.calls.filter(([u]) => u === "/api/agents").length;
+      const before = agentFetches();
+      expect(sessionProbes()).toBe(1);
+
+      now += 5_000;
+      act(() => {
+        window.dispatchEvent(new Event("focus"));
+      });
+      expect(sessionProbes()).toBe(1); // inside the window
+
+      now += 20_000;
+      act(() => {
+        window.dispatchEvent(new Event("focus"));
+      });
+      await waitFor(() => expect(sessionProbes()).toBe(2));
+      await new Promise((r) => setTimeout(r, 50));
+      expect(screen.getByTestId("agent-names")).toHaveTextContent("operator-only-agent");
+      expect(agentFetches()).toBe(before);
+    });
   });
 });

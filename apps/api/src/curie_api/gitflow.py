@@ -275,6 +275,33 @@ def verify_push_origin(
     return trusted_url
 
 
+def _branch_name_for_ref(ref: str) -> str | None:
+    """Extract a safe branch name from ``refs/heads/<branch>``, or None."""
+    if not ref.startswith("refs/heads/"):
+        return None
+    branch = ref.removeprefix("refs/heads/")
+    if not branch or branch.startswith("-"):
+        return None
+    return branch
+
+
+def _is_missing_commit_error(result: subprocess.CompletedProcess[bytes], sha: str) -> bool:
+    """Whether ``git merge-base --is-ancestor`` failed solely because ``sha`` is absent."""
+    if result.returncode != 128:
+        return False
+    detail = _git_failure_detail(result)
+    lower = detail.lower()
+    return sha in detail and (
+        "not a valid commit name" in lower or "not a valid object name" in lower
+    )
+
+
+def _is_shallow_unsupported_error(exc: subprocess.CalledProcessError) -> bool:
+    """Whether a remote rejected ``git clone --depth=1`` (for example dumb HTTP)."""
+    detail = _git_failure_detail(exc).lower()
+    return "dumb http" in detail or "does not support shallow" in detail
+
+
 def clone_and_archive(
     clone_url: str,
     sha: str,
@@ -284,7 +311,7 @@ def clone_and_archive(
     ref: str,
     credentials: Any = None,
 ) -> bytes:
-    """Mirror-clone the repo and return a tar of the tree at ``sha``.
+    """Clone the target branch and return a tar of the tree at ``sha``.
 
     Refuses clone URLs outside the configured scheme allowlist and restricts git
     to safe transports, so a webhook cannot coerce an arbitrary git command.
@@ -294,6 +321,13 @@ def clone_and_archive(
     from the agent row) and then discarded. Git is handed the derived origin,
     for both the clone argv and the credential header, so a signed-but-forged
     payload cannot choose where the platform GitHub token travels (#1122).
+
+    For ``refs/heads/<branch>`` pushes, a single-branch shallow bare clone
+    avoids fetching unrelated branches, tags, pull refs, and full repository
+    history on the common branch-tip push. If ``sha`` is an older commit on
+    ``ref`` (or absent from the shallow tip), git unshallows the branch before
+    deciding ancestry; if the remote rejects shallow clones, it falls back to a
+    full mirror clone.
     """
 
     trusted_url = verify_push_origin(
@@ -310,6 +344,8 @@ def clone_and_archive(
             trusted_url, settings, repo_full_name=repo_full_name, credentials=credentials
         ),
     }
+    branch = _branch_name_for_ref(ref)
+    shallow_branch_clone = branch is not None
     try:
         try:
             # `git help config` (git 2.43.0): "http.followRedirects: Whether git
@@ -320,8 +356,24 @@ def clone_and_archive(
             # The initial request is precisely the one carrying the extraheader,
             # so the default would let a redirect target receive the credential.
             # `-c` must precede the `clone` subcommand to take effect.
-            subprocess.run(
-                [
+            if branch is not None:
+                clone_argv = [
+                    "git",
+                    "-c",
+                    "http.followRedirects=false",
+                    "clone",
+                    "--quiet",
+                    "--bare",
+                    "--single-branch",
+                    f"--branch={branch}",
+                    "--no-tags",
+                    "--depth=1",
+                    "--",
+                    trusted_url,
+                    tmp,
+                ]
+            else:
+                clone_argv = [
                     "git",
                     "-c",
                     "http.followRedirects=false",
@@ -331,12 +383,38 @@ def clone_and_archive(
                     "--",
                     trusted_url,
                     tmp,
-                ],
-                check=True,
-                capture_output=True,
-                env=env,
-                timeout=120,
-            )
+                ]
+            try:
+                subprocess.run(
+                    clone_argv,
+                    check=True,
+                    capture_output=True,
+                    env=env,
+                    timeout=120,
+                )
+            except subprocess.CalledProcessError as exc:
+                if not shallow_branch_clone or not _is_shallow_unsupported_error(exc):
+                    raise
+                shutil.rmtree(tmp, ignore_errors=True)
+                os.makedirs(tmp, exist_ok=True)
+                shallow_branch_clone = False
+                subprocess.run(
+                    [
+                        "git",
+                        "-c",
+                        "http.followRedirects=false",
+                        "clone",
+                        "--quiet",
+                        "--mirror",
+                        "--",
+                        trusted_url,
+                        tmp,
+                    ],
+                    check=True,
+                    capture_output=True,
+                    env=env,
+                    timeout=120,
+                )
             ancestry = subprocess.run(
                 ["git", "-C", tmp, "merge-base", "--is-ancestor", sha, ref],
                 check=False,
@@ -344,6 +422,36 @@ def clone_and_archive(
                 env=env,
                 timeout=120,
             )
+            if shallow_branch_clone and _is_missing_commit_error(ancestry, sha):
+                if (Path(tmp) / "shallow").exists():
+                    subprocess.run(
+                        [
+                            "git",
+                            "-C",
+                            tmp,
+                            "-c",
+                            "http.followRedirects=false",
+                            "fetch",
+                            "--quiet",
+                            "--unshallow",
+                            "--no-tags",
+                        ],
+                        check=True,
+                        capture_output=True,
+                        env=env,
+                        timeout=120,
+                    )
+                    ancestry = subprocess.run(
+                        ["git", "-C", tmp, "merge-base", "--is-ancestor", sha, ref],
+                        check=False,
+                        capture_output=True,
+                        env=env,
+                        timeout=120,
+                    )
+                if _is_missing_commit_error(ancestry, sha):
+                    raise CommitNotOnBranch(
+                        f"commit {sha[:12]} is not reachable from {ref}"
+                    )
             if ancestry.returncode == 1:
                 raise CommitNotOnBranch(
                     f"commit {sha[:12]} is not reachable from {ref}"
@@ -436,6 +544,19 @@ def _rejected(
     )
 
 
+async def _release_read_transaction(session: AsyncSession) -> None:
+    """End a read-only transaction before slow git, object-store, or Valkey I/O.
+
+    Sessions use ``expire_on_commit=False``, so committing an open read
+    transaction immediately returns the checked-out connection to the main pool
+    while keeping loaded ORM rows readable without re-querying.
+    """
+    in_tx = getattr(session, "in_transaction", None)
+    commit = getattr(session, "commit", None)
+    if callable(in_tx) and callable(commit) and in_tx():
+        await commit()
+
+
 async def process_push(
     session: AsyncSession,
     store: ObjectStore,
@@ -497,6 +618,9 @@ async def process_push(
     # came from the store (see the `assert` in the bundle_built block below).
     extension: str | None = None
     content_type: str | None = None
+    cloned_route_map: dict[str, str] | None = None
+    prebuilt_ref: str | None = None
+    prebuilt_inspection: deploy.StoredBundleInspection | None = None
 
     try:
         # Unconditionally, before any database or object-store work: a forged
@@ -578,23 +702,20 @@ async def process_push(
             if may_reuse_without_remote_verification
             else None
         )
+        # Release the read transaction before slow git clone, archive extraction,
+        # or object-store download so the pooled connection does not sit IDLE IN
+        # TRANSACTION across network or subprocess timeouts.
+        await _release_read_transaction(session)
         if prebuilt is not None:
-            archive = await store.get(str(prebuilt.bundle_ref))
-            try:
-                targets = await run_in_threadpool(_read_stored_targets, archive, settings)
-            except bundles.UnsupportedArchive as exc:
-                # Exact, not a catch-all. `safe_extract` raises
-                # `UnsupportedArchive` for unsafe entries OR for a cap
-                # violation, and on already-stored bytes the unsafe-entry causes
-                # are unreachable: they were refused before the object could be
-                # stored, and the key is immutable. A cap violation is all that
-                # is left, and it is what `deploy.revalidate_stored_bundle`
-                # -- which this extract now runs in FRONT of -- reports as
-                # `bundle.too_large` (ADR-0059 decision 3). Letting it surface
-                # as `bundle.unsupported` instead would regress an
-                # operator-facing error contract as a side effect of a
-                # performance fix.
-                raise deploy.BundleTooLarge.for_stored_bundle(prebuilt.id, exc) from exc
+            prebuilt_ref = str(prebuilt.bundle_ref)
+            # One fetch and one bounded extraction reads deploy.yaml and gathers
+            # the intake and approval-route metadata reused below for the same
+            # immutable object, while mapping cap violations to BundleTooLarge.
+            prebuilt_inspection = await deploy.inspect_stored_bundle(
+                store, prebuilt, settings, include_targets=True
+            )
+            assert prebuilt_inspection is not None
+            targets = prebuilt_inspection.targets
         else:
             archive = await run_in_threadpool(
                 clone_and_archive,
@@ -604,10 +725,13 @@ async def process_push(
                 repo_full_name=trusted_repo_full_name,
                 ref=ref,
             )
-            extension, content_type = await run_in_threadpool(
-                deploy.validate_archive, archive, settings
+            validated = await run_in_threadpool(
+                deploy.validate_archive_for_gitflow, archive, settings
             )
-            targets = await run_in_threadpool(_read_targets, archive, settings)
+            extension = validated.extension
+            content_type = validated.content_type
+            targets = validated.targets
+            cloned_route_map = validated.route_map
     except InvalidRepoFullName as exc:
         return WebhookResult(
             status="rejected", errors=[{"code": "git.invalid_repository", "message": str(exc)}]
@@ -674,6 +798,7 @@ async def process_push(
         sibling = await _bundled_version_for_commit(
             session, repo_agents, after, exclude_agent_id=agent.id
         )
+        sibling_inspection: deploy.StoredBundleInspection | None = None
         if sibling is not None:
             # @spec ACTION-EXECUTOR-16: the sibling object is stored bytes too,
             # so it gets the intake re-check upload would give: sealing key
@@ -689,7 +814,18 @@ async def process_push(
             # so an over-cap legacy sibling is refused here as
             # `bundle.too_large` (ADR-0059 decision 3).
             try:
-                await deploy.check_stored_bundle_intake(store, sibling, settings)
+                if (
+                    prebuilt_inspection is not None
+                    and prebuilt_ref is not None
+                    and sibling.bundle_ref == prebuilt_ref
+                ):
+                    sibling_inspection = prebuilt_inspection
+                else:
+                    await _release_read_transaction(session)
+                    sibling_inspection = await deploy.inspect_stored_bundle(
+                        store, sibling, settings
+                    )
+                deploy.check_stored_bundle_intake_from_inspection(sibling_inspection)
             except deploy.BundleInvalid as exc:
                 return WebhookResult(status="rejected", agent_id=agent.id, errors=exc.errors)
             except (deploy.BundleTooLarge, deploy.SealingKeyCustody) as exc:
@@ -743,18 +879,15 @@ async def process_push(
         # then commit the gated reference. Neither branch re-clones; the stored
         # sibling object or the bytes already in hand are read (#1211).
         if sibling is not None:
+            assert sibling_inspection is not None
             try:
-                await deploy.check_approval_route_bindings(
-                    store, sibling, agent.approval_routes, settings
+                deploy.check_route_map(
+                    sibling_inspection.route_map, agent.approval_routes, sibling.id
                 )
             except (
-                deploy.BundleTooLarge,
                 deploy.ApprovalRoutesUnbound,
                 approver_tickets.BundleGateMismatch,
             ) as exc:
-                # The intake re-check above already applied the current caps
-                # to this object, so `bundle.too_large` here would mean the
-                # caps moved mid-delivery; it keeps the same envelope.
                 return _rejected(exc, agent.id)
             version = await crud_versions.attach_bundle(
                 session, version, str(sibling.bundle_ref), str(sibling.bundle_sha256)
@@ -765,14 +898,16 @@ async def process_push(
             # `repo_agents`, so either that version IS this agent's (bundle_built
             # is False and this block does not run) or it is a sibling's and the
             # branch above attaches it. So `archive` here is always freshly
-            # cloned, and `validate_archive` has always supplied the pair.
+            # cloned, and `validate_archive_for_gitflow` has always supplied the
+            # extension, content_type, and route_map.
             assert extension is not None and content_type is not None
             try:
-                await deploy.check_routes_from_bytes(
-                    archive, agent.approval_routes, version.id, settings
+                deploy.check_route_map(
+                    cloned_route_map, agent.approval_routes, version.id
                 )
             except (deploy.ApprovalRoutesUnbound, approver_tickets.BundleGateMismatch) as exc:
                 return _rejected(exc, agent.id)
+            await _release_read_transaction(session)
             await deploy.store_bundle(
                 store,
                 session,
@@ -787,67 +922,38 @@ async def process_push(
     # or repaired it; it is non-None from here on.
     assert version is not None
 
-    # A prod promote (bundle_built is False) reuses a bundle that may have been
-    # stored before the current size/ratio caps existed, or under looser ones --
-    # revalidate it here (ADR-0059 decision 3's backward-compat commitment). The
-    # bundle_built branch above ran freshly CLONED bytes through
-    # `deploy.validate_archive` under the current caps moments ago, so re-fetching
-    # and rechecking the identical bytes here would be redundant.
-    #
-    # On the reuse path (#1211) `extract_stored_bundle` has already re-applied
-    # the same caps to these bytes minutes earlier in this handler, so this call
-    # repeats work. It is kept deliberately: this is the single documented home
-    # of ADR-0059 decision 3's commitment, it also covers deliveries where the
-    # earlier extract did not happen (a sibling attach, where the object the
-    # version now points at is not the object `deploy.yaml` was read from), and
-    # deleting it would make the commitment depend on the shape of an
-    # optimization. Both routes report `bundle.too_large`.
+    # A prod promote or redelivery (bundle_built is False) reuses a stored
+    # bundle that may have been stored under older caps, intake rules, or route
+    # bindings. Reuse the inspection already extracted from the identical
+    # immutable key when available, otherwise fetch and extract once.
     if not bundle_built:
+        reused_inspection = (
+            prebuilt_inspection
+            if (
+                prebuilt_inspection is not None
+                and prebuilt_ref is not None
+                and version.bundle_ref == prebuilt_ref
+            )
+            else None
+        )
+        if reused_inspection is None:
+            await _release_read_transaction(session)
         try:
-            await deploy.revalidate_stored_bundle(store, version, settings)
-            # @spec ACTION-EXECUTOR-16: a reused bundle stored before intake
-            # refused a non-SecretRef sealing key declaration is refused here,
-            # as `POST /deployments` refuses it, and so is one that still
-            # carries the retired result declaration.
-            await deploy.check_stored_bundle_intake(store, version, settings)
+            await deploy.check_stored_bundle_for_deploy(
+                store,
+                version,
+                agent.approval_routes,
+                settings,
+                inspection=reused_inspection,
+            )
         except deploy.BundleInvalid as exc:
             return WebhookResult(status="rejected", agent_id=agent.id, errors=exc.errors)
-        except (deploy.BundleTooLarge, deploy.SealingKeyCustody) as exc:
-            return _rejected(exc, agent.id)
-
-    # The declared/bound approval-route join at the moment the version becomes
-    # the thing that boots (#2436), the push-side twin of the 422 that
-    # `POST /deployments` returns. After the revalidation above, so an over-cap
-    # legacy bundle still reports `bundle.too_large` first (ADR-0059 decision 3),
-    # and after `resolve_target_agent`, so the map judged is the RESOLVED
-    # agent's own: one repository builds several agents (ADR-0091), so a prod
-    # promote is re-evaluated against the prod agent's bindings and never
-    # inherits the dev pass. Reads the stored object, never a re-clone (#1211).
-    #
-    # REUSE PATH ONLY. This is where a prod promote, and a redelivery of a
-    # version that already carries its bundle, are refused -- the deliveries
-    # that write no bundle of their own and so never reach the pre-write gate
-    # above. On the build path that gate has already judged the very object this
-    # delivery attached (the sibling object, or the archive `store_bundle`
-    # wrote), against this same resolved agent's map, so repeating the check
-    # here would fetch and extract those bytes a second time to reach the
-    # identical answer.
-    if not bundle_built:
-        try:
-            await deploy.check_approval_route_bindings(
-                store, version, agent.approval_routes, settings
-            )
         except (
             deploy.BundleTooLarge,
+            deploy.SealingKeyCustody,
             deploy.ApprovalRoutesUnbound,
             approver_tickets.BundleGateMismatch,
         ) as exc:
-            # `bundle.too_large` is unreachable here while
-            # `revalidate_stored_bundle` above guards the same bytes under the
-            # same caps, and is caught anyway so the ordering is a property of
-            # this block rather than of that one: it stays ahead of
-            # `approval_routes.unbound` on the reuse path (ADR-0059 decision 3)
-            # even if the revalidation is ever moved or narrowed.
             return _rejected(exc, agent.id)
 
     deployment = await crud_deployments.create_deployment_row(
@@ -862,6 +968,7 @@ async def process_push(
     # Only when this delivery actually built the bundle, so a redelivered push
     # for an already-bundled version does not spawn a duplicate eval job.
     if environment is Environment.dev and bundle_built:
+        await _release_read_transaction(session)
         await eval_queue.enqueue(
             EvalJob(
                 agent_id=agent.id,

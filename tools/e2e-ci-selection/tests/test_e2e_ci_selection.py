@@ -22,6 +22,17 @@ from typing import Any, Literal, NotRequired, TypedDict
 import pytest
 import yaml
 
+_YAML_LOADER = getattr(yaml, "CSafeLoader", yaml.SafeLoader)
+_YAML_DUMPER = getattr(yaml, "CSafeDumper", yaml.SafeDumper)
+
+
+def _yaml_load(text: str) -> Any:
+    return yaml.load(text, Loader=_YAML_LOADER)
+
+
+def _yaml_dump(data: Any, **kwargs: Any) -> str:
+    return str(yaml.dump(data, Dumper=_YAML_DUMPER, **kwargs))
+
 REPO_ROOT = Path(__file__).resolve().parents[3]
 # NOT `select.py`. Python puts a script's own directory first on sys.path, so a
 # module named `select` shadows the stdlib one -- and this script imports
@@ -431,7 +442,7 @@ def _expected_chart_for_path(path: str) -> tuple[str, ...]:
     if matched:
         return matched
     # An input outside the tier registry takes fallback and proves every scenario.
-    rules = yaml.safe_load(REGISTRY.read_text())["rules"]
+    rules = _yaml_load(REGISTRY.read_text())["rules"]
     if path in rules["exact"] or any(
         path == prefix or path.startswith(prefix + "/") for prefix in rules["prefixes"]
     ):
@@ -539,7 +550,7 @@ def _path_needs_cli_release(path: str) -> bool:
 def _expected_conditional_deselect(*paths: str, pytest_needed: bool = True) -> str:
     if not pytest_needed or not paths:
         return ""
-    rules = yaml.safe_load(REGISTRY.read_text())["rules"]
+    rules = _yaml_load(REGISTRY.read_text())["rules"]
     if any(
         path not in rules["exact"]
         and path not in rules["ignored_exact"]
@@ -565,7 +576,7 @@ def _expected_conditional_deselect(*paths: str, pytest_needed: bool = True) -> s
 def _expected_ci_policy_files(
     *paths: str, registry: Path = REGISTRY, push: bool = False
 ) -> tuple[str, ...]:
-    entries = yaml.safe_load(registry.read_text())["ci_policy_tests"]
+    entries = _yaml_load(registry.read_text())["ci_policy_tests"]
     return tuple(sorted(
         module for module, inputs in entries.items()
         if push or any(
@@ -619,11 +630,11 @@ def _assert_ci_policy_registry(root: Path, entries: dict[str, list[str]]) -> Non
 
 
 def test_ci_policy_registry_covers_modules_and_existing_path_literals() -> None:
-    _assert_ci_policy_registry(REPO_ROOT, yaml.safe_load(REGISTRY.read_text())["ci_policy_tests"])
+    _assert_ci_policy_registry(REPO_ROOT, _yaml_load(REGISTRY.read_text())["ci_policy_tests"])
 
 
 def _policy_guard_fixture(tmp_path: Path) -> dict[str, list[str]]:
-    entries: dict[str, list[str]] = yaml.safe_load(REGISTRY.read_text())["ci_policy_tests"]
+    entries: dict[str, list[str]] = _yaml_load(REGISTRY.read_text())["ci_policy_tests"]
     for directory in CI_POLICY_DIRS:
         for source in (REPO_ROOT / directory / "tests").rglob("test_*.py"):
             destination = tmp_path / source.relative_to(REPO_ROOT)
@@ -756,7 +767,7 @@ def test_ci_policy_workflow_and_push_select_all_modules(
     tmp_path: Path, push: bool, omit_kind: bool
 ) -> None:
     path = ".github/workflows/ci.yaml"
-    entries = yaml.safe_load(REGISTRY.read_text())["ci_policy_tests"]
+    entries = _yaml_load(REGISTRY.read_text())["ci_policy_tests"]
     assert all(".github" in inputs for inputs in entries.values())
     completed, output = _invoke_selector(
         tmp_path, *(() if push else (path,)), push=push, omit_kind=omit_kind
@@ -822,7 +833,7 @@ def test_ci_policy_revision_selection_matches_paths_and_empty_diff(tmp_path: Pat
     "absolute-input", "traversal-input", "duplicate-key",
 ])
 def test_ci_policy_registry_rejects_malformed_entries(tmp_path: Path, mutation: str) -> None:
-    data = yaml.safe_load(VALID_REGISTRY)
+    data = _yaml_load(VALID_REGISTRY)
     module = "tools/e2e-ci-selection/tests/test_e2e_ci_selection.py"
     entries = data["ci_policy_tests"]
     if mutation == "absent":
@@ -845,7 +856,7 @@ def test_ci_policy_registry_rejects_malformed_entries(tmp_path: Path, mutation: 
             "space": module + " other.py",
         }[mutation]
         data["ci_policy_tests"] = {key: entries[module]}
-    contents = yaml.safe_dump(data)
+    contents = _yaml_dump(data)
     if mutation == "duplicate-key":
         contents = VALID_REGISTRY.replace(
             "ci_policy_tests:\n", "ci_policy_tests:\n  " + module + ": [.github]\n"
@@ -902,7 +913,7 @@ def _pytest_everything_trigger(path: str) -> bool:
         return True
     if path in (".github/workflows/ci.yaml", ".github/e2e-selection.yaml"):
         return True
-    ignored = yaml.safe_load(REGISTRY.read_text())["rules"]["ignored_exact"]
+    ignored = _yaml_load(REGISTRY.read_text())["rules"]["ignored_exact"]
     return "/" not in path and path not in ignored
 
 
@@ -1519,20 +1530,20 @@ def test_matrix_input_guard_checks_every_packaged_chart_file(tmp_path: Path) -> 
 def test_helper_directory_guard_checks_each_input_file(
     tmp_path: Path, directory: str, dropped: str
 ) -> None:
-    registry = yaml.safe_load(REGISTRY.read_text())
+    registry = _yaml_load(REGISTRY.read_text())
     files = _directory_files(directory, ())
     assert dropped in files
     for path in files:
         registry["rules"]["exact"][path] = ["released-upgrade"]
     selected = tmp_path / "selected.yaml"
-    selected.write_text(yaml.safe_dump(registry, sort_keys=False))
+    selected.write_text(_yaml_dump(registry, sort_keys=False))
     script = f'copytree(REPO_ROOT / "{directory}", destination)\n'
     assert _unselected_matrix_inputs(script, selected) == []
 
     del registry["rules"]["exact"][dropped]
     registry["rules"]["ignored_exact"][dropped] = []
     refused = tmp_path / "refused.yaml"
-    refused.write_text(yaml.safe_dump(registry, sort_keys=False))
+    refused.write_text(_yaml_dump(registry, sort_keys=False))
     assert _unselected_matrix_inputs(script, refused) == [
         f"{dropped}: does not select released-upgrade"
     ]
@@ -1675,7 +1686,7 @@ def test_upgrade_input_guard_rejects_relative_and_unclassifiable_reads(
 
 
 def test_released_upgrade_jobs_select_their_inline_repo_inputs() -> None:
-    jobs = yaml.safe_load(WORKFLOW.read_text())["jobs"]
+    jobs = _yaml_load(WORKFLOW.read_text())["jobs"]
     problems: dict[str, list[str]] = {}
     for job_name in (
         "e2e-released-upgrade",
@@ -1706,7 +1717,7 @@ def test_released_upgrade_jobs_select_their_inline_repo_inputs() -> None:
 
 
 def test_tier_gated_jobs_select_their_repo_scripts() -> None:
-    jobs = yaml.safe_load(WORKFLOW.read_text())["jobs"]
+    jobs = _yaml_load(WORKFLOW.read_text())["jobs"]
     registry = _loaded_registry(REGISTRY)
     tiers_by_output = {OUTPUT_KEYS[tier]: tier for tier in BASE_TIERS}
     checked_jobs: set[str] = set()
@@ -1894,7 +1905,7 @@ def test_e2e_ladder_script_stays_off_released_upgrade(tmp_path: Path) -> None:
     edit that breaks only on the upgraded install first fails on push to main
     or a dispatch, both of which select every tier.
     """
-    jobs = yaml.safe_load(WORKFLOW.read_text())["jobs"]
+    jobs = _yaml_load(WORKFLOW.read_text())["jobs"]
 
     def ladder_tiers(job: str) -> list[str | None]:
         return [
@@ -2007,7 +2018,7 @@ def _strings(value: object) -> list[str]:
 
 
 def _chart_ci_paths_run_by_released_upgrade_jobs() -> set[str]:
-    jobs = yaml.safe_load(WORKFLOW.read_text())["jobs"]
+    jobs = _yaml_load(WORKFLOW.read_text())["jobs"]
     texts = [text for name in RELEASED_UPGRADE_JOBS for text in _strings(jobs[name])]
     texts.extend((REPO_ROOT / script).read_text() for script in RELEASED_UPGRADE_SCRIPTS)
     return {match for text in texts for match in re.findall(rf"{CHART_CI}/[A-Za-z0-9_./-]+", text)}
@@ -2551,7 +2562,7 @@ rules:
     README.md: []
   ignored_prefixes:
     docs: []
-""" + yaml.safe_dump(
+""" + _yaml_dump(
     {
         "chart_scenarios": {
             "job": CHART_JOB,
@@ -2736,7 +2747,7 @@ OPTIONAL_AGGREGATE_EXPRESSIONS = {
 
 
 def _changes_filter_script() -> str:
-    workflow = yaml.safe_load(WORKFLOW.read_text())
+    workflow = _yaml_load(WORKFLOW.read_text())
     trigger = workflow[True]
     nightly = trigger["workflow_dispatch"]["inputs"]["nightly"]
     assert nightly["type"] == "boolean"
@@ -2877,7 +2888,7 @@ def test_changes_filter_rejects_each_push_and_dispatch_route_mutation(
 
 
 def test_pull_requests_supersede_while_pushes_and_dispatches_queue() -> None:
-    workflow = yaml.safe_load(WORKFLOW.read_text())
+    workflow = _yaml_load(WORKFLOW.read_text())
     concurrency = workflow["concurrency"]
     assert set(concurrency) == {"group", "cancel-in-progress"}
     assert concurrency["group"] == (
@@ -3065,7 +3076,7 @@ def _assert_image_proofs(workflow: dict[str, Any]) -> None:
 
 
 def test_image_proofs_workflow_contract() -> None:
-    _assert_image_proofs(yaml.safe_load(WORKFLOW.read_text()))
+    _assert_image_proofs(_yaml_load(WORKFLOW.read_text()))
 
 
 @pytest.mark.parametrize(
@@ -3078,7 +3089,7 @@ def test_image_proofs_workflow_contract() -> None:
     ],
 )
 def test_image_proofs_rejects_a_group_losing_its_image_gate(name: str) -> None:
-    workflow = yaml.safe_load(WORKFLOW.read_text())
+    workflow = _yaml_load(WORKFLOW.read_text())
     _assert_image_proofs(workflow)
     step = next(step for step in workflow["jobs"]["image-proofs"]["steps"] if step["name"] == name)
     step["if"] = step["if"].replace(" && needs.changes.outputs.images == 'true'", "")
@@ -3105,7 +3116,7 @@ def test_image_proofs_rejects_a_group_losing_its_image_gate(name: str) -> None:
     ],
 )
 def test_image_proofs_rejects_a_changed_step_gate(name: str, clause: str) -> None:
-    workflow = yaml.safe_load(WORKFLOW.read_text())
+    workflow = _yaml_load(WORKFLOW.read_text())
     _assert_image_proofs(workflow)
     step = next(step for step in workflow["jobs"]["image-proofs"]["steps"] if step["name"] == name)
     step["if"] = step["if"].replace(clause, "true")
@@ -3117,7 +3128,7 @@ def test_image_proofs_rejects_a_changed_step_gate(name: str, clause: str) -> Non
     "mutation", ["missing-step", "toolchain-first", "union-load", "scoped-bootstrap"]
 )
 def test_image_proofs_rejects_a_changed_group_contract(mutation: str) -> None:
-    workflow = yaml.safe_load(WORKFLOW.read_text())
+    workflow = _yaml_load(WORKFLOW.read_text())
     _assert_image_proofs(workflow)
     steps = workflow["jobs"]["image-proofs"]["steps"]
     if mutation == "missing-step":
@@ -3156,7 +3167,7 @@ def _assert_upgrade_job_gates(workflow: dict[str, Any]) -> None:
     ],
 )
 def test_upgrade_job_gates_reject_using_the_other_selection(job: str, flag: str) -> None:
-    workflow = yaml.safe_load(WORKFLOW.read_text())
+    workflow = _yaml_load(WORKFLOW.read_text())
     _assert_upgrade_job_gates(workflow)
     workflow["jobs"][job]["if"] = "${{ needs.changes.outputs." + flag + " == 'true' }}"
     with pytest.raises(AssertionError):
@@ -3164,7 +3175,7 @@ def test_upgrade_job_gates_reject_using_the_other_selection(job: str, flag: str)
 
 
 def test_workflow_consumes_each_selection_output_exactly() -> None:
-    workflow = yaml.safe_load(WORKFLOW.read_text())
+    workflow = _yaml_load(WORKFLOW.read_text())
     jobs = workflow["jobs"]
     assert jobs["changes"]["outputs"] == {
         "skill": "${{ steps.filter.outputs.skill }}",
@@ -3310,13 +3321,13 @@ def _assert_connector_image_import_coverage(job: dict[str, Any]) -> None:
 
 
 def test_connector_image_workflow_imports_every_python_server() -> None:
-    job = yaml.safe_load(WORKFLOW.read_text())["jobs"]["images"]
+    job = _yaml_load(WORKFLOW.read_text())["jobs"]["images"]
     _assert_connector_image_import_coverage(job)
 
 
 @pytest.mark.parametrize("context", sorted(_connector_image_contexts()))
 def test_connector_image_import_coverage_rejects_deleted_row(context: str) -> None:
-    job = yaml.safe_load(WORKFLOW.read_text())["jobs"]["images"]
+    job = _yaml_load(WORKFLOW.read_text())["jobs"]["images"]
     _assert_connector_image_import_coverage(job)
     mutated = copy.deepcopy(job)
     rows = mutated["strategy"]["matrix"]["include"]
@@ -3329,7 +3340,7 @@ def test_connector_image_import_coverage_rejects_deleted_row(context: str) -> No
     "step_name", ["Build the native connector image", "Import the connector server"]
 )
 def test_connector_image_import_coverage_rejects_deleted_step(step_name: str) -> None:
-    job = yaml.safe_load(WORKFLOW.read_text())["jobs"]["images"]
+    job = _yaml_load(WORKFLOW.read_text())["jobs"]["images"]
     _assert_connector_image_import_coverage(job)
     mutated = copy.deepcopy(job)
     mutated["steps"] = [step for step in mutated["steps"] if step.get("name") != step_name]
@@ -3341,7 +3352,7 @@ def test_connector_image_import_coverage_rejects_deleted_step(step_name: str) ->
     "step_name", ["Build the native connector image", "Import the connector server"]
 )
 def test_connector_image_import_coverage_rejects_one_skipped_row(step_name: str) -> None:
-    job = yaml.safe_load(WORKFLOW.read_text())["jobs"]["images"]
+    job = _yaml_load(WORKFLOW.read_text())["jobs"]["images"]
     _assert_connector_image_import_coverage(job)
     for row in job["strategy"]["matrix"]["include"]:
         if not (REPO_ROOT / row["context"] / "server.py").is_file():
@@ -3357,7 +3368,7 @@ def test_connector_image_import_coverage_rejects_one_skipped_row(step_name: str)
 
 
 def test_upgrade_matrix_shards_job_gates_coverage_and_lists_shards() -> None:
-    workflow = yaml.safe_load(WORKFLOW.read_text())
+    workflow = _yaml_load(WORKFLOW.read_text())
     job = workflow["jobs"]["e2e-cluster-upgrade-matrix-shards"]
     assert job["outputs"]["shards"] == "${{ steps.list.outputs.shards }}"
     runs = [step["run"] for step in job["steps"] if isinstance(step.get("run"), str)]
@@ -3371,7 +3382,7 @@ def test_upgrade_matrix_shards_job_gates_coverage_and_lists_shards() -> None:
 
 
 def _list_shards(tmp_path: Path, full: str, smoke: str | None = None) -> str:
-    workflow = yaml.safe_load(WORKFLOW.read_text())
+    workflow = _yaml_load(WORKFLOW.read_text())
     job = workflow["jobs"]["e2e-cluster-upgrade-matrix-shards"]
     step = next(step for step in job["steps"] if step.get("id") == "list")
     output = tmp_path / f"list-{full}-{smoke}"
@@ -3433,7 +3444,7 @@ def test_upgrade_matrix_smoke_shard_must_be_listed(tmp_path: Path) -> None:
 
 
 def test_upgrade_matrix_workflow_runs_one_job_per_shard() -> None:
-    workflow = yaml.safe_load(WORKFLOW.read_text())
+    workflow = _yaml_load(WORKFLOW.read_text())
     job = workflow["jobs"]["e2e-cluster-upgrade-matrix"]
     needs = job["needs"]
     if isinstance(needs, str):
@@ -3501,7 +3512,7 @@ def test_upgrade_matrix_workflow_runs_one_job_per_shard() -> None:
 
 
 def test_released_upgrade_workflow_pins_issue_2194_runtime_contract() -> None:
-    workflow = yaml.safe_load(WORKFLOW.read_text())
+    workflow = _yaml_load(WORKFLOW.read_text())
     jobs = workflow["jobs"]
     job = workflow["jobs"]["e2e-released-upgrade"]
     assert set(job["needs"]) == {"rust-build", "changes", "ci-images"}
@@ -3774,7 +3785,7 @@ def test_upgrade_mutants_change_only_their_target_helpers(tmp_path: Path) -> Non
 
 
 def test_released_upgrade_candidate_images_opt_into_forward_only_migrations() -> None:
-    workflow = yaml.safe_load(WORKFLOW.read_text())
+    workflow = _yaml_load(WORKFLOW.read_text())
     steps = workflow["jobs"]["e2e-released-upgrade"]["steps"]
     named_steps = {step["name"]: step for step in steps if isinstance(step.get("name"), str)}
 
@@ -3796,7 +3807,7 @@ def test_released_upgrade_candidate_images_opt_into_forward_only_migrations() ->
 
 
 def test_released_upgrade_workflow_pins_issue_2097_live_manifest_parity() -> None:
-    workflow = yaml.safe_load(WORKFLOW.read_text())
+    workflow = _yaml_load(WORKFLOW.read_text())
     jobs = workflow["jobs"]
     job = jobs["e2e-released-upgrade"]
     named_steps = {step["name"]: step for step in job["steps"] if isinstance(step.get("name"), str)}
@@ -3892,7 +3903,7 @@ def test_released_upgrade_workflow_pins_issue_2097_live_manifest_parity() -> Non
         step.get("name") for step in negative_job["steps"]
     }
 
-    helm_ci = yaml.safe_load((REPO_ROOT / ".github" / "workflows" / "helm-ci.yaml").read_text())
+    helm_ci = _yaml_load((REPO_ROOT / ".github" / "workflows" / "helm-ci.yaml").read_text())
     helm_runs = "\n".join(
         step.get("run", "")
         for job in helm_ci["jobs"].values()
@@ -3903,7 +3914,7 @@ def test_released_upgrade_workflow_pins_issue_2097_live_manifest_parity() -> Non
 
 
 def _aggregate_contract() -> tuple[str, dict[str, str]]:
-    workflow = yaml.safe_load(WORKFLOW.read_text())
+    workflow = _yaml_load(WORKFLOW.read_text())
     job = workflow["jobs"]["e2e-required"]
     assert job["name"] == "E2E required"
     assert set(job["needs"]) == {
@@ -4540,7 +4551,7 @@ CLUSTER_RUNG_MOVED_PROOFS = {
 
 
 def test_single_regression_proofs_run_outside_the_cluster_rung() -> None:
-    jobs = yaml.safe_load(WORKFLOW.read_text())["jobs"]
+    jobs = _yaml_load(WORKFLOW.read_text())["jobs"]
     rung_steps = {step.get("name") for step in jobs["e2e-ladder-cluster"]["steps"]}
     for name, job_id in CLUSTER_RUNG_MOVED_PROOFS.items():
         assert name not in rung_steps, name
@@ -4578,7 +4589,7 @@ CHART_CANDIDATE_STAGING_IF = (
 
 
 def test_workload_leg_reuses_the_chart_cluster_and_candidate_artifacts() -> None:
-    jobs = yaml.safe_load(WORKFLOW.read_text())["jobs"]
+    jobs = _yaml_load(WORKFLOW.read_text())["jobs"]
     chart = jobs["e2e-cluster-chart-regressions"]
     assert chart["needs"] == ["rust-build", "changes", "ci-images"]
     steps = chart["steps"]
@@ -4637,7 +4648,7 @@ def test_workload_leg_reuses_the_chart_cluster_and_candidate_artifacts() -> None
 
 
 def test_failed_first_install_retry_reuses_the_chart_cluster_and_candidate_artifacts() -> None:
-    chart = yaml.safe_load(WORKFLOW.read_text())["jobs"][CHART_JOB]
+    chart = _yaml_load(WORKFLOW.read_text())["jobs"][CHART_JOB]
     steps = chart["steps"]
     matches = [
         step
@@ -4670,7 +4681,7 @@ def test_failed_first_install_retry_reuses_the_chart_cluster_and_candidate_artif
 
 
 def test_factory_resource_profile_runs_on_the_workload_leg() -> None:
-    chart = yaml.safe_load(WORKFLOW.read_text())["jobs"][CHART_JOB]
+    chart = _yaml_load(WORKFLOW.read_text())["jobs"][CHART_JOB]
     steps = chart["steps"]
     name = CHART_SCENARIOS["factory-resource-profile"]["step"]
     matches = [step for step in steps if step.get("name") == name]
@@ -4697,7 +4708,7 @@ def test_factory_resource_profile_runs_on_the_workload_leg() -> None:
     assert steps.index(stage) < steps.index(profile)
 
 def test_quota_progress_runs_on_the_workload_leg() -> None:
-    chart = yaml.safe_load(WORKFLOW.read_text())["jobs"][CHART_JOB]
+    chart = _yaml_load(WORKFLOW.read_text())["jobs"][CHART_JOB]
     steps = [step for step in chart["steps"] if step.get("name") == "Quota progress regression"]
     assert len(steps) == 1
     quota = steps[0]
@@ -4841,7 +4852,7 @@ def test_negative_control_covers_approval_resume_result() -> None:
 
 
 def test_approval_resume_job_runs_on_pull_requests_and_gates_e2e_required() -> None:
-    jobs = yaml.safe_load(WORKFLOW.read_text())["jobs"]
+    jobs = _yaml_load(WORKFLOW.read_text())["jobs"]
     job = jobs[APPROVAL_RESUME_JOB]
     assert job["name"] == "E2E approval resume after worker and store restarts (kind)"
     assert job["if"] == APPROVAL_RESUME_JOB_IF
@@ -5365,7 +5376,7 @@ def _select_publication_in_learned_rules(job: dict[str, Any]) -> None:
 
 
 def test_scripted_factory_matrix_maps_each_suite_to_exactly_one_leg() -> None:
-    job = yaml.safe_load(WORKFLOW.read_text())["jobs"][SCRIPTED_FACTORY_JOB]
+    job = _yaml_load(WORKFLOW.read_text())["jobs"][SCRIPTED_FACTORY_JOB]
     _assert_scripted_factory_legs_map_one_to_one(job)
 
 
@@ -5390,7 +5401,7 @@ def test_scripted_factory_matrix_maps_each_suite_to_exactly_one_leg() -> None:
 def test_scripted_factory_leg_mapping_rejects_skippable_shapes(
     mutate: Callable[[dict[str, Any]], None],
 ) -> None:
-    job = yaml.safe_load(WORKFLOW.read_text())["jobs"][SCRIPTED_FACTORY_JOB]
+    job = _yaml_load(WORKFLOW.read_text())["jobs"][SCRIPTED_FACTORY_JOB]
     _assert_scripted_factory_legs_map_one_to_one(job)
     mutated = copy.deepcopy(job)
     mutate(mutated)
@@ -5399,7 +5410,7 @@ def test_scripted_factory_leg_mapping_rejects_skippable_shapes(
 
 
 def test_scripted_factory_job_runs_on_pull_requests_and_gates_e2e_required(tmp_path: Path) -> None:
-    jobs = yaml.safe_load(WORKFLOW.read_text())["jobs"]
+    jobs = _yaml_load(WORKFLOW.read_text())["jobs"]
     job = jobs[SCRIPTED_FACTORY_JOB]
     assert job["name"] == "E2E scripted factory (kind, scripted model, ${{ matrix.suite }})"
     _assert_scripted_factory_legs_map_one_to_one(job)
@@ -5467,7 +5478,7 @@ def test_fresh_cluster_up_runtime_is_serial_and_propagates_failure(
     tmp_path: Path,
     exit_code: int,
 ) -> None:
-    jobs = yaml.safe_load(WORKFLOW.read_text())["jobs"]
+    jobs = _yaml_load(WORKFLOW.read_text())["jobs"]
     job = jobs[SCRIPTED_FACTORY_JOB]
     assert not job.get("continue-on-error")
     assert SCRIPTED_FACTORY_JOB in jobs["e2e-required"]["needs"]
@@ -5555,7 +5566,7 @@ def _assert_forge_instance_legs_map_one_to_one(
 
 
 def test_forge_instance_job_is_gated_like_the_scripted_factory_and_required() -> None:
-    jobs = yaml.safe_load(WORKFLOW.read_text())["jobs"]
+    jobs = _yaml_load(WORKFLOW.read_text())["jobs"]
     job = jobs[FORGE_INSTANCE_JOB]
     assert job["name"] == "Forge instance regression (kind, ${{ matrix.suite }})"
     assert job["runs-on"] == "ubuntu-24.04"
@@ -5603,7 +5614,7 @@ NIGHTLY_JOBS = {
 
 
 def test_nightly_jobs_keep_their_selector_and_reject_a_missing_condition() -> None:
-    jobs = yaml.safe_load(WORKFLOW.read_text())["jobs"]
+    jobs = _yaml_load(WORKFLOW.read_text())["jobs"]
     for job_id, selection in NIGHTLY_JOBS.items():
         assert jobs[job_id]["if"] == _nightly_if(selection)
         missing = jobs[job_id]["if"].replace("inputs.nightly == true && ", "")
@@ -5652,7 +5663,7 @@ def test_aggregate_rejects_a_skip_on_a_nightly_dispatch(
 
 @pytest.mark.parametrize("mutation", ("extra-case", "missing-leg", "duplicate-leg"))
 def test_forge_instance_leg_mapping_rejects_missing_or_duplicate_coverage(mutation: str) -> None:
-    job = yaml.safe_load(WORKFLOW.read_text())["jobs"][FORGE_INSTANCE_JOB]
+    job = _yaml_load(WORKFLOW.read_text())["jobs"][FORGE_INSTANCE_JOB]
     collected = _collect_forge_instance_cases()
     _assert_forge_instance_legs_map_one_to_one(job, collected)
     if mutation == "extra-case":
@@ -5672,7 +5683,7 @@ def test_forge_instance_matrix_executes_each_case_and_propagates_failure(
     tmp_path: Path,
     failing_suite: str | None,
 ) -> None:
-    jobs = yaml.safe_load(WORKFLOW.read_text())["jobs"]
+    jobs = _yaml_load(WORKFLOW.read_text())["jobs"]
     job = jobs[FORGE_INSTANCE_JOB]
     _assert_forge_instance_legs_map_one_to_one(job, _collect_forge_instance_cases())
     runtime = next(step for step in job["steps"] if FORGE_INSTANCE_MODULE in json.dumps(step))
@@ -5737,7 +5748,7 @@ def test_forge_instance_matrix_executes_each_case_and_propagates_failure(
 def test_split_factory_jobs_are_gated_like_the_scripted_factory_and_required(
     job_id: str, variable: str
 ) -> None:
-    jobs = yaml.safe_load(WORKFLOW.read_text())["jobs"]
+    jobs = _yaml_load(WORKFLOW.read_text())["jobs"]
     job = jobs[job_id]
     assert job["runs-on"] == "ubuntu-24.04"
     assert job["timeout-minutes"] == 120
@@ -5751,7 +5762,7 @@ def test_split_factory_jobs_are_gated_like_the_scripted_factory_and_required(
 
 
 def test_controller_preflight_upgrade_scenario_runs_on_chart_pull_requests() -> None:
-    jobs = yaml.safe_load(WORKFLOW.read_text())["jobs"]
+    jobs = _yaml_load(WORKFLOW.read_text())["jobs"]
     job = jobs["e2e-cluster-chart-regressions"]
     name = "Controller preflight accepts a serving upgrade and refuses broken RBAC"
     steps = [step for step in job["steps"] if step.get("name") == name]
@@ -6123,7 +6134,7 @@ def _chart_consistency_problems(workflow: dict[str, Any], registry: dict[str, An
 
 
 def test_chart_scenario_registry_and_real_workflow_are_consistent() -> None:
-    registry = yaml.safe_load(REGISTRY.read_text())
+    registry = _yaml_load(REGISTRY.read_text())
     assert registry["chart_scenarios"] == {
         "job": CHART_JOB,
         "shared_inputs": list(CHART_SHARED_INPUTS),
@@ -6131,7 +6142,7 @@ def test_chart_scenario_registry_and_real_workflow_are_consistent() -> None:
         "fixtures": CHART_SETUP_FIXTURES,
     }
     _SELECTOR_MODULE._load_registry(REGISTRY)
-    workflow = yaml.safe_load(WORKFLOW.read_text())
+    workflow = _yaml_load(WORKFLOW.read_text())
     assert workflow["jobs"][CHART_JOB]["if"] == CHART_JOB_IF
     assert not _chart_consistency_problems(workflow, registry)
 
@@ -6140,8 +6151,8 @@ def test_chart_scenario_registry_and_real_workflow_are_consistent() -> None:
     "mutation", ["unregistered", "orphan", "missing-if", "wrong-if", "missing-leg", "wrong-leg"]
 )
 def test_chart_consistency_check_rejects_workflow_drift(mutation: str) -> None:
-    workflow = yaml.safe_load(WORKFLOW.read_text())
-    registry = yaml.safe_load(REGISTRY.read_text())
+    workflow = _yaml_load(WORKFLOW.read_text())
+    registry = _yaml_load(REGISTRY.read_text())
     steps = workflow["jobs"][CHART_JOB]["steps"]
     entry = registry["chart_scenarios"]["scenarios"]["connector-readiness"]
     step = next(step for step in steps if step.get("name") == entry["step"])
@@ -6165,7 +6176,7 @@ def test_chart_consistency_check_rejects_workflow_drift(mutation: str) -> None:
 
 
 def test_every_chart_scenario_belongs_to_exactly_one_leg() -> None:
-    scenarios = yaml.safe_load(REGISTRY.read_text())["chart_scenarios"]["scenarios"]
+    scenarios = _yaml_load(REGISTRY.read_text())["chart_scenarios"]["scenarios"]
     assert set(scenarios) == set(CHART_SCENARIOS)
     for scenario, entry in scenarios.items():
         assert isinstance(entry.get("leg"), str), scenario
@@ -6230,7 +6241,7 @@ def test_chart_scenario_registry_rejects_a_scenario_without_a_valid_leg(
     valid.write_text(VALID_REGISTRY)
     # Liveness: the unmutated registry, with a leg on every scenario, loads.
     _SELECTOR_MODULE._load_registry(valid)
-    registry = yaml.safe_load(VALID_REGISTRY)
+    registry = _yaml_load(VALID_REGISTRY)
     entry = registry["chart_scenarios"]["scenarios"]["connector-readiness"]
     if mutation == "missing-leg":
         del entry["leg"]
@@ -6239,7 +6250,7 @@ def test_chart_scenario_registry_rejects_a_scenario_without_a_valid_leg(
     else:
         entry["leg"] = ["chart"]
     path = tmp_path / "registry.yaml"
-    path.write_text(yaml.safe_dump(registry))
+    path.write_text(_yaml_dump(registry))
     with pytest.raises(_SELECTOR_MODULE.RegistryError, match="leg"):
         _SELECTOR_MODULE._load_registry(path)
 
@@ -6252,7 +6263,7 @@ WORKLOAD_STAGING_STEPS = (
 
 
 def test_chart_job_runs_one_leg_per_runner_from_the_selected_legs() -> None:
-    jobs = yaml.safe_load(WORKFLOW.read_text())["jobs"]
+    jobs = _yaml_load(WORKFLOW.read_text())["jobs"]
     chart = jobs[CHART_JOB]
     assert chart["name"] == "E2E chart runtime regressions (kind, Calico, ${{ matrix.leg }})"
     assert chart["strategy"] == {
@@ -6285,7 +6296,7 @@ def test_chart_job_runs_one_leg_per_runner_from_the_selected_legs() -> None:
 
 
 def test_a_failing_chart_leg_fails_e2e_required() -> None:
-    jobs = yaml.safe_load(WORKFLOW.read_text())["jobs"]
+    jobs = _yaml_load(WORKFLOW.read_text())["jobs"]
     # A matrix job's result is the aggregate of its legs, so either failing
     # leg reaches E2E required through this one needs entry.
     assert CHART_JOB in jobs["e2e-required"]["needs"]
@@ -6323,7 +6334,7 @@ def test_a_failing_chart_leg_fails_e2e_required() -> None:
     ],
 )
 def test_chart_scenario_registry_rejects_malformed_entries(tmp_path: Path, mutation: str) -> None:
-    registry = yaml.safe_load(VALID_REGISTRY)
+    registry = _yaml_load(VALID_REGISTRY)
     section = registry["chart_scenarios"]
     entry = section["scenarios"]["connector-readiness"]
     if mutation == "section-key":
@@ -6354,17 +6365,17 @@ def test_chart_scenario_registry_rejects_malformed_entries(tmp_path: Path, mutat
         else:
             entry["inputs"][0] = values[key]
     path = tmp_path / "registry.yaml"
-    path.write_text(yaml.safe_dump(registry))
+    path.write_text(_yaml_dump(registry))
     with pytest.raises(_SELECTOR_MODULE.RegistryError):
         _SELECTOR_MODULE._load_registry(path)
 
 
 @pytest.mark.parametrize("value", [[], "charts/curie", [""], ["/charts/curie"], ["charts/curie/"]])
 def test_chart_scenario_registry_rejects_malformed_pr_inputs(tmp_path: Path, value: object) -> None:
-    registry = yaml.safe_load(VALID_REGISTRY)
+    registry = _yaml_load(VALID_REGISTRY)
     registry["chart_scenarios"]["scenarios"]["failed-first-install-retry"]["pr_inputs"] = value
     path = tmp_path / "registry.yaml"
-    path.write_text(yaml.safe_dump(registry))
+    path.write_text(_yaml_dump(registry))
     with pytest.raises(_SELECTOR_MODULE.RegistryError):
         _SELECTOR_MODULE._load_registry(path)
 
@@ -6372,11 +6383,11 @@ def test_chart_scenario_registry_rejects_malformed_pr_inputs(tmp_path: Path, val
 def test_chart_scenario_pr_inputs_add_to_own_and_shared_inputs_and_keep_full_selection(
     tmp_path: Path,
 ) -> None:
-    registry = yaml.safe_load(VALID_REGISTRY)
+    registry = _yaml_load(VALID_REGISTRY)
     entry = registry["chart_scenarios"]["scenarios"]["connector-readiness"]
     entry["pr_inputs"] = ["apps/api/migrations"]
     path = tmp_path / "registry.yaml"
-    path.write_text(yaml.safe_dump(registry))
+    path.write_text(_yaml_dump(registry))
     # Additional PR inputs retain the standard inputs and full nightly selection.
     _SELECTOR_MODULE._load_registry(path)
     for changed_path, expected in (
@@ -6402,7 +6413,7 @@ def test_unregistered_chart_scenario_fails_closed_in_each_selection_mode(
 ) -> None:
     repository = _new_repository(tmp_path)
     base = _commit_files(repository, {"README.md": "base\n"}, "base")
-    workflow = yaml.safe_load(WORKFLOW.read_text())
+    workflow = _yaml_load(WORKFLOW.read_text())
     workflow["jobs"][CHART_JOB]["steps"].append(
         {
             "name": "Unregistered chart assertion",
@@ -6412,7 +6423,7 @@ def test_unregistered_chart_scenario_fails_closed_in_each_selection_mode(
     head = _commit_files(
         repository,
         {
-            ".github/workflows/ci.yaml": yaml.safe_dump(workflow, sort_keys=False),
+            ".github/workflows/ci.yaml": _yaml_dump(workflow, sort_keys=False),
             "apps/api/src/curie_api/main.py": "# candidate\n",
         },
         "add an unregistered chart assertion",
@@ -6566,7 +6577,7 @@ def test_registered_fixture_commands_do_not_hide_an_unregistered_scenario(
     tmp_path: Path, mutation: str | None
 ) -> None:
     repository = _new_repository(tmp_path)
-    workflow = yaml.safe_load(WORKFLOW.read_text())
+    workflow = _yaml_load(WORKFLOW.read_text())
     steps = workflow["jobs"][CHART_JOB]["steps"]
     steps[:] = [step for step in steps if step.get("name") not in CHART_SETUP_FIXTURES]
     name = "Install the shared workload platform"
@@ -6581,7 +6592,7 @@ def test_registered_fixture_commands_do_not_hide_an_unregistered_scenario(
     steps.append({"name": name, "run": run})
     target = repository / ".github/workflows/ci.yaml"
     target.parent.mkdir(parents=True, exist_ok=True)
-    target.write_text(yaml.safe_dump(workflow, sort_keys=False))
+    target.write_text(_yaml_dump(workflow, sort_keys=False))
     registry = tmp_path / "registry.yaml"
     registry.write_text(VALID_REGISTRY)
     completed, output = _invoke_selector(
@@ -6593,7 +6604,7 @@ def test_registered_fixture_commands_do_not_hide_an_unregistered_scenario(
 
 
 def test_chart_shared_workload_order_preserves_scenario_isolation() -> None:
-    steps = yaml.safe_load(WORKFLOW.read_text())["jobs"][CHART_JOB]["steps"]
+    steps = _yaml_load(WORKFLOW.read_text())["jobs"][CHART_JOB]["steps"]
     positions = {step.get("name"): index for index, step in enumerate(steps)}
     scenario_names = {entry["step"] for entry in CHART_SCENARIOS.values()}
     shared = [
@@ -6643,7 +6654,7 @@ def test_chart_shared_workload_order_preserves_scenario_isolation() -> None:
 
 
 def test_platform_runner_upgrade_stages_candidate_artifacts_before_own_lifecycle() -> None:
-    steps = yaml.safe_load(WORKFLOW.read_text())["jobs"][CHART_JOB]["steps"]
+    steps = _yaml_load(WORKFLOW.read_text())["jobs"][CHART_JOB]["steps"]
     positions = {step.get("name"): index for index, step in enumerate(steps)}
     name = CHART_SCENARIOS["platform-runner-upgrade"]["step"]
     scenario = steps[positions[name]]

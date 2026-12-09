@@ -13,6 +13,7 @@ import json
 import os
 import re
 import shlex
+import shutil
 import subprocess
 import sys
 from collections.abc import Callable
@@ -359,6 +360,9 @@ def _run_needs_curie(
     *,
     include_body: bool = True,
     github_output: bool = True,
+    with_stack_tier: bool = False,
+    checker: Path = CHECKER,
+    cwd: Path = REPO_ROOT,
 ) -> subprocess.CompletedProcess[str]:
     """Invoke the cargo-guard probe. It must reuse the declaration parser."""
     event_path = _write_event(tmp_path, body, include_body=include_body)
@@ -367,15 +371,18 @@ def _run_needs_curie(
         environment["GITHUB_OUTPUT"] = str(_github_output(tmp_path))
     else:
         environment.pop("GITHUB_OUTPUT", None)
+    command = [
+        sys.executable,
+        str(checker),
+        "--event",
+        str(event_path),
+        "--needs-curie",
+    ]
+    if with_stack_tier:
+        command.append("--with-stack-tier")
     return subprocess.run(
-        [
-            sys.executable,
-            str(CHECKER),
-            "--event",
-            str(event_path),
-            "--needs-curie",
-        ],
-        cwd=REPO_ROOT,
+        command,
+        cwd=cwd,
         capture_output=True,
         check=False,
         env=environment,
@@ -388,11 +395,14 @@ def _needed_output(tmp_path: Path) -> str:
     return f"needed={outputs['needed']}\n"
 
 
-def _probe_outputs(tmp_path: Path) -> dict[str, str]:
+def _probe_outputs(tmp_path: Path, *, with_stack_tier: bool = False) -> dict[str, str]:
     lines = _github_output(tmp_path).read_text(encoding="utf-8").splitlines()
     outputs = dict(line.split("=", 1) for line in lines)
     assert len(lines) == len(outputs)
-    assert set(outputs) == {"needed", "needs_stack", "needs_kind", "needs_factory_upgrade"}
+    expected_keys = {"needed", "needs_stack", "needs_kind", "needs_factory_upgrade"}
+    if with_stack_tier:
+        expected_keys.add("stack_tier")
+    assert set(outputs) == expected_keys
     return outputs
 
 
@@ -1675,6 +1685,7 @@ def test_the_fix_pin_job_is_required_and_carries_the_whole_gate() -> None:
         "--event",
         "$GITHUB_EVENT_PATH",
         "--needs-curie",
+        "--with-stack-tier",
     ]
     assert '--event "$GITHUB_EVENT_PATH"' in _string(probe, "run")
 
@@ -1682,6 +1693,10 @@ def test_the_fix_pin_job_is_required_and_carries_the_whole_gate() -> None:
     gate_environment = gate.get("env")
     assert isinstance(gate_environment, dict)
     assert gate_environment.get("CARGO_TARGET_DIR") == "${{ github.workspace }}/cli/target"
+    assert (
+        gate_environment.get("CURIE_CI_STACK_TIER")
+        == "${{ steps.fix-pin-curie.outputs.stack_tier }}"
+    )
     assert gate_environment.get("GH_TOKEN"), "the gate needs a token to read issue labels"
     assert shlex.split(_string(gate, "run")) == [
         "python3",
@@ -1751,16 +1766,39 @@ def test_the_fix_pin_job_is_required_and_carries_the_whole_gate() -> None:
     # selector naming an integration test dials Postgres and Valkey through
     # `uv run pytest <selector>`, so the split job has to boot its own or those
     # selectors fail for the environment rather than for the pin.
+    install_uv_index = _single_step_index(
+        steps,
+        lambda step: step.get("name") == "Install uv",
+        "install uv",
+    )
+    install_uv_backoff_index = _single_step_index(
+        steps,
+        lambda step: step.get("name") == "Back off before retrying Install uv",
+        "install uv backoff",
+    )
+    install_uv_retry_index = _single_step_index(
+        steps,
+        lambda step: step.get("name") == "Install uv (retry)",
+        "install uv retry",
+    )
     sync_index = _single_step_index(
         steps,
         lambda step: _string(step, "run").strip() == "uv sync",
         "workspace sync",
     )
+    mirror_index = _single_step_index(
+        steps,
+        lambda step: (
+            _string(step, "run").strip() == "bash cli/scripts/configure-docker-hub-mirror.sh"
+        ),
+        "Docker Hub mirror setup",
+    )
     stack_index = _single_step_index(
         steps,
         lambda step: (
             _string(step, "run").strip()
-            == "python3 scripts/wait-for-langfuse.py --start --timeout-seconds 480"
+            == 'python3 scripts/wait-for-langfuse.py --start '
+            '--tier "$STACK_TIER" --timeout-seconds 480'
         ),
         "dev stack startup",
     )
@@ -1769,8 +1807,26 @@ def test_the_fix_pin_job_is_required_and_carries_the_whole_gate() -> None:
         lambda step: "uv run alembic upgrade head" in _string(step, "run"),
         "shared database migration",
     )
-    assert sync_index < probe_index
-    assert helm_index < stack_index < migration_index < gate_index
+    assert (
+        probe_index
+        < install_uv_index
+        < install_uv_backoff_index
+        < install_uv_retry_index
+        < sync_index
+        < migration_index
+    )
+    for index in (install_uv_index, install_uv_backoff_index, install_uv_retry_index, sync_index):
+        assert CARGO_NEEDED_GUARD in _pull_request_condition(steps[index]), (
+            "a body with no live selector never reaches the verifier, so it "
+            "must not pay for uv setup or workspace sync either"
+        )
+    mirror_condition = _pull_request_condition(steps[mirror_index])
+    assert STACK_NEEDED_GUARD in mirror_condition
+    assert KIND_NEEDED_GUARD in mirror_condition
+    assert helm_index < mirror_index < stack_index < migration_index < gate_index
+    stack_env = steps[stack_index].get("env")
+    assert isinstance(stack_env, dict)
+    assert stack_env.get("STACK_TIER") == "${{ steps.fix-pin-curie.outputs.stack_tier }}"
     for index in (stack_index, migration_index):
         assert STACK_NEEDED_GUARD in _pull_request_condition(steps[index]), (
             "a body with no live selector never reaches the verifier, so it "
@@ -1792,7 +1848,9 @@ def test_the_fix_pin_job_is_required_and_carries_the_whole_gate() -> None:
         lambda step: _string(step, "run").strip() == "python3 scripts/wait-for-langfuse.py",
         "dev stack readiness",
     )
-    assert STACK_NEEDED_GUARD in _pull_request_condition(steps[readiness_index])
+    readiness_if = _pull_request_condition(steps[readiness_index])
+    assert STACK_NEEDED_GUARD in readiness_if
+    assert FULL_STACK_TIER_GUARD in readiness_if
     assert stack_index < readiness_index < migration_index
     kind_index = _single_step_index(
         steps,
@@ -1803,18 +1861,19 @@ def test_the_fix_pin_job_is_required_and_carries_the_whole_gate() -> None:
         "kind tools installation for the isolated registration pin",
     )
     assert steps[kind_index]["with"]["install_only"] is True
-    assert probe_index < kind_index < gate_index
+    assert probe_index < mirror_index < kind_index < gate_index
     disk_index = _single_step_index(
         steps,
         lambda step: "/usr/local/lib/android" in _string(step, "run"),
         "disk reclaim for the four candidate images",
     )
     assert _pull_request_condition(steps[disk_index]) == KIND_NEEDED_GUARD
-    assert probe_index < disk_index < kind_index
+    assert probe_index < mirror_index < disk_index < kind_index
 
 
 CARGO_NEEDED_GUARD = "steps.fix-pin-curie.outputs.needed == 'true'"
 STACK_NEEDED_GUARD = "steps.fix-pin-curie.outputs.needs_stack == 'true'"
+FULL_STACK_TIER_GUARD = "steps.fix-pin-curie.outputs.stack_tier == 'full'"
 KIND_NEEDED_GUARD = "steps.fix-pin-curie.outputs.needs_kind == 'true'"
 FACTORY_UPGRADE_NEEDED_GUARD = "steps.fix-pin-curie.outputs.needs_factory_upgrade == 'true'"
 SUBSTRING_GUARD = "contains(github.event.pull_request.body, 'Fix pin:')"
@@ -2165,7 +2224,7 @@ def test_needs_curie_fails_closed_without_github_output(tmp_path: Path) -> None:
         (f"Fix pin: {VALID_SELECTOR}", True, True, False, False),
         (f"Fix pin: {FACTORY_SELECTOR}", True, True, False, False),
         (f"Fix pin: {LOCAL_SELECTOR}", True, True, False, False),
-        (f"Fix pin: {CHART_SELECTOR}", True, True, False, False),
+        (f"Fix pin: {CHART_SELECTOR}", True, False, False, False),
         (f"Fix pin: {NOTES_RELEASE_TARGET_SELECTOR}", True, False, True, False),
         (
             "Fix pin: charts/curie/ci/notes-release-target-extra-assertions.sh",
@@ -2181,7 +2240,7 @@ def test_needs_curie_fails_closed_without_github_output(tmp_path: Path) -> None:
             False,
             False,
         ),
-        ("Fix pin: cli/tests/verify_fix_pin.rs::ci_gate_pins", True, True, False, False),
+        ("Fix pin: cli/tests/verify_fix_pin.rs::ci_gate_pins", True, False, False, False),
         (
             "Fix pin: tools/factory-e2e/tests/test_c4_initial_binding_extra.py::test_example",
             True,
@@ -2270,6 +2329,407 @@ def test_probe_selects_infrastructure_from_the_parsed_pin(
     }
     assert _probe_outputs(tmp_path) == expected
     assert dict(line.split("=", 1) for line in completed.stdout.splitlines()) == expected
+
+
+@pytest.mark.parametrize(
+    ("body", "needed", "stack", "kind", "factory_upgrade", "stack_tier"),
+    [
+        pytest.param(
+            "Fix pin: cli/tests/verify_fix_pin.rs::ci_gate_pins",
+            True,
+            False,
+            False,
+            False,
+            "",
+            id="rust-unit-pin",
+        ),
+        pytest.param(
+            "Fix pin: cli/tests/chat_enqueue.rs::xadd_lands_the_exact_seam_shape_on_real_valkey",
+            True,
+            True,
+            False,
+            False,
+            "core",
+            id="rust-valkey-pin",
+        ),
+        pytest.param(
+            "Fix pin: cli/tests/resume_wait.rs::"
+            "await_resume_times_out_when_the_approval_is_never_resolved",
+            True,
+            True,
+            False,
+            False,
+            "core",
+            id="rust-resume-valkey-pin",
+        ),
+        pytest.param(
+            f"Fix pin: {CHART_SELECTOR}",
+            True,
+            False,
+            False,
+            False,
+            "",
+            id="helm-render-script-pin",
+        ),
+        pytest.param(
+            "Fix pin: charts/curie/ci/runtime/connector-apply-race-runtime.sh",
+            True,
+            False,
+            True,
+            False,
+            "",
+            id="helm-runtime-provision-kind-pin",
+        ),
+        pytest.param(
+            "Fix pin: charts/curie/ci/automatic-thread-isolation.sh",
+            True,
+            False,
+            True,
+            False,
+            "",
+            id="helm-kind-create-pin",
+        ),
+        pytest.param(
+            "Fix pin: packages/aci-protocol/tests/test_conformance.py::test_example",
+            True,
+            False,
+            False,
+            False,
+            "",
+            id="python-package-unit-pin",
+        ),
+        pytest.param(
+            "Fix pin: runner/tests/test_approval.py::test_example",
+            True,
+            False,
+            False,
+            False,
+            "",
+            id="python-runner-unit-pin",
+        ),
+        pytest.param(
+            "Fix pin: apps/worker/tests/test_thread_reset_vector.py::"
+            "test_thread_reset_keys_match_the_frozen_vector",
+            True,
+            False,
+            False,
+            False,
+            "",
+            id="python-worker-unit-pin",
+        ),
+        pytest.param(
+            "Fix pin: apps/api/tests/test_agents.py::test_create_agent",
+            True,
+            True,
+            False,
+            False,
+            "storage",
+            id="python-api-storage-integration-pin",
+        ),
+        pytest.param(
+            "Fix pin: apps/api/tests/test_github_review_pending_outbox.py::"
+            "test_review_enqueue_span_uses_the_canonical_stored_parent",
+            True,
+            True,
+            False,
+            False,
+            "storage",
+            id="python-transitive-helper-integration-pin",
+        ),
+        pytest.param(
+            "Fix pin: apps/api/tests/test_langfuse_integration.py::test_example",
+            True,
+            True,
+            False,
+            False,
+            "full",
+            id="python-langfuse-full-integration-pin",
+        ),
+        pytest.param(
+            "Fix pin: apps/worker/tests/kernel/test_consumer.py::"
+            "test_consumes_stream_entry_end_to_end_and_acks",
+            True,
+            True,
+            False,
+            False,
+            "full",
+            id="python-kernel-full-integration-pin",
+        ),
+        pytest.param(
+            f"Fix pin: {INITIAL_BINDING_SELECTOR}",
+            True,
+            False,
+            True,
+            False,
+            "",
+            id="kind-initial-binding-pin",
+        ),
+        pytest.param(
+            f"Fix pin: {FACTORY_UPGRADE_SELECTOR}",
+            True,
+            False,
+            True,
+            True,
+            "",
+            id="kind-factory-upgrade-pin",
+        ),
+        pytest.param(
+            f"Fix pin: {VALID_SELECTOR}",
+            True,
+            True,
+            False,
+            False,
+            "full",
+            id="missing-python-file-fails-closed",
+        ),
+        pytest.param(
+            "Fix pin: cli/tests/does_not_exist.rs::test_missing",
+            True,
+            True,
+            False,
+            False,
+            "full",
+            id="missing-rust-file-fails-closed",
+        ),
+        pytest.param(
+            "Fix pin: charts/curie/ci/does-not-exist.sh",
+            True,
+            True,
+            False,
+            False,
+            "full",
+            id="missing-chart-file-fails-closed",
+        ),
+        pytest.param(
+            "Fix pin: n/a - docs only",
+            False,
+            False,
+            False,
+            False,
+            "",
+            id="not-applicable-needs-nothing",
+        ),
+    ],
+)
+def test_probe_with_stack_tier_classifies_real_selectors(
+    tmp_path: Path,
+    body: str,
+    needed: bool,
+    stack: bool,
+    kind: bool,
+    factory_upgrade: bool,
+    stack_tier: str,
+) -> None:
+    completed = _run_needs_curie(tmp_path, body, with_stack_tier=True)
+    assert completed.returncode == 0, completed.stderr
+    expected = {
+        "needed": str(needed).lower(),
+        "needs_stack": str(stack).lower(),
+        "needs_kind": str(kind).lower(),
+        "needs_factory_upgrade": str(factory_upgrade).lower(),
+        "stack_tier": stack_tier,
+    }
+    assert _probe_outputs(tmp_path, with_stack_tier=True) == expected
+    assert dict(line.split("=", 1) for line in completed.stdout.splitlines()) == expected
+
+
+@pytest.mark.parametrize(
+    ("files", "selector", "expected_stack", "expected_kind", "expected_tier"),
+    [
+        pytest.param(
+            {"apps/api/tests/test_unit.py": "def test_pure():\n    assert 1 + 1 == 2\n"},
+            "apps/api/tests/test_unit.py::test_pure",
+            False,
+            False,
+            "",
+            id="pure-python-unit",
+        ),
+        pytest.param(
+            {"apps/api/tests/test_broken.py": "def test_broken(:\n"},
+            "apps/api/tests/test_broken.py::test_broken",
+            True,
+            False,
+            "full",
+            id="unparseable-python-fails-closed",
+        ),
+        pytest.param(
+            {
+                "apps/api/tests/test_dynamic.py": (
+                    "import importlib\n\n"
+                    "def test_dynamic():\n"
+                    "    importlib.import_module('curie_api.db')\n"
+                ),
+            },
+            "apps/api/tests/test_dynamic.py::test_dynamic",
+            True,
+            False,
+            "full",
+            id="dynamic-import-fails-closed",
+        ),
+        pytest.param(
+            {
+                "apps/api/tests/helper_db.py": (
+                    "import asyncpg\n\ndef connect():\n    return asyncpg\n"
+                ),
+                "apps/api/tests/test_via_helper.py": (
+                    "from helper_db import connect\n\n"
+                    "def test_via_helper():\n"
+                    "    assert connect() is not None\n"
+                ),
+            },
+            "apps/api/tests/test_via_helper.py::test_via_helper",
+            True,
+            False,
+            "full",
+            id="transitive-local-helper-uses-stack",
+        ),
+        pytest.param(
+            {
+                "apps/api/tests/conftest.py": (
+                    "import pytest\nimport redis\n\n"
+                    "@pytest.fixture\n"
+                    "def custom_cache():\n"
+                    "    return redis.Redis()\n"
+                ),
+                "apps/api/tests/test_custom_fixture.py": (
+                    "def test_uses_custom(custom_cache):\n    assert custom_cache is not None\n"
+                ),
+            },
+            "apps/api/tests/test_custom_fixture.py::test_uses_custom",
+            True,
+            False,
+            "full",
+            id="dynamic-conftest-stack-fixture-detected",
+        ),
+        pytest.param(
+            {
+                "apps/api/tests/conftest.py": (
+                    "import pytest\nimport asyncpg\n\n"
+                    "@pytest.fixture(autouse=True)\n"
+                    "def auto_db():\n"
+                    "    return asyncpg\n"
+                ),
+                "apps/api/tests/test_under_autouse.py": "def test_pure():\n    assert True\n",
+            },
+            "apps/api/tests/test_under_autouse.py::test_pure",
+            True,
+            False,
+            "full",
+            id="autouse-stack-conftest-fixture-fails-closed",
+        ),
+        pytest.param(
+            {
+                "apps/api/tests/conftest.py": (
+                    "import pytest\nimport asyncpg\n\n"
+                    "@pytest.fixture(autouse=True)\n"
+                    "def auto_pure():\n"
+                    "    return 'in-memory'\n\n"
+                    "@pytest.fixture\n"
+                    "def opt_in_db():\n"
+                    "    return asyncpg\n"
+                ),
+                "apps/api/tests/test_pure_under_mixed_conftest.py": (
+                    "def test_pure():\n    assert True\n"
+                ),
+            },
+            "apps/api/tests/test_pure_under_mixed_conftest.py::test_pure",
+            False,
+            False,
+            "",
+            id="pure-autouse-conftest-with-opt-in-db-stays-stack-free",
+        ),
+        pytest.param(
+            {
+                "charts/curie/ci/live-compose.sh": (
+                    "#!/usr/bin/env bash\ndocker compose -f compose.dev.yaml up -d\n"
+                ),
+            },
+            "charts/curie/ci/live-compose.sh",
+            True,
+            False,
+            "full",
+            id="chart-script-compose-up-fails-closed",
+        ),
+        pytest.param(
+            {
+                "charts/curie/ci/runtime/kind-pin.sh": (
+                    "#!/usr/bin/env bash\n# fix-pin-provision: kind-calico\necho ok\n"
+                ),
+            },
+            "charts/curie/ci/runtime/kind-pin.sh",
+            False,
+            True,
+            "",
+            id="chart-script-provision-header-needs-kind",
+        ),
+        pytest.param(
+            {
+                "cli/tests/unit_only.rs": "#[test]\nfn pure_check() { assert_eq!(1, 1); }\n",
+            },
+            "cli/tests/unit_only.rs::pure_check",
+            False,
+            False,
+            "",
+            id="synthetic-rust-unit-pin",
+        ),
+        pytest.param(
+            {
+                "cli/tests/valkey_only.rs": (
+                    "async fn test_stream() { let _ = support::valkey_or_skip(\"t\").await; }\n"
+                ),
+            },
+            "cli/tests/valkey_only.rs::test_stream",
+            True,
+            False,
+            "core",
+            id="synthetic-rust-valkey-pin",
+        ),
+        pytest.param(
+            {
+                "cli/tests/langfuse_cli.rs": (
+                    "fn test_lf() { let _ = std::env::var(\"TEST_LANGFUSE_HOST\"); }\n"
+                ),
+            },
+            "cli/tests/langfuse_cli.rs::test_lf",
+            True,
+            False,
+            "full",
+            id="synthetic-rust-langfuse-pin",
+        ),
+    ],
+)
+def test_probe_fail_closed_and_synthetic_repo_classification(
+    tmp_path: Path,
+    files: dict[str, str],
+    selector: str,
+    expected_stack: bool,
+    expected_kind: bool,
+    expected_tier: str,
+) -> None:
+    checkout = tmp_path / "checkout"
+    checker = checkout / "tools" / "fix-pin-ci" / "check.py"
+    checker.parent.mkdir(parents=True)
+    shutil.copy2(CHECKER, checker)
+    for relative, content in files.items():
+        destination = checkout / relative
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        destination.write_text(content, encoding="utf-8")
+
+    completed = _run_needs_curie(
+        tmp_path,
+        f"Fix pin: {selector}\n",
+        with_stack_tier=True,
+        checker=checker,
+        cwd=checkout,
+    )
+    assert completed.returncode == 0, completed.stderr
+    assert _probe_outputs(tmp_path, with_stack_tier=True) == {
+        "needed": "true",
+        "needs_stack": str(expected_stack).lower(),
+        "needs_kind": str(expected_kind).lower(),
+        "needs_factory_upgrade": "false",
+        "stack_tier": expected_tier,
+    }
 
 
 def test_pull_request_template_documents_the_required_declaration() -> None:

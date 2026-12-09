@@ -237,6 +237,12 @@ class _FakeLedger:
                 "claims_at_append": (
                     len(self.harness.fake_k8s.claim_envs) if self.harness is not None else None
                 ),
+                "turns_opened_at_append": (
+                    len(self.harness.runner.opened)
+                    + sum(len(runner.opened) for runner in self.harness.runners.values())
+                    if self.harness is not None
+                    else None
+                ),
             }
         )
         if self.fail_append:
@@ -415,8 +421,9 @@ def test_a_file_turn_prepares_the_thread_set_and_appends_after_install(make_harn
                     "event_id": event.event_id,
                     "file_ids": ["F1"],
                     "claims_at_append": 1,
+                    "turns_opened_at_append": 0,
                 }
-            ], "the append follows the install, never precedes the claim"
+            ], "the append follows the claim and precedes opening the turn"
             assert lane.discard_calls == []
             assert h.sink.last_text == "ok"
 

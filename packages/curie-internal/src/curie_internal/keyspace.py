@@ -33,6 +33,14 @@ def kill_key(agent_id: uuid.UUID) -> str:
     return f"{KILL_KEY_PREFIX}{agent_id}"
 
 
+def watched_turns_key(key_prefix: str) -> str:
+    return f"{key_prefix}:turn-recovery"
+
+
+def sandbox_route_key(key_prefix: str, thread_key: str) -> str:
+    return f"{key_prefix}:route:{thread_key}"
+
+
 def done_key(key_prefix: str, event_id: str) -> str:
     return f"{key_prefix}:done:{event_id}"
 

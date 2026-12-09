@@ -26,16 +26,30 @@ async function orNotFound<T>(load: () => Promise<T>): Promise<Found<T>> {
   }
 }
 
+const TERMINAL_STATES: ReadonlySet<WorkItemOutcome["state"]> = new Set([
+  "published",
+  "failed",
+  "expired",
+  "cancelled",
+]);
+
+function isTerminalDetail(data: Found<WorkItemOutcome> | undefined): boolean {
+  if (!data) return false;
+  if (data.notFound) return true;
+  return data.value !== null && TERMINAL_STATES.has(data.value.state);
+}
+
 export function FactoryDetail({ id }: { id: string }) {
   const detail = useQuery({
     queryKey: ["factory", "workItem", id],
     queryFn: () => orNotFound(() => getWorkItem(id)),
-    refetchInterval: REFETCH_MS,
+    refetchInterval: (query) => (isTerminalDetail(query.state.data) ? false : REFETCH_MS),
   });
+  const terminal = isTerminalDetail(detail.data);
   const usage = useQuery({
     queryKey: ["factory", "workItemUsage", id],
     queryFn: () => orNotFound(() => getWorkItemUsage(id)),
-    refetchInterval: REFETCH_MS,
+    refetchInterval: terminal ? false : REFETCH_MS,
   });
 
   const item = detail.data?.value ?? null;

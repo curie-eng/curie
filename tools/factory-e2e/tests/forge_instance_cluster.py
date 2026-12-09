@@ -29,6 +29,11 @@ from urllib.request import Request, urlopen
 
 import kind_images
 import yaml
+from c4_candidate_artifacts import (
+    require_supplied_cli_or_cargo,
+    supplied_candidate_cli,
+    supplied_candidate_images,
+)
 
 TESTS = Path(__file__).resolve().parent
 NODE_IMAGE = "kindest/node:v1.31.0"
@@ -193,6 +198,7 @@ class Candidate:
         self.env = dict(os.environ)
         self.faults: list[str] = []
         self.images: dict[str, str] = {}
+        self.owned_images: list[str] = []
         self.clusters: list[Cluster] = []
         self.root: Path | None = None
         self.binary: Path | None = None
@@ -286,7 +292,21 @@ class Candidate:
         return set(self.run(args[kind], cleanup=cleanup).stdout.splitlines())
 
     def prepare(self) -> None:
-        for executable in ("git", "cargo", "docker", "kind", "kubectl", "helm", "openssl"):
+        try:
+            prebuilt_cli = supplied_candidate_cli()
+            prebuilt_images = supplied_candidate_images(("api", "worker", "runner"))
+        except RuntimeError as error:
+            self.fail(str(error))
+        required_executables = (
+            "git",
+            "docker",
+            "kind",
+            "kubectl",
+            "helm",
+            "openssl",
+            *require_supplied_cli_or_cargo(prebuilt_cli),
+        )
+        for executable in required_executables:
             if shutil.which(executable) is None:
                 self.fail(f"required executable unavailable: {executable}")
         common = Path(
@@ -316,41 +336,52 @@ class Candidate:
         self.before_clusters = self.names("clusters")
         self.before_images = self.names("images")
         fingerprint = self.fingerprint()
-        self.run(
-            [
-                "cargo",
-                "build",
-                "--locked",
-                "--manifest-path",
-                self.source / "cli/Cargo.toml",
-                "--target-dir",
-                self.root / "cargo-target",
-            ],
-            timeout=2400,
-        )
-        self.binary = self.root / "cargo-target/debug/curie"
-        if not self.binary.is_file():
-            self.fail("cargo did not produce the invocation candidate")
+        if prebuilt_cli is not None:
+            self.binary = prebuilt_cli
+            self.run([self.binary, "--version"], timeout=30)
+        else:
+            self.run(
+                [
+                    "cargo",
+                    "build",
+                    "--locked",
+                    "--manifest-path",
+                    self.source / "cli/Cargo.toml",
+                    "--target-dir",
+                    self.root / "cargo-target",
+                ],
+                timeout=2400,
+            )
+            self.binary = self.root / "cargo-target/debug/curie"
+            if not self.binary.is_file():
+                self.fail("cargo did not produce the invocation candidate")
         for component, dockerfile in (
             ("api", "apps/api/Dockerfile"),
             ("worker", "apps/worker/Dockerfile"),
             ("runner", "runner/Dockerfile"),
         ):
-            image = f"curie-c4-{component}:{self.identity}"
-            self.images[component] = image
-            self.build_image(image, dockerfile)
+            if prebuilt_images is not None:
+                image = prebuilt_images[component]
+                self.run(["docker", "image", "inspect", image], timeout=30)
+                self.images[component] = image
+            else:
+                image = f"curie-c4-{component}:{self.identity}"
+                self.images[component] = image
+                self.owned_images.append(image)
+                self.build_image(image, dockerfile)
         context = self.root / "peer-image"
         context.mkdir()
         shutil.copyfile(TESTS / "forge_instance_peer.py", context / "peer.py")
         private_write(
             context / "Dockerfile",
             (
-                "FROM python:3.13.15-slim-bookworm"
-                "@sha256:ed86c82274b3c69b52fb5820f358f0bd7df0b603332063cb5c6e32bd220c3e6e\n"
+                "FROM python:3.13.18-slim-bookworm"
+                "@sha256:f0fa218d5b06f9b9235024fa061cde2cb141f726de52134471053d2d9b5324a3\n"
                 'COPY peer.py /peer.py\nUSER 1000:1000\nENTRYPOINT ["python3","/peer.py"]\n'
             ),
         )
         self.images["peer"] = f"curie-c4-peer:{self.identity}"
+        self.owned_images.append(self.images["peer"])
         self.run(["docker", "build", "-t", self.images["peer"], context], timeout=300)
         # An unrelated container that cluster cleanup must leave untouched.
         # Other sessions' containers come and go, so only this one is checked.
@@ -458,11 +489,11 @@ class Candidate:
                     self.run(["docker", "rm", "-f", name], cleanup=True)
                 if self.run(["docker", "inspect", name], check=False, cleanup=True).returncode == 0:
                     cleanup_errors.append("owned key-generation container remains")
-            if self.images:
-                for image in self.images.values():
+            if self.owned_images:
+                for image in self.owned_images:
                     self.run(["docker", "image", "rm", image], check=False, cleanup=True)
                 remaining = self.names("images", cleanup=True)
-                if set(self.images.values()) & remaining:
+                if set(self.owned_images) & remaining:
                     cleanup_errors.append("owned candidate image tags remain")
         except InfrastructureError as error:
             cleanup_errors.append(str(error))

@@ -202,11 +202,16 @@ bundle's hosted connector declarations and its `deploy.yaml` connector allowlist
 Only connectors with an operator-configured `upload_url` receive a token. The
 worker's existing caller signing key stays on the worker; the authenticated
 staging archive carries only the minted tokens. The supervisor writes a JSON
-object mapping connector names to tokens in a fresh claim directory, mode `0400`,
+object containing upload tokens in a fresh claim directory, mode `0400`,
 owned by the runner's UID (1000 in the standard image), and sets
 `CURIE_CONNECTOR_UPLOAD_TOKENS_FILE` to its absolute path. Bundle upload clients
 receive the file reference in shell and hook subprocesses and read this file
-and the URL map in `CURIE_CONNECTOR_UPLOAD_ENDPOINTS`. With no
+and the URL map in `CURIE_CONNECTOR_UPLOAD_ENDPOINTS`. Use the connector name
+as the key for an ordinary upload. To verify inbound attachment bytes, use the
+`attachment_upload:<connector>` key and send its token as `X-Curie-Caller`
+with `X-Curie-Require-Attachment: 1` and the raw file body on a proof required
+listener. See [ADR 0300](adr/0300-connectors-can-verify-inbound-attachment-bytes.md).
+A missing attachment credential means verification is unavailable. With no
 upload listener configured, no upload token is minted and no file is created.
 At startup, the runner snapshots every token value for outbound redaction and
 refuses to start if the configured file cannot be read or validated.

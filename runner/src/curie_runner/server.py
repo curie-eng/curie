@@ -427,8 +427,14 @@ async def _snapshot(request: web.Request) -> web.Response:
     if base_sha is None:
         return web.json_response({"error": _SNAPSHOT_REQUEST_REFUSAL}, status=400)
     try:
-        result = snapshotter(base_sha)
-        captured = await result if inspect.isawaitable(result) else result
+        if inspect.iscoroutinefunction(snapshotter):
+            captured = cast("WorkspaceSnapshot", await snapshotter(base_sha))
+        else:
+            # Synchronous snapshotters run git and workspace hashing off the event loop.
+            sync_result: WorkspaceSnapshot | Awaitable[WorkspaceSnapshot] = await asyncio.to_thread(
+                snapshotter, base_sha
+            )
+            captured = await sync_result if inspect.isawaitable(sync_result) else sync_result
     except WorkspaceSnapshotError as exc:
         return web.json_response({"error": str(exc)}, status=422)
     return web.json_response(captured.to_json())

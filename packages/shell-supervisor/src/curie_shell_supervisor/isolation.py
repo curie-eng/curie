@@ -105,6 +105,55 @@ def _within(path: Path, roots: Iterable[Path]) -> bool:
     return any(path == root or root in path.parents for root in roots)
 
 
+def _scan_filesystem(
+    *,
+    root: Path,
+    skip: Iterable[Path],
+    writer: Writer | None = None,
+    find_privileged: bool = False,
+) -> tuple[list[Path], list[Path]]:
+    """Single-pass walk collecting child-changeable paths and/or setuid/setgid files."""
+
+    skipped = frozenset(skip)
+    is_abs = root.is_absolute()
+    skipped_strs = frozenset(os.fspath(path) for path in skipped) if is_abs else frozenset()
+    changeable: list[Path] = []
+    privileged: list[Path] = []
+    stack = [os.fspath(root)]
+    while stack:
+        directory = stack.pop()
+        try:
+            entries = list(os.scandir(directory))
+        except (FileNotFoundError, NotADirectoryError):
+            continue
+        for entry in entries:
+            try:
+                info = entry.stat(follow_symlinks=False)
+            except FileNotFoundError:
+                continue
+            mode = info.st_mode
+            kind = stat.S_IFMT(mode)
+            if kind == stat.S_IFDIR:
+                entry_path = entry.path
+                if skipped and (
+                    entry_path in skipped_strs if is_abs else Path(entry_path) in skipped
+                ):
+                    continue
+                if writer is not None and writer.can_change(info):
+                    changeable.append(Path(entry_path))
+                stack.append(entry_path)
+            elif kind == stat.S_IFREG:
+                if writer is not None and writer.can_change(info):
+                    changeable.append(Path(entry.path))
+                if find_privileged and mode & (stat.S_ISUID | stat.S_ISGID):
+                    privileged.append(Path(entry.path))
+            elif kind in (stat.S_IFCHR, stat.S_IFBLK):
+                continue
+            elif writer is not None and info.st_uid == writer.uid:
+                changeable.append(Path(entry.path))
+    return changeable, privileged
+
+
 def changeable_paths(writer: Writer, *, root: Path, skip: Iterable[Path]) -> list[Path]:
     """Every path under ``root`` whose content ``writer`` could change.
 
@@ -114,36 +163,8 @@ def changeable_paths(writer: Writer, *, root: Path, skip: Iterable[Path]) -> lis
     have made it. ``skip`` names mount points not to descend into.
     """
 
-    skipped = frozenset(skip)
-    found: list[Path] = []
-    stack = [root]
-    while stack:
-        directory = stack.pop()
-        try:
-            entries = list(os.scandir(directory))
-        except (FileNotFoundError, NotADirectoryError):
-            continue
-        for entry in entries:
-            path = Path(entry.path)
-            try:
-                info = entry.stat(follow_symlinks=False)
-            except FileNotFoundError:
-                continue
-            kind = stat.S_IFMT(info.st_mode)
-            if kind == stat.S_IFDIR:
-                if path in skipped:
-                    continue
-                if writer.can_change(info):
-                    found.append(path)
-                stack.append(path)
-            elif kind == stat.S_IFREG:
-                if writer.can_change(info):
-                    found.append(path)
-            elif kind in (stat.S_IFCHR, stat.S_IFBLK):
-                continue
-            elif info.st_uid == writer.uid:
-                found.append(path)
-    return found
+    changeable, _ = _scan_filesystem(root=root, skip=skip, writer=writer)
+    return changeable
 
 
 def privileged_files(*, root: Path, skip: Iterable[Path]) -> list[Path]:
@@ -154,27 +175,8 @@ def privileged_files(*, root: Path, skip: Iterable[Path]) -> list[Path]:
     its container test instead of relying on that one guard.
     """
 
-    skipped = frozenset(skip)
-    found: list[Path] = []
-    stack = [root]
-    while stack:
-        directory = stack.pop()
-        try:
-            entries = list(os.scandir(directory))
-        except (FileNotFoundError, NotADirectoryError):
-            continue
-        for entry in entries:
-            path = Path(entry.path)
-            try:
-                info = entry.stat(follow_symlinks=False)
-            except FileNotFoundError:
-                continue
-            if stat.S_ISDIR(info.st_mode):
-                if path not in skipped:
-                    stack.append(path)
-            elif stat.S_ISREG(info.st_mode) and info.st_mode & (stat.S_ISUID | stat.S_ISGID):
-                found.append(path)
-    return found
+    _, privileged = _scan_filesystem(root=root, skip=skip, find_privileged=True)
+    return privileged
 
 
 def _identity(path: Path) -> tuple[int, int, int]:
@@ -359,16 +361,16 @@ class Baseline:
         scratch = snapshot(roots)
         # A scratch root itself is writable by design. Anything already in one
         # at startup is reported too: a claim could change what the next reads.
-        outside = [
-            path for path in changeable_paths(writer, root=root, skip=skip) if path not in roots
-        ]
+        changeable, privileged = _scan_filesystem(
+            root=root, skip=skip, writer=writer, find_privileged=True
+        )
+        outside = [path for path in changeable if path not in roots]
         if outside:
             listed = ", ".join(str(path) for path in sorted(outside)[:_REPORT_LIMIT])
             raise IsolationError(
                 f"{len(outside)} path(s) outside the scratch roots are writable by the "
                 f"runner child: {listed}"
             )
-        privileged = privileged_files(root=root, skip=skip)
         if privileged:
             listed = ", ".join(str(path) for path in sorted(privileged)[:_REPORT_LIMIT])
             raise IsolationError(f"setuid or setgid files in the image: {listed}")

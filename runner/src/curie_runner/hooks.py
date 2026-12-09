@@ -28,10 +28,12 @@ from pathlib import Path
 from typing import Any
 
 from claude_agent_sdk import HookMatcher
-from plugin_format import HookMatcherConfig, PluginManifest, resolve_manifest
+from curie_telemetry.redact import held_secrets_version
+from plugin_format import HookMatcherConfig
 from pydantic import TypeAdapter, ValidationError
 
 from .mcp_tool_capability import ConnectorAvailability
+from .plugin import load_plugin_manifest
 from .subprocess_env import shell_and_hook_env
 
 _HOOKS_ADAPTER = TypeAdapter(dict[str, list[HookMatcherConfig]])
@@ -40,6 +42,23 @@ _HOOKS_ADAPTER = TypeAdapter(dict[str, list[HookMatcherConfig]])
 # the tool call; its stderr becomes the reason surfaced to the model.
 _DENY_EXIT_CODE = 2
 _HOOK_TIMEOUT_S = 60.0
+
+_HOOK_ENV_CACHE_MAX = 8
+_hook_env_cache: dict[tuple[tuple[tuple[str, str], ...], int, str], dict[str, str]] = {}
+
+
+def _command_hook_env(plugin_root: Path) -> dict[str, str]:
+    """Return the scrubbed hook env, cached until ``os.environ`` or held secrets change."""
+    root_str = str(plugin_root)
+    key = (tuple(os.environ.items()), held_secrets_version(), root_str)
+    cached = _hook_env_cache.get(key)
+    if cached is not None:
+        return dict(cached)
+    computed = shell_and_hook_env(os.environ, extra={"CLAUDE_PLUGIN_ROOT": root_str})
+    if len(_hook_env_cache) >= _HOOK_ENV_CACHE_MAX:
+        _hook_env_cache.clear()
+    _hook_env_cache[key] = computed
+    return dict(computed)
 
 
 def _load_manifest_hooks(plugin_dir: str | None) -> dict[str, list[HookMatcherConfig]] | None:
@@ -54,14 +73,11 @@ def _load_manifest_hooks(plugin_dir: str | None) -> dict[str, list[HookMatcherCo
     if not plugin_dir:
         return None
     root = Path(plugin_dir)
-    manifest_path = resolve_manifest(root)
-    if manifest_path is None:
-        return None
     try:
-        manifest = PluginManifest.model_validate(
-            json.loads(manifest_path.read_text(encoding="utf-8"))
-        )
+        manifest = load_plugin_manifest(root)
     except (json.JSONDecodeError, ValueError, OSError):
+        return None
+    if manifest is None:
         return None
 
     declared = manifest.hooks
@@ -192,7 +208,7 @@ async def _run_command_hook(command: str, hook_input: Any, plugin_root: Path) ->
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
             cwd=plugin_root,
-            env=shell_and_hook_env(os.environ, extra={"CLAUDE_PLUGIN_ROOT": str(plugin_root)}),
+            env=_command_hook_env(plugin_root),
             start_new_session=True,
         )
         out, err = await asyncio.wait_for(

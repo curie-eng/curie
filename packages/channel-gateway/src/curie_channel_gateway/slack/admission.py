@@ -439,17 +439,72 @@ class AdmissionGate:
         """A verdict from an answer no older than ``max_age_s``, or None.
 
         The route's open entry first, then this caller's own answer, then the
-        install-wide "no binding carries a list" answer. None means "nothing
+        install-wide "no binding carries a list" answer. Check all applicable
+        keys in the in-process L1 layer first before querying Valkey with a
+        single batched MGET for any keys absent from L1. None means "nothing
         usable cached", which is not a verdict to admit.
         """
 
-        if self._read(keys["open"], max_age_s) is not None:
+        now = self._clock()
+        open_key = keys["open"]
+        caller_key = keys["caller"]
+        install_key = keys["install"]
+        with self._lock:
+            open_entry = self._entries.get(open_key)
+            if open_entry is not None:
+                self._entries.move_to_end(open_key)
+            caller_entry = self._entries.get(caller_key)
+            if caller_entry is not None:
+                self._entries.move_to_end(caller_key)
+            install_entry = self._entries.get(install_key)
+            if install_entry is not None:
+                self._entries.move_to_end(install_key)
+
+        verdict = self._verdict_from_entries(
+            open_entry, caller_entry, install_entry, now, max_age_s
+        )
+        if verdict is not None:
+            return verdict
+
+        missing: list[str] = []
+        if open_entry is None:
+            missing.append(open_key)
+        if caller_entry is None:
+            missing.append(caller_key)
+        if install_entry is None:
+            missing.append(install_key)
+        if not missing or self._redis is None:
+            return None
+
+        remote = self._read_valkey_many(missing)
+        if not remote:
+            return None
+        self._remember_many(remote)
+        return self._verdict_from_entries(
+            remote.get(open_key),
+            remote.get(caller_key),
+            remote.get(install_key),
+            now,
+            max_age_s,
+        )
+
+    @staticmethod
+    def _verdict_from_entries(
+        open_entry: tuple[dict[str, bool], float] | None,
+        caller_entry: tuple[dict[str, bool], float] | None,
+        install_entry: tuple[dict[str, bool], float] | None,
+        now: float,
+        max_age_s: float,
+    ) -> Verdict | None:
+        if open_entry is not None and max(0.0, now - open_entry[1]) < max_age_s:
             return _ADMIT
-        caller = self._read(keys["caller"], max_age_s)
-        if caller is not None:
-            return _ADMIT if caller["allowed"] else DropReason.CALLER_NOT_ALLOWED
-        install = self._read(keys["install"], max_age_s)
-        if install is not None and not install["restricted"]:
+        if caller_entry is not None and max(0.0, now - caller_entry[1]) < max_age_s:
+            return _ADMIT if caller_entry[0]["allowed"] else DropReason.CALLER_NOT_ALLOWED
+        if (
+            install_entry is not None
+            and max(0.0, now - install_entry[1]) < max_age_s
+            and not install_entry[0]["restricted"]
+        ):
             return _ADMIT
         return None
 
@@ -458,21 +513,6 @@ class AdmissionGate:
         if verdict is None:
             return DropReason.ADMISSION_UNAVAILABLE
         return _final(verdict)
-
-    def _read(self, key: str, max_age_s: float) -> dict[str, bool] | None:
-        now = self._clock()
-        with self._lock:
-            entry = self._entries.get(key)
-            if entry is not None:
-                self._entries.move_to_end(key)
-        if entry is None:
-            entry = self._read_valkey(key)
-            if entry is not None:
-                self._remember(key, entry)
-        if entry is None:
-            return None
-        fields, fetched_at = entry
-        return fields if max(0.0, now - fetched_at) < max_age_s else None
 
     def _store(self, keys: dict[str, str], answer: AdmissionAnswer) -> None:
         """Record a fresh answer under the keys it describes.
@@ -488,53 +528,46 @@ class AdmissionGate:
         now = self._clock()
         install = ({"restricted": answer.install_restricted}, now)
         if answer.restricted:
-            self._forget(keys["open"])
-            self._write(keys["caller"], ({"allowed": answer.allowed}, now))
+            primary_key = keys["caller"]
+            primary_entry = ({"allowed": answer.allowed}, now)
+            drop_open = True
         else:
-            self._write(keys["open"], ({"allowed": True}, now))
-        self._write(keys["install"], install)
-
-    def _write(self, key: str, entry: tuple[dict[str, bool], float]) -> None:
-        self._remember(key, entry)
+            primary_key = keys["open"]
+            primary_entry = ({"allowed": True}, now)
+            drop_open = False
+        with self._lock:
+            if drop_open:
+                self._entries.pop(keys["open"], None)
+            for key, entry in ((primary_key, primary_entry), (keys["install"], install)):
+                self._entries[key] = entry
+                self._entries.move_to_end(key)
+                while len(self._entries) > self._max_entries:
+                    self._entries.popitem(last=False)
         if self._redis is None:
             return
-        fields, fetched_at = entry
+        # Nothing outlives the stale window, so no restart can serve an
+        # answer older than ADR 0175 allows.
+        ttl_s = max(1, int(self._stale_s))
         try:
-            self._redis.set(
-                key,
-                json.dumps({**fields, "at": fetched_at}),
-                # Nothing outlives the stale window, so no restart can serve an
-                # answer older than ADR 0175 allows.
-                ex=max(1, int(self._stale_s)),
-            )
+            pipe = self._redis.pipeline(transaction=False)
+            if drop_open:
+                pipe.delete(keys["open"])
+            pipe.set(primary_key, json.dumps({**primary_entry[0], "at": now}), ex=ttl_s)
+            pipe.set(keys["install"], json.dumps({**install[0], "at": now}), ex=ttl_s)
+            pipe.execute()
         except redis.RedisError as exc:
             logger.debug("admission cache write skipped: %s", type(exc).__name__)
 
-    def _forget(self, key: str) -> None:
+    def _remember_many(self, entries: dict[str, tuple[dict[str, bool], float]]) -> None:
         with self._lock:
-            self._entries.pop(key, None)
-        if self._redis is None:
-            return
-        try:
-            self._redis.delete(key)
-        except redis.RedisError as exc:
-            logger.debug("admission cache delete skipped: %s", type(exc).__name__)
+            for key, entry in entries.items():
+                self._entries[key] = entry
+                self._entries.move_to_end(key)
+                while len(self._entries) > self._max_entries:
+                    self._entries.popitem(last=False)
 
-    def _remember(self, key: str, entry: tuple[dict[str, bool], float]) -> None:
-        with self._lock:
-            self._entries[key] = entry
-            self._entries.move_to_end(key)
-            while len(self._entries) > self._max_entries:
-                self._entries.popitem(last=False)
-
-    def _read_valkey(self, key: str) -> tuple[dict[str, bool], float] | None:
-        if self._redis is None:
-            return None
-        try:
-            raw = self._redis.get(key)
-        except redis.RedisError as exc:
-            logger.debug("admission cache read skipped: %s", type(exc).__name__)
-            return None
+    @staticmethod
+    def _parse_valkey_entry(raw: Any) -> tuple[dict[str, bool], float] | None:
         if raw is None:
             return None
         try:
@@ -544,6 +577,21 @@ class AdmissionGate:
             return None
         fields = {name: value for name, value in parsed.items() if isinstance(value, bool)}
         return fields, fetched_at
+
+    def _read_valkey_many(self, keys: list[str]) -> dict[str, tuple[dict[str, bool], float]]:
+        if self._redis is None or not keys:
+            return {}
+        try:
+            raw_values: Any = self._redis.mget(keys)
+        except redis.RedisError as exc:
+            logger.debug("admission cache read skipped: %s", type(exc).__name__)
+            return {}
+        results: dict[str, tuple[dict[str, bool], float]] = {}
+        for key, raw in zip(keys, raw_values, strict=False):
+            entry = self._parse_valkey_entry(raw)
+            if entry is not None:
+                results[key] = entry
+        return results
 
 
 def _final(verdict: Verdict) -> DropReason | None:

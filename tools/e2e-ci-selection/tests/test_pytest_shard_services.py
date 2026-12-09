@@ -304,11 +304,8 @@ def _shard_runs(files: tuple[str, ...], *extra: str) -> list[list[str]]:
 
 
 def _group_of(path: str, conftest: ModuleType) -> str:
-    if path in conftest.PROTECTED_RUNNER_FILES:
-        return str(conftest.PROTECTED_RUNNER_GROUP)
-    if path in conftest.SHARED_LIVE_STATE_FILES:
-        return str(conftest.SHARED_LIVE_STATE_GROUP)
-    return path
+    group = conftest.group_for_path(path)
+    return str(group) if group is not None else path
 
 
 def _todays_assignment(group_sizes: dict[str, int], count: int) -> dict[str, int]:

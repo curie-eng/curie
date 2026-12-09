@@ -419,11 +419,12 @@ class _FakeApi:
 
 
 def _client(api: _FakeApi) -> KubernetesSandboxClient:
-    client = KubernetesSandboxClient.__new__(KubernetesSandboxClient)
-    client._api = api  # type: ignore[attr-defined]
-    client._core_api = api  # type: ignore[attr-defined]
-    client._namespace = "test-ns"  # type: ignore[attr-defined]
-    return client
+    return KubernetesSandboxClient(
+        "test-ns",
+        api=api,
+        core_api=api,
+        inventory_api_factory=lambda: (api, api),
+    )
 
 
 class _LogApi(_FakeApi):
@@ -3108,10 +3109,7 @@ class _RaisingCustomObjectsApi:
 
 
 def _raising_client(error: Exception) -> KubernetesSandboxClient:
-    client = KubernetesSandboxClient.__new__(KubernetesSandboxClient)
-    client._api = _RaisingCustomObjectsApi(error)
-    client._namespace = "test-ns"
-    return client
+    return KubernetesSandboxClient("test-ns", api=_RaisingCustomObjectsApi(error))
 
 
 _READ_TIMEOUT = ReadTimeoutError(

@@ -48,11 +48,24 @@ def test_independent_cases_use_multiple_workers_only_when_opted_in(
             "apps/worker/tests/kernel/test_consumer.py",
         ],
         [
+            "apps/api/tests/test_evalqueue_integration.py",
+            "apps/api/tests/test_gitflow_integration.py",
+        ],
+        [
+            "apps/api/tests/test_langfuse_integration.py",
+            "apps/api/tests/test_metrics_integration.py",
+        ],
+        [
             "apps/api/tests/test_guarded_nomination_api_integration.py",
             "apps/worker/tests/test_commissioning_record_refusal.py",
         ],
     ],
-    ids=["shared-live-state", "protected-runner-port"],
+    ids=[
+        "shared-live-state",
+        "shared-eval-stream",
+        "shared-langfuse",
+        "protected-runner-port",
+    ],
 )
 def test_external_state_stays_serial_even_with_independent_marker(
     pytester: pytest.Pytester, paths: list[str]
@@ -66,6 +79,27 @@ def test_external_state_stays_serial_even_with_independent_marker(
         for path in (pytester.path / f"workers-{index}").iterdir()
     }
     assert len(workers) == 1
+
+
+def test_orthogonal_shared_state_domains_spread_across_shards(
+    pytester: pytest.Pytester,
+) -> None:
+    paths = [
+        "apps/worker/tests/kernel/test_consumer.py",
+        "apps/api/tests/test_evalqueue_integration.py",
+        "apps/api/tests/test_langfuse_integration.py",
+    ]
+    _suite(pytester, paths, independent=True)
+    owners: dict[str, set[int]] = {}
+    for index in range(1, 4):
+        result = pytester.runpytest_subprocess("--collect-only", "-q", "--ci-shard", f"{index}/3")
+        assert result.ret == 0
+        for line in result.outlines:
+            if "::test_worker[" in line:
+                owners.setdefault(line.split("::", 1)[0], set()).add(index)
+    assert set(owners) == set(paths)
+    assert all(len(shards) == 1 for shards in owners.values())
+    assert len({next(iter(shards)) for shards in owners.values()}) == 3
 
 
 def test_independent_shards_partition_cases_and_keep_shared_groups_together(

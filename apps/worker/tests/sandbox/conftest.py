@@ -172,17 +172,21 @@ class _RecordingDocker(DockerSandboxClient):
                 and ("dangling=false" not in filters or name in referenced)
             )
         if args[:2] == ["volume", "inspect"]:
-            name = args[-1]
-            if name not in self.volumes:
-                if check:
-                    raise DockerError(f"no such volume: {name}")
-                return ""
             template = _flag_values(args, "--format")[0]
-            return (
-                template.replace("{{json .Labels}}", json.dumps(self.volumes[name]))
-                .replace("{{.CreatedAt}}", self.volume_created_at.get(name, ""))
-                .replace("{{.Name}}", name)
-            )
+            fmt_idx = args.index("--format")
+            names = args[fmt_idx + 2 :]
+            lines: list[str] = []
+            for name in names:
+                if name not in self.volumes:
+                    if check:
+                        raise DockerError(f"no such volume: {name}")
+                    return ""
+                lines.append(
+                    template.replace("{{json .Labels}}", json.dumps(self.volumes[name]))
+                    .replace("{{.CreatedAt}}", self.volume_created_at.get(name, ""))
+                    .replace("{{.Name}}", name)
+                )
+            return "\n".join(lines)
         if args[:2] == ["volume", "rm"]:
             for name in args[2:]:
                 # https://docs.docker.com/engine/storage/volumes/: a volume
@@ -258,18 +262,25 @@ class _RecordingDocker(DockerSandboxClient):
                 )
             )
         if args[0] == "inspect" and "inspect" not in self.outputs:
-            name = self._container_name(args[-1])
-            if name not in self.containers:
-                return ""
             template = _flag_values(args, "--format")[0]
-            return (
-                template.replace("{{.State.Status}}", self.container_status[name])
-                .replace("{{json .Config.Labels}}", json.dumps(self.containers[name]))
-                .replace("{{.Created}}", self.container_created_at[name])
-                .replace("{{.Id}}", self.container_ids[name])
-                .replace("{{.State.StartedAt}}", self.container_started_at[name])
-                .replace("{{json .NetworkSettings.Networks}}", "{}")
-            )
+            fmt_idx = args.index("--format")
+            names = args[fmt_idx + 2 :]
+            lines = []
+            for raw_name in names:
+                name = self._container_name(raw_name)
+                if name not in self.containers:
+                    if check:
+                        raise DockerError(f"no such container: {raw_name}")
+                    return ""
+                lines.append(
+                    template.replace("{{.State.Status}}", self.container_status[name])
+                    .replace("{{json .Config.Labels}}", json.dumps(self.containers[name]))
+                    .replace("{{.Created}}", self.container_created_at[name])
+                    .replace("{{.Id}}", self.container_ids[name])
+                    .replace("{{.State.StartedAt}}", self.container_started_at[name])
+                    .replace("{{json .NetworkSettings.Networks}}", "{}")
+                )
+            return "\n".join(lines)
         if args[0] == "rm":
             for identifier in args[1:]:
                 name = self._container_name(identifier)
@@ -991,7 +1002,8 @@ class FakeSandboxClient:
         from curie_worker.sandbox.types import CapacityInventory, CapacityPod
 
         del known_claim_resources
-        assert 0 < request_timeout_seconds <= 1.0
+        # Matches SubstrateConfig.capacity_inventory_timeout_seconds default (5.0 s).
+        assert 0 < request_timeout_seconds <= 5.0
         observed_at = time.time()
         owners = {claim.sandbox_name: claim.name for claim in self.claims.values()}
         resources = {

@@ -1478,16 +1478,21 @@ async def _apply_frame(
             # (an older API reads no decision as ``questions_posted`` false)
             # can re-prompt it to publish.
             acc.decision_pending = True
-        # Persist immediately so a crash before done still blocks auto-retry.
-        # Unchanged by ADR-0117: this latches on the FIRST frame and the rule
-        # reads presence, so a stream carrying one frame per call rather than
-        # one per turn is the same signal to it.
+        # Persist immediately on the first side-effect frame so a crash before
+        # done still blocks auto-retry. Unchanged by ADR-0117: this latches on
+        # the FIRST frame and the rule reads presence, so a stream carrying one
+        # frame per call rather than one per turn is the same signal to it.
         lease = constants._DELIVERY_LEASE.get()
-        if claim._is_fenced(lease):
+        if not acc.side_effect_persisted:
+            if claim._is_fenced(lease):
+                assert lease is not None
+                await self._mark_side_effect_with_retry(qevent.event_id, acc, lease)
+            else:
+                await self._markers.mark_side_effect(qevent.event_id)
+            acc.side_effect_persisted = True
+        elif claim._is_fenced(lease):
             assert lease is not None
-            await self._mark_side_effect_with_retry(qevent.event_id, acc, lease)
-        else:
-            await self._markers.mark_side_effect(qevent.event_id)
+            lease.raise_if_lost()
         await self._record_action(frame, acc, qevent, agent_id)
     elif isinstance(frame, ErrorEvent):
         acc.saw_error_event = True

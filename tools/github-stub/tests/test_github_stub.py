@@ -9,6 +9,7 @@ from __future__ import annotations
 import importlib.util
 import json
 import os
+import socket
 import sqlite3
 import ssl
 import subprocess
@@ -1387,3 +1388,85 @@ def test_the_production_write_check_refuses_the_reader_and_admits_the_writer_thr
     for who in ("reader", "unknown"):
         assert seen[who] is not None
         assert seen[who].detail["code"] == "memory_rules.write_access_required"
+
+
+def test_stalled_tls_peer_does_not_block_requests_or_shutdown(stub: Any) -> None:
+    """A TCP peer that stalls before TLS ClientHello must not freeze accept or close."""
+    closer: threading.Thread | None = None
+    closed_while_stalled = False
+    try:
+        with socket.create_connection((stub.host, stub.port), timeout=2.0):
+            with httpx.Client(
+                base_url=stub.base_url,
+                verify=ssl.create_default_context(cafile=str(stub.ca_file)),
+                trust_env=False,
+                timeout=2.0,
+            ) as client:
+                response = client.get(f"/repos/{REPO}")
+                assert response.status_code == 200, response.text
+                assert response.json()["full_name"] == REPO
+            closer = threading.Thread(target=stub.close, daemon=True)
+            closer.start()
+            closer.join(timeout=3.0)
+            closed_while_stalled = not closer.is_alive()
+    finally:
+        if closer is not None:
+            closer.join(timeout=5.0)
+    assert closed_while_stalled, "stalled TLS peer blocked GithubStub.close()"
+
+
+def test_stalled_tls_handshake_times_out_and_malformed_peers_do_not_break_serving(
+    tmp_path: Path, recording: dict[str, Any], issue_file: Path
+) -> None:
+    """Liveness: stalled handshakes time out and bad TLS peers leave serving intact."""
+    server = _stub_type()(tmp_path, recording, seed_tree=SEED_TREE, issue_file=issue_file)
+    server.handshake_timeout_s = 0.25
+    try:
+        server.start()
+        with socket.create_connection((server.host, server.port), timeout=2.0) as plain:
+            plain.sendall(b"GET / HTTP/1.0\r\n\r\n")
+            plain.settimeout(2.0)
+            try:
+                plain.recv(1024)
+            except OSError:
+                pass
+        with socket.create_connection((server.host, server.port), timeout=2.0) as stalled:
+            stalled.settimeout(2.0)
+            assert stalled.recv(1) == b""
+        with httpx.Client(
+            base_url=server.base_url,
+            verify=ssl.create_default_context(cafile=str(server.ca_file)),
+            trust_env=False,
+            timeout=2.0,
+        ) as client:
+            response = client.get(f"/repos/{REPO}")
+            assert response.status_code == 200, response.text
+            assert response.json()["full_name"] == REPO
+        assert server.unknown_requests == []
+    finally:
+        server.close()
+
+
+def test_close_ends_a_stalled_tls_handshake_at_once(
+    tmp_path: Path, recording: dict[str, Any], issue_file: Path
+) -> None:
+    """Liveness: close() releases a peer stalled before ClientHello, not after the timeout."""
+    server = _stub_type()(tmp_path, recording, seed_tree=SEED_TREE, issue_file=issue_file)
+    server.handshake_timeout_s = 30.0
+    server.start()
+    try:
+        with socket.create_connection((server.host, server.port), timeout=2.0) as stalled:
+            # The accept loop starts the stalled peer's worker before it accepts
+            # this request, so a served request means that worker is running.
+            with httpx.Client(
+                base_url=server.base_url,
+                verify=ssl.create_default_context(cafile=str(server.ca_file)),
+                trust_env=False,
+                timeout=2.0,
+            ) as client:
+                assert client.get(f"/repos/{REPO}").status_code == 200
+            server.close()
+            stalled.settimeout(2.0)
+            assert stalled.recv(1) == b""
+    finally:
+        server.close()

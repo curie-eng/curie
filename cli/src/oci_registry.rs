@@ -12,6 +12,7 @@
 #![deny(clippy::let_underscore_must_use, clippy::let_underscore_untyped)]
 
 use std::net::IpAddr;
+use std::sync::OnceLock;
 use std::time::Duration;
 
 use anyhow::{anyhow, bail, Context, Result};
@@ -223,6 +224,28 @@ pub async fn fetch_blob(image: &str, digest: &str) -> Result<Vec<u8>> {
     Ok(raw)
 }
 
+fn registry_client() -> Result<&'static reqwest::Client> {
+    static CLIENT: OnceLock<std::result::Result<reqwest::Client, String>> = OnceLock::new();
+    CLIENT
+        .get_or_init(|| {
+            reqwest::Client::builder()
+                .timeout(REQUEST_TIMEOUT)
+                .redirect(reqwest::redirect::Policy::custom(|attempt| {
+                    if attempt.previous().len() >= MAX_REDIRECTS {
+                        attempt.error("too many redirects")
+                    } else if !transport_allowed(attempt.url()) {
+                        attempt.error("refusing a redirect off HTTPS to a non-loopback host")
+                    } else {
+                        attempt.follow()
+                    }
+                }))
+                .build()
+                .map_err(|err| err.to_string())
+        })
+        .as_ref()
+        .map_err(|err| anyhow!("building the registry client: {err}"))
+}
+
 /// GET `/v2/<repo>/<kind>/<reference>`, answering an anonymous bearer
 /// challenge once if the registry sends one.
 async fn registry_get(
@@ -232,19 +255,7 @@ async fn registry_get(
     reference: &str,
     accept: &str,
 ) -> Result<reqwest::Response> {
-    let client = reqwest::Client::builder()
-        .timeout(REQUEST_TIMEOUT)
-        .redirect(reqwest::redirect::Policy::custom(|attempt| {
-            if attempt.previous().len() >= MAX_REDIRECTS {
-                attempt.error("too many redirects")
-            } else if !transport_allowed(attempt.url()) {
-                attempt.error("refusing a redirect off HTTPS to a non-loopback host")
-            } else {
-                attempt.follow()
-            }
-        }))
-        .build()
-        .context("building the registry client")?;
+    let client = registry_client()?;
     let url = format!(
         "{}://{}/v2/{}/{kind}/{reference}",
         parsed.scheme(),
@@ -273,7 +284,7 @@ async fn registry_get(
                      anonymous bearer token"
                 )
             })?;
-        let token = anonymous_token(&client, &challenge, parsed, image).await?;
+        let token = anonymous_token(client, &challenge, parsed, image).await?;
         response = get(Some(&token)).await.with_context(unreachable)?;
     }
     Ok(response)
@@ -461,5 +472,12 @@ mod tests {
         assert!(parse("a/b@sha512:abc").is_err());
         assert!(parse("a/b@sha256:abc").is_err());
         assert!(parse("").is_err());
+    }
+
+    #[test]
+    fn registry_client_reuses_a_single_shared_instance() {
+        let first = registry_client().expect("build registry client");
+        let second = registry_client().expect("reuse registry client");
+        assert!(std::ptr::eq(first, second));
     }
 }

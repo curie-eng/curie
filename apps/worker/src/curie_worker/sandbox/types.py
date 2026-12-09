@@ -508,6 +508,9 @@ class PressureScanResult:
     outcome: Literal["complete", "scan-incomplete", "expiry-unsupported"]
 
 
+DEFAULT_CAPACITY_INVENTORY_TIMEOUT_SECONDS = 5.0
+
+
 @dataclass(frozen=True)
 class SubstrateConfig:
     """Tunables for the substrate; defaults match the dev chart profile."""
@@ -575,6 +578,12 @@ class SubstrateConfig:
     # the default False and is still bounded by the kernel's 5s release cap;
     # the eval plane waits because a following cluster message has only 45s.
     release_gone_timeout_seconds: float = 30.0
+    # Per-call budget for SandboxClient.capacity_inventory (the three concurrent
+    # LISTs plus any post-LIST template/RuntimeClass lookups). Matches the
+    # substrate's control-plane request timeout (_CONTROL_REQUEST_TIMEOUT_S = 5s)
+    # while staying well below the 45s delivery lease TTL and 90s claim timeout.
+    # Overridable via CURIE_CAPACITY_INVENTORY_TIMEOUT_SECONDS.
+    capacity_inventory_timeout_seconds: float = DEFAULT_CAPACITY_INVENTORY_TIMEOUT_SECONDS
 
     def claim_name_for(self, thread_key: str, nonce: str) -> str:
         """A DNS-safe, per-generation claim name for a thread.

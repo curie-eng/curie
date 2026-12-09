@@ -17,6 +17,12 @@ async function artifactPaths(directory: string): Promise<string[]> {
 
 test("production assets contain no platform key or browser key resolution", async () => {
   test.setTimeout(150_000);
+  if (process.env.CURIE_UI_PREBUILT === "1") {
+    // CI runs `pnpm build` immediately before Playwright; scan that freshly built
+    // dist/ directly (read-only) rather than running a third `vite build`.
+    await assertCleanBuild(join(process.cwd(), "dist"));
+    return;
+  }
   // Rebuild even when PW_BASE_URL or an existing preview bypasses webServer.
   // The scanned artifacts must come from this candidate on every invocation.
   // Build into a fresh temporary directory, never dist: the preview under test
@@ -24,18 +30,18 @@ test("production assets contain no platform key or browser key resolution", asyn
   // still loading, which crashed the preview.
   const dist = await mkdtemp(join(tmpdir(), "curie-console-assets-"));
   try {
-    await scanBuild(dist);
+    execFileSync("pnpm", ["exec", "vite", "build", "--outDir", dist, "--emptyOutDir"], {
+      cwd: process.cwd(),
+      stdio: "pipe",
+      timeout: 120_000,
+    });
+    await assertCleanBuild(dist);
   } finally {
     await rm(dist, { recursive: true, force: true });
   }
 });
 
-async function scanBuild(dist: string): Promise<void> {
-  execFileSync("pnpm", ["exec", "vite", "build", "--outDir", dist, "--emptyOutDir"], {
-    cwd: process.cwd(),
-    stdio: "pipe",
-    timeout: 120_000,
-  });
+async function assertCleanBuild(dist: string): Promise<void> {
   const paths = await artifactPaths(dist);
   expect(paths.length, "production build contains artifacts").toBeGreaterThan(0);
   expect(paths.some((path) => relative(dist, path) === "index.html"), "production index exists").toBe(true);

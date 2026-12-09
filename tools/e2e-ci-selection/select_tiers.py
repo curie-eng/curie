@@ -123,12 +123,15 @@ class RegistryError(ValueError):
     """The selection registry is malformed or ambiguous."""
 
 
-class UniqueKeyLoader(yaml.SafeLoader):
+_YAML_SAFE_LOADER = getattr(yaml, "CSafeLoader", yaml.SafeLoader)
+
+
+class UniqueKeyLoader(_YAML_SAFE_LOADER):  # type: ignore[misc]
     """YAML loader that rejects duplicate mapping keys."""
 
 
 def _construct_unique_mapping(
-    loader: yaml.SafeLoader,
+    loader: Any,
     node: yaml.nodes.MappingNode,
     deep: bool = False,
 ) -> dict[Any, Any]:
@@ -698,7 +701,7 @@ def _workflow_job_spans(content: str) -> dict[str, tuple[int, int]]:
     released-upgrade job raise RegistryError.
     """
     try:
-        root = yaml.compose(content)
+        root = yaml.compose(content, Loader=_YAML_SAFE_LOADER)
     except yaml.YAMLError as exc:
         raise RegistryError("workflow YAML is malformed") from exc
     if not isinstance(root, yaml.nodes.MappingNode):
@@ -752,7 +755,7 @@ def _workflow_job_spans(content: str) -> dict[str, tuple[int, int]]:
     try:
         alias_lines = (
             event.start_mark.line + 1
-            for event in yaml.parse(content)
+            for event in yaml.parse(content, Loader=_YAML_SAFE_LOADER)
             if isinstance(event, yaml.events.AliasEvent) and event.start_mark is not None
         )
         if any(beginning <= line < end for line in alias_lines for beginning, end in upgrade_spans):

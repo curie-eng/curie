@@ -99,19 +99,31 @@ async def runner_logs(
             f"logs are only available for the runner namespace "
             f"{settings.runner_namespace!r}",
         )
+    checker = getattr(lister, "is_runner_pod", None)
     try:
-        runner_pods = await run_in_threadpool(
-            lister.list_runner_pods,
-            settings.runner_namespace,
-            settings.runner_pod_label_selector,
-        )
+        if callable(checker):
+            is_runner = bool(
+                await run_in_threadpool(
+                    checker,
+                    settings.runner_namespace,
+                    settings.runner_pod_label_selector,
+                    pod,
+                )
+            )
+        else:
+            runner_pods = await run_in_threadpool(
+                lister.list_runner_pods,
+                settings.runner_namespace,
+                settings.runner_pod_label_selector,
+            )
+            is_runner = pod in runner_pods
     except NoClusterConfigured as exc:
         raise HTTPException(
             status.HTTP_503_SERVICE_UNAVAILABLE, str(exc)
         ) from exc
     except PodLogError as exc:
         raise HTTPException(status.HTTP_502_BAD_GATEWAY, str(exc)) from exc
-    if pod not in runner_pods:
+    if not is_runner:
         raise HTTPException(
             status.HTTP_403_FORBIDDEN,
             f"{pod!r} is not a runner pod in namespace "

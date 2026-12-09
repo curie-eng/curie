@@ -73,7 +73,7 @@ from dataclasses import dataclass, field
 from typing import Any, Literal, Protocol
 from urllib.parse import quote
 
-import aiohttp
+import httpx
 from aci_protocol import BootEnv, Budget
 from aci_protocol.slack_identities import IDENTITY_NAME_MAX_LENGTH, IDENTITY_NAME_PATTERN
 from aci_protocol.turn import (
@@ -216,7 +216,7 @@ DEFAULT_EXECUTION_DEADLINE_SECONDS = 1800
 # take. Short: it runs as each attempt ends, and failing it only leaves the
 # credential to expire as it did before.
 CLOSED_TURNS_PATH = "/v1/internal/memory/closed-turns"
-_CLOSE_TURN_TIMEOUT = aiohttp.ClientTimeout(total=5)
+_CLOSE_TURN_TIMEOUT_S = 5.0
 # #3823: the worker reports a sandbox claim's boot credential released.
 RELEASED_CREDENTIALS_PATH = "/v1/internal/state/released-credentials"
 _RELEASE_CREDENTIAL_TIMEOUT_S = 5
@@ -225,7 +225,7 @@ _RELEASE_CREDENTIAL_TIMEOUT_S = 5
 # call and a steer mint runs under the per-thread lock, and a failed mint only
 # runs the turn without the capability.
 CHANNEL_READ_CONTEXT_PATH = "/v1/internal/channel-read/context"
-_CHANNEL_READ_CONTEXT_TIMEOUT = aiohttp.ClientTimeout(total=3)
+_CHANNEL_READ_CONTEXT_TIMEOUT_S = 3.0
 _CHANNEL_READ_GRANT_ABSENT = "channel_read.grant_absent"
 _CHANNEL_READ_CODE = re.compile(r"^channel_read\.[a-z_]{1,64}$")
 # ADR-0188: the ``sender`` claim of a turn with no person behind it (a job, an
@@ -784,6 +784,88 @@ def _deployment_from_row(data: dict[str, Any]) -> ResolvedDeployment:
 
 
 @dataclass(frozen=True)
+class ApprovalResumeFacts:
+    """All approval resume fields read in a single SELECT."""
+
+    grant_tool: str | None
+    grant_arguments: dict[str, Any] | None
+    resumed_kind: str | None
+    decision: str | None
+
+
+def _approval_grant_tool_from_row(row: Mapping[Any, Any], agent_id: uuid.UUID) -> str | None:
+    # Literal status compare: the worker must not import the API's ApprovalStatus.
+    if row["status"] != "approved":
+        return None
+    # Agent-bind the grant: never cross-authorize across a channel rebind.
+    # Evaluated BEFORE the provenance branch so a mismatch is refused by the
+    # agent-bind guard regardless of gate_kind (the load-bearing #430 order).
+    row_agent_id = row["agent_id"]
+    if row_agent_id is None or row_agent_id != agent_id:
+        return None
+    gate_kind = row["gate_kind"]
+    if gate_kind in ("policy", "permission"):
+        # #558 (supersedes ADR-0046 Decision C's "policy refuses outright"): a
+        # policy gate mints a grant ONLY when the operator opted its manifest
+        # gate into grantability (grantableViaPolicy). The runner stamps the
+        # manifest-declared tool onto granted_tool for exactly those gates and
+        # leaves it NULL otherwise, so honoring the column grants the opted-in
+        # gates and preserves #544's no-grant default (NULL -> None) for every
+        # other policy gate. granted_tool is never model-authored (the runner
+        # sources it from the manifest), so this cannot be reached by a
+        # prompt-injected model. The permission path is unchanged.
+        tool: str | None = row["granted_tool"]
+        return tool or None
+    # gate_kind IS NULL: the old-runner fallback, today's prefix parse.
+    summary: str | None = row["summary"]
+    if not summary or not summary.startswith(_PERMISSION_GATE_SUMMARY_PREFIX):
+        return None
+    tool = summary[len(_PERMISSION_GATE_SUMMARY_PREFIX) :].split(" ", 1)[0]
+    return tool or None
+
+
+def _approval_grant_arguments_from_row(
+    row: Mapping[Any, Any], agent_id: uuid.UUID
+) -> dict[str, Any] | None:
+    if row["status"] != "approved":
+        return None
+    row_agent_id = row["agent_id"]
+    if row_agent_id is None or row_agent_id != agent_id:
+        return None
+    if row["gate_kind"] != "permission" or not row["granted_tool"]:
+        return None
+    arguments: Any = row["granted_arguments"]
+    return arguments if isinstance(arguments, dict) else None
+
+
+def _approval_resumed_kind_from_row(row: Mapping[Any, Any], agent_id: uuid.UUID) -> str | None:
+    # Literal status compare: the worker must not import the API's
+    # ApprovalStatus. A rejected/expired/pending resume did nothing that was
+    # owed, so it must not inject a marker that provokes a false
+    # approval-not-acted warning.
+    if row["status"] != "approved":
+        return None
+    # Agent-bind guard stays after the status gate, mirroring the grant.
+    row_agent_id = row["agent_id"]
+    if row_agent_id is None or row_agent_id != agent_id:
+        return None
+    kind: str | None = row["gate_kind"]
+    return kind or None
+
+
+def _approval_decision_from_row(row: Mapping[Any, Any], agent_id: uuid.UUID) -> str | None:
+    row_agent_id = row["agent_id"]
+    if row_agent_id is None or row_agent_id != agent_id:
+        return None
+    # Literal status compare: the worker must not import the API's
+    # ApprovalStatus.
+    status: str = row["status"]
+    if status not in ("approved", "rejected", "expired"):
+        return None
+    return status
+
+
+@dataclass(frozen=True)
 class ChannelReadMint:
     """One minted channel read capability (ADR 0100, #2877).
 
@@ -849,11 +931,13 @@ class BindingResolver:
         *,
         tenant_id: uuid.UUID = DEFAULT_TENANT_ID,
         identity_classifier: BindingIdentityClassifier | None = None,
+        http_client: httpx.AsyncClient | None = None,
     ) -> None:
         self._engine = engine
         self._config = config
         self._tenant_id = tenant_id
         self._identity_classifier = identity_classifier
+        self._http_client = http_client
         # Table identifiers are not user input; the schema comes from config.
         self._sql = text(_RESOLVE_SQL.format(schema=config.db_schema))
         self._identity_binding_sql = text(_IDENTITY_BINDING_SQL.format(schema=config.db_schema))
@@ -1105,6 +1189,35 @@ class BindingResolver:
         value: str | None = row[0]
         return value
 
+    async def approval_resume_facts(
+        self, event_id: str, agent_id: uuid.UUID
+    ) -> ApprovalResumeFacts | None:
+        """Read grant tool, grant arguments, resumed kind, and decision in one SELECT.
+
+        Fast-returns None with no DB round-trip for a non-approval event id.
+        Matches the exact semantics of ``approval_grant_tool``,
+        ``approval_grant_arguments``, ``approval_resumed_kind``, and
+        ``approval_decision`` while avoiding four separate SELECTs on the same row.
+        """
+        approval_id = _parse_resume_event_id(event_id)
+        if approval_id is None:
+            return None
+        sql = text(
+            "SELECT status, summary, agent_id, gate_kind, granted_tool, granted_arguments "
+            f"FROM {self._config.db_schema}.approvals WHERE id = :id"
+        )
+        async with self._engine.connect() as conn:
+            result = await conn.execute(sql, {"id": approval_id})
+            row = result.mappings().first()
+        if row is None:
+            return None
+        return ApprovalResumeFacts(
+            grant_tool=_approval_grant_tool_from_row(row, agent_id),
+            grant_arguments=_approval_grant_arguments_from_row(row, agent_id),
+            resumed_kind=_approval_resumed_kind_from_row(row, agent_id),
+            decision=_approval_decision_from_row(row, agent_id),
+        )
+
     async def approval_grant_tool(self, event_id: str, agent_id: uuid.UUID) -> str | None:
         """The one-shot post-approval grant for a resume turn (#430, ADR-0035).
 
@@ -1157,34 +1270,7 @@ class BindingResolver:
             row = result.mappings().first()
         if row is None:
             return None
-        # Literal status compare: the worker must not import the API's ApprovalStatus.
-        if row["status"] != "approved":
-            return None
-        # Agent-bind the grant: never cross-authorize across a channel rebind.
-        # Evaluated BEFORE the provenance branch so a mismatch is refused by the
-        # agent-bind guard regardless of gate_kind (the load-bearing #430 order).
-        row_agent_id = row["agent_id"]
-        if row_agent_id is None or row_agent_id != agent_id:
-            return None
-        gate_kind = row["gate_kind"]
-        if gate_kind in ("policy", "permission"):
-            # #558 (supersedes ADR-0046 Decision C's "policy refuses outright"): a
-            # policy gate mints a grant ONLY when the operator opted its manifest
-            # gate into grantability (grantableViaPolicy). The runner stamps the
-            # manifest-declared tool onto granted_tool for exactly those gates and
-            # leaves it NULL otherwise, so honoring the column grants the opted-in
-            # gates and preserves #544's no-grant default (NULL -> None) for every
-            # other policy gate. granted_tool is never model-authored (the runner
-            # sources it from the manifest), so this cannot be reached by a
-            # prompt-injected model. The permission path is unchanged.
-            tool: str | None = row["granted_tool"]
-            return tool or None
-        # gate_kind IS NULL: the old-runner fallback, today's prefix parse.
-        summary: str | None = row["summary"]
-        if not summary or not summary.startswith(_PERMISSION_GATE_SUMMARY_PREFIX):
-            return None
-        tool = summary[len(_PERMISSION_GATE_SUMMARY_PREFIX) :].split(" ", 1)[0]
-        return tool or None
+        return _approval_grant_tool_from_row(row, agent_id)
 
     async def approval_grant_arguments(
         self, event_id: str, agent_id: uuid.UUID
@@ -1208,15 +1294,7 @@ class BindingResolver:
             row = result.mappings().first()
         if row is None:
             return None
-        if row["status"] != "approved":
-            return None
-        row_agent_id = row["agent_id"]
-        if row_agent_id is None or row_agent_id != agent_id:
-            return None
-        if row["gate_kind"] != "permission" or not row["granted_tool"]:
-            return None
-        arguments: Any = row["granted_arguments"]
-        return arguments if isinstance(arguments, dict) else None
+        return _approval_grant_arguments_from_row(row, agent_id)
 
     async def approval_grant_snapshot(
         self, event_id: str, agent_id: uuid.UUID
@@ -1303,18 +1381,7 @@ class BindingResolver:
             row = result.mappings().first()
         if row is None:
             return None
-        # Literal status compare: the worker must not import the API's
-        # ApprovalStatus. A rejected/expired/pending resume did nothing that was
-        # owed, so it must not inject a marker that provokes a false
-        # approval-not-acted warning.
-        if row["status"] != "approved":
-            return None
-        # Agent-bind guard stays after the status gate, mirroring the grant.
-        row_agent_id = row["agent_id"]
-        if row_agent_id is None or row_agent_id != agent_id:
-            return None
-        kind: str | None = row["gate_kind"]
-        return kind or None
+        return _approval_resumed_kind_from_row(row, agent_id)
 
     async def approval_decision(self, event_id: str, agent_id: uuid.UUID) -> str | None:
         """The resolved terminal decision of the approval a resume turn is
@@ -1345,15 +1412,7 @@ class BindingResolver:
             row = result.mappings().first()
         if row is None:
             return None
-        row_agent_id = row["agent_id"]
-        if row_agent_id is None or row_agent_id != agent_id:
-            return None
-        # Literal status compare: the worker must not import the API's
-        # ApprovalStatus.
-        status: str = row["status"]
-        if status not in ("approved", "rejected", "expired"):
-            return None
-        return status
+        return _approval_decision_from_row(row, agent_id)
 
     async def secrets_for(self, agent_id: uuid.UUID) -> dict[str, str] | None:
         """The agent's connector secrets (#429), for lanes that boot by agent_id
@@ -1447,6 +1506,38 @@ class BindingResolver:
             result = await conn.execute(sql, {"id": agent_id, "tenant_id": self._tenant_id})
             row = result.first()
         return bool(row is not None and row[0])
+
+    async def agent_turn_settings_for(
+        self, agent_id: uuid.UUID
+    ) -> tuple[dict[str, Any] | None, bool]:
+        """Read ``runner_resources`` and ``memory_writes`` in one DB roundtrip.
+
+        Falls back to ``runner_resources_for`` with ``memory_writes=False`` if
+        the combined read fails (e.g. a schema predating migration 0068).
+        """
+        sql = text(
+            "SELECT runner_resources, memory_writes "
+            f"FROM {self._config.db_schema}.agents "
+            "WHERE id = :id AND tenant_id = :tenant_id"
+        )
+        try:
+            async with self._engine.connect() as conn:
+                result = await conn.execute(sql, {"id": agent_id, "tenant_id": self._tenant_id})
+                row = result.first()
+        except Exception as exc:  # noqa: BLE001 - degrade memory_writes to off on pre-0068 schema
+            logger.warning(
+                "memory writes read failed agent=%s error_class=%s;"
+                " running with memory writes off",
+                agent_id,
+                type(exc).__name__,
+            )
+            return await self.runner_resources_for(agent_id), False
+        if row is None:
+            return None, False
+        resources = row[0]
+        if isinstance(resources, str):
+            resources = json.loads(resources)
+        return (resources if isinstance(resources, dict) else None), bool(row[1])
 
     async def connector_requester_identity_for(self, agent_id: uuid.UUID) -> bool:
         """Whether the operator opted this agent in to connector requester identity.
@@ -1905,17 +1996,24 @@ class BindingResolver:
         """
 
         url = f"{self._config.api_base_url.rstrip('/')}{CLOSED_TURNS_PATH}"
+        shared_client = getattr(self, "_http_client", None)
         try:
-            async with (
-                aiohttp.ClientSession(timeout=_CLOSE_TURN_TIMEOUT) as session,
-                session.post(
+            if shared_client is not None:
+                response = await shared_client.post(
                     url,
                     json={"agent_id": str(agent_id), "turn": turn},
                     headers={"X-Curie-Worker-Token": self._config.internal_worker_token},
-                ) as response,
-            ):
-                status = response.status
-        except (aiohttp.ClientError, TimeoutError, OSError) as exc:
+                    timeout=_CLOSE_TURN_TIMEOUT_S,
+                )
+            else:
+                async with httpx.AsyncClient(timeout=_CLOSE_TURN_TIMEOUT_S) as client:
+                    response = await client.post(
+                        url,
+                        json={"agent_id": str(agent_id), "turn": turn},
+                        headers={"X-Curie-Worker-Token": self._config.internal_worker_token},
+                    )
+            status = response.status_code
+        except (httpx.HTTPError, TimeoutError, OSError) as exc:
             logger.warning("could not report memory turn %s as ended: %s", turn, type(exc).__name__)
             return
         if status == 404:
@@ -2016,21 +2114,28 @@ class BindingResolver:
         if owner is not None:
             body["owner"] = owner
         url = f"{self._config.api_base_url.rstrip('/')}{CHANNEL_READ_CONTEXT_PATH}"
+        shared_client = getattr(self, "_http_client", None)
         try:
-            async with (
-                aiohttp.ClientSession(timeout=_CHANNEL_READ_CONTEXT_TIMEOUT) as session,
-                session.post(
+            if shared_client is not None:
+                response = await shared_client.post(
                     url,
                     json=body,
                     headers={"X-Curie-Worker-Token": self._config.internal_worker_token},
-                ) as response,
-            ):
-                status = response.status
-                try:
-                    payload: Any = await response.json(content_type=None)
-                except (ValueError, aiohttp.ClientError):
-                    payload = None
-        except (aiohttp.ClientError, TimeoutError, OSError) as exc:
+                    timeout=_CHANNEL_READ_CONTEXT_TIMEOUT_S,
+                )
+            else:
+                async with httpx.AsyncClient(timeout=_CHANNEL_READ_CONTEXT_TIMEOUT_S) as client:
+                    response = await client.post(
+                        url,
+                        json=body,
+                        headers={"X-Curie-Worker-Token": self._config.internal_worker_token},
+                    )
+            status = response.status_code
+            try:
+                payload: Any = response.json()
+            except ValueError:
+                payload = None
+        except (httpx.HTTPError, TimeoutError, OSError) as exc:
             logger.warning(
                 "could not mint a channel read capability (%s): %s", mode, type(exc).__name__
             )

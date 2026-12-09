@@ -1,5 +1,35 @@
-import { useMemo } from "react";
+import { memo, useMemo } from "react";
 import { C } from "../tokens";
+
+export function countLines(text: string): number {
+  let count = 1;
+  for (let i = 0; i < text.length; i += 1) {
+    if (text.charCodeAt(i) === 10) count += 1;
+  }
+  return count;
+}
+
+const LineNumberGutter = memo(function LineNumberGutter({ lineCount }: { lineCount: number }) {
+  const lines = useMemo(
+    () => Array.from({ length: lineCount }, (_, i) => <div key={i}>{i + 1}</div>),
+    [lineCount],
+  );
+  return (
+    <div
+      data-testid="skill-editor-gutter"
+      style={{
+        padding: "12px 8px",
+        color: C.disabled,
+        textAlign: "right",
+        userSelect: "none",
+        borderRight: "1px solid " + C.border,
+        overflow: "hidden",
+      }}
+    >
+      {lines}
+    </div>
+  );
+});
 
 // The line-numbered mono skill.md editor, shared by the create-agent modal and
 // the wired agent-detail surface so both edit skills in exactly one visual
@@ -18,7 +48,7 @@ export function SkillEditor({
   testId?: string;
   height?: number;
 }) {
-  const lineCount = useMemo(() => value.split("\n").length, [value]);
+  const lineCount = useMemo(() => countLines(value), [value]);
   return (
     <div style={{ flex: height ? undefined : 1, minWidth: 0, display: "flex", flexDirection: "column", minHeight: 0 }}>
       <div
@@ -48,20 +78,7 @@ export function SkillEditor({
           minHeight: 0,
         }}
       >
-        <div
-          style={{
-            padding: "12px 8px",
-            color: C.disabled,
-            textAlign: "right",
-            userSelect: "none",
-            borderRight: "1px solid " + C.border,
-            overflow: "hidden",
-          }}
-        >
-          {Array.from({ length: lineCount }, (_, i) => (
-            <div key={i}>{i + 1}</div>
-          ))}
-        </div>
+        <LineNumberGutter lineCount={lineCount} />
         <textarea
           data-testid={testId}
           value={value}

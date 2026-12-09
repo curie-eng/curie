@@ -5,9 +5,19 @@ import {
   isUnauthorized,
   listStateNamespaces,
   listStateEntries,
+  type ConsoleSession,
   type StateNamespace,
   type StateEntry,
 } from "../../api/client";
+import { useOptionalConsoleSession } from "../../state/session";
+
+// Tracks console sessions for which GET /agents/{id}/state has already
+// returned 401. Keyed by the ConsoleSession object reference so signing out
+// and back in (or a fresh session in tests) starts clean. Once a session is
+// known to be refused on the state routes, subsequent agent-detail mounts skip
+// the guaranteed-401 probe (and its session re-probe) while explicit Refresh
+// still retries.
+const stateRefusedSessions = new WeakSet<ConsoleSession>();
 
 // The operator read/inspect surface for the durable state store (#250, part of
 // #23). An agent's cross-turn state lives as namespace+key JSON documents in the
@@ -44,12 +54,14 @@ function formatValue(value: unknown): string {
 }
 
 export function WiredAgentState({ agentId }: { agentId: string }) {
+  const session = useOptionalConsoleSession();
+  const knownRefused = session !== null && stateRefusedSessions.has(session);
   const [namespaces, setNamespaces] = useState<StateNamespace[] | null>(null);
   const [selected, setSelected] = useState<string | null>(null);
   const [entries, setEntries] = useState<StateEntry[] | null>(null);
-  const [loading, setLoading] = useState(true);
+  const [loading, setLoading] = useState(!knownRefused);
   const [error, setError] = useState<string | null>(null);
-  const [refused, setRefused] = useState(false);
+  const [refused, setRefused] = useState(knownRefused);
   const [entriesLoading, setEntriesLoading] = useState(false);
   const [entriesError, setEntriesError] = useState<string | null>(null);
   const [entriesRefused, setEntriesRefused] = useState(false);
@@ -59,14 +71,20 @@ export function WiredAgentState({ agentId }: { agentId: string }) {
     setError(null);
     setRefused(false);
     try {
-      setNamespaces(await listStateNamespaces(agentId));
+      const rows = await listStateNamespaces(agentId);
+      if (session) stateRefusedSessions.delete(session);
+      setNamespaces(rows);
     } catch (e) {
-      if (isUnauthorized(e)) setRefused(true);
-      else setError(e instanceof Error ? e.message : String(e));
+      if (isUnauthorized(e)) {
+        if (session) stateRefusedSessions.add(session);
+        setRefused(true);
+      } else {
+        setError(e instanceof Error ? e.message : String(e));
+      }
     } finally {
       setLoading(false);
     }
-  }, [agentId]);
+  }, [agentId, session]);
 
   const loadEntries = useCallback(
     async (namespace: string) => {
@@ -92,8 +110,13 @@ export function WiredAgentState({ agentId }: { agentId: string }) {
   );
 
   useEffect(() => {
+    if (session && stateRefusedSessions.has(session)) {
+      setLoading(false);
+      setRefused(true);
+      return;
+    }
     void loadNamespaces();
-  }, [loadNamespaces]);
+  }, [loadNamespaces, session]);
 
   return (
     <Card>

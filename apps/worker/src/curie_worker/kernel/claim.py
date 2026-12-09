@@ -24,7 +24,12 @@ from ..approvals import (
     ReviewAuthorityUnavailable,
     VerifiedReviewFeedback,
 )
-from ..attachments import ATTACHMENTS_MANIFEST_ENV, ATTACHMENTS_REF_ENV
+from ..attachments import (
+    ATTACHMENTS_MANIFEST_ENV,
+    ATTACHMENTS_REF_ENV,
+    PreparedAttachments,
+    PreparedThreadSet,
+)
 from ..behaviorpacks import (
     BehaviorPacks,
     match_greeting,
@@ -512,6 +517,7 @@ async def _route_and_start(
     review_turn: QueuedTurn | None = None,
     workspace_inference: workspace._WorkspaceInferenceCarry,
     attachment_fresh_only: bool = False,
+    prepared_attachments: PreparedAttachments | PreparedThreadSet | None = None,
     approval_resume: bool = False,
     work_item_repo: str | None = None,
 ) -> routing._RouteResult:
@@ -1227,7 +1233,7 @@ async def _route_and_start(
             raise failures.LiveSessionBusy(
                 f"thread {thread_key} has a live session; deferring the {deferred_kind} turn"
             )
-    else:
+    elif retained_live_route:
         from .identity import check
 
         await check(self, "steer")
@@ -1237,41 +1243,40 @@ async def _route_and_start(
         # only: it is that turn's private timeout credential.
         steered_turn_epoch: object = None
         channel_read_supported = False
-        if retained_live_route:
-            try:
-                # NOT given ``remaining_s``: see the note above _turn_active.
-                # This read runs UNDER the per-thread lock, so its bound has
-                # to be a short control-plane one, not the delivery budget
-                # (min(600, a 30-minute budget) is still 600). Routed
-                # separately; a committed test also doubles ``status`` with a
-                # base_url-only stub here.
-                status = await self._runner.status(handle.base_url, token=handle.token or None)
-            except Exception as exc:  # noqa: BLE001 -- steering still decides the route
-                logger.warning(
-                    "could not read pre-steer turn liveness at %s: %r",
-                    handle.base_url,
-                    exc,
-                )
+        try:
+            # NOT given ``remaining_s``: see the note above _turn_active.
+            # This read runs UNDER the per-thread lock, so its bound has
+            # to be a short control-plane one, not the delivery budget
+            # (min(600, a 30-minute budget) is still 600). Routed
+            # separately; a committed test also doubles ``status`` with a
+            # base_url-only stub here.
+            status = await self._runner.status(handle.base_url, token=handle.token or None)
+        except Exception as exc:  # noqa: BLE001 -- steering still decides the route
+            logger.warning(
+                "could not read pre-steer turn liveness at %s: %r",
+                handle.base_url,
+                exc,
+            )
+        else:
+            active = status.get("turn_active")
+            if isinstance(active, bool):
+                active_before_steer = active
             else:
-                active = status.get("turn_active")
-                if isinstance(active, bool):
-                    active_before_steer = active
-                else:
-                    logger.warning(
-                        "runner pre-steer status carried no usable turn_active: %r",
-                        status,
-                    )
-                # The live turn this steer would join (#3776). The read and
-                # the steer both run under the per-thread lock, so no other
-                # attempt can open a turn on this thread between them.
-                live_turn_before_steer = memory._live_memory_turn(status.get("turn_epoch"))
-                steered_turn_epoch = status.get("turn_epoch")
-                # ADR 0100: renew the channel read capability only for a
-                # runner that enforces it; any other answer clears it.
-                channel_read_supported = status.get(CHANNEL_READ_STATUS_FIELD) is True
+                logger.warning(
+                    "runner pre-steer status carried no usable turn_active: %r",
+                    status,
+                )
+            # The live turn this steer would join (#3776). The read and
+            # the steer both run under the per-thread lock, so no other
+            # attempt can open a turn on this thread between them.
+            live_turn_before_steer = memory._live_memory_turn(status.get("turn_epoch"))
+            steered_turn_epoch = status.get("turn_epoch")
+            # ADR 0100: renew the channel read capability only for a
+            # runner that enforces it; any other answer clears it.
+            channel_read_supported = status.get(CHANNEL_READ_STATUS_FIELD) is True
         steer_event = event
         mint = constants._MEMORY_MINT.get()
-        if mint is not None and retained_live_route and active_before_steer:
+        if mint is not None and active_before_steer:
             # ADR-0188: a steer ends when the live turn ends, so its
             # credential never outlives that turn's stream deadline. A turn
             # another worker opened has no recorded deadline here; the
@@ -1292,7 +1297,7 @@ async def _route_and_start(
         # owner and dies with the opener's revoke.
         steer_event = await self._steer_channel_read(
             steer_event,
-            renew=retained_live_route and active_before_steer and channel_read_supported,
+            renew=active_before_steer and channel_read_supported,
             thread_key=thread_key,
             remaining_s=remaining_s,
         )
@@ -1304,7 +1309,7 @@ async def _route_and_start(
                 steer_event,
                 handle,
                 thread_key,
-                active=retained_live_route and active_before_steer,
+                active=active_before_steer,
                 remaining_s=remaining_s,
             )
         except AttachmentTurnEnded:
@@ -1335,10 +1340,9 @@ async def _route_and_start(
             return routing._RouteResult(steered=True)
         # A 409 is a finish race only when the route-lock snapshot and the
         # claim resolve to the same retained live sandbox. A fresh or
-        # replacement runner is expected to refuse its first steer probe;
-        # counting that bootstrap condition as a race would make every new
-        # turn inflate the operator signal.
-        if retained_live_route and active_before_steer:
+        # replacement runner skips the steer probe above and opens a turn
+        # directly, so only a retained live route can record a finish race.
+        if active_before_steer:
             routing._record_route("finish-race")
             routing._lifecycle_event("runner.finish_race", "finish-race")
         # Turn budget fence (#3071), finish-race side, generalized to a
@@ -1348,16 +1352,12 @@ async def _route_and_start(
         # caller token both bind at boot, so a new turn must not open on
         # this runner. Retry: the redelivery finds the turn idle and
         # takes the replacement path above.
-        # A fresh or replacement runner booted with this very env, so only a
-        # retained route can boot differently here. Its token window is
-        # judged only there too: a fresh claim whose window is already short
-        # is refused by the admission check, a retryable runner error.
         if _boots_differently(
             handle,
             boot_env,
             caller_run=caller_run,
             requester_enforced=enforced,
-            caller_needed=caller_needed_for(handle) if retained_live_route else None,
+            caller_needed=caller_needed_for(handle),
             provenance=desired_provenance,
         ):
             raise failures.ThreadBusyError(
@@ -1512,6 +1512,10 @@ async def _route_and_start(
             run=run,
             remaining_s=remaining_s,
         )
+        if prepared_attachments is not None:
+            await self._append_thread_attachments(
+                queued_event_id, thread_key, agent_id, prepared_attachments
+            )
         wait_budget_s = await check_capacity_before_request()
         await _watch_turn_before_start(self, thread_key, handle, queued_event_id, remaining_s)
         if wait is None:

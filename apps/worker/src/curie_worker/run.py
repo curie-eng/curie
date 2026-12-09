@@ -376,6 +376,11 @@ def _substrate_config(env: Mapping[str, str]) -> SubstrateConfig:
     suspended_route_ttl = _bounded_seconds(env, "CURIE_SUSPENDED_ROUTE_TTL_SECONDS", int)
     if suspended_route_ttl is not None:
         overrides["suspended_route_ttl_seconds"] = suspended_route_ttl
+    capacity_inventory_timeout = _bounded_seconds(
+        env, "CURIE_CAPACITY_INVENTORY_TIMEOUT_SECONDS", float
+    )
+    if capacity_inventory_timeout is not None:
+        overrides["capacity_inventory_timeout_seconds"] = capacity_inventory_timeout
     return SubstrateConfig(
         namespace=env.get("CURIE_NAMESPACE", "default"),
         warm_pool=env.get("CURIE_WARM_POOL", "curie-runner-pool"),
@@ -449,6 +454,8 @@ def _static_pool_client(
     env: Mapping[str, str],
     sub_config: SubstrateConfig,
     redis_client: Redis | None,
+    *,
+    bundle_store: BundleStore | None = None,
 ) -> StaticPoolSandboxClient:
     """The static shell pool (``CURIE_SANDBOX_SUBSTRATE=static``).
 
@@ -493,7 +500,7 @@ def _static_pool_client(
         redis_client=redis_client,
         control_token=env.get("CURIE_STATIC_SHELL_CONTROL_TOKEN", ""),
         ssl_context=shell_ssl_context(ca_file),
-        bundle_store=BundleStore(config),
+        bundle_store=bundle_store if bundle_store is not None else BundleStore(config),
         key_prefix=sub_config.key_prefix,
         bundle_max_uncompressed_bytes=config.bundle_max_uncompressed_bytes,
         bundle_max_compression_ratio=config.bundle_max_compression_ratio,
@@ -513,6 +520,7 @@ def _sandbox_client(
     sub_config: SubstrateConfig,
     *,
     redis_client: Redis | None = None,
+    bundle_store: BundleStore | None = None,
 ) -> SandboxClient:
     """The cluster/Docker/static seam, chosen by ``CURIE_SANDBOX_SUBSTRATE``.
 
@@ -532,9 +540,11 @@ def _sandbox_client(
     """
     substrate = sandbox_substrate(env)
     if substrate == "static":
-        return _static_pool_client(config, env, sub_config, redis_client)
+        return _static_pool_client(
+            config, env, sub_config, redis_client, bundle_store=bundle_store
+        )
     if substrate == "docker":
-        bundle_store = BundleStore(config)
+        bundle_store = bundle_store if bundle_store is not None else BundleStore(config)
         has_credential = bool(config.credentials) or any(v in env for v in _MODEL_CREDENTIAL_ENV)
         has_local_model = bool(config.model_base_url)
         if not config.fake_model and not has_credential and not has_local_model:
@@ -743,7 +753,28 @@ def build(
     )
     owner.register_close("pressure-redis", pressure_async_redis.aclose, order=41)
     sub_config = _substrate_config(env)
-    sandbox_client = _sandbox_client(config, env, sub_config, redis_client=sync_redis)
+    # One shared S3 client + BundleStore across workspace objects, Docker/static
+    # substrates, cron/sweep trigger reads, kernel channel-read grants, evals,
+    # and the action executor (avoids ~90-120 MB RSS per duplicate boto3 client).
+    shared_s3 = build_s3_client(
+        endpoint_url=config.s3_endpoint_url,
+        access_key=config.s3_access_key,
+        secret_key=config.s3_secret_key,
+        region=config.s3_region,
+    )
+    owner.register_close("workspace-s3", lambda: _close_sync(shared_s3.close), order=70)
+    shared_bundle_store = BundleStore(config, client=shared_s3)
+    sandbox_client = (
+        _sandbox_client(config, env, sub_config, redis_client=sync_redis)
+        if sandbox_substrate(env) == "kubernetes"
+        else _sandbox_client(
+            config,
+            env,
+            sub_config,
+            redis_client=sync_redis,
+            bundle_store=shared_bundle_store,
+        )
+    )
     substrate = SandboxSubstrate(
         sandbox_client,
         AffinityStore(sync_redis, pressure_client=pressure_async_redis),
@@ -761,15 +792,8 @@ def build(
         ),
     )
     owner.register_close("runner", runner.close, order=10)
-    workspace_s3 = build_s3_client(
-        endpoint_url=config.s3_endpoint_url,
-        access_key=config.s3_access_key,
-        secret_key=config.s3_secret_key,
-        region=config.s3_region,
-    )
-    owner.register_close("workspace-s3", lambda: _close_sync(workspace_s3.close), order=70)
     workspace_objects = WorkspaceObjectStore(
-        client=workspace_s3,
+        client=shared_s3,
         bucket=config.workspace_bucket,
         prefix=config.workspace_object_prefix,
     )
@@ -861,19 +885,28 @@ def build(
         if config.internal_worker_token
         else None
     )
-    binding = BindingResolver(engine, config, identity_classifier=identity_authority)
-    recovery_gc: RecoveryCollector | None = None
-    recovery_capture: WorkspaceRecoveryCapture | None = None
-    if config.workspace_recovery_enabled and config.internal_worker_token:
-        recovery_s3 = build_recovery_s3_client(
+    binding = BindingResolver(
+        engine, config, identity_classifier=identity_authority, http_client=eval_http
+    )
+    recovery_s3 = (
+        build_recovery_s3_client(
             endpoint_url=config.s3_endpoint_url,
             access_key=config.s3_access_key,
             secret_key=config.s3_secret_key,
             region=config.s3_region,
         )
+        if (config.workspace_recovery_enabled or config.publication_candidates_enabled)
+        and config.internal_worker_token
+        else None
+    )
+    if recovery_s3 is not None:
         owner.register_close(
             "workspace-recovery-s3", lambda: _close_sync(recovery_s3.close), order=70
         )
+    recovery_gc: RecoveryCollector | None = None
+    recovery_capture: WorkspaceRecoveryCapture | None = None
+    if config.workspace_recovery_enabled and config.internal_worker_token:
+        assert recovery_s3 is not None
         recovery_ledger = WorkspaceRecoveryClient(
             api_base_url=config.api_base_url,
             worker_token=config.internal_worker_token,
@@ -903,21 +936,13 @@ def build(
     candidate_capture: PublicationCandidateCapture | None = None
     candidate_reader: CandidateReader | None = None
     if config.publication_candidates_enabled and config.internal_worker_token:
-        candidates_s3 = build_recovery_s3_client(
-            endpoint_url=config.s3_endpoint_url,
-            access_key=config.s3_access_key,
-            secret_key=config.s3_secret_key,
-            region=config.s3_region,
-        )
-        owner.register_close(
-            "publication-candidates-s3", lambda: _close_sync(candidates_s3.close), order=70
-        )
+        assert recovery_s3 is not None
         candidate_ledger = PublicationCandidateClient(
             api_base_url=config.api_base_url,
             worker_token=config.internal_worker_token,
             client=eval_http,
         )
-        candidate_store = CandidateObjectStore(client=candidates_s3, bucket=config.workspace_bucket)
+        candidate_store = CandidateObjectStore(client=recovery_s3, bucket=config.workspace_bucket)
         candidates_gc = build_candidate_collector(
             ledger=candidate_ledger, store=candidate_store, collector_id=config.consumer_name
         )
@@ -1028,12 +1053,9 @@ def build(
     )
     # One bundle trigger source, shared: the cron loop fires slots from it, and
     # a sweep's coverage read dates the slot in the same trigger's zone (#2878).
-    cron_bundle_store = BundleStore(config)
-    owner.register_close(
-        "cron-bundle-s3", lambda: _close_sync(cron_bundle_store._client.close), order=71
-    )
+    # Uses the worker's single shared S3 client / BundleStore above.
     trigger_source = BundleTriggerSource(
-        cron_bundle_store,
+        shared_bundle_store,
         max_uncompressed_bytes=config.bundle_max_uncompressed_bytes,
         max_compression_ratio=config.bundle_max_compression_ratio,
         max_members=config.bundle_max_members,
@@ -1111,7 +1133,7 @@ def build(
         progress=ProgressStore(async_redis, config),
         # ADR 0100: the stored bundle is where a turn's channel read grant is
         # read from, so the kernel knows it without asking the API.
-        bundles=BundleStore(config),
+        bundles=shared_bundle_store,
         # Factory run steering (#5414): always built, so a factory run's Slack
         # root never starts ordinary chat on any worker.
         factory_steering=_build_factory_steering(
@@ -1168,7 +1190,7 @@ def build(
         config=config,
         leases=DeliveryLeaseStore(eval_redis, config),
         drain=drain_gate,
-        bundle_store=BundleStore(config),
+        bundle_store=shared_bundle_store,
         substrate=substrate,
         reporter=EvalReporter(
             api_base_url=config.api_base_url,
@@ -1200,6 +1222,28 @@ def build(
         eval_http,
         card_store,
     )
+    connector_manifests = (
+        HttpManifestSource(
+            api_base_url=config.api_base_url,
+            api_key=config.api_key,
+            release=config.connector_release,
+            namespace=config.connector_namespace,
+            app_name=config.connector_app_name,
+        )
+        if config.connector_reconcile_enabled
+        or (
+            config.action_executor_enabled
+            and config.internal_worker_token
+            and config.executor_reads_connectors
+        )
+        else None
+    )
+    if connector_manifests is not None:
+        owner.register_close(
+            "connector-manifests-http",
+            lambda: _close_sync(connector_manifests.close),
+            order=31,
+        )
     return Runtime(
         consumer=consumer,
         killswitch=killswitch,
@@ -1232,7 +1276,9 @@ def build(
             if work_items is not None
             else None
         ),
-        connector_loop=_build_connector_loop(config, engine, client=eval_http),
+        connector_loop=_build_connector_loop(
+            config, engine, client=eval_http, manifests=connector_manifests
+        ),
         factory_tool_observer=(
             FactoryToolObserver(engine=engine, substrate=substrate, db_schema=config.db_schema)
             if isinstance(sandbox_client, KubernetesSandboxClient) else None
@@ -1245,7 +1291,8 @@ def build(
             killswitch=killswitch,
             binding=binding,
             client=eval_http,
-            bundles=cron_bundle_store,
+            bundles=shared_bundle_store,
+            manifests=connector_manifests,
         ),
         e2e_reaper=_build_e2e_reaper(config, work_items),
         workspace_recovery_gc=recovery_gc,
@@ -1496,6 +1543,7 @@ def _build_action_executor(
     binding: BindingResolver,
     client: httpx.AsyncClient,
     bundles: BundleStore,
+    manifests: HttpManifestSource | None = None,
 ) -> ActionExecutorLoop | None:
     """The connector action executor loop, or None when it is switched off.
 
@@ -1526,7 +1574,7 @@ def _build_action_executor(
     from .action_executor_loop import ExecutionApi
 
     deployments = None
-    manifests = None
+    manifest_source = None
     if config.executor_reads_connectors:
         from .connector_k8s import connector_deployments_api
 
@@ -1535,18 +1583,22 @@ def _build_action_executor(
                 "action executor reads connector Deployments by name; connector reconcile loop off"
             )
         deployments = connector_deployments_api()
-        manifests = HttpManifestSource(
-            api_base_url=config.api_base_url,
-            api_key=config.api_key,
-            release=config.connector_release,
-            namespace=config.connector_namespace,
-            app_name=config.connector_app_name,
+        manifest_source = (
+            manifests
+            if manifests is not None
+            else HttpManifestSource(
+                api_base_url=config.api_base_url,
+                api_key=config.api_key,
+                release=config.connector_release,
+                namespace=config.connector_namespace,
+                app_name=config.connector_app_name,
+            )
         )
     bindings = ExecutorBindings(
         static_endpoints=config.connector_endpoints is not None,
         binding=binding,
         bundles=bundles,
-        manifests=manifests,
+        manifests=manifest_source,
         release=config.connector_release,
         namespace=config.connector_namespace,
         max_uncompressed_bytes=config.bundle_max_uncompressed_bytes,
@@ -1589,6 +1641,7 @@ def _build_connector_loop(
     engine: AsyncEngine,
     *,
     client: httpx.AsyncClient | None = None,
+    manifests: HttpManifestSource | None = None,
 ) -> ConnectorReconcileLoop | None:
     """The connector reconcile loop, or None when it is switched off.
 
@@ -1603,12 +1656,16 @@ def _build_connector_loop(
 
     return ConnectorReconcileLoop(
         engine=engine,
-        source=HttpManifestSource(
-            api_base_url=config.api_base_url,
-            api_key=config.api_key,
-            release=config.connector_release,
-            namespace=config.connector_namespace,
-            app_name=config.connector_app_name,
+        source=(
+            manifests
+            if manifests is not None
+            else HttpManifestSource(
+                api_base_url=config.api_base_url,
+                api_key=config.api_key,
+                release=config.connector_release,
+                namespace=config.connector_namespace,
+                app_name=config.connector_app_name,
+            )
         ),
         client=KubernetesConnectorClient(),
         namespace=config.connector_namespace,
@@ -1996,33 +2053,39 @@ async def _run_runtime(rt: Runtime, config: WorkerConfig, resources: WorkerResou
     # stay live until TTL", never to a worker that will not start.
     # It is bounded because the heartbeat has not started yet -- see
     # _CARD_MIGRATION_BUDGET_S.
-    try:
-        await asyncio.wait_for(
-            rt.card_store.migrate_legacy_thread_keyed_refs(),
-            timeout=_CARD_MIGRATION_BUDGET_S,
-        )
-    except TimeoutError:
-        logger.warning(
-            "legacy approval card migration exceeded its %.0fs boot budget and was "
-            "cut short; any legacy ref it did not reach simply lapses with its TTL",
-            _CARD_MIGRATION_BUDGET_S,
-        )
-    except Exception as exc:
-        if is_dependency_not_ready(exc):
-            logger.warning(
-                "legacy approval card migration skipped: a dependency is not ready "
-                "yet (expected during startup) cause=%s: %s",
-                type(exc).__name__,
-                " ".join(str(exc).split()),
+    async def _run_boot_card_migration() -> None:
+        try:
+            await asyncio.wait_for(
+                rt.card_store.migrate_legacy_thread_keyed_refs(),
+                timeout=_CARD_MIGRATION_BUDGET_S,
             )
-        else:
-            logger.exception("legacy approval card migration failed; continuing boot")
+        except TimeoutError:
+            logger.warning(
+                "legacy approval card migration exceeded its %.0fs boot budget and was "
+                "cut short; any legacy ref it did not reach simply lapses with its TTL",
+                _CARD_MIGRATION_BUDGET_S,
+            )
+        except Exception as exc:
+            if is_dependency_not_ready(exc):
+                logger.warning(
+                    "legacy approval card migration skipped: a dependency is not ready "
+                    "yet (expected during startup) cause=%s: %s",
+                    type(exc).__name__,
+                    " ".join(str(exc).split()),
+                )
+            else:
+                logger.exception("legacy approval card migration failed; continuing boot")
+
     # One boot sweep before any consumer reads: a run this process's previous
     # incarnation owned is an orphan now (#3076). Swallowed like the migration.
+    # Both one-shot boot tasks are independent and run concurrently so both
+    # finish before any consumer reads while capping worst-case boot stall to a
+    # single budget window instead of the sum of both.
     sweeper = rt.orphan_sweeper
-    if sweeper is not None:
+
+    async def _run_boot_orphan_sweep(active_sweeper: WorkItemOrphanSweeper) -> None:
         try:
-            await asyncio.wait_for(sweeper.sweep(), timeout=_ORPHAN_SWEEP_BUDGET_S)
+            await asyncio.wait_for(active_sweeper.sweep(), timeout=_ORPHAN_SWEEP_BUDGET_S)
         except TimeoutError:
             logger.warning("work-item orphan boot sweep exceeded its budget; the loop resumes it")
         except Exception as exc:
@@ -2035,6 +2098,11 @@ async def _run_runtime(rt: Runtime, config: WorkerConfig, resources: WorkerResou
                 )
             else:
                 logger.exception("work-item orphan boot sweep failed; continuing boot")
+
+    if sweeper is not None:
+        await asyncio.gather(_run_boot_card_migration(), _run_boot_orphan_sweep(sweeper))
+    else:
+        await _run_boot_card_migration()
     retention = getattr(rt, "stream_retention", None)
     policy = _supervise_policy(config)
 
