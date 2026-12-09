@@ -319,4 +319,5 @@ read verbatim from its `Status:` line. **Do not hand-edit it.** Run
 | 0297 | [Connectors verify the caller and the human decision](0297-connectors-verify-the-caller-and-the-human-decision.md) | Accepted |
 | 0298 | [The runner loads no Claude settings source](0298-the-runner-loads-no-claude-settings-source.md) | Accepted |
 | 0299 | [Factory autonomy governs work-item decisions](0299-factory-autonomy-governs-work-item-decisions.md) | Accepted |
+| 0301 | [Hosted connectors read their own approval's decision](0301-hosted-connectors-read-their-own-approvals-decision.md) | Draft |
 <!-- END GENERATED: adr-index -->
