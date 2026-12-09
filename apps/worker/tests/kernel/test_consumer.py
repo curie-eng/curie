@@ -1151,7 +1151,14 @@ def test_inventory_timeout_capacity_wait_preserves_delivery_bound(
     async def go() -> None:
         async with make_harness(
             sandbox_client=client,
-            substrate_env={"CURIE_SANDBOX_ADMISSION": admission},
+            substrate_env={
+                "CURIE_SANDBOX_ADMISSION": admission,
+                **(
+                    {"CURIE_CAPACITY_INVENTORY_TIMEOUT_SECONDS": "1.0"}
+                    if failure == "exhausted-budget"
+                    else {}
+                ),
+            },
             slack_no_edit_streaming=True,
             reclaim_min_idle_ms=0,
         ) as h:

@@ -38,7 +38,7 @@ from otel_fixtures import install  # noqa: E402
 
 
 class InventoryAPI(_FakeApi):
-    def __init__(self, *, max_timeout: float = 1.0) -> None:
+    def __init__(self, *, max_timeout: float = 5.0) -> None:
         super().__init__()
         self.max_timeout = max_timeout
         self.pods: list[kube.V1Pod] = []
@@ -1342,3 +1342,23 @@ def test_capacity_inventory_timeout_logs_elapsed_and_configured_timeout_without_
             request_timeout_seconds=0.5,
         )
     assert not any("timed out after" in record.getMessage() for record in caplog.records)
+
+
+def test_inventory_apis_falls_back_when_sdk_api_factory_is_patched(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    api = InventoryAPI()
+    _seed_owned_inventory(api)
+    monkeypatch.setattr(k8s_module.k8s_config, "load_incluster_config", lambda: None)
+    monkeypatch.setattr(k8s_module.k8s_client, "CustomObjectsApi", lambda _client: api)
+    monkeypatch.setattr(k8s_module.k8s_client, "CoreV1Api", lambda _client: api)
+    client = k8s_module.KubernetesSandboxClient("test-ns")
+    try:
+        inventory = client.capacity_inventory(
+            priority_class="acme-sandbox",
+            known_claim_resources={},
+            request_timeout_seconds=5.0,
+        )
+    finally:
+        client.close()
+    assert inventory.claims == frozenset({"pending-claim"})

@@ -941,7 +941,15 @@ class KubernetesSandboxClient:
         """
 
         configuration = self.__dict__.get("_configuration")
-        if configuration is None or not isinstance(self._api, k8s_client.CustomObjectsApi):
+        custom_api_cls = k8s_client.CustomObjectsApi
+        core_api_cls = k8s_client.CoreV1Api
+        if (
+            configuration is None
+            or not isinstance(custom_api_cls, type)
+            or not isinstance(core_api_cls, type)
+            or not isinstance(self._api, custom_api_cls)
+            or not isinstance(self._core_api, core_api_cls)
+        ):
             return self._api, self._core_api
         local: threading.local = self.__dict__.setdefault(
             "_inventory_thread_local", threading.local()
