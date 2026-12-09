@@ -15,6 +15,7 @@ from pathlib import Path
 from typing import Any
 
 import anyio
+import jsonschema
 import mcp.types as mcp_types
 import pytest
 from aiohttp import web
@@ -27,7 +28,7 @@ from curie_runner.completion_contract import (
     sibling_urls,
 )
 from curie_runner.issue_read import CAPABILITY_HEADER, ISSUE_READ_TOKEN_ENV, ISSUE_READ_URL_ENV
-from curie_runner.scope_tool import scope_handler, scope_input_issues
+from curie_runner.scope_tool import SCOPE_SCHEMA, scope_handler, scope_input_issues
 from curie_runner.side_effects import (
     ARGUMENTS_WITHHELD_TOOLS,
     PLATFORM_IDEMPOTENT_TOOLS,
@@ -441,3 +442,187 @@ def test_the_tool_is_side_effecting_platform_owned_and_withholds_its_patch() -> 
     assert not PLATFORM_SIDE_EFFECTING_TOOLS & PLATFORM_IDEMPOTENT_TOOLS
     assert SideEffectClassifier(readonly_tools={SCOPE_TOOL_NAME}).is_side_effecting(SCOPE_TOOL_NAME)
     assert is_platform_owned_tool(SCOPE_TOOL_NAME, state_server_mounted=False)
+
+
+# --- SDK MCP schema validation and string level normalization ----------------------
+
+_LEVEL_MESSAGE = (
+    'required_level must be an integer from 0 to 4 (for example 1, not "1"), or the string unknown'
+)
+
+
+async def _governed_mcp_call(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    api: _ScopeApi,
+    args: dict[str, Any],
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Boot a governed session, fetch the advertised ``propose_repair_scope``
+    inputSchema from ``tools/list``, and call ``tools/call`` as the live SDK
+    MCP bridge does."""
+
+    workspace = tmp_path / "workspace"
+    (workspace / ".git").mkdir(parents=True, exist_ok=True)
+    async with TestServer(api.app()) as server:
+        monkeypatch.setenv(ISSUE_READ_URL_ENV, str(server.make_url(ISSUE_READ_PATH)))
+        monkeypatch.setenv(ISSUE_READ_TOKEN_ENV, CAPABILITY)
+        runner = build_runner(_config(tmp_path), mcp_capability=PROBE, workspace_path=workspace)
+        session = await initialized_session(runner)
+        assert isinstance(session, _ModelSession)
+        instance = session.options.mcp_servers["curie"]["instance"]
+        list_entry = instance.get_request_handler("tools/list")
+        assert list_entry is not None
+        listed = await list_entry.handler(None, mcp_types.PaginatedRequestParams())
+        tool_schemas = {
+            tool["name"]: tool["inputSchema"] for tool in listed.model_dump(by_alias=True)["tools"]
+        }
+        call_entry = instance.get_request_handler("tools/call")
+        assert call_entry is not None
+        called = await call_entry.handler(
+            None,
+            mcp_types.CallToolRequestParams(name="propose_repair_scope", arguments=args),
+        )
+        return tool_schemas["propose_repair_scope"], called.model_dump(by_alias=True)
+
+
+def test_string_required_level_is_normalized_to_integer_through_sdk_mcp(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """A string level ``"0"``..``"4"`` (with optional surrounding whitespace)
+    passes SDK jsonschema validation and posts an integer to the API."""
+
+    for raw_level, expected_level in [("1", 1), (" 1 ", 1), ("\t0\n", 0), ("4", 4)]:
+        args = _valid(required_level=raw_level)
+        api = _ScopeApi([(200, GOVERNED)], answer=(200, PROCEED))
+        advertised_schema, called = anyio.run(_governed_mcp_call, monkeypatch, tmp_path, api, args)
+        jsonschema.validate(instance=args, schema=advertised_schema)
+        assert called.get("isError") is False
+        assert "publish this change" in _text(called)
+        assert len(api.scope_calls) == 1
+        sent_body, token = api.scope_calls[0]
+        assert token == CAPABILITY
+        assert type(sent_body["required_level"]) is int
+        assert sent_body["required_level"] == expected_level
+        assert args["required_level"] == raw_level
+        assert scope_input_issues(args) == []
+
+
+@pytest.mark.parametrize(
+    "bad_level",
+    ["5", "one", 1.5, 5, -1, True, " unknown ", "unknown\n", "12", "", "   "],
+    ids=[
+        "five-str",
+        "word",
+        "float",
+        "five-int",
+        "neg",
+        "bool",
+        "ws-unknown",
+        "nl-unknown",
+        "two-digits",
+        "empty",
+        "spaces",
+    ],
+)
+def test_invalid_required_level_is_rejected_with_plain_message(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, bad_level: Any
+) -> None:
+    """Invalid levels fail the SDK schema without reporting only ``['unknown']``
+    and surface the plain guidance message through MCP ``tools/call`` and the
+    handler alike."""
+
+    args = _valid(required_level=bad_level)
+    with pytest.raises(jsonschema.ValidationError) as exc_info:
+        jsonschema.validate(instance=args, schema=SCOPE_SCHEMA)
+    assert "not one of ['unknown']" not in exc_info.value.message
+
+    api = _ScopeApi([(200, GOVERNED)], answer=(200, PROCEED))
+    advertised_schema, called = anyio.run(_governed_mcp_call, monkeypatch, tmp_path, api, args)
+    assert advertised_schema == SCOPE_SCHEMA
+    assert called.get("isError") is True
+    text = _text(called)
+    assert _LEVEL_MESSAGE in text
+    assert "['unknown']" not in text
+    assert api.scope_calls == []
+
+    assert scope_input_issues(args) == [_LEVEL_MESSAGE]
+    direct = _propose(_ScopeApi(), args)
+    assert direct["is_error"] is True
+    assert _LEVEL_MESSAGE in _text(direct)
+
+
+@pytest.mark.parametrize("level", [0, 1, 2, 3, 4, "unknown"])
+def test_unknown_and_integer_levels_behave_as_before(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, level: Any
+) -> None:
+    args = _valid(required_level=level)
+    api = _ScopeApi([(200, GOVERNED)], answer=(200, PROCEED))
+    advertised_schema, called = anyio.run(_governed_mcp_call, monkeypatch, tmp_path, api, args)
+    jsonschema.validate(instance=args, schema=advertised_schema)
+    assert called.get("isError") is False
+    assert "publish this change" in _text(called)
+    assert len(api.scope_calls) == 1
+    sent_body, _ = api.scope_calls[0]
+    assert sent_body["required_level"] == level
+    assert type(sent_body["required_level"]) is type(level)
+
+
+def test_integral_float_required_level_is_normalized_to_integer_through_sdk_mcp(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Integral floats ``0.0``..``4.0`` pass Draft 2020-12 integer validation
+    and normalize to ``int`` before hitting the API."""
+
+    for raw_level, expected_level in [(1.0, 1), (4.0, 4), (-0.0, 0)]:
+        args = _valid(required_level=raw_level)
+        api = _ScopeApi([(200, GOVERNED)], answer=(200, PROCEED))
+        advertised_schema, called = anyio.run(_governed_mcp_call, monkeypatch, tmp_path, api, args)
+        jsonschema.Draft202012Validator(advertised_schema).validate(args)
+        assert called.get("isError") is False
+        assert len(api.scope_calls) == 1
+        sent_body, _ = api.scope_calls[0]
+        assert type(sent_body["required_level"]) is int
+        assert sent_body["required_level"] == expected_level
+        assert args["required_level"] == raw_level
+        assert type(args["required_level"]) is float
+
+
+def test_schema_and_handler_agree_on_required_level_acceptance() -> None:
+    validator = jsonschema.Draft202012Validator(SCOPE_SCHEMA)
+    samples: list[Any] = [
+        0,
+        1,
+        2,
+        3,
+        4,
+        0.0,
+        -0.0,
+        1.0,
+        2.0,
+        4.0,
+        "0",
+        "1",
+        " 1 ",
+        "\t4\n",
+        "unknown",
+        "5",
+        "one",
+        1.5,
+        5.0,
+        -1.0,
+        5,
+        -1,
+        True,
+        False,
+        None,
+        " unknown ",
+        "unknown\n",
+        "12",
+        "-1",
+        "+1",
+        "",
+        "   ",
+    ]
+    for sample in samples:
+        args = _valid(required_level=sample)
+        assert validator.is_valid(args) == (scope_input_issues(args) == []), sample
