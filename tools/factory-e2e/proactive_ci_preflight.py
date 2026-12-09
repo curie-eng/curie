@@ -31,6 +31,8 @@ _MODEL_KEYS = {"model_mode", "slot", "token_limit", "route", "authorization_ref"
 _EXCLUSIONS = ("wrong_branch", "failed_before_tests", "already_fixed", "cron_not_selected")
 _CONTROLS = ("ineffective", "skipped", "weakened")
 _WRITE_PERMISSIONS = ("actions", "contents", "pull_requests", "issues")
+_SHAPE_MAX_AGE = timedelta(minutes=30)
+_SHAPE_FUTURE = timedelta(minutes=2)
 
 
 def fingerprint(config: dict[str, Any]) -> str:
@@ -151,45 +153,43 @@ def _rehearsal(config: dict[str, Any], candidate: str, repo: str, cases: tuple[s
         raise Unverified("campaign_rehearsal_configuration_changed")
 
 
-def _route_shape(value: Any) -> Any:
-    if isinstance(value, dict):
-        if value.get("payload"):
-            raise Unverified("campaign_model_route_payload_rules_present")
-        return {key: _route_shape(child) for key, child in value.items() if key != "payload"}
-    if isinstance(value, list):
-        return [_route_shape(child) for child in value]
-    return type(value).__name__
+def _proxy_shape(inputs: dict[str, Any]) -> None:
+    """Accept the proxy config's shape attestation, never the config itself."""
+    proxy = inputs["proxy"]
+    try:
+        attested = json.loads(Path(proxy["shape_ref"]).read_text())
+    except (OSError, ValueError):
+        raise Unverified("campaign_model_route_shape_missing") from None
+    if not isinstance(attested, dict):
+        raise Unverified("campaign_model_route_shape_missing")
+    if attested.get("schema") != 1 or attested.get("parsed") is not True:
+        raise Unverified("campaign_model_route_shape_unparsed")
+    try:
+        made = datetime.fromisoformat(attested["generated_at"])
+        age = datetime.now(UTC) - made
+    except (KeyError, TypeError, ValueError):
+        raise Unverified("campaign_model_route_shape_stale") from None
+    if not -_SHAPE_FUTURE <= age <= _SHAPE_MAX_AGE:
+        raise Unverified("campaign_model_route_shape_stale")
+    if attested.get("payload_rules_present") is not False:
+        raise Unverified("campaign_model_route_payload_rules_present")
+    if attested.get("max_tokens_rewrite") is not False:
+        raise Unverified("campaign_model_route_max_tokens_rewrite")
+    shape = attested.get("route_shape")
+    if not isinstance(shape, dict) or not shape:
+        raise Unverified("campaign_model_route_structure_changed")
+    if proxy.get("baseline_shape_ref"):
+        try:
+            baseline = json.loads(Path(proxy["baseline_shape_ref"]).read_text())
+        except (OSError, ValueError):
+            raise Unverified("campaign_model_route_structure_changed") from None
+        if not isinstance(baseline, dict) or baseline.get("route_shape") != shape:
+            raise Unverified("campaign_model_route_structure_changed")
 
 
 def _model_route(candidate: Candidate, config: dict[str, Any], routes: list[RelayRoute]) -> None:
     inputs = config["campaign_preflight"]
-    proxy = inputs["proxy"]
-    current = fe.run(
-        [
-            "kubectl",
-            "--context",
-            proxy["context"],
-            "--request-timeout=20s",
-            "-n",
-            proxy["namespace"],
-            "exec",
-            proxy["pod"],
-            "-c",
-            proxy["container"],
-            "--",
-            "cat",
-            "--",
-            proxy["config_path"],
-        ]
-    )
-    baseline = yaml.safe_load(Path(proxy["baseline_ref"]).read_text())
-    effective = yaml.safe_load(current)
-    if (
-        not isinstance(effective, dict)
-        or not isinstance(baseline, dict)
-        or (_route_shape(effective) != _route_shape(baseline))
-    ):
-        raise Unverified("campaign_model_route_structure_changed")
+    _proxy_shape(inputs)
     probe = inputs["route_probe"]
     command = [
         "kubectl",
