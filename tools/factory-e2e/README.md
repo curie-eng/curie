@@ -1967,6 +1967,24 @@ pull request, when a tool call fails, the way a live model's session ends when t
 sandbox cannot install dependencies; the termination report counts these as `stopped`.
 Set `sandbox_npm_egress` for any run that uses these transcripts.
 
+Every model session, live or scripted, leaves a private tool-call log beside its
+launch record: `sessions/<slot>/capture.jsonl` for a live session (the ledger slot
+names the directory and is on every line), `sessions/scripted/capture.jsonl` and
+`sessions/scripted-continuation/capture.jsonl` for the scripted replay. The relay
+and the replay server record it from the Messages requests and responses they
+already carry, so it does not depend on the product. The first line holds request
+1's system prompt (kept whole up to 32 KB). Each later line is one model turn:
+every text block, the stop reason, the request's token usage, and each tool call
+with its input, the result the runner sent back (`is_error` only when the runner
+set it) and the seconds from the response to that result. Results are cut to 8 KB,
+head and tail; the system prompt, text and inputs to 32 KB. Before anything is
+written, credential shapes (GitHub, Slack and Anthropic tokens, bearer and API-key
+headers) and the values of any environment variable named `*TOKEN`, `*KEY` or
+`*SECRET` of 6 characters or more, in the harness and in the relay, are replaced
+with `[REDACTED]`. The file is mode 600, is never printed, and never reaches the
+public termination record. A recorder that fails to build or record never fails
+the session; it leaves a `capture_error` line.
+
 The other seeds are `github-once`, `slack-always`, `raised-level`, and `unknown`.
 Each tree has one failing assertion in a separate test file. The directory map
 and both interface registries describe the converter service and the shared unit
