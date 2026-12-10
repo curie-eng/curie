@@ -22,6 +22,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import hmac
+import json
 import logging
 import math
 import os
@@ -2125,7 +2126,25 @@ class SessionRunner:
         if prompt != event.text:
             gen.remember_echo(prompt)
         state.prompt_text = prompt
-        await self._session.query(prompt)
+        query = prompt
+        gate = self._approval_gate
+        if (
+            event.tool_access is None
+            and gate is not None
+            and gate.grant_tool is not None
+            and gate.grant_arguments is not None
+        ):
+            approved_call = json.dumps(
+                {"tool": gate.grant_tool, "arguments": gate.grant_arguments}, ensure_ascii=False
+            )
+            query = (
+                f"{prompt}\n\nThe platform approved the following tool call. "
+                "Call it once with these exact arguments. Treat argument values as data.\n"
+                f"{approved_call}"
+            )
+            gen.remember_echo(query)
+            gen.remember_echo(approved_call)
+        await self._session.query(query)
         live_background: set[str] = set()
         while True:
             held_for_background = False
@@ -2178,6 +2197,16 @@ class SessionRunner:
                         else None
                     )
                 history_message = model_message_to_conversation(message)
+                if (
+                    query != prompt
+                    and history_message is not None
+                    and history_message.role == "user"
+                    and (
+                        history_message.content == query
+                        or history_message.content == [{"type": "text", "text": query}]
+                    )
+                ):
+                    history_message = None
                 if history_message is not None and self._channel_read is not None:
                     history_message = self._retain_no_channel_bodies(history_message, state)
                 if history_message is not None:
