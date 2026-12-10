@@ -444,7 +444,11 @@ def test_malformed_input_denies_with_successful_hook_exit(session: Session, raw:
 
 def test_own_exception_denies_instead_of_failing_open(session: Session) -> None:
     (session.cwd / ".curie").write_text("not a directory")
-    assert denied(session.event("PreToolUse", "Bash", {"command": "echo probe"}))
+    refusal = session.event("PreToolUse", "Bash", {"command": "echo probe"})
+    assert denied(refusal)
+    assert re.search(r"NotADirectoryError at hook line \d+", reason(refusal))
+    assert str(session.cwd) not in reason(refusal)
+    assert "not a directory" not in reason(refusal)
 
 
 def test_internal_deadline_denies_and_live_probe_still_works(
