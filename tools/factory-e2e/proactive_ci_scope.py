@@ -93,6 +93,31 @@ FOLLOWUP = "raised-level"
 # authorization and no session, and its stage is reported pending.
 DEFERRED = "deferred"
 FOLLOWUP_DEFERRED = "raised_level_deferred"
+# A live campaign may also leave one whole seed out of its slot plan. It gets
+# no authorization, no stage and no session, and its rows are reported pending.
+SEED_DEFERRED = "seed_deferred"
+
+
+def deferred_seed(plans: dict[str, Any]) -> str | None:
+    """The one seed a live campaign's slot plan leaves out, or None.
+
+    Only one seed may be deferred, every other seed must be live, and the
+    deferred seed carries no slot for itself, its resume or its follow-up."""
+
+    deferred = [seed for seed, plan in plans.items() if plan.get("model_mode") == DEFERRED]
+    if not deferred:
+        return None
+    plan = plans[deferred[0]]
+    if (
+        len(deferred) != 1
+        or any(p.get("model_mode") != "live" for s, p in plans.items() if s != deferred[0])
+        or any(
+            (spec or {}).get("slot") is not None
+            for spec in (plan, plan.get("resume"), plan.get("followup"))
+        )
+    ):
+        raise Unverified("scheduled_seed_deferral_invalid")
+    return deferred[0]
 
 
 def spec_followup_deferred(spec: dict[str, Any]) -> bool:
@@ -111,9 +136,13 @@ def spec_followup_deferred(spec: dict[str, Any]) -> bool:
 def followup_deferred(plans: dict[str, Any]) -> bool:
     """Whether the campaign's slot plan leaves the raised-level follow-up out."""
 
+    skipped = deferred_seed(plans)
+    if skipped == "slack-always":
+        # A deferred seed never reaches its follow-up.
+        return True
     if not spec_followup_deferred(plans.get("slack-always", {})):
         return False
-    if any(plan.get("model_mode") != "live" for plan in plans.values()):
+    if any(plan.get("model_mode") != "live" for seed, plan in plans.items() if seed != skipped):
         raise Unverified("scheduled_followup_deferral_invalid")
     return True
 
@@ -123,18 +152,20 @@ def campaign_order(plans: dict[str, Any]) -> tuple[str, ...]:
 
     A live campaign runs its seeds in the order of the slots its plan gives
     them, so the plan, not the seed list, decides which seeds the remaining
-    slots reach first. Any other campaign keeps the seed list's order."""
+    slots reach first. A seed the plan defers is left out. Any other campaign
+    keeps the seed list's order."""
 
     if set(plans) != set(LIVE_SEEDS):
         raise Unverified("scheduled_campaign_seed_set_invalid")
-    if any(plan.get("model_mode") != "live" for plan in plans.values()):
+    skipped = deferred_seed(plans)
+    if skipped is None and any(plan.get("model_mode") != "live" for plan in plans.values()):
         return tuple(LIVE_SEEDS)
-    slots = {seed: plans[seed].get("slot") for seed in LIVE_SEEDS}
+    slots = {seed: plans[seed].get("slot") for seed in LIVE_SEEDS if seed != skipped}
     if any(type(slot) is not int for slot in slots.values()) or len(set(slots.values())) != len(
         slots
     ):
         raise Unverified("scheduled_campaign_slot_plan_invalid")
-    return tuple(sorted(LIVE_SEEDS, key=slots.__getitem__))
+    return tuple(sorted(slots, key=slots.__getitem__))
 
 
 def _fixture_identity(fixture: FixtureTarget) -> dict[str, Any]:
@@ -260,9 +291,14 @@ def _live_scope(
     config: dict[str, Any], candidate: str, evidence: Path, case: str
 ) -> dict[str, Any]:
     fixture = FixtureTarget(**config["fixture"])
-    deferred = followup_deferred(config.get("campaign_seeds", {}))
+    plans = config.get("campaign_seeds", {})
+    skipped = deferred_seed(plans)
+    deferred = followup_deferred(plans)
+    seeds = SCOPE_SEEDS if case == "scope" else ("unknown",)
     observations = []
-    for seed in SCOPE_SEEDS if case == "scope" else ("unknown",):
+    for seed in seeds:
+        if seed == skipped:
+            continue
         result = read_seed(evidence, seed, candidate, config, fixture)
         if result is None:
             raise Unverified(f"scheduled_seed_evidence_missing_{seed}")
@@ -272,10 +308,18 @@ def _live_scope(
             if follow is None:
                 raise Unverified("scheduled_seed_evidence_missing_raised_level")
             observations.append(follow)
-    pending = deferred and case == "scope"
+    if skipped in seeds:
+        stages = [skipped, FOLLOWUP] if skipped == "slack-always" else [skipped]
+        pending = {"reason": SEED_DEFERRED, "pending_stages": stages}
+    elif deferred and case == "scope":
+        pending = {"reason": FOLLOWUP_DEFERRED, "pending_stages": [FOLLOWUP]}
+    else:
+        pending = {}
+    if not observations:
+        return {"status": "pending", **pending, "observations": []}
     return {
         "status": "pending" if pending else "pass",
-        **({"reason": FOLLOWUP_DEFERRED, "pending_stages": [FOLLOWUP]} if pending else {}),
+        **pending,
         "actor_role": (
             list(
                 dict.fromkeys(
