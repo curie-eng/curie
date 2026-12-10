@@ -1664,7 +1664,7 @@ def test_start_failed_result_section_uses_the_detail_as_the_sentence() -> None:
     detail = (
         "the sandbox did not start after 5 attempts. Last reason: not_started:classified_failure."
     )
-    body = result_section("start_failed", pr_url=None, detail=detail)
+    body = result_section("start_failed", pr_url=None, detail=detail, workspace_recovery_enabled=False, work_item_id=uuid.UUID("00000000-0000-0000-0000-000000000001"))
     assert body.startswith(f"{START_FAILED_SENTENCE}\n")
     assert "Cause: start_failed" in body
     assert "Provider message:" not in body

@@ -102,7 +102,7 @@ def _stream_event_ids() -> list[str]:
 
 
 def test_issue_cancelled_comment_is_a_plain_stop_notice() -> None:
-    body = result_section("issue_cancelled", pr_url=None)
+    body = result_section("issue_cancelled", pr_url=None, workspace_recovery_enabled=False, work_item_id=uuid.UUID("00000000-0000-0000-0000-000000000001"))
     assert "Stopped:" in body
     assert "Could not complete" not in body
 
