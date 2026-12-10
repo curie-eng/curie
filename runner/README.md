@@ -700,6 +700,12 @@ including when a bundle has no summary template or its template cannot render.
 Do not present MCP identifiers or argument field names as prose. Preserve the
 requested values and do not imply that the pending action has run.
 
+On permission approval resume, the runner gives the model the exact tool and
+arguments from the durable grant on the first unrestricted turn. This lets the
+model repeat the approved call after history compaction. The existing one-shot
+gate still checks the call. The portable user message keeps the original resume
+notice.
+
 Approval metadata references follow the same sentence boundary rules across API,
 worker, runner and the UI fallback for older API responses. A tool identifier
 followed by a sentence-ending period (including whitespace or closing punctuation)
