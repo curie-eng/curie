@@ -3811,6 +3811,33 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/connector-proofs/approval-status": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Read Approval Status
+         * @description The decision of one approval the authenticated proxy's own connector created (ADR 0301).
+         *
+         *     The lookup is scoped to the proxy's registration: the row must belong to its
+         *     agent and carry a ticket selection naming its connector and this nonce.
+         *     Anything else, including another connector's or another agent's approval,
+         *     is the same 404 ``approval_not_found``. A pending row past its deadline
+         *     reads as expired, as a resolve attempt would settle it. Only the status,
+         *     whether it is final and when it was settled leave the API.
+         */
+        post: operations["read_approval_status_v1_connector_proofs_approval_status_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/connector-proofs/exchange": {
         parameters: {
             query?: never;
@@ -7323,6 +7350,31 @@ export interface components {
             /** Exclude Requester */
             exclude_requester?: boolean | null;
             exempt_group?: components["schemas"]["ApprovalExemptGroupOut"] | null;
+        };
+        /**
+         * ApprovalStatusRequest
+         * @description The owning connector names one of its approvals by its ticket nonce (ADR 0301).
+         *
+         *     The nonce travels in the body so it stays out of URLs and access logs.
+         */
+        ApprovalStatusRequest: {
+            /** Nonce */
+            nonce: string;
+        };
+        /**
+         * ApprovalStatusResponse
+         * @description The approval's decision and nothing else: no approver, note or conversation.
+         */
+        ApprovalStatusResponse: {
+            /** Resolved At */
+            resolved_at: string | null;
+            /**
+             * Status
+             * @enum {string}
+             */
+            status: "pending" | "approved" | "rejected" | "expired";
+            /** Terminal */
+            terminal: boolean;
         };
         /**
          * ApprovalTargetOut
@@ -24230,6 +24282,39 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["ApprovalRedemptionResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    read_approval_status_v1_connector_proofs_approval_status_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ApprovalStatusRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApprovalStatusResponse"];
                 };
             };
             /** @description Validation Error */

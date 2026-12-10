@@ -1638,6 +1638,7 @@
           "/v1/factory/cards/{token}.svg",
           "/v1/connector-proofs/exchange",
           "/v1/connector-proofs/approval-redemption",
+          "/v1/connector-proofs/approval-status",
           "/v1/connector-proofs/peer-exchange",
           "/v1/internal/connector-proofs/approval-grants",
           "/forges/credentials/health",
@@ -1683,7 +1684,7 @@
           "5xx"
         ]
       },
-      "cardinality_bound": 11080
+      "cardinality_bound": 11120
     },
     "curie.http.server.request.duration": {
       "type": "histogram",
@@ -1949,6 +1950,7 @@
           "/v1/factory/cards/{token}.svg",
           "/v1/connector-proofs/exchange",
           "/v1/connector-proofs/approval-redemption",
+          "/v1/connector-proofs/approval-status",
           "/v1/connector-proofs/peer-exchange",
           "/v1/internal/connector-proofs/approval-grants",
           "/forges/credentials/health",
@@ -1994,7 +1996,7 @@
           "5xx"
         ]
       },
-      "cardinality_bound": 11080
+      "cardinality_bound": 11120
     },
     "curie.http.server.active": {
       "type": "up_down_counter",
@@ -2260,6 +2262,7 @@
           "/v1/factory/cards/{token}.svg",
           "/v1/connector-proofs/exchange",
           "/v1/connector-proofs/approval-redemption",
+          "/v1/connector-proofs/approval-status",
           "/v1/connector-proofs/peer-exchange",
           "/v1/internal/connector-proofs/approval-grants",
           "/forges/credentials/health",
@@ -2298,7 +2301,7 @@
           "OTHER"
         ]
       },
-      "cardinality_bound": 2216
+      "cardinality_bound": 2224
     },
     "curie.background.loop": {
       "type": "counter",

@@ -8,6 +8,7 @@ import json
 import re
 import ssl
 from dataclasses import dataclass
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
@@ -248,16 +249,27 @@ def sign_proxy_auth(config: ProofProxyConfig, *, now: int) -> str:
 
 _EXCHANGE_PATH = "/v1/connector-proofs/exchange"
 _REDEMPTION_PATH = "/v1/connector-proofs/approval-redemption"
+_STATUS_PATH = "/v1/connector-proofs/approval-status"
+
+
+def _beside_exchange(config: ProofProxyConfig, path: str) -> str:
+    parts = urlsplit(config.exchange_url)
+    if not parts.path.endswith(_EXCHANGE_PATH):
+        raise ProofExchangeError(503, "authority_unavailable")
+    joined = parts.path.removesuffix(_EXCHANGE_PATH) + path
+    return parts._replace(path=joined, query="", fragment="").geturl()
 
 
 def redemption_url(config: ProofProxyConfig) -> str:
     """The API approval redemption endpoint beside the configured exchange."""
 
-    parts = urlsplit(config.exchange_url)
-    if not parts.path.endswith(_EXCHANGE_PATH):
-        raise ProofExchangeError(503, "authority_unavailable")
-    path = parts.path.removesuffix(_EXCHANGE_PATH) + _REDEMPTION_PATH
-    return parts._replace(path=path, query="", fragment="").geturl()
+    return _beside_exchange(config, _REDEMPTION_PATH)
+
+
+def approval_status_url(config: ProofProxyConfig) -> str:
+    """The API approval status endpoint beside the configured exchange (ADR 0301)."""
+
+    return _beside_exchange(config, _STATUS_PATH)
 
 
 def _valid_compact_jws(value: object) -> str | None:
@@ -418,6 +430,105 @@ async def obtain_workload_proof(
                 except (ValueError, UnicodeDecodeError):
                     pass
                 raise ProofExchangeError(403, code)
+            raise ProofExchangeError(503, "authority_unavailable")
+    except ProofExchangeError:
+        raise
+    except (ClientError, TimeoutError, OSError, ssl.SSLError):
+        raise ProofExchangeError(503, "authority_unavailable") from None
+
+
+APPROVAL_STATUSES = frozenset({"pending", "approved", "rejected", "expired"})
+APPROVAL_NOT_FOUND = "approval_not_found"
+_RESOLVED_AT = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?(?:Z|\+00:00)$")
+
+
+def _status_body(raw: bytes) -> dict[str, object]:
+    """The API's closed status answer, re-checked so nothing else passes through."""
+
+    try:
+        body = json.loads(raw.decode("utf-8"), object_pairs_hook=_unique_object)
+    except (ValueError, UnicodeDecodeError):
+        raise ProofExchangeError(503, "authority_unavailable") from None
+    if not isinstance(body, dict) or set(body) != {"status", "terminal", "resolved_at"}:
+        raise ProofExchangeError(503, "authority_unavailable")
+    state, terminal, resolved_at = body["status"], body["terminal"], body["resolved_at"]
+    if not isinstance(state, str) or state not in APPROVAL_STATUSES:
+        raise ProofExchangeError(503, "authority_unavailable")
+    if type(terminal) is not bool or terminal != (state != "pending"):
+        raise ProofExchangeError(503, "authority_unavailable")
+    if resolved_at is not None and not (terminal and _utc_timestamp(resolved_at)):
+        raise ProofExchangeError(503, "authority_unavailable")
+    return {"status": state, "terminal": terminal, "resolved_at": resolved_at}
+
+
+def _utc_timestamp(value: object) -> bool:
+    """An ISO 8601 UTC instant that names a real calendar time."""
+
+    if not isinstance(value, str) or not _RESOLVED_AT.fullmatch(value):
+        return False
+    try:
+        datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return False
+    return True
+
+
+async def _read_to_eof(stream: Any, limit: int) -> bytes:
+    """The whole body, or ``limit + 1`` bytes once it runs past ``limit``."""
+
+    raw = bytearray()
+    while len(raw) <= limit:
+        chunk = await stream.read(limit + 1 - len(raw))
+        if not chunk:
+            break
+        raw += chunk
+    return bytes(raw)
+
+
+async def read_approval_status(
+    session: ClientSession,
+    config: ProofProxyConfig,
+    *,
+    nonce: str,
+    now: int,
+) -> dict[str, object] | None:
+    """Ask the API for the decision of the approval this connector's ticket ``nonce`` created.
+
+    Returns the closed ``{status, terminal, resolved_at}`` answer, or None when
+    the API knows no such approval for this connector. Any other outcome is a
+    bounded ``ProofExchangeError``; the signed proxy authorization never leaves
+    this call.
+    """
+
+    proxy_auth = sign_proxy_auth(config, now=now)
+    try:
+        async with session.post(
+            approval_status_url(config),
+            headers={
+                PROXY_AUTH_HEADER: proxy_auth,
+                "Content-Type": "application/json",
+                "Accept": "application/json",
+            },
+            json={"nonce": nonce},
+            allow_redirects=False,
+            timeout=ClientTimeout(total=_EXCHANGE_TIMEOUT_S, sock_connect=3.0),
+        ) as response:
+            raw = await _read_to_eof(response.content, _MAX_EXCHANGE_RESPONSE_BYTES)
+            if len(raw) > _MAX_EXCHANGE_RESPONSE_BYTES:
+                raise ProofExchangeError(503, "authority_unavailable")
+            if response.status == 200:
+                return _status_body(raw)
+            if response.status == 404:
+                try:
+                    detail = json.loads(raw.decode("utf-8")).get("detail")
+                except (ValueError, UnicodeDecodeError, AttributeError):
+                    detail = None
+                if detail == APPROVAL_NOT_FOUND:
+                    return None
+                # An API that predates the endpoint answers its own 404.
+                raise ProofExchangeError(503, "authority_unavailable")
+            if response.status in (401, 403):
+                raise ProofExchangeError(403, "binding_mismatch")
             raise ProofExchangeError(503, "authority_unavailable")
     except ProofExchangeError:
         raise

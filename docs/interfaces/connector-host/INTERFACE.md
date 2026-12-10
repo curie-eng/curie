@@ -1029,3 +1029,23 @@ then check the requester and, for `execute_approved`, the ticket's signature,
 scope, requester and argument digest, before current downstream authority and
 the effect. The proxy exists only on Kubernetes, so the header is only ever set
 there.
+
+### Reading an approval's decision (Draft ADR 0301)
+
+Proposed in [Draft ADR 0301](../../adr/0301-hosted-connectors-read-their-own-approvals-decision.md);
+not part of the contract until that record is Accepted. A connector that issued an
+approver ticket can ask whether that approval is still pending. The implementation
+POSTs `{"nonce": "<the ticket's nonce>"}` to `http://127.0.0.1:<caller proxy port>/_curie/approval-status`
+(8480, or 8481 when the server itself listens on 8480). The proxy answers only
+loopback peers, signs the API call with its own identity and returns exactly
+`{"status", "terminal", "resolved_at"}`, where `status` is `pending`, `approved`,
+`rejected` or `expired`. An approval the connector did not create through its own
+ticket on its own agent is 404 `approval_not_found`. A malformed body is 422; a
+proxy without a proof identity, or an unreachable API, is 503.
+
+Escalate a request to another approver only after a read answers `pending`, and
+close the ledger entry on `rejected` or `expired`. `approved` is never permission
+to act: execution still needs the grant and the `X-Curie-Grant-Verified`
+attestation above. The proxy side is
+`apps/worker/src/curie_connector_proxy/server.py::_approval_status`; the API side
+is `apps/api/src/curie_api/routers/connector_proofs.py::read_approval_status`.

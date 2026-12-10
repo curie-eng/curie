@@ -23,6 +23,13 @@ listener, the spooled body digest), requires its subject to be an admitted
 peer connector and its originating agent to be an admitted agent, refuses any
 gated tool with ``peer_gated_tool`` before redemption or forwarding, and
 forwards the same token. Grant and approval headers never pass.
+
+ADR 0301: the connector implementation, and only it, asks the proxy over
+loopback for the decision of an approval its own ticket created, by POSTing
+``{"nonce": ...}`` to ``/_curie/approval-status``. The proxy signs the API call
+with its own identity, which the implementation never holds, and returns the
+API's closed answer. Every spelling of that path is answered here and never
+forwarded to the implementation, unless the bundle declared a route on it.
 """
 
 from __future__ import annotations
@@ -81,6 +88,10 @@ PEER_CALLERS_ENV = "CURIE_CALLER_PROXY_PEER_CALLERS"
 PEER_ADMITS_ENV = "CURIE_CALLER_PROXY_PEER_ADMITS"
 # The only address a peer reaches on the main listener (ADR 0297 peer MCP URL).
 PEER_MCP_PATH = "/mcp"
+# ADR 0301: the loopback-only path the implementation reads an approval's decision on.
+APPROVAL_STATUS_PATH = "/_curie/approval-status"
+_APPROVAL_STATUS_MAX_BODY_BYTES = 1024
+_APPROVAL_NONCE = re.compile(r"^[A-Za-z0-9_-]{1,128}$")
 _PROOF_ENV_NAMES = (
     PROOF_ISSUER_ENV,
     PROOF_AUDIENCE_ENV,
@@ -1191,6 +1202,75 @@ async def _handle(request: web.Request, handler: Handler) -> web.StreamResponse:
             spool.close()
 
 
+def _is_loopback_peer(request: web.Request) -> bool:
+    """Whether the TCP peer is this pod's own loopback (ADR 0301).
+
+    ``request.remote`` is the socket's peer address here: no middleware
+    rewrites it from forwarding headers.
+    """
+
+    try:
+        address = ipaddress.ip_address(request.remote or "")
+    except ValueError:
+        return False
+    mapped = getattr(address, "ipv4_mapped", None)
+    return (mapped or address).is_loopback
+
+
+def _status_answer(status: int, body: dict[str, object]) -> web.Response:
+    return web.json_response(body, status=status, headers={"Cache-Control": "no-store"})
+
+
+async def _approval_status(request: web.Request) -> web.StreamResponse:
+    """Answer the implementation's loopback approval status read (ADR 0301)."""
+
+    config = request.app[_CONFIG]
+    if not _is_loopback_peer(request) or config.upload_only:
+        logger.info("caller=- outcome=approval_status_refused code=not_loopback")
+        return _status_answer(404, {"detail": "not_found"})
+    if request.method != "POST":
+        return _status_answer(405, {"detail": "method_not_allowed"})
+    if config.proof is None:
+        return _status_answer(503, {"detail": "authority_unavailable"})
+    if _declared_too_large(request, _APPROVAL_STATUS_MAX_BODY_BYTES):
+        return _status_answer(422, {"detail": "malformed"})
+    raw = bytearray()
+    while len(raw) <= _APPROVAL_STATUS_MAX_BODY_BYTES:
+        chunk = await request.content.read(_APPROVAL_STATUS_MAX_BODY_BYTES + 1 - len(raw))
+        if not chunk:
+            break
+        raw += chunk
+    nonce: object = None
+    if len(raw) <= _APPROVAL_STATUS_MAX_BODY_BYTES:
+        try:
+            parsed = json.loads(
+                raw.decode("utf-8"),
+                object_pairs_hook=_unique_object,
+                parse_constant=_reject_json_constant,
+            )
+        except (ValueError, UnicodeDecodeError):
+            parsed = None
+        if isinstance(parsed, dict) and set(parsed) == {"nonce"}:
+            nonce = parsed["nonce"]
+    if not isinstance(nonce, str) or not _APPROVAL_NONCE.fullmatch(nonce):
+        return _status_answer(422, {"detail": "malformed"})
+    try:
+        answer = await proof.read_approval_status(
+            request.app[_PROOF_CLIENT],
+            config.proof,
+            nonce=nonce,
+            now=int(request.app[_CLOCK]()),
+        )
+    except proof.ProofExchangeError as exc:
+        logger.info("caller=- outcome=approval_status_refused code=%s", exc.code)
+        return _status_answer(exc.status, {"detail": exc.code})
+    if answer is None:
+        logger.info("caller=- outcome=approval_status code=approval_not_found")
+        return _status_answer(404, {"detail": proof.APPROVAL_NOT_FOUND})
+    logger.info("caller=- outcome=approval_status status=%s", answer["status"])
+    return _status_answer(200, answer)
+
+
 async def _decide_and_forward(
     request: web.Request, spools: list[_UploadSpool]
 ) -> web.StreamResponse:
@@ -1201,6 +1281,12 @@ async def _decide_and_forward(
     # asked about answering as though it had been. A middleware runs around
     # routing's result either way, so every request, matched or not, is
     # decided and never silently let through to the router's default.
+    if _spelling(request.rel_url.raw_path) == _spelling(APPROVAL_STATUS_PATH) and not any(
+        _spelling(declared.path) == _spelling(APPROVAL_STATUS_PATH)
+        for declared in request.app[_CONFIG].routes
+    ):
+        # A route a bundle already declared on this path keeps it (ADR 0301).
+        return await _approval_status(request)
     route = _route(request)
     # ADR 0240 decision 3: a declared route admits only a ``ccr``, and every
     # other path only a ``cct``, so neither token reaches the other's paths.
