@@ -49,3 +49,34 @@ def test_feedback_objective_answers_from_decisions_before_a_revision() -> None:
     assert provenance["pull_request_body"] == "## Decisions\n1. Use the existing parser."
     assert provenance["kind"] == "comment"
     assert "review feedback on this work item's pull request" in prose
+
+
+def test_feedback_objective_escapes_unicode_line_separators_in_the_json() -> None:
+    """U+2028 and U+2029 are escaped, every other non-ASCII character stays (#5657)."""
+
+    body = "why\u2028 this\u2029 approach? café"
+    feedback = ReviewFeedback(
+        id="note-2",
+        author=Actor(id="7", login="octocat"),
+        body=body,
+        pull_request=PullRequestRef(
+            RepositoryRef(kind="gitlab", host="gitlab.example", project_id="9", path="acme/bot"),
+            "5",
+        ),
+        head_sha="abc123",
+        kind=FeedbackKind.COMMENT,
+    )
+    objective = _objective(
+        feedback,
+        "https://gitlab.example/acme/bot/-/merge_requests/5",
+        SimpleNamespace(kind="gitlab"),
+        {},
+    )
+    _prose, _separator, last_line = objective.rpartition("\n")
+
+    assert "\\u2028" in last_line
+    assert "\\u2029" in last_line
+    assert "\u2028" not in last_line
+    assert "\u2029" not in last_line
+    assert "café" in last_line
+    assert json.loads(last_line)["body"] == body
