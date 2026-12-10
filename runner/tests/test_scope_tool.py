@@ -457,9 +457,7 @@ async def _governed_mcp_call(
     api: _ScopeApi,
     args: dict[str, Any],
 ) -> tuple[dict[str, Any], dict[str, Any]]:
-    """Boot a governed session, fetch the advertised ``propose_repair_scope``
-    inputSchema from ``tools/list``, and call ``tools/call`` as the live SDK
-    MCP bridge does."""
+    """List and call ``propose_repair_scope`` through the SDK's MCP handlers."""
 
     workspace = tmp_path / "workspace"
     (workspace / ".git").mkdir(parents=True, exist_ok=True)
@@ -473,16 +471,52 @@ async def _governed_mcp_call(
         list_entry = instance.get_request_handler("tools/list")
         assert list_entry is not None
         listed = await list_entry.handler(None, mcp_types.PaginatedRequestParams())
-        tool_schemas = {
-            tool["name"]: tool["inputSchema"] for tool in listed.model_dump(by_alias=True)["tools"]
-        }
+        scope_tool = next(
+            tool
+            for tool in listed.model_dump(by_alias=True)["tools"]
+            if tool["name"] == "propose_repair_scope"
+        )
         call_entry = instance.get_request_handler("tools/call")
         assert call_entry is not None
         called = await call_entry.handler(
             None,
             mcp_types.CallToolRequestParams(name="propose_repair_scope", arguments=args),
         )
-        return tool_schemas["propose_repair_scope"], called.model_dump(by_alias=True)
+        return scope_tool, called.model_dump(by_alias=True)
+
+
+@pytest.mark.parametrize("field", ["tool", "required_level"])
+def test_mcp_scope_descriptions_explain_required_level(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, field: str
+) -> None:
+    tool, _ = anyio.run(
+        _governed_mcp_call, monkeypatch, tmp_path, _ScopeApi([(200, GOVERNED)]), _valid()
+    )
+    description = (
+        tool["description"]
+        if field == "tool"
+        else tool["inputSchema"]["properties"]["required_level"]["description"]
+    )
+    assert description is not None
+    definitions = {
+        "0 Off": ("no automatic repair",),
+        "1 Supervised": ("investigate and plan", "person", "engineering change"),
+        "2 Guided": ("`implementation`", "implementation details", "ordinary local test fixes"),
+        "3 Trusted": ("`service_structure`", "structure within one service"),
+        "4 Autonomous": ("`shared_contract`", "known shared service contracts"),
+    }
+    missing = [
+        level
+        for level, terms in definitions.items()
+        if not any(
+            line.startswith(level) and all(term in line for term in terms)
+            for line in description.splitlines()
+        )
+    ]
+    assert missing == []
+    assert "Architecture always requires a person" in description
+    assert "Use `unknown` only when you cannot determine the kind of change" in description
+    assert "`unknown` always stops for a person" in description
 
 
 def test_string_required_level_is_normalized_to_integer_through_sdk_mcp(
@@ -494,8 +528,8 @@ def test_string_required_level_is_normalized_to_integer_through_sdk_mcp(
     for raw_level, expected_level in [("1", 1), (" 1 ", 1), ("\t0\n", 0), ("4", 4)]:
         args = _valid(required_level=raw_level)
         api = _ScopeApi([(200, GOVERNED)], answer=(200, PROCEED))
-        advertised_schema, called = anyio.run(_governed_mcp_call, monkeypatch, tmp_path, api, args)
-        jsonschema.validate(instance=args, schema=advertised_schema)
+        tool, called = anyio.run(_governed_mcp_call, monkeypatch, tmp_path, api, args)
+        jsonschema.validate(instance=args, schema=tool["inputSchema"])
         assert called.get("isError") is False
         assert "publish this change" in _text(called)
         assert len(api.scope_calls) == 1
@@ -537,8 +571,8 @@ def test_invalid_required_level_is_rejected_with_plain_message(
     assert "not one of ['unknown']" not in exc_info.value.message
 
     api = _ScopeApi([(200, GOVERNED)], answer=(200, PROCEED))
-    advertised_schema, called = anyio.run(_governed_mcp_call, monkeypatch, tmp_path, api, args)
-    assert advertised_schema == SCOPE_SCHEMA
+    tool, called = anyio.run(_governed_mcp_call, monkeypatch, tmp_path, api, args)
+    assert tool["inputSchema"] == SCOPE_SCHEMA
     assert called.get("isError") is True
     text = _text(called)
     assert _LEVEL_MESSAGE in text
@@ -557,8 +591,8 @@ def test_unknown_and_integer_levels_behave_as_before(
 ) -> None:
     args = _valid(required_level=level)
     api = _ScopeApi([(200, GOVERNED)], answer=(200, PROCEED))
-    advertised_schema, called = anyio.run(_governed_mcp_call, monkeypatch, tmp_path, api, args)
-    jsonschema.validate(instance=args, schema=advertised_schema)
+    tool, called = anyio.run(_governed_mcp_call, monkeypatch, tmp_path, api, args)
+    jsonschema.validate(instance=args, schema=tool["inputSchema"])
     assert called.get("isError") is False
     assert "publish this change" in _text(called)
     assert len(api.scope_calls) == 1
@@ -576,8 +610,8 @@ def test_integral_float_required_level_is_normalized_to_integer_through_sdk_mcp(
     for raw_level, expected_level in [(1.0, 1), (4.0, 4), (-0.0, 0)]:
         args = _valid(required_level=raw_level)
         api = _ScopeApi([(200, GOVERNED)], answer=(200, PROCEED))
-        advertised_schema, called = anyio.run(_governed_mcp_call, monkeypatch, tmp_path, api, args)
-        jsonschema.Draft202012Validator(advertised_schema).validate(args)
+        tool, called = anyio.run(_governed_mcp_call, monkeypatch, tmp_path, api, args)
+        jsonschema.Draft202012Validator(tool["inputSchema"]).validate(args)
         assert called.get("isError") is False
         assert len(api.scope_calls) == 1
         sent_body, _ = api.scope_calls[0]
