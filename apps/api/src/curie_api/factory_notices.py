@@ -1702,13 +1702,17 @@ async def _recorded_checks_line(
 
     A normal success records its CI settlement (`ci_settlement`); the bounded
     recovery observation covers a run whose checks were still watched after it
-    ended. Neither existing means exactly that: not recorded.
+    ended. Neither existing means exactly that: not recorded. Only the
+    request's own work item's settlement counts: an event recorded under
+    another work item — a successor on the same lineage citing this request —
+    is that item's proof, never this comment's.
     """
 
     observed = await session.scalar(
         select(FactoryMaintenanceEvent)
         .where(
             FactoryMaintenanceEvent.source_request_id == request.id,
+            FactoryMaintenanceEvent.work_item_id == request.work_item_id,
             FactoryMaintenanceEvent.reason == "ci_settlement",
         )
         .order_by(FactoryMaintenanceEvent.id.desc())

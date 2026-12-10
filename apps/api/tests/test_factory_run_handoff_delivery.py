@@ -393,6 +393,40 @@ def test_a_recorded_ci_settlement_shows_in_the_lead_without_a_recovery_observati
     assert "not recorded by the platform" not in body.split("### Recorded result")[0]
 
 
+def test_a_settlement_recorded_under_another_work_item_never_shows_in_the_lead(
+    admitted: Any,  # noqa: F811
+) -> None:
+    client, github, sink = admitted
+    number = 55847
+    other = 55848
+    request_id = _admit(client, github, sink, number)
+    _admit(client, github, sink, other)
+    _start_running(client, request_id)
+    work_item_id = _request(number)["work_item_id"]
+    other_item = _request(other)["work_item_id"]
+    _attach_publication(work_item_id, status="succeeded", pr=77)
+    lineage = _rows(
+        "SELECT publication_lineage_id FROM curie.work_items WHERE id = :id",
+        {"id": work_item_id},
+    )[0]["publication_lineage_id"]
+    # A settlement recorded under another work item, citing this request as its
+    # source: every other column is this item's, so only the work-item scope
+    # can keep that item's CI proof out of this request's lead.
+    _execute(
+        "INSERT INTO curie.factory_maintenance_events "
+        "(work_item_id, lineage_id, source_request_id, head_sha, reason, outcome, notify_slack) "
+        "VALUES (:work_item, :lineage, :request, :sha, 'ci_settlement', 'green', false)",
+        {"work_item": other_item, "lineage": lineage, "request": request_id, "sha": HEAD_A},
+    )
+    sink.requests.clear()
+    _reconcile()
+
+    (comment,) = _marked(sink, request_id)
+    body = comment["body"]
+    assert "- **Checks:** not recorded by the platform" in body
+    assert "platform recorded CI settlement" not in body
+
+
 def test_an_issue_targeted_revision_names_the_existing_pr_and_never_a_new_one(
     admitted: Any,  # noqa: F811
 ) -> None:
