@@ -32,8 +32,16 @@ from curie_channel_gateway.ports.intake import ApprovalResolution, TurnSubmissio
 from .agentmail import AgentMailClient, AgentMailProvider, HttpResult, request
 from .config import MailAdapterConfig
 from .credential_rotation import CredentialRotation, claims, expiry
-from .provider import Failure, MailProvider, Message, MessageSummary
+from .provider import AttachmentProvider, Failure, MailProvider, Message, MessageSummary
 from .state import MailState
+from .turn import (
+    MAX_FILE_BYTES,
+    MAX_TEXT_BYTES,
+    attachment_refs,
+    fit_turn,
+    message_text,
+    turn_bytes,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -190,6 +198,12 @@ class MailAdapter:
             )
         self.provider: MailProvider = (
             provider if provider is not None else AgentMailProvider(config, client)
+        )
+        self.attachment_provider = (
+            self.provider
+            if self.provider.interface_version == (1, 1)
+            and isinstance(self.provider, AttachmentProvider)
+            else None
         )
         self.state = MailState(
             config.state_path,
@@ -608,9 +622,6 @@ class MailAdapter:
     def _fetch_and_admit(self, message_id: str, conversation_id: str) -> bool:
         """The intake path: fetch, gate, answer an approval or build and post a turn.
 
-        The turn's text is the subject, a blank line, then the first of the new
-        text, the full text, the new HTML and the full HTML that is present.
-
         Returns:
             True when the message is settled or delivered, False when it stays
             pending for a later pass.
@@ -640,16 +651,15 @@ class MailAdapter:
             handled = self._handle_approval_reply(message_id, conversation_id, sender, message)
             if handled is not None:
                 return handled
-        body = message.new_text or message.text or message.new_html or message.html or ""
-        text = f"{message.subject}\n\n{body}"
-        if len(text.encode("utf-8")) > self.config.max_body_bytes:
+        text = message_text(message)
+        if len(text.encode()) > self.config.max_body_bytes:
             self.state.settle_without_turn(message_id, "oversize")
             logger.warning(
                 "body correlation=%s exceeds CURIE_MAIL_MAX_BODY_BYTES",
                 _correlation(message_id),
             )
             return True
-        turn = {
+        turn: dict[str, Any] = {
             "kind": CHANNEL_KIND,
             "address": self.inbox_address,
             "delivery_id": message_id,
@@ -658,9 +668,39 @@ class MailAdapter:
             "text": text,
             "reply_ref": message_id,
         }
-        self.state.store_turn(message_id, turn)
+        origins: dict[str, str] = {}
+        notice = ""
+        if self.attachment_provider is not None:
+            refs, origins, notice = attachment_refs(self.attachment_provider, message_id)
+            if refs:
+                turn["attachments"] = refs
+        fitted = fit_turn(turn, signed=self.receiver_keys is not None, file_notice=notice)
+        if fitted is None:
+            self.state.settle_without_turn(message_id, "oversize")
+            logger.warning(
+                "ingress correlation=%s: fixed turn envelope exceeds byte budget",
+                _correlation(message_id),
+            )
+            return True
+        self.state.store_turn(
+            message_id, fitted, attachment_ids=origins, binding=self._binding_id()
+        )
         logger.info("inbound admitted correlation=%s", _correlation(message_id))
-        return self._deliver_turn(message_id, turn)
+        return self._deliver_turn(message_id, fitted)
+
+    def _binding_id(self) -> str:
+        return str(_token_claims(self.credentials.channel_token).get("channel_id") or "")
+
+    def fetch_attachment(self, handle: str) -> bytes | Failure | None:
+        if self.attachment_provider is None:
+            return None
+        source = self.state.attachment_source(handle, self.inbox_address, self._binding_id())
+        if source is None:
+            return None
+        result = self.attachment_provider.fetch_attachment(*source, max_bytes=MAX_FILE_BYTES)
+        if isinstance(result, bytes) and len(result) > MAX_FILE_BYTES:
+            return Failure("too_large")
+        return result
 
     def _deliver_turn(self, message_id: str, turn: dict[str, Any]) -> bool:
         """Post a stored turn; settle it on a caller-list refusal, defer it otherwise."""
@@ -707,9 +747,20 @@ class MailAdapter:
         """
         url = f"{self.config.api_base_url.rstrip('/')}/channels/turns"
         headers: dict[str, str] = {}
-        body: dict[str, Any] | bytes = turn
+        body = turn_bytes(turn, signed=self.receiver_keys is not None)
+        if len(body) > MAX_TEXT_BYTES:
+            # Pending turns written before the wire budget still need to fit on replay.
+            fitted = fit_turn(turn, signed=self.receiver_keys is not None)
+            if fitted is None:
+                logger.warning(
+                    "ingress correlation=%s: fixed turn envelope exceeds byte budget",
+                    _correlation(str(turn["delivery_id"])),
+                )
+                return "refused"
+            if fitted is not turn:
+                body = turn_bytes(fitted, signed=self.receiver_keys is not None)
         if self.receiver_keys is not None:
-            signed = self._signed_turn(turn, self.receiver_keys)
+            signed = self._signed_turn(turn, body, self.receiver_keys)
             if signed is None:
                 logger.warning(
                     "ingress refused correlation=%s: the turn cannot be signed for the "
@@ -717,7 +768,7 @@ class MailAdapter:
                     _correlation(str(turn["delivery_id"])),
                 )
                 return "refused"
-            body, headers[RECEIVER_PROOF_HEADER] = signed
+            headers[RECEIVER_PROOF_HEADER] = signed
         for attempt in range(1, self.config.ingress_attempts + 1):
             # Mint revokes the old token at the API commit. Finish each wire
             # attempt before swapping; retry delays must leave renewal runnable.
@@ -790,9 +841,9 @@ class MailAdapter:
         return "retry"
 
     def _signed_turn(
-        self, turn: dict[str, Any], keys: identity_context.IdentityKeyring
-    ) -> tuple[bytes, str] | None:
-        """The exact bytes to post and their email receiver proof, or None.
+        self, turn: dict[str, Any], payload: bytes, keys: identity_context.IdentityKeyring
+    ) -> str | None:
+        """Sign the exact bytes to post and return their email receiver proof, or None.
 
         Compact JSON with sorted keys, so a stored turn re-posted after a
         restart has the same bytes and the same proof, and the platform sees a
@@ -800,7 +851,6 @@ class MailAdapter:
         signer's, over those bytes; this adapter has no canonical form of its
         own. @spec HTTP-INVOCATION-EXECUTION-30.
         """
-        payload = json.dumps(turn, sort_keys=True, separators=(",", ":")).encode()
         binding = _token_claims(self.credentials.channel_token).get("channel_id")
         if not isinstance(binding, str):
             return None
@@ -814,7 +864,7 @@ class MailAdapter:
                 delivery_id=str(turn["delivery_id"]),
                 body_sha256=hashlib.sha256(payload).hexdigest(),
             )
-            return payload, identity_context.sign_email_receiver_proof(proof, keys)
+            return identity_context.sign_email_receiver_proof(proof, keys)
         except (ValueError, TypeError, KeyError):
             return None
 
