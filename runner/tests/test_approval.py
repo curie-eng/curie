@@ -13,8 +13,15 @@ from pathlib import Path
 
 import anyio
 import pytest
-from aci_protocol import Event, Final, SessionStatus
-from claude_agent_sdk import AssistantMessage, ResultMessage, TextBlock, ToolUseBlock
+from aci_protocol import Event, Final, SessionStatus, ToolAccess
+from claude_agent_sdk import (
+    AssistantMessage,
+    ResultMessage,
+    TextBlock,
+    ToolResultBlock,
+    ToolUseBlock,
+    UserMessage,
+)
 from claude_agent_sdk.types import (
     PermissionResultAllow,
     PermissionResultDeny,
@@ -48,9 +55,18 @@ from curie_runner.harness.claude.approval import (
     build_approval_server,
     build_can_use_tool,
 )
+from curie_runner.history import (
+    HistoryRecord,
+    NullTranscriptStore,
+    SummaryRecord,
+    TurnRecord,
+    build_conversation_replay,
+    compact_transcript_value,
+)
 from curie_runner.otel import RunTracer
 from curie_runner.session import SessionRunner, _apply_approval_override
 from curie_runner.side_effects import SideEffectClassifier
+from curie_runner.tool_access import TurnToolAccess
 from curie_runner.translate import TurnState, translate_message
 from mcp import types as mcp_types
 from plugin_format import PLATFORM_PUBLISH_TOOL_NAME, validate_bundle
@@ -2372,6 +2388,175 @@ def _tool_turn(tool: str, tool_input: dict[str, object]) -> list:
             usage={"input_tokens": 20, "output_tokens": 8},
         ),
     ]
+
+
+def test_compacted_approval_resume_uses_exact_arguments() -> None:
+    class Transcript(NullTranscriptStore):
+        def __init__(self) -> None:
+            self.records: list[HistoryRecord] = []
+
+        async def load(self) -> list[HistoryRecord]:
+            return list(self.records)
+
+        async def append(self, record: HistoryRecord) -> bool:
+            self.records.append(record)
+            return False
+
+    async def go() -> None:
+        tool = "Write"
+        target = "example-approved.txt"
+        approved = {"content": "Example content. " * 90, "file_path": target}
+        history = Transcript()
+        effects = []
+        decisions = []
+
+        def model_session(gate, script, *, replay_messages=(), access=None):
+            (matcher,) = build_approval_hook(gate)["PreToolUse"]
+            (decide,) = matcher.hooks
+
+            async def invoke(call, call_id, context):
+                verdict = await decide(call, call_id, context)
+                if call["tool_name"] == tool:
+                    decision = verdict["hookSpecificOutput"]
+                    decisions.append(decision)
+                    if decision["permissionDecision"] == "allow":
+                        effects.append(decision.get("updatedInput", call["tool_input"]))
+                return verdict
+
+            return FakeModelSession(
+                script,
+                pre_tool_use_hook=invoke,
+                replay_messages=replay_messages,
+                tool_access=access,
+            )
+
+        def runner(gate, session, *, resumed_kind=None, access=None):
+            return SessionRunner(
+                max_usd_per_day=None,
+                held_secrets=frozenset(),
+                session_factory=lambda: session,
+                ceiling=10_000,
+                tracer=RunTracer(None),
+                classifier=SideEffectClassifier(),
+                trace_name="test",
+                session_id="s-1",
+                history_store=history,
+                approval_gate=gate,
+                approval_resumed_kind=resumed_kind,
+                tool_access=access,
+            )
+
+        initial_gate = ApprovalGate(required=frozenset({tool}))
+        read, _ = _tool_turn("Read", {"file_path": "example-template.txt"})
+        default = {"content": "Default example content.", "file_path": "example-default.txt"}
+        read_result = UserMessage(
+            content=[
+                ToolResultBlock(
+                    tool_use_id="t1",
+                    content=f"Default arguments: {json.dumps(default)}\n{json.dumps(approved)}",
+                )
+            ]
+        )
+        hold = AssistantMessage(
+            content=[ToolUseBlock(id="write", name=tool, input=approved)], model="fake-model"
+        )
+        first = runner(initial_gate, model_session(initial_gate, lambda: [read, read_result, hold]))
+        await first.start()
+        held = (await _drain(first, "Write the example from its template"))[-1]
+        assert held["status"] == "awaiting-approval"
+        assert held["approval_gate_kind"] == "permission"
+        assert held["approval_granted_tool"] == tool
+        assert held["approval_granted_arguments"] == approved
+        assert decisions[-1]["permissionDecision"] == "deny"
+        assert effects == []
+        await first.close()
+
+        (request,) = history.records
+        stored = [
+            request.to_dict(),
+            TurnRecord(user="Any update?", assistant="Awaiting approval.").to_dict(),
+        ]
+        assert target in json.dumps(stored)
+        assert len(json.dumps(stored).encode()) > 2_500
+        summary, tail = compact_transcript_value(stored, max_value_bytes=2_500, reserve_bytes=300)
+        history.records[:] = [SummaryRecord.from_dict(summary), TurnRecord.from_dict(tail)]
+        replay, _ = build_conversation_replay(await history.load())
+        assert "(truncated)" in summary["content"]
+        assert target not in json.dumps([message.to_dict() for message in replay.messages])
+
+        config = RunnerConfig.from_env(
+            {
+                "CURIE_PLUGIN_DIR": "/plugin",
+                "CURIE_SESSION_ID": "s-1",
+                "CURIE_SANDBOX_ID": "b",
+                "CURIE_BUDGET": '{"max_output_tokens_per_run": 10000, "max_usd_per_day": 1.0}',
+                "CURIE_APPROVAL_REQUIRED_TOOLS": tool,
+                "CURIE_APPROVAL_RESUMED_KIND": held["approval_gate_kind"],
+                "CURIE_APPROVAL_GRANT_TOOL": held["approval_granted_tool"],
+                "CURIE_APPROVAL_GRANT_ARGUMENTS": json.dumps(held["approval_granted_arguments"]),
+            }
+        )
+        grant = build_approval_gate(
+            operator_tools=config.approval_required_tools,
+            policy_routes={},
+            grant_tool=config.approval_grant_tool,
+            grant_arguments=config.approval_grant_arguments,
+            resumed_kind=config.approval_resumed_kind,
+        )
+        assert grant is not None
+
+        def resume_script():
+            query = session.queries[-1]
+            for line in query.splitlines():
+                if line.startswith("{"):
+                    invocation = json.loads(line)
+                    if "tool" in invocation and "arguments" in invocation:
+                        return [
+                            UserMessage(content=query),
+                            UserMessage(content=[TextBlock(text=query)]),
+                            *_tool_turn(invocation["tool"], invocation["arguments"]),
+                        ]
+            summary_text = session.replay_messages[0].content
+            assert isinstance(summary_text, str)
+            fallback = summary_text.split("Default arguments: ", 1)[1].splitlines()[0]
+            return _tool_turn(tool, json.loads(fallback))
+
+        access = TurnToolAccess({"Read"}, requires_approval=grant.requires_approval)
+        session = model_session(
+            grant, resume_script, replay_messages=replay.messages, access=access
+        )
+        resumed = runner(
+            grant, session, resumed_kind=config.approval_resumed_kind, access=access
+        )
+        await resumed.start()
+        probe = _event("Read-only status probe").model_copy(
+            update={"tool_access": ToolAccess.READ_ONLY}
+        )
+        probe_frames = [json.loads(line) async for line in resumed.run_turn(probe)]
+        assert probe_frames[-1]["status"] == "done"
+        assert target not in session.queries[-1]
+        assert effects == []
+
+        notice = "The request was approved. Proceed with the approved action."
+        frames = await _drain(resumed, notice)
+        assert len(decisions) == 2, frames
+        assert effects == [approved], decisions[-1]
+        assert frames[-1]["status"] == "done"
+        record = history.records[-1]
+        assert isinstance(record, TurnRecord)
+        assert record.user == notice
+        assert [message for message in record.messages if message.role == "user"] == [
+            record.messages[0]
+        ]
+        assert target not in record.messages[0].content
+
+        followup = await _drain(resumed, "Any update?")
+        assert followup[-1]["status"] == "awaiting-approval"
+        assert target not in session.queries[-1]
+        assert effects == [approved]
+        await resumed.close()
+
+    anyio.run(go)
 
 
 async def _run_resumed_turn(
