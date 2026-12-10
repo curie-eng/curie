@@ -45,7 +45,7 @@ import redis.asyncio as redis
 from curie_api import github_app
 from curie_api.config import get_settings
 from curie_api.forges.github.identity import issue_lock_keys_for
-from curie_api.github_factory_review import admit_parsed_feedback
+from curie_api.github_factory_review import _objective, admit_parsed_feedback
 from curie_api.github_review_events import parse_feedback
 from curie_api.main import create_app
 from curie_api.workitem_reconciler import WorkItemReconciler
@@ -589,6 +589,32 @@ def test_review_objective_carries_latest_succeeded_pull_request_body(
             assert provenance["pull_request_body_truncated"] is True
         else:
             assert "pull_request_body_truncated" not in provenance
+
+
+def test_review_objective_escapes_unicode_line_separators_in_the_json() -> None:
+    """U+2028 and U+2029 are escaped, every other non-ASCII character stays (#5657)."""
+
+    body = "why\u2028 this\u2029 approach? café"
+    objective = _objective(
+        {
+            "event": "pull_request_review",
+            "url": _pr_url(310),
+            "sender": SENDER,
+            "review_id": 88001,
+            "state": "APPROVED",
+            "comments": [{"path": "src/acme/helper.py", "line": 12, "body": body}],
+        },
+        _pr_url(310),
+        {},
+    )
+    _prose, _separator, last_line = objective.rpartition("\n")
+
+    assert "\\u2028" in last_line
+    assert "\\u2029" in last_line
+    assert "\u2028" not in last_line
+    assert "\u2029" not in last_line
+    assert "café" in last_line
+    assert json.loads(last_line)["comments"][0]["body"] == body
 
 
 def test_review_admission_retains_issue_lock_until_caller_commit(

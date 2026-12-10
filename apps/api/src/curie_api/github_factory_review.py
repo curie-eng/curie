@@ -15,7 +15,6 @@ the pull request says so.
 
 from __future__ import annotations
 
-import json
 import logging
 import uuid
 from collections.abc import Iterable
@@ -33,6 +32,7 @@ from curie_api.schemas.deployments import WebhookResult
 
 from . import workitem_dispatch
 from .config import Settings
+from .factory_feedback_json import feedback_json
 from .factory_follow_up import with_pull_request_follow_up_marker
 from .factory_reply_target import feedback_url
 from .factory_review_context import pull_request_body_context
@@ -187,7 +187,7 @@ def _objective(
         "The feedback may ask a question or request a change. Answer questions directly and "
         "revise the same pull request when a change is needed. The pull_request_body, when "
         "present, records the last successfully published description.\n"
-        + json.dumps(provenance, ensure_ascii=False)
+        + feedback_json(provenance)
     )
 
 
