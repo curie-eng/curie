@@ -525,18 +525,23 @@ def test_string_required_level_is_normalized_to_integer_through_sdk_mcp(
     """A string level ``"0"``..``"4"`` (with optional surrounding whitespace)
     passes SDK jsonschema validation and posts an integer to the API."""
 
-    for raw_level, expected_level in [("1", 1), (" 1 ", 1), ("\t0\n", 0), ("4", 4)]:
+    for raw_level, expected_level in [
+        ("0", 0),
+        ("1", 1),
+        ("2", 2),
+        ("3", 3),
+        ("4", 4),
+        (" 1 ", 1),
+        ("\t0\n", 0),
+    ]:
         args = _valid(required_level=raw_level)
         api = _ScopeApi([(200, GOVERNED)], answer=(200, PROCEED))
         tool, called = anyio.run(_governed_mcp_call, monkeypatch, tmp_path, api, args)
         jsonschema.validate(instance=args, schema=tool["inputSchema"])
         assert called.get("isError") is False
         assert "publish this change" in _text(called)
-        assert len(api.scope_calls) == 1
-        sent_body, token = api.scope_calls[0]
-        assert token == CAPABILITY
-        assert type(sent_body["required_level"]) is int
-        assert sent_body["required_level"] == expected_level
+        assert api.scope_calls == [({**args, "required_level": expected_level}, CAPABILITY)]
+        assert type(api.scope_calls[0][0]["required_level"]) is int
         assert args["required_level"] == raw_level
         assert scope_input_issues(args) == []
 
@@ -607,16 +612,14 @@ def test_integral_float_required_level_is_normalized_to_integer_through_sdk_mcp(
     """Integral floats ``0.0``..``4.0`` pass Draft 2020-12 integer validation
     and normalize to ``int`` before hitting the API."""
 
-    for raw_level, expected_level in [(1.0, 1), (4.0, 4), (-0.0, 0)]:
+    for raw_level, expected_level in [(-0.0, 0), (1.0, 1), (2.0, 2), (3.0, 3), (4.0, 4)]:
         args = _valid(required_level=raw_level)
         api = _ScopeApi([(200, GOVERNED)], answer=(200, PROCEED))
         tool, called = anyio.run(_governed_mcp_call, monkeypatch, tmp_path, api, args)
         jsonschema.Draft202012Validator(tool["inputSchema"]).validate(args)
         assert called.get("isError") is False
-        assert len(api.scope_calls) == 1
-        sent_body, _ = api.scope_calls[0]
-        assert type(sent_body["required_level"]) is int
-        assert sent_body["required_level"] == expected_level
+        assert api.scope_calls == [({**args, "required_level": expected_level}, CAPABILITY)]
+        assert type(api.scope_calls[0][0]["required_level"]) is int
         assert args["required_level"] == raw_level
         assert type(args["required_level"]) is float
 
