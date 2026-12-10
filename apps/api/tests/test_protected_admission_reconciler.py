@@ -56,6 +56,7 @@ from _protected_ingress_harness import (
     signed,
     until,
 )
+from curie_api import protected_reconciler
 from curie_api.config import get_settings
 from curie_api.main import create_app
 from curie_protected_hooks import admission_records as records
@@ -75,6 +76,19 @@ from test_hook_source_support import (  # noqa: F401  (support_db is a fixture)
 pytestmark = pytest.mark.usefixtures("support_db")
 admission_service = _broker.admission_service
 TICK = 5.0
+FAST_TICK = 0.25
+
+
+def _use_fast_tick(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Shorten the reconciler tick interval in tests after pinning production defaults."""
+    monkeypatch.setattr(protected_reconciler, "TICK_SECONDS", FAST_TICK)
+
+
+def test_reconciler_production_timing_defaults() -> None:
+    """@spec PROTECTED-HOOK-LANE-4."""
+    assert protected_reconciler.TICK_SECONDS == 5.0
+    assert protected_reconciler.JOIN_SECONDS == 10.0
+    assert protected_reconciler.BUDGET_SECONDS == 5.0
 
 
 def run(scenario: Any, timeout: float = 90) -> None:
@@ -196,6 +210,7 @@ def test_interrupted_intent_commits_without_a_caller_retry_once_authority_opens(
     @spec PROTECTED-HOOK-LANE-4 @spec PROTECTED-HOOK-ADMISSION-5.
     """
     broker = ingress_broker
+    _use_fast_tick(monkeypatch)
 
     async def scenario() -> None:
         """@spec PROTECTED-HOOK-LANE-4."""
@@ -239,6 +254,7 @@ def test_closed_authority_fails_with_refund_at_the_tenth_attempt(
     @spec PROTECTED-HOOK-LANE-4 @spec PROTECTED-HOOK-ADMISSION-5 @spec PROTECTED-HOOK-SOURCE-8.
     """
     broker = ingress_broker
+    _use_fast_tick(monkeypatch)
 
     async def scenario() -> None:
         """@spec PROTECTED-HOOK-LANE-4."""
@@ -277,6 +293,7 @@ def test_deadline_fails_and_refunds_without_a_caller(
 ) -> None:
     """@spec PROTECTED-HOOK-LANE-4 @spec PROTECTED-HOOK-ADMISSION-5."""
     broker = ingress_broker
+    _use_fast_tick(monkeypatch)
 
     async def scenario() -> None:
         """@spec PROTECTED-HOOK-LANE-4."""
@@ -305,6 +322,7 @@ def test_preparing_intent_behind_63_committed_members_is_found(
 ) -> None:
     """@spec PROTECTED-HOOK-LANE-4 @spec PROTECTED-HOOK-ADMISSION-5."""
     broker = ingress_broker
+    _use_fast_tick(monkeypatch)
 
     async def scenario() -> None:
         """@spec PROTECTED-HOOK-LANE-4."""
@@ -331,6 +349,7 @@ def test_malformed_intent_is_skipped_and_the_tick_continues(
 ) -> None:
     """@spec PROTECTED-HOOK-LANE-4 @spec PROTECTED-HOOK-ADMISSION-5."""
     broker = ingress_broker
+    _use_fast_tick(monkeypatch)
 
     async def scenario() -> None:
         """@spec PROTECTED-HOOK-LANE-4."""
@@ -363,6 +382,7 @@ def test_an_unexpected_exception_in_the_loop_is_survived(
     product parameter. @spec PROTECTED-HOOK-LANE-4.
     """
     broker = ingress_broker
+    _use_fast_tick(monkeypatch)
     original = AtomicAdmission.preparing
     calls: list[int] = []
 
@@ -400,6 +420,7 @@ def test_intent_without_a_quota_member_is_left_to_a_caller_retry(
     @spec PROTECTED-HOOK-LANE-4 @spec PROTECTED-HOOK-ADMISSION-5 @spec PROTECTED-HOOK-SOURCE-8.
     """
     broker = ingress_broker
+    _use_fast_tick(monkeypatch)
 
     async def scenario() -> None:
         """@spec PROTECTED-HOOK-LANE-4."""
@@ -417,7 +438,7 @@ def test_intent_without_a_quota_member_is_left_to_a_caller_retry(
             intent = record(broker, admission_key("intent", agent, "delivery-1"))
             assert intent is not None and broker.command("ZCARD", QUOTA) == 0
             before = broker_snapshot(broker)
-            await asyncio.sleep(1.5 * TICK)
+            await asyncio.sleep(1.5 * FAST_TICK)
             assert broker_snapshot(broker) == before, (
                 "the reconciler touched a capacity-free intent"
             )
@@ -434,6 +455,7 @@ def test_unset_setting_or_invalid_file_performs_no_broker_io(
 ) -> None:
     """@spec PROTECTED-HOOK-LANE-4 @spec PROTECTED-HOOK-SOURCE-6."""
     broker = ingress_broker
+    _use_fast_tick(monkeypatch)
 
     async def scenario() -> None:
         """@spec PROTECTED-HOOK-LANE-4."""
@@ -452,7 +474,7 @@ def test_unset_setting_or_invalid_file_performs_no_broker_io(
             install(broker, rt)
             interrupt(broker, rt, agent, "delivery-1")
             before, opened = broker_snapshot(broker), connections(broker)
-            await asyncio.sleep(2.5 * TICK)
+            await asyncio.sleep(2.5 * FAST_TICK)
             assert connections(broker) == opened, "an idle reconciler opened the broker"
             assert broker_snapshot(broker) == before
 
@@ -472,6 +494,7 @@ def test_two_reconcilers_never_double_append_or_refund(
 ) -> None:
     """@spec PROTECTED-HOOK-LANE-4 @spec PROTECTED-HOOK-ADMISSION-5."""
     broker = ingress_broker
+    _use_fast_tick(monkeypatch)
 
     async def scenario() -> None:
         """@spec PROTECTED-HOOK-LANE-4."""
@@ -493,7 +516,7 @@ def test_two_reconcilers_never_double_append_or_refund(
                     4 * TICK,
                     "two reconcilers did not finish every preparing intent",
                 )
-                await asyncio.sleep(TICK)
+                await asyncio.sleep(FAST_TICK)
             ids = [entry[0].decode() for entry in private_entries(broker)]
             assert sorted(ids) == sorted(i["reserved_stream_id"] for i in intents)
             assert broker.command("ZCARD", QUOTA) == 4
@@ -505,12 +528,18 @@ def test_two_reconcilers_never_double_append_or_refund(
 def test_lifespan_joins_the_reconciler_within_ten_seconds_with_a_paused_broker(
     ingress_broker: Any, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """The reconciler runs under the lifespan and stops within ten seconds on shutdown.
+    """The reconciler runs under the lifespan and stops within its join bound on shutdown.
 
     @spec PROTECTED-HOOK-LANE-4.
     """
     broker = ingress_broker
-    pause_ms = 14000
+    assert protected_reconciler.TICK_SECONDS == 5.0
+    assert protected_reconciler.JOIN_SECONDS == 10.0
+    assert protected_reconciler.BUDGET_SECONDS == 5.0
+    monkeypatch.setattr(protected_reconciler, "TICK_SECONDS", FAST_TICK)
+    monkeypatch.setattr(protected_reconciler, "BUDGET_SECONDS", 0.5)
+    monkeypatch.setattr(protected_reconciler, "JOIN_SECONDS", 1.0)
+    pause_ms = 2500
 
     async def scenario() -> None:
         """@spec PROTECTED-HOOK-LANE-4."""
@@ -554,14 +583,15 @@ def test_lifespan_joins_the_reconciler_within_ten_seconds_with_a_paused_broker(
             interrupt(broker, rt, agent, "second")
             broker.command("CLIENT", "PAUSE", str(pause_ms), "ALL")
             paused_at = time.monotonic()
-            await asyncio.sleep(TICK + 1)
+            await asyncio.sleep(FAST_TICK + 0.35)
         finally:
             started = time.monotonic()
             await lifespan.__aexit__(None, None, None)
             elapsed = time.monotonic() - started
             if paused_at is not None:
-                await asyncio.sleep(max(0.0, pause_ms / 1000 - (time.monotonic() - paused_at)) + 1)
-        assert elapsed < 11, f"lifespan shutdown took {elapsed:.1f}s with a paused broker"
+                remaining = max(0.0, pause_ms / 1000 - (time.monotonic() - paused_at))
+                await asyncio.sleep(remaining + 0.2)
+        assert elapsed < 1.5, f"lifespan shutdown took {elapsed:.1f}s with a paused broker"
 
     run(scenario)
 
@@ -571,6 +601,7 @@ def test_tick_log_carries_counts_and_no_identity_payload_or_credential(
 ) -> None:
     """@spec PROTECTED-HOOK-LANE-4."""
     broker = ingress_broker
+    _use_fast_tick(monkeypatch)
 
     async def scenario() -> None:
         """@spec PROTECTED-HOOK-LANE-4."""
@@ -586,7 +617,7 @@ def test_tick_log_carries_counts_and_no_identity_payload_or_credential(
                     3 * TICK,
                     "the reconciler did not recover the intent",
                 )
-                await asyncio.sleep(TICK + 1)
+                await asyncio.sleep(FAST_TICK + 0.25)
         ticks = [line for line in logs.lines if "quota" in line and "parked" in line]
         assert ticks, "no reconciler tick log reported quota occupancy and parked counts"
         secrets_ = [*forbidden(broker, rt), agent, "delivery-1", "anonymous prompt"]

@@ -873,3 +873,72 @@ def test_memory_token_absent_from_logs(caplog: pytest.LogCaptureFixture) -> None
 
             text = "".join(traceback.format_exception(*record.exc_info))
             assert "turn-memory-sentinel" not in text, record.name
+
+
+def test_snapshot_offloads_sync_snapshotter_off_event_loop() -> None:
+    import asyncio
+    import threading
+
+    from curie_runner.workspace_snapshot import WorkspaceSnapshot
+
+    base_sha = "a" * 40
+    entered = threading.Event()
+    release = threading.Event()
+    worker_thread_ids: list[int] = []
+
+    def blocking_snapshotter(sha: str) -> WorkspaceSnapshot:
+        worker_thread_ids.append(threading.get_ident())
+        entered.set()
+        assert release.wait(timeout=5.0)
+        return WorkspaceSnapshot(
+            repo_full_name="acme-corp/acme-bot",
+            base_sha=sha,
+            patch=b"diff --git a/a.txt b/a.txt\n",
+            changed_paths=("a.txt",),
+            contains_workflow_files=False,
+        )
+
+    async def go() -> None:
+        loop_thread = threading.get_ident()
+        runner, _ = _runner()
+        await runner.start()
+        app = create_app(runner, token=_TOKEN, snapshotter=blocking_snapshotter)
+        async with TestClient(TestServer(app)) as client:
+            snapshot_task = asyncio.create_task(
+                client.post("/v1/snapshot", json={"base_sha": base_sha}, headers=_AUTH)
+            )
+            assert await asyncio.to_thread(entered.wait, 5.0)
+            # Event loop stays responsive while the sync snapshotter is blocked.
+            health = await client.get("/healthz")
+            assert health.status == 200
+            assert (await health.json())["ok"] is True
+            release.set()
+            resp = await snapshot_task
+            assert resp.status == 200
+            payload = await resp.json()
+            assert payload["base_sha"] == base_sha
+            assert payload["changed_paths"] == ["a.txt"]
+        assert worker_thread_ids == [worker_thread_ids[0]]
+        assert worker_thread_ids[0] != loop_thread
+
+        async_thread_ids: list[int] = []
+
+        async def async_snapshotter(sha: str) -> WorkspaceSnapshot:
+            async_thread_ids.append(threading.get_ident())
+            return WorkspaceSnapshot(
+                repo_full_name="acme-corp/acme-bot",
+                base_sha=sha,
+                patch=b"",
+                changed_paths=(),
+                contains_workflow_files=False,
+            )
+
+        runner2, _ = _runner()
+        await runner2.start()
+        app2 = create_app(runner2, token=_TOKEN, snapshotter=async_snapshotter)
+        async with TestClient(TestServer(app2)) as client:
+            resp = await client.post("/v1/snapshot", json={"base_sha": base_sha}, headers=_AUTH)
+            assert resp.status == 200
+        assert async_thread_ids == [loop_thread]
+
+    asyncio.run(go())

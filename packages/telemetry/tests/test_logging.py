@@ -712,3 +712,179 @@ def test_otlp_copy_redacts_source_path_while_stderr_remains_available() -> None:
         logger.setLevel(original_level)
         logger.propagate = original_propagate
         logger_provider.shutdown()
+
+
+def test_root_proxy_skips_record_cloning_and_redaction_without_external_delegates(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from curie_telemetry import logging as telemetry_logging
+
+    root = logging.getLogger()
+    original_root_handlers = list(root.handlers)
+    logger = logging.getLogger("curie.telemetry.root-proxy-short-circuit")
+    original_handlers = list(logger.handlers)
+    original_level = logger.level
+    original_propagate = logger.propagate
+    had_preserve = hasattr(logger, "_curie_preserve_propagated_handlers")
+    original_preserve = getattr(logger, "_curie_preserve_propagated_handlers", None)
+
+    clones = 0
+    real_clone = telemetry_logging._redacted_diagnostic_record
+
+    def counting_clone(record: logging.LogRecord) -> logging.LogRecord:
+        nonlocal clones
+        clones += 1
+        return real_clone(record)
+
+    monkeypatch.setattr(telemetry_logging, "_redacted_diagnostic_record", counting_clone)
+    stderr = io.StringIO()
+    capture = _RecordCapture()
+    try:
+        root.handlers[:] = []
+        logger.handlers.clear()
+        logger.propagate = True
+        configure_service_logging(logger, service_name="curie-api", stream=stderr)
+
+        logger.info("no external root handlers")
+        assert clones == 0
+
+        root.addHandler(capture)
+        probe = "sk-" + "FAKEFAKEFAKEFAKEFAKEFAKEFAKEFAKE7777"
+        logger.warning("with capture credential=%s", probe)
+        assert clones == 1
+        assert len(capture.records) == 1
+        assert probe not in capture.records[0].getMessage()
+        assert "[REDACTED:secret_assignment]" in capture.records[0].getMessage()
+    finally:
+        root.handlers[:] = original_root_handlers
+        logger.handlers[:] = original_handlers
+        logger.setLevel(original_level)
+        logger.propagate = original_propagate
+        if had_preserve:
+            logger._curie_preserve_propagated_handlers = original_preserve  # type: ignore[attr-defined]
+        else:
+            del logger._curie_preserve_propagated_handlers  # type: ignore[attr-defined]
+
+
+def test_json_formatter_avoids_double_redaction_with_filter_and_redacts_direct_calls(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from curie_telemetry import logging as telemetry_logging
+    from curie_telemetry import redact as telemetry_redact
+
+    root = logging.getLogger()
+    original_root_handlers = list(root.handlers)
+    logger = logging.getLogger("curie.telemetry.single-pass-json-redaction")
+    original_handlers = list(logger.handlers)
+    original_level = logger.level
+    original_propagate = logger.propagate
+    had_preserve = hasattr(logger, "_curie_preserve_propagated_handlers")
+    original_preserve = getattr(logger, "_curie_preserve_propagated_handlers", None)
+    original_held_values = telemetry_redact._held_values
+    original_held_literals = telemetry_redact._held_literals
+
+    calls: list[str] = []
+    real_redact = telemetry_redact.redact_text
+
+    def counting_redact(text: str) -> str:
+        calls.append(text)
+        return real_redact(text)
+
+    monkeypatch.setattr(telemetry_redact, "redact_text", counting_redact)
+    monkeypatch.setattr(telemetry_logging, "redact_text", counting_redact)
+    stderr = io.StringIO()
+    probe = "sk-" + "FAKEFAKEFAKEFAKEFAKEFAKEFAKEFAKE8888"
+    try:
+        root.handlers[:] = []
+        logger.handlers.clear()
+        logger.propagate = True
+        configure_service_logging(logger, service_name="curie-api", stream=stderr)
+
+        logger.info("plain request %s", "ok")
+        assert len(calls) == 1
+
+        calls.clear()
+        try:
+            raise RuntimeError(f"boom credential={probe}")
+        except RuntimeError:
+            logger.exception("failed credential=%s", probe)
+        assert len(calls) == 2
+        lines = [json.loads(line) for line in stderr.getvalue().splitlines()]
+        assert probe not in lines[1]["message"]
+        assert probe not in lines[1]["exception"]
+        assert "[REDACTED:secret_assignment]" in lines[1]["message"]
+        assert "[REDACTED:secret_assignment]" in lines[1]["exception"]
+
+        # Direct formatter invocation without RedactingLogFilter still redacts.
+        formatter = telemetry_logging._JsonFormatter("curie-api")
+        direct_record = logger.makeRecord(
+            logger.name, logging.ERROR, "/srv/app.py", 12, "direct %s", (probe,), None
+        )
+        direct_payload = json.loads(formatter.format(direct_record))
+        assert probe not in direct_payload["message"]
+        assert "[REDACTED:api_key]" in direct_payload["message"]
+
+        # A held secret registered after RedactingLogFilter ran invalidates reuse.
+        held_probe = "FAKE" + "00000000" + "HELD"
+        late_record = logger.makeRecord(
+            logger.name, logging.INFO, "/srv/app.py", 13, "carrier %s", (held_probe,), None
+        )
+        assert telemetry_redact.RedactingLogFilter().filter(late_record) is True
+        telemetry_redact.register_held_secrets((held_probe,))
+        late_payload = json.loads(formatter.format(late_record))
+        assert held_probe not in late_payload["message"]
+        assert "[REDACTED:held_secret]" in late_payload["message"]
+    finally:
+        telemetry_redact._held_values = original_held_values
+        telemetry_redact._held_literals = original_held_literals
+        root.handlers[:] = original_root_handlers
+        logger.handlers[:] = original_handlers
+        logger.setLevel(original_level)
+        logger.propagate = original_propagate
+        if had_preserve:
+            logger._curie_preserve_propagated_handlers = original_preserve  # type: ignore[attr-defined]
+        else:
+            del logger._curie_preserve_propagated_handlers  # type: ignore[attr-defined]
+
+
+def test_otlp_pathname_cache_reuses_entries_and_invalidates_for_new_held_secrets(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from curie_telemetry import logging as telemetry_logging
+    from curie_telemetry import redact as telemetry_redact
+
+    original_held_values = telemetry_redact._held_values
+    original_held_literals = telemetry_redact._held_literals
+    telemetry_logging._redacted_otlp_pathname.cache_clear()
+
+    path_calls: list[str] = []
+    real_redact = telemetry_logging.redact_text
+
+    def counting_redact(text: str) -> str:
+        if text.startswith("/srv/curie/"):
+            path_calls.append(text)
+        return real_redact(text)
+
+    monkeypatch.setattr(telemetry_logging, "redact_text", counting_redact)
+    logger = logging.getLogger("curie.telemetry.pathname-cache")
+    probe_segment = "FAKE" + "00000000" + "PATH"
+    pathname = f"/srv/curie/{probe_segment}/module.py"
+    try:
+        first = logger.makeRecord(logger.name, logging.INFO, pathname, 1, "msg", (), None)
+        second = logger.makeRecord(logger.name, logging.INFO, pathname, 2, "msg", (), None)
+        safe_first = telemetry_logging._otlp_safe_record(first)
+        safe_second = telemetry_logging._otlp_safe_record(second)
+        assert safe_first.pathname == pathname
+        assert safe_second.pathname == pathname
+        assert path_calls == [pathname]
+
+        telemetry_redact.register_held_secrets((probe_segment,))
+        third = logger.makeRecord(logger.name, logging.INFO, pathname, 3, "msg", (), None)
+        safe_third = telemetry_logging._otlp_safe_record(third)
+        assert probe_segment not in safe_third.pathname
+        assert safe_third.pathname == "/srv/curie/[REDACTED:held_secret]/module.py"
+        assert path_calls == [pathname, pathname]
+    finally:
+        telemetry_redact._held_values = original_held_values
+        telemetry_redact._held_literals = original_held_literals
+        telemetry_logging._redacted_otlp_pathname.cache_clear()

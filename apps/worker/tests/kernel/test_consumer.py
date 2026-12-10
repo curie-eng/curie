@@ -61,7 +61,6 @@ from curie_worker.kernel import constants as kernel_constants
 from curie_worker.kernel import routing as kernel_routing
 from curie_worker.runner_client import TurnStream
 from curie_worker.sandbox import QuotaRejection
-from curie_worker.sandbox import k8s as k8s_module
 from curie_worker.sandbox import substrate as substrate_module
 from curie_worker.sandbox.k8s import KubernetesSandboxClient
 from curie_worker.sandbox.types import MANAGED_BY_LABEL, MANAGED_BY_VALUE, KubeTransientError
@@ -1100,10 +1099,13 @@ def _inventory_timeout_client(
     spec = _chart_template_spec()
     spec["podTemplate"]["spec"].pop("runtimeClassName", None)
     _seed_chart(api, pool="test-pool", spec=spec)
-    monkeypatch.setattr(k8s_module.k8s_config, "load_incluster_config", lambda: None)
-    monkeypatch.setattr(k8s_module.k8s_client, "CustomObjectsApi", lambda _client: api)
-    monkeypatch.setattr(k8s_module.k8s_client, "CoreV1Api", lambda _client: api)
-    client = KubernetesSandboxClient("test-ns")
+    del monkeypatch
+    client = KubernetesSandboxClient(
+        "test-ns",
+        api=api,
+        core_api=api,
+        inventory_api_factory=lambda: (api, api),
+    )
     footprint = client.claim_resources(
         pool="test-pool",
         runner_resources=None,
@@ -1151,7 +1153,14 @@ def test_inventory_timeout_capacity_wait_preserves_delivery_bound(
     async def go() -> None:
         async with make_harness(
             sandbox_client=client,
-            substrate_env={"CURIE_SANDBOX_ADMISSION": admission},
+            substrate_env={
+                "CURIE_SANDBOX_ADMISSION": admission,
+                **(
+                    {"CURIE_CAPACITY_INVENTORY_TIMEOUT_SECONDS": "1.0"}
+                    if failure == "exhausted-budget"
+                    else {}
+                ),
+            },
             slack_no_edit_streaming=True,
             reclaim_min_idle_ms=0,
         ) as h:

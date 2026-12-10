@@ -25,6 +25,7 @@ in GitHub" that ADR-0092 is buying.
 
 from __future__ import annotations
 
+import atexit
 import logging
 import threading
 import time
@@ -109,6 +110,16 @@ def credentials_for(settings: Settings) -> GitHubCredentials:
     return credentials_for_auth(GitHubAuth.from_settings(settings))
 
 
+def close_resolvers() -> None:
+    """Close pooled HTTP clients held by cached GitHub App resolvers."""
+
+    for resolver in list(_RESOLVERS.values()):
+        resolver.close()
+
+
+atexit.register(close_resolvers)
+
+
 def log_credential_path(settings: Settings) -> None:
     """Say once, at startup, which credential the platform will clone with.
 
@@ -187,6 +198,13 @@ class GitHubCredentials:
     # The App's slug, read once with the App JWT; an App's slug never changes.
     _app_slug: str | None = None
     _app_slug_lock: threading.Lock = field(default_factory=threading.Lock)
+    _http_client: httpx.Client | None = field(
+        default=None, init=False, repr=False, compare=False
+    )
+    _http_client_ctor: Any = field(default=None, init=False, repr=False, compare=False)
+    _http_client_lock: threading.Lock = field(
+        default_factory=threading.Lock, init=False, repr=False, compare=False
+    )
 
     @property
     def app_configured(self) -> bool:
@@ -288,11 +306,9 @@ class GitHubCredentials:
         url = f"{self.auth.api_url.rstrip('/')}/repos/{repo_url_path(repo_full_name)}/installation"
         with self._mint_lock_for(repo_full_name):
             try:
-                with httpx.Client(
-                    timeout=self.auth.timeout_s,
-                    verify=verify_for_bundle(self.auth.ca_bundle),
-                ) as client:
-                    response = client.get(url, headers=self._headers(), follow_redirects=False)
+                response = self._get_http_client().get(
+                    url, headers=self._headers(), follow_redirects=False
+                )
                 if response.status_code != 200:
                     if response.status_code < 500 and response.status_code not in {
                         401,
@@ -535,6 +551,31 @@ class GitHubCredentials:
 
     # -- HTTP ----------------------------------------------------------------
 
+    def _get_http_client(self) -> httpx.Client:
+        ctor = httpx.Client
+        with self._http_client_lock:
+            client = self._http_client
+            if client is not None and not client.is_closed and self._http_client_ctor is ctor:
+                return client
+            old = client
+            client = ctor(
+                timeout=self.auth.timeout_s,
+                verify=verify_for_bundle(self.auth.ca_bundle),
+            )
+            self._http_client = client
+            self._http_client_ctor = ctor
+        if old is not None and not old.is_closed:
+            old.close()
+        return client
+
+    def close(self) -> None:
+        with self._http_client_lock:
+            client = self._http_client
+            self._http_client = None
+            self._http_client_ctor = None
+        if client is not None and not client.is_closed:
+            client.close()
+
     def _headers(self) -> dict[str, str]:
         return {
             "Authorization": f"Bearer {self._app_jwt()}",
@@ -550,11 +591,9 @@ class GitHubCredentials:
 
     def _request(self, method: str, url: str, body: dict[str, Any] | None) -> dict[str, Any]:
         try:
-            with httpx.Client(
-                timeout=self.auth.timeout_s,
-                verify=verify_for_bundle(self.auth.ca_bundle),
-            ) as client:
-                response = client.request(method, url, json=body, headers=self._headers())
+            response = self._get_http_client().request(
+                method, url, json=body, headers=self._headers()
+            )
         except httpx.HTTPError as exc:
             raise GitHubAppError(f"could not reach GitHub at {url}: {exc}") from exc
 

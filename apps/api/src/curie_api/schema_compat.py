@@ -28,7 +28,12 @@ from alembic import command
 from alembic.config import Config
 from alembic.script import ScriptDirectory
 from curie_internal.valkey import AsyncRedis
-from curie_protected_hooks.schema_serving import AppWindow, SchemaServingUnavailable, load_window
+from curie_protected_hooks.schema_serving import (
+    SCHEMA_PROBE_TIMEOUT_SECONDS,
+    AppWindow,
+    SchemaServingUnavailable,
+    load_window,
+)
 from curie_protected_hooks.schema_serving import assert_servable as shared_assert_servable
 from curie_protected_hooks.schema_serving import can_serve as shared_can_serve
 from curie_upgrade_pause import PAUSE_LEASE_S, marker_keys, renew_pause
@@ -585,7 +590,9 @@ async def _dispose_startup_engine(engine: AsyncEngine) -> None:
         await engine.dispose()
 
 
-async def assert_servable() -> None:
+async def assert_servable(
+    *, probe_timeout_seconds: float = SCHEMA_PROBE_TIMEOUT_SECONDS
+) -> None:
     """@spec PROTECTED-HOOK-SOURCE-2/10."""
     try:
         engine = create_async_engine(get_settings().database_url)
@@ -593,7 +600,9 @@ async def assert_servable() -> None:
         raise SchemaServingUnavailable("schema_probe_unavailable") from None
     primary: BaseException | None = None
     try:
-        await shared_assert_servable(engine, metadata_schema=SCHEMA)
+        await shared_assert_servable(
+            engine, metadata_schema=SCHEMA, timeout_seconds=probe_timeout_seconds
+        )
     except BaseException as error:  # noqa: BLE001 - preserve cancellation through disposal
         primary = error
     cleanup = asyncio.create_task(_dispose_startup_engine(engine))

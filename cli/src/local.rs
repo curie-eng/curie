@@ -412,13 +412,12 @@ fn isolation_usage(missing: &[String]) -> anyhow::Error {
     .into()
 }
 
-/// Resolve the one local resource configuration from CLI flags and env.
-pub fn resolve_local_resources(
+fn parse_local_resources(
     project_flag: Option<String>,
     file_flags: Vec<String>,
     default_file: String,
     build: bool,
-) -> Result<LocalResources> {
+) -> Result<(LocalResources, bool)> {
     let compose_file_env = env_nonempty("COMPOSE_FILE");
     let project_env = env_nonempty("COMPOSE_PROJECT_NAME");
     if compose_file_env.is_some() && project_flag.is_none() && project_env.is_none() {
@@ -444,7 +443,7 @@ pub fn resolve_local_resources(
 
     if !isolated {
         let file = files.into_iter().next().unwrap_or(default_file);
-        return Ok(LocalResources::shared_default(file));
+        return Ok((LocalResources::shared_default(file), false));
     }
 
     let project = project.ok_or_else(|| isolation_usage(&["COMPOSE_PROJECT_NAME".into()]))?;
@@ -540,12 +539,29 @@ pub fn resolve_local_resources(
         })?,
         image_tag: get("CURIE_LOCAL_IMAGE_TAG"),
     };
-    validate_isolated_override(&resources, build)?;
     let _ = values;
+    Ok((resources, true))
+}
+
+/// Resolve the one local resource configuration from CLI flags and env.
+pub fn resolve_local_resources(
+    project_flag: Option<String>,
+    file_flags: Vec<String>,
+    default_file: String,
+    build: bool,
+) -> Result<LocalResources> {
+    let (resources, isolated) =
+        parse_local_resources(project_flag, file_flags, default_file, build)?;
+    if isolated {
+        validate_isolated_override(&resources, build)?;
+    }
     Ok(resources)
 }
 
-fn merged_compose_config(resources: &LocalResources, build: bool) -> Result<serde_json::Value> {
+fn build_merged_compose_config_command(
+    resources: &LocalResources,
+    build: bool,
+) -> std::process::Command {
     let mut cmd = std::process::Command::new("docker");
     cmd.arg("compose")
         .arg("--profile")
@@ -566,11 +582,10 @@ fn merged_compose_config(resources: &LocalResources, build: bool) -> Result<serd
             }
         }
     }
-    let output = cmd.output().map_err(|err| {
-        crate::exit::CliError::usage(format!(
-            "isolated compose config could not run docker compose: {err}"
-        ))
-    })?;
+    cmd
+}
+
+fn parse_merged_compose_config_output(output: std::process::Output) -> Result<serde_json::Value> {
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
         return Err(crate::exit::CliError::usage(format!(
@@ -585,6 +600,29 @@ fn merged_compose_config(resources: &LocalResources, build: bool) -> Result<serd
         ))
         .into()
     })
+}
+
+/// Run a synchronous subprocess without stalling a multi-threaded Tokio worker.
+fn run_blocking_command(mut cmd: std::process::Command) -> std::io::Result<std::process::Output> {
+    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+        if matches!(
+            handle.runtime_flavor(),
+            tokio::runtime::RuntimeFlavor::MultiThread
+        ) {
+            return tokio::task::block_in_place(|| cmd.output());
+        }
+    }
+    cmd.output()
+}
+
+fn merged_compose_config(resources: &LocalResources, build: bool) -> Result<serde_json::Value> {
+    let cmd = build_merged_compose_config_command(resources, build);
+    let output = run_blocking_command(cmd).map_err(|err| {
+        crate::exit::CliError::usage(format!(
+            "isolated compose config could not run docker compose: {err}"
+        ))
+    })?;
+    parse_merged_compose_config_output(output)
 }
 
 fn service_environment(config: &serde_json::Value, service: &str) -> BTreeMap<String, String> {
@@ -615,7 +653,15 @@ fn service_environment(config: &serde_json::Value, service: &str) -> BTreeMap<St
 
 fn validate_isolated_override(resources: &LocalResources, build: bool) -> Result<()> {
     let config = merged_compose_config(resources, build)?;
-    let worker = service_environment(&config, "curie-worker");
+    validate_isolated_override_config(resources, build, &config)
+}
+
+fn validate_isolated_override_config(
+    resources: &LocalResources,
+    build: bool,
+    config: &serde_json::Value,
+) -> Result<()> {
+    let worker = service_environment(config, "curie-worker");
     let required = [
         (
             "DATABASE_URL",
@@ -641,7 +687,7 @@ fn validate_isolated_override(resources: &LocalResources, build: bool) -> Result
             .into());
         }
     }
-    let api = service_environment(&config, "curie-api");
+    let api = service_environment(config, "curie-api");
     let gateway_port_matches = |env: &BTreeMap<String, String>| {
         env.get("CURIE_CHANNEL_GATEWAY_URL")
             .and_then(|value| reqwest::Url::parse(value).ok())
@@ -653,7 +699,7 @@ fn validate_isolated_override(resources: &LocalResources, build: bool) -> Result
             crate::exit::CliError::usage("isolated callers must use their own gateway").into(),
         );
     }
-    let gateway = service_environment(&config, "curie-channel-gateway");
+    let gateway = service_environment(config, "curie-channel-gateway");
     if gateway.get("CURIE_CHANNEL_GATEWAY_PORT") != Some(&resources.gateway_port.to_string())
         || gateway
             .get("SLACK_API_BASE_URL")
@@ -3945,5 +3991,14 @@ mod tests {
         let display = up_command(&opts(DEFAULT_COMPOSE_FILE)).display();
 
         assert!(!display.contains("CURIE_RUNNER_IMAGE"), "got: {display}");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn run_blocking_command_succeeds_inside_multithread_tokio_runtime() {
+        let mut cmd = std::process::Command::new("sh");
+        cmd.args(["-c", "printf '{\"ok\":true}'"]);
+        let output = run_blocking_command(cmd).expect("command should succeed");
+        let parsed = parse_merged_compose_config_output(output).expect("valid JSON");
+        assert_eq!(parsed["ok"], serde_json::json!(true));
     }
 }

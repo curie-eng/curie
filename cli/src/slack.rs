@@ -9,6 +9,8 @@
 //! connected transport with no stub. This module owns just that one outbound
 //! call.
 
+use std::sync::OnceLock;
+
 use anyhow::{Context, Result};
 
 /// Real Slack, used when the resolved transport names no base of its own.
@@ -56,6 +58,11 @@ impl SlackTransport {
     }
 }
 
+fn slack_client() -> &'static reqwest::Client {
+    static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+    CLIENT.get_or_init(reqwest::Client::new)
+}
+
 /// Post `text` to `channel` as the bot, returning the created message `ts` (the
 /// placeholder the worker then edits in place). `thread_ts` posts the placeholder
 /// INTO that thread; `None` posts it at the top level, where the created message's
@@ -67,7 +74,7 @@ pub async fn post_placeholder(
     text: &str,
     thread_ts: Option<&str>,
 ) -> Result<String> {
-    let resp = reqwest::Client::new()
+    let resp = slack_client()
         .post(method_url(transport, "chat.postMessage"))
         .bearer_auth(&transport.bot_token)
         .json(&post_body(channel, text, thread_ts))
@@ -226,5 +233,12 @@ mod tests {
             SlackTransport::new(Some("https://proxy.example/api".into()), "xoxb-x".into());
         assert_eq!(transport.api_base, "https://proxy.example/api");
         std::env::remove_var("SLACK_API_BASE_URL");
+    }
+
+    #[test]
+    fn slack_client_reuses_a_single_shared_instance() {
+        let first = slack_client();
+        let second = slack_client();
+        assert!(std::ptr::eq(first, second));
     }
 }

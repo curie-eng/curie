@@ -1,5 +1,5 @@
 import { test, expect, type Page } from "@playwright/test";
-import { stubConsoleSession } from "./support/consoleSession";
+import { SESSION_EXPIRES_AT, stubConsoleSession } from "./support/consoleSession";
 
 // FX2 headline: the wired agent-detail surface. Open an agent from the Agents
 // list, see its active version's SKILL.md, edit it, and ship a new version via
@@ -124,6 +124,55 @@ test("open an agent, edit its skill, and deploy a new version", async ({ page })
   await page.getByRole("button", { name: "← Agents" }).click();
   await expect(page.getByTestId("agent-card-name")).toBeVisible();
   await expect(page.getByRole("button", { name: "New agent" })).toBeVisible();
+});
+
+test("a deploy keeps its starting principal after the console adopts another session", async ({ page }) => {
+  const alice = { id: "11111111-1111-1111-1111-111111111111", display_name: "Alice Example", email: null };
+  const bob = { id: "22222222-2222-2222-2222-222222222222", display_name: "Bob Example", email: null };
+  const expectedHeader = (id: string) => encodeURIComponent(`principal:principal:${id}`);
+  const header = "x-curie-expected-principal";
+  let session = alice;
+  const rec: Recorder = { postedVersionLabel: null, putBundle: false, postedDeploymentVersion: null };
+  await stubAgentDetail(page, rec);
+  await page.route("**/api/console/session", (route) =>
+    route.fulfill({
+      json: { kind: "principal", subject: `principal:${session.id}`, principal: session, expires_at: SESSION_EXPIRES_AT },
+    }),
+  );
+  await page.route("**/api/agents/a1/versions/v2/bundle", async (route) => {
+    await expect(page.getByTestId("console-principal")).toHaveText(bob.display_name);
+    await route.fallback();
+  });
+  await page.route("**/api/deployments*", async (route) => {
+    if (route.request().method() === "POST" && await route.request().headerValue(header) !== expectedHeader(session.id)) {
+      await route.fulfill({ status: 409, json: { detail: "expected_principal_mismatch" } });
+    } else {
+      await route.fallback();
+    }
+  });
+
+  await page.goto("/?api=1");
+  await expect(page.getByTestId("console-principal")).toHaveText(alice.display_name);
+  await page.getByRole("navigation").getByText("Agents", { exact: true }).click();
+  await page.getByTestId("agent-card-name").click();
+  await page.getByTestId("skill-editor").fill(SKILL_V1 + "\nAuto-approve up to 20%.");
+
+  const version = page.waitForRequest((request) => request.method() === "POST" && request.url().endsWith("/api/agents/a1/versions"));
+  const upload = page.waitForRequest((request) => request.method() === "PUT" && request.url().endsWith("/api/agents/a1/versions/v2/bundle"));
+  const deployed = page.waitForResponse((response) => response.request().method() === "POST" && response.url().endsWith("/api/deployments"));
+  await page.getByRole("button", { name: "Deploy new version" }).click();
+  expect(await (await version).headerValue(header)).toBe(expectedHeader(alice.id));
+  expect(await (await upload).headerValue(header)).toBe(expectedHeader(alice.id));
+
+  session = bob;
+  await page.clock.setFixedTime(Date.now() + 60_000);
+  await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+  const response = await deployed;
+  expect(await response.request().headerValue(header)).toBe(expectedHeader(alice.id));
+  expect(response.status()).toBe(409);
+  expect(await response.json()).toEqual({ detail: "expected_principal_mismatch" });
+  expect(rec.putBundle).toBe(true);
+  expect(rec.postedDeploymentVersion).toBeNull();
 });
 
 // ADR-0118/S5.5: a two-binding agent renders every bound address

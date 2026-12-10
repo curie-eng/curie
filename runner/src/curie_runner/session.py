@@ -1097,6 +1097,20 @@ class SessionRunner:
                 ):
                     self._history_durable = self._settled_history_durable()
 
+    async def _report_usage(self, message: ResultMessage) -> None:
+        """Report turn usage without ever failing the turn or cancelling peers."""
+
+        if self._usage_reporter is None:
+            return
+        try:
+            await self._usage_reporter.report(message, self._primary_model)
+        except Exception as exc:  # noqa: BLE001 - never fail the turn over a cost line
+            logger.warning(
+                "usage report failed session=%s error_class=%s",
+                self._session_id,
+                type(exc).__name__,
+            )
+
     async def _persist_terminal(
         self,
         event: Event,
@@ -1798,15 +1812,18 @@ class SessionRunner:
                             return
                         self._turn_ready = True
                         async for line in self._drive_turn(event, state, tracker, gen):
-                            frame = parse_ndjson_line(line)
-                            if isinstance(frame, SideEffectFlag):
-                                self._side_effect_emitted = True
-                            if isinstance(frame, Final):
-                                # The terminal decision is authoritative once the
-                                # Final reaches the consumer, even if it closes
-                                # without requesting the generator's next item.
-                                metric_outcome = self._metric_outcome(tracker)
-                                terminal_for_log = True
+                            # Only side_effect_flag and final frames update runner
+                            # state here; text_delta/tool_note/error skip re-parsing.
+                            if '"type":"side_effect_flag"' in line or '"type":"final"' in line:
+                                frame = parse_ndjson_line(line)
+                                if isinstance(frame, SideEffectFlag):
+                                    self._side_effect_emitted = True
+                                elif isinstance(frame, Final):
+                                    # The terminal decision is authoritative once the
+                                    # Final reaches the consumer, even if it closes
+                                    # without requesting the generator's next item.
+                                    metric_outcome = self._metric_outcome(tracker)
+                                    terminal_for_log = True
                             yield line
                         metric_outcome = self._metric_outcome(tracker)
                     except Exception as exc:  # noqa: BLE001 - the ACI stream must
@@ -2249,6 +2266,7 @@ class SessionRunner:
                         )
                     )
                     return
+                pending_usage_result: ResultMessage | None = None
                 if isinstance(message, ResultMessage):
                     terminal_reason = getattr(message, "terminal_reason", None)
                     cancelled = self._interrupt_requested and not self._timeout_requested
@@ -2270,8 +2288,7 @@ class SessionRunner:
                             )
                     gen.record_result_usage(getattr(message, "usage", None))
                     if self._usage_reporter is not None:
-                        # Awaited before the Final event is yielded; never raises.
-                        await self._usage_reporter.report(message, self._primary_model)
+                        pending_usage_result = message
                     gen.result_boundary_observed(
                         failed=result_failed,
                         terminal_reason=terminal_reason,
@@ -2304,6 +2321,9 @@ class SessionRunner:
                         )
                     if isinstance(outbound, Final):
                         if budget_hit:
+                            if pending_usage_result is not None:
+                                await self._report_usage(pending_usage_result)
+                                pending_usage_result = None
                             if live_background:
                                 await self._session.interrupt()
                             self._set_failed(gen)
@@ -2317,6 +2337,9 @@ class SessionRunner:
                             final = decided_result_final
                         unrecorded = self._publication_unrecorded_lines(state, final)
                         if unrecorded:
+                            if pending_usage_result is not None:
+                                await self._report_usage(pending_usage_result)
+                                pending_usage_result = None
                             self._set_failed(gen)
                             for line in unrecorded:
                                 yield line
@@ -2331,19 +2354,60 @@ class SessionRunner:
                         # before publishing the terminal final.
                         final = self._reclassify(final)
                         final, validation_failed = self._validate_publication(state, final)
+                        pre_halted_final = final
                         final = _halted_pause_text(final, state)
                         capacity_failure = False
                         if final.status in {
                             SessionStatus.DONE,
                             SessionStatus.AWAITING_APPROVAL,
                         }:
-                            final, capacity_failure = await self._persist_terminal(
-                                event,
-                                state,
-                                final,
-                                final_text=final.text,
-                            )
+                            if pending_usage_result is not None:
+                                usage_msg = pending_usage_result
+                                pending_usage_result = None
+                                timeout_before = self._timeout_requested
+                                persisted_final = final
+                                persisted = False
+
+                                async def _run_usage(msg: ResultMessage = usage_msg) -> None:
+                                    await self._report_usage(msg)
+
+                                async def _run_persist(
+                                    target_final: Final = final,
+                                    had_timeout: bool = timeout_before,
+                                ) -> None:
+                                    nonlocal persisted_final, capacity_failure, persisted
+                                    if not had_timeout and self._timeout_requested:
+                                        return
+                                    persisted = True
+                                    persisted_final, capacity_failure = (
+                                        await self._persist_terminal(
+                                            event,
+                                            state,
+                                            target_final,
+                                            final_text=target_final.text,
+                                        )
+                                    )
+
+                                async with anyio.create_task_group() as turn_end_tasks:
+                                    turn_end_tasks.start_soon(_run_usage)
+                                    turn_end_tasks.start_soon(_run_persist)
+                                final = persisted_final
+                                if not timeout_before and self._timeout_requested and not persisted:
+                                    final = self._reclassify(pre_halted_final)
+                                    self._status = final.status
+                                    self._turn_open = False
+                                    self._turn_ready = False
+                            else:
+                                final, capacity_failure = await self._persist_terminal(
+                                    event,
+                                    state,
+                                    final,
+                                    final_text=final.text,
+                                )
                         else:
+                            if pending_usage_result is not None:
+                                await self._report_usage(pending_usage_result)
+                                pending_usage_result = None
                             self._status = final.status
                             self._turn_open = False
                             self._turn_ready = False
@@ -2369,6 +2433,10 @@ class SessionRunner:
                             yield to_ndjson_line(self._with_connector_notice(final, state))
                         return
                     yield to_ndjson_line(outbound)
+
+                if pending_usage_result is not None:
+                    await self._report_usage(pending_usage_result)
+                    pending_usage_result = None
 
                 if budget_hit:
                     # Budget crossed on a non-terminal message: stop the live run,

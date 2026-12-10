@@ -18,7 +18,7 @@ started = time.monotonic()
 child = subprocess.Popen(sys.argv[1:], stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                          text=True, start_new_session=True)
 try:
-    stdout, stderr = child.communicate(timeout=315)
+    stdout, stderr = child.communicate(timeout=60)
     elapsed = time.monotonic() - started
     pid_file = root / 'hung-pid'
     absent = True
@@ -76,13 +76,16 @@ if mode == 'outer' and capture:
     (root / 'hung-pid').write_text(str(os.getpid()))
     time.sleep(8)
 if mode == 'aggregate' and capture:
-    clock = root / 'clock'
-    if not clock.exists():
-        clock.write_text(str(time.monotonic()))
-    if time.monotonic() - float(clock.read_text()) > 294:
+    workloads_seen = root / 'workloads-seen'
+    cycle1_done = root / 'cycle1-done'
+    if cycle1_done.exists():
         (root / 'hung-pid').write_text(str(os.getpid()))
         time.sleep(120)
-    time.sleep(0.2)
+    if workloads:
+        workloads_seen.write_text('1')
+    elif status and workloads_seen.exists():
+        cycle1_done.write_text('1')
+    time.sleep(0.05)
 source = (root / ('upgrade-driver.py' if upgrade else 'convergence-driver.py')).read_text()
 if mode == 'aggregate' and upgrade and workloads:
     buffer = io.StringIO()
@@ -176,6 +179,9 @@ fn run(verb: &str, mode: &str) -> Value {
     } else if verb == "upgrade" {
         command.args(["--to", "0.9.0", "--chart", "charts/curie", "--yes"]);
     }
+    if mode == "aggregate" {
+        command.env("CURIE_CONVERGENCE_TIMEOUT_SECS", "7");
+    }
     let output = command
         .current_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/.."))
         .env("PATH", dir.path())
@@ -202,7 +208,7 @@ fn run(verb: &str, mode: &str) -> Value {
     );
     let result: Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(result["absent"], true, "child survived CLI exit: {result}");
-    assert!(result["elapsed"].as_f64().unwrap() < 315.0, "{result}");
+    assert!(result["elapsed"].as_f64().unwrap() < 60.0, "{result}");
     assert!(!result["stdout"]
         .as_str()
         .unwrap()
@@ -247,7 +253,7 @@ fn observation_timeout_reaps_child() {
 fn aggregate_up_deadline_reaps_child() {
     let result = run("up", "aggregate");
     assert_eq!(result["hung"], true);
-    let output = failure(&result, "post-Helm convergence timed out after 300 seconds");
+    let output = failure(&result, "post-Helm convergence timed out after 7 seconds");
     assert!(output["error"]
         .as_str()
         .unwrap()
@@ -256,14 +262,15 @@ fn aggregate_up_deadline_reaps_child() {
         .as_str()
         .unwrap()
         .contains("curie cluster status"));
-    assert!(result["elapsed"].as_f64().unwrap() >= 300.0);
+    let elapsed = result["elapsed"].as_f64().unwrap();
+    assert!((7.0..20.0).contains(&elapsed), "{result}");
 }
 
 #[test]
 fn aggregate_upgrade_deadline_reaps_child() {
     let result = run("upgrade", "aggregate");
     assert_eq!(result["hung"], true);
-    let output = failure(&result, "post-Helm convergence timed out after 300 seconds");
+    let output = failure(&result, "post-Helm convergence timed out after 7 seconds");
     assert_eq!(output["status"], "failed");
     assert_eq!(output["phase"], "converge");
     assert!(output["fail_forward"].is_object());
@@ -279,7 +286,8 @@ fn aggregate_upgrade_deadline_reaps_child() {
     ] {
         assert_eq!(output["convergence"][facet], false, "{facet}: {output}");
     }
-    assert!(result["elapsed"].as_f64().unwrap() >= 300.0);
+    let elapsed = result["elapsed"].as_f64().unwrap();
+    assert!((7.0..20.0).contains(&elapsed), "{result}");
 }
 
 #[test]

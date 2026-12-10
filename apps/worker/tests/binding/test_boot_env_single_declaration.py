@@ -324,6 +324,7 @@ _NON_BOOT_ALLOWLIST: frozenset[str] = frozenset(
         # Substrate wiring: how the worker provisions sandboxes, not what it puts
         # inside one. SubstrateConfig reads these from the worker's env.
         "CURIE_CLAIM_TIMEOUT_SECONDS",
+        "CURIE_CAPACITY_INVENTORY_TIMEOUT_SECONDS",
         # How long a thread pins its sandbox, and how long a suspended one waits
         # (#1380). Same family as the claim timeout above: the worker's own
         # provisioning policy, decided before any sandbox exists, so never a

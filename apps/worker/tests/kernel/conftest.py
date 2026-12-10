@@ -604,7 +604,8 @@ class FakeK8s:
         from curie_worker.sandbox.types import CapacityInventory, CapacityPod
 
         del known_claim_resources
-        assert 0 < request_timeout_seconds <= 1.0
+        # Matches SubstrateConfig.capacity_inventory_timeout_seconds default (5.0 s).
+        assert 0 < request_timeout_seconds <= 5.0
         resources = self.claim_resources(
             pool="test-pool", runner_resources=None, agent_name=None, executor_secret_names=None
         )

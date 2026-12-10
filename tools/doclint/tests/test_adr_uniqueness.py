@@ -59,6 +59,7 @@ from curie_doclint.adr_uniqueness import (
     check_adr_uniqueness,
     claims_from_filenames,
     collision_groups,
+    fetch_release_trains,
     format_collision_reason,
     next_free_number,
     open_pr_adr_claims,
@@ -390,3 +391,77 @@ def test_adr_scan_error_message_prefix() -> None:
     assert finding.reason.startswith(
         "cannot verify open PRs to determine a new unique ADR number:"
     )
+
+
+def test_open_pr_claims_concurrent_preserves_order_and_fails_closed(tmp_path: Path) -> None:
+    """Multiple open PRs fetch concurrently in deterministic order and fail closed."""
+
+    def fake_runner(
+        cmd: list[str] | tuple[str, ...], cwd: Path
+    ) -> subprocess.CompletedProcess[str]:
+        args = list(cmd)
+        if args[:3] == ["git", "remote", "get-url"]:
+            return subprocess.CompletedProcess(
+                args, 0, stdout="https://github.com/curie-eng/curie.git\n", stderr=""
+            )
+        joined = " ".join(args)
+        if "pulls?" in joined:
+            payload = [{"number": 101}, {"number": 102}, {"number": 103}]
+            return subprocess.CompletedProcess(args, 0, stdout=json.dumps(payload), stderr="")
+        if "pulls/101/files" in joined:
+            payload = [{"filename": "docs/adr/0101-first.md", "status": "added"}]
+            return subprocess.CompletedProcess(args, 0, stdout=json.dumps(payload), stderr="")
+        if "pulls/102/files" in joined:
+            payload = [{"filename": "docs/adr/0001-edit.md", "status": "modified"}]
+            return subprocess.CompletedProcess(args, 0, stdout=json.dumps(payload), stderr="")
+        if "pulls/103/files" in joined:
+            payload = [{"filename": "docs/adr/0103-third.md", "status": "renamed"}]
+            return subprocess.CompletedProcess(args, 0, stdout=json.dumps(payload), stderr="")
+        raise AssertionError(f"unexpected command: {args}")
+
+    claims = open_pr_adr_claims(tmp_path, runner=fake_runner)
+    assert claims == [
+        AdrClaim("0101", "0101-first.md", "PR #101"),
+        AdrClaim("0103", "0103-third.md", "PR #103"),
+    ]
+
+    def failing_runner(
+        cmd: list[str] | tuple[str, ...], cwd: Path
+    ) -> subprocess.CompletedProcess[str]:
+        if "pulls/102/files" in " ".join(cmd):
+            return subprocess.CompletedProcess(list(cmd), 1, stdout="", stderr="rate limited")
+        return fake_runner(cmd, cwd)
+
+    with pytest.raises(AdrScanError, match="listing files for PR #102 failed"):
+        open_pr_adr_claims(tmp_path, runner=failing_runner)
+
+
+def test_fetch_release_trains_fetches_available_refs_in_one_call(tmp_path: Path) -> None:
+    """Both release trains are fetched in a single ``git fetch`` round-trip."""
+    fetch_calls: list[list[str]] = []
+
+    def fake_runner(
+        cmd: list[str] | tuple[str, ...], cwd: Path
+    ) -> subprocess.CompletedProcess[str]:
+        args = list(cmd)
+        if args[:3] == ["git", "ls-remote", "--heads"]:
+            return subprocess.CompletedProcess(
+                args, 0, stdout="abc\trefs/heads/main\ndef\trefs/heads/next\n", stderr=""
+            )
+        if args[:2] == ["git", "fetch"]:
+            fetch_calls.append(args)
+            return subprocess.CompletedProcess(args, 0, stdout="", stderr="")
+        raise AssertionError(f"unexpected command: {args}")
+
+    fetched = fetch_release_trains(tmp_path, runner=fake_runner)
+    assert fetched == ("main", "next")
+    assert fetch_calls == [
+        [
+            "git",
+            "fetch",
+            "--no-tags",
+            "origin",
+            "main:refs/remotes/origin/main",
+            "next:refs/remotes/origin/next",
+        ]
+    ]

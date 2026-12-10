@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import argparse
+import ast
+import importlib.util
 import json
 import os
 import re
@@ -12,6 +14,7 @@ import sys
 from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
+from types import ModuleType
 
 COMMENT = re.compile(r"<!--.*?-->", re.DOTALL)
 DECLARATION = re.compile(r"Fix pin: (?P<selector>\S+)")
@@ -59,12 +62,16 @@ SELECTOR = re.compile(
     r"|charts/curie/ci/(?:[A-Za-z0-9_-]+/)*[A-Za-z0-9_-]+\.sh"
     r")"
 )
+REPO_ROOT = Path(__file__).resolve().parents[2]
+PYTEST_IMPACT_PATH = REPO_ROOT / "tools" / "e2e-ci-selection" / "pytest_impact.py"
+STACK_TIER_NAMES = ("core", "storage", "full")
 FACTORY_UPGRADE_MODULE = "tools/factory-e2e/tests/test_c4_upgrade_migration.py"
 HELD_CANCELLATION_MODULE = "tools/factory-e2e/tests/test_c4_held_cancellation.py"
 FORGE_INSTANCES_MODULE = "tools/factory-e2e/tests/test_c4_forge_instances.py"
 # Pins in these modules run against an owned kind cluster, not the dev stack.
 KIND_MODULES = frozenset(
     {
+        "charts/curie/ci/automatic-thread-isolation.sh",
         "charts/curie/ci/notes-release-target-assertions.sh",
         "tools/factory-e2e/tests/test_c4_initial_binding.py",
         "tools/factory-e2e/tests/test_c4_admitted_agent.py",
@@ -73,6 +80,84 @@ KIND_MODULES = frozenset(
         HELD_CANCELLATION_MODULE,
         FORGE_INSTANCES_MODULE,
     }
+)
+CHART_PROVISION_HEADER = re.compile(r"^\s*#\s*fix-pin-provision:\s*(.+)$")
+CHART_KIND_CREATE = re.compile(r"\bkind\s+create\b")
+CHART_STACK_RUNTIME = re.compile(
+    r"wait-for-langfuse"
+    r"|\bdocker\s+compose\b[^\n]*\bup\b"
+    r"|\b(?:TEST_DATABASE_URL|TEST_VALKEY_URL|TEST_LANGFUSE_HOST|PGHOST|PGPORT)\b"
+)
+RUST_CORE_STACK = re.compile(
+    r"\b(?:valkey_or_skip|valkey_url|DEFAULT_VALKEY_URL|TEST_VALKEY_URL"
+    r"|TEST_DATABASE_URL|pg_connect)\b"
+    r"|redis::Client"
+    r"|(?<!\d)(?:25432|26379)(?!\d)"
+)
+RUST_FULL_STACK = re.compile(
+    r"wait-for-langfuse"
+    r"|\bTEST_LANGFUSE_HOST\b"
+    r"|(?<!\d)(?:29000|29001|28123|29009|24317|28888)(?!\d)"
+)
+PYTHON_STACK_FIXTURES = frozenset(
+    {
+        "_disposable_db",
+        "migrated",
+        "clean_db",
+        "client",
+        "hooks_client",
+        "isolated_migration_db",
+        "_migration_templates",
+        "valkey",
+        "sync_redis",
+        "names",
+        "redis_client",
+        "pressure_redis_factory",
+        "make_harness",
+        "make_hook_run",
+        "thread_reset_keys",
+        "make_eval_harness",
+        "bundles",
+        "affinity",
+        "admission_api",
+    }
+)
+PYTHON_STACK_IMPORT_ROOTS = frozenset(
+    {
+        "asyncpg",
+        "psycopg",
+        "psycopg2",
+        "alembic",
+        "redis",
+        "valkey",
+        "boto3",
+        "botocore",
+        "langfuse",
+        "clickhouse_connect",
+    }
+)
+PYTHON_STACK_IDENTIFIERS = frozenset(
+    {
+        "TestClient",
+        "create_app",
+        "create_namespaced_app",
+        "create_async_engine",
+        "create_engine",
+        "pg_connect",
+        "pg_connect_or_skip",
+        "connect_or_skip",
+        "IsolatedMigrationDb",
+        "MigrationTemplates",
+        "pytest_plugins",
+    }
+)
+PYTHON_DYNAMIC_IMPORTS = frozenset({"import_module", "spec_from_file_location", "__import__"})
+PYTHON_STACK_STRINGS = re.compile(
+    r"(?:wait-for-langfuse|compose\.dev\.yaml"
+    r"|\b(?:DATABASE_URL|TEST_DATABASE_URL|TEST_VALKEY_URL|TEST_LANGFUSE_HOST"
+    r"|LANGFUSE_HOST|S3_ENDPOINT_URL|OTEL_EXPORTER_OTLP"
+    r"|CI_REQUIRE_POSTGRES_TESTS|CI_REQUIRE_VALKEY_TESTS|CURIE_CI_STACK_TIER)\b"
+    r"|(?<!\d)(?:25432|26379|29000|29001|23000|28123|29009|24317|24318|28888)(?!\d))"
 )
 BUG_LABEL = "bug"
 ISSUE_JQ = "{labels:[.labels[].name],body:.body}"
@@ -103,6 +188,11 @@ def _parser() -> argparse.ArgumentParser:
         "--needs-curie",
         action="store_true",
         help="report whether this body needs the curie binary, dev stack, or kind",
+    )
+    parser.add_argument(
+        "--with-stack-tier",
+        action="store_true",
+        help="with --needs-curie, also emit stack_tier (empty, core, storage, or full)",
     )
     return parser
 
@@ -269,31 +359,451 @@ def _declaration(body: str) -> Declaration:
     return Declaration(selector=selector)
 
 
-def _pin_requirements(body: str) -> dict[str, bool]:
+def _docstrings(tree: ast.AST) -> set[int]:
+    found: set[int] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.Module, ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)):
+            if (
+                node.body
+                and isinstance(node.body[0], ast.Expr)
+                and isinstance(node.body[0].value, ast.Constant)
+                and isinstance(node.body[0].value.value, str)
+            ):
+                found.add(id(node.body[0].value))
+    return found
+
+
+def _fixture_spec(node: ast.FunctionDef | ast.AsyncFunctionDef) -> tuple[str, bool] | None:
+    """Return ``(fixture_name, autouse)`` when a function carries a pytest fixture decorator."""
+    for decorator in node.decorator_list:
+        target = decorator.func if isinstance(decorator, ast.Call) else decorator
+        name = (
+            target.attr
+            if isinstance(target, ast.Attribute)
+            else target.id
+            if isinstance(target, ast.Name)
+            else None
+        )
+        if name != "fixture":
+            continue
+        fixture_name = node.name
+        autouse = False
+        if isinstance(decorator, ast.Call):
+            for keyword in decorator.keywords:
+                if keyword.arg == "name":
+                    if isinstance(keyword.value, ast.Constant) and isinstance(
+                        keyword.value.value, str
+                    ):
+                        fixture_name = keyword.value.value
+                elif keyword.arg == "autouse":
+                    if isinstance(keyword.value, ast.Constant) and isinstance(
+                        keyword.value.value, bool
+                    ):
+                        autouse = keyword.value.value
+                    else:
+                        autouse = True
+        return fixture_name, autouse
+    return None
+
+
+def _resolve_local_python_modules(
+    importer: Path,
+    repo_root: Path,
+    level: int,
+    module: str,
+    names: Sequence[str],
+) -> list[Path]:
+    """Resolve local test helper imports, skipping stdlib and package ``src/`` trees."""
+    resolved: list[Path] = []
+    if level > 0:
+        base = importer.parent
+        for _ in range(level - 1):
+            base = base.parent
+        candidates: list[Path] = []
+        if module:
+            parts = module.split(".")
+            candidates.append(base.joinpath(*parts).with_suffix(".py"))
+            candidates.append(base.joinpath(*parts, "__init__.py"))
+        sub = base.joinpath(*module.split(".")) if module else base
+        for name in names:
+            candidates.append(sub / f"{name}.py")
+            candidates.append(sub / name / "__init__.py")
+        for candidate in candidates:
+            if candidate.is_file() and candidate.is_relative_to(repo_root):
+                resolved.append(candidate)
+        return resolved
+
+    head = module.split(".", 1)[0]
+    if not module or head in sys.stdlib_module_names:
+        return resolved
+    parts = module.split(".")
+    search_dirs: list[Path] = []
+    current = importer.parent
+    while current != repo_root and current.is_relative_to(repo_root):
+        search_dirs.append(current)
+        if current.name == "tests":
+            break
+        current = current.parent
+    search_dirs.append(repo_root)
+    for base in search_dirs:
+        for candidate in (
+            base.joinpath(*parts).with_suffix(".py"),
+            base.joinpath(*parts, "__init__.py"),
+        ):
+            if (
+                candidate.is_file()
+                and candidate.is_relative_to(repo_root)
+                and "src" not in candidate.relative_to(repo_root).parts
+            ):
+                resolved.append(candidate)
+                return resolved
+    return resolved
+
+
+def _node_uses_stack(
+    subtree: ast.AST,
+    docstrings: set[int],
+    stack_names: frozenset[str],
+    stack_fixtures: frozenset[str],
+) -> bool:
+    for node in ast.walk(subtree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                if alias.name.split(".", 1)[0] in PYTHON_STACK_IMPORT_ROOTS:
+                    return True
+        elif isinstance(node, ast.ImportFrom):
+            mod = node.module or ""
+            if node.level == 0 and (
+                mod.split(".", 1)[0] in PYTHON_STACK_IMPORT_ROOTS
+                or mod.startswith("curie_test_support")
+            ):
+                return True
+            for alias in node.names:
+                if alias.name in PYTHON_STACK_IDENTIFIERS:
+                    return True
+        elif isinstance(node, ast.Name):
+            if (
+                node.id in stack_names
+                or node.id in PYTHON_STACK_IDENTIFIERS
+                or node.id in PYTHON_DYNAMIC_IMPORTS
+            ):
+                return True
+        elif isinstance(node, ast.Attribute):
+            if (
+                node.attr in PYTHON_STACK_IDENTIFIERS
+                or node.attr in PYTHON_DYNAMIC_IMPORTS
+                or node.attr == "getfixturevalue"
+            ):
+                return True
+        elif isinstance(node, ast.Constant) and isinstance(node.value, str):
+            if id(node) in docstrings:
+                continue
+            if node.value in stack_fixtures or PYTHON_STACK_STRINGS.search(node.value):
+                return True
+    return False
+
+
+def _conftest_stack_fixtures(
+    module_path: Path, repo_root: Path
+) -> tuple[bool, frozenset[str]]:
+    """Inspect ancestor ``conftest.py`` files (excluding root) for stack fixtures.
+
+    Returns ``(autouse_needs_stack, stack_fixture_names)``. Fails closed to
+    ``(True, PYTHON_STACK_FIXTURES)`` when any ancestor conftest cannot be parsed.
+    """
+    stack_fixtures = set(PYTHON_STACK_FIXTURES)
+    conftests: list[Path] = []
+    current = module_path.parent
+    while current != repo_root and current.is_relative_to(repo_root):
+        candidate = current / "conftest.py"
+        if candidate.is_file():
+            conftests.append(candidate)
+        current = current.parent
+
+    for conftest in reversed(conftests):
+        try:
+            tree = ast.parse(conftest.read_text(encoding="utf-8"), filename=str(conftest))
+        except (OSError, UnicodeDecodeError, SyntaxError, ValueError):
+            return True, frozenset(stack_fixtures)
+
+        docstrings = _docstrings(tree)
+        stack_bindings: set[str] = set()
+        for statement in tree.body:
+            if isinstance(statement, ast.Import):
+                for alias in statement.names:
+                    if alias.name.split(".", 1)[0] in PYTHON_STACK_IMPORT_ROOTS:
+                        stack_bindings.add(alias.asname or alias.name.split(".", 1)[0])
+            elif isinstance(statement, ast.ImportFrom):
+                mod = statement.module or ""
+                is_stack_mod = statement.level == 0 and (
+                    mod.split(".", 1)[0] in PYTHON_STACK_IMPORT_ROOTS
+                    or mod.startswith("curie_test_support")
+                )
+                local_targets = _resolve_local_python_modules(
+                    conftest,
+                    repo_root,
+                    statement.level,
+                    mod,
+                    [alias.name for alias in statement.names],
+                )
+                for alias in statement.names:
+                    local_name = alias.asname or alias.name
+                    if is_stack_mod or alias.name in PYTHON_STACK_IDENTIFIERS:
+                        stack_bindings.add(local_name)
+                    elif local_targets and _helper_symbol_needs_stack(
+                        local_targets, alias.name, repo_root
+                    ):
+                        stack_bindings.add(local_name)
+
+        functions: dict[str, ast.FunctionDef | ast.AsyncFunctionDef] = {
+            statement.name: statement
+            for statement in tree.body
+            if isinstance(statement, (ast.FunctionDef, ast.AsyncFunctionDef))
+        }
+        tainted_functions: set[str] = set()
+        fixtures: list[tuple[str, str, bool, tuple[str, ...]]] = []
+        for fn_name, fn in functions.items():
+            spec = _fixture_spec(fn)
+            if spec is not None:
+                fixture_name, autouse = spec
+                params = tuple(
+                    arg.arg
+                    for arg in (*fn.args.posonlyargs, *fn.args.args, *fn.args.kwonlyargs)
+                )
+                fixtures.append((fn_name, fixture_name, autouse, params))
+
+        changed = True
+        while changed:
+            changed = False
+            tainted_names = frozenset(stack_bindings | tainted_functions)
+            frozen_fixtures = frozenset(stack_fixtures)
+            for fn_name, fn in functions.items():
+                if fn_name in tainted_functions:
+                    continue
+                if _node_uses_stack(fn, docstrings, tainted_names, frozen_fixtures):
+                    tainted_functions.add(fn_name)
+                    changed = True
+            for fn_name, fixture_name, _autouse, params in fixtures:
+                if fixture_name in stack_fixtures:
+                    continue
+                if fn_name in tainted_functions or any(
+                    param in stack_fixtures for param in params
+                ):
+                    stack_fixtures.add(fixture_name)
+                    tainted_functions.add(fn_name)
+                    changed = True
+
+        for _fn_name, fixture_name, autouse, _params in fixtures:
+            if autouse and fixture_name in stack_fixtures:
+                return True, frozenset(stack_fixtures)
+
+    return False, frozenset(stack_fixtures)
+
+
+def _helper_symbol_needs_stack(
+    candidates: Sequence[Path], symbol: str, repo_root: Path
+) -> bool:
+    """Check whether one imported helper symbol (or whole module on ``*``) uses the stack."""
+    for candidate in candidates:
+        try:
+            tree = ast.parse(candidate.read_text(encoding="utf-8"), filename=str(candidate))
+        except (OSError, UnicodeDecodeError, SyntaxError, ValueError):
+            return True
+        docstrings = _docstrings(tree)
+        if symbol == "*":
+            return _node_uses_stack(tree, docstrings, frozenset(), PYTHON_STACK_FIXTURES)
+        for statement in tree.body:
+            if (
+                isinstance(statement, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))
+                and statement.name == symbol
+            ):
+                return _node_uses_stack(
+                    statement, docstrings, frozenset(), PYTHON_STACK_FIXTURES
+                )
+        # Re-exported or module-level binding: inspect conservatively.
+        if _node_uses_stack(tree, docstrings, frozenset(), PYTHON_STACK_FIXTURES):
+            return True
+    return False
+
+
+def _python_file_needs_stack(
+    path: Path,
+    repo_root: Path,
+    stack_fixtures: frozenset[str],
+    seen: set[Path],
+) -> bool:
+    resolved = path.resolve()
+    if resolved in seen:
+        return False
+    seen.add(resolved)
+    if not path.is_file():
+        return True
+    try:
+        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+    except (OSError, UnicodeDecodeError, SyntaxError, ValueError):
+        return True
+
+    docstrings = _docstrings(tree)
+    if _node_uses_stack(tree, docstrings, frozenset(), stack_fixtures):
+        return True
+
+    local_imports: list[tuple[int, str, tuple[str, ...]]] = []
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            for arg in (*node.args.posonlyargs, *node.args.args, *node.args.kwonlyargs):
+                if arg.arg in stack_fixtures:
+                    return True
+        elif isinstance(node, ast.Import):
+            for alias in node.names:
+                local_imports.append((0, alias.name, ()))
+        elif isinstance(node, ast.ImportFrom):
+            local_imports.append(
+                (node.level, node.module or "", tuple(alias.name for alias in node.names))
+            )
+
+    for level, mod, names in local_imports:
+        for helper in _resolve_local_python_modules(path, repo_root, level, mod, names):
+            if _python_file_needs_stack(helper, repo_root, stack_fixtures, seen):
+                return True
+    return False
+
+
+def _load_pytest_impact(repo_root: Path) -> ModuleType | None:
+    impact_path = repo_root / "tools" / "e2e-ci-selection" / "pytest_impact.py"
+    if not impact_path.is_file():
+        return None
+    module_name = f"curie_fix_pin_pytest_impact_{abs(hash(impact_path.resolve()))}"
+    cached = sys.modules.get(module_name)
+    if cached is not None:
+        return cached
+    spec = importlib.util.spec_from_file_location(module_name, impact_path)
+    if spec is None or spec.loader is None:
+        return None
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[module_name] = module
+    try:
+        spec.loader.exec_module(module)
+    except (OSError, ImportError, SyntaxError, ValueError, RuntimeError):
+        sys.modules.pop(module_name, None)
+        return None
+    return module
+
+
+def _python_stack_tier(module: str, repo_root: Path) -> str:
+    """Return ``""``, ``"core"``, ``"storage"``, or ``"full"`` for a Python selector.
+
+    Fails closed to ``"full"`` whenever the file is missing, unreadable,
+    unparseable, or cannot be classified by ``pytest_impact.tiers_for``.
+    """
+    path = repo_root / module
+    if not path.is_file():
+        return "full"
+    autouse_stack, stack_fixtures = _conftest_stack_fixtures(path, repo_root)
+    if not autouse_stack and not _python_file_needs_stack(
+        path, repo_root, stack_fixtures, set()
+    ):
+        return ""
+    impact = _load_pytest_impact(repo_root)
+    if impact is None:
+        return "full"
+    try:
+        tiers = impact.tiers_for(repo_root, [module])
+        tier_index = tiers.get(module)
+    except (OSError, AttributeError, TypeError, ValueError, RuntimeError):
+        return "full"
+    if isinstance(tier_index, int) and 0 <= tier_index < len(STACK_TIER_NAMES):
+        return STACK_TIER_NAMES[tier_index]
+    return "full"
+
+
+def _rust_stack_tier(module: str, repo_root: Path) -> str:
+    path = repo_root / module
+    if not path.is_file():
+        return "full"
+    try:
+        text = path.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError):
+        return "full"
+    if RUST_FULL_STACK.search(text):
+        return "full"
+    if RUST_CORE_STACK.search(text):
+        return "core"
+    return ""
+
+
+def _chart_requirements(module: str, repo_root: Path) -> tuple[bool, str]:
+    """Return ``(needs_kind, stack_tier)`` for a ``charts/curie/ci/*.sh`` selector."""
+    if module in KIND_MODULES:
+        return True, ""
+    path = repo_root / module
+    if not path.is_file():
+        return False, "full"
+    try:
+        text = path.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError):
+        return False, "full"
+    lines = text.splitlines()
+    if any(CHART_PROVISION_HEADER.match(line) for line in lines[:20]) or CHART_KIND_CREATE.search(
+        text
+    ):
+        return True, ""
+    non_comment = "\n".join(line for line in lines if not line.lstrip().startswith("#"))
+    if CHART_STACK_RUNTIME.search(non_comment):
+        return False, "full"
+    return False, ""
+
+
+def _pin_requirements(
+    body: str, *, repo_root: Path = REPO_ROOT
+) -> tuple[dict[str, bool], str]:
     try:
         selector = _declaration(body).selector
     except ValueError:
         selector = None
     needed = selector is not None
-    module = selector.split("::", 1)[0] if selector is not None else None
+    if selector is None:
+        return (
+            {
+                "needed": False,
+                "needs_stack": False,
+                "needs_kind": False,
+                "needs_factory_upgrade": False,
+            },
+            "",
+        )
+
+    module = selector.split("::", 1)[0]
     needs_factory_upgrade = module == FACTORY_UPGRADE_MODULE
-    needs_kind = module in KIND_MODULES
-    return {
-        "needed": needed,
-        "needs_stack": needed and not needs_kind,
-        "needs_kind": needs_kind,
-        "needs_factory_upgrade": needs_factory_upgrade,
-    }
+    if module.startswith("charts/curie/ci/") and module.endswith(".sh"):
+        needs_kind, stack_tier = _chart_requirements(module, repo_root)
+    elif module in KIND_MODULES:
+        needs_kind, stack_tier = True, ""
+    elif module.startswith("cli/tests/") and module.endswith(".rs"):
+        needs_kind, stack_tier = False, _rust_stack_tier(module, repo_root)
+    elif module.endswith(".py"):
+        needs_kind, stack_tier = False, _python_stack_tier(module, repo_root)
+    else:
+        needs_kind, stack_tier = False, "full"
+
+    return (
+        {
+            "needed": needed,
+            "needs_stack": bool(stack_tier),
+            "needs_kind": needs_kind,
+            "needs_factory_upgrade": needs_factory_upgrade,
+        },
+        stack_tier,
+    )
 
 
-def _report_needs_curie(event_path: Path) -> int:
+def _report_needs_curie(event_path: Path, *, with_stack_tier: bool = False) -> int:
     output_path = os.environ.get("GITHUB_OUTPUT")
     if not output_path:
         print("Fix pin cargo guard error: GITHUB_OUTPUT is required", file=sys.stderr)
         return 1
 
     try:
-        requirements = _pin_requirements(_body(_event(event_path)))
+        requirements, stack_tier = _pin_requirements(_body(_event(event_path)))
     except ValueError as error:
         print(f"Fix pin declaration error: {error}", file=sys.stderr)
         return 1
@@ -301,6 +811,8 @@ def _report_needs_curie(event_path: Path) -> int:
     lines = "".join(
         f"{key}={'true' if value else 'false'}\n" for key, value in requirements.items()
     )
+    if with_stack_tier:
+        lines += f"stack_tier={stack_tier}\n"
     try:
         with Path(output_path).open("a", encoding="utf-8") as stream:
             stream.write(lines)
@@ -403,7 +915,9 @@ def _is_deterministic_pin_failure(stdout: bytes, stderr: bytes) -> bool:
 def main(argv: Sequence[str] | None = None) -> int:
     arguments = _parser().parse_args(argv)
     if arguments.needs_curie:
-        return _report_needs_curie(arguments.event)
+        return _report_needs_curie(
+            arguments.event, with_stack_tier=arguments.with_stack_tier
+        )
     if not arguments.curie or not arguments.ref:
         print("Fix pin invocation error: --curie and --ref are required", file=sys.stderr)
         return 2

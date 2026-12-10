@@ -1,6 +1,7 @@
 """Database access for agents."""
 
 import uuid
+from collections.abc import Iterable
 from typing import Any
 
 from sqlalchemy import (
@@ -125,6 +126,16 @@ async def list_agents(session: AsyncSession) -> list[Agent]:
 
 async def get_agent(session: AsyncSession, agent_id: uuid.UUID) -> Agent | None:
     return await session.get(Agent, agent_id)
+
+
+async def get_agents_by_ids(
+    session: AsyncSession, agent_ids: Iterable[uuid.UUID]
+) -> dict[uuid.UUID, Agent]:
+    unique_ids = list(dict.fromkeys(agent_ids))
+    if not unique_ids:
+        return {}
+    result = await session.scalars(select(Agent).where(Agent.id.in_(unique_ids)))
+    return {agent.id: agent for agent in result}
 
 
 class RecoveryRetained(Exception):

@@ -26,6 +26,7 @@ import re
 import signal
 import sys
 import tempfile
+import threading
 import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -76,7 +77,31 @@ _HOP_HEADERS = frozenset(
 )
 _STATUS_MAX_BYTES = 64 * 1024
 _STREAM_CHUNK = 64 * 1024
+_READY_POLL_INITIAL_S = 0.025
 _UPLOAD_NAME = re.compile(r"\.upload-[a-z0-9_]{8}")
+
+
+class _UploadFile:
+    """Thread-safe sequential writer for an uploaded staging archive."""
+
+    def __init__(self, fd: int) -> None:
+        self._file = os.fdopen(fd, "wb")
+        self._lock = threading.Lock()
+        self._closed = False
+
+    def write_chunk(self, digest: Any, chunk: bytes) -> None:
+        with self._lock:
+            if self._closed:
+                return
+            digest.update(chunk)
+            self._file.write(chunk)
+
+    def close(self) -> None:
+        with self._lock:
+            if self._closed:
+                return
+            self._closed = True
+            self._file.close()
 
 
 @dataclass
@@ -259,13 +284,16 @@ class Supervisor:
     async def _await_ready(self, lease: Lease) -> None:
         assert self._http is not None
         url = f"http://127.0.0.1:{self._config.child_port}/healthz"
+        max_delay = self._config.ready_poll_s
+        delay = min(_READY_POLL_INITIAL_S, max_delay)
         while lease.child.returncode is None and not lease.ready:
             with contextlib.suppress(aiohttp.ClientError, TimeoutError):
                 async with self._http.get(url, timeout=aiohttp.ClientTimeout(total=1.0)) as resp:
                     if resp.status == 200:
                         lease.ready = True
                         return
-            await asyncio.sleep(self._config.ready_poll_s)
+            await asyncio.sleep(delay)
+            delay = min(delay * 2, max_delay)
 
     async def _reap_while_running(self, lease: Lease) -> None:
         code = await lease.child.wait()
@@ -596,21 +624,24 @@ class Supervisor:
         self._config.state_root.mkdir(parents=True, exist_ok=True, mode=0o711)
         fd, name = tempfile.mkstemp(dir=self._config.state_root, prefix=".upload-")
         archive = Path(name)
+        handed_off = False
+        writer = _UploadFile(fd)
         try:
             digest = hashlib.sha256()
             received = 0
-            with os.fdopen(fd, "wb") as out:
-                async for chunk in request.content.iter_chunked(_STREAM_CHUNK):
-                    received += len(chunk)
-                    if received > length:
-                        return web.json_response({"error": "body exceeds length"}, status=400)
-                    digest.update(chunk)
-                    out.write(chunk)
+            async for chunk in request.content.iter_chunked(_STREAM_CHUNK):
+                received += len(chunk)
+                if received > length:
+                    return web.json_response({"error": "body exceeds length"}, status=400)
+                await asyncio.to_thread(writer.write_chunk, digest, chunk)
+            await asyncio.to_thread(writer.close)
             if received != length:
                 return web.json_response({"error": "truncated staging archive"}, status=400)
-        except BaseException:
-            archive.unlink(missing_ok=True)
-            raise
+            handed_off = True
+        finally:
+            writer.close()
+            if not handed_off:
+                archive.unlink(missing_ok=True)
         # From here the create owns the archive and runs to its end even if
         # this client disconnects. A client that hangs up before the answer
         # never learns whether its claim started, so that claim is ended and

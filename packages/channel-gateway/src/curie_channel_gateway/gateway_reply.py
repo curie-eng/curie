@@ -22,6 +22,8 @@ from .reply_transport import MAX_ACK_BODY_BYTES, BestEffortUnreachableAck
 from .request_replay import request_headers
 from .tls import gateway_verify
 
+_REPLY_ACK_ADAPTER: TypeAdapter[ReplyAck] = TypeAdapter(ReplyAck)
+
 
 @dataclass(frozen=True)
 class GatewayReplyRoute:
@@ -93,7 +95,7 @@ class GatewayReplySink:
                     if error is not None:
                         raise error
                     raise gateway_error(response.status_code)
-                ack = TypeAdapter(ReplyAck).validate_json(body)
+                ack = _REPLY_ACK_ADAPTER.validate_json(body)
                 return (
                     BestEffortUnreachableAck(ref=ack.ref)
                     if response.headers.get(UNREACHABLE_ACK_HEADER) == "1"

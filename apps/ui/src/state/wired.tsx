@@ -1,12 +1,16 @@
-import { createContext, useCallback, useContext, useEffect, useMemo, useState, type ReactNode } from "react";
+import { createContext, useCallback, useContext, useMemo, useState, type ReactNode } from "react";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { getAgents, getConfig, type AgentOut } from "../api/client";
 
 // Fallback workspace name shown while config is loading.
 const DEFAULT_ORG_NAME = "Curie";
+const EMPTY_AGENTS: AgentOut[] = [];
 
-// The real-data layer for the console. It fetches GET /agents and derives whether
-// the account is fresh (onboarding) or has agents (live shell), plus the
-// workspace name from GET /config.
+// The real-data layer for the console. It reads GET /agents through the shared
+// React Query ["agents"] cache (avoiding duplicate /agents fetches alongside
+// useAgents(true) in other views) and derives whether the account is fresh
+// (onboarding) or has agents (live shell), plus the workspace name from
+// GET /config.
 
 export interface JustDeployed {
   name: string;
@@ -32,41 +36,39 @@ export interface WiredData {
 const Ctx = createContext<WiredData | null>(null);
 
 export function WiredProvider({ children }: { children: ReactNode }) {
-  const [agents, setAgents] = useState<AgentOut[]>([]);
-  const [orgName, setOrgName] = useState(DEFAULT_ORG_NAME);
-  const [loading, setLoading] = useState(true);
-  const [error, setError] = useState<string | null>(null);
+  const queryClient = useQueryClient();
   const [justDeployed, setJustDeployed] = useState<JustDeployed | null>(null);
-  const [reloadKey, setReloadKey] = useState(0);
 
-  const refetch = useCallback(() => setReloadKey((n) => n + 1), []);
+  const agentsQuery = useQuery({
+    queryKey: ["agents"],
+    queryFn: () => getAgents(),
+  });
 
-  useEffect(() => {
-    let live = true;
-    setLoading(true);
-    setError(null);
-    getAgents()
-      .then((data) => {
-        if (!live) return;
-        setAgents(data);
-        setLoading(false);
-      })
-      .catch((e: unknown) => {
-        if (!live) return;
-        setError(String(e));
-        setLoading(false);
-      });
-    // Org name is chrome-only; a failure here must not block the agent list, so
-    // it swallows errors and keeps the default rather than surfacing on `error`.
-    getConfig()
-      .then((cfg) => {
-        if (live && cfg.org_name) setOrgName(cfg.org_name);
-      })
-      .catch(() => {});
-    return () => {
-      live = false;
-    };
-  }, [reloadKey]);
+  // Org name is chrome-only; a failure here must not block the agent list, so
+  // it swallows errors and keeps the default rather than surfacing on `error`.
+  const configQuery = useQuery({
+    queryKey: ["config"],
+    queryFn: async () => {
+      try {
+        return await getConfig();
+      } catch {
+        return { org_name: DEFAULT_ORG_NAME };
+      }
+    },
+  });
+
+  const refetch = useCallback(() => {
+    void queryClient.refetchQueries({ queryKey: ["agents"] }, { cancelRefetch: false });
+    void queryClient.refetchQueries({ queryKey: ["config"] }, { cancelRefetch: false });
+  }, [queryClient]);
+
+  const markDeployed = useCallback((d: JustDeployed) => setJustDeployed(d), []);
+  const clearDeployed = useCallback(() => setJustDeployed(null), []);
+
+  const agents = agentsQuery.data ?? EMPTY_AGENTS;
+  const orgName = configQuery.data?.org_name || DEFAULT_ORG_NAME;
+  const loading = agentsQuery.isPending || (agentsQuery.isFetching && agentsQuery.data === undefined);
+  const error = agentsQuery.error ? String(agentsQuery.error) : null;
 
   const value = useMemo<WiredData>(
     () => ({
@@ -77,10 +79,10 @@ export function WiredProvider({ children }: { children: ReactNode }) {
       error,
       refetch,
       justDeployed,
-      markDeployed: (d) => setJustDeployed(d),
-      clearDeployed: () => setJustDeployed(null),
+      markDeployed,
+      clearDeployed,
     }),
-    [agents, orgName, loading, error, refetch, justDeployed],
+    [agents, orgName, loading, error, refetch, justDeployed, markDeployed, clearDeployed],
   );
 
   return <Ctx.Provider value={value}>{children}</Ctx.Provider>;

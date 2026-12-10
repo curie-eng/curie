@@ -36,15 +36,6 @@ OVERLAY = REPO_ROOT / "tools" / "oidc-e2e" / "compose.local-oidc.yaml"
 PTO = oidc_e2e._two_owner_support()
 #: `!override` (2.24.4) and inline `configs.content` (2.23.1).
 MIN_COMPOSE = (2, 24, 4)
-#: The services `validate_isolated_override` checks for a registry image.
-VALIDATED_IMAGES = (
-    "curie-api",
-    "curie-worker",
-    "curie-dispatcher",
-    "curie-channel-gateway",
-    "curie-runner",
-    "curie-ui",
-)
 
 
 def isolation_env() -> list[str]:

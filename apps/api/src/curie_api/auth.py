@@ -118,7 +118,7 @@ async def authenticate_administrator(
             # A principal-bound session is only as live as its principal: the
             # bare session row doesn't know the principal was disabled, its
             # tenant suspended, or the issuer changed out from under it.
-            if await authorized_console_principal(session, token) is None:
+            if await authorized_console_principal(session, token, live_row=row) is None:
                 row = None
     if row is not None:
         subject = (

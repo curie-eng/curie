@@ -3,8 +3,8 @@
 One advisory plan review, five counted diff rounds, the execution's own
 timing, findings kept for every refusal, and a run that continues across
 prompts in the same session. Drives ``examples/dark-factory/hooks/review_gate.py``
-the way Claude Code does (one subprocess per hook event, JSON on stdin) on real
-Git checkouts, through the helpers of ``test_dark_factory_review_gate.py``.
+through its real ``main()`` entrypoint on real Git checkouts via
+``examples/tests/_dark_factory_review_support.py``.
 Exact cutoff instants run the hook in process with its UTC clock replaced.
 
 The name prefixes select the acceptance criteria: ``test_advisory_plan_*``
@@ -18,10 +18,8 @@ cap's own ``review_refused`` line (cause ``round_cap``).
 
 from __future__ import annotations
 
-import importlib.util
 import json
 import os
-import sys
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -30,25 +28,10 @@ import pytest
 from curie_api import factory_ci
 from curie_runner.sender_frame import frame_user_turn
 
+from examples.tests import _dark_factory_review_support as gate
+
 pytestmark = pytest.mark.xdist_independent
 
-
-def _load_gate_helpers() -> Any:
-    """The review gate test module, loaded by path: ``examples/tests`` is no package."""
-    path = Path(__file__).resolve().with_name("test_dark_factory_review_gate.py")
-    spec = importlib.util.spec_from_file_location("dark_factory_review_policy_helpers", path)
-    assert spec is not None and spec.loader is not None
-    module = importlib.util.module_from_spec(spec)
-    previous = sys.dont_write_bytecode
-    sys.dont_write_bytecode = True
-    try:
-        spec.loader.exec_module(module)
-    finally:
-        sys.dont_write_bytecode = previous
-    return module
-
-
-gate = _load_gate_helpers()
 Session = gate.Session
 PLAN, DIFF, PUBLISH, REPORT = gate.PLAN, gate.DIFF, gate.PUBLISH, gate.REPORT
 SOURCE, TEST, ISSUE = gate.SOURCE, gate.TEST, gate.ISSUE
@@ -690,7 +673,7 @@ def test_subagent_type_omitted_or_blank_still_infers_the_plan_reviewer(
 
 def test_timing_issue_read_reaches_the_hook_through_hooks_json(tmp_path: Path) -> None:
     s = _session(tmp_path, auto_issue_read=False)
-    run = gate.HooksJsonRuntime(s)
+    run = gate.HooksJsonRuntime(s, subprocess_mode=False)
     (out,) = run.dispatch("UserPromptSubmit", prompt=ISSUE)
     assert gate.contract() in gate.context_of(out)
     run.post("PostToolUse", "Skill", tool_input={"skill": gate.WORKFLOW_SKILL}, tool_response="ok")
