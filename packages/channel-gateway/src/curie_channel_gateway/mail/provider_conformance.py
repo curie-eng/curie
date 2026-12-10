@@ -29,8 +29,10 @@ from typing import Protocol
 from .provider import (
     FAILURE_CAUSE_MAX_CHARS,
     FAILURE_KINDS,
+    AttachmentProvider,
     Failure,
     FailureKind,
+    MailAttachment,
     MailProvider,
     Message,
 )
@@ -40,6 +42,7 @@ __all__ = [
     "Check",
     "ConformanceFailure",
     "MailProviderSubject",
+    "check_attachments",
 ]
 
 # The operations a subject can be asked to make fail on their next call.
@@ -397,6 +400,32 @@ def check_causes(subject: MailProviderSubject) -> None:
             "a bounded cause",
             len(result.cause),
         )
+
+
+def check_attachments(
+    provider: AttachmentProvider, message_id: str, expected: MailAttachment, content: bytes,
+) -> None:
+    """Run against a seeded nonempty file, with its service ID and expected metadata."""
+    if not content:
+        raise ValueError("the attachment fixture must contain at least one byte")
+    first = provider.list_attachments(message_id)
+    _require(
+        isinstance(first, tuple) and first.count(expected) == 1,
+        "attachments", "the seeded file's exact metadata once", "metadata mismatch",
+    )
+    _require(
+        provider.list_attachments(message_id) == first,
+        "attachments", "stable metadata across reads", "metadata changed",
+    )
+    result = provider.fetch_attachment(message_id, expected.id, max_bytes=len(content))
+    _require(
+        result == content, "attachments", "exact file bytes at the size limit", "content mismatch",
+    )
+    refusal = provider.fetch_attachment(message_id, expected.id, max_bytes=len(content) - 1)
+    _require(
+        isinstance(refusal, Failure) and refusal.kind == "too_large",
+        "attachments", "too_large for a smaller byte limit", "missing bounded refusal",
+    )
 
 
 CHECKS: tuple[Check, ...] = (

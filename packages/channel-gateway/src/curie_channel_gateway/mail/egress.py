@@ -24,6 +24,7 @@ from channel_protocol import (
 from pydantic import TypeAdapter, ValidationError
 
 from .adapter import APPROVAL_CARD_REF_PREFIX, APPROVER_FIELD_LABEL, CHANNEL_KIND, MailAdapter
+from .provider import Failure
 
 logger = logging.getLogger(__name__)
 
@@ -149,6 +150,22 @@ class EgressHandler(BaseHTTPRequestHandler):
 
     def do_GET(self) -> None:
         path = urllib.parse.urlparse(self.path).path
+        if path.startswith("/attachments/"):
+            if not self._authenticated():
+                return self._respond(401, {"detail": "missing or invalid credential"})
+            handle = path.removeprefix("/attachments/")
+            content = self.adapter.fetch_attachment(handle)
+            if content is None:
+                return self._respond(404, {"detail": "unknown attachment"})
+            if isinstance(content, Failure):
+                fetch_status = 413 if content.kind == "too_large" else 502
+                return self._respond(fetch_status, {"detail": "attachment fetch failed"})
+            self.send_response(200)
+            self.send_header("Content-Type", "application/octet-stream")
+            self.send_header("Content-Length", str(len(content)))
+            self.end_headers()
+            self.wfile.write(content)
+            return
         if path == HEALTH_PATH:
             return self._respond(200, {"status": "ok"})
         if path == STATUS_PATH:
@@ -168,10 +185,13 @@ class EgressHandler(BaseHTTPRequestHandler):
             )
         self._respond(404, {"detail": "not found"})
 
-    def do_POST(self) -> None:
+    def _authenticated(self) -> bool:
         secret = self.adapter.config.egress_secret
         presented = (self.headers.get(ADAPTER_SECRET_HEADER) or "").encode("utf-8", "replace")
-        if not secret or not hmac.compare_digest(presented, secret.encode()):
+        return bool(secret) and hmac.compare_digest(presented, secret.encode())
+
+    def do_POST(self) -> None:
+        if not self._authenticated():
             logger.warning("request refused: invalid adapter credential")
             return self._respond(401, {"detail": "missing or invalid credential"})
         if self.headers.get("Transfer-Encoding"):

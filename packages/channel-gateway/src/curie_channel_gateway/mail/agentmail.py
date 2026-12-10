@@ -31,7 +31,6 @@ from .config import MailAdapterConfig
 from .provider import (
     ACCEPTED,
     FAILURE_CAUSE_MAX_CHARS,
-    INTERFACE_VERSION,
     UNVERIFIABLE,
     Accepted,
     Failure,
@@ -311,7 +310,7 @@ class AgentMailProvider:
     """
 
     name = "agentmail"
-    interface_version = INTERFACE_VERSION
+    interface_version = (1, 0)
     verifies_senders = False
     sent_visible_within = 0.0
 

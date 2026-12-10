@@ -533,6 +533,13 @@ class MailState:
     def settle_without_turn(self, message_id: str, state: str) -> None:
         with self.transaction() as connection:
             connection.execute(
+                "DELETE FROM metadata WHERE key IN ("
+                "SELECT 'attachment:' || json_extract(file.value, '$.id') "
+                "FROM deliveries, json_each(deliveries.turn_json, '$.attachments') AS file "
+                "WHERE deliveries.message_id=?)",
+                (message_id,),
+            )
+            connection.execute(
                 "UPDATE deliveries SET state=?, summary_json=?, turn_json=NULL, updated_at=? "
                 "WHERE message_id=?",
                 (state, _receipt_json(message_id), time.time(), message_id),
@@ -564,11 +571,43 @@ class MailState:
                 return True
             return False
 
-    def store_turn(self, message_id: str, turn: dict[str, Any]) -> None:
+    def attachment_source(
+        self, handle: str, inbox: str, binding: str,
+    ) -> tuple[str, str] | None:
+        with self.lock:
+            row = self.connection.execute(
+                "SELECT d.message_id, json_extract(m.value, '$.file_id') "
+                "FROM metadata m JOIN deliveries d "
+                "ON d.message_id=json_extract(m.value, '$.message_id') "
+                "WHERE m.key=? AND json_extract(m.value, '$.inbox')=? "
+                "AND json_extract(m.value, '$.binding')=? "
+                "AND d.state IN ('ingress_pending', 'accepted')",
+                (f"attachment:{handle}", inbox, binding),
+            ).fetchone()
+        return (row[0], row[1]) if row else None
+
+    def store_turn(
+        self, message_id: str, turn: dict[str, Any], *,
+        attachment_ids: Mapping[str, str] | None = None, binding: str = "",
+    ) -> None:
         now = time.time()
         conversation_id = str(turn["conversation_id"])
         reply_ref = str(turn["reply_ref"])
         with self.transaction() as connection:
+            if attachment_ids:
+                connection.executemany(
+                    "INSERT INTO metadata(key, value) VALUES(?, ?)",
+                    [
+                        (
+                            f"attachment:{handle}",
+                            json.dumps({
+                                "message_id": message_id, "file_id": file_id,
+                                "inbox": turn["address"], "binding": binding,
+                            }),
+                        )
+                        for handle, file_id in attachment_ids.items()
+                    ],
+                )
             connection.execute(
                 "UPDATE deliveries SET turn_json=?, state='ingress_pending', updated_at=? "
                 "WHERE message_id=?",
