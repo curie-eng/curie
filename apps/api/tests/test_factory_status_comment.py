@@ -2587,7 +2587,12 @@ def test_merged_lineage_state_refreshes_previously_finalized_comments_idempotent
         assert updated["body"].startswith("## Run outcome\n")
         assert "- **Delivered:** a new pull request — " in updated["body"]
         assert "- **Publication:** recorded as succeeded by the platform" in updated["body"]
-        assert "- **Checks:** not recorded by the platform" in updated["body"]
+        # The reconciler's CI gate settled this request on the fixture's green
+        # checks, so the platform recorded its own settlement for it.
+        assert (
+            f"- **Checks:** passed on head `{HEAD_A[:7]}` (platform recorded CI settlement)"
+            in updated["body"]
+        )
         assert "- **Next owner:** unknown (nothing reported)" in updated["body"]
         assert "- **Next action:** unknown (nothing reported)" in updated["body"]
         assert (

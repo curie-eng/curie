@@ -23,12 +23,14 @@ from typing import Any
 
 import pytest
 from curie_api import factory_notices
+from curie_api.config import get_settings
 from curie_api.factory_comment_text import marker_for
 from curie_api.factory_notices import FINAL_MARKER
 from curie_api.factory_run_handoff import RunHandoff
 from curie_api.forges.jira_cloud.adf import from_markdown, to_markdown
+from curie_api.forges.registry import forges_registry
 from curie_api.forges.types import PullRequest, PullRequestRef, PullRequestState
-from forge_fakes.github import REPO
+from forge_fakes.github import REPO, REPO_ID
 from forge_fakes.github_comments import (  # noqa: F401  (fixtures)
     HEAD_A,
     HEAD_B,
@@ -343,7 +345,9 @@ def test_a_new_pull_request_completion_leads_with_the_outcome(admitted: Any) -> 
     assert body.startswith("## Run outcome\n")
     assert f"- **Delivered:** a new pull request — [{REPO}#77]({PR_URL})" in body
     assert "- **Publication:** recorded as succeeded by the platform" in body
-    assert "- **Checks:** not recorded by the platform" in body
+    # The reconciler's CI gate settled this request on the fixture's green
+    # checks, so the platform recorded its own settlement for it.
+    assert f"- **Checks:** passed on head `{HEAD_A[:7]}` (platform recorded CI settlement)" in body
     assert "- **Next owner:** human (agent reported)" in body
     assert "- **Next action:** Review the pull request (agent reported)" in body
     assert "- **Human decision now:** Approve the migration plan (agent reported)" in body
@@ -404,6 +408,20 @@ def test_a_settlement_recorded_under_another_work_item_never_shows_in_the_lead(
     _start_running(client, request_id)
     work_item_id = _request(number)["work_item_id"]
     other_item = _request(other)["work_item_id"]
+    # The pull request's head has moved on, so the CI gate settles this request
+    # green without recording a settlement of its own (the gate records one
+    # only when the pull head is the published head): the event filed below
+    # stays the only settlement citing this request, so the lead it renders
+    # turns on the work-item scope alone.
+    sink.pull_script = [
+        {
+            "head": {
+                "sha": HEAD_B,
+                "ref": "curie/pr-77",
+                "repo": {"id": REPO_ID, "full_name": REPO},
+            }
+        }
+    ]
     _attach_publication(work_item_id, status="succeeded", pr=77)
     lineage = _rows(
         "SELECT publication_lineage_id FROM curie.work_items WHERE id = :id",
@@ -421,6 +439,9 @@ def test_a_settlement_recorded_under_another_work_item_never_shows_in_the_lead(
     sink.requests.clear()
     _reconcile()
 
+    # The moved pull head still settles this request green; with no settlement
+    # of its own recorded, the event filed above is the only one citing it.
+    assert _request(number)["status"] == "completed"
     (comment,) = _marked(sink, request_id)
     body = comment["body"]
     assert "- **Checks:** not recorded by the platform" in body
@@ -498,10 +519,16 @@ def test_an_unchanged_continuation_says_why_and_never_claims_a_new_pr(
     _attach_publication(work_item_id, status="succeeded", pr=77)
     _reconcile()
 
+    # The relabel objective must open with the issue link under the code host's
+    # web origin — the link admission writes — or the unchanged-follow-up
+    # classification cannot recognize the relabel.
+    code_host = forges_registry(get_settings()).github_code_host()
+    assert code_host is not None
+    relabel = f"{code_host.html_base}/{REPO}/issues/{number}"
     follow_up = _insert_revision(
         work_item_id,
         number,
-        f"https://github.com/{REPO}/issues/{number}\n\nA relabel asked for another look.",
+        f"{relabel}\n\nA relabel asked for another look.",
         ISSUE_REPLY,
     )
     _start_running(client, follow_up)
