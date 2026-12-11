@@ -1,12 +1,17 @@
 """The console integration seed exercises the API against a migrated empty database."""
 
+import asyncio
 import importlib.util
 import json
+import uuid
 from pathlib import Path
 from typing import Any
 
+from curie_api.config import get_settings
+from curie_api.factory_decisions import ScheduledGovernedWorkItems
 from curie_api.main import create_app
 from fastapi.testclient import TestClient
+from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 
 def test_factory_seed_exposes_console_facts(isolated_migration_db: Any, capsys: Any) -> None:
@@ -18,8 +23,6 @@ def test_factory_seed_exposes_console_facts(isolated_migration_db: Any, capsys: 
     spec.loader.exec_module(seed)
     seed.main()
     ids = json.loads(capsys.readouterr().out)
-    from curie_api.config import get_settings
-
     headers = {"X-API-Key": get_settings().api_key}
     with TestClient(create_app()) as client:
         response = client.get("/work-items", headers=headers)
@@ -44,4 +47,20 @@ def test_factory_seed_exposes_console_facts(isolated_migration_db: Any, capsys: 
             f"/agents/{ids['agent_id']}/versions/{ids['version_id']}/files", headers=headers
         )
         assert files.status_code == 200, files.text
-        assert len([f for f in files.json()["files"] if f["path"].startswith("agents/")]) == 2
+        paths = {f["path"] for f in files.json()["files"]}
+        assert len([path for path in paths if path.startswith("agents/")]) == 2
+        assert len([path for path in paths if path.startswith("skills/")]) == 2
+
+    async def check_binding() -> None:
+        engine = create_async_engine(get_settings().database_url)
+        try:
+            sessions = async_sessionmaker(engine)
+            async with sessions() as session:
+                governed = ScheduledGovernedWorkItems()
+                item = await governed.lookup(session, uuid.UUID(ids["scheduled_work_item_id"]))
+                assert item is not None
+                assert await governed.recheck(session, item)
+        finally:
+            await engine.dispose()
+
+    asyncio.run(check_binding())

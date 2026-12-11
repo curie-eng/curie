@@ -14,6 +14,7 @@ from curie_api.config import get_settings
 from curie_api.factory_decisions import mark_github_posted
 from curie_api.main import create_app
 from curie_api.models import (
+    AgentChannel,
     ExecutionRequest,
     FactoryAutonomyPolicy,
     FactoryAutonomyWorkflow,
@@ -63,10 +64,14 @@ async def _facts(agent: uuid.UUID) -> dict[str, str]:
         uuid.uuid4() for _ in range(5)
     )
     now = datetime.now(UTC)
+    binding_id = uuid.uuid4()
     engine = create_async_engine(get_settings().database_url)
     sessions = async_sessionmaker(engine, expire_on_commit=False)
     try:
         async with sessions.begin() as session:
+            session.add(
+                AgentChannel(id=binding_id, agent_id=agent, kind="github", address=REPOSITORY)
+            )
             for item_id, issue, label in ((selected, "101", "selected"), (scheduled, "102", None)):
                 session.add(
                     WorkItem(
@@ -134,7 +139,7 @@ async def _facts(agent: uuid.UUID) -> dict[str, str]:
                     work_item_key="ci-test",
                     generation=1,
                     agent_id=agent,
-                    binding_id=uuid.uuid4(),
+                    binding_id=binding_id,
                     request_id=scheduled_request,
                     policy_level=1,
                     policy_version=1,
