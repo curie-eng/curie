@@ -85,7 +85,8 @@ async function stubWorkItems(page: Page, items: object[]) {
 
 async function openWorkItems(page: Page) {
   await page.goto("/?api=1");
-  await page.getByRole("navigation").getByText("Work items", { exact: true }).click();
+  await page.getByRole("navigation").getByText("Factory", { exact: true }).click();
+  await page.getByRole("button", { name: "Work items", exact: true }).click();
 }
 
 test("lists work items and opens a detail with the CI unavailable reason", async ({ page }) => {

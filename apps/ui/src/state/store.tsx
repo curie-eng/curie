@@ -45,12 +45,15 @@ export function initialState(): AppState {
   // paint shows the view that entry recorded. A fresh load has none and stays
   // on Overview. A Settings path names its own view and ignores the entry.
   const recorded = typeof window === "undefined" ? null : restoredNav(window.history.state);
-  const nav = pathname === "/" && recorded ? recorded : route.nav;
+  const rawNav = pathname === "/" && recorded ? recorded : route.nav;
+  // Work items now lives on the Factory page; the id still opens it there.
+  const nav = rawNav === "work-items" ? "factory" : rawNav;
   return {
     nav,
     settingsSection: route.settingsSection,
     env: "prod",
     obsTab: "traces",
+    factoryTab: rawNav === "work-items" ? "work-items" : "overview",
     modal: null,
     toast: null,
     confetti: false,
@@ -69,6 +72,9 @@ export function initialState(): AppState {
 export function reducer(s: AppState, a: Action): AppState {
   switch (a.type) {
     case "go":
+      if (a.nav === "work-items") {
+        return { ...s, nav: "factory", factoryTab: "work-items", agentDetail: null, traceOpen: null, tracesAgentId: null, logsPod: null };
+      }
       return { ...s, nav: a.nav, agentDetail: null, traceOpen: null, tracesAgentId: null, logsPod: null };
     case "settingsSection":
       return {
@@ -82,10 +88,12 @@ export function reducer(s: AppState, a: Action): AppState {
       };
     case "locate": {
       const route = routeForPath(a.pathname);
-      const nav = a.pathname === "/" && a.nav && SHARED_NAV.has(a.nav) ? a.nav : route.nav;
+      const located = a.pathname === "/" && a.nav && SHARED_NAV.has(a.nav) ? a.nav : route.nav;
+      const nav = located === "work-items" ? "factory" : located;
       return {
         ...s,
         nav,
+        factoryTab: located === "work-items" ? "work-items" : s.factoryTab,
         settingsSection: route.settingsSection,
         agentDetail: null,
         traceOpen: null,
@@ -114,6 +122,8 @@ export function reducer(s: AppState, a: Action): AppState {
       // A manual tab switch clears any sandbox-logs prefill (openLogs sets the
       // tab directly, so its prefill survives; a subsequent user click drops it).
       return { ...s, obsTab: a.tab, traceOpen: null, tracesAgentId: null, logsPod: null };
+    case "setFactoryTab":
+      return { ...s, factoryTab: a.tab };
     case "viewTraces":
       // Jump to the Traces tab pre-filtered to one agent.
       return {
@@ -198,6 +208,7 @@ function hasCoreChanged(prev: AppState, next: AppState): boolean {
     next.settingsSection !== prev.settingsSection ||
     next.env !== prev.env ||
     next.obsTab !== prev.obsTab ||
+    next.factoryTab !== prev.factoryTab ||
     next.confettiDone !== prev.confettiDone ||
     next.deploying !== prev.deploying ||
     next.agentDetail !== prev.agentDetail ||
