@@ -666,10 +666,6 @@ def connector_mcp_entries(
     }
 
 
-# One file larger than this is left out of the files listing, not truncated.
-MAX_TEXT_FILE_BYTES = 1024 * 1024
-
-
 def _collect_text_files(root: Path) -> list[tuple[str, str]]:
     """The bundle's known text files as (bundle-relative posix path, content).
 
@@ -691,8 +687,6 @@ def _collect_text_files(root: Path) -> list[tuple[str, str]]:
 
     files: list[tuple[str, str]] = []
     for path in candidates:
-        if path.stat().st_size > MAX_TEXT_FILE_BYTES:
-            continue
         try:
             content = path.read_text("utf-8")
         except UnicodeDecodeError:

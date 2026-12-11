@@ -123,15 +123,12 @@ def test_read_bundle_text_files_lists_every_json_and_md_under_evals() -> None:
     assert returned["evals/question-format.md"] == "# Format\n"
 
 
-def test_read_bundle_text_files_leaves_out_binary_and_oversized_evals() -> None:
-    # Incompressible enough to stay under the archive compression-ratio guard.
-    big = "".join(hashlib.sha256(str(i).encode()).hexdigest() for i in range(16_385))
+def test_read_bundle_text_files_leaves_out_a_binary_eval_file() -> None:
     files: dict[str, str | bytes] = {
         "plugin.json": MANIFEST,
         "evals/cases.json": "[]",
         "evals/ok.md": "ok",
         "evals/binary.json": b"\xff\xfe\x00\x80",
-        "evals/huge.md": big,
     }
     returned = dict(bundles.read_bundle_text_files(_tar_gz(files)))
     assert {p for p in returned if p.startswith("evals/")} == {"evals/cases.json", "evals/ok.md"}
