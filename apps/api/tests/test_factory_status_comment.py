@@ -905,6 +905,13 @@ def test_old_shape_comment_is_rewritten_in_place(admitted: Any) -> None:  # noqa
     (comment,) = _marked(sink, request_id)
     comment_id = comment["id"]
     comment["body"] = f"Old status text\n\nStatus: QUEUED\n\n{marker_for(request_id)}\n"
+    _execute(
+        "UPDATE curie.factory_terminal_notices SET comment_id = NULL, comment_list = NULL, "
+        "posted_at = NULL, rendered_digest = NULL, scan_page = 1 "
+        "WHERE execution_request_id = :id",
+        {"id": request_id},
+    )
+    assert _notices(request_id)[0]["comment_id"] is None
     sink.requests.clear()
 
     _start_running(client, request_id)
@@ -912,6 +919,7 @@ def test_old_shape_comment_is_rewritten_in_place(admitted: Any) -> None:  # noqa
 
     (updated,) = _marked(sink, request_id)
     assert updated["id"] == comment_id
+    assert _notices(request_id)[0]["comment_id"] == comment_id
     assert updated["body"].startswith("Curie · ")
     assert "<details><summary>Details</summary>" in updated["body"]
     assert "Old status text" not in updated["body"]
