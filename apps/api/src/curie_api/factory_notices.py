@@ -839,7 +839,7 @@ def status_body(
             ((i, stage) for i, stage in enumerate(stages, 1) if stage.state == "current"), None
         )
         first_line = (
-            f"Curie · {current[1].label} ({current[0]} of {len(stages)})"
+            f"Curie · {safe_tracker_line(current[1].label)} ({current[0]} of {len(stages)})"
             if current else "Curie · starting"
         )
     parts: list[str] = [context_line] if context_line else []

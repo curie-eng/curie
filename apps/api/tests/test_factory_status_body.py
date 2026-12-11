@@ -6,6 +6,7 @@ import asyncio
 import json
 import uuid
 import xml.etree.ElementTree as ET
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
@@ -111,6 +112,18 @@ def _view(round_label: str | None = "round 1 of 3") -> PhaseView:
         reviewer_model=None,
         staged=False,
     )
+
+
+def test_stage_headline_stays_one_inert_line() -> None:
+    view = _view()
+    current = replace(view.stages[1], label="Plan\n@reviewers")
+    view = replace(view, stages=(view.stages[0], current, view.stages[2]))
+    body = status_body(
+        request_id=REQUEST, card_url=None, pill_label="RUNNING", phase_view=view,
+        result=None, final=False, pr_url=None, awaiting_answer=False,
+    )
+    assert body.splitlines()[0] == "Curie · Plan @\u200breviewers (2 of 3)"
+    assert "@reviewers" not in body
 
 
 def test_questions_only_status_says_waiting_on_answers() -> None:
