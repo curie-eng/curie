@@ -4111,7 +4111,7 @@ class Preflight:
     def model_usage(self) -> float | None:
         """OpenRouter's cumulative USD usage for the model key, or None."""
 
-        if not self.config.model_api_key:
+        if not self.config.model_api_key or not self.config.model_api_key.startswith("sk-or-"):
             return None
         try:
             status, body = http_json(

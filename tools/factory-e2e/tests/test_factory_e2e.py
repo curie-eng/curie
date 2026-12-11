@@ -1109,6 +1109,34 @@ def test_chart_renders_the_real_model_from_install_values(tmp_path: Path) -> Non
     assert f"- name: CURIE_MODEL\n              value: {json.dumps(config.model)}" in template
 
 
+@pytest.mark.parametrize("key", [None, "sk-ant-oat-example", "unrecognized-key"])
+def test_model_usage_does_not_send_non_openrouter_credentials(
+    key: str | None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    preflight = object.__new__(fe.Preflight)
+    preflight.config = type("Config", (), {"model_api_key": key})()
+
+    def refuse_request(*args: Any, **kwargs: Any) -> Any:
+        pytest.fail("non-OpenRouter credentials must not be sent to OpenRouter")
+
+    monkeypatch.setattr(fe, "http_json", refuse_request)
+    assert preflight.model_usage() is None
+
+
+def test_model_usage_reads_openrouter_usage(monkeypatch: pytest.MonkeyPatch) -> None:
+    preflight = object.__new__(fe.Preflight)
+    preflight.config = type("Config", (), {"model_api_key": "sk-or-example"})()
+    requests: list[tuple[str, str, dict[str, str]]] = []
+
+    def fake_request(method: str, url: str, *, headers: dict[str, str]) -> tuple[int, Any]:
+        requests.append((method, url, headers))
+        return 200, {"data": {"usage": 1.25}}
+
+    monkeypatch.setattr(fe, "http_json", fake_request)
+    assert preflight.model_usage() == 1.25
+    assert requests == [("GET", fe.OPENROUTER_KEY_URL, {"Authorization": "Bearer sk-or-example"})]
+
+
 def test_usage_record_waits_for_the_counter_and_reports_a_positive_delta() -> None:
     readings = iter([10.0, 10.0, 10.25])
     record = fe.usage_record(10.0, lambda: next(readings), has_key=True, attempts=3, pause=0)
