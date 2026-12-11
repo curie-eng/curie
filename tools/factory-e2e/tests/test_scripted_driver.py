@@ -2408,9 +2408,10 @@ def test_enabled_gateway_builds_and_imports_the_dispatcher_image_the_chart_names
         slack_api_base_url="http://192.0.2.1:7/api/",
     )
     assert values["dispatcher"]["slack"]["botToken"], "the gateway is enabled"
+    run.extend_install_values(values)
     image = values["dispatcher"]["image"]
     chart_image = f"{image['repository']}:{image['tag']}"
-    assert chart_image == sk.GATEWAY_IMAGE
+    assert chart_image == f"curie-dispatcher:publication-{run.run_id}"
 
     monkeypatch.setattr(sk.shutil, "which", lambda binary: f"/usr/bin/{binary}")
     monkeypatch.setattr(sk.ScriptedRun, "check_disk", lambda _self, _stage, **_kwargs: None)
