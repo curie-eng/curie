@@ -1115,6 +1115,7 @@ def _public_question_thread(stack: Stack, item: uuid.UUID) -> str:
     return root
 
 
+@pytest.mark.parametrize("stack", ["private"], indirect=True)
 @pytest.mark.parametrize(
     ("surface", "state", "linked"),
     [
@@ -1132,9 +1133,12 @@ def test_needs_answer_posts_once_only_on_the_stored_surface(
 ) -> None:
     _, request, item, epoch, origin = _kickoff_run(stack)
     public = _public_question_thread(stack, item)
-    seed_identity_graph(_rows, item, {
-        "links": [["requester", "U0EXAMPLE3", not linked]],
-    }, identity=stack.identity)
+    seed_identity_graph(
+        _rows,
+        item,
+        {"links": [["requester", "U0EXAMPLE3", False]]},
+        identity=stack.identity,
+    )
     if linked:
         _rows(
             "UPDATE curie.factory_slack_threads SET requester_slack_user = 'U0EXAMPLE3' "
@@ -1155,6 +1159,11 @@ def test_needs_answer_posts_once_only_on_the_stored_surface(
     for root in (origin, public):
         assert all(_QUESTION_NOTIFY not in body for body in _texts(stack, root))
     _finish_questions(stack, request, epoch)
+    if not linked:
+        _rows(
+            "UPDATE curie.identity_links SET revoked_at = now() "
+            "WHERE provider_native_id = 'U0EXAMPLE3' AND revoked_at IS NULL",
+        )
     if state == "answered":
         _rows(
             "UPDATE curie.factory_question_rounds SET state = 'answered' "
