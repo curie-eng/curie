@@ -1064,7 +1064,14 @@ def test_the_request_view_beside_an_older_replica_reports_only_a_posted_round(
     assert (_view(unasked)["status"], _view(unasked)["questions_posted"]) == ("running", False)
 
 
-def test_a_new_slack_worker_reads_a_round_written_by_an_unaddressed_api(stack: Stack) -> None:
+@pytest.mark.parametrize(
+    ("addressed_surface", "expected_posts"),
+    [(None, ["card"]), ("slack_origin", ["card", "needs_answer"])],
+    ids=["unaddressed", "slack_origin"],
+)
+def test_a_new_slack_worker_reads_rounds_with_and_without_an_address(
+    stack: Stack, addressed_surface: str | None, expected_posts: list[str]
+) -> None:
     request, item = stack.admit(1271)
     epoch = stack.start(request)
     _kickoff_thread(stack, item, request, requester_slack_user="U0EXAMPLE1")
@@ -1075,6 +1082,13 @@ def test_a_new_slack_worker_reads_a_round_written_by_an_unaddressed_api(stack: S
         "VALUES (:item, :request, 1, 'outstanding', :digest, now())",
         {"item": item, "request": request, "digest": "ab" * 32},
     )
+    if addressed_surface is not None:
+        tr._exec(
+            "UPDATE curie.factory_question_rounds "
+            "SET addressed_login = :login, addressed_surface = :surface "
+            "WHERE work_item_id = :item",
+            {"item": item, "login": intake.WRITER["login"], "surface": addressed_surface},
+        )
     finished = stack.client.post(
         f"/v1/internal/work-items/requests/{request}/finish",
         headers=stack.internal,
@@ -1091,7 +1105,7 @@ def test_a_new_slack_worker_reads_a_round_written_by_an_unaddressed_api(stack: S
     stack.drain(fresh=True)
 
     assert "Waiting on answers" in _last_card(stack, item)
-    assert _post_kinds(item) == ["card"]
+    assert _post_kinds(item) == expected_posts
 
 
 # Guard: every reader and writer of the round state is covered above --------------------
