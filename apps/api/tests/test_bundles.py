@@ -273,6 +273,9 @@ def test_read_version_files_returns_bundle_text_surfaces(
     agent_id, version_id = _create_version(client, auth_headers)
     files = _valid_files()
     files["evals/cases.json"] = '[{"name": "greets", "input": "hi"}]'
+    files["agents/reviewer.md"] = "# Reviewer\n"
+    files["agents/nested/x.md"] = "# Nested\n"
+    files["agents/notes.txt"] = "Notes\n"
     archive = _tar_gz(files)
     put = client.put(
         f"/agents/{agent_id}/versions/{version_id}/bundle",
@@ -288,11 +291,13 @@ def test_read_version_files_returns_bundle_text_surfaces(
     returned = {f["path"]: f["content"] for f in resp.json()["files"]}
     assert set(returned) == {
         ".claude-plugin/plugin.json",
+        "agents/reviewer.md",
         "evals/cases.json",
         "skills/alpha/SKILL.md",
         "skills/beta/SKILL.md",
     }
     assert returned[".claude-plugin/plugin.json"] == MANIFEST
+    assert returned["agents/reviewer.md"] == "# Reviewer\n"
     assert returned["skills/alpha/SKILL.md"] == _skill("alpha")
     assert returned["evals/cases.json"] == '[{"name": "greets", "input": "hi"}]'
 
