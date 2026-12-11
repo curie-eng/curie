@@ -1583,7 +1583,9 @@ def test_budget_failure_comment_identifies_the_limit_or_admits_it_is_unknown(
     else:
         assert field in headline
         assert value is not None and value in headline
-        assert f"`{remedy}`" in headline
+        visible = body.split("<details>", 1)[0]
+        assert f"`{remedy}`" in visible
+        assert body.count(f"`{remedy}`") == 1
         other_remedy = "--limit" if field == "max_output_tokens_per_run" else "--output-tokens"
         assert other_remedy not in body
     assert f"Details: {detail}" in body

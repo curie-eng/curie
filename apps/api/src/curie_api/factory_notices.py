@@ -824,6 +824,8 @@ def status_body(
     waiting placeholder; a final body carries none.
     """
 
+    displayed_result = result
+    visible: list[str] = []
     if final and pr_url:
         first_line = f"Curie · ready for review: {pr_url}"
     elif final:
@@ -831,6 +833,21 @@ def status_body(
         text = recorded if separator else before
         sentence = re.split(r"(?<=[.!?])\s+|\n", text.strip(), maxsplit=1)[0]
         first_line = f"Curie · stopped: {sentence}"
+        if sentence and result and re.search(r"(?m)^Cause: history_capacity$", result):
+            displayed_result = (
+                before + separator + recorded.replace(sentence, "", 1)
+                if separator else before.replace(sentence, "", 1)
+            )
+        if result and re.search(r"(?m)^Cause: budget_exceeded$", result):
+            remedy = re.search(
+                r"To raise (?:the output token limit|the USD cap|it anyway), run "
+                r"`curie cluster budget <agent> --(?:output-tokens <tokens>|limit <usd>)`, "
+                r"then retry\.",
+                displayed_result or "",
+            )
+            if remedy:
+                visible.append(remedy.group())
+                displayed_result = (displayed_result or "").replace(remedy.group(), "", 1)
     elif awaiting_answer:
         first_line = "Curie · needs an answer"
     else:
@@ -843,13 +860,12 @@ def status_body(
             if current else "Curie · starting"
         )
     parts: list[str] = [context_line] if context_line else []
-    visible = []
     if result is None and awaiting_answer and not final and answer_text is not None:
         visible.append(answer_text.rstrip("\n"))
     if result is not None and awaiting_answer and not final:
         visible.append(result.rstrip("\n"))
     elif result is not None:
-        parts.append(result.rstrip("\n"))
+        parts.append((displayed_result or "").strip())
     elif lead_line:
         parts.append(lead_line)
     if result is None and live_summary is not None:

@@ -32,6 +32,7 @@ USD_HEADLINE = (
     "before it finished. To raise the USD cap, run "
     "`curie cluster budget <agent> --limit <usd>`, then retry."
 )
+USD_REMEDY = "To raise the USD cap, run `curie cluster budget <agent> --limit <usd>`, then retry."
 
 
 def _recorded_result(body: str) -> str:
@@ -80,13 +81,15 @@ def test_usd_stop_below_cap_names_recorded_spend(priced: Any) -> None:  # noqa: 
 
     body = _finish_body(client, sink, request_id, epoch)
 
-    assert _recorded_result(body).splitlines()[0] == (
+    assert _recorded_result(body).splitlines()[0].strip() == (
         "Could not complete: the run stopped on the agent SDK's own USD estimate, "
         "which reached the cap (max_usd_per_day=50.0), while Curie's recorded "
         "estimate for this run is $1.33. The SDK prices this model above its "
-        "provider price, so raising the cap only delays the stop. To raise it "
-        "anyway, run `curie cluster budget <agent> --limit <usd>`, then retry."
+        "provider price, so raising the cap only delays the stop."
     )
+    remedy = "To raise it anyway, run `curie cluster budget <agent> --limit <usd>`, then retry."
+    assert remedy in body.split("<details>", 1)[0]
+    assert body.count(remedy) == 1
     assert f"Details: {USD_DETAIL}\n" in body
     assert "Failure class: budget-exceeded\n" in body
     assert "total at least $1.33" in body
@@ -106,7 +109,10 @@ def test_usd_stop_at_or_above_cap_keeps_current_sentence(
 
     body = _finish_body(client, sink, request_id, epoch)
 
-    assert _recorded_result(body).splitlines()[0] == USD_HEADLINE
+    assert _recorded_result(body).splitlines()[0].strip() == USD_HEADLINE.removesuffix(
+        " " + USD_REMEDY
+    )
+    assert body.split("<details>", 1)[0].count(USD_REMEDY) == 1
     assert "SDK" not in body
 
 
@@ -124,7 +130,10 @@ def test_usd_stop_without_recorded_cost_keeps_current_sentence(
 
     body = _finish_body(client, sink, request_id, epoch)
 
-    assert _recorded_result(body).splitlines()[0] == USD_HEADLINE
+    assert _recorded_result(body).splitlines()[0].strip() == USD_HEADLINE.removesuffix(
+        " " + USD_REMEDY
+    )
+    assert body.split("<details>", 1)[0].count(USD_REMEDY) == 1
     assert "SDK" not in body
     expected_usage = "total cost unknown" if unpriced_usage else "Usage: not reported for 1 run"
     assert expected_usage in body
@@ -171,7 +180,10 @@ def test_a_retry_compares_only_its_own_usage_and_progress(
         assert "Curie's recorded estimate for this run is $1.33." in body
         expected_usage = "total $1.33"
     else:
-        assert _recorded_result(body).splitlines()[0] == USD_HEADLINE
+        assert _recorded_result(body).splitlines()[0].strip() == USD_HEADLINE.removesuffix(
+            " " + USD_REMEDY
+        )
+        assert body.split("<details>", 1)[0].count(USD_REMEDY) == 1
         expected_usage = (
             "Usage: not reported for 1 run" if current_tokens is None else "total $50.00"
         )

@@ -126,6 +126,44 @@ def test_stage_headline_stays_one_inert_line() -> None:
     assert "@reviewers" not in body
 
 
+@pytest.mark.parametrize(
+    ("detail", "field", "value", "command"),
+    [
+        ("output token budget exceeded (max_output_tokens_per_run=64000)",
+         "max_output_tokens_per_run", "64000",
+         "curie cluster budget <agent> --output-tokens <tokens>"),
+        ("USD budget exceeded (max_usd_per_day=6.5)",
+         "max_usd_per_day", "6.5", "curie cluster budget <agent> --limit <usd>"),
+    ],
+)
+def test_budget_stop_shows_one_remedy_outside_details(
+    detail: str, field: str, value: str, command: str,
+) -> None:
+    body = status_body(
+        request_id=REQUEST, card_url=None, pill_label="NEEDS HUMAN", phase_view=None,
+        result=result_section("budget_exceeded", pr_url=None, detail=detail),
+        final=True, pr_url=None, awaiting_answer=False,
+    )
+    visible, details = body.split("<details>", 1)
+    assert field in visible.splitlines()[0] and value in visible.splitlines()[0]
+    assert f"`{command}`" in visible
+    assert body.count(f"`{command}`") == 1
+    assert "Cause: budget_exceeded" in details
+
+
+def test_history_capacity_stop_explains_retry_without_repeating_the_cause() -> None:
+    body = status_body(
+        request_id=REQUEST, card_url=None, pill_label="NEEDS HUMAN", phase_view=None,
+        result=result_section(
+            "history_capacity", pr_url=None, detail="conversation history capacity exceeded"
+        ),
+        final=True, pr_url=None, awaiting_answer=False,
+    )
+    assert body.lower().count("history capacity exceeded") == 1
+    assert "retry" in body.lower()
+    assert "Cause: history_capacity" in body
+
+
 def test_questions_only_status_says_waiting_on_answers() -> None:
     label, color, live = pill_for("completed", False, waiting_on_answers=True)
     assert (label, color, live) == ("WAITING ON ANSWERS", "#0969da", False)
