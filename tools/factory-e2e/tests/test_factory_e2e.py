@@ -3044,6 +3044,9 @@ def _early_stop_comment(message: str) -> str:
         card_url=None,
         pill_label="FAILED",
         phase_view=None,
+        final=True,
+        pr_url=None,
+        awaiting_answer=False,
         result=result_section("early_stop", pr_url=None, detail=message),
     )
 

@@ -954,13 +954,13 @@ def investigating_comment(
     """The App's comment that carries the investigating lead in this read, or None.
 
     The status comment is edited in place (``factory_notices._sync_comment``):
-    its lead opens every non-final body and is gone from the terminal one, so
-    beat (a) keeps the first read that shows it.
+    its investigating line is in the non-final details and is gone from the
+    terminal body, so beat (a) keeps the first read that shows it.
     """
 
     for comment in comments:
         by_app = (comment.get("user") or {}).get("login") == app_login
-        if by_app and str(comment.get("body") or "").startswith(judge.STATUS_COMMENT_PREFIX):
+        if by_app and judge.has_investigating_line(str(comment.get("body") or "")):
             return comment
     return None
 

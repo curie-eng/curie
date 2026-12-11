@@ -719,6 +719,9 @@ def test_decision_followup_preserves_the_graded_terminal_answer(
                 card_url=None,
                 pill_label="SUCCEEDED",
                 phase_view=None,
+                final=True,
+                pr_url=None,
+                awaiting_answer=False,
                 result=result_section(
                     "completed",
                     pr_url=PR_URL,

@@ -646,6 +646,10 @@ def _lines_starting(body: str, prefix: str) -> list[str]:
     return [line for line in (body or "").splitlines() if line.lstrip("-*• ").startswith(prefix)]
 
 
+def has_investigating_line(body: str) -> bool:
+    return any(line.startswith(STATUS_COMMENT_PREFIX) for line in body.splitlines())
+
+
 def _closes(body: str, issue: int) -> bool:
     return re.search(rf"\bCloses #{issue}(?!\d)", body or "") is not None
 
@@ -774,7 +778,7 @@ def _judge_beat_a(b: _Beat, rec: Mapping[str, Any]) -> None:
     seen = a["investigating"]
     lead = seen["comment"] if isinstance(seen, Mapping) else None
     if b.check(
-        lead is not None and _by_app(lead, ids) and lead["body"].startswith(STATUS_COMMENT_PREFIX),
+        lead is not None and _by_app(lead, ids) and has_investigating_line(lead["body"]),
         "no investigating status comment was observed",
     ):
         assert lead is not None
