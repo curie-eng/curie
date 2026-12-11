@@ -15,6 +15,7 @@ from curie_api.factory_decisions import mark_github_posted
 from curie_api.main import create_app
 from curie_api.models import (
     AgentChannel,
+    Approval,
     ExecutionRequest,
     FactoryAutonomyPolicy,
     FactoryAutonomyWorkflow,
@@ -113,8 +114,32 @@ async def _facts(agent: uuid.UUID) -> dict[str, str]:
                         runtime_heartbeat_expires_at=now + timedelta(minutes=5)
                         if status == "running"
                         else None,
+                        **(
+                            {
+                                "objective": "Repair the failing check.",
+                                "requester": "U0SEEDREQ1",
+                                "reply_kind": "github",
+                                "reply_address": REPOSITORY,
+                                "reply_conversation_id": f"factory-{item_id}",
+                            }
+                            if item_id == selected
+                            else {}
+                        ),
                     )
                 )
+            # A running request with a pending approval on its conversation is what
+            # the API reports as awaiting_approval, the state a person is asked in.
+            session.add(
+                Approval(
+                    agent_id=agent,
+                    conversation_id=f"factory-{selected}",
+                    author="U0SEEDREQ1",
+                    summary="Allow the proposed repair.",
+                    reply_kind="github",
+                    reply_channel=REPOSITORY,
+                    dedupe_key=f"seed-{selected}",
+                )
+            )
             session.add(FactoryAutonomyPolicy(agent_id=agent, default_level=1, version=1))
             await session.flush()
             session.add(

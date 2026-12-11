@@ -8,11 +8,8 @@ import { expect, test, type Page } from "@playwright/test";
 // (CURIE_API_TARGET) on a migrated database and the platform key (CURIE_API_KEY,
 // default the dev key). Signs in the way wire.spec.ts does, with a login code.
 //
-// The seeded selected item is still running, so the API does not list it as
-// awaiting approval; the strip only lists that state. The spec rewrites that one
-// field of the list response and leaves the item detail, which carries the
-// decision link under test, to the real API. Answering the decision needs a
-// principal session with a linked GitHub identity and a code host, none of which
+// Answering the decision needs a principal session with a linked GitHub identity,
+// a code host that names the account and a start authority binding, none of which
 // the seed provides, so that step asserts the real refusal.
 
 const API = process.env.CURIE_API_TARGET ?? "http://localhost:8000";
@@ -56,13 +53,6 @@ async function hookPaused(agentId: string, name: string): Promise<boolean> {
 
 test("Factory shows origins, the ask link, an answerable decision and the routines", async ({ page }) => {
   const ids = seed();
-  await page.route(/\/api\/work-items(\?.*)?$/, async (route) => {
-    const response = await route.fetch();
-    const body = await response.json();
-    for (const item of body.items) if (item.id === ids.selected_work_item_id) item.state = "awaiting_approval";
-    await route.fulfill({ response, json: body });
-  });
-
   await signIn(page);
   await page.getByRole("navigation").getByText("Factory", { exact: true }).click();
   const picker = page.getByLabel("Agent");
