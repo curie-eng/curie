@@ -141,14 +141,11 @@ def fold_decisions_section(body: str) -> str:
         ) + body[heading.start() :]
     section_end = re.search(r"(?m)^(?:## |---\r?$|</details>\r?$)", body[heading.end() :])
     end = heading.end() + section_end.start() if section_end else len(body)
-    while end > heading.end() and body[end - 1] in "\r\n":
-        end -= 1
-    return (
-        prefix
-        + "<details>\n"
-        + summary
-        + "\n\n"
-        + body[heading.start() : end]
-        + "\n\n</details>"
-        + body[end:]
-    )
+    section = body[heading.start() : end]
+    newline = "\r\n" if "\r\n" in section else "\n"
+    if not section.endswith(newline):
+        section += newline
+    if not section.endswith(newline * 2):
+        section += newline
+    suffix = newline * 2 if end < len(body) else ""
+    return prefix + "<details>\n" + summary + "\n\n" + section + "</details>" + suffix + body[end:]

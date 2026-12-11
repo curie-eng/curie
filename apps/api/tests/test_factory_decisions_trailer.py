@@ -387,6 +387,8 @@ def test_fold_preserves_rejected_and_empty_sections_and_updates_a_wrapper() -> N
     assert fold_decisions_section(folded) == folded
     stale = folded.replace("2 calls", "7 calls")
     assert fold_decisions_section(stale) == folded
+    spaced = f"{SUMMARY}## Decisions\n\n{TWO}\n\n\n## Checks\nPassed."
+    assert f"{TWO}\n\n\n</details>\n\n## Checks" in fold_decisions_section(spaced)
 
 
 def test_platform_grammar_matches_shared_vectors() -> None:
