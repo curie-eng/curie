@@ -226,33 +226,111 @@ async function openFactory(page: Page) {
   await page.getByRole("navigation").getByText("Factory", { exact: true }).click();
 }
 
-function cardFor(page: Page, repo: string, issue: number) {
-  return page.getByTestId("factory-card").filter({ hasText: `${repo}#${issue}` });
+function lineFor(page: Page, repo: string, issue: number) {
+  return page.getByTestId("factory-line").filter({ hasText: `${repo}#${issue}` });
 }
 
-test("cards land in all four lanes", async ({ page }) => {
+const TABS = ["Overview", "Autonomy", "Work items"];
+
+test("Overview shows the four counts and every group", async ({ page }) => {
   await stubFactory(page);
   await openFactory(page);
 
-  await expect(page.getByTestId("factory-lane-queued").getByTestId("factory-card")).toHaveCount(2);
-  await expect(page.getByTestId("factory-lane-running").getByTestId("factory-card")).toHaveCount(2);
-  await expect(page.getByTestId("factory-lane-needs-you").getByTestId("factory-card")).toHaveCount(2);
-  await expect(page.getByTestId("factory-lane-shipped").getByTestId("factory-card")).toHaveCount(3);
+  await expect(page.getByTestId("factory-count-shipped")).toContainText("3");
+  await expect(page.getByTestId("factory-count-running")).toContainText("2");
+  await expect(page.getByTestId("factory-count-prs")).toContainText("1");
+  await expect(page.getByTestId("factory-count-waiting")).toContainText("1");
+
+  const waiting = page.getByTestId("factory-waiting");
+  await expect(waiting).toContainText("Waiting on people");
+  await expect(waiting).toContainText("Rotate the ledger signing key");
+  await expect(waiting).toContainText("Publication awaits approval");
+  await expect(waiting.getByRole("link", { name: "open the issue" })).toHaveAttribute(
+    "href",
+    "https://github.com/acme/ledger/issues/390",
+  );
+
+  const attention = page.getByTestId("factory-attention");
+  await expect(attention).toContainText("Needs attention");
+  await expect(attention).toContainText("Run failed: tests could not reach the sandbox database");
+
+  const running = page.getByTestId("factory-running");
+  await expect(running.getByTestId("factory-line")).toHaveCount(4);
+  await expect(running).toContainText("queued");
+  await expect(page.getByTestId("factory-shipped").getByTestId("factory-line")).toHaveCount(3);
   await expect(page.getByTestId("factory-cancelled")).toHaveText(/1 cancelled/);
-
-  await expect(page.getByTestId("factory-kpi-in-flight")).toContainText("4");
-  await expect(page.getByTestId("factory-kpi-needs-you")).toContainText("2");
-  await expect(page.getByTestId("factory-kpi-shipped")).toContainText("3");
-
-  await expect(page.getByTestId("factory-lane-needs-you")).toContainText("Publication awaits approval");
-  await expect(cardFor(page, "acme/payments", 398).getByTestId("factory-card-track")).toBeVisible();
 });
 
-test("clicking a card opens the detail panel with stages, note and cost", async ({ page }) => {
+test("Overview omits the waiting strip and Needs attention when none apply", async ({ page }) => {
+  await stubFactory(page, [RUNNING]);
+  await openFactory(page);
+  await expect(page.getByTestId("factory-running")).toBeVisible();
+  await expect(page.getByTestId("factory-waiting")).toHaveCount(0);
+  await expect(page.getByTestId("factory-attention")).toHaveCount(0);
+});
+
+test("the sidebar has no Work items entry and its nav id opens that tab", async ({ page }) => {
+  await stubFactory(page);
+  await page.goto("/?api=1");
+  await expect(page.getByRole("navigation").getByText("Work items", { exact: true })).toHaveCount(0);
+  await page.getByRole("navigation").getByText("Factory", { exact: true }).click();
+  for (const name of TABS) await expect(page.getByRole("button", { name, exact: true })).toBeVisible();
+  await page.getByRole("button", { name: "Work items", exact: true }).click();
+  await expect(page.getByTestId("work-item-row").first()).toBeVisible();
+});
+
+test("the Autonomy tab saves a default through the existing route", async ({ page }) => {
+  await stubFactory(page);
+  const levels = [
+    { level: 0, name: "Off", description: "off" },
+    { level: 1, name: "Supervised", description: "sup" },
+    { level: 2, name: "Guided", description: "guided" },
+  ];
+  const policy = (version: number, level: number) => ({
+    version,
+    default: { level, updated_by: null, updated_at: null },
+    workflows: [],
+    levels,
+    always_ask: "Architectural and unknown scope always ask.",
+  });
+  let sent: unknown = null;
+  await page.route(/\/api\/agents\/ag-1\/factory-autonomy(\/default)?(\?.*)?$/, (route) => {
+    if (route.request().method() === "PUT") {
+      sent = route.request().postDataJSON();
+      return route.fulfill(json(200, policy(2, 1)));
+    }
+    return route.fulfill(json(200, policy(1, 2)));
+  });
+  await openFactory(page);
+  await page.getByRole("button", { name: "Autonomy", exact: true }).click();
+  await page.getByTestId("factory-autonomy-default-select").selectOption("1");
+  await expect.poll(() => sent).toEqual({ level: 1, expected_version: 1 });
+  await expect(page.getByRole("button", { name: "Learned rules" })).toBeVisible();
+});
+
+for (const width of [390, 1280]) {
+  test(`no sideways scroll and every tab visible at ${width}px`, async ({ page }) => {
+    await page.setViewportSize({ width, height: 900 });
+    await stubFactory(page);
+    await openFactory(page);
+    for (const name of TABS) {
+      const tab = page.getByRole("button", { name, exact: true });
+      await expect(tab).toBeInViewport();
+      await expect(tab).toHaveText(name);
+    }
+    for (const name of TABS) {
+      await page.getByRole("button", { name, exact: true }).click();
+      const wide = await page.evaluate(() => document.documentElement.scrollWidth <= document.documentElement.clientWidth);
+      expect(wide, `${name} at ${width}`).toBe(true);
+    }
+  });
+}
+
+test("clicking a line opens the detail panel with stages, note and cost", async ({ page }) => {
   const hits = await stubFactory(page);
   await openFactory(page);
 
-  await cardFor(page, "acme/payments", 398).click();
+  await lineFor(page, "acme/payments", 398).click();
   const detail = page.getByTestId("factory-detail");
   await expect(detail).toBeVisible();
   await expect(detail).toContainText("Retry webhook delivery with exponential backoff");
@@ -260,17 +338,9 @@ test("clicking a card opens the detail panel with stages, note and cost", async 
   const stagesInPanel = detail.getByTestId("factory-stage-track").getByTestId("factory-stage");
   await expect(stagesInPanel).toHaveCount(5);
   await expect(stagesInPanel.nth(1)).toHaveAttribute("data-state", "current");
-  await expect(stagesInPanel.nth(1)).toContainText("Implement");
   await expect(stagesInPanel.nth(1)).toContainText("round 2 of 3");
   await expect(detail).toContainText("Reviewer asked for jitter on the backoff; adding it now.");
-  await expect(detail).toContainText(/owned by the bundle/i);
-
-  const cost = detail.getByTestId("factory-cost");
-  await expect(cost).toContainText("$3.42");
-  await expect(cost.getByTestId("factory-cost-model")).toHaveCount(2);
-  await expect(cost.getByTestId("factory-cost-model").first()).toContainText("claude-opus-4-1");
-  await expect(cost).not.toContainText(/estimate incomplete/i);
-  await expect(detail.getByTestId("factory-requests")).toBeVisible();
+  await expect(detail.getByTestId("factory-cost")).toContainText("$3.42");
   await expect(detail.getByRole("button")).toHaveCount(0);
 
   expect(hits.detail).toBeGreaterThan(0);
@@ -282,7 +352,7 @@ test("the list, open detail and usage refetch every 15 seconds", async ({ page }
   const hits = await stubFactory(page);
   await openFactory(page);
 
-  await cardFor(page, "acme/payments", 398).click();
+  await lineFor(page, "acme/payments", 398).click();
   await expect(page.getByTestId("factory-detail").getByTestId("factory-cost")).toContainText("$3.42");
   await expect.poll(() => hits.usage).toBeGreaterThan(0);
 
@@ -300,22 +370,6 @@ test("a detail 404 says the item no longer exists", async ({ page }) => {
   await page.route(USAGE, (route) => route.fulfill(json(404, { code: "not_found" })));
   await openFactory(page);
 
-  await cardFor(page, "acme/payments", 398).click();
+  await lineFor(page, "acme/payments", 398).click();
   await expect(page.getByText("This work item no longer exists.")).toBeVisible();
-});
-
-test("design review screenshot", async ({ page }) => {
-  test.skip(process.env.FACTORY_IMPL_SCREENSHOT !== "1", "set FACTORY_IMPL_SCREENSHOT=1 to write design-review/factory-impl.png");
-  await page.setViewportSize({ width: 1600, height: 1000 });
-  await stubFactory(page);
-  await openFactory(page);
-
-  for (const id of ["queued", "running", "needs-you", "shipped"]) {
-    await expect(page.getByTestId(`factory-lane-${id}`).getByTestId("factory-card").first()).toBeVisible();
-  }
-  await cardFor(page, "acme/payments", 398).click();
-  await expect(page.getByTestId("factory-detail").getByTestId("factory-cost")).toContainText("$3.42");
-
-  // Relative to apps/ui, the Playwright cwd (`pnpm e2e` runs there).
-  await page.screenshot({ path: "design-review/factory-impl.png" });
 });

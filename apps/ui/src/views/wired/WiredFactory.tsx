@@ -1,57 +1,94 @@
 import { useMemo, useState, type ReactNode } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { C, R } from "../../tokens";
-import { Card, Dot, EmptyState, Notice, CliHint, cliCommand } from "../../primitives";
+import { Card, EmptyState, Notice, Tabs, CliHint, cliCommand } from "../../primitives";
 import { useStore } from "../../state/store";
+import { useWired } from "../../state/wired";
 import { listWorkItems, type WorkItemOutcome } from "../../api/client";
+import type { FactoryTab } from "../../state/types";
 import { FactoryDetail } from "./FactoryDetail";
-import { ExtLink, LANES, REFETCH_MS, STAGE_COLOR, STATE_LANE, StatePill, issueRef, type LaneId, type State } from "./factoryParts";
+import { WiredFactoryAutonomy } from "./WiredFactoryAutonomy";
+import { WiredWorkItems } from "./WiredWorkItems";
+import { ExtLink, REFETCH_MS, StatePill, issueRef, type State } from "./factoryParts";
 
-// Factory view (#4102): every issue the factory agent took on, in four lanes
-// (Decision 5), with a read-only detail panel (Decisions 2 and 8). Replaces the
-// flat Work items list (#2577). State and cause strings come straight from the
-// API and are rendered verbatim; only the lane placement is decided here.
+// Factory: the one console page for factory work (#6201). A tab row over one
+// agent selector. State and cause strings come straight from the API and are
+// rendered verbatim; the console only groups them.
+
+// Adding a tab is one line here, plus its case in `FactoryTabs`.
+const TABS: [FactoryTab, string][] = [
+  ["overview", "Overview"],
+  ["autonomy", "Autonomy"],
+  ["work-items", "Work items"],
+];
 
 const SHIPPED_CAP = 10;
 const WEEK_MS = 7 * 24 * 3_600_000;
 
-// Needs-you states in the order the KPI breakdown lists them.
-const NEEDS_YOU_STATES: State[] = ["failed", "expired", "awaiting_approval", "completed_unpublished"];
+const RUNNING: State[] = ["running", "cancellation_requested", "publishing"];
+const QUEUED: State[] = ["queued", "waiting"];
+const ATTENTION: State[] = ["failed", "expired", "completed_unpublished"];
 
-function byLane(items: WorkItemOutcome[]) {
-  const lanes: Record<LaneId, WorkItemOutcome[]> = { queued: [], running: [], "needs-you": [], shipped: [] };
-  let cancelled = 0;
-  for (const item of items) {
-    const lane = STATE_LANE[item.state];
-    if (lane) lanes[lane].push(item);
-    else cancelled += 1;
-  }
-  lanes.shipped.sort((a, b) => Date.parse(b.updated_at) - Date.parse(a.updated_at));
-  return { lanes, cancelled };
+function ago(from: number, iso: string): string {
+  const mins = Math.max(0, Math.floor((from - Date.parse(iso)) / 60_000));
+  if (mins < 60) return `${mins}m`;
+  if (mins < 48 * 60) return `${Math.floor(mins / 60)}h`;
+  return `${Math.floor(mins / (24 * 60))}d`;
 }
 
+const byNewest = (a: WorkItemOutcome, b: WorkItemOutcome) => Date.parse(b.updated_at) - Date.parse(a.updated_at);
+
 export function WiredFactory() {
-  const { state } = useStore();
-  const [selectedId, setSelectedId] = useState<string | null>(null);
+  const { state, dispatch } = useStore();
+  const { agents } = useWired();
+  const [picked, setPicked] = useState<string | null>(null);
 
   const listQuery = useQuery({
     queryKey: ["factory", "workItems"],
     queryFn: () => listWorkItems(),
     refetchInterval: REFETCH_MS,
   });
+  const items = useMemo(() => listQuery.data?.items ?? [], [listQuery.data]);
 
-  const items = listQuery.data?.items ?? [];
+  const sorted = useMemo(() => [...agents].sort((a, b) => a.name.localeCompare(b.name)), [agents]);
+  // The agent of the newest work item, else the first by name.
+  const newestAgent = useMemo(() => {
+    const newest = [...items].sort(byNewest).find((i) => sorted.some((a) => a.id === i.agent_id));
+    return newest?.agent_id ?? sorted[0]?.id ?? null;
+  }, [items, sorted]);
+  const agentId = picked && sorted.some((a) => a.id === picked) ? picked : newestAgent;
 
   return (
     <div>
-      <div style={{ display: "flex", alignItems: "flex-start", gap: 16, marginBottom: 18 }}>
-        <div>
+      <div style={{ display: "flex", alignItems: "flex-start", gap: 16, flexWrap: "wrap", marginBottom: 18 }}>
+        <div style={{ minWidth: 0 }}>
           <h1 style={{ fontSize: 20, fontWeight: 600, color: C.text, margin: "0 0 4px" }}>Factory</h1>
           <div style={{ fontSize: 13, color: C.muted }}>
-            Every issue the factory took on, where it stands, and which ones need you.
+            Admin view. Engineers work with the factory in GitHub and Slack and never need this page.
           </div>
         </div>
-        <div style={{ marginLeft: "auto" }}>
+        <div style={{ marginLeft: "auto", display: "flex", alignItems: "center", gap: 10 }}>
+          {sorted.length > 1 ? (
+            <select
+              aria-label="Agent"
+              value={agentId ?? ""}
+              onChange={(e) => setPicked(e.target.value)}
+              style={{
+                background: C.input,
+                border: "1px solid " + C.border,
+                borderRadius: 7,
+                color: C.text,
+                fontSize: 13,
+                padding: "6px 8px",
+              }}
+            >
+              {sorted.map((a) => (
+                <option key={a.id} value={a.id}>
+                  {a.name}
+                </option>
+              ))}
+            </select>
+          ) : null}
           <CliHint
             command={cliCommand(state.env === "prod" ? "cluster.work-items" : "local.work-items")}
             label={cliCommand(state.env === "prod" ? "cluster.work-items" : "local.work-items")}
@@ -59,240 +96,246 @@ export function WiredFactory() {
         </div>
       </div>
 
-      {listQuery.data?.truncated ? (
-        <div
-          data-testid="factory-truncated"
-          style={{ marginBottom: 12, padding: "8px 12px", textAlign: "center", color: C.muted, fontSize: 13 }}
-        >
-          {`Showing the first ${listQuery.data.limit} work items; more exist than fit this view.`}
-        </div>
-      ) : null}
-
-      {listQuery.isPending ? <Notice>Loading work items…</Notice> : null}
-      {listQuery.error ? <Notice>{`Could not load work items: ${String(listQuery.error)}`}</Notice> : null}
-      {!listQuery.isPending && !listQuery.error && items.length === 0 ? (
-        <EmptyState title="No factory work items yet" sub="Once the factory agent picks up a GitHub issue, it shows up here." />
-      ) : null}
-
-      {items.length > 0 ? (
-        <Board items={items} fetchedAt={listQuery.dataUpdatedAt} selectedId={selectedId} onSelect={setSelectedId} />
-      ) : null}
+      {agentId === null ? (
+        <Notice>No agents yet.</Notice>
+      ) : (
+        <>
+          <Tabs tabs={TABS} active={state.factoryTab} onSelect={(tab) => dispatch({ type: "setFactoryTab", tab })} />
+          <FactoryTabs
+            tab={state.factoryTab}
+            agentId={agentId}
+            items={items.filter((i) => i.agent_id === agentId)}
+            query={listQuery}
+            onMemory={() => dispatch({ type: "go", nav: "memory" })}
+          />
+        </>
+      )}
     </div>
   );
 }
 
-function Board({
+function FactoryTabs({
+  tab,
+  agentId,
   items,
-  fetchedAt,
-  selectedId,
-  onSelect,
+  query,
+  onMemory,
 }: {
+  tab: FactoryTab;
+  agentId: string;
   items: WorkItemOutcome[];
-  fetchedAt: number;
-  selectedId: string | null;
-  onSelect: (id: string) => void;
+  query: { isPending: boolean; error: unknown; dataUpdatedAt: number; data?: { truncated?: boolean; limit?: number } };
+  onMemory: () => void;
 }) {
-  const { lanes, cancelled } = useMemo(() => byLane(items), [items]);
-  // "Shipped, 7d" is measured from when this list was fetched, so the render stays pure.
-  const shipped7d = lanes.shipped.filter((i) => fetchedAt - Date.parse(i.updated_at) <= WEEK_MS).length;
-  const running = lanes.running.length;
-  const queued = lanes.queued.length;
-  const needsYou = lanes["needs-you"];
-  const breakdown = NEEDS_YOU_STATES.map((s) => [s, needsYou.filter((i) => i.state === s).length] as const)
-    .filter(([, n]) => n > 0)
-    .map(([s, n]) => `${n} ${s.replace(/_/g, " ")}`)
-    .join(", ");
+  switch (tab) {
+    case "autonomy":
+      return (
+        <div>
+          <WiredFactoryAutonomy key={agentId} agentId={agentId} />
+          <div style={{ marginTop: 16 }}>
+            <button
+              type="button"
+              onClick={onMemory}
+              style={{ background: "none", border: "none", padding: 0, color: C.link, fontSize: 13, cursor: "pointer" }}
+            >
+              Learned rules
+            </button>
+          </div>
+        </div>
+      );
+    case "work-items":
+      return <WiredWorkItems key={agentId} agentId={agentId} />;
+    default:
+      return <Overview items={items} query={query} />;
+  }
+}
+
+function Overview({ items, query }: { items: WorkItemOutcome[]; query: Parameters<typeof FactoryTabs>[0]["query"] }) {
+  const [selectedId, setSelectedId] = useState<string | null>(null);
+  const fetchedAt = query.dataUpdatedAt;
+  const g = useMemo(() => {
+    const is = (i: WorkItemOutcome, set: State[]) => set.includes(i.state);
+    const published = items.filter((i) => i.state === "published").sort(byNewest);
+    return {
+      shipped7d: published.filter((i) => fetchedAt - Date.parse(i.updated_at) <= WEEK_MS).length,
+      running: items.filter((i) => is(i, RUNNING)),
+      queued: items.filter((i) => is(i, QUEUED)),
+      openPrs: items.filter((i) => i.pr?.status === "open").length,
+      waiting: items.filter((i) => i.state === "awaiting_approval").sort(byNewest),
+      attention: items.filter((i) => is(i, ATTENTION)).sort(byNewest),
+      shipped: published.slice(0, SHIPPED_CAP),
+      cancelled: items.filter((i) => i.state === "cancelled").length,
+    };
+  }, [items, fetchedAt]);
 
   return (
     <>
-      <div style={{ display: "grid", gridTemplateColumns: "repeat(3, 1fr)", gap: 12, marginBottom: 16 }}>
-        <Kpi testId="factory-kpi-in-flight" label="In flight" value={running + queued} detail={`${running} running, ${queued} queued`} />
-        <Kpi testId="factory-kpi-needs-you" label="Needs you" value={needsYou.length} detail={breakdown || "nothing waiting on you"} alert />
-        <Kpi testId="factory-kpi-shipped" label="Shipped, 7d" value={shipped7d} detail="PRs published" />
-      </div>
-
-      <div style={{ display: "grid", gridTemplateColumns: "minmax(0, 1fr) 420px", gap: 16, alignItems: "start" }}>
-        <div>
-          <div style={{ display: "grid", gridTemplateColumns: "repeat(4, minmax(0, 1fr))", gap: 10 }}>
-            {LANES.map((lane) => {
-              const all = lanes[lane.id];
-              const shown = lane.id === "shipped" ? all.slice(0, SHIPPED_CAP) : all;
-              const more = all.length - shown.length;
-              return (
-                <section
-                  key={lane.id}
-                  data-testid={`factory-lane-${lane.id}`}
-                  style={{
-                    background: C.darkest,
-                    border: "1px solid " + (lane.id === "needs-you" ? C.warn : C.border),
-                    borderRadius: R.card,
-                    padding: 10,
-                    minHeight: 420,
-                  }}
-                >
-                  <h3
-                    style={{
-                      fontSize: 12,
-                      margin: "2px 4px 10px",
-                      display: "flex",
-                      alignItems: "center",
-                      gap: 6,
-                      fontWeight: 600,
-                      color: C.text2,
-                    }}
-                  >
-                    <Dot color={lane.color} size={7} />
-                    {lane.label}
-                    <span style={{ marginLeft: "auto", fontFamily: C.mono, color: C.muted, fontWeight: 400 }}>
-                      {all.length}
-                    </span>
-                  </h3>
-                  {shown.map((item) => (
-                    <LaneCard
-                      key={item.id}
-                      item={item}
-                      lane={lane.id}
-                      selected={item.id === selectedId}
-                      onSelect={() => onSelect(item.id)}
-                    />
-                  ))}
-                  {more > 0 ? (
-                    <div
-                      data-testid="factory-shipped-more"
-                      style={{ textAlign: "center", color: C.muted, fontSize: 11, padding: 6 }}
-                    >
-                      {`${more} more`}
-                    </div>
-                  ) : null}
-                </section>
-              );
-            })}
-          </div>
-          {cancelled > 0 ? (
-            <div data-testid="factory-cancelled" style={{ marginTop: 10, fontSize: 12, color: C.muted }}>
-              {`${cancelled} cancelled`}
-            </div>
-          ) : null}
+      {query.data?.truncated ? (
+        <div
+          data-testid="factory-truncated"
+          style={{ marginBottom: 12, padding: "8px 12px", textAlign: "center", color: C.muted, fontSize: 13 }}
+        >
+          {`Showing the first ${query.data.limit} work items; more exist than fit this view.`}
         </div>
-
-        {selectedId ? (
-          <FactoryDetail id={selectedId} />
-        ) : (
-          <Card style={{ padding: 18 }}>
-            <Notice>Select a card to see its stages, outcome, and cost.</Notice>
-          </Card>
-        )}
-      </div>
+      ) : null}
+      {query.isPending ? <Notice>Loading work items…</Notice> : null}
+      {query.error ? <Notice>{`Could not load work items: ${String(query.error)}`}</Notice> : null}
+      {!query.isPending && !query.error && items.length === 0 ? (
+        <EmptyState title="No factory work items yet" sub="Once the factory agent picks up a GitHub issue, it shows up here." />
+      ) : null}
+      {items.length > 0 ? (
+        <>
+          <div
+            style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(150px, 1fr))", gap: 12, marginBottom: 16 }}
+          >
+            <Kpi testId="factory-count-shipped" label="shipped · 7 days" value={g.shipped7d} />
+            <Kpi testId="factory-count-running" label="running now" value={g.running.length} />
+            <Kpi testId="factory-count-prs" label="published pull requests" value={g.openPrs} />
+            <Kpi testId="factory-count-waiting" label="waiting on a person" value={g.waiting.length} alert />
+          </div>
+          <div
+            style={{
+              display: "grid",
+              gridTemplateColumns: selectedId ? "repeat(auto-fit, minmax(min(100%, 340px), 1fr))" : "minmax(0, 1fr)",
+              gap: 16,
+              alignItems: "start",
+            }}
+          >
+            <div style={{ minWidth: 0 }}>
+              {g.waiting.length > 0 ? (
+                <section
+                  data-testid="factory-waiting"
+                  style={{ border: "1px solid " + C.warn, borderRadius: R.card, padding: "12px 14px", marginBottom: 16 }}
+                >
+                  <div style={{ display: "flex", gap: 12, flexWrap: "wrap", alignItems: "baseline", marginBottom: 6 }}>
+                    <h3 style={{ fontSize: 14, fontWeight: 600, color: C.text, margin: 0 }}>Waiting on people</h3>
+                    <span style={{ fontSize: 12, color: C.muted }}>
+                      asked where they work; shown here in case one was missed
+                    </span>
+                  </div>
+                  {g.waiting.map((i) => (
+                    <Line key={i.id} item={i} selected={i.id === selectedId} onSelect={setSelectedId}>
+                      <span style={{ color: C.muted, fontSize: 12 }}>{`${i.actionable_cause} · ${ago(fetchedAt, i.updated_at)}`}</span>
+                      <ExtLink href={i.tracker.url} style={{ fontSize: 12 }}>
+                        open the issue
+                      </ExtLink>
+                    </Line>
+                  ))}
+                </section>
+              ) : null}
+              {g.attention.length > 0 ? (
+                <Group testId="factory-attention" title="Needs attention" count={g.attention.length}>
+                  {g.attention.map((i) => (
+                    <Line key={i.id} item={i} selected={i.id === selectedId} onSelect={setSelectedId}>
+                      <span style={{ color: C.warn, fontSize: 12 }}>{i.actionable_cause}</span>
+                    </Line>
+                  ))}
+                </Group>
+              ) : null}
+              {g.running.length + g.queued.length > 0 ? (
+                <Group testId="factory-running" title="Running" count={g.running.length}>
+                  {g.running.map((i) => (
+                    <Line key={i.id} item={i} selected={i.id === selectedId} onSelect={setSelectedId} />
+                  ))}
+                  {g.queued.map((i) => (
+                    <Line key={i.id} item={i} selected={i.id === selectedId} onSelect={setSelectedId}>
+                      <span style={{ color: C.muted, fontSize: 12 }}>queued</span>
+                    </Line>
+                  ))}
+                </Group>
+              ) : null}
+              {g.shipped.length > 0 ? (
+                <Group testId="factory-shipped" title="Shipped" count={g.shipped.length}>
+                  {g.shipped.map((i) => (
+                    <Line key={i.id} item={i} selected={i.id === selectedId} onSelect={setSelectedId}>
+                      {i.pr ? <ExtLink href={i.pr.url} style={{ fontSize: 12 }}>{`PR #${i.pr.number}`}</ExtLink> : null}
+                    </Line>
+                  ))}
+                </Group>
+              ) : null}
+              {g.cancelled > 0 ? (
+                <div data-testid="factory-cancelled" style={{ fontSize: 12, color: C.muted }}>
+                  {`${g.cancelled} cancelled`}
+                </div>
+              ) : null}
+            </div>
+            {selectedId ? <FactoryDetail id={selectedId} /> : null}
+          </div>
+        </>
+      ) : null}
     </>
   );
 }
 
-function Kpi({
-  testId,
-  label,
-  value,
-  detail,
-  alert,
-}: {
-  testId: string;
-  label: string;
-  value: number;
-  detail: string;
-  alert?: boolean;
-}) {
+function Group({ testId, title, count, children }: { testId: string; title: string; count: number; children: ReactNode }) {
   return (
-    <Card style={{ padding: "14px 16px", border: "1px solid " + (alert ? C.warn : C.border) }}>
-      <div data-testid={testId}>
-        <div style={{ color: C.muted, fontSize: 11, textTransform: "uppercase", letterSpacing: ".04em" }}>{label}</div>{" "}
-        <div
-          style={{
-            fontSize: 24,
-            fontWeight: 600,
-            marginTop: 6,
-            fontVariantNumeric: "tabular-nums",
-            color: alert && value > 0 ? C.warn : C.text,
-          }}
-        >
-          {value}
-        </div>{" "}
-        <div style={{ fontSize: 11, color: C.muted, marginTop: 2 }}>{detail}</div>
-      </div>
-    </Card>
+    <section data-testid={testId} style={{ marginBottom: 16 }}>
+      <h3 style={{ fontSize: 14, fontWeight: 600, color: C.text, margin: "0 0 8px" }}>
+        {title} <span style={{ color: C.muted, fontWeight: 400, fontFamily: C.mono, fontSize: 12 }}>{count}</span>
+      </h3>
+      <Card style={{ padding: "2px 14px" }}>{children}</Card>
+    </section>
   );
 }
 
-function LaneCard({
+function Line({
   item,
-  lane,
   selected,
   onSelect,
+  children,
 }: {
   item: WorkItemOutcome;
-  lane: LaneId;
   selected: boolean;
-  onSelect: () => void;
+  onSelect: (id: string) => void;
+  children?: ReactNode;
 }) {
   const ref = issueRef(item);
-  const stages = item.progress?.stages ?? [];
   return (
     <div
       role="button"
       tabIndex={0}
       aria-label={`Open ${ref}`}
       aria-pressed={selected}
-      data-testid="factory-card"
-      onClick={onSelect}
+      data-testid="factory-line"
+      onClick={() => onSelect(item.id)}
       onKeyDown={(e) => {
         if (e.key === "Enter" || e.key === " ") {
           e.preventDefault();
-          onSelect();
+          onSelect(item.id);
         }
       }}
       style={{
-        background: C.card,
-        border: "1px solid " + (selected ? C.brand : C.border),
-        boxShadow: selected ? `inset 0 0 0 1px ${C.brand}` : undefined,
-        borderRadius: 10,
-        padding: 10,
-        marginBottom: 8,
+        display: "flex",
+        gap: "4px 12px",
+        flexWrap: "wrap",
+        alignItems: "baseline",
+        padding: "8px 0",
+        borderTop: "1px solid " + C.border,
         cursor: "pointer",
         color: C.text,
         fontSize: 13,
+        outline: selected ? `1px solid ${C.brand}` : undefined,
       }}
     >
-      <ExtLink href={item.tracker.url} style={{ fontFamily: C.mono, fontSize: 11 }}>
+      <ExtLink href={item.tracker.url} style={{ fontFamily: C.mono, fontSize: 12 }}>
         {ref}
       </ExtLink>
-      <div style={{ margin: "4px 0 8px", lineHeight: 1.35 }}>{item.title ?? ref}</div>
-      {lane === "needs-you" ? (
-        <div style={{ fontSize: 11, color: C.warn, margin: "-2px 0 8px", lineHeight: 1.35 }}>{item.actionable_cause}</div>
-      ) : null}
-      {stages.length > 0 ? (
-        <div data-testid="factory-card-track" style={{ display: "flex", gap: 3, marginBottom: 8 }}>
-          {stages.map((s) => (
-            <b
-              key={s.id}
-              data-state={s.state}
-              title={`${s.label}: ${s.state}`}
-              style={{ flex: 1, height: 4, borderRadius: 2, background: STAGE_COLOR[s.state] }}
-            />
-          ))}
-        </div>
-      ) : null}
-      <Meta>
-        <StatePill state={item.state} />
-        {lane === "shipped" && item.pr ? (
-          <ExtLink href={item.pr.url} style={{ fontSize: 11 }}>{`PR #${item.pr.number}`}</ExtLink>
-        ) : null}
-      </Meta>
+      <span style={{ minWidth: 0, overflowWrap: "anywhere" }}>{item.title ?? ref}</span>
+      <StatePill state={item.state} />
+      {children}
     </div>
   );
 }
 
-function Meta({ children }: { children: ReactNode }) {
+function Kpi({ testId, label, value, alert }: { testId: string; label: string; value: number; alert?: boolean }) {
   return (
-    <div style={{ display: "flex", gap: 8, alignItems: "center", fontSize: 11, color: C.muted, flexWrap: "wrap" }}>
-      {children}
-    </div>
+    <Card style={{ padding: "14px 16px", border: "1px solid " + (alert && value > 0 ? C.warn : C.border) }}>
+      <div data-testid={testId}>
+        <div style={{ fontSize: 24, fontWeight: 600, fontVariantNumeric: "tabular-nums", color: alert && value > 0 ? C.warn : C.text }}>
+          {value}
+        </div>
+        <div style={{ color: C.muted, fontSize: 11, marginTop: 2 }}>{label}</div>
+      </div>
+    </Card>
   );
 }

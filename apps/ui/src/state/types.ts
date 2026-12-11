@@ -16,6 +16,7 @@ export type Nav =
 export type Env = "prod" | "dev";
 
 export type ObsTab = "traces" | "metrics" | "logs" | "usage" | "cost" | "approvals";
+export type FactoryTab = "overview" | "autonomy" | "work-items";
 export type ModalKind = "new-agent";
 
 // A plugin-format validator issue, surfaced inline when a wired deploy is
@@ -32,6 +33,7 @@ export interface AppState {
   settingsSection: SettingsSection;
   env: Env;
   obsTab: ObsTab;
+  factoryTab: FactoryTab;
   modal: ModalKind | null;
   toast: string | null;
   confetti: boolean;
@@ -68,6 +70,7 @@ export type Action =
   | { type: "toast"; message: string | null }
   | { type: "setEnv"; env: Env }
   | { type: "setObsTab"; tab: ObsTab }
+  | { type: "setFactoryTab"; tab: FactoryTab }
   | { type: "viewTraces"; agentId: string | null }
   | { type: "openTrace"; id: string }
   | { type: "closeTrace" }

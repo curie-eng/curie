@@ -20,11 +20,13 @@ import { WorkItemDecisionCard } from "./WorkItemDecisionCard";
 // straight from the API and are rendered verbatim — the console never
 // re-derives them (D1).
 
-export function WiredWorkItems() {
+export function WiredWorkItems({ agentId: fixedAgentId }: { agentId?: string } = {}) {
   const { state } = useStore();
   const { agents } = useWired();
   const queryClient = useQueryClient();
-  const [agentId, setAgentId] = useState("");
+  const [pickedAgentId, setAgentId] = useState("");
+  // A caller that owns the agent selector (Factory) passes the agent in.
+  const agentId = fixedAgentId ?? pickedAgentId;
   const [selectedId, setSelectedId] = useState<string | null>(null);
 
   const listQuery = useQuery({
@@ -56,20 +58,22 @@ export function WiredWorkItems() {
   return (
     <div>
       <div style={{ display: "flex", alignItems: "center", marginBottom: 20 }}>
-        <div>
-          <SectionTitle
-            title="Work items"
-            sub="Issues the factory agent has taken on, and where each one stands."
-            right={
-              <CliHint command={cliCommand(state.env === "prod" ? "cluster.work-items" : "local.work-items")} />
-            }
-          />
-        </div>
+        {fixedAgentId === undefined ? (
+          <div>
+            <SectionTitle
+              title="Work items"
+              sub="Issues the factory agent has taken on, and where each one stands."
+              right={
+                <CliHint command={cliCommand(state.env === "prod" ? "cluster.work-items" : "local.work-items")} />
+              }
+            />
+          </div>
+        ) : null}
         <div style={{ marginLeft: "auto", display: "flex", alignItems: "center", gap: 8 }}>
-          <label htmlFor="work-items-agent-filter" style={{ fontSize: 12, color: C.muted }}>
+          {fixedAgentId === undefined ? <label htmlFor="work-items-agent-filter" style={{ fontSize: 12, color: C.muted }}>
             Agent
-          </label>
-          <select
+          </label> : null}
+          {fixedAgentId === undefined ? <select
             id="work-items-agent-filter"
             aria-label="Agent"
             value={agentId}
@@ -95,7 +99,7 @@ export function WiredWorkItems() {
                 {a.name}
               </option>
             ))}
-          </select>
+          </select> : null}
           <Button label="Refresh" variant="secondary" size="sm" onClick={refresh} />
         </div>
       </div>
