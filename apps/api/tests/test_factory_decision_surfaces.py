@@ -585,7 +585,7 @@ def test_one_decision_reads_the_same_on_github_slack_and_the_console(stack: Stac
     (offer,) = _slack_offers(stack, case)
     assert offer.startswith(
         f"Factory run {case.work_item_id} needs one call ({ref}): "
-        "allow this repair at level 4 (Autonomous)?"
+        "allow this repair at Autonomous?"
     )
     assert once in offer.splitlines() and always in offer.splitlines()
     assert MENTION.search(offer) is None, offer

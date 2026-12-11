@@ -537,8 +537,8 @@ def _applies_once(site: Site, path: str, job: Job, view: fd.DecisionView) -> dic
 @pytest.mark.parametrize(
     ("required", "question", "why"),
     [
-        (AutonomyLevel.AUTONOMOUS, "at level 4 (Autonomous)",
-         "Why: this repair is shared_contract, above this workflow's level (level 3 (Trusted))."),
+        (AutonomyLevel.AUTONOMOUS, "at Autonomous",
+         "Why: this repair is shared_contract, above this workflow's level (Trusted)."),
         ("unknown", "of unknown scope",
          "Why: the scope of this repair could not be classified, and unknown scope always asks."),
     ],

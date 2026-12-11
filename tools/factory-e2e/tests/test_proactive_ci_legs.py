@@ -2196,7 +2196,7 @@ def test_live_decisions_use_each_actor_surface_and_continue_once(
         def read_slack(self, root):
             assert root == "fixture-root"
             verdict = "always allowed" if seed == "slack-always" else "allowed once"
-            scope = "of unknown scope" if level == "unknown" else "at level 4 (Autonomous)"
+            scope = "of unknown scope" if level == "unknown" else "at Autonomous"
             return [
                 {
                     "bot_id": self.bot_id,
@@ -2233,7 +2233,7 @@ def test_live_decisions_use_each_actor_surface_and_continue_once(
                     "**Curie needs one call (D-feedfacev1): allow this repair of unknown scope?**"
                     if level == "unknown"
                     else "**Curie needs one call (D-feedfacev1): allow this repair "
-                    "at level 4 (Autonomous)?**"
+                    "at Autonomous?**"
                 ),
                 "performed_via_github_app": {"id": 1},
             }
@@ -2336,7 +2336,7 @@ def test_live_slack_always_answers_over_github_and_settles_after_the_workers_res
         def read_slack(self, root):
             return [{"bot_id": self.bot_id, "text": (
                 "Factory run item needs one call (D-feedfacev1): "
-                "allow this repair at level 4 (Autonomous)?"
+                "allow this repair at Autonomous?"
             )}]
 
         def reply_slack(self, root, text):
@@ -2355,7 +2355,7 @@ def test_live_slack_always_answers_over_github_and_settles_after_the_workers_res
         return 200, [
             {
                 "body": "**Curie needs one call (D-feedfacev1): allow this repair "
-                "at level 4 (Autonomous)?**",
+                "at Autonomous?**",
                 "performed_via_github_app": {"id": 1},
             }
         ]
@@ -4885,7 +4885,7 @@ def test_live_actor_finds_and_cleans_the_public_role_factory_root(monkeypatch):
         {"ts": "2.0", "bot_id": "fixture-bot", "text": f"Factory run {item}"},
         {"ts": "2.1", "bot_id": "fixture-bot", "text": (
             f"Factory run {item} needs one call (D-b9d754aev1): "
-            "allow this repair at level 4 (Autonomous)?"
+            "allow this repair at Autonomous?"
         )},
     ]
     deleted = []

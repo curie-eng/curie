@@ -200,10 +200,10 @@ def _outstanding_body(view: DecisionView) -> list[str]:
             "level: unknown scope. Unknown scope continues only with an explicit allow once."
         )
     else:
-        question = f"at {_level_name(view.required_level)}"
+        question = f"at {LEVELS[view.required_level].name}"
         why = (
             f"Why: this repair is {category}, above this workflow's level "
-            f"({_level_name(view.effective.level)})."
+            f"({LEVELS[view.effective.level].name})."
         )
         scope = (
             f"The proposed repair changes {category} scope, which needs autonomy "

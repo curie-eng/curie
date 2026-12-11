@@ -459,17 +459,17 @@ def render_decision(
     ``category`` is given only on a private (origin) thread.
     """
 
-    unknown = required_level is None or not 0 <= required_level < len(DECISION_LEVELS)
-    scope = "of unknown scope" if unknown else f"at {_level_words(required_level)}"
+    if required_level is None or not 0 <= required_level < len(DECISION_LEVELS):
+        level = "unknown"
+        scope = "of unknown scope"
+    else:
+        level = str(required_level)
+        scope = f"at {DECISION_LEVELS[required_level][0]}"
     lines = [
         f"Factory run {run_id} needs one call ({_escaped(reference)}): allow this repair {scope}?"
     ]
     if category:
         lines.append(f"Category: {_escaped(category)}")
-    if unknown:
-        level = "unknown"
-    else:
-        level = str(required_level)
     lines.append("To decide, reply in this thread mentioning this app with:")
     lines.append(f"allow once {_escaped(reference)} level {level}")
     if offered_always and level != "unknown":

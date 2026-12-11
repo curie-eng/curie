@@ -83,7 +83,7 @@ ADMIN = Actor(id="platform-key", login="platform key")
 
 @pytest.mark.parametrize(
     ("level", "question", "reply"),
-    [(4, "at level 4 (Autonomous)", "4"), (None, "of unknown scope", "unknown")],
+    [(4, "at Autonomous", "4"), (None, "of unknown scope", "unknown")],
 )
 def test_decision_prompt_is_terse(level: int | None, question: str, reply: str) -> None:
     run_id = uuid.UUID(int=1)
@@ -451,7 +451,7 @@ def test_public_decision_posts_render_an_allowlisted_projection_with_empty_paylo
     (offer,) = thread.offers()
     assert offer == (
         f"Factory run {thread.work_item_id} needs one call ({ref}): "
-        "allow this repair at level 4 (Autonomous)?\n"
+        "allow this repair at Autonomous?\n"
         "To decide, reply in this thread mentioning this app with:\n"
         f"allow once {ref} level 4\n"
         f"always allow {ref} level 4"
@@ -529,7 +529,7 @@ def test_an_older_worker_neither_delivers_decision_posts_nor_is_held_back_by_the
     (offer,) = thread.offers()
     assert offer.startswith(
         f"Factory run {thread.work_item_id} needs one call ({ref}): "
-        "allow this repair at level 4 (Autonomous)?\n"
+        "allow this repair at Autonomous?\n"
         "Category: shared_contract\n"
         "To decide, reply in this thread mentioning this app with:"
     ), offer
@@ -551,9 +551,9 @@ def test_a_refreshed_offer_posts_again_and_an_offer_answered_before_delivery_is_
     offers = thread.offers()
     assert [line.split("\n", 1)[0] for line in offers] == [
         f"Factory run {thread.work_item_id} needs one call ({first.reference}): "
-        "allow this repair at level 4 (Autonomous)?",
+        "allow this repair at Autonomous?",
         f"Factory run {thread.work_item_id} needs one call ({second.reference}): "
-        "allow this repair at level 4 (Autonomous)?",
+        "allow this repair at Autonomous?",
     ]
 
     # A third offer is recorded, then answered before any worker sends it.
