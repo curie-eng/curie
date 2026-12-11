@@ -8,6 +8,7 @@ import { listWorkItems, type WorkItemOutcome } from "../../api/client";
 import type { FactoryTab } from "../../state/types";
 import { FactoryDetail } from "./FactoryDetail";
 import { WiredFactoryAutonomy } from "./WiredFactoryAutonomy";
+import { WiredFactoryAgent } from "./WiredFactoryAgent";
 import { WiredWorkItems } from "./WiredWorkItems";
 import { ExtLink, REFETCH_MS, StatePill, issueRef, type State } from "./factoryParts";
 
@@ -20,6 +21,7 @@ const TABS: [FactoryTab, string][] = [
   ["overview", "Overview"],
   ["autonomy", "Autonomy"],
   ["work-items", "Work items"],
+  ["agent", "Agent"],
 ];
 
 const SHIPPED_CAP = 10;
@@ -164,6 +166,8 @@ function FactoryTabs({
       );
     case "work-items":
       return <WiredWorkItems key={agentId} agentId={agentId} />;
+    case "agent":
+      return <WiredFactoryAgent key={agentId} agentId={agentId} />;
     default:
       return <Overview key={agentId} items={items} query={query} />;
   }
