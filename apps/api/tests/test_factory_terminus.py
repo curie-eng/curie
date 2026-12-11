@@ -1915,7 +1915,11 @@ def test_a_mention_with_no_changes_completes_naming_the_open_pull_request(
         "No changes needed: the open pull request already covers this request: "
         f"https://github.com/{REPO}/pull/{pr}"
     ) in body
-    assert "**Agent-reported answer:** the existing tests already cover this request" in body
+    # No structured handoff was posted (#5832 decision 4): the lead keeps only
+    # the recorded facts and names the owner and action unknown.
+    assert "- **Delivered:** no change — the existing pull request" in body
+    assert "- **Next owner:** unknown (nothing reported)" in body
+    assert "**Agent-reported answer:**" not in body
     assert detail.strip() not in body
     assert "Could not complete:" not in body
     assert "NEEDS HUMAN" not in body
@@ -1975,7 +1979,13 @@ def _assert_lead_in_unchanged_completion(
         f"https://github.com/{REPO}/pull/{pr}"
     ) in body
     assert "Agent's last message:" not in body
-    assert "**Agent-reported answer:** the existing tests already cover this request" in body
+    # No structured handoff was posted, so the lead (#5832 decision 4) keeps
+    # only the recorded facts and names the owner and action unknown; the
+    # bounded agent answer is not reconstructed from the final message.
+    assert "- **Delivered:** no change — the existing pull request" in body
+    assert "- **Next owner:** unknown (nothing reported)" in body
+    assert "- **Next action:** unknown (nothing reported)" in body
+    assert "**Agent-reported answer:**" not in body
     assert "The recorded decision already covers this request." not in body
     assert "Could not complete:" not in body
     assert "NEEDS HUMAN" not in body

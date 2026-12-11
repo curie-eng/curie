@@ -287,9 +287,31 @@ test("Overview shows the four counts and every group", async ({ page }) => {
 
   const running = page.getByTestId("factory-running");
   await expect(running.getByTestId("factory-line")).toHaveCount(5);
-  await expect(running).toContainText("Drop the legacy export job");
+  for (const title of [
+    "Retry webhook delivery with exponential backoff",
+    "Dark mode for the settings page",
+    "Drop the legacy export job",
+    "Add idempotency keys to ledger writes",
+    "Paginate the invoices table",
+  ]) {
+    await expect(running, title).toContainText(title);
+  }
   await expect(running).toContainText("queued");
-  await expect(page.getByTestId("factory-shipped").getByTestId("factory-line")).toHaveCount(3);
+  const shipped = page.getByTestId("factory-shipped");
+  await expect(shipped.getByTestId("factory-line")).toHaveCount(3);
+  for (const [title, pr] of [
+    ["Cache exchange rates for 60 seconds", "PR #380"],
+    ["Fix focus trap in the checkout modal", "PR #381"],
+    ["Log webhook signature failures", "PR #382"],
+  ]) {
+    const line = shipped.getByTestId("factory-line").filter({ hasText: title });
+    await expect(line, title).toHaveCount(1);
+    await expect(line.getByRole("link", { name: pr })).toBeVisible();
+  }
+  // Each item sits under its own heading only.
+  await expect(shipped).not.toContainText("Retry webhook delivery");
+  await expect(running).not.toContainText("Cache exchange rates");
+  await expect(attention).not.toContainText("Rotate the ledger signing key");
   await expect(page.getByTestId("factory-cancelled")).toHaveText(/1 cancelled/);
 });
 
@@ -311,8 +333,7 @@ test("the sidebar has no Work items entry and its nav id opens that tab", async 
   await expect(page.getByTestId("work-item-row").first()).toBeVisible();
 });
 
-test("the Autonomy tab saves a default through the existing route", async ({ page }) => {
-  await stubFactory(page);
+async function stubAutonomy(page: Page): Promise<() => unknown> {
   const levels = [
     { level: 0, name: "Off", description: "off" },
     { level: 1, name: "Supervised", description: "sup" },
@@ -333,11 +354,17 @@ test("the Autonomy tab saves a default through the existing route", async ({ pag
     }
     return route.fulfill(json(200, policy(1, 2)));
   });
+  return () => sent;
+}
+
+test("the Autonomy tab saves a default through the existing route", async ({ page }) => {
+  await stubFactory(page);
+  const sentOf = await stubAutonomy(page);
   await openFactory(page);
   await tab(page, "Autonomy").click();
   await page.getByTestId("factory-autonomy-default-select").selectOption("1");
   await page.getByTestId("factory-autonomy-default-save").click();
-  await expect.poll(() => sent).toEqual({ level: 1, expected_version: 1 });
+  await expect.poll(sentOf).toEqual({ level: 1, expected_version: 1 });
   await expect(page.getByRole("button", { name: "Learned rules" })).toBeVisible();
 });
 
@@ -351,8 +378,23 @@ for (const width of [390, 1280]) {
       await expect(btn).toBeInViewport();
       await expect(btn).toHaveText(name);
     }
+    await stubAutonomy(page);
+    // Each tab's real content must be on screen before its width is measured.
+    const rendered: Record<string, () => Promise<void>> = {
+      Overview: async () => {
+        await expect(page.getByTestId("factory-waiting")).toBeVisible();
+        await expect(page.getByTestId("factory-running")).toBeVisible();
+        await expect(page.getByTestId("factory-shipped")).toBeVisible();
+      },
+      Autonomy: () => expect(page.getByTestId("factory-autonomy-panel")).toBeVisible(),
+      "Work items": async () => {
+        await expect(page.getByTestId("work-item-row").first()).toBeVisible();
+        await expect(page.getByTestId("work-item-row")).toHaveCount(ITEMS.length);
+      },
+    };
     for (const name of TABS) {
       await tab(page, name).click();
+      await rendered[name]();
       const wide = await page.evaluate(() => document.documentElement.scrollWidth <= document.documentElement.clientWidth);
       expect(wide, `${name} at ${width}`).toBe(true);
     }
