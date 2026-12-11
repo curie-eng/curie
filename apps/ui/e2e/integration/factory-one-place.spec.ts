@@ -51,8 +51,17 @@ test("an issue the stub admits appears on Factory Overview and Work items", asyn
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ name, repo_full_name: REPOSITORY, channel: { kind: "github", address: REPOSITORY } }),
   });
-  expect(created.status, "agent create").toBe(201);
-  const agent: string = (await created.json()).id;
+  // One agent serves the repository; a rerun against the same stack reuses it.
+  let agent: string;
+  if (created.status === 409) {
+    const agents: { id: string; channels?: { kind: string; address: string }[] }[] = await (await api("/agents")).json();
+    const existing = agents.find((a) => a.channels?.some((c) => c.kind === "github" && c.address === REPOSITORY));
+    expect(existing, "agent already bound to the repository").toBeTruthy();
+    agent = existing!.id;
+  } else {
+    expect(created.status, "agent create").toBe(201);
+    agent = (await created.json()).id;
+  }
 
   const stub = await request.newContext({
     baseURL: stubUrl,
