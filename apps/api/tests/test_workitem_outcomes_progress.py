@@ -525,22 +525,44 @@ def _seed_progress_items(agent_id: str, issue_numbers: range) -> None:
         _set_comment(seeded.request_id, subject_title=TITLE, declaration=STAGED_DECLARATION)
         _report(seeded.request_id, KICKED_BACK)
         if issue_number % 2 == 0:
+
             async def add_scheduled(
                 session: AsyncSession, number: int = issue_number, item: Any = seeded
             ) -> None:
-                session.add(FactoryScheduledItem(
-                    id=uuid.uuid4(), code_host_kind="github", code_host_host="github.com",
-                    repository_project_id="101", repository_path=REPO,
-                    work_item_key=str(number), generation=1, agent_id=uuid.UUID(agent_id),
-                    binding_id=uuid.uuid4(), request_id=item.request_id, policy_level=1,
-                    policy_version=1, policy_source="default", wrapper_workflow_id=7,
-                    wrapper_run_id=9100, wrapper_attempt=1, cron="0 3 * * *", target_ref="main",
-                    child_workflow_id=8, child_run_id=9101, child_attempt=1, job="test",
-                    assertion="check", head_sha="a" * 40, failed_at=datetime.now(UTC),
-                    failed_head_sha="a" * 40, issue_number=number,
-                    work_item_id=item.work_item_id,
-                ))
+                session.add(
+                    FactoryScheduledItem(
+                        id=uuid.uuid4(),
+                        code_host_kind="github",
+                        code_host_host="github.com",
+                        repository_project_id="101",
+                        repository_path=REPO,
+                        work_item_key=str(number),
+                        generation=1,
+                        agent_id=uuid.UUID(agent_id),
+                        binding_id=uuid.uuid4(),
+                        request_id=item.request_id,
+                        policy_level=1,
+                        policy_version=1,
+                        policy_source="default",
+                        wrapper_workflow_id=7,
+                        wrapper_run_id=9100,
+                        wrapper_attempt=1,
+                        cron="0 3 * * *",
+                        target_ref="main",
+                        child_workflow_id=8,
+                        child_run_id=9101,
+                        child_attempt=1,
+                        job="test",
+                        assertion="check",
+                        head_sha="a" * 40,
+                        failed_at=datetime.now(UTC),
+                        failed_head_sha="a" * 40,
+                        issue_number=number,
+                        work_item_id=item.work_item_id,
+                    )
+                )
                 await session.commit()
+
             with_session(add_scheduled)
 
 

@@ -22848,7 +22848,6 @@
             "type": "boolean"
           },
           "origin": {
-            "default": "unknown",
             "enum": [
               "ci_signal",
               "selected",
@@ -22995,6 +22994,8 @@
         "required": [
           "id",
           "agent_id",
+          "origin",
+          "origin_workflow_id",
           "tracker",
           "repository",
           "cancelled_at",

@@ -24,7 +24,7 @@ import channel_protocol
 import httpx
 import pytest
 from aci_protocol import ApprovalRequest
-from curie_api import approval_principal, factory_ci, workitem_outcomes
+from curie_api import approval_principal, factory_ci, factory_decisions, workitem_outcomes
 from curie_api.config import get_settings
 from curie_api.crud import approvals as crud_approvals
 from curie_api.crud import lineages as crud_lineages
@@ -53,7 +53,12 @@ from curie_api.github_app import (
     GitHubInstallationRefused,
 )
 from curie_api.main import create_app
-from curie_api.models import ExecutionRequest, ThreadPublicationLineage, WorkItem
+from curie_api.models import (
+    ExecutionRequest,
+    FactoryWorkItemDecision,
+    ThreadPublicationLineage,
+    WorkItem,
+)
 from curie_api.publication_authority import VerifiedPublicationIdentity
 from curie_api.schemas.publications import PublicationLineageAdvance
 from curie_api.workitem_dispatch import (
@@ -79,7 +84,7 @@ from forge_fakes.github import (
     forges_env_json,
     github_repository_binding,
 )
-from sqlalchemy import text
+from sqlalchemy import select, text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
 REPO = "acme-corp/acme-bot"
@@ -2178,13 +2183,18 @@ def test_list_and_detail_show_original_admission_and_enrolled_workflow(
     items = [
         _admit(_facts(agent["agent_id"], issue_number=number, trigger_label=label))
         for number, label in (
-            (201, None), (202, "selected"), (203, "selected"), (204, None), (205, None),
+            (201, None),
+            (202, None),
+            (203, "selected"),
+            (204, None),
+            (205, None),
             (206, None),
         )
     ]
     _execute(
         "INSERT INTO curie.factory_autonomy_policies (agent_id, default_level, version) "
-        "VALUES (:agent, 1, 1)", {"agent": agent_id}
+        "VALUES (:agent, 1, 1)",
+        {"agent": agent_id},
     )
     _execute(
         "INSERT INTO curie.factory_autonomy_workflows "
@@ -2206,13 +2216,49 @@ def test_list_and_detail_show_original_admission_and_enrolled_workflow(
             "VALUES (:id, 'github', 'github.com', '101', :repo, :key, 1, :agent, "
             ":binding, :request, 1, 1, 'default', :wrapper, 9100, 1, '0 3 * * *', "
             "'main', :child, 9101, 1, 'test', 'check', :sha, now(), :sha, :issue, :item)",
-            {"id": uuid.uuid4(), "repo": REPO, "key": str(index), "agent": agent_id,
-             "binding": uuid.uuid4(), "request": item.request_id, "wrapper": wrapper,
-             "child": child, "sha": BASE_SHA, "issue": (201, 202, 205, 204)[index],
-             "item": item.work_item_id},
+            {
+                "id": uuid.uuid4(),
+                "repo": REPO,
+                "key": str(index),
+                "agent": agent_id,
+                "binding": uuid.uuid4(),
+                "request": item.request_id,
+                "wrapper": wrapper,
+                "child": child,
+                "sha": BASE_SHA,
+                "issue": (201, 202, 205, 204)[index],
+                "item": item.work_item_id,
+            },
         )
-    expected = [("ci_signal", 7), ("ci_signal", 7), ("selected", None),
-                ("ci_signal", 9), ("ci_signal", 7), ("unknown", None)]
+
+    async def readmit_scheduled(session: AsyncSession) -> None:
+        result = await workitems.readmit(
+            session,
+            work_item_id=items[1].work_item_id,
+            request_id=uuid.uuid4(),
+            wait_deadline=datetime.now(UTC) + timedelta(minutes=5),
+            objective=OBJECTIVE,
+            requester=REQUESTER,
+            trigger_label="selected",
+        )
+        assert result.work_item.id == items[1].work_item_id
+        assert (
+            await session.scalar(
+                select(WorkItem.trigger_label).where(WorkItem.id == items[1].work_item_id)
+            )
+            == "selected"
+        )
+        await session.commit()
+
+    with_session(readmit_scheduled)
+    expected = [
+        ("ci_signal", 7),
+        ("ci_signal", 7),
+        ("selected", None),
+        ("ci_signal", 9),
+        ("ci_signal", 7),
+        ("unknown", None),
+    ]
     response = stack.get("/work-items", headers=auth_headers)
     assert response.status_code == 200, response.text
     listed = {entry["id"]: entry for entry in response.json()["items"]}
@@ -2221,6 +2267,59 @@ def test_list_and_detail_show_original_admission_and_enrolled_workflow(
         assert detail.status_code == 200, detail.text
         for result in (listed[str(item.work_item_id)], detail.json()):
             assert (result["origin"], result["origin_workflow_id"]) == (origin, workflow)
+
+
+def test_detail_decision_url_tracks_github_delivery(
+    stack: TestClient, auth_headers: dict[str, str]
+) -> None:
+    agent = _agent(stack, auth_headers)
+    item = _admit(_facts(agent["agent_id"]))
+    decision_id = uuid.uuid4()
+
+    async def insert_decision(session: AsyncSession) -> None:
+        session.add(
+            FactoryWorkItemDecision(
+                id=decision_id,
+                work_item_id=item.work_item_id,
+                agent_id=uuid.UUID(agent["agent_id"]),
+                asking_request_id=item.request_id,
+                repo_kind="github",
+                repo_host="github.com",
+                repo_project_id="101",
+                repo_path=REPO,
+                workflow_id=7,
+                base_sha=BASE_SHA,
+                approved_paths=[],
+                paths_known=False,
+                patch_sha256="b" * 64,
+                category="unknown",
+                evidence=[],
+                required_level=None,
+                offered_always=False,
+                effective_level=1,
+                effective_source="default",
+                offered_policy_version=1,
+                question_version=1,
+                state="outstanding",
+                github_comment_state="pending",
+            )
+        )
+        await session.commit()
+
+    with_session(insert_decision)
+    pending = _detail(stack, auth_headers, str(item.work_item_id))
+    assert pending["decision"]["url"] is None
+
+    async def post(session: AsyncSession) -> None:
+        assert await factory_decisions.mark_github_posted(
+            session, decision_id, "77001", "c" * 64, state="outstanding", question_version=1
+        )
+        await session.commit()
+
+    with_session(post)
+    posted = _detail(stack, auth_headers, str(item.work_item_id))
+    assert posted["decision"]["url"] == f"{posted['tracker']['url']}#issuecomment-77001"
+
 
 def test_list_truncation_flag(stack: TestClient, auth_headers: dict[str, str]) -> None:
     agent = _agent(stack, auth_headers)

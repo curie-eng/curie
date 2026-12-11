@@ -474,6 +474,8 @@ def derive_outcome(
     return WorkItemOutcomeOut(
         id=item.id,
         agent_id=item.agent_id,
+        origin="selected" if item.trigger_label is not None else "unknown",
+        origin_workflow_id=None,
         tracker=WorkItemTrackerOut(
             kind=item.tracker_kind,
             host=item.tracker_host,
@@ -657,10 +659,14 @@ async def _views(
                 & (FactoryAutonomyWorkflow.repo_kind == WorkItem.code_host_kind)
                 & (FactoryAutonomyWorkflow.repo_host == WorkItem.code_host_host)
                 & (FactoryAutonomyWorkflow.repo_project_id == WorkItem.repository_project_id)
-                & (FactoryAutonomyWorkflow.workflow_id.in_([
-                    FactoryScheduledItem.wrapper_workflow_id,
-                    FactoryScheduledItem.child_workflow_id,
-                ])),
+                & (
+                    FactoryAutonomyWorkflow.workflow_id.in_(
+                        [
+                            FactoryScheduledItem.wrapper_workflow_id,
+                            FactoryScheduledItem.child_workflow_id,
+                        ]
+                    )
+                ),
             )
             .where(FactoryScheduledItem.work_item_id.in_(ids))
         )
@@ -849,8 +855,6 @@ async def _views(
                 if row.wrapper_workflow_id not in enrolled and row.child_workflow_id in enrolled
                 else row.wrapper_workflow_id
             )
-        elif item.trigger_label is not None:
-            view.origin = "selected"
         view.title = _title(comments[item.id], sequences)
         view.maintenance_history = maintenance[item.id]
         comment_row = latest_comment.get(item.id)
