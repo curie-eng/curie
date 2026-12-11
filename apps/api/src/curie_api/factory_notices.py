@@ -827,7 +827,9 @@ def status_body(
     if final and pr_url:
         first_line = f"Curie · ready for review: {pr_url}"
     elif final:
-        sentence = re.split(r"(?<=[.!?])\s+|\n", (result or "").strip(), maxsplit=1)[0]
+        before, separator, recorded = (result or "").partition("\n### Recorded result\n")
+        text = recorded if separator else before
+        sentence = re.split(r"(?<=[.!?])\s+|\n", text.strip(), maxsplit=1)[0]
         first_line = f"Curie · stopped: {sentence}"
     elif awaiting_answer:
         first_line = "Curie · needs an answer"
@@ -2203,7 +2205,10 @@ async def _render(
         result=result,
         final=result is not None
         and (cause != QUESTIONS_ASKED or work_item.cancelled_at is not None),
-        pr_url=pr_url if cause == "completed" and request.status == "completed" else None,
+        pr_url=(
+            pr_url if cause == "completed" and request.status == "completed" and not unchanged
+            else None
+        ),
         awaiting_answer=awaiting_answer,
         paused_for_upgrade=paused_for_upgrade,
         waiting_line=waiting_line,

@@ -2989,7 +2989,7 @@ def test_an_unchanged_follow_up_is_answered_without_a_checklist(
 
     (comment,) = _marked(sink, revision)
     body = comment["body"]
-    assert body.startswith("Curie · stopped: ")
+    assert body.startswith("Curie · stopped: No changes needed:")
     assert "## Run outcome\n" in body
     assert "**Next owner:** human (agent reported)" in body
     assert "**Next action:** Review the feedback answer (agent reported)" in body
