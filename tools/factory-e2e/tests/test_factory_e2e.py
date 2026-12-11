@@ -664,6 +664,59 @@ def test_model_base_url_without_a_key_dials_the_proxy(tmp_path: Path) -> None:
     assert values["worker"]["extraEnv"][0]["name"] == "CURIE_MODEL_BASE_URL"
 
 
+@pytest.mark.parametrize(
+    "api_key,configured,reviewer",
+    [
+        (None, None, "claude-opus-5-5"),
+        (None, "claude-sonnet-5-5", "claude-sonnet-5-5"),
+        ("key", None, None),
+    ],
+)
+def test_proxy_deploy_pins_reviewer_only_without_api_key(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    api_key: str | None,
+    configured: str | None,
+    reviewer: str | None,
+) -> None:
+    env = {"CURIE_FACTORY_MODEL_BASE_URL": "http://10.1.2.3:8080"}
+    if api_key:
+        env["CURIE_FACTORY_MODEL_API_KEY"] = api_key
+    config = _config(tmp_path, **env)
+    p = fe.Preflight(
+        config,
+        repo_root=REPO_ROOT,
+        candidate="a" * 40,
+        namespace="test",
+        evidence_path=tmp_path / "evidence.json",
+        admission_timeout=1,
+    )
+    bundle = tmp_path / "bundle"
+    (bundle / ".claude-plugin").mkdir(parents=True)
+    (bundle / ".claude-plugin" / "plugin.json").write_text('{"name":"test","version":"1"}')
+    p.chart_dir = tmp_path
+    if configured:
+        monkeypatch.setenv("CURIE_FACTORY_REVIEWER_MODEL", configured)
+    else:
+        monkeypatch.delenv("CURIE_FACTORY_REVIEWER_MODEL", raising=False)
+    monkeypatch.setattr(p, "build_runner_layer", lambda _: bundle)
+    monkeypatch.setattr(p, "_write_kubeconfig", lambda: tmp_path / "kubeconfig")
+    monkeypatch.setattr(p, "_curie_config_dir", lambda: tmp_path)
+    calls: list[list[str]] = []
+    monkeypatch.setattr(p, "_curie", lambda args, env, secrets: calls.append(args))
+    try:
+        p.deploy_bundle(github_token=False)
+        overrides = [call for call in calls if call[:2] == ["cluster", "overrides"]]
+        if reviewer:
+            assert len(overrides) == 1
+            assert overrides[0][2:5] == [fe.FACTORY_AGENT, "--reviewer-model", reviewer]
+            assert p.evidence["steps"][-1]["reviewer_model"] == reviewer
+        else:
+            assert overrides == []
+    finally:
+        shutil.rmtree(p.workdir)
+
+
 def test_model_base_url_hostname_is_refused(tmp_path: Path) -> None:
     config = _config(tmp_path, CURIE_FACTORY_MODEL_BASE_URL="http://model.example.com:8080")
     with pytest.raises(fe.ConfigError, match="proxy pod IP"):
