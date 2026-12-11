@@ -3431,7 +3431,7 @@ class Preflight:
             bundle=f"{manifest.get('name')}@{manifest.get('version')}",
             publication_policy="auto",
         )
-        if self.config.model_base_url and not self.config.model_api_key:
+        if self.config.model_base_url:
             reviewer = os.environ.get("CURIE_FACTORY_REVIEWER_MODEL") or "claude-opus-5-5"
             self._curie(
                 ["cluster", "overrides", FACTORY_AGENT, "--reviewer-model", reviewer, *common],
