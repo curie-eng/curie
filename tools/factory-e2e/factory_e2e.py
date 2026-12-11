@@ -3431,6 +3431,14 @@ class Preflight:
             bundle=f"{manifest.get('name')}@{manifest.get('version')}",
             publication_policy="auto",
         )
+        if self.config.model_base_url and not self.config.model_api_key:
+            reviewer = os.environ.get("CURIE_FACTORY_REVIEWER_MODEL") or "claude-opus-5-5"
+            self._curie(
+                ["cluster", "overrides", FACTORY_AGENT, "--reviewer-model", reviewer, *common],
+                env,
+                secrets,
+            )
+            self.step("factory reviewer model set", reviewer_model=reviewer)
 
     def tunnel(self) -> None:
         if self._tunnel_proc is not None:
