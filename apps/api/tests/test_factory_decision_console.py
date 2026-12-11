@@ -467,6 +467,7 @@ def test_work_item_detail_carries_the_outstanding_decision_without_evidence(
         "reference": f"D-{case.decision.id.hex[:8]}v1",
         "question_version": 1,
         "state": "outstanding",
+        "url": None,
         "category": "shared_contract",
         "required_level": 4,
         "offered": ["once", "always"],

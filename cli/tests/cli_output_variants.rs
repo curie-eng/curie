@@ -282,6 +282,8 @@ fn work_item_outcome() -> Box<curie::api::WorkItemOutcome> {
         serde_json::from_value(serde_json::json!({
             "id": "33333333-3333-4333-8333-333333333333",
             "agent_id": "44444444-4444-4444-8444-444444444444",
+            "origin": "ci_signal",
+            "origin_workflow_id": 7,
             "tenant_id": "55555555-5555-4555-8555-555555555555",
             "model_auth_mode": "personal",
             "owner_principal_id": "66666666-6666-4666-8666-666666666666",

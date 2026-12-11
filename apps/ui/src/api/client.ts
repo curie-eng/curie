@@ -469,6 +469,7 @@ export interface WorkItemDecisionLevel {
 
 export interface WorkItemDecision {
   id: string;
+  url: string | null;
   reference: string;
   question_version: number;
   state: "outstanding" | "allowed_once" | "always_allowed" | "binding_removed";

@@ -61,6 +61,7 @@ from ..factory_autonomy import (
 from ..forges import types as forge_types
 from ..forges.capabilities import Operation, supports
 from ..forges.errors import ForgeError
+from ..forges.hosts import issue_url as tracker_issue_url
 from ..forges.registry import ForgeRegistry
 from ..forges.types import Actor
 from ..github_app import GitHubAppError
@@ -322,9 +323,9 @@ async def _governed(
     return item
 
 
-def _answer(outcome: fd.ApplyOutcome) -> FactoryDecisionOut:
+def _answer(outcome: fd.ApplyOutcome, issue_url: str) -> FactoryDecisionOut:
     result = outcome.result
-    view = None if outcome.view is None else decision_out(outcome.view)
+    view = None if outcome.view is None else decision_out(outcome.view, issue_url)
     if isinstance(result, AllowedOnce | AlwaysAllowed):
         assert view is not None
         if isinstance(result, AlwaysAllowed):
@@ -414,4 +415,4 @@ async def decide_work_item(
         raise _refusal("not_found") from None
     except (fd.ContinuationUnavailable, DBAPIError):
         raise _refusal("unavailable") from None
-    return _answer(outcome)
+    return _answer(outcome, tracker_issue_url(get_settings(), item.issue, item.repository))

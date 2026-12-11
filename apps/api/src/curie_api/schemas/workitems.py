@@ -389,6 +389,8 @@ class WorkItemMaintenanceEventOut(BaseModel):
 class WorkItemOutcomeOut(BaseModel):
     id: uuid.UUID
     agent_id: uuid.UUID
+    origin: Literal["ci_signal", "selected", "unknown"]
+    origin_workflow_id: int | None
     tracker: WorkItemTrackerOut
     repository: WorkItemRepositoryOut
     cancelled_at: datetime | None
