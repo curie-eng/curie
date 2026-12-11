@@ -665,21 +665,23 @@ def test_model_base_url_without_a_key_dials_the_proxy(tmp_path: Path) -> None:
 
 
 @pytest.mark.parametrize(
-    "api_key,configured,reviewer",
+    "proxy,api_key,configured,reviewer",
     [
-        (None, None, "claude-opus-5-5"),
-        (None, "claude-sonnet-5-5", "claude-sonnet-5-5"),
-        ("key", None, None),
+        (True, None, None, "claude-opus-5-5"),
+        (True, None, "claude-sonnet-5-5", "claude-sonnet-5-5"),
+        (True, "key", None, "claude-opus-5-5"),
+        (False, "key", None, None),
     ],
 )
-def test_proxy_deploy_pins_reviewer_only_without_api_key(
+def test_proxy_deploy_pins_reviewer(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    proxy: bool,
     api_key: str | None,
     configured: str | None,
     reviewer: str | None,
 ) -> None:
-    env = {"CURIE_FACTORY_MODEL_BASE_URL": "http://10.1.2.3:8080"}
+    env = {"CURIE_FACTORY_MODEL_BASE_URL": "http://10.1.2.3:8080"} if proxy else {}
     if api_key:
         env["CURIE_FACTORY_MODEL_API_KEY"] = api_key
     config = _config(tmp_path, **env)
