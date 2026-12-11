@@ -253,3 +253,14 @@ d3383d0cbcd7b0ff5f3d1fcdf2744e12fbd2fb2f:runner/tests/test_redact.py:generic-api
 # history. A fingerprint keeps the weekly scan quiet if that commit is reachable
 # again.
 d2c8b08a9eafce9e9b43505642bdc8f83821e5ce:spikes/factory-slack-subscription/prove.py:cross-repo-issue-ref:228
+
+# Invented Jira round-trip fixture in the handoff-delivery lead (#5832): the
+# documented acme placeholder repository joined with pull request number 77,
+# written as one literal at the first publication commit of PR #6171 -- never
+# a downstream reference, the same placeholder family as the factory-e2e
+# fingerprints above. The current lines cite this repository's own pull
+# request, which the rule's allowlist reads; these fingerprints stay because
+# the first publication commit remains reachable from the pull request
+# branch, exactly like the #4866 entries above.
+b691cb12be03c0ad66f4fad4e8b7debcf75928bf:apps/api/tests/forges/jira/test_jira_adf.py:cross-repo-issue-ref:142
+b691cb12be03c0ad66f4fad4e8b7debcf75928bf:apps/api/tests/forges/jira/test_jira_adf.py:cross-repo-issue-ref:151
