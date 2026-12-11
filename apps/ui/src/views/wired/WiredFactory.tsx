@@ -43,20 +43,35 @@ export function WiredFactory() {
   const { agents } = useWired();
   const [picked, setPicked] = useState<string | null>(null);
 
-  const listQuery = useQuery({
+  // The unfiltered list only picks the default agent; the page itself reads its
+  // agent's items, so another agent's newer items never crowd them out.
+  const defaultQuery = useQuery({
     queryKey: ["factory", "workItems"],
     queryFn: () => listWorkItems(),
     refetchInterval: REFETCH_MS,
   });
-  const items = useMemo(() => listQuery.data?.items ?? [], [listQuery.data]);
 
   const sorted = useMemo(() => [...agents].sort((a, b) => a.name.localeCompare(b.name)), [agents]);
-  // The agent of the newest work item, else the first by name.
-  const newestAgent = useMemo(() => {
-    const newest = [...items].sort(byNewest).find((i) => sorted.some((a) => a.id === i.agent_id));
-    return newest?.agent_id ?? sorted[0]?.id ?? null;
-  }, [items, sorted]);
-  const agentId = picked && sorted.some((a) => a.id === picked) ? picked : newestAgent;
+  // The agent of the newest work item, else the first by name. Fixed once the
+  // list first settles, so a later refresh never moves the page under an open editor.
+  const [defaulted, setDefaulted] = useState<string | null>(null);
+  const settled = !defaultQuery.isPending && sorted.length > 0;
+  if (defaulted === null && settled) {
+    const newest = [...(defaultQuery.data?.items ?? [])]
+      .sort(byNewest)
+      .find((i) => sorted.some((a) => a.id === i.agent_id));
+    setDefaulted(newest?.agent_id ?? sorted[0].id);
+  }
+  const known = (id: string | null) => (id && sorted.some((a) => a.id === id) ? id : null);
+  const agentId = known(picked) ?? known(defaulted);
+
+  const listQuery = useQuery({
+    queryKey: ["factory", "workItems", agentId],
+    enabled: agentId !== null,
+    queryFn: () => listWorkItems({ agentId: agentId ?? undefined }),
+    refetchInterval: REFETCH_MS,
+  });
+  const items = useMemo(() => listQuery.data?.items ?? [], [listQuery.data]);
 
   return (
     <div>
@@ -96,15 +111,17 @@ export function WiredFactory() {
         </div>
       </div>
 
-      {agentId === null ? (
+      {sorted.length === 0 ? (
         <Notice>No agents yet.</Notice>
+      ) : agentId === null ? (
+        <Notice>Loading work items…</Notice>
       ) : (
         <>
           <Tabs tabs={TABS} active={state.factoryTab} onSelect={(tab) => dispatch({ type: "setFactoryTab", tab })} />
           <FactoryTabs
             tab={state.factoryTab}
             agentId={agentId}
-            items={items.filter((i) => i.agent_id === agentId)}
+            items={items}
             query={listQuery}
             onMemory={() => dispatch({ type: "go", nav: "memory" })}
           />
@@ -146,7 +163,7 @@ function FactoryTabs({
     case "work-items":
       return <WiredWorkItems key={agentId} agentId={agentId} />;
     default:
-      return <Overview items={items} query={query} />;
+      return <Overview key={agentId} items={items} query={query} />;
   }
 }
 
@@ -180,19 +197,21 @@ function Overview({ items, query }: { items: WorkItemOutcome[]; query: Parameter
       ) : null}
       {query.isPending ? <Notice>Loading work items…</Notice> : null}
       {query.error ? <Notice>{`Could not load work items: ${String(query.error)}`}</Notice> : null}
+      {!query.isPending ? (
+        <div
+          style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(150px, 1fr))", gap: 12, marginBottom: 16 }}
+        >
+          <Kpi testId="factory-count-shipped" label="shipped · 7 days" value={g.shipped7d} />
+          <Kpi testId="factory-count-running" label="running now" value={g.running.length} />
+          <Kpi testId="factory-count-prs" label="published pull requests" value={g.openPrs} />
+          <Kpi testId="factory-count-waiting" label="waiting on a person" value={g.waiting.length} alert />
+        </div>
+      ) : null}
       {!query.isPending && !query.error && items.length === 0 ? (
         <EmptyState title="No factory work items yet" sub="Once the factory agent picks up a GitHub issue, it shows up here." />
       ) : null}
       {items.length > 0 ? (
         <>
-          <div
-            style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(150px, 1fr))", gap: 12, marginBottom: 16 }}
-          >
-            <Kpi testId="factory-count-shipped" label="shipped · 7 days" value={g.shipped7d} />
-            <Kpi testId="factory-count-running" label="running now" value={g.running.length} />
-            <Kpi testId="factory-count-prs" label="published pull requests" value={g.openPrs} />
-            <Kpi testId="factory-count-waiting" label="waiting on a person" value={g.waiting.length} alert />
-          </div>
           <div
             style={{
               display: "grid",

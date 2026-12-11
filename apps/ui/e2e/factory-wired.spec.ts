@@ -150,6 +150,27 @@ const ITEMS = [
       requests: [request("completed")],
     }),
   ),
+  item({
+    id: "wi-410",
+    issue: 410,
+    state: "cancellation_requested",
+    title: "Drop the legacy export job",
+    actionable_cause: "Cancellation requested",
+  }),
+  item({
+    id: "wi-411",
+    issue: 411,
+    state: "expired",
+    title: "Backfill invoice currencies",
+    actionable_cause: "Expired before a runner picked it up",
+  }),
+  item({
+    id: "wi-412",
+    issue: 412,
+    state: "completed_unpublished",
+    title: "Tidy the audit log columns",
+    actionable_cause: "Finished with no change to publish",
+  }),
   item({ id: "wi-355", issue: 355, state: "cancelled", cancelled_at: iso(20 * HOUR), requests: [request("completed")] }),
 ];
 
@@ -242,7 +263,7 @@ test("Overview shows the four counts and every group", async ({ page }) => {
   await openFactory(page);
 
   await expect(page.getByTestId("factory-count-shipped")).toContainText("3");
-  await expect(page.getByTestId("factory-count-running")).toContainText("2");
+  await expect(page.getByTestId("factory-count-running")).toContainText("3");
   await expect(page.getByTestId("factory-count-prs")).toContainText("1");
   await expect(page.getByTestId("factory-count-waiting")).toContainText("1");
 
@@ -258,9 +279,15 @@ test("Overview shows the four counts and every group", async ({ page }) => {
   const attention = page.getByTestId("factory-attention");
   await expect(attention).toContainText("Needs attention");
   await expect(attention).toContainText("Run failed: tests could not reach the sandbox database");
+  await expect(attention).toContainText("Backfill invoice currencies");
+  await expect(attention).toContainText("Expired before a runner picked it up");
+  await expect(attention).toContainText("Tidy the audit log columns");
+  await expect(attention).toContainText("Finished with no change to publish");
+  await expect(attention.getByTestId("factory-line")).toHaveCount(3);
 
   const running = page.getByTestId("factory-running");
-  await expect(running.getByTestId("factory-line")).toHaveCount(4);
+  await expect(running.getByTestId("factory-line")).toHaveCount(5);
+  await expect(running).toContainText("Drop the legacy export job");
   await expect(running).toContainText("queued");
   await expect(page.getByTestId("factory-shipped").getByTestId("factory-line")).toHaveCount(3);
   await expect(page.getByTestId("factory-cancelled")).toHaveText(/1 cancelled/);

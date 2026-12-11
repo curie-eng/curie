@@ -154,6 +154,13 @@ function list(items: WorkItemOutcome[]) {
   return { items, limit: 200, truncated: false };
 }
 
+// The API filters by agent_id; the mock does the same.
+function serve(items: WorkItemOutcome[]) {
+  vi.mocked(listWorkItems).mockImplementation(async (params) =>
+    list(items.filter((i) => !params?.agentId || i.agent_id === params.agentId)),
+  );
+}
+
 function wrapper() {
   const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   return function Wrapper({ children }: PropsWithChildren) {
@@ -443,12 +450,10 @@ describe("WiredFactory (#6201)", () => {
 
     it("lists two agents by name and defaults to the agent of the newest item", async () => {
       vi.mocked(getAgents).mockResolvedValue(TWO_AGENTS);
-      vi.mocked(listWorkItems).mockResolvedValue(
-        list([
-          outcome({ id: "old", agent_id: "ag-a", issue: 1, title: "zq-alpha-item", updated_at: iso(5 * HOUR) }),
-          outcome({ id: "new", agent_id: "ag-b", issue: 2, title: "zq-beta-item", updated_at: iso(HOUR) }),
-        ]),
-      );
+      serve([
+        outcome({ id: "old", agent_id: "ag-a", issue: 1, title: "zq-alpha-item", updated_at: iso(5 * HOUR) }),
+        outcome({ id: "new", agent_id: "ag-b", issue: 2, title: "zq-beta-item", updated_at: iso(HOUR) }),
+      ]);
       renderView();
       const select = await screen.findByRole("combobox", { name: "Agent" });
       expect(within(select).getAllByRole("option").map((o) => o.textContent)).toEqual(["alpha", "beta"]);
@@ -456,6 +461,40 @@ describe("WiredFactory (#6201)", () => {
       expect(select).toHaveValue("ag-b");
       expect(screen.getByText("zq-beta-item")).toBeInTheDocument();
       expect(screen.queryByText("zq-alpha-item")).toBeNull();
+      // Overview reads the selected agent's own items.
+      expect(listWorkItems).toHaveBeenCalledWith({ agentId: "ag-b" });
+    });
+
+    it("clears the open detail and shows zero counts when switching to an agent with no items", async () => {
+      vi.mocked(getAgents).mockResolvedValue(TWO_AGENTS);
+      const item = outcome({ id: "new", agent_id: "ag-b", issue: 2, title: "zq-beta-item" });
+      serve([item]);
+      vi.mocked(getWorkItem).mockResolvedValue(item);
+      renderView();
+      await userEvent.click((await screen.findAllByTestId("factory-line"))[0]);
+      await screen.findByTestId("factory-detail");
+      await userEvent.selectOptions(screen.getByRole("combobox", { name: "Agent" }), "ag-a");
+      await screen.findByText("No factory work items yet");
+      expect(screen.queryByTestId("factory-detail")).toBeNull();
+      for (const id of ["shipped", "running", "prs", "waiting"]) {
+        expect(screen.getByTestId(`factory-count-${id}`)).toHaveTextContent("0");
+      }
+    });
+
+    it("keeps the chosen default when a later refresh makes another agent newest", async () => {
+      vi.useFakeTimers({ shouldAdvanceTime: true });
+      vi.mocked(getAgents).mockResolvedValue(TWO_AGENTS);
+      const a = outcome({ id: "a", agent_id: "ag-a", issue: 1, title: "zq-alpha-item", updated_at: iso(2 * HOUR) });
+      serve([a, outcome({ id: "b", agent_id: "ag-b", issue: 2, updated_at: iso(5 * HOUR) })]);
+      renderView();
+      const select = await screen.findByRole("combobox", { name: "Agent" });
+      await waitFor(() => expect(select).toHaveValue("ag-a"));
+      serve([a, outcome({ id: "b", agent_id: "ag-b", issue: 2, updated_at: iso(1_000) })]);
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(16_000);
+      });
+      await waitFor(() => expect(vi.mocked(listWorkItems).mock.calls.length).toBeGreaterThan(2));
+      expect(select).toHaveValue("ag-a");
     });
 
     it("defaults to the first agent by name with no work items", async () => {
