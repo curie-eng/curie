@@ -105,6 +105,8 @@ function Watching({ agentId, onOpen }: { agentId: string; onOpen: (id: string) =
   });
   const policy = policyQuery.data;
   const items = listQuery.data?.items ?? [];
+  // A page that was cut short can hide open items, so zero is never claimed from it.
+  const truncated = listQuery.data?.truncated === true;
 
   return (
     <section data-testid="on-its-own-watching" style={{ minWidth: 0 }}>
@@ -136,8 +138,14 @@ function Watching({ agentId, onOpen }: { agentId: string; onOpen: (id: string) =
                     <td style={{ ...TD, fontFamily: C.mono, fontSize: 12 }}>{w.workflow_id}</td>
                     <td style={TD}>{levelName(policy, w.effective.level)}</td>
                     <td style={TD}>
-                      {open.length === 0 ? (
-                        <span style={{ color: C.muted }}>nothing open</span>
+                      {listQuery.data === undefined ? (
+                        <span style={{ color: C.muted }}>
+                          {listQuery.error ? `could not load items: ${String(listQuery.error)}` : "loading…"}
+                        </span>
+                      ) : open.length === 0 ? (
+                        <span style={{ color: C.muted }}>
+                          {truncated ? `none in the first ${listQuery.data.limit} items; see Work items` : "nothing open"}
+                        </span>
                       ) : (
                         open.map((i) => (
                           <button
@@ -164,6 +172,9 @@ function Watching({ agentId, onOpen }: { agentId: string; onOpen: (id: string) =
                           </button>
                         ))
                       )}
+                      {open.length > 0 && truncated ? (
+                        <div style={{ color: C.muted, fontSize: 12 }}>{`at least ${open.length}; more may be on Work items`}</div>
+                      ) : null}
                     </td>
                   </tr>
                 );

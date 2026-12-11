@@ -120,6 +120,34 @@ describe("Watching CI", () => {
     expect(rows[1]).toHaveTextContent("nothing open");
   });
 
+  it("claims nothing open only once the list has loaded", async () => {
+    vi.mocked(getFactoryAutonomy).mockResolvedValue(policy([7]));
+    vi.mocked(listWorkItems).mockReturnValue(new Promise(() => {}));
+    renderTab();
+    const row = await screen.findByTestId("on-its-own-workflow");
+    expect(row).toHaveTextContent("loading");
+    expect(row).not.toHaveTextContent("nothing open");
+  });
+
+  it("shows the error, not nothing open, when the list fails", async () => {
+    vi.mocked(getFactoryAutonomy).mockResolvedValue(policy([7]));
+    vi.mocked(listWorkItems).mockRejectedValue(new ApiError(500, "boom"));
+    renderTab();
+    const row = await screen.findByTestId("on-its-own-workflow");
+    await waitFor(() => expect(row).toHaveTextContent("could not load items"));
+    expect(row).not.toHaveTextContent("nothing open");
+  });
+
+  it("does not claim zero from a truncated list, and gives a lower bound", async () => {
+    vi.mocked(getFactoryAutonomy).mockResolvedValue(policy([7, 8]));
+    vi.mocked(listWorkItems).mockResolvedValue({ items: [item("a", 102, {})], limit: 200, truncated: true });
+    renderTab();
+    const rows = await screen.findAllByTestId("on-its-own-workflow");
+    expect(rows[0]).toHaveTextContent("at least 1");
+    expect(rows[1]).toHaveTextContent("none in the first 200 items");
+    expect(rows[1]).not.toHaveTextContent("nothing open");
+  });
+
   it("says so when the agent has no policy or no workflows", async () => {
     vi.mocked(getFactoryAutonomy).mockRejectedValue(new ApiError(404, "factory_not_found"));
     renderTab();
