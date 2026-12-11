@@ -404,6 +404,9 @@ for (const width of [390, 1280]) {
       await expect(btn).toHaveText(name);
     }
     await stubAutonomy(page);
+    await page.route(/\/api\/schedules(\?.*)?$/, (route) =>
+      route.fulfill(json(200, { schedules: [{ agent: AGENT.name, agent_id: AGENT.id, bundle_error: null, hooks: [] }] })),
+    );
     // Each tab's real content must be on screen before its width is measured.
     const rendered: Record<string, () => Promise<void>> = {
       Overview: async () => {
@@ -411,6 +414,7 @@ for (const width of [390, 1280]) {
         await expect(page.getByTestId("factory-running")).toBeVisible();
         await expect(page.getByTestId("factory-shipped")).toBeVisible();
       },
+      "On its own": () => expect(page.getByTestId("on-its-own-routines")).toBeVisible(),
       Autonomy: () => expect(page.getByTestId("factory-autonomy-panel")).toBeVisible(),
       "Work items": async () => {
         await expect(page.getByTestId("work-item-row").first()).toBeVisible();
