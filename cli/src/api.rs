@@ -1850,6 +1850,8 @@ pub struct RemediationPolicyGeneration {
 pub struct WorkItemOutcome {
     pub id: String,
     pub agent_id: String,
+    pub origin: Option<String>,
+    pub origin_workflow_id: Option<i64>,
     #[serde(default)]
     pub tenant_id: Option<String>,
     #[serde(default)]
