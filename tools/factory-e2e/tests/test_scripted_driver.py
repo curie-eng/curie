@@ -48,6 +48,25 @@ def _refuse_external_command(*_args: Any, **_kwargs: Any) -> Any:
     raise AssertionError("configuration must refuse before an external command")
 
 
+def test_publication_build_uses_run_owned_image_tags() -> None:
+    run = sk.ScriptedRun(fe.parse_args(["scripted", "--scenario", "publication", "--build-images"]))
+    values = sk.scripted_values(
+        model_base_url="http://192.0.2.1:7",
+        github_api="https://example.com",
+        clone_base="http://192.0.2.1:9",
+        ca_configmap="test-ca",
+        runner_image="registry.example/runner",
+        slack_api_base_url="http://192.0.2.1:8",
+    )
+    run.extend_install_values(values)
+    tag = f"publication-{run.run_id}"
+    assert run.runner_source == f"curie-runner:{tag}"
+    assert all(image.endswith(f":{tag}") for image in run.image_refs)
+    assert {
+        values[component]["image"]["tag"] for component in ("api", "worker", "ui", "dispatcher")
+    } == {tag}
+
+
 @pytest.mark.parametrize("shape", ["valid", "bad_nonfinal", "no_nonfinal"])
 def test_publication_poll_checks_observed_status_lines(shape: str) -> None:
     run = sk.ScriptedRun(fe.parse_args(["scripted", "--scenario", "publication"]))

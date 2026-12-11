@@ -651,6 +651,12 @@ class ScriptedRun:
         )
         self.owned_build_tag: str | None = None
         self.runner_source = "curie-runner:latest"
+        if args.scenario == "publication" and args.build_images:
+            self.owned_build_tag = f"publication-{self.run_id}"
+            self.runner_source = f"curie-runner:{self.owned_build_tag}"
+            self.image_refs = tuple(
+                f"{image.rsplit(':', 1)[0]}:{self.owned_build_tag}" for image in self.image_refs
+            )
         self.created_images: list[str] = []
         self.facts_runner_images: dict[str, str] = {}
         self.cluster = f"curie-factory-scripted-{self.run_id}"
@@ -1749,6 +1755,13 @@ class ScriptedRun:
 
     def extend_install_values(self, values: dict[str, Any]) -> None:
         """Change the chart values in place, after the scenario's own changes."""
+
+        if self.args.scenario == "publication" and self.owned_build_tag:
+            components = ["api", "worker", "ui"]
+            if self.gateway_enabled():
+                components.append(GATEWAY_COMPONENT)
+            for component in components:
+                values[component]["image"]["tag"] = self.owned_build_tag
 
     def before_label(self, github: Any) -> None:
         """After ``deploy``, before issue 3815 gets its label."""
