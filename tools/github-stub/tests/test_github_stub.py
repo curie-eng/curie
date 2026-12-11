@@ -1500,3 +1500,26 @@ def test_close_ends_a_stalled_tls_handshake_at_once(
             assert stalled.recv(1) == b""
     finally:
         server.close()
+
+
+def test_repeated_fixture_reads_release_database_descriptors(github: httpx.Client) -> None:
+    import gc
+
+    descriptors = Path('/proc/self/fd')
+    if not descriptors.is_dir():
+        if os.environ.get('CI'):
+            pytest.fail('descriptor inspection is required in CI')
+        pytest.skip('descriptor inspection requires procfs')
+    assert github.get(f'/repos/{REPO}/issues').status_code == 200
+    gc.collect()
+    before = len(list(descriptors.iterdir()))
+    enabled = gc.isenabled()
+    gc.disable()
+    try:
+        for _ in range(40):
+            assert github.get(f'/repos/{REPO}/issues').status_code == 200
+        after = len(list(descriptors.iterdir()))
+    finally:
+        if enabled:
+            gc.enable()
+    assert after <= before + 8

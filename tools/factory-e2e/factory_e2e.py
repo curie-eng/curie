@@ -3138,13 +3138,12 @@ class Preflight:
         )
 
     def egress_cidrs(self) -> list[str]:
-        """Model egress for the sandbox with a real model. GitHub
-        is forge egress, reached through factory.sandboxEgress (#4397)."""
+        """Model provider egress; GitHub uses factory.sandboxEgress (#4397)."""
 
         return self.model_provider_cidrs()
 
     def model_provider_cidrs(self) -> list[str]:
-        """The credential provider's current IPv4 addresses, or none for a fake model."""
+        """Resolve the model provider's current IPv4 addresses, or none for a fake model."""
 
         if not self.config.model_api_key:
             return []

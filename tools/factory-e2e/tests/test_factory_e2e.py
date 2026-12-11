@@ -1211,7 +1211,6 @@ def test_model_egress_resolves_the_credential_provider(
     assert preflight.model_provider_cidrs() == ["192.0.2.4/32"]
     assert hosts == [expected_host]
 
-
 def test_usage_record_waits_for_the_counter_and_reports_a_positive_delta() -> None:
     readings = iter([10.0, 10.0, 10.25])
     record = fe.usage_record(10.0, lambda: next(readings), has_key=True, attempts=3, pause=0)
@@ -3676,3 +3675,16 @@ def test_egress_cidrs_keeps_only_model_egress(
     env["CURIE_FACTORY_MODEL_API_KEY"] = "model-key-value"
     preflight = _preflight(tmp_path, env)
     assert preflight.egress_cidrs() == ["104.18.2.9/32", "104.18.3.9/32"]
+
+
+def test_subscription_model_egress_resolves_anthropic(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def resolve(host: str, port: int, *args: Any) -> list[Any]:
+        assert (host, port) == ("api.anthropic.com", 443)
+        return [(None, None, None, "", ("192.0.2.10", 443))]
+
+    monkeypatch.setattr(fe.socket, "getaddrinfo", resolve)
+    env = _env(_app_dir(tmp_path))
+    env["CURIE_FACTORY_MODEL_API_KEY"] = "sk-ant-oat-example"
+    assert _preflight(tmp_path, env).egress_cidrs() == ["192.0.2.10/32"]
