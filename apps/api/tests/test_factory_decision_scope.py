@@ -633,6 +633,10 @@ def test_the_asking_request_ends_questions_asked_with_the_decision_status_line(
     reference = decision["reference"]
     # The worker reads this to never re-prompt the halted turn.
     assert _view(gov.job)["questions_posted"] is True
+    _reconcile()
+    pending_body = _status_body(sink, gov.job.request_id)
+    assert pending_body.splitlines()[0] == "Curie · needs an answer"
+    assert f"Decision {reference} needed" in pending_body.split("<details>", 1)[0]
 
     tr._finish(gov.job, "failed", "no_pull_request")
     assert _request(gov.job.request_id) == {
@@ -643,6 +647,8 @@ def test_the_asking_request_ends_questions_asked_with_the_decision_status_line(
     assert [r["id"] for r in _requests(gov.job.work_item_id)] == [gov.job.request_id]
     _reconcile()
     body = _status_body(sink, gov.job.request_id)
+    assert body.splitlines()[0] == "Curie · needs an answer"
+    assert f"Decision {reference} needed" in body.split("<details>", 1)[0]
     assert f"Decision {reference} needed before this run continues." in body
     assert f"`allow once {reference} level 4` or `always allow {reference} level 4`" in body
     assert "Answer in a plain comment" not in body

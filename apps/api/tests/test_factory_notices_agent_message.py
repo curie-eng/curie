@@ -697,6 +697,7 @@ def test_at_entities_remain_literal_in_the_rendered_handoff(cause: str, entity: 
 @pytest.mark.parametrize("cause", AGENT_CAUSES)
 def test_status_body_redacts_raw_provider_metadata_before_encoding(cause: str) -> None:
     body = status_body(
+        final=True, pr_url=None, awaiting_answer=False,
         request_id=uuid.uuid4(),
         card_url=None,
         pill_label="FAILED",
@@ -793,6 +794,7 @@ def test_quoted_links_are_inert_and_status_card_stays_active(
     card_url = "https://example.com/status.svg?a=1&b=2"
     control_url = "https://example.com/control?a=1&b=2"
     body = status_body(
+        final=True, pr_url=None, awaiting_answer=False,
         request_id=uuid.uuid4(),
         card_url=card_url,
         pill_label="COMPLETED" if cause == "completed" else "FAILED",

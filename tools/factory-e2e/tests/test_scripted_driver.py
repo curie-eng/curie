@@ -19,6 +19,7 @@ import time
 import tomllib
 from pathlib import Path
 from subprocess import run as subprocess_run
+from types import SimpleNamespace
 from typing import Any
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
@@ -45,6 +46,30 @@ def owned_scratch(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
 
 def _refuse_external_command(*_args: Any, **_kwargs: Any) -> Any:
     raise AssertionError("configuration must refuse before an external command")
+
+
+@pytest.mark.parametrize("shape", ["valid", "bad_nonfinal", "no_nonfinal"])
+def test_publication_poll_checks_observed_status_lines(shape: str) -> None:
+    run = sk.ScriptedRun(fe.parse_args(["scripted", "--scenario", "publication"]))
+    request_id = "00000000-0000-0000-0000-000000000001"
+    marker = f"<!-- curie-execution-request:{request_id} -->"
+    nonfinal = "Old status" if shape == "bad_nonfinal" else "Curie · starting"
+    rows = [{"issue_number": 3815, "body": f"{nonfinal}\n{marker}"}]
+    if shape != "bad_nonfinal":
+        final = {"issue_number": 3815, "body": f"Curie · ready\n{fe._NOTICE_FINAL}\n{marker}"}
+        rows = [final] if shape == "no_nonfinal" else [*rows, final]
+    run.stub = SimpleNamespace(_rows=lambda _: rows, unknown_requests=[])
+    run.model = SimpleNamespace(unexpected=[])
+    run.install_started = time.monotonic()
+    run.deadline = run.install_started + 10
+    run.sql = lambda _: False
+    if shape == "valid":
+        run.wait_for_final()
+        assert run.evidence["observed_nonfinal_statuses"] == 1
+    else:
+        reason = "non-final status" if shape == "bad_nonfinal" else "no non-final status"
+        with pytest.raises(sk.ScriptedScenarioError, match=reason):
+            run.wait_for_final()
 
 
 def test_missing_replay_transcript_refuses_before_resource_mutation(

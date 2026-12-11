@@ -772,6 +772,7 @@ def test_github_issue_status_comment_says_comment_on_this_issue(admitted: Any) -
     assert WAITING in body
     assert marker_for(request_id) in body
     assert body.rstrip("\n").splitlines()[-1] == ask
+    assert body.index("</details>") < body.index(marker_for(request_id)) < body.index(ask)
     assert body.count(ask) == 1
     assert "comment on this pull request" not in body
     assert "first 10 revisions" not in body
@@ -894,6 +895,28 @@ def test_gitlab_and_bitbucket_status_comments_omit_the_ask_line(
 
 
 # --- 2: edited in place as phases advance --------------------------------------------
+
+
+def test_old_shape_comment_is_rewritten_in_place(admitted: Any) -> None:  # noqa: F811
+    client, github, sink = admitted
+    number = 9904
+    request_id = _admit(client, github, sink, number)
+    _reconcile()
+    (comment,) = _marked(sink, request_id)
+    comment_id = comment["id"]
+    comment["body"] = f"Old status text\n\nStatus: QUEUED\n\n{marker_for(request_id)}\n"
+    sink.requests.clear()
+
+    _start_running(client, request_id)
+    _reconcile()
+
+    (updated,) = _marked(sink, request_id)
+    assert updated["id"] == comment_id
+    assert updated["body"].startswith("Curie · ")
+    assert "<details><summary>Details</summary>" in updated["body"]
+    assert "Old status text" not in updated["body"]
+    assert _posts(sink) == []
+    assert len(_patches(sink)) == 1
 
 
 def test_progress_edits_the_same_comment_and_moves_the_label_to_running(
@@ -1283,7 +1306,7 @@ def test_a_failure_patches_the_plain_reason_and_needs_a_human(admitted: Any) -> 
 
     (comment,) = _marked(sink, request_id)
     body = comment["body"]
-    assert body.startswith("Could not complete:")
+    assert body.startswith("Curie · stopped: Could not complete:")
     assert "## Run outcome" not in body
     assert "## Additional run evidence" not in body
     assert "Details: the tool call kept failing" in body
@@ -1313,7 +1336,7 @@ def test_sandbox_termination_comment_shows_kubernetes_reason(admitted: Any) -> N
     assert [path for path, _ in _patches(sink)] == [f"/repos/{REPO}/issues/comments/{comment_id}"]
     (comment,) = _marked(sink, request_id)
     body = comment["body"]
-    assert body.startswith("Could not complete: the sandbox terminated")
+    assert body.startswith("Curie · stopped: Could not complete: the sandbox terminated")
     assert "## Run outcome" not in body
     assert f"Details: {detail}" in body
     assert "Provider message:" not in body
@@ -1543,7 +1566,7 @@ def test_budget_failure_comment_identifies_the_limit_or_admits_it_is_unknown(
     body = comment["body"]
     assert "## Run outcome" not in body
     headline = body.splitlines()[0]
-    assert headline.startswith("Could not complete:")
+    assert headline.startswith("Curie · stopped: Could not complete:")
     if field is None:
         assert "cannot identify" in headline.lower()
         assert "curie cluster budget" not in body
@@ -1652,7 +1675,10 @@ def test_start_failed_comment_names_the_attempts_and_last_reason(
     assert [path for path, _ in _patches(sink)] == [f"/repos/{REPO}/issues/comments/{comment_id}"]
     (comment,) = _marked(sink, request_id)
     body = comment["body"]
-    assert body.startswith(START_FAILED_SENTENCE)
+    assert body.splitlines()[0] == (
+        "Curie · stopped: Could not complete: the sandbox did not start after 5 attempts."
+    )
+    assert START_FAILED_SENTENCE in body.split("<details>", 1)[1]
     assert "## Run outcome" not in body
     assert "Cause: start_failed" in body
     assert "Provider message:" not in body
@@ -1951,7 +1977,9 @@ def test_later_request_status_comments_continue_on_the_existing_pr_until_termina
     assert continuation in running_comment["body"]
     # A follow-up on an existing pull request cannot ask questions (#5785), so
     # it leads with the continuation and never claims to be investigating.
-    assert running_comment["body"].startswith(continuation)
+    assert running_comment["body"].startswith("Curie · ")
+    details = running_comment["body"].split("<details><summary>Details</summary>", 1)[1]
+    assert continuation in details
     assert "Investigating this ticket." not in running_comment["body"]
     assert FINAL_MARKER not in running_comment["body"]
     assert _rows(
@@ -2584,7 +2612,8 @@ def test_merged_lineage_state_refreshes_previously_finalized_comments_idempotent
         # The successful run (#5832) opens with its outcome lead: what was
         # delivered, the recorded publication and CI state, and the unknowns
         # named, before the recorded result and its merge line.
-        assert updated["body"].startswith("## Run outcome\n")
+        assert updated["body"].startswith("Curie · ready for review: ")
+        assert "## Run outcome\n" in updated["body"].split("<details>", 1)[1]
         assert "- **Delivered:** a new pull request — " in updated["body"]
         assert "- **Publication:** recorded as succeeded by the platform" in updated["body"]
         # The reconciler's CI gate settled this request on the fixture's green
@@ -2960,7 +2989,8 @@ def test_an_unchanged_follow_up_is_answered_without_a_checklist(
 
     (comment,) = _marked(sink, revision)
     body = comment["body"]
-    assert body.startswith("## Run outcome\n")
+    assert body.startswith("Curie · stopped: ")
+    assert "## Run outcome\n" in body
     assert "**Next owner:** human (agent reported)" in body
     assert "**Next action:** Review the feedback answer (agent reported)" in body
     assert "Decision confirmation remains open" in body

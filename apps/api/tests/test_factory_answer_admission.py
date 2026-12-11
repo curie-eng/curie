@@ -768,7 +768,8 @@ def test_status_line_leads_an_admitted_answer_while_waiting_and_running(
     job = _asked(admitted, monkeypatch, 5191)
     _reconcile()
     first_body = _status_body(sink, job.request_id)
-    assert first_body.startswith(INVESTIGATING_LINE)
+    assert first_body.startswith("Curie · ")
+    assert INVESTIGATING_LINE in first_body.split("<details><summary>Details</summary>", 1)[1]
     assert ANSWER_LINE not in first_body
     tr._finish(job, "failed", "no_pull_request")
 
@@ -776,14 +777,16 @@ def test_status_line_leads_an_admitted_answer_while_waiting_and_running(
     assert result.outcome == "admitted" and result.request_id is not None
     _reconcile()
     waiting = _status_body(sink, result.request_id)
-    assert waiting.startswith(ANSWER_LINE)
+    assert waiting.startswith("Curie · ")
+    assert ANSWER_LINE in waiting.split("<details><summary>Details</summary>", 1)[1]
     assert INVESTIGATING_LINE not in waiting
 
     _take_over(job, result.request_id)
     assert _request(result.request_id)["status"] == "running"
     _reconcile()
     running = _status_body(sink, result.request_id)
-    assert running.startswith(ANSWER_LINE)
+    assert running.startswith("Curie · ")
+    assert ANSWER_LINE in running.split("<details><summary>Details</summary>", 1)[1]
     assert INVESTIGATING_LINE not in running
 
 
@@ -803,7 +806,8 @@ def test_status_line_leads_an_answer_started_request_that_settled_before_its_fir
     _reconcile()
 
     body = _status_body(sink, result.request_id)
-    assert body.startswith(f"{ANSWER_LINE}\n\n")
+    assert body.startswith("Curie · stopped: ")
+    assert f"{ANSWER_LINE}\n\n" in body
     assert INVESTIGATING_LINE not in body
 
 
@@ -819,7 +823,8 @@ def test_status_line_leads_a_queued_follow_up_once_promoted(
     assert _request(result.request_id)["status"] == "waiting"
     _reconcile()
     body = _status_body(sink, result.request_id)
-    assert body.startswith(ANSWER_LINE)
+    assert body.startswith("Curie · ")
+    assert ANSWER_LINE in body.split("<details><summary>Details</summary>", 1)[1]
     assert INVESTIGATING_LINE not in body
 
 
@@ -849,7 +854,8 @@ def test_status_line_leads_a_follow_up_that_continues_on_the_askers_pull_request
 
     body = _status_body(sink, follow_up)
     continuation = f"Continuing on the existing pull request: https://github.com/{REPO}/pull/571"
-    assert body.startswith(f"{ANSWER_LINE}\n\n{continuation}\n\n")
+    assert body.startswith("Curie · ")
+    assert f"{ANSWER_LINE}\n\n{continuation}\n\n" in body
     assert INVESTIGATING_LINE not in body
 
 

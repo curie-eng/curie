@@ -66,6 +66,8 @@ pytestmark = pytest.mark.usefixtures("clean_db")
 
 
 def _recorded_result(body: str) -> str:
+    body = body.split("<details><summary>Details</summary>\n\n", 1)[1]
+    body = body.rsplit("\n\n</details>", 1)[0]
     if body.startswith("## Run outcome\n"):
         marker = "### Recorded result\n"
         assert body.count(marker) == 1

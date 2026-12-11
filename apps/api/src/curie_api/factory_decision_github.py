@@ -191,11 +191,20 @@ def _outstanding_body(view: DecisionView) -> list[str]:
     reference = view.reference
     category = _plain(view.category, 80)
     if view.required_level == "unknown":
+        question = "of unknown scope"
+        why = (
+            "Why: the scope of this repair could not be classified, and unknown scope always asks."
+        )
         scope = (
             f"The proposed repair's scope ({category}) could not be placed on an autonomy "
             "level: unknown scope. Unknown scope continues only with an explicit allow once."
         )
     else:
+        question = f"at {_level_name(view.required_level)}"
+        why = (
+            f"Why: this repair is {category}, above this workflow's level "
+            f"({_level_name(view.effective.level)})."
+        )
         scope = (
             f"The proposed repair changes {category} scope, which needs autonomy "
             f"{_level_name(view.required_level)}."
@@ -206,15 +215,11 @@ def _outstanding_body(view: DecisionView) -> list[str]:
         else "set explicitly for this workflow"
     )
     lines = [
-        f"**Curie needs a decision to continue this repair ({reference}).**",
+        f"**Curie needs one call ({reference}): allow this repair {question}?**",
         "",
-        scope,
-        f"This workflow currently runs at {_level_name(view.effective.level)}, {origin}.",
+        why,
     ]
     evidence = [_plain(item) for item in view.evidence[:_EVIDENCE_ITEMS] if item.strip()]
-    if evidence:
-        lines += ["", "What the classification found:", ""]
-        lines += [f"{index}. {item}" for index, item in enumerate(evidence, start=1)]
     level = _shown(view.required_level)
     lines += [
         "",
@@ -237,6 +242,17 @@ def _outstanding_body(view: DecisionView) -> list[str]:
         "Anyone who may start factory work on this repository can answer. A reply that "
         "names another reference or level changes nothing.",
     ]
+    lines += [
+        "",
+        "<details><summary>Details</summary>",
+        "",
+        scope,
+        f"This workflow currently runs at {_level_name(view.effective.level)}, {origin}.",
+    ]
+    if evidence:
+        lines += ["", "What the classification found:", ""]
+        lines += [f"{index}. {item}" for index, item in enumerate(evidence, start=1)]
+    lines += ["", "</details>"]
     return lines
 
 
