@@ -1848,6 +1848,11 @@ def beat_a(p: fe.Preflight, chain: ChainRun) -> None:
         return None
 
     asked = _wait("the questions comment", judge.QUESTIONS_WITHIN + 60, question)
+    writer_login = (issue.get("user") or {}).get("login")
+    first_line = str(asked.get("body") or "").partition("\n")[0]
+    if not writer_login or first_line != f"@{writer_login}, Curie needs your answer to continue.":
+        raise ChainStopped("the question comment does not address the actor who labelled the issue")
+    p.step("live chain question addresses the writer")
     work_item_id = _wait(
         "ticket A's work item", 60, lambda: work_item_for_issue(p, repository_id, issue)
     )
