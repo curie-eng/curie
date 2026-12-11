@@ -232,6 +232,11 @@ function lineFor(page: Page, repo: string, issue: number) {
 
 const TABS = ["Overview", "Autonomy", "Work items"];
 
+// The sidebar also has an Overview button; the tab row comes after it.
+function tab(page: Page, name: string) {
+  return page.getByRole("button", { name, exact: true }).last();
+}
+
 test("Overview shows the four counts and every group", async ({ page }) => {
   await stubFactory(page);
   await openFactory(page);
@@ -274,8 +279,8 @@ test("the sidebar has no Work items entry and its nav id opens that tab", async 
   await page.goto("/?api=1");
   await expect(page.getByRole("navigation").getByText("Work items", { exact: true })).toHaveCount(0);
   await page.getByRole("navigation").getByText("Factory", { exact: true }).click();
-  for (const name of TABS) await expect(page.getByRole("button", { name, exact: true })).toBeVisible();
-  await page.getByRole("button", { name: "Work items", exact: true }).click();
+  for (const name of TABS) await expect(tab(page, name)).toBeVisible();
+  await tab(page, "Work items").click();
   await expect(page.getByTestId("work-item-row").first()).toBeVisible();
 });
 
@@ -302,8 +307,9 @@ test("the Autonomy tab saves a default through the existing route", async ({ pag
     return route.fulfill(json(200, policy(1, 2)));
   });
   await openFactory(page);
-  await page.getByRole("button", { name: "Autonomy", exact: true }).click();
+  await tab(page, "Autonomy").click();
   await page.getByTestId("factory-autonomy-default-select").selectOption("1");
+  await page.getByTestId("factory-autonomy-default-save").click();
   await expect.poll(() => sent).toEqual({ level: 1, expected_version: 1 });
   await expect(page.getByRole("button", { name: "Learned rules" })).toBeVisible();
 });
@@ -314,12 +320,12 @@ for (const width of [390, 1280]) {
     await stubFactory(page);
     await openFactory(page);
     for (const name of TABS) {
-      const tab = page.getByRole("button", { name, exact: true });
-      await expect(tab).toBeInViewport();
-      await expect(tab).toHaveText(name);
+      const btn = tab(page, name);
+      await expect(btn).toBeInViewport();
+      await expect(btn).toHaveText(name);
     }
     for (const name of TABS) {
-      await page.getByRole("button", { name, exact: true }).click();
+      await tab(page, name).click();
       const wide = await page.evaluate(() => document.documentElement.scrollWidth <= document.documentElement.clientWidth);
       expect(wide, `${name} at ${width}`).toBe(true);
     }
