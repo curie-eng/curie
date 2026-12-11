@@ -74,8 +74,10 @@ from .models import (
     Approval,
     ExecutionRequest,
     ExecutionRequestPhaseReport,
+    FactoryAutonomyWorkflow,
     FactoryCiObservation,
     FactoryMaintenanceEvent,
+    FactoryScheduledItem,
     FactoryStatusComment,
     Publication,
     ThreadPublicationLineage,
@@ -644,6 +646,29 @@ async def _views(
         return []
     now = (await session.execute(select(func.now()))).scalar_one()
     ids = [item.id for item in items]
+    scheduled: dict[uuid.UUID, tuple[FactoryScheduledItem, set[int]]] = {}
+    for row, enrolled_id in (
+        await session.execute(
+            select(FactoryScheduledItem, FactoryAutonomyWorkflow.workflow_id)
+            .join(WorkItem, WorkItem.id == FactoryScheduledItem.work_item_id)
+            .outerjoin(
+                FactoryAutonomyWorkflow,
+                (FactoryAutonomyWorkflow.agent_id == WorkItem.agent_id)
+                & (FactoryAutonomyWorkflow.repo_kind == WorkItem.code_host_kind)
+                & (FactoryAutonomyWorkflow.repo_host == WorkItem.code_host_host)
+                & (FactoryAutonomyWorkflow.repo_project_id == WorkItem.repository_project_id)
+                & (FactoryAutonomyWorkflow.workflow_id.in_([
+                    FactoryScheduledItem.wrapper_workflow_id,
+                    FactoryScheduledItem.child_workflow_id,
+                ])),
+            )
+            .where(FactoryScheduledItem.work_item_id.in_(ids))
+        )
+    ).all():
+        assert row.work_item_id is not None
+        entry = scheduled.setdefault(row.work_item_id, (row, set()))
+        if enrolled_id is not None:
+            entry[1].add(enrolled_id)
     requests: dict[uuid.UUID, list[ExecutionRequest]] = defaultdict(list)
     for req in (
         await session.scalars(
@@ -815,6 +840,17 @@ async def _views(
             observation=observations.get(current_request.id) if current_request else None,
             memory_rule_numbers=pinned_rules.get(item.id, ()),
         )
+        origin = scheduled.get(item.id)
+        if origin is not None:
+            row, enrolled = origin
+            view.origin = "ci_signal"
+            view.origin_workflow_id = (
+                row.child_workflow_id
+                if row.wrapper_workflow_id not in enrolled and row.child_workflow_id in enrolled
+                else row.wrapper_workflow_id
+            )
+        elif item.trigger_label is not None:
+            view.origin = "selected"
         view.title = _title(comments[item.id], sequences)
         view.maintenance_history = maintenance[item.id]
         comment_row = latest_comment.get(item.id)
@@ -912,7 +948,7 @@ async def load_outcome(
         if agent_tenant is None or agent_tenant != principal_tenant_id:
             return view, item, lineage
     found = await factory_decisions.decision_view(session, item.id)
-    view.decision = None if found is None else decision_out(found)
+    view.decision = None if found is None else decision_out(found, view.tracker.url)
     return view, item, lineage
 
 
@@ -923,7 +959,7 @@ def _level_out(level: AutonomyLevel) -> FactoryDecisionLevelOut:
     )
 
 
-def decision_out(view: factory_decisions.DecisionView) -> WorkItemDecisionOut:
+def decision_out(view: factory_decisions.DecisionView, issue_url: str) -> WorkItemDecisionOut:
     """The console's view of one decision: an allowlist that never carries the
     evidence, the approved paths or the patch digest."""
 
@@ -941,6 +977,11 @@ def decision_out(view: factory_decisions.DecisionView) -> WorkItemDecisionOut:
         )
     return WorkItemDecisionOut(
         id=view.id,
+        url=(
+            f"{issue_url}#issuecomment-{view.github_comment_id}"
+            if view.github_comment_state == "posted" and view.github_comment_id
+            else None
+        ),
         reference=view.reference,
         question_version=view.question_version,
         state=view.state,

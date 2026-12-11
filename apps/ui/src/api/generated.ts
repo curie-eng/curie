@@ -15175,6 +15175,8 @@ export interface components {
              * @enum {string}
              */
             state: "outstanding" | "allowed_once" | "always_allowed" | "binding_removed";
+            /** Url */
+            url: string | null;
             workflow: components["schemas"]["FactoryDecisionWorkflowOut"];
         };
         /** WorkItemMaintenanceEventOut */
@@ -15263,6 +15265,14 @@ export interface components {
             objective: string | null;
             /** Objective Truncated */
             objective_truncated: boolean;
+            /**
+             * Origin
+             * @default unknown
+             * @enum {string}
+             */
+            origin?: "ci_signal" | "selected" | "unknown";
+            /** Origin Workflow Id */
+            origin_workflow_id?: number | null;
             /** Owner Principal Id */
             owner_principal_id?: string | null;
             pr: components["schemas"]["WorkItemPrOut"] | null;

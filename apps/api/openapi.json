@@ -22584,6 +22584,17 @@
             "title": "State",
             "type": "string"
           },
+          "url": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Url"
+          },
           "workflow": {
             "$ref": "#/components/schemas/FactoryDecisionWorkflowOut"
           }
@@ -22593,6 +22604,7 @@
           "reference",
           "question_version",
           "state",
+          "url",
           "category",
           "required_level",
           "offered",
@@ -22834,6 +22846,27 @@
           "objective_truncated": {
             "title": "Objective Truncated",
             "type": "boolean"
+          },
+          "origin": {
+            "default": "unknown",
+            "enum": [
+              "ci_signal",
+              "selected",
+              "unknown"
+            ],
+            "title": "Origin",
+            "type": "string"
+          },
+          "origin_workflow_id": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Origin Workflow Id"
           },
           "owner_principal_id": {
             "anyOf": [

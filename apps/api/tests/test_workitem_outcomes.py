@@ -2170,6 +2170,58 @@ def test_list_items_carry_state_and_null_ci_and_filter_by_agent(
     assert [item["id"] for item in filtered.json()["items"]] == [str(mine_item.work_item_id)]
 
 
+def test_list_and_detail_show_original_admission_and_enrolled_workflow(
+    stack: TestClient, auth_headers: dict[str, str]
+) -> None:
+    agent = _agent(stack, auth_headers)
+    agent_id = uuid.UUID(agent["agent_id"])
+    items = [
+        _admit(_facts(agent["agent_id"], issue_number=number, trigger_label=label))
+        for number, label in (
+            (201, None), (202, "selected"), (203, "selected"), (204, None), (205, None),
+            (206, None),
+        )
+    ]
+    _execute(
+        "INSERT INTO curie.factory_autonomy_policies (agent_id, default_level, version) "
+        "VALUES (:agent, 1, 1)", {"agent": agent_id}
+    )
+    _execute(
+        "INSERT INTO curie.factory_autonomy_workflows "
+        "(agent_id, repo_kind, repo_host, repo_project_id, repo_path, workflow_id, "
+        "updated_by_id, updated_by_login) "
+        "VALUES (:agent, 'github', 'github.com', '101', :repo, 7, 'test', 'test')",
+        {"agent": agent_id, "repo": REPO},
+    )
+    for index, (wrapper, child) in enumerate(((7, 8), (7, 8), (9, 7), (9, 8))):
+        item = items[(0, 1, 4, 3)[index]]
+        _execute(
+            "INSERT INTO curie.factory_scheduled_items "
+            "(id, code_host_kind, code_host_host, repository_project_id, repository_path, "
+            "work_item_key, generation, agent_id, binding_id, request_id, policy_level, "
+            "policy_version, policy_source, wrapper_workflow_id, wrapper_run_id, "
+            "wrapper_attempt, cron, target_ref, child_workflow_id, child_run_id, "
+            "child_attempt, job, assertion, head_sha, failed_at, failed_head_sha, "
+            "issue_number, work_item_id) "
+            "VALUES (:id, 'github', 'github.com', '101', :repo, :key, 1, :agent, "
+            ":binding, :request, 1, 1, 'default', :wrapper, 9100, 1, '0 3 * * *', "
+            "'main', :child, 9101, 1, 'test', 'check', :sha, now(), :sha, :issue, :item)",
+            {"id": uuid.uuid4(), "repo": REPO, "key": str(index), "agent": agent_id,
+             "binding": uuid.uuid4(), "request": item.request_id, "wrapper": wrapper,
+             "child": child, "sha": BASE_SHA, "issue": (201, 202, 205, 204)[index],
+             "item": item.work_item_id},
+        )
+    expected = [("ci_signal", 7), ("ci_signal", 7), ("selected", None),
+                ("ci_signal", 9), ("ci_signal", 7), ("unknown", None)]
+    response = stack.get("/work-items", headers=auth_headers)
+    assert response.status_code == 200, response.text
+    listed = {entry["id"]: entry for entry in response.json()["items"]}
+    for item, (origin, workflow) in zip(items, expected, strict=True):
+        detail = stack.get(f"/work-items/{item.work_item_id}", headers=auth_headers)
+        assert detail.status_code == 200, detail.text
+        for result in (listed[str(item.work_item_id)], detail.json()):
+            assert (result["origin"], result["origin_workflow_id"]) == (origin, workflow)
+
 def test_list_truncation_flag(stack: TestClient, auth_headers: dict[str, str]) -> None:
     agent = _agent(stack, auth_headers)
     for issue in (1, 2, 3):
