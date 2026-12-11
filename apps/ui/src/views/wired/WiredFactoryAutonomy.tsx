@@ -176,7 +176,7 @@ function DefaultRow({ agentId, policy, handlers }: { agentId: string; policy: Fa
     <div data-testid="factory-autonomy-default" style={ROW_STYLE}>
       <div style={{ display: "flex", alignItems: "center", flexWrap: "wrap", gap: 8 }}>
         <label htmlFor={selectId} style={{ fontSize: 13, color: C.text, fontWeight: 500 }}>
-          Factory default
+          Coworker default
         </label>
         <select
           id={selectId}
@@ -271,7 +271,7 @@ function WorkflowRow({
           onChange={(e) => setDraft(e.target.value === "inherit" ? "inherit" : Number(e.target.value))}
           style={SELECT_STYLE}
         >
-          <option value="inherit">{`Inherit (factory default: ${defaultName})`}</option>
+          <option value="inherit">{`Inherit (coworker default: ${defaultName})`}</option>
           {sortedLevels(policy).map((l) => (
             <option key={l.level} value={String(l.level)}>
               {l.name}
@@ -314,7 +314,7 @@ function WorkflowRow({
         </div>
       </div>
       {!explicit ? (
-        <div style={META_STYLE}>{`Inherits ${levelName(policy, effective.level)} from the factory default`}</div>
+        <div style={META_STYLE}>{`Inherits ${levelName(policy, effective.level)} from the coworker default`}</div>
       ) : null}
       <div data-testid={`factory-autonomy-workflow-changed-${id}`} style={META_STYLE}>
         {changedText(workflow.updated_by, workflow.updated_at)}
@@ -344,7 +344,7 @@ function EmptyWorkflows({ agentId }: { agentId: string }) {
   } as const;
   return (
     <div data-testid="factory-autonomy-empty" style={{ ...ROW_STYLE, alignItems: "flex-start" }}>
-      <div style={{ fontSize: 12.5, color: C.text2 }}>No CI workflow is enrolled for this factory.</div>
+      <div style={{ fontSize: 12.5, color: C.text2 }}>No CI workflow is enrolled for this coworker.</div>
       <div style={META_STYLE}>
         Enroll its pilot CI workflow from the CLI, then set the workflow&apos;s level here.
       </div>
@@ -397,7 +397,7 @@ export function WiredFactoryAutonomy({ agentId }: { agentId: string }) {
       void commit(
         "default",
         () => setFactoryAutonomyDefault(agentId, { level, expected_version: policy.version }),
-        `Factory default set to ${levelName(policy, level)}`,
+        `Coworker default set to ${levelName(policy, level)}`,
       );
     },
     saveWorkflow: (workflow, override) => {
@@ -413,7 +413,7 @@ export function WiredFactoryAutonomy({ agentId }: { agentId: string }) {
             expected_version: policy.version,
           }),
         override === "inherit"
-          ? `${r.path} workflow ${workflow.workflow_id} now inherits the factory default`
+          ? `${r.path} workflow ${workflow.workflow_id} now inherits the coworker default`
           : `${r.path} workflow ${workflow.workflow_id} set to ${levelName(policy, override)}`,
       );
     },
@@ -423,7 +423,7 @@ export function WiredFactoryAutonomy({ agentId }: { agentId: string }) {
     <Card>
       <div data-testid="factory-autonomy-panel" style={{ padding: "4px 4px" }}>
         <div style={{ display: "flex", alignItems: "center", gap: 10, marginBottom: 6 }}>
-          <div style={{ fontWeight: 600, fontSize: 14, color: C.text2 }}>Factory autonomy</div>
+          <div style={{ fontWeight: 600, fontSize: 14, color: C.text2 }}>Coworker autonomy</div>
           <div style={{ marginLeft: "auto", display: "flex", alignItems: "center", gap: 8 }}>
             {policy ? (
               <span data-testid="factory-autonomy-version" style={{ fontSize: 11, color: C.muted, fontFamily: C.mono }}>
@@ -444,7 +444,7 @@ export function WiredFactoryAutonomy({ agentId }: { agentId: string }) {
           </div>
         </div>
         <div style={{ color: C.muted, fontSize: 12.5, marginBottom: 12 }}>
-          Sets which engineering decisions this factory may make without asking.
+          Sets which engineering decisions this coworker may make without asking.
         </div>
 
         {conflict ? (
@@ -467,10 +467,10 @@ export function WiredFactoryAutonomy({ agentId }: { agentId: string }) {
         ) : null}
 
         {query.isPending ? (
-          <Notice padding="28px 20px">Loading factory autonomy…</Notice>
+          <Notice padding="28px 20px">Loading coworker autonomy…</Notice>
         ) : query.error && !policy ? (
           <div data-testid="factory-autonomy-load-error" style={{ color: C.destructive, fontSize: 12.5, fontFamily: C.mono }}>
-            {`Could not load factory autonomy: ${query.error instanceof Error ? query.error.message : String(query.error)}`}
+            {`Could not load coworker autonomy: ${query.error instanceof Error ? query.error.message : String(query.error)}`}
           </div>
         ) : policy ? (
           // Keyed by version: a new readback (a save, a refresh, or a 409's current
