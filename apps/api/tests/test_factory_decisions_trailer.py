@@ -349,3 +349,82 @@ def test_the_route_publishes_the_fixture_body_byte_for_byte(
         "tests/vectors/factory-decisions-published-route.json is stale; "
         "run this test with CURIE_WRITE_VECTORS=1 to rewrite it"
     )
+
+
+@pytest.mark.parametrize("count", [1, 3])
+def test_publication_folds_decisions(
+    _factory_publication_case: tuple[TestClient, uuid.UUID, dict[str, Any]],  # noqa: F811
+    count: int,
+) -> None:
+    client, request_id, payload = _factory_publication_case
+    lines = TWO.splitlines()
+    entries = [lines[0], lines[1], lines[1].replace("2. ", "3. ", 1)][:count]
+    section = "## Decisions\n\n" + "\n".join(entries)
+    body = SUMMARY + section + "\n\n## Checks\nPassed."
+    assert _record_factory_verification(client, request_id, outcome="passed").status_code == 201
+    created = _post_factory_publication(client, {**payload, "body": body})
+    assert created.status_code == 201, created.text
+    result = created.json()["body"]
+    noun = "call" if count == 1 else "calls"
+    expected = (
+        f"<details>\n<summary>{count} {noun} I made on my own</summary>\n\n"
+        f"{section}\n\n</details>\n\n## Checks\nPassed."
+    )
+    assert expected in result
+    assert len(parse_decisions_section(result)) == count
+
+
+def test_fold_preserves_rejected_and_empty_sections_and_updates_a_wrapper() -> None:
+    from curie_api.factory_decisions_section import fold_decisions_section
+
+    for body in (
+        "Summary only.", "Summary.\n\n## Decisions\n", f"{SUMMARY}## Decisions\n{NONE}", MALFORMED
+    ):
+        assert fold_decisions_section(body) == body
+    body = f"{SUMMARY}## Decisions\n\n{TWO}\n\n## Checks\nPassed."
+    folded = fold_decisions_section(body)
+    assert "<summary>2 calls I made on my own</summary>" in folded
+    assert fold_decisions_section(folded) == folded
+    stale = folded.replace("2 calls", "7 calls")
+    assert fold_decisions_section(stale) == folded
+
+
+def test_platform_grammar_matches_shared_vectors() -> None:
+    from curie_api.factory_decisions_section import parse_decisions_section as platform_parse
+
+    vectors = json.loads((ROOT / "tests/vectors/factory-decisions-section.json").read_text())
+    assert vectors["cases"]
+    for case in vectors["cases"]:
+        if case["valid"]:
+            assert platform_parse(case["body"]) == case["entries"], case["id"]
+        else:
+            with pytest.raises(ValueError):
+                platform_parse(case["body"])
+
+
+@pytest.mark.parametrize("case", ["absent", "empty", "wrapped"])
+def test_publication_preserves_or_updates_decisions(
+    _factory_publication_case: tuple[TestClient, uuid.UUID, dict[str, Any]],  # noqa: F811
+    case: str,
+) -> None:
+    client, request_id, payload = _factory_publication_case
+    if case == "absent":
+        body = SUMMARY + "## Checks\nPassed."
+    elif case == "empty":
+        body = SUMMARY + "## Decisions\n\n## Checks\nPassed."
+    else:
+        body = (
+            SUMMARY + "<details>\n<summary>7 calls I made on my own</summary>\n\n"
+            + "## Decisions\n\n" + TWO + "\n\n</details>\n\n## Checks\nPassed."
+        )
+    assert _record_factory_verification(client, request_id, outcome="passed").status_code == 201
+    created = _post_factory_publication(client, {**payload, "body": body})
+    assert created.status_code == 201, created.text
+    result = created.json()["body"]
+    if case == "wrapped":
+        assert result.count("<details>") == 1
+        assert "<summary>2 calls I made on my own</summary>" in result
+        assert len(parse_decisions_section(result)) == 2
+    else:
+        assert result.startswith(body)
+        assert "<details>" not in result

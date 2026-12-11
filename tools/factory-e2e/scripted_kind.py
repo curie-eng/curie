@@ -2353,6 +2353,10 @@ class ScriptedRun:
         self.evidence["decision_count"] = assert_pull_request_decisions(
             self.workdir / "bundle", pull
         )
+        if self.evidence["decision_count"] <= 0 or self.evidence["decision_count"] != 2:
+            raise ScriptedScenarioError("expected two parsed decisions")
+        if "<summary>2 calls I made on my own</summary>" not in pull.get("body", ""):
+            raise ScriptedScenarioError("pull request is missing the two-call summary")
         status, files = self.stub._rest(
             "GET", f"/repos/acme-corp/acme-bot/pulls/{pull['number']}/files", {}, {}
         )

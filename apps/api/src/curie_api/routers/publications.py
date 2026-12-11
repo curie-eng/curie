@@ -43,6 +43,7 @@ from curie_api.schemas.workspaces import RepositoryCredentialOut
 from .. import (
     factory_ci,
     factory_decision_github,
+    factory_decisions_section,
     factory_progress,
     factory_publication_scope,
     memory_rules_context,
@@ -553,7 +554,8 @@ async def create_publication(
         work_item_request_id = data.work_item_request_id
         # Everything the platform adds below follows the agent's text. Close a
         # trailing Decisions section first so none of it joins that section.
-        sectioned = end_trailing_decisions(data.body or "")
+        folded = factory_decisions_section.fold_decisions_section(data.body or "")
+        sectioned = end_trailing_decisions(folded)
         if sectioned != (data.body or ""):
             data = data.model_copy(update={"body": sectioned})
         prior_paths = (
