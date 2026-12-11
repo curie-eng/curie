@@ -245,11 +245,18 @@ async function stubFactory(page: Page, items: object[] = ITEMS): Promise<Hits> {
 async function openFactory(page: Page) {
   await page.goto("/?api=1");
   await page.getByRole("navigation").getByText("Coworker", { exact: true }).click();
+  await expect(page.getByRole("heading", { name: "Coworker", exact: true })).toBeVisible();
 }
 
 function lineFor(page: Page, repo: string, issue: number) {
   return page.getByTestId("factory-line").filter({ hasText: `${repo}#${issue}` });
 }
+
+test("an install with no work items shows the Coworker empty state", async ({ page }) => {
+  await stubFactory(page, []);
+  await openFactory(page);
+  await expect(page.getByText("No coworker work items yet")).toBeVisible();
+});
 
 const TABS = ["Overview", "Autonomy", "Work items"];
 

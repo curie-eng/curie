@@ -273,7 +273,7 @@ describe("WiredFactoryAutonomy", () => {
 
   it("shows other refusals with their message", async () => {
     const refusal: FactoryAutonomyRefusal = {
-      detail: { code: "workflow_not_enrolled", message: "Workflow 4242 is not enrolled for this coworker." },
+      detail: { code: "workflow_not_enrolled", message: "This workflow is not enrolled in the factory's autonomy policy. Enroll it first." },
     };
     putResponses.push(() => jsonResponse(404, refusal));
     renderPanel();
@@ -281,7 +281,7 @@ describe("WiredFactoryAutonomy", () => {
     await userEvent.selectOptions(screen.getByTestId("factory-autonomy-workflow-select-4242"), "3");
     await userEvent.click(screen.getByTestId("factory-autonomy-workflow-save-4242"));
     expect(await screen.findByTestId("factory-autonomy-workflow-error-4242")).toHaveTextContent(
-      "Could not save: Workflow 4242 is not enrolled for this coworker.",
+      "Could not save: This workflow is not enrolled in the factory's autonomy policy. Enroll it first.",
     );
     expect(screen.queryByTestId("factory-autonomy-conflict")).not.toBeInTheDocument();
   });
