@@ -93,6 +93,8 @@ fn item(state: &str) -> Value {
     json!({
         "id": ITEM_ID,
         "agent_id": AGENT_ID,
+        "origin": "ci_signal",
+        "origin_workflow_id": 7,
         "tracker": {
             "kind": "github",
             "host": "github.com",
@@ -234,6 +236,8 @@ fn list_json_is_the_stable_envelope_and_validates_against_the_schema() {
     assert_eq!(output.status.code(), Some(0), "{}", describe(&output));
     let value = one_object(&output);
     assert_eq!(value["items"][0]["state"], "expired");
+    assert_eq!(value["items"][0]["origin"], "ci_signal");
+    assert_eq!(value["items"][0]["origin_workflow_id"], 7);
     assert_eq!(value["items"][0]["actionable_cause"], CAUSE);
     assert_eq!(
         value["items"][0]["correctness"],
@@ -289,6 +293,8 @@ fn json_carries_the_pinned_memory_rules_for_list_and_detail() {
     let single = local(&[ITEM_ID], &server.base_url, true);
     assert_eq!(single.status.code(), Some(0), "{}", describe(&single));
     let value = one_object(&single);
+    assert_eq!(value["item"]["origin"], "ci_signal");
+    assert_eq!(value["item"]["origin_workflow_id"], 7);
     assert_eq!(value["item"]["memory_rules"], pinned);
     assert_schema(&value);
 }
