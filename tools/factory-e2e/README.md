@@ -1829,6 +1829,10 @@ before ticket C, and the retired triage path. The driver is
    none.
 4. `--live-chain-attempt N` (1 or 2) records which of the at most two attempts
    this run is. Both chain flags are refused for any other scenario.
+5. For a full run backed by a non-metered proxy, pass `--non-metered` with
+   `--model-base-url`. Evidence records USD usage as unknown at each checkpoint.
+   The opt-in refuses OpenRouter keys. The default run requires the numeric
+   baseline and enforces the spend cap.
 
 ### Before any lock or cluster call
 

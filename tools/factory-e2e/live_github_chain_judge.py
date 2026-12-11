@@ -1173,6 +1173,12 @@ def _judge_beat_h(b: _Beat, rec: Mapping[str, Any]) -> None:
 
 def _judge_spend(b: _Beat, rec: Mapping[str, Any]) -> None:
     samples = {s["label"]: s["usage"] for s in rec["usage"]["samples"]}
+    if rec["usage"].get("mode") == "non_metered_proxy":
+        b.check(
+            samples == dict.fromkeys(SPEND_SAMPLE_LABELS),
+            "the non-metered proxy must record unknown usage at every checkpoint",
+        )
+        return
     missing = [
         label for label in SPEND_SAMPLE_LABELS if not isinstance(samples.get(label), (int, float))
     ]

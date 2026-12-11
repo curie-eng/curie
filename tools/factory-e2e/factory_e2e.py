@@ -6954,6 +6954,11 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         help="live-github-chain: which of the at most two attempts this run is (default 1)",
     )
     scenario.add_argument(
+        "--non-metered",
+        action="store_true",
+        help="live-github-chain: record USD usage as unknown for a non-metered model proxy",
+    )
+    scenario.add_argument(
         "--expect",
         choices=EXPECTATIONS,
         default="any",
@@ -7566,6 +7571,13 @@ def main(argv: list[str] | None = None) -> int:
                 ):
                     if value is not None:
                         raise ConfigError(f"{flag} applies only to {LIVE_CHAIN_SCENARIO}")
+            if args.non_metered:
+                if args.scenario != LIVE_CHAIN_SCENARIO or args.stop_after is not None:
+                    raise ConfigError(
+                        f"--non-metered applies only to a full {LIVE_CHAIN_SCENARIO} run"
+                    )
+                if not args.model_base_url:
+                    raise ConfigError("--non-metered requires --model-base-url")
             if args.scenario != ONE_TICKET_SCENARIO and args.answer_file is not None:
                 raise ConfigError(f"--answer-file applies only to {ONE_TICKET_SCENARIO}")
             forge = loop_forge(args.scenario, args.forge)
@@ -7655,6 +7667,12 @@ def main(argv: list[str] | None = None) -> int:
             config = load_config(os.environ, context=args.context)
         if args.model_base_url:
             config = dataclasses.replace(config, model_base_url=args.model_base_url)
+        if (
+            args.mode == "run"
+            and args.non_metered
+            and (config.model_api_key or "").startswith("sk-or-")
+        ):
+            raise ConfigError("--non-metered refuses an OpenRouter model key")
         if args.mode == "run" and (
             args.scenario in ("revision", "cancel-running", "evaluation", "quiesce")
             or args.scenario in LOOP_SCENARIOS
@@ -7724,6 +7742,8 @@ def main(argv: list[str] | None = None) -> int:
         preflight.scenario_options.update(
             stop_after=args.stop_after, attempt=args.live_chain_attempt or 1
         )
+        if args.non_metered:
+            preflight.scenario_options["non_metered_proxy"] = True
     if answer_text is not None:
         preflight.scenario_options["answer_text"] = answer_text
 

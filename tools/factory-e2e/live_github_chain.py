@@ -141,6 +141,7 @@ class ChainRun:
 
     stop_after: str | None = None
     attempt: int = 1
+    non_metered_proxy: bool = False
     reader_id: int | None = None
     readiness: Readiness | None = None
     identifiers: dict[str, list[str | int]] = dataclasses.field(default_factory=dict)
@@ -159,6 +160,7 @@ def chain_of(p: fe.Preflight) -> ChainRun:
         chain = ChainRun(
             stop_after=p.scenario_options.get("stop_after"),
             attempt=int(p.scenario_options.get("attempt") or 1),
+            non_metered_proxy=p.scenario_options.get("non_metered_proxy") is True,
         )
         p.scenario_options["chain"] = chain
     return chain
@@ -1735,7 +1737,12 @@ def sample_usage(p: fe.Preflight, chain: ChainRun, label: str) -> None:
     failed (``finish`` judges the samples recorded so far).
     """
 
-    samples = chain.record.setdefault("usage", {"samples": []})["samples"]
+    record = chain.record.setdefault("usage", {"samples": []})
+    samples = record["samples"]
+    if chain.non_metered_proxy:
+        record["mode"] = "non_metered_proxy"
+        samples.append({"label": label, "usage": None})
+        return
     usage = p.model_usage()
     samples.append({"label": label, "usage": usage})
     if (
@@ -2297,6 +2304,10 @@ def finish(p: fe.Preflight, results: list[dict[str, Any]]) -> bool:
     else:
         verdict = judge.judge_chain(record)
     p.evidence["live_chain"] = verdict.evidence()
+    if chain.non_metered_proxy:
+        p.evidence["live_chain"]["model_usage"] = record.get(
+            "usage", {"mode": "non_metered_proxy", "samples": []}
+        )
     for beat in verdict.beats:
         if not beat.passed:
             fe.log(f"live chain {beat.beat} failed: {'; '.join(beat.reasons)}")

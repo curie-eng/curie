@@ -1015,6 +1015,54 @@ def test_wiring_full_mode_needs_a_model_key_and_stop_mode_does_not(
     assert ran == [{"stop_after": "links", "attempt": 1}]
 
 
+@pytest.mark.parametrize(
+    ("proxy", "key", "reason"),
+    [
+        (False, "example-proxy-key", "requires --model-base-url"),
+        (True, "sk-or-example", "refuses an OpenRouter model key"),
+        (True, "example-proxy-key", None),
+    ],
+)
+def test_wiring_non_metered_chain_requires_a_proxy_and_non_openrouter_key(
+    proxy: bool,
+    key: str,
+    reason: str | None,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    _main_env(monkeypatch, tmp_path, CURIE_FACTORY_MODEL_API_KEY=key)
+    ran: list[dict[str, Any]] = []
+
+    def run(preflight: Any, _driver: Any) -> None:
+        chain = lgc.chain_of(preflight)
+        lgc.sample_usage(preflight, chain, "before_a")
+        ran.append(chain.record["usage"])
+
+    def unexpected_lookup(_preflight: Any) -> Any:
+        raise AssertionError("non-metered usage must stay unknown")
+
+    monkeypatch.setattr(fe.Preflight, "run", run)
+    monkeypatch.setattr(fe.Preflight, "model_usage", unexpected_lookup)
+    monkeypatch.setattr(fe, "SCENARIO_HOOKS", {})
+    code = fe.main(
+        [
+            "run", "--scenario", lgc.SCENARIO, "--non-metered",
+            "--evidence", str(tmp_path / "e.json"),
+            *(["--model-base-url", "http://192.0.2.10:8317"] if proxy else []),
+        ]
+    )
+    if reason:
+        assert code == fe.EXIT_CONFIG
+        assert reason in capsys.readouterr().err
+        assert ran == []
+    else:
+        assert code == 0
+        assert ran == [
+            {"mode": "non_metered_proxy", "samples": [{"label": "before_a", "usage": None}]}
+        ]
+
+
 @pytest.mark.parametrize("value", [None, "", "abc", "12a", "0", "-5", "1e3"])
 def test_wiring_reader_id_missing_or_not_numeric_is_refused_before_readiness(
     value: str | None,
