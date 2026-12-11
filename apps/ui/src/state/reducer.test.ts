@@ -115,4 +115,16 @@ describe("reducer state machine", () => {
     s = reducer(reducer(fresh(), { type: "viewTraces", agentId: "agent-9" }), { type: "go", nav: "agents" });
     expect(s.tracesAgentId).toBeNull();
   });
+
+  it("go work-items opens Factory on its Work items tab", () => {
+    const s = reducer(fresh(), { type: "go", nav: "work-items" });
+    expect(s.nav).toBe("factory");
+    expect(s.factoryTab).toBe("work-items");
+  });
+
+  it("setFactoryTab keeps the selected Factory tab", () => {
+    const s = reducer(reducer(fresh(), { type: "go", nav: "factory" }), { type: "setFactoryTab", tab: "autonomy" });
+    expect(s.factoryTab).toBe("autonomy");
+    expect(reducer(s, { type: "go", nav: "agents" }).factoryTab).toBe("autonomy");
+  });
 });

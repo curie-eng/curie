@@ -219,7 +219,13 @@ def test_unchanged_issue_usage_stays_outside_the_handoff_quote(
     assert "In response to" not in body
     quoted, outside = _commonmark_content(body)
     assert detail not in body
-    assert "**Agent-reported answer:** the existing tests already cover this request" in body
+    # No structured handoff was posted, so the lead (#5832 decision 4) keeps
+    # only the recorded facts and names the owner and action unknown; the
+    # bounded agent answer is not reconstructed from the final message.
+    assert "- **Delivered:** no change — the existing pull request" in body
+    assert "- **Next owner:** unknown (nothing reported)" in body
+    assert "- **Next action:** unknown (nothing reported)" in body
+    assert "**Agent-reported answer:**" not in body
     (usage,) = [line for line in outside if line.startswith("Usage:")]
     assert usage.startswith(
         "Usage: implementer 1,500,000 tokens ($2.00), reviewers 300,000 tokens ($0.40), "

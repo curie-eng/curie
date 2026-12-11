@@ -18,9 +18,6 @@ const WiredAgents = lazy(() =>
 const WiredAgentDetail = lazy(() =>
   import("./views/wired/WiredAgentDetail").then((m) => ({ default: m.WiredAgentDetail })),
 );
-const WiredWorkItems = lazy(() =>
-  import("./views/wired/WiredWorkItems").then((m) => ({ default: m.WiredWorkItems })),
-);
 const WiredMemoryPage = lazy(() =>
   import("./views/wired/WiredMemoryPage").then((m) => ({ default: m.WiredMemoryPage })),
 );
@@ -54,7 +51,6 @@ function Main() {
     case "agents":
       return <WiredAgents />;
     case "work-items":
-      return <WiredWorkItems />;
     case "factory":
       return <WiredFactory />;
     case "memory":

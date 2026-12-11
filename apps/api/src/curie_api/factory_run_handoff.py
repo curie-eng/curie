@@ -37,6 +37,93 @@ def safe_tracker_line(value: str) -> str:
     return _MARKDOWN.sub(r"\\\1", line)
 
 
+def successful_summary(
+    *,
+    delivered: str,
+    publication: str,
+    checks: str,
+    handoff: RunHandoff | None,
+    platform_checks: Sequence[tuple[str, str | None, str, str]] = (),
+    agent_answer: str | None = None,
+) -> str:
+    """The summary a successful run's comment opens with (#5832).
+
+    ``delivered``, ``publication`` and ``checks`` are platform-authored lead
+    lines and may carry a raw pull request link; every line after them is
+    attributed agent evidence from ``handoff`` or a platform observation.
+    The owner and the action come from the handoff and are named unknown
+    without one, an empty section is omitted rather than explained away, and
+    a handoff that reports no criterion map stays visibly unverified instead
+    of reading as a pass.
+    """
+
+    lines = [
+        "## Run outcome",
+        "",
+        f"- **Delivered:** {delivered}",
+        f"- **Publication:** {publication}",
+        f"- **Checks:** {checks}",
+    ]
+    if handoff is None:
+        lines.extend(
+            [
+                "- **Next owner:** unknown (nothing reported)",
+                "- **Next action:** unknown (nothing reported)",
+            ]
+        )
+    else:
+        lines.append(f"- **Next owner:** {handoff.next_owner} (agent reported)")
+        lines.append(
+            f"- **Next action:** {safe_tracker_line(handoff.next_action)} (agent reported)"
+        )
+        if handoff.human_decision:
+            lines.append(
+                f"- **Human decision now:** {safe_tracker_line(handoff.human_decision)}"
+                " (agent reported)"
+            )
+        if handoff.later_gate:
+            lines.append(
+                f"- **Merge gate:** {safe_tracker_line(handoff.later_gate)} (agent reported)"
+            )
+    if agent_answer:
+        lines.append(f"- **Agent-reported answer:** {agent_answer}")
+    if handoff is not None and handoff.findings:
+        lines.extend(["", "### Open findings"])
+        lines.extend(
+            f"- {safe_tracker_line(item.summary)} · owner: {item.owner} · "
+            f"next: {safe_tracker_line(item.next_step)} (agent reported)"
+            for item in handoff.findings
+        )
+    if handoff is not None:
+        lines.extend(["", "### Acceptance-criteria evidence"])
+        mapped = [item for item in handoff.verification if item.acceptance_criteria]
+        for item in mapped:
+            command = safe_tracker_line(item.command) if item.command else "not reported"
+            for criterion in item.acceptance_criteria:
+                lines.append(
+                    f"- **{criterion} — {safe_tracker_line(item.check)}:** "
+                    f"{item.state.replace('_', ' ')} (agent reported) · "
+                    f"**Command:** {command}"
+                )
+        if not mapped:
+            lines.append(
+                "No acceptance-criterion results were reported; "
+                "the recorded criteria remain unverified."
+            )
+    if platform_checks:
+        lines.extend(["", "### Platform-observed checks"])
+        for check, platform_command, state, source in platform_checks:
+            command_text = (
+                safe_tracker_line(platform_command) if platform_command else "not recorded"
+            )
+            lines.append(
+                f"- **{safe_tracker_line(check)}:** {state} ({source}) "
+                f"· **Command:** {command_text}"
+            )
+    lines.append("")
+    return "\n".join(lines)
+
+
 def format_handoff(
     handoff: RunHandoff,
     *,
