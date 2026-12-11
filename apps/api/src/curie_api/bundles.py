@@ -670,8 +670,8 @@ def _collect_text_files(root: Path) -> list[tuple[str, str]]:
     """The bundle's known text files as (bundle-relative posix path, content).
 
     Deliberately an allowlist of the bundle's structured text surfaces -- the
-    manifest, the skill docs, and the eval cases -- so binaries (and anything
-    else) are skipped, not just filtered by a guessed encoding. Paths are
+    manifest, skill docs, agent definitions, and eval cases -- so binaries and
+    other files are skipped, not just filtered by a guessed encoding. Paths are
     relative to the bundle root and posix so the UI reads a stable shape.
     """
 
@@ -680,6 +680,7 @@ def _collect_text_files(root: Path) -> list[tuple[str, str]]:
         if (root / fixed).is_file():
             candidates.append(root / fixed)
     candidates.extend(p for p in root.glob("skills/**/SKILL.md") if p.is_file())
+    candidates.extend(p for p in root.glob("agents/*.md") if p.is_file())
 
     files: list[tuple[str, str]] = []
     for path in candidates:
