@@ -55,7 +55,7 @@ export function WiredFactory() {
   // The agent of the newest work item, else the first by name. Fixed once the
   // list first settles, so a later refresh never moves the page under an open editor.
   const [defaulted, setDefaulted] = useState<string | null>(null);
-  const settled = !defaultQuery.isPending && sorted.length > 0;
+  const settled = defaultQuery.isSuccess && sorted.length > 0;
   if (defaulted === null && settled) {
     const newest = [...(defaultQuery.data?.items ?? [])]
       .sort(byNewest)
@@ -63,7 +63,9 @@ export function WiredFactory() {
     setDefaulted(newest?.agent_id ?? sorted[0].id);
   }
   const known = (id: string | null) => (id && sorted.some((a) => a.id === id) ? id : null);
-  const agentId = known(picked) ?? known(defaulted);
+  // While the list is unavailable (failed) or the fixed default was removed, the
+  // first agent by name keeps the page usable; a later successful list still locks.
+  const agentId = known(picked) ?? known(defaulted) ?? (defaultQuery.isPending ? null : (sorted[0]?.id ?? null));
 
   const listQuery = useQuery({
     queryKey: ["factory", "workItems", agentId],
@@ -197,7 +199,7 @@ function Overview({ items, query }: { items: WorkItemOutcome[]; query: Parameter
       ) : null}
       {query.isPending ? <Notice>Loading work items…</Notice> : null}
       {query.error ? <Notice>{`Could not load work items: ${String(query.error)}`}</Notice> : null}
-      {!query.isPending ? (
+      {query.data !== undefined ? (
         <div
           style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(150px, 1fr))", gap: 12, marginBottom: 16 }}
         >

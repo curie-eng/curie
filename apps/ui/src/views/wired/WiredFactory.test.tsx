@@ -481,6 +481,16 @@ describe("WiredFactory (#6201)", () => {
       }
     });
 
+    it("falls back to the first agent by name when the list fails, with no counts beside the error", async () => {
+      vi.mocked(getAgents).mockResolvedValue(TWO_AGENTS);
+      vi.mocked(listWorkItems).mockRejectedValue(new ApiError(503, "zq-boom"));
+      renderView();
+      const select = await screen.findByRole("combobox", { name: "Agent" });
+      expect(await screen.findByText(/zq-boom/)).toBeInTheDocument();
+      expect(select).toHaveValue("ag-a");
+      expect(screen.queryByTestId("factory-count-running")).toBeNull();
+    });
+
     it("keeps the chosen default when a later refresh makes another agent newest", async () => {
       vi.useFakeTimers({ shouldAdvanceTime: true });
       vi.mocked(getAgents).mockResolvedValue(TWO_AGENTS);
