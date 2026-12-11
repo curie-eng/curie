@@ -471,6 +471,10 @@ def relay_server(
                         turn.message(message)
                         output = _definitive_usage(message)
                         started = True
+                        try:
+                            budget.settle(call, output)
+                        except BudgetRefusal:
+                            pass  # Overrun is recorded; the response is still delivered.
                         self.send_response(upstream.status)
                         self.send_header("Content-Type", "application/json")
                         self.send_header("Content-Length", str(len(raw)))
@@ -485,7 +489,8 @@ def relay_server(
                     self.reject(502, "upstream_response_unverified")
             finally:
                 turn.done()
-                budget.settle(call, output, tool_uses=tool_uses)
+                if not call.settled:
+                    budget.settle(call, output, tool_uses=tool_uses)
 
     class RelayServer(ThreadingHTTPServer):
         def handle_error(self, request: Any, client_address: Any) -> None:
