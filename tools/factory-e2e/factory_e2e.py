@@ -3137,20 +3137,24 @@ class Preflight:
         )
 
     def egress_cidrs(self) -> list[str]:
-        """Model egress for the sandbox: OpenRouter, with a real model. GitHub
-        is forge egress, reached through factory.sandboxEgress (#4397)."""
+        """Model provider egress; GitHub uses factory.sandboxEgress (#4397)."""
 
         return self.model_provider_cidrs()
 
     def model_provider_cidrs(self) -> list[str]:
-        """OpenRouter's current IPv4 addresses with a real model, else none."""
+        """Resolve the model provider's current IPv4 addresses, or none for a fake model."""
 
         if not self.config.model_api_key:
             return []
+        host = (
+            "api.anthropic.com"
+            if self.config.model_api_key.startswith("sk-ant-")
+            else OPENROUTER_HOST
+        )
         try:
-            infos = socket.getaddrinfo(OPENROUTER_HOST, 443, socket.AF_INET, socket.SOCK_STREAM)
+            infos = socket.getaddrinfo(host, 443, socket.AF_INET, socket.SOCK_STREAM)
         except OSError as exc:
-            raise PreflightFailed(f"could not resolve {OPENROUTER_HOST}: {exc}") from None
+            raise PreflightFailed(f"could not resolve {host}: {exc}") from None
         return [f"{address}/32" for address in sorted({str(info[4][0]) for info in infos})]
 
     def port_forward(self) -> None:
@@ -3427,6 +3431,14 @@ class Preflight:
             bundle=f"{manifest.get('name')}@{manifest.get('version')}",
             publication_policy="auto",
         )
+        if self.config.model_base_url:
+            reviewer = os.environ.get("CURIE_FACTORY_REVIEWER_MODEL") or "claude-opus-5-5"
+            self._curie(
+                ["cluster", "overrides", FACTORY_AGENT, "--reviewer-model", reviewer, *common],
+                env,
+                secrets,
+            )
+            self.step("factory reviewer model set", reviewer_model=reviewer)
 
     def tunnel(self) -> None:
         if self._tunnel_proc is not None:
@@ -4111,7 +4123,7 @@ class Preflight:
     def model_usage(self) -> float | None:
         """OpenRouter's cumulative USD usage for the model key, or None."""
 
-        if not self.config.model_api_key:
+        if not self.config.model_api_key or not self.config.model_api_key.startswith("sk-or-"):
             return None
         try:
             status, body = http_json(

@@ -168,6 +168,7 @@ def scripted_values(
     ca_configmap: str,
     runner_image: str,
     slack_api_base_url: str | None = None,
+    image_tag: str | None = None,
 ) -> dict[str, Any]:
     """Candidate chart values using only the disposable external endpoints.
 
@@ -199,6 +200,9 @@ def scripted_values(
         consumer_controller=False,
         local_images=True,
     )
+    if image_tag is not None:
+        for component in ("api", "worker", "ui", "dispatcher"):
+            values[component]["image"]["tag"] = image_tag
     values["api"].update(githubApiUrl=github_api, githubCloneBase=clone_base)
     # The factory reads the stub through its own code host and tracker entries.
     for entry in (*values["factory"]["codeHosts"], *values["factory"]["trackers"]):
@@ -651,6 +655,12 @@ class ScriptedRun:
         )
         self.owned_build_tag: str | None = None
         self.runner_source = "curie-runner:latest"
+        if args.build_images and args.scenario != "facts":
+            self.owned_build_tag = f"scripted-{self.run_id}"
+            self.runner_source = f"curie-runner:{self.owned_build_tag}"
+            self.image_refs = tuple(
+                f"{image.rsplit(':', 1)[0]}:{self.owned_build_tag}" for image in self.image_refs
+            )
         self.created_images: list[str] = []
         self.facts_runner_images: dict[str, str] = {}
         self.cluster = f"curie-factory-scripted-{self.run_id}"
@@ -1498,6 +1508,7 @@ class ScriptedRun:
             ca_configmap="github-stub-ca",
             runner_image=runner_image,
             slack_api_base_url=None if self.slack is None else self.slack.base_url,
+            image_tag=self.owned_build_tag,
         )
         if self.jira_stub is not None:
             token_file = self.workdir / "jira-token"
@@ -2353,6 +2364,10 @@ class ScriptedRun:
         self.evidence["decision_count"] = assert_pull_request_decisions(
             self.workdir / "bundle", pull
         )
+        if self.evidence["decision_count"] <= 0 or self.evidence["decision_count"] != 2:
+            raise ScriptedScenarioError("expected two parsed decisions")
+        if "<summary>2 calls I made on my own</summary>" not in pull.get("body", ""):
+            raise ScriptedScenarioError("pull request is missing the two-call summary")
         status, files = self.stub._rest(
             "GET", f"/repos/acme-corp/acme-bot/pulls/{pull['number']}/files", {}, {}
         )

@@ -664,6 +664,61 @@ def test_model_base_url_without_a_key_dials_the_proxy(tmp_path: Path) -> None:
     assert values["worker"]["extraEnv"][0]["name"] == "CURIE_MODEL_BASE_URL"
 
 
+@pytest.mark.parametrize(
+    "proxy,api_key,configured,reviewer",
+    [
+        (True, None, None, "claude-opus-5-5"),
+        (True, None, "claude-sonnet-5-5", "claude-sonnet-5-5"),
+        (True, "key", None, "claude-opus-5-5"),
+        (False, "key", None, None),
+    ],
+)
+def test_proxy_deploy_pins_reviewer(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    proxy: bool,
+    api_key: str | None,
+    configured: str | None,
+    reviewer: str | None,
+) -> None:
+    env = {"CURIE_FACTORY_MODEL_BASE_URL": "http://10.1.2.3:8080"} if proxy else {}
+    if api_key:
+        env["CURIE_FACTORY_MODEL_API_KEY"] = api_key
+    config = _config(tmp_path, **env)
+    p = fe.Preflight(
+        config,
+        repo_root=REPO_ROOT,
+        candidate="a" * 40,
+        namespace="test",
+        evidence_path=tmp_path / "evidence.json",
+        admission_timeout=1,
+    )
+    bundle = tmp_path / "bundle"
+    (bundle / ".claude-plugin").mkdir(parents=True)
+    (bundle / ".claude-plugin" / "plugin.json").write_text('{"name":"test","version":"1"}')
+    p.chart_dir = tmp_path
+    if configured:
+        monkeypatch.setenv("CURIE_FACTORY_REVIEWER_MODEL", configured)
+    else:
+        monkeypatch.delenv("CURIE_FACTORY_REVIEWER_MODEL", raising=False)
+    monkeypatch.setattr(p, "build_runner_layer", lambda _: bundle)
+    monkeypatch.setattr(p, "_write_kubeconfig", lambda: tmp_path / "kubeconfig")
+    monkeypatch.setattr(p, "_curie_config_dir", lambda: tmp_path)
+    calls: list[list[str]] = []
+    monkeypatch.setattr(p, "_curie", lambda args, env, secrets: calls.append(args))
+    try:
+        p.deploy_bundle(github_token=False)
+        overrides = [call for call in calls if call[:2] == ["cluster", "overrides"]]
+        if reviewer:
+            assert len(overrides) == 1
+            assert overrides[0][2:5] == [fe.FACTORY_AGENT, "--reviewer-model", reviewer]
+            assert p.evidence["steps"][-1]["reviewer_model"] == reviewer
+        else:
+            assert overrides == []
+    finally:
+        shutil.rmtree(p.workdir)
+
+
 def test_model_base_url_hostname_is_refused(tmp_path: Path) -> None:
     config = _config(tmp_path, CURIE_FACTORY_MODEL_BASE_URL="http://model.example.com:8080")
     with pytest.raises(fe.ConfigError, match="proxy pod IP"):
@@ -1107,6 +1162,34 @@ def test_chart_renders_the_real_model_from_install_values(tmp_path: Path) -> Non
     template = next(d for d in rendered.split("\n---") if "kind: SandboxTemplate" in d)
     assert "CURIE_FAKE_MODEL" not in template
     assert f"- name: CURIE_MODEL\n              value: {json.dumps(config.model)}" in template
+
+
+@pytest.mark.parametrize("key", [None, "sk-ant-oat-example", "unrecognized-key"])
+def test_model_usage_does_not_send_non_openrouter_credentials(
+    key: str | None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    preflight = object.__new__(fe.Preflight)
+    preflight.config = type("Config", (), {"model_api_key": key})()
+
+    def refuse_request(*args: Any, **kwargs: Any) -> Any:
+        pytest.fail("non-OpenRouter credentials must not be sent to OpenRouter")
+
+    monkeypatch.setattr(fe, "http_json", refuse_request)
+    assert preflight.model_usage() is None
+
+
+def test_model_usage_reads_openrouter_usage(monkeypatch: pytest.MonkeyPatch) -> None:
+    preflight = object.__new__(fe.Preflight)
+    preflight.config = type("Config", (), {"model_api_key": "sk-or-example"})()
+    requests: list[tuple[str, str, dict[str, str]]] = []
+
+    def fake_request(method: str, url: str, *, headers: dict[str, str]) -> tuple[int, Any]:
+        requests.append((method, url, headers))
+        return 200, {"data": {"usage": 1.25}}
+
+    monkeypatch.setattr(fe, "http_json", fake_request)
+    assert preflight.model_usage() == 1.25
+    assert requests == [("GET", fe.OPENROUTER_KEY_URL, {"Authorization": "Bearer sk-or-example"})]
 
 
 def test_usage_record_waits_for_the_counter_and_reports_a_positive_delta() -> None:
@@ -3570,3 +3653,16 @@ def test_egress_cidrs_keeps_only_model_egress(
     env["CURIE_FACTORY_MODEL_API_KEY"] = "model-key-value"
     preflight = _preflight(tmp_path, env)
     assert preflight.egress_cidrs() == ["104.18.2.9/32", "104.18.3.9/32"]
+
+
+def test_subscription_model_egress_resolves_anthropic(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def resolve(host: str, port: int, *args: Any) -> list[Any]:
+        assert (host, port) == ("api.anthropic.com", 443)
+        return [(None, None, None, "", ("192.0.2.10", 443))]
+
+    monkeypatch.setattr(fe.socket, "getaddrinfo", resolve)
+    env = _env(_app_dir(tmp_path))
+    env["CURIE_FACTORY_MODEL_API_KEY"] = "sk-ant-oat-example"
+    assert _preflight(tmp_path, env).egress_cidrs() == ["192.0.2.10/32"]
