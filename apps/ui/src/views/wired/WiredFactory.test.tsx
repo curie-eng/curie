@@ -279,6 +279,32 @@ describe("WiredFactory (#6201)", () => {
       );
     }
 
+    it("marks each row's origin and links the waiting strip to the ask when the detail has one", async () => {
+      const waiting = outcome({ id: "wi-w", issue: 7, state: "awaiting_approval", origin: "selected", requester: "ada" });
+      vi.mocked(listWorkItems).mockResolvedValue(
+        list([
+          waiting,
+          outcome({ id: "wi-c", issue: 8, state: "running", origin: "ci_signal", origin_workflow_id: 7 }),
+          outcome({ id: "wi-u", issue: 9, state: "failed", origin: "unknown", requester: null }),
+        ]),
+      );
+      vi.mocked(getWorkItem).mockResolvedValue({
+        ...waiting,
+        decision: { url: "https://github.com/acme/payments/issues/7#issuecomment-55" },
+      } as unknown as WorkItemOutcome);
+      renderView();
+      await screen.findAllByTestId("factory-line");
+      const line = (n: number) => screen.getAllByTestId("factory-line").find((l) => l.textContent?.includes(`#${n}`))!;
+      expect(line(7)).toHaveTextContent("labelled · ada");
+      expect(line(8)).toHaveTextContent("CI");
+      expect(line(9)).not.toHaveTextContent("CI");
+      expect(line(9)).not.toHaveTextContent("labelled");
+      expect(await within(group("waiting")).findByRole("link", { name: "open the ask on GitHub" })).toHaveAttribute(
+        "href",
+        "https://github.com/acme/payments/issues/7#issuecomment-55",
+      );
+    });
+
     it("shows the four counts and each group for a list with every state", async () => {
       vi.mocked(listWorkItems).mockResolvedValue(list(everyState()));
       renderView();

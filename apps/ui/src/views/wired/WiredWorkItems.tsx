@@ -12,7 +12,7 @@ import {
   type MemoryRule,
   type WorkItemOutcome,
 } from "../../api/client";
-import { issueRef } from "./factoryParts";
+import { OriginChip, issueRef } from "./factoryParts";
 import { WorkItemDecisionCard } from "./WorkItemDecisionCard";
 
 // Factory outcomes console (#2577): the GitHub-issue-driven agent's queue of
@@ -192,6 +192,7 @@ function WorkItemRow({ item, onOpen }: { item: WorkItemOutcome; onOpen: () => vo
       <span style={{ fontSize: 13, color: C.text2, flex: "1 1 160px", minWidth: 0, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
         {item.actionable_cause}
       </span>
+      <OriginChip item={item} />
       {item.pr ? (
         <a
           href={item.pr.url}
