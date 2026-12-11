@@ -3137,20 +3137,24 @@ class Preflight:
         )
 
     def egress_cidrs(self) -> list[str]:
-        """Model egress for the sandbox: OpenRouter, with a real model. GitHub
-        is forge egress, reached through factory.sandboxEgress (#4397)."""
+        """Model provider egress; GitHub uses factory.sandboxEgress (#4397)."""
 
         return self.model_provider_cidrs()
 
     def model_provider_cidrs(self) -> list[str]:
-        """OpenRouter's current IPv4 addresses with a real model, else none."""
+        """Resolve the model provider's current IPv4 addresses, or none for a fake model."""
 
         if not self.config.model_api_key:
             return []
+        host = (
+            "api.anthropic.com"
+            if self.config.model_api_key.startswith("sk-ant-")
+            else OPENROUTER_HOST
+        )
         try:
-            infos = socket.getaddrinfo(OPENROUTER_HOST, 443, socket.AF_INET, socket.SOCK_STREAM)
+            infos = socket.getaddrinfo(host, 443, socket.AF_INET, socket.SOCK_STREAM)
         except OSError as exc:
-            raise PreflightFailed(f"could not resolve {OPENROUTER_HOST}: {exc}") from None
+            raise PreflightFailed(f"could not resolve {host}: {exc}") from None
         return [f"{address}/32" for address in sorted({str(info[4][0]) for info in infos})]
 
     def port_forward(self) -> None:
