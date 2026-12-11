@@ -2190,13 +2190,18 @@ async def _render(
         context_lines.append(ANSWER_RECEIVED_LINE)
     if continuing:
         context_lines.append(f"Continuing on the existing pull request: {pr_url}")
-    awaiting_answer = waiting_on_answers or (
-        work_item.cancelled_at is None
-        and await factory_decisions.outstanding_decision_asked_by(session, request.id)
-    )
-    pending_decision = (
-        await asked_decision(session, request.id) if awaiting_answer and result is None else None
-    )
+    awaiting_answer = round_outstanding and work_item.cancelled_at is None
+    answer_text: str | None = None
+    if awaiting_answer and result is None:
+        pending_decision = await asked_decision(session, request.id)
+        if pending_decision is not None:
+            answer_text = pending_decision.result_text(work_item_cancelled=False, waiting=True)
+        else:
+            answer_text = result_section(
+                QUESTIONS_ASKED,
+                pr_url=None,
+                question_round=await asked_round(session, work_item.id, request.id),
+            )
     body = status_body(
         request_id=row.execution_request_id,
         card_url=card_url,
@@ -2217,11 +2222,7 @@ async def _render(
         live_summary=live_summary,
         lead_line=lead_line,
         context_line="\n\n".join(context_lines) or None,
-        answer_text=(
-            pending_decision.result_text(work_item_cancelled=False, waiting=True)
-            if pending_decision is not None
-            else None
-        ),
+        answer_text=answer_text,
     )
     if ci_observation is not None and not success:
         until = ci_observation.expires_at.astimezone(UTC).strftime("%Y-%m-%d %H:%M:%S UTC")

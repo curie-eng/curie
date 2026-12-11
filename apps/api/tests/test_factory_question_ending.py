@@ -350,6 +350,10 @@ def test_status_comment_names_the_round_and_carries_the_questions_label(
 ) -> None:
     _client, _github, sink = admitted
     job = _asked(admitted, monkeypatch, 921)
+    _reconcile()
+    asking = _status_body(sink, job.request_id)
+    assert asking.splitlines()[0] == "Curie · needs an answer"
+    assert "Questions asked (round 1 of 3)" in asking.split("<details>", 1)[0]
     tr._finish(job, "failed", "no_pull_request")
     _reconcile()
 
