@@ -23,7 +23,7 @@ from curie_api.models import (
     WorkItem,
 )
 from fastapi.testclient import TestClient
-from httpx import Response
+from httpx2 import Response
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 REPOSITORY = "acme-corp/acme-bot"
