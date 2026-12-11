@@ -251,7 +251,7 @@ function lineFor(page: Page, repo: string, issue: number) {
   return page.getByTestId("factory-line").filter({ hasText: `${repo}#${issue}` });
 }
 
-const TABS = ["Overview", "Autonomy", "Work items"];
+const TABS = ["Overview", "Autonomy", "Work items", "Agent"];
 
 // The sidebar also has an Overview button; the tab row comes after it.
 function tab(page: Page, name: string) {
@@ -379,6 +379,15 @@ for (const width of [390, 1280]) {
       await expect(btn).toHaveText(name);
     }
     await stubAutonomy(page);
+    await page.route("**/api/agents/ag-1/versions", (r) =>
+      r.fulfill(json(200, [{ id: "v1", agent_id: "ag-1", version_label: "v1", bundle_ref: "r", bundle_sha256: "s", commit_sha: null, created_by: "ui", created_at: iso(5 * HOUR) }])),
+    );
+    await page.route("**/api/deployments*", (r) =>
+      r.fulfill(json(200, [{ id: "d1", agent_id: "ag-1", version_id: "v1", environment: "prod", commit_sha: null, status: "active", deployed_at: iso(4 * HOUR), workspace_enabled: false }])),
+    );
+    await page.route("**/api/agents/ag-1/versions/v1/files*", (r) =>
+      r.fulfill(json(200, { files: [{ path: "agents/planner.md", content: "---\nname: planner\ndescription: Plans\n---\nbody\n" }] })),
+    );
     // Each tab's real content must be on screen before its width is measured.
     const rendered: Record<string, () => Promise<void>> = {
       Overview: async () => {
@@ -387,6 +396,7 @@ for (const width of [390, 1280]) {
         await expect(page.getByTestId("factory-shipped")).toBeVisible();
       },
       Autonomy: () => expect(page.getByTestId("factory-autonomy-panel")).toBeVisible(),
+      Agent: () => expect(page.getByTestId("factory-agent-text")).toBeVisible(),
       "Work items": async () => {
         await expect(page.getByTestId("work-item-row").first()).toBeVisible();
         await expect(page.getByTestId("work-item-row")).toHaveCount(ITEMS.length);
