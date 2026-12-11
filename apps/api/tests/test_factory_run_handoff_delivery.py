@@ -342,7 +342,9 @@ def test_a_new_pull_request_completion_leads_with_the_outcome(admitted: Any) -> 
     assert _request(number)["status"] == "completed"
     (comment,) = _marked(sink, request_id)
     body = comment["body"]
-    assert body.startswith("## Run outcome\n")
+    assert body.splitlines()[0] == f"Curie · ready for review: {PR_URL}"
+    details = body.split("<details><summary>Details</summary>\n\n", 1)[1]
+    assert details.startswith("## Run outcome\n")
     assert f"- **Delivered:** a new pull request — [{REPO}#77]({PR_URL})" in body
     assert "- **Publication:** recorded as succeeded by the platform" in body
     # The reconciler's CI gate settled this request on the fixture's green
