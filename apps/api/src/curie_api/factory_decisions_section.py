@@ -116,8 +116,6 @@ def parse_decisions_section(body: object) -> list[dict[str, Any]]:
 
 def fold_decisions_section(body: str) -> str:
     """Fold a valid nonempty record while retaining the agent's surrounding text."""
-    import re
-
     try:
         entries = parse_decisions_section(body)
     except ValueError:
@@ -128,20 +126,32 @@ def fold_decisions_section(body: str) -> str:
     count = len(entries)
     noun = "call" if count == 1 else "calls"
     summary = f"<summary>{count} {noun} I made on my own</summary>"
-    heading = re.search(r"(?m)^## Decisions(?:\r?$)", body)
-    assert heading is not None
-    prefix = body[: heading.start()]
-    wrapper = re.search(r"(?m)^<details>\r?\n<summary>[^\r\n]*</summary>\r?\n\r?\n$", prefix)
-    if wrapper:
-        return body[: wrapper.start()] + re.sub(
-            r"<summary>[^\r\n]*</summary>",
-            summary,
-            body[wrapper.start() : heading.start()],
-            count=1,
-        ) + body[heading.start() :]
-    section_end = re.search(r"(?m)^(?:## |---\r?$|</details>\r?$)", body[heading.end() :])
-    end = heading.end() + section_end.start() if section_end else len(body)
-    section = body[heading.start() : end]
+    lines = body.splitlines()
+    physical_lines = body.splitlines(keepends=True)
+    heading_index = lines.index("## Decisions")
+    start = sum(len(line) for line in physical_lines[:heading_index])
+    prefix = body[:start]
+    if (
+        heading_index >= 3
+        and lines[heading_index - 3] == "<details>"
+        and lines[heading_index - 2].startswith("<summary>")
+        and lines[heading_index - 2].endswith("</summary>")
+        and lines[heading_index - 1] == ""
+    ):
+        summary_index = heading_index - 2
+        summary_start = sum(len(line) for line in physical_lines[:summary_index])
+        summary_end = summary_start + len(lines[summary_index])
+        return body[:summary_start] + summary + body[summary_end:]
+    end_index = next(
+        (
+            index
+            for index in range(heading_index + 1, len(lines))
+            if lines[index].startswith("## ") or lines[index] in ("---", "</details>")
+        ),
+        len(lines),
+    )
+    end = sum(len(line) for line in physical_lines[:end_index])
+    section = body[start:end]
     newline = "\r\n" if "\r\n" in section else "\n"
     if not section.endswith(newline):
         section += newline

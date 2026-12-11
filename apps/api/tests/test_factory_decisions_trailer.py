@@ -389,6 +389,10 @@ def test_fold_preserves_rejected_and_empty_sections_and_updates_a_wrapper() -> N
     assert fold_decisions_section(stale) == folded
     spaced = f"{SUMMARY}## Decisions\n\n{TWO}\n\n\n## Checks\nPassed."
     assert f"{TWO}\n\n\n</details>\n\n## Checks" in fold_decisions_section(spaced)
+    separated = f"Summary.\u2028## Decisions\n{TWO}"
+    separated_folded = fold_decisions_section(separated)
+    assert "<summary>2 calls I made on my own</summary>" in separated_folded
+    assert fold_decisions_section(separated_folded) == separated_folded
 
 
 def test_platform_grammar_matches_shared_vectors() -> None:
