@@ -154,8 +154,10 @@ function WorkItemRow({ item, onOpen }: { item: WorkItemOutcome; onOpen: () => vo
       style={{
         display: "flex",
         alignItems: "center",
-        gap: 16,
+        flexWrap: "wrap",
+        gap: "6px 16px",
         width: "100%",
+        minWidth: 0,
         textAlign: "left",
         background: "none",
         border: "none",
@@ -187,7 +189,7 @@ function WorkItemRow({ item, onOpen }: { item: WorkItemOutcome; onOpen: () => vo
       >
         {issueRef(item)}
       </a>
-      <span style={{ fontSize: 13, color: C.text2, flex: 1, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+      <span style={{ fontSize: 13, color: C.text2, flex: "1 1 160px", minWidth: 0, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
         {item.actionable_cause}
       </span>
       {item.pr ? (
