@@ -142,7 +142,7 @@ test("a channel copied with surrounding spaces is trimmed before it is stored", 
 test("no fixture agent (deal-desk) leaks anywhere in wired mode", async ({ page }) => {
   await stubBackend(page);
   await page.goto("/?api=1");
-  for (const nav of ["Overview", "Agents", "Evals", "Versions", "Connections", "Observability"]) {
+  for (const nav of ["Overview", "Agents", "Evals", "Versions", "Connections"]) {
     await page.getByRole("navigation").getByText(nav, { exact: true }).click();
     await expect(page.getByText("deal-desk")).toHaveCount(0);
   }

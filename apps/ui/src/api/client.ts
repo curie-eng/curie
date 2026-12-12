@@ -48,17 +48,8 @@ export interface BundleIssue {
   location: string;
 }
 
-export type ObservationNode = Schemas["ObservationNode"];
-
-export type TraceTree = Schemas["TraceTree"];
-
 // A raw Langfuse trace row (opaque; we read a few well-known fields defensively).
 export type RawTrace = Record<string, unknown>;
-
-// An eval case in the frozen eval-case format (#8/#259): an input prompt plus a
-// deterministic grader. Returned by promoteTraceToEvalCase.
-export type GraderOut = Schemas["GraderOut"];
-export type EvalCaseOut = Schemas["EvalCaseOut"];
 
 /** Thrown when the bundle validator rejects the archive (HTTP 422). */
 export class BundleValidationError extends Error {
@@ -263,20 +254,6 @@ export async function listTraces(limit = 20, agentId?: string): Promise<RawTrace
   return jsonOrThrow<RawTrace[]>(resp);
 }
 
-export async function getTrace(traceId: string): Promise<TraceTree> {
-  const resp = await request(`/langfuse/traces/${encodeURIComponent(traceId)}`);
-  return jsonOrThrow<TraceTree>(resp);
-}
-
-// Promote a trace into an anonymized, runnable eval case (#259). The API reads
-// the trace, scrubs PII, and returns a case in the frozen eval-case format.
-export async function promoteTraceToEvalCase(traceId: string): Promise<EvalCaseOut> {
-  const resp = await request(`/langfuse/traces/${encodeURIComponent(traceId)}/eval-case`, {
-    method: "POST",
-  });
-  return jsonOrThrow<EvalCaseOut>(resp);
-}
-
 // ---- K1: the eval matrix — cases × versions grid + per-model rollup ----
 
 // One cell of the eval matrix: a case's outcome on a version column.
@@ -303,27 +280,9 @@ export async function getEvalMatrix(suite: string, versions = 5): Promise<EvalMa
   return jsonOrThrow<EvalMatrix>(resp);
 }
 
-// ---- observability (OB1): Langfuse-backed metrics + runner-pod log proxy ----
-
-export type MetricKey = "runs" | "latency_p95_ms" | "tokens" | "cost_usd" | "error_rate";
-export type Granularity = "hour" | "day" | "week";
+// ---- Langfuse-backed metrics summary ----
 
 export type MetricsSummary = Schemas["MetricsSummary"];
-
-export type MetricPoint = Schemas["MetricPoint"];
-
-export type MetricSeries = Schemas["MetricSeries"];
-
-export type PodLogs = Schemas["PodLogs"];
-
-export type RunnerPods = Schemas["RunnerPods"];
-
-// List the runner sandbox pods in a namespace (populates the Logs dropdown).
-// Non-2xx throws ApiError carrying the status: 503 (no cluster), 502 (other).
-export async function listRunnerPods(namespace?: string): Promise<RunnerPods> {
-  const resp = await request(`/observability/runners${query({ namespace })}`);
-  return jsonOrThrow<RunnerPods>(resp);
-}
 
 // The per-agent filter is a trace-name substring server-side, so it is passed as
 // a plain `agent` query param, not a promise of exact matching.
@@ -346,45 +305,7 @@ export async function getMetricsSummary(filter: MetricFilter = {}): Promise<Metr
   return jsonOrThrow<MetricsSummary>(resp);
 }
 
-export async function getMetricSeries(
-  metric: MetricKey,
-  granularity: Granularity,
-  filter: MetricFilter = {},
-): Promise<MetricSeries> {
-  const resp = await request(
-    `/observability/metrics/series${query({ metric, granularity, ...filter })}`,
-  );
-  return jsonOrThrow<MetricSeries>(resp);
-}
-
-export interface RunnerLogsQuery {
-  container?: string;
-  tail_lines?: number;
-  previous?: boolean;
-}
-
-// Fetch runner-pod logs. Non-2xx throws ApiError carrying the status so the view
-// can render distinct states: 503 (no cluster), 404 (missing pod), 502 (other).
-export async function getRunnerLogs(
-  namespace: string,
-  pod: string,
-  opts: RunnerLogsQuery = {},
-): Promise<PodLogs> {
-  const resp = await request(
-    `/observability/runners/${encodeURIComponent(namespace)}/${encodeURIComponent(pod)}/logs${query({ ...opts })}`,
-  );
-  return jsonOrThrow<PodLogs>(resp);
-}
-
 // ---- L1: per-agent cost, budget, and the kill switch ----
-
-export type CostReport = Schemas["CostReport"];
-
-// Both fields optional and nullable; absent or null means platform defaults.
-// Values must be > 0.
-export type BudgetConfig = Schemas["BudgetConfig"];
-
-export type KillState = Schemas["KillState"];
 
 // The forced-thread-reset state (#737/#735). `requested` is true from the moment
 // the POST enqueues a reset until the worker's maintenance tick has actually
@@ -749,32 +670,6 @@ export async function deleteAgent(agentId: string): Promise<void> {
   throw new ApiError(resp.status, describeError(body) ?? resp.statusText);
 }
 
-export async function getCost(agentId: string, range: { start?: string; end?: string } = {}): Promise<CostReport> {
-  const resp = await request(`/agents/${agentId}/cost${query({ ...range })}`);
-  return jsonOrThrow<CostReport>(resp);
-}
-
-export async function getBudget(agentId: string): Promise<BudgetConfig> {
-  const resp = await request(`/agents/${agentId}/budget`);
-  return jsonOrThrow<BudgetConfig>(resp);
-}
-
-// PUT the budget. A non-positive value 422s server-side (Field(gt=0)); the
-// ApiError message carries the field-level reason for inline display.
-export async function putBudget(agentId: string, budget: BudgetConfig): Promise<BudgetConfig> {
-  const resp = await request(`/agents/${agentId}/budget`, {
-    method: "PUT",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(budget),
-  });
-  return jsonOrThrow<BudgetConfig>(resp);
-}
-
-export async function getKillState(agentId: string): Promise<KillState> {
-  const resp = await request(`/agents/${agentId}/kill`);
-  return jsonOrThrow<KillState>(resp);
-}
-
 // ---- FX2: agent detail — versions, bundle files, and version activation ----
 
 export type Environment = Schemas["Environment"];
@@ -1037,16 +932,6 @@ export async function listStateEntries(agentId: string, namespace: string): Prom
   return jsonOrThrow<StateEntry[]>(resp);
 }
 
-export async function killAgent(agentId: string): Promise<KillState> {
-  const resp = await request(`/agents/${agentId}/kill`, { method: "POST" });
-  return jsonOrThrow<KillState>(resp);
-}
-
-export async function resumeAgent(agentId: string): Promise<KillState> {
-  const resp = await request(`/agents/${agentId}/resume`, { method: "POST" });
-  return jsonOrThrow<KillState>(resp);
-}
-
 // Force a thread's sandbox to be released (#737): the worker's next maintenance
 // tick deletes the thread's claim/route, so the next message cold-creates a
 // fresh sandbox. Interrupts a live turn on the thread; does not delete
@@ -1076,52 +961,6 @@ export async function getThreadResetState(
 }
 
 // ---- Durable approvals: operator visibility + resolve-once (#867, ADR-0010) ----
-
-// A durable approval record (mirrors ApprovalOut). The worker creates one when a
-// run pauses on a permission/policy gate and suspends the session; an operator
-// resolves it here or from the Slack card. `status` is one of
-// pending/approved/rejected/expired.
-export type ApprovalOut = Schemas["ApprovalOut"];
-
-// One audit-trail entry for an approval (mirrors ApprovalAuditOut, #247): each
-// resolution attempt with the authorizer snapshot that counted or refused it.
-export type ApprovalAudit = Schemas["ApprovalAuditOut"];
-
-export interface ApprovalListQuery {
-  // Passed as the `status_filter` query param; omit for all statuses.
-  status?: string;
-  agentId?: string;
-  conversationId?: string;
-  limit?: number;
-}
-
-// List approvals, newest first (server clamps limit to 1..200). Without a status
-// filter, every status is returned; the operator surface defaults to pending.
-export async function listApprovals(opts: ApprovalListQuery = {}): Promise<ApprovalOut[]> {
-  const resp = await request(
-    `/approvals${query({
-      status_filter: opts.status,
-      agent_id: opts.agentId,
-      conversation_id: opts.conversationId,
-      limit: opts.limit,
-    })}`,
-  );
-  return jsonOrThrow<ApprovalOut[]>(resp);
-}
-
-export async function getApproval(approvalId: string): Promise<ApprovalOut> {
-  const resp = await request(`/approvals/${encodeURIComponent(approvalId)}`);
-  return jsonOrThrow<ApprovalOut>(resp);
-}
-
-// The approval's audit trail, oldest first (empty until the first resolution
-// attempt). A 404 (approval gone) surfaces via the thrown ApiError.
-export async function getApprovalAudit(approvalId: string): Promise<ApprovalAudit[]> {
-  const resp = await request(`/approvals/${encodeURIComponent(approvalId)}/audit`);
-  return jsonOrThrow<ApprovalAudit[]>(resp);
-}
-
-export type ApprovalResolveInput = Schemas["ApprovalResolve"];
 
 export type ConsoleSession = Schemas["ConsoleSessionOut"];
 export type ConsoleSignInMethods = Schemas["ConsoleSignInMethodsOut"];
@@ -1249,20 +1088,6 @@ export async function disconnectPersonalEnrollment(expectedVersion: number): Pro
     { method: "DELETE", cache: "no-store" },
   );
   return enrollmentOrThrow(resp);
-}
-
-// Resolve an approval (resolve-once compare-and-set) as the immutable subject
-// in the HttpOnly console session. Like every call, it carries only the console
-// cookie and no caller-asserted identity/channel fields. Designed failures are 401
-// (session missing/revoked/expired), 403 (not authorized), 409 (already
-// resolved), and 410 (expired).
-export async function resolveApproval(approvalId: string, input: ApprovalResolveInput): Promise<ApprovalOut> {
-  const resp = await request(`/approvals/${encodeURIComponent(approvalId)}/resolve`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(input),
-  });
-  return jsonOrThrow<ApprovalOut>(resp);
 }
 
 // ---- Behavior packs: per-agent opt-in deterministic behaviors (#870) ----

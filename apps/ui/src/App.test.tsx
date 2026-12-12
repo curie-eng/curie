@@ -60,13 +60,24 @@ function renderApp() {
 }
 
 describe("App shell (wired)", () => {
-  it("renders the seven nav items", () => {
+  it("renders exactly the eight nav items, without Observability", () => {
     vi.mocked(getAgents).mockResolvedValue([]);
     renderApp();
     const nav = screen.getByRole("navigation");
-    for (const label of ["Overview", "Agents", "Evals", "Observability", "Versions", "Connections", "Settings"]) {
-      expect(within(nav).getByText(label)).toBeInTheDocument();
-    }
+    const labels = within(nav)
+      .getAllByRole("button")
+      .map((b) => b.textContent?.replace(/\d+$/, "").trim());
+    expect(labels).toEqual([
+      "Overview",
+      "Agents",
+      "Coworker",
+      "Memory",
+      "Evals",
+      "Versions",
+      "Connections",
+      "Settings",
+    ]);
+    expect(within(nav).queryByText("Observability")).toBeNull();
   });
 
   it("shows onboarding for a fresh workspace with no agents", async () => {
