@@ -45,7 +45,7 @@ test("the Agent tab lists the seeded subagents and skills and the agent's model"
   expect(patched.status, "set the agent model").toBe(200);
 
   await signIn(page);
-  await page.getByRole("navigation").getByText("Factory", { exact: true }).click();
+  await page.getByRole("navigation").getByText("Coworker", { exact: true }).click();
   await page.getByRole("button", { name: "Agent", exact: true }).last().click();
 
   await expect(page.getByTestId("factory-agent-model")).toHaveText(new RegExp(model), { timeout: 30_000 });

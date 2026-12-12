@@ -1,7 +1,7 @@
 import { test, expect, type Page } from "@playwright/test";
 import { stubConsoleSession } from "./support/consoleSession";
 
-// Factory > Agent (#6203) in the stackless suite: agents, versions, deployments
+// Coworker > Agent (#6203) in the stackless suite: agents, versions, deployments
 // and bundle files are stubbed with real-shaped responses via route interception.
 
 test.beforeEach(async ({ page }) => {
@@ -41,7 +41,7 @@ async function stub(page: Page) {
 
 async function openAgentTab(page: Page) {
   await page.goto("/?api=1");
-  await page.getByRole("navigation").getByText("Factory", { exact: true }).click();
+  await page.getByRole("navigation").getByText("Coworker", { exact: true }).click();
   await page.getByRole("button", { name: "Agent", exact: true }).last().click();
 }
 
