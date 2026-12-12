@@ -321,4 +321,5 @@ read verbatim from its `Status:` line. **Do not hand-edit it.** Run
 | 0299 | [Factory autonomy governs work-item decisions](0299-factory-autonomy-governs-work-item-decisions.md) | Accepted |
 | 0300 | [Connectors can verify inbound attachment bytes](0300-connectors-can-verify-inbound-attachment-bytes.md) | Accepted |
 | 0304 | [A factory ask is addressed to a person](0304-a-factory-ask-is-addressed-to-a-person.md) | Accepted |
+| 0305 | [Operator installed HTTP source proof verifiers](0305-operator-installed-http-source-proof-verifiers.md) | Accepted |
 <!-- END GENERATED: adr-index -->

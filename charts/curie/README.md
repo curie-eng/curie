@@ -2719,6 +2719,13 @@ receiver scope, its bindings with their pinned channel credentials, and the same
 receiver key. Every key is an independently generated 32 bytes in unpadded
 base64url, never derived from or reused as another credential.
 
+The proposed external verifier port uses `source_authenticators` in
+`api-runtime.json`. Build a derived API image with the verifier installed in
+the API Python environment. Select the image with `api.image.repository` and
+`api.image.digest` and mount the configuration using the same API Secret.
+The [operator guide](../../docs/http-identity-operator.md#register-an-external-channel-source)
+describes the build and registration contract.
+
 `provider-ca.pem` is for a provider whose TLS certificate comes from a private
 CA, such as a cluster issuer. When it is mounted, its certificates are the only
 trust anchors for every provider lookup of that API: no system or environment

@@ -857,11 +857,14 @@ async def _enqueue_turn(
                     assert turn.reply_handle is not None
                     # @spec HTTP-INVOCATION-EXECUTION-27: a nonempty slot is the
                     # placeholder the worker edits; an empty one replies fresh.
+                    reply_handle = turn.reply_handle
+                    if row.kind in {"slack", "email"}:
+                        reply_handle = reply_handle.model_copy(
+                            update={"placeholder": reply_slot or None},
+                        )
                     turn = turn.model_copy(update={
                         "author_principal": http_invocation.principal_ref,
-                        "reply_handle": turn.reply_handle.model_copy(
-                            update={"placeholder": reply_slot or None}
-                        ),
+                        "reply_handle": reply_handle,
                     })
                 payload = turn.model_dump_json()
                 if http_invocation is not None:

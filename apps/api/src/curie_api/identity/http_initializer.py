@@ -36,6 +36,7 @@ from curie_api.identity.http_invocation import (
     build_http_invocation_runtime,
 )
 from curie_api.identity.http_transport import ProviderBearer
+from curie_api.identity.source_authenticator import SourceRegistrationV1
 from curie_api.schemas.http_authority import (
     AuthorityConfigV1,
     HttpSelectionV1,
@@ -160,21 +161,24 @@ def load_http_identity_runtime(
         members = frozenset({
             "schema_version", "providers", "receivers", "context_keys", "signing_key",
         })
-        optional = frozenset({"email_receivers"}) & frozenset(
+        optional = frozenset({"email_receivers", "source_authenticators"}) & frozenset(
             document if type(document) is dict else (),
         )
         root = _object(document, members | optional)
         if type(root["schema_version"]) is not int or root["schema_version"] != 1:
             raise ValueError
         providers = tuple(_provider(item) for item in _entries(root["providers"]))
-        # @spec HTTP-INVOCATION-EXECUTION-29: Slack receivers may be absent only
-        # when email receivers are registered; neither kind refuses.
+        # @spec HTTP-INVOCATION-EXECUTION-29/33.
+        sources = tuple(
+            SourceRegistrationV1.model_validate(item)
+            for item in _entries(root["source_authenticators"])
+        ) if "source_authenticators" in root else ()
         email_receivers = tuple(
             _email_receiver(item) for item in _entries(root["email_receivers"])
         ) if "email_receivers" in root else ()
         receivers = tuple(
             _receiver(item)
-            for item in _entries(root["receivers"], minimum=0 if email_receivers else 1)
+            for item in _entries(root["receivers"], minimum=0 if email_receivers or sources else 1)
         )
         context_keys = tuple(_context_key(item) for item in _entries(root["context_keys"]))
         signing = _KeyReference.model_validate(
@@ -194,7 +198,7 @@ def load_http_identity_runtime(
         return build_http_invocation_runtime(
             registry, receivers, context_keys,
             signing_key=(signing.key_id, signing.generation),
-            email_receivers=email_receivers,
+            email_receivers=email_receivers, source_authenticators=sources,
         )
     except Exception:  # noqa: BLE001 - runtime conflicts never expose supplied values.
         _refuse("invalid_runtime")
