@@ -656,7 +656,8 @@ class ScriptedRun:
         self.owned_build_tag: str | None = None
         self.runner_source = "curie-runner:latest"
         if args.build_images and args.scenario != "facts":
-            self.owned_build_tag = f"scripted-{self.run_id}"
+            prefix = "publication" if args.scenario == "publication" else "scripted"
+            self.owned_build_tag = f"{prefix}-{self.run_id}"
             self.runner_source = f"curie-runner:{self.owned_build_tag}"
             self.image_refs = tuple(
                 f"{image.rsplit(':', 1)[0]}:{self.owned_build_tag}" for image in self.image_refs
@@ -1761,6 +1762,13 @@ class ScriptedRun:
     def extend_install_values(self, values: dict[str, Any]) -> None:
         """Change the chart values in place, after the scenario's own changes."""
 
+        if self.args.scenario == "publication" and self.owned_build_tag:
+            components = ["api", "worker", "ui"]
+            if self.gateway_enabled():
+                components.append(GATEWAY_COMPONENT)
+            for component in components:
+                values[component]["image"]["tag"] = self.owned_build_tag
+
     def before_label(self, github: Any) -> None:
         """After ``deploy``, before issue 3815 gets its label."""
 
@@ -2152,6 +2160,7 @@ class ScriptedRun:
         assert self.install_started is not None
         advanced = False
         next_publication_probe = 0.0
+        observed_nonfinal = 0
         while time.monotonic() < self.deadline:
             if self.record_error is not None:
                 raise ScriptedScenarioError(self.record_error)
@@ -2162,6 +2171,11 @@ class ScriptedRun:
             # The status comment binds both the SQL observations and the
             # fixture clock to this issue's actual execution request.
             comments = [row for row in self.stub._rows("comment") if row["issue_number"] == 3815]
+            for row in comments:
+                if fe._NOTICE_MARKER.search(row["body"]) and fe._NOTICE_FINAL not in row["body"]:
+                    if not row["body"].startswith("Curie · "):
+                        raise ScriptedScenarioError("non-final status does not start with Curie · ")
+                    observed_nonfinal += 1
             request_ids = {
                 str(uuid.UUID(match.group(1)))
                 for row in comments
@@ -2185,6 +2199,9 @@ class ScriptedRun:
                         advanced = True
             final = [row for row in comments if fe._NOTICE_FINAL in row["body"]]
             if final:
+                if not observed_nonfinal:
+                    raise ScriptedScenarioError("no non-final status comment was observed")
+                self.evidence["observed_nonfinal_statuses"] = observed_nonfinal
                 self.evidence["elapsed_seconds"] = time.monotonic() - self.install_started
                 self.evidence["final_comment"] = final[0]
                 self.evidence["final_comment_count"] = len(final)
@@ -2379,6 +2396,10 @@ class ScriptedRun:
         if self.evidence["final_comment_count"] != 1 or pull["html_url"] not in final["body"]:
             raise ScriptedScenarioError(
                 "expected one final issue comment naming the pull request URL"
+            )
+        if final["body"].splitlines()[0] != f"Curie · ready for review: {pull['html_url']}":
+            raise ScriptedScenarioError(
+                "final status does not start with the ready-for-review line"
             )
         if self.evidence["elapsed_seconds"] > BOUND_SECONDS:
             raise ScriptedScenarioError("factory scenario exceeded 2400 seconds")

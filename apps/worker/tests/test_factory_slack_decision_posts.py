@@ -56,6 +56,7 @@ from curie_worker.factory_slack_progress import (
     DECISION_LEVELS,
     FactorySlackProgressLoop,
     PostgresFactorySlackStore,
+    render_decision,
 )
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncEngine, async_sessionmaker, create_async_engine
@@ -78,6 +79,22 @@ from forge_fakes.github import (  # noqa: E402
 )
 
 ADMIN = Actor(id="platform-key", login="platform key")
+
+
+@pytest.mark.parametrize(
+    ("level", "question", "reply"),
+    [(4, "at Autonomous", "4"), (None, "of unknown scope", "unknown")],
+)
+def test_decision_prompt_is_terse(level: int | None, question: str, reply: str) -> None:
+    run_id = uuid.UUID(int=1)
+    body = render_decision(run_id, "D-12345678v1", level, True, category="shared_contract")
+    assert body.splitlines()[:2] == [
+        f"Factory run {run_id} needs one call (D-12345678v1): allow this repair {question}?",
+        "Category: shared_contract",
+    ]
+    assert f"allow once D-12345678v1 level {reply}" in body
+    assert ("always allow D-12345678v1 level 4" in body) == (level == 4)
+    assert "Proposed level:" not in body
 WRITER = Actor(id="583231", login="octocat")
 WORKFLOW_ID = 7
 BASE_SHA = "c0ffee" + "0" * 34
@@ -175,7 +192,7 @@ class Thread:
         return [call.text for call in self.replies() if call.text.startswith(prefix)]
 
     def offers(self) -> list[str]:
-        return self.texts(f"Factory run {self.work_item_id} needs a decision (")
+        return self.texts(f"Factory run {self.work_item_id} needs one call (")
 
     def store(self, engine: AsyncEngine, owner: str) -> PostgresFactorySlackStore:
         return PostgresFactorySlackStore(
@@ -432,10 +449,9 @@ def test_public_decision_posts_render_an_allowlisted_projection_with_empty_paylo
     thread.deliver()
 
     (offer,) = thread.offers()
-    description = LEVELS[AutonomyLevel.AUTONOMOUS].description
     assert offer == (
-        f"Factory run {thread.work_item_id} needs a decision ({ref}).\n"
-        f"Proposed level: 4 (Autonomous). It permits: {description}\n"
+        f"Factory run {thread.work_item_id} needs one call ({ref}): "
+        "allow this repair at Autonomous?\n"
         "To decide, reply in this thread mentioning this app with:\n"
         f"allow once {ref} level 4\n"
         f"always allow {ref} level 4"
@@ -512,9 +528,10 @@ def test_an_older_worker_neither_delivers_decision_posts_nor_is_held_back_by_the
 
     (offer,) = thread.offers()
     assert offer.startswith(
-        f"Factory run {thread.work_item_id} needs a decision ({ref}).\n"
+        f"Factory run {thread.work_item_id} needs one call ({ref}): "
+        "allow this repair at Autonomous?\n"
         "Category: shared_contract\n"
-        "Proposed level: 4 (Autonomous)."
+        "To decide, reply in this thread mentioning this app with:"
     ), offer
     for secret in (REPO, "https://", "evidence-sentinel", PATH):
         assert secret not in offer, (secret, offer)
@@ -533,8 +550,10 @@ def test_a_refreshed_offer_posts_again_and_an_offer_answered_before_delivery_is_
     thread.deliver()
     offers = thread.offers()
     assert [line.split("\n", 1)[0] for line in offers] == [
-        f"Factory run {thread.work_item_id} needs a decision ({first.reference}).",
-        f"Factory run {thread.work_item_id} needs a decision ({second.reference}).",
+        f"Factory run {thread.work_item_id} needs one call ({first.reference}): "
+        "allow this repair at Autonomous?",
+        f"Factory run {thread.work_item_id} needs one call ({second.reference}): "
+        "allow this repair at Autonomous?",
     ]
 
     # A third offer is recorded, then answered before any worker sends it.

@@ -25,6 +25,7 @@ PAUSED_LINE = (
 
 def _body(pill: str, paused: bool) -> str:
     return factory_notices.status_body(
+        final=False, pr_url=None, awaiting_answer=False,
         request_id=uuid.uuid4(),
         card_url=None,
         pill_label=pill,

@@ -45,6 +45,36 @@ def _stub_type() -> Any:
     return module.GithubStub
 
 
+def test_repeated_fixture_reads_release_database_connections(tmp_path: Path) -> None:
+    database = tmp_path / "fixture.sqlite"
+    connection = sqlite3.connect(database)
+    try:
+        connection.execute("CREATE TABLE objects(kind TEXT, id INTEGER, body TEXT)")
+        connection.execute("INSERT INTO objects VALUES ('issue', 1, '{\"number\": 1}')")
+        connection.commit()
+    finally:
+        connection.close()
+    code = """
+import gc, importlib.util, pathlib, resource, sys
+resource.setrlimit(resource.RLIMIT_NOFILE, (64, resource.getrlimit(resource.RLIMIT_NOFILE)[1]))
+spec = importlib.util.spec_from_file_location('github_fixture', sys.argv[1])
+module = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(module)
+stub = object.__new__(module.GithubStub)
+stub._database = pathlib.Path(sys.argv[2])
+gc.disable()
+for _ in range(200):
+    assert stub._rows('issue') == [{'number': 1}]
+"""
+    result = subprocess.run(
+        [sys.executable, "-c", code, str(STUB_ROOT / "github_stub.py"), str(database)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+
+
 def _app_key() -> str:
     return (
         rsa.generate_private_key(public_exponent=65537, key_size=2048)

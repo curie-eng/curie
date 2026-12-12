@@ -1192,6 +1192,25 @@ def test_model_usage_reads_openrouter_usage(monkeypatch: pytest.MonkeyPatch) -> 
     assert requests == [("GET", fe.OPENROUTER_KEY_URL, {"Authorization": "Bearer sk-or-example"})]
 
 
+@pytest.mark.parametrize(
+    ("key", "expected_host"),
+    [("sk-or-example", "openrouter.ai"), ("sk-ant-oat-example", "api.anthropic.com")],
+)
+def test_model_egress_resolves_the_credential_provider(
+    key: str, expected_host: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    preflight = object.__new__(fe.Preflight)
+    preflight.config = type("Config", (), {"model_api_key": key})()
+    hosts: list[str] = []
+
+    def resolve(host: str, *_args: Any) -> list[Any]:
+        hosts.append(host)
+        return [(None, None, None, None, ("192.0.2.4", 443))]
+
+    monkeypatch.setattr(fe.socket, "getaddrinfo", resolve)
+    assert preflight.model_provider_cidrs() == ["192.0.2.4/32"]
+    assert hosts == [expected_host]
+
 def test_usage_record_waits_for_the_counter_and_reports_a_positive_delta() -> None:
     readings = iter([10.0, 10.0, 10.25])
     record = fe.usage_record(10.0, lambda: next(readings), has_key=True, attempts=3, pause=0)
@@ -3079,6 +3098,9 @@ def _early_stop_comment(message: str) -> str:
         card_url=None,
         pill_label="FAILED",
         phase_view=None,
+        final=True,
+        pr_url=None,
+        awaiting_answer=False,
         result=result_section("early_stop", pr_url=None, detail=message),
     )
 

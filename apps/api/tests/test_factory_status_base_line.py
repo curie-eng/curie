@@ -34,6 +34,7 @@ DEFAULT_LINE = "Base: `main` (deployment default)"
 
 def test_the_base_line_follows_status_and_precedes_the_marker() -> None:
     body = status_body(
+        final=False, pr_url=None, awaiting_answer=False,
         request_id=REQUEST,
         card_url=CARD,
         pill_label="QUEUED",
@@ -42,12 +43,15 @@ def test_the_base_line_follows_status_and_precedes_the_marker() -> None:
         base_line=LABEL_LINE,
     )
     assert body == (
-        f"![Curie status]({CARD})\n\nStatus: QUEUED\n\n{LABEL_LINE}\n\n{marker_for(REQUEST)}\n"
+        "Curie · starting\n\n<details><summary>Details</summary>\n\n"
+        f"![Curie status]({CARD})\n\nStatus: QUEUED\n\n{LABEL_LINE}\n\n"
+        f"</details>\n\n{marker_for(REQUEST)}\n"
     )
 
 
 def test_the_base_line_follows_the_waiting_line() -> None:
     body = status_body(
+        final=False, pr_url=None, awaiting_answer=False,
         request_id=REQUEST,
         card_url=None,
         pill_label="QUEUED",
@@ -57,13 +61,15 @@ def test_the_base_line_follows_the_waiting_line() -> None:
         base_line=DEFAULT_LINE,
     )
     assert body == (
-        f"{WAITING}\n\nStatus: QUEUED\n\nWaiting for CI.\n\n{DEFAULT_LINE}\n\n"
+        "Curie · starting\n\n<details><summary>Details</summary>\n\n"
+        f"{WAITING}\n\nStatus: QUEUED\n\nWaiting for CI.\n\n{DEFAULT_LINE}\n\n</details>\n\n"
         f"{marker_for(REQUEST)}\n"
     )
 
 
 def test_the_final_body_keeps_the_base_line_before_the_final_marker() -> None:
     body = status_body(
+        final=True, pr_url="https://github.com/acme/fixture/pull/7", awaiting_answer=False,
         request_id=REQUEST,
         card_url=CARD,
         pill_label="PR OPEN",
@@ -72,14 +78,16 @@ def test_the_final_body_keeps_the_base_line_before_the_final_marker() -> None:
         base_line=LABEL_LINE,
     )
     assert body == (
-        "Opened https://github.com/acme/fixture/pull/7\n\n"
-        f"![Curie status]({CARD})\n\nStatus: PR OPEN\n\n{LABEL_LINE}\n\n"
+        "Curie · ready for review: https://github.com/acme/fixture/pull/7\n\n"
+        "<details><summary>Details</summary>\n\nOpened https://github.com/acme/fixture/pull/7\n\n"
+        f"![Curie status]({CARD})\n\nStatus: PR OPEN\n\n{LABEL_LINE}\n\n</details>\n\n"
         f"{FINAL_MARKER}\n\n{marker_for(REQUEST)}\n"
     )
 
 
 def test_no_base_line_leaves_the_body_unchanged() -> None:
     assert status_body(
+        final=False, pr_url=None, awaiting_answer=False,
         request_id=REQUEST,
         card_url=CARD,
         pill_label="QUEUED",
@@ -87,6 +95,7 @@ def test_no_base_line_leaves_the_body_unchanged() -> None:
         result=None,
         base_line=None,
     ) == status_body(
+        final=False, pr_url=None, awaiting_answer=False,
         request_id=REQUEST, card_url=CARD, pill_label="QUEUED", phase_view=None, result=None
     )
 

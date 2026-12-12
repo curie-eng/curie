@@ -40,6 +40,7 @@ from collections.abc import Awaitable, Callable, Iterator
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import httpx
@@ -531,6 +532,34 @@ def _applies_once(site: Site, path: str, job: Job, view: fd.DecisionView) -> dic
 
 
 # Delivery: the decision comment ---------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("required", "question", "why"),
+    [
+        (AutonomyLevel.AUTONOMOUS, "at Autonomous",
+         "Why: this repair is shared_contract, above this workflow's level (Trusted)."),
+        ("unknown", "of unknown scope",
+         "Why: the scope of this repair could not be classified, and unknown scope always asks."),
+    ],
+)
+def test_outstanding_decision_has_terse_prompt_and_collapsed_evidence(
+    required: Any, question: str, why: str
+) -> None:
+    view = SimpleNamespace(
+        reference="D-12345678v1", category="shared_contract", required_level=required,
+        effective=SimpleNamespace(level=AutonomyLevel.TRUSTED, source="override"),
+        evidence=("Evidence from the change",), offered=("once", "always"), outstanding=True,
+        state=fd.OUTSTANDING,
+    )
+    body = fdg.render_decision(view)
+    assert body.splitlines()[0] == (
+        f"**Curie needs one call (D-12345678v1): allow this repair {question}?**"
+    )
+    assert why in body
+    before, details = body.split("<details><summary>Details</summary>", 1)
+    assert "allow once D-12345678v1 level" in before
+    assert "Evidence from the change" in details
 
 
 def test_decision_comment_offers_both_replies_and_mentions_no_one(site: Site) -> None:

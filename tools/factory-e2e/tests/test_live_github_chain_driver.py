@@ -1431,6 +1431,9 @@ def _status_body(lead: str | None) -> str:
             card_url=None,
             pill_label="WAITING",
             phase_view=None,
+            final=False,
+            pr_url=None,
+            awaiting_answer=True,
             result=result,
         )
     return notices.status_body(
@@ -1438,6 +1441,9 @@ def _status_body(lead: str | None) -> str:
         card_url=None,
         pill_label="RUNNING",
         phase_view=None,
+        final=False,
+        pr_url=None,
+        awaiting_answer=False,
         result=None,
         lead_line=lead,
     )
@@ -1533,10 +1539,10 @@ def test_wiring_beat_a_keeps_the_first_read_of_the_investigating_lead(
     if reason is None:
         assert verdict.passed, verdict.reasons
         assert a["investigating"]["comment"]["id"] == status
-        assert a["investigating"]["comment"]["body"].startswith(judge.STATUS_COMMENT_PREFIX)
+        assert judge.has_investigating_line(a["investigating"]["comment"]["body"])
         # The later snapshot holds the same comment id with its terminal body.
         assert a["comments"][0]["id"] == status
-        assert not a["comments"][0]["body"].startswith(judge.STATUS_COMMENT_PREFIX)
+        assert not judge.has_investigating_line(a["comments"][0]["body"])
     else:
         assert not verdict.passed
         assert any(reason in r for r in verdict.reasons), verdict.reasons
@@ -1878,6 +1884,9 @@ def test_handoff_answer_acknowledgment_from_the_real_status_body() -> None:
             card_url=None,
             pill_label="RUNNING",
             phase_view=None,
+            final=False,
+            pr_url=None,
+            awaiting_answer=False,
             result=None,
             lead_line=lead,
         )
@@ -1941,6 +1950,9 @@ def test_handoff_revision_reply_on_the_path_the_api_tests_assert(
             card_url=None,
             pill_label="COMPLETED",
             phase_view=None,
+            final=True,
+            pr_url=None,
+            awaiting_answer=False,
             result=notices.result_section("completed", pr_url=None, feedback_url=feedback),
         )
         line = checks["format"].format(head=notices.code_span(sha), when="2030-01-01 00:41:00 UTC")
@@ -1987,6 +1999,9 @@ def test_handoff_merge_notice_on_the_path_the_api_tests_assert(
             card_url=None,
             pill_label="COMPLETED",
             phase_view=None,
+            final=True,
+            pr_url=url,
+            awaiting_answer=False,
             result=result,
         )
         return _app_comment(text, "2030-01-01T00:00:20Z", "2030-01-01T00:45:40Z")

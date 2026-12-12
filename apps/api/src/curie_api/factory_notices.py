@@ -801,14 +801,19 @@ def status_body(
     pill_label: str,
     phase_view: PhaseView | None,
     result: str | None,
+    final: bool,
+    pr_url: str | None,
+    awaiting_answer: bool,
     paused_for_upgrade: bool = False,
     waiting_line: str | None = None,
     base_line: str | None = None,
     progress_line: str | None = None,
     live_summary: str | None = None,
     lead_line: str | None = None,
+    context_line: str | None = None,
+    answer_text: str | None = None,
 ) -> str:
-    """The whole status comment. A ``result`` makes it the final body.
+    """Render a status comment with a concise first line and preserved details.
 
     Live progress notes stay on the card; a final budget result includes its
     last nonempty note as one inert line. A final result can also include the
@@ -819,9 +824,48 @@ def status_body(
     waiting placeholder; a final body carries none.
     """
 
-    parts: list[str] = []
-    if result is not None:
-        parts.append(result.rstrip("\n"))
+    displayed_result = result
+    visible: list[str] = []
+    if final and pr_url:
+        first_line = f"Curie · ready for review: {pr_url}"
+    elif final:
+        before, separator, recorded = (result or "").partition("\n### Recorded result\n")
+        text = recorded if separator else before
+        sentence = re.split(r"(?<=[.!?])\s+|\n", text.strip(), maxsplit=1)[0]
+        first_line = f"Curie · stopped: {sentence}"
+        if sentence and result and re.search(r"(?m)^Cause: history_capacity$", result):
+            displayed_result = (
+                before + separator + recorded.replace(sentence, "", 1)
+                if separator else before.replace(sentence, "", 1)
+            )
+        if result and re.search(r"(?m)^Cause: budget_exceeded$", result):
+            remedy = re.search(
+                r"To raise (?:the output token limit|the USD cap|it anyway), run "
+                r"`curie cluster budget <agent> --(?:output-tokens <tokens>|limit <usd>)`, "
+                r"then retry\.",
+                displayed_result or "",
+            )
+            if remedy:
+                visible.append(remedy.group())
+                displayed_result = (displayed_result or "").replace(remedy.group(), "", 1)
+    elif awaiting_answer:
+        first_line = "Curie · needs an answer"
+    else:
+        stages = phase_view.stages if phase_view is not None else ()
+        current = next(
+            ((i, stage) for i, stage in enumerate(stages, 1) if stage.state == "current"), None
+        )
+        first_line = (
+            f"Curie · {safe_tracker_line(current[1].label)} ({current[0]} of {len(stages)})"
+            if current else "Curie · starting"
+        )
+    parts: list[str] = [context_line] if context_line else []
+    if result is None and awaiting_answer and not final and answer_text is not None:
+        visible.append(answer_text.rstrip("\n"))
+    if result is not None and awaiting_answer and not final:
+        visible.append(result.rstrip("\n"))
+    elif result is not None:
+        parts.append((displayed_result or "").strip())
     elif lead_line:
         parts.append(lead_line)
     if result is None and live_summary is not None:
@@ -841,10 +885,12 @@ def status_body(
         parts.append(_PAUSED_FOR_UPGRADE_LINE)
     if base_line is not None:
         parts.append(base_line)
+    block = "<details><summary>Details</summary>\n\n" + "\n\n".join(parts) + "\n\n</details>"
+    output = [first_line, *visible, block]
     if result is not None:
-        parts.append(FINAL_MARKER)
-    parts.append(marker_for(request_id))
-    return redact_factory_comment("\n\n".join(parts) + "\n")
+        output.append(FINAL_MARKER)
+    output.append(marker_for(request_id))
+    return redact_factory_comment("\n\n".join(output) + "\n")
 
 
 def lease_available(owner: Any, expires_at: Any) -> Any:
@@ -2155,29 +2201,45 @@ async def _render(
         answer_started = await _answer_started(session, work_item.id, request.id)
         if request.terminal_at is None and not continuing:
             lead_line = ANSWER_RECEIVED_LINE if answer_started else INVESTIGATING_LINE
+    context_lines = []
+    if answer_started and (continuing or lead_line is None or result is not None):
+        context_lines.append(ANSWER_RECEIVED_LINE)
+    if continuing:
+        context_lines.append(f"Continuing on the existing pull request: {pr_url}")
+    awaiting_answer = round_outstanding and work_item.cancelled_at is None
+    answer_text: str | None = None
+    if awaiting_answer and result is None:
+        pending_decision = await asked_decision(session, request.id)
+        if pending_decision is not None:
+            answer_text = pending_decision.result_text(work_item_cancelled=False, waiting=True)
+        else:
+            answer_text = result_section(
+                QUESTIONS_ASKED,
+                pr_url=None,
+                question_round=await asked_round(session, work_item.id, request.id),
+            )
     body = status_body(
         request_id=row.execution_request_id,
         card_url=card_url,
         pill_label=pill_label,
-        phase_view=None if progress_line else view,
+        phase_view=view,
         result=result,
+        final=result is not None
+        and (cause != QUESTIONS_ASKED or work_item.cancelled_at is not None),
+        pr_url=(
+            pr_url if cause == "completed" and request.status == "completed" and not unchanged
+            else None
+        ),
+        awaiting_answer=awaiting_answer,
         paused_for_upgrade=paused_for_upgrade,
         waiting_line=waiting_line,
         base_line=render_base_line(work_item, transition),
         progress_line=progress_line,
         live_summary=live_summary,
         lead_line=lead_line,
+        context_line="\n\n".join(context_lines) or None,
+        answer_text=answer_text,
     )
-    if continuing:
-        body = f"Continuing on the existing pull request: {pr_url}\n\n{body}"
-        if answer_started:
-            body = f"{ANSWER_RECEIVED_LINE}\n\n{body}"
-        body = redact_factory_comment(body)
-    elif answer_started and (lead_line is None or result is not None):
-        # A final body carries no lead line.
-        body = redact_factory_comment(f"{ANSWER_RECEIVED_LINE}\n\n{body}")
-    # A successful run shows its CI state in the lead (#5832); every other
-    # outcome keeps the closing line.
     if ci_observation is not None and not success:
         until = ci_observation.expires_at.astimezone(UTC).strftime("%Y-%m-%d %H:%M:%S UTC")
         if ci_observation.status == "observing":
@@ -2192,7 +2254,8 @@ async def _render(
             line = "Checks were not verified within 24 hours."
         else:
             line = f"Checks were not verified: {code_span(ci_observation.reason or 'invalidated')}."
-        body += f"\n\n{line}"
+        before, separator, after = body.rpartition("\n\n</details>")
+        body = f"{before}\n\n{line}{separator}{after}"
     mention = github_status_mention(settings, work_item.tracker_kind)
     if mention is not None and target.kind == "issue":
         body = append_github_ask_line(body, mention, "issue")
