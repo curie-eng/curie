@@ -205,7 +205,9 @@ def test_a_skill_folder_the_sdk_rejects_is_skipped_with_a_warning(
     # The session still boots: the SDK builds its CLI command from these options.
     options = replace(_options(plugin_dir, skills=skills), cli_path="claude")
     command = SubprocessCLITransport(prompt="", options=options)._build_command()  # noqa: SLF001
-    assert "Skill(probe:greet),Skill(probe:hello)" in command
+    assert [arg for arg in command if arg.startswith("--allowedTools")] == [
+        "--allowedTools=Skill(probe:greet),Skill(probe:hello)"
+    ]
 
 
 # --- surviving a renamed SDK skill-name validator ------------------------------------
