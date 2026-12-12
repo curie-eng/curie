@@ -808,6 +808,7 @@ def _email_receiver_source(
     namespace = registration.domain(proof.sender.rpartition("@")[2])
     if namespace is None:
         _deny()
+    signed_expectation = proof.expected_identity
     return registration, AuthenticatedSource(
         claims.channel_id, claims.generation,
         SenderV1(
@@ -816,6 +817,9 @@ def _email_receiver_source(
             namespace=namespace, native_id=proof.sender,
         ),
         address=body.address,
+        expected_identity=None if signed_expectation is None else codec.ContextCanonicalV1(
+            issuer=signed_expectation.issuer, subject=signed_expectation.subject,
+        ),
     ), proof
 
 
