@@ -1,6 +1,4 @@
 import { test, expect, type Page, type Request, type Response } from "@playwright/test";
-import { execFileSync } from "node:child_process";
-import { resolve } from "node:path";
 
 // Live-backend E2E for H1b. Requires: the compose dev stack (Valkey included:
 // the console session routes are rate limited through it), apps/api uvicorn,
@@ -14,7 +12,6 @@ import { resolve } from "node:path";
 
 const API = process.env.CURIE_API_TARGET ?? "http://localhost:8000";
 const API_KEY = process.env.CURIE_API_KEY ?? "curie-dev-key";
-const REPO_ROOT = resolve(process.cwd(), "../..");
 const SESSION_COOKIE = "__Host-curie_console_session";
 
 const api = (path: string, init?: RequestInit) =>
@@ -79,32 +76,6 @@ async function expectCookieSession(page: Page, requests: Request[]) {
     expect(req.headers()["x-api-key"], `${req.method()} ${req.url()}`).toBeUndefined();
   }
 }
-
-// Seed one OTLP trace and wait until it surfaces (with observations) through the
-// API proxy, so the Runs assertions have a real span tree to render.
-async function seedTrace(): Promise<string> {
-  const out = execFileSync("uv", ["run", "python", "apps/ui/e2e/integration/seed_trace.py"], {
-    cwd: REPO_ROOT,
-    encoding: "utf8",
-  });
-  const traceId = out.trim().split("\n").pop()!.trim();
-  const deadline = Date.now() + 90_000;
-  while (Date.now() < deadline) {
-    const resp = await api(`/langfuse/traces/${traceId}`);
-    if (resp.status === 200) {
-      const body = await resp.json();
-      if (Array.isArray(body.tree) && body.tree.length > 0) return traceId;
-    }
-    await new Promise((r) => setTimeout(r, 3000));
-  }
-  throw new Error(`seeded trace ${traceId} never surfaced through the proxy`);
-}
-
-test.beforeAll(async () => {
-  // Ensure a real trace exists and has propagated through the proxy before the
-  // Runs assertions read it. The UI matches it by name (h1b-ui-wire-demo).
-  await seedTrace();
-});
 
 test("create agent -> Deploy -> version + stored bundle exist via API", async ({ page }) => {
   const agentName = `dealdesk-${Date.now()}`;
@@ -174,23 +145,6 @@ test("a malformed skill.md surfaces the validator error inline", async ({ page }
   await expect(errors).toContainText(/skill|frontmatter|manifest/i);
   // The modal stays open and the (new) success panel never appears on failure.
   await expect(page.getByTestId("deployed-panel")).toHaveCount(0);
-  await expectCookieSession(page, requests);
-});
-
-test("Runs tab lists the seeded trace and drill-in renders its span tree", async ({ page }) => {
-  const requests = await signIn(page);
-  await page.getByRole("navigation").getByText("Observability", { exact: true }).click();
-
-  // The live traces list shows real Langfuse traces.
-  const row = page.getByTestId("trace-row").filter({ hasText: "h1b-ui-wire-demo" }).first();
-  await expect(row).toBeVisible({ timeout: 15_000 });
-  await row.click();
-
-  // Drill-in reconstructs the observation tree; the model span maps to GENERATION.
-  const tree = page.getByTestId("span-tree");
-  await expect(tree).toBeVisible();
-  await expect(tree).toContainText("GENERATION");
-  await expect(tree).toContainText(/execute_tool|salesforce|slack/i);
   await expectCookieSession(page, requests);
 });
 

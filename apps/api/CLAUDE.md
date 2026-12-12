@@ -247,8 +247,8 @@ worker, Postgres, RustFS/S3, Langfuse, and GitHub.
   and the cluster are the source of truth.
 - **The `/observability/runners/.../logs` endpoint has three distinct error
   states by design**: 503 when no kubeconfig is configured, 404 when the pod
-  is gone, 502 for any other cluster error. The UI renders each differently
-  (`apps/ui/CLAUDE.md`); do not collapse these into a single error shape.
+  is gone, 502 for any other cluster error. Callers tell them apart; do not
+  collapse these into a single error shape.
 
 ## Migrations: never develop against the shared compose DB
 

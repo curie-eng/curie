@@ -46,15 +46,6 @@ export function ComingSoon({ title, body }: { title: string; body: string }) {
   );
 }
 
-export function WiredUsage() {
-  return (
-    <ComingSoon
-      title="No usage analytics yet"
-      body="Top users, intents, and override rates surface here once there is live traffic. Nothing to show for a fresh workspace."
-    />
-  );
-}
-
 const SETTINGS_TABS = [
   ["workspace", "Workspace"],
   ["claude-plan", "Claude plan"],

@@ -1,6 +1,6 @@
 import { C } from "../tokens";
 
-// Underline tab bar used by Observability and Evals. Ported from the inline
+// Underline tab bar used by Settings and Evals. Ported from the inline
 // tabBtn() builders in those views.
 export function Tabs<T extends string>({
   tabs,

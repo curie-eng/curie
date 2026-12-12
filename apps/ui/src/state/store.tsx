@@ -52,7 +52,7 @@ export function initialState(): AppState {
     nav,
     settingsSection: route.settingsSection,
     env: "prod",
-    obsTab: "traces",
+    obsTab: "approvals",
     factoryTab: rawNav === "work-items" ? "work-items" : "overview",
     modal: null,
     toast: null,
@@ -60,12 +60,8 @@ export function initialState(): AppState {
     confettiDone: false,
     deploying: false,
     agentDetail: null,
-    traceOpen: null,
-    tracesAgentId: null,
-    logsPod: null,
     deployIssues: null,
     deployError: null,
-    promotedEvalCases: [],
   };
 }
 
@@ -73,18 +69,15 @@ export function reducer(s: AppState, a: Action): AppState {
   switch (a.type) {
     case "go":
       if (a.nav === "work-items") {
-        return { ...s, nav: "factory", factoryTab: "work-items", agentDetail: null, traceOpen: null, tracesAgentId: null, logsPod: null };
+        return { ...s, nav: "factory", factoryTab: "work-items", agentDetail: null };
       }
-      return { ...s, nav: a.nav, agentDetail: null, traceOpen: null, tracesAgentId: null, logsPod: null };
+      return { ...s, nav: a.nav, agentDetail: null };
     case "settingsSection":
       return {
         ...s,
         nav: "settings",
         settingsSection: a.section,
         agentDetail: null,
-        traceOpen: null,
-        tracesAgentId: null,
-        logsPod: null,
       };
     case "locate": {
       const route = routeForPath(a.pathname);
@@ -96,9 +89,6 @@ export function reducer(s: AppState, a: Action): AppState {
         factoryTab: located === "work-items" ? "work-items" : s.factoryTab,
         settingsSection: route.settingsSection,
         agentDetail: null,
-        traceOpen: null,
-        tracesAgentId: null,
-        logsPod: null,
       };
     }
     case "openModal":
@@ -107,50 +97,12 @@ export function reducer(s: AppState, a: Action): AppState {
       return { ...s, modal: null, deployIssues: null, deployError: null };
     case "toast":
       return { ...s, toast: a.message };
-    case "addPromotedEvalCase":
-      // Newest first; dedupe by id so re-promoting the same trace replaces it.
-      return {
-        ...s,
-        promotedEvalCases: [
-          a.evalCase,
-          ...s.promotedEvalCases.filter((c) => c.id !== a.evalCase.id),
-        ],
-      };
     case "setEnv":
       return { ...s, env: a.env };
     case "setObsTab":
-      // A manual tab switch clears any sandbox-logs prefill (openLogs sets the
-      // tab directly, so its prefill survives; a subsequent user click drops it).
-      return { ...s, obsTab: a.tab, traceOpen: null, tracesAgentId: null, logsPod: null };
+      return { ...s, obsTab: a.tab };
     case "setFactoryTab":
       return { ...s, factoryTab: a.tab };
-    case "viewTraces":
-      // Jump to the Traces tab pre-filtered to one agent.
-      return {
-        ...s,
-        nav: "observability",
-        obsTab: "traces",
-        agentDetail: null,
-        traceOpen: null,
-        tracesAgentId: a.agentId,
-      };
-    case "openTrace":
-      return { ...s, traceOpen: a.id };
-    case "closeTrace":
-      return { ...s, traceOpen: null };
-    case "openLogs":
-      // Jump from a trace's detail into the Logs tab preselected to the serving
-      // sandbox. The sandbox id doubles as the pod-name prefill (RealLogs notes
-      // the sandbox_id<->pod-name assumption).
-      return {
-        ...s,
-        nav: "observability",
-        obsTab: "logs",
-        traceOpen: null,
-        agentDetail: null,
-        tracesAgentId: null,
-        logsPod: a.sandboxId,
-      };
     case "openAgentDetail":
       return { ...s, agentDetail: a.id };
     case "closeAgentDetail":
@@ -212,12 +164,8 @@ function hasCoreChanged(prev: AppState, next: AppState): boolean {
     next.confettiDone !== prev.confettiDone ||
     next.deploying !== prev.deploying ||
     next.agentDetail !== prev.agentDetail ||
-    next.traceOpen !== prev.traceOpen ||
-    next.tracesAgentId !== prev.tracesAgentId ||
-    next.logsPod !== prev.logsPod ||
     next.deployIssues !== prev.deployIssues ||
-    next.deployError !== prev.deployError ||
-    next.promotedEvalCases !== prev.promotedEvalCases
+    next.deployError !== prev.deployError
   );
 }
 

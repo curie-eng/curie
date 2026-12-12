@@ -48,8 +48,8 @@ async function stubApprovals(page: Page, rows: object[]) {
 
 async function openApprovalsTab(page: Page) {
   await page.goto("/?api=1");
-  await page.getByRole("navigation").getByText("Observability", { exact: true }).click();
-  await page.getByRole("button", { name: "Approvals" }).click();
+  await page.getByRole("navigation").getByText("Approvals", { exact: true }).click();
+  await page.locator(".app-main").getByRole("button", { name: "Approvals", exact: true }).click();
 }
 
 test("lists pending approvals and opens the detail with its audit trail", async ({ page }) => {

@@ -16,8 +16,7 @@ import {
 import { WiredAgentMemory } from "./WiredAgentMemory";
 
 // The Memory page (#5800): the learned rules of one repository, with accept,
-// dismiss and remove, beside the Facts panel the Observability Memory tab used
-// to carry. Rules come from GET /agents/{id}/memory/rules; every action sends
+// dismiss and remove, beside the Facts panel. Rules come from GET /agents/{id}/memory/rules; every action sends
 // the rule's current version as `expected_version` and reloads the list. A
 // refusal shows on the rule's own card and never replaces the page.
 

@@ -1,9 +1,7 @@
 import { useQuery } from "@tanstack/react-query";
 import {
-  getTrace,
   listTraces,
   getMetricsSummary,
-  getMetricSeries,
   getAgents,
   getCost,
   getEvalMatrix,
@@ -13,11 +11,7 @@ import {
   getVersionFiles,
   ApiError,
   type RawTrace,
-  type TraceTree,
   type MetricsSummary,
-  type MetricSeries,
-  type MetricKey,
-  type Granularity,
   type MetricFilter,
   type AgentOut,
   type CostReport,
@@ -91,21 +85,6 @@ export function useMetricsSummary(enabled: boolean, filter: MetricFilter): Async
   return asyncFrom(enabled, query);
 }
 
-// Fetch one metric as a time series for the chart.
-export function useMetricSeries(
-  enabled: boolean,
-  metric: MetricKey,
-  granularity: Granularity,
-  filter: MetricFilter,
-): Async<MetricSeries> {
-  const query = useQuery({
-    queryKey: ["metricSeries", metric, granularity, filter],
-    enabled,
-    queryFn: () => getMetricSeries(metric, granularity, filter),
-  });
-  return asyncFrom(enabled, query);
-}
-
 // Fetch the agent list (for the Cost view's agent selector).
 export function useAgents(enabled: boolean): Async<AgentOut[]> {
   const query = useQuery({
@@ -148,41 +127,6 @@ export function useCost(agentId: string | null): Async<CostReport> {
     queryFn: () => getCost(agentId!),
   });
   return asyncFrom(!!agentId, query);
-}
-
-interface TraceAsync extends Async<TraceTree> {
-  // True when the trace exists in the list but has no observations recorded yet
-  // (API 404 "trace has no observations yet"). A legitimate empty state, not an
-  // error — the caller renders an honest empty view rather than error styling.
-  notFound: boolean;
-}
-
-// Fetch a single reconstructed trace tree by id.
-export function useTrace(traceId: string | null): TraceAsync {
-  const gate = !!traceId;
-  // A 404 is resolved (not thrown) into a sentinel so it surfaces as
-  // notFound=true with error===null, exactly as the old catch handler did.
-  const query = useQuery({
-    queryKey: ["trace", traceId],
-    enabled: gate,
-    queryFn: async (): Promise<{ data: TraceTree | null; notFound: boolean }> => {
-      try {
-        const data = await getTrace(traceId!);
-        return { data, notFound: false };
-      } catch (e) {
-        if (e instanceof ApiError && e.status === 404) return { data: null, notFound: true };
-        throw e;
-      }
-    },
-  });
-  const { loading, refreshing } = queryLoadingState(gate, query);
-  return {
-    data: query.data?.data ?? null,
-    loading,
-    refreshing,
-    error: query.error ? String(query.error) : null,
-    notFound: query.data?.notFound ?? false,
-  };
 }
 
 // ---- FX2: agent detail — versions + active version + bundle files ----
