@@ -1118,6 +1118,15 @@ class Settings(BaseSettings):
     http_identity_dir: str | None = Field(
         default=None, validation_alias="CURIE_HTTP_IDENTITY_DIR"
     )
+    # How long one identity lookup waits for a free concurrency slot before its
+    # two second exchange budget starts. The slot cap stays two. Exceeding this
+    # wait, or the caller's remaining capacity budget, refuses the turn before
+    # enqueue. Default matches http_transport.ADMISSION_WAIT_SECONDS (3 seconds).
+    http_identity_admission_wait_seconds: float = Field(
+        default=3.0,
+        gt=0,
+        validation_alias="CURIE_HTTP_IDENTITY_ADMISSION_WAIT_SECONDS",
+    )
     channel_binding_backlog_limit: int = 64
     channel_binding_backlog_window_s: int = Field(default=60, gt=0)
     # Sandbox ResourceQuota hard limits (#3209). The chart sets all four when

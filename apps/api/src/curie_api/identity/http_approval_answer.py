@@ -95,7 +95,12 @@ from .http_resume_publication import (
     ResumeWindow,
     original_approval_invocation,
 )
-from .http_transport import HttpIdentityClient, HttpIdentityObservation
+from .http_transport import (
+    ADMISSION_UNAVAILABLE_DETAIL,
+    AdmissionUnavailable,
+    HttpIdentityClient,
+    HttpIdentityObservation,
+)
 from .slack import INTERACTION_DELIVERIES, SlackEvidence
 
 logger = logging.getLogger(__name__)
@@ -716,6 +721,8 @@ class _Composition:
             target=subject.credential.target, bearer=subject.credential.bearer,
             request=subject.lookup, limits=subject.credential.limits,
         )
+        if isinstance(observation, AdmissionUnavailable):
+            _refuse(503, ADMISSION_UNAVAILABLE_DETAIL)
         if not isinstance(observation, HttpIdentityObservation):
             _unavailable()
         return _Subject(

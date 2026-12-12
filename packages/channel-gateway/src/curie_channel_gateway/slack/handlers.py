@@ -354,6 +354,10 @@ SELECTED_REFUSED_TEXT = "Sorry, I can't help with this request."
 SELECTED_UNAVAILABLE_TEXT = (
     "I couldn't verify your access right now. Please try again in a few minutes."
 )
+# Capacity only. This is not an access or verification claim.
+SELECTED_ADMISSION_BUSY_TEXT = (
+    "The system is busy right now, so nothing was queued. Please try again."
+)
 
 
 class _SelectedNotices:
@@ -403,10 +407,15 @@ class _SelectedNotices:
 
     def _post(
         self, *, status: str, event: dict[str, Any], channel: str, user: str, ts: str,
-        thread_ts: str | None,
+        thread_ts: str | None, notice: str | None = None,
     ) -> None:
         """Post criterion 19's notice for one first-seen delivery; never raises."""
-        text = SELECTED_REFUSED_TEXT if status == "refused" else SELECTED_UNAVAILABLE_TEXT
+        if notice == "admission_unavailable":
+            text = SELECTED_ADMISSION_BUSY_TEXT
+        elif status == "refused":
+            text = SELECTED_REFUSED_TEXT
+        else:
+            text = SELECTED_UNAVAILABLE_TEXT
         try:
             if channel.startswith("D") or is_supported_direct_message(event):
                 # A direct message has no audience to hide the notice from.
@@ -423,7 +432,7 @@ class _SelectedNotices:
 
     def settle_unavailable(
         self, *, body: dict[str, Any], event: dict[str, Any], bot_user_id: Any,
-        channel: str, placeholder: str,
+        channel: str, placeholder: str, notice: str | None = None,
     ) -> None:
         """Edit a nothing-queued attempt's placeholder into the unavailable notice; never raises.
 
@@ -443,14 +452,19 @@ class _SelectedNotices:
         if not (owed and type(event_id) is str and self._first(event_id)):
             _delete_placeholder(self._web, self._log, channel=channel, ts=placeholder)
             return
+        text = (
+            SELECTED_ADMISSION_BUSY_TEXT
+            if notice == "admission_unavailable"
+            else SELECTED_UNAVAILABLE_TEXT
+        )
         try:
-            self._web.chat_update(channel=channel, ts=placeholder, text=SELECTED_UNAVAILABLE_TEXT)
+            self._web.chat_update(channel=channel, ts=placeholder, text=text)
             return
         except Exception as error:  # noqa: BLE001 - the fallback below still tells the sender
             self._log.warning("selected placeholder notice failed error=%s", type(error).__name__)
         self._post(
             status="unavailable", event=event, channel=channel, user=str(user), ts=str(ts),
-            thread_ts=thread_ts if type(thread_ts) is str else None,
+            thread_ts=thread_ts if type(thread_ts) is str else None, notice=notice,
         )
 
     def replace(
@@ -1588,7 +1602,7 @@ def register_handlers(
             # placeholder, so it becomes the retry notice itself.
             selected_notices.settle_unavailable(
                 body=body, event=event, bot_user_id=context.get("bot_user_id"),
-                channel=channel, placeholder=delivery.placeholder,
+                channel=channel, placeholder=delivery.placeholder, notice=result.notice,
             )
             return
         if result.status == "refused" and delivery.placeholder is not None:

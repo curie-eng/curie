@@ -34,7 +34,13 @@ for the exact document shapes. Protect the directory and files using the
 [operator file rules](../packages/curie-internal/src/curie_internal/operator_file.py).
 The API reads the document once at startup. Replace the process after changing
 it. For a private CA, put `provider-ca.pem` beside it; TLS hostname checks remain
-mandatory. The chart mounts an operator supplied Secret through
+mandatory. `CURIE_HTTP_IDENTITY_ADMISSION_WAIT_SECONDS` defaults to 3. It is how
+long one lookup waits for a free concurrency slot before its exchange starts.
+The client still allows two lookups at a time, and each exchange keeps its own
+two second budget. The wait is also capped by the caller's remaining capacity
+budget. If that bound is exceeded, the API refuses the turn before enqueue
+with `identity_admission_unavailable`. A lookup that starts and then fails, and
+a real caller denial, keep their existing results. The chart mounts an operator supplied Secret through
 `api.httpIdentity.existingSecret`; enable `api.httpIdentity.providerCaBundle`
 when providing the private CA. Slack receivers also need the matching protected
 dispatcher registration through `dispatcher.httpIdentity.existingSecret`.
