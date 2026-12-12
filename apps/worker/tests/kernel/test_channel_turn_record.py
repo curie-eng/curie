@@ -211,7 +211,7 @@ def _wait_until_open(port: int) -> None:
             with socket.create_connection(("127.0.0.1", port), timeout=0.2):
                 return
         except OSError:
-            time.sleep(0.05)
+            continue
     raise RuntimeError("channel turn API did not accept connections")
 
 
