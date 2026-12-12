@@ -248,12 +248,17 @@ Version `"1.5"` lets a paused `reply.update` carry `pending_approval_id`, the
 approval the requester is waiting on. When the field is present the event's
 `version` is `"1.5"`. The notice text is unchanged. The value is for
 correlation. It does not grant authority. The platform includes the field
-only when the channel binding's `reply_wire_version` is `"1.5"`. Leave that
-field unset and the pause notice stays on the previous wire, so a closed 1.4
-model still parses it. Set `reply_wire_version` to `"1.5"` when you add the
-binding (`POST /agents/{id}/channels` or the channel on agent create) after
-your adapter models the field. A later move keeps the stored value. Changing
-it is a remove and an add.
+only when that binding's `reply_wire_version` is `"1.5"`. The setting
+applies to an HTTP channel binding, the kind whose replies the worker posts
+to the binding's own endpoint with the HTTP reply adapter. Email and any
+other private HTTP endpoint are in that set. Slack replies go through the
+Slack gateway, and github, gitlab, and jira replies go through the tracker
+sink, so the field has no effect on those bindings. Leave it unset and the
+pause notice stays on the previous wire, so a closed 1.4 model still parses
+it. Set `reply_wire_version` to `"1.5"` when you add the HTTP binding
+(`POST /agents/{id}/channels` or the channel on agent create) after your
+adapter models the field. A later move keeps the stored value. Changing it
+is a remove and an add.
 
 Version `"1.1"`
 ([ADR-0130](../adr/0130-deliberate-progress-is-bounded-durable-channel-state.md))

@@ -98,6 +98,41 @@ def _refused_by_rule(body: dict[str, Any], error_type: str, fragment: str = "") 
 # --- versions -------------------------------------------------------------------
 
 
+def test_reply_wire_1_5_rejects_a_non_text_update() -> None:
+    """1.5 is a text update. Replace, verbatim, and a plain body with a delivery id are refused."""
+
+    _refused_by_rule(
+        _update(version="1.5", pending_approval_id="appr-1", message_mode="replace"),
+        "reply_wire_version",
+        "text update",
+    )
+    _refused_by_rule(
+        _update(
+            version="1.5", text="hi", text_mode="verbatim", pending_approval_id="appr-1"
+        ),
+        "reply_wire_version",
+    )
+    _refused_by_rule(
+        _update(
+            version="1.5",
+            text="hi",
+            text_mode="plain",
+            pending_approval_id="appr-1",
+            delivery_id=_ID,
+        ),
+        "reply_wire_version",
+        "delivery_id",
+    )
+    accepted = _decode(_update(version="1.5", text="hi", pending_approval_id="appr-1"))
+    assert isinstance(accepted, ReplyUpdate)
+    assert accepted.pending_approval_id == "appr-1"
+    plain = _decode(
+        _update(version="1.5", text="hi", text_mode="plain", pending_approval_id="appr-1")
+    )
+    assert isinstance(plain, ReplyUpdate)
+    assert plain.text_mode == "plain"
+
+
 def test_the_wire_has_five_versions_and_1_0_stays_the_default() -> None:
     assert get_args(reply_wire.ReplyWireVersion) == ("1.0", "1.1", "1.2", "1.3", "1.4", "1.5")
     assert REPLY_WIRE_VERSION == "1.0"

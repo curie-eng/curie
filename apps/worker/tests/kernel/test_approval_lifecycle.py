@@ -4102,7 +4102,11 @@ def _requester_pause_update(h: Any, address: str) -> ReplyUpdate:
 
 
 def test_http_binding_reply_wire_gates_the_pause_post(make_harness) -> None:
-    """The outgoing HTTP body follows the binding's declared reply wire."""
+    """An HTTP binding's pause POST follows reply_wire_version.
+
+    The sink is the production router: Slack and tracker kinds have their own
+    adapters, and email falls through to HttpReplyAdapter.
+    """
     from aiohttp import web
     from aiohttp.test_utils import TestServer
     from curie_channel_gateway.reply_transport import HttpReplyAdapter
@@ -4139,12 +4143,29 @@ def test_http_binding_reply_wire_gates_the_pause_post(make_harness) -> None:
             assert isinstance(resolved, ResolvedDeployment)
             return resolved.model_copy(update={
                 "endpoint": self.endpoint,
-                "adapter": "acme-http",
+                "adapter": _MAIL_ADAPTER,
                 "reply_wire_version": self.version,
             })
 
     async def go() -> None:
+        from curie_worker.reply_sink import build_reply_sink
+
+        from ..test_worker_reply_sink_mut import _config
+        from .test_http_approval_pause import process, raw_payload
+        from .test_http_identity_authority import Core
+
         bodies: list[dict[str, Any]] = []
+
+        def pause_updates(marker: str) -> list[dict[str, Any]]:
+            return [
+                body for body in bodies
+                if body.get("event") == "reply.update" and marker in str(body.get("text"))
+            ]
+
+        def email_turn(text: str, thread: str) -> Any:
+            event = _email_qevent(text, thread=thread)
+            handle = event.reply_handle.model_copy(update={"endpoint": url})
+            return event.model_copy(update={"reply_handle": handle})
 
         async def accept(request: web.Request) -> web.Response:
             bodies.append(await request.json())
@@ -4155,31 +4176,22 @@ def test_http_binding_reply_wire_gates_the_pause_post(make_harness) -> None:
         server = TestServer(app)
         await server.start_server()
         url = str(server.make_url("/reply"))
-        adapter = HttpReplyAdapter({
-            "acme-http": "test-egress-secret",
-            "default": "test-egress-secret",
-        })
-        sink = ReplySinkRouter(adapters={}, default=adapter)
+        sink = build_reply_sink(_config(adapter_credentials={_MAIL_ADAPTER: "test-egress-secret"}))
+        assert isinstance(sink, ReplySinkRouter)
+        assert isinstance(sink._default, HttpReplyAdapter)
         try:
             for version, want_id in (("1.5", True), (None, False)):
                 bodies.clear()
                 async with make_harness(
                     approvals=RecordingApprovals(),
-                    binding=WireBinding(version, url),
+                    binding=WireBinding(version, url, {"confirm": _LISTED_EMAIL_ROUTE}),
                     sink=sink,
                 ) as h:
-                    h.runner.default_script = _awaiting_script("Ship the patch")
-                    await h.kernel.process_event(_qevent(
-                        "please ship",
-                        endpoint=url,
-                        adapter="acme-http",
-                        event_id=f"ev-wire-{version or 'legacy'}",
+                    h.runner.default_script = _awaiting_routed_script("Ship the patch", "confirm")
+                    await h.kernel.process_event(email_turn(
+                        "please ship", f"th-wire-{version or 'legacy'}",
                     ))
-                updates = [
-                    body for body in bodies
-                    if body.get("event") == "reply.update"
-                    and "Approval requested" in str(body.get("text"))
-                ]
+                updates = pause_updates("Approval requested")
                 assert updates, bodies
                 posted = updates[-1]
                 if want_id:
@@ -4189,45 +4201,41 @@ def test_http_binding_reply_wire_gates_the_pause_post(make_harness) -> None:
                     assert posted["version"] == "1.0"
                     assert "pending_approval_id" not in posted
                     PreviousReplyUpdate.model_validate(posted)
-            bodies.clear()
-            binding = _dm_binding()
-            binding.resolved = binding.resolved.model_copy(update={
-                "endpoint": url,
-                "adapter": "default",
-                "reply_wire_version": "1.5",
-            })
-            for key in list(binding._by_route):
-                binding._by_route[key] = binding.resolved
-            from .test_http_approval_pause import process, raw_payload
-            from .test_http_identity_authority import Core
-
-            async with make_harness(
-                approvals=_DmReceipt("U0EXAMPLE2"),
-                binding=binding,
-                identity_authority=Core(),
-                sink=sink,
-                approval_pending_retention_enabled=True,
-            ) as h:
-                h.runner.default_script = _dm_pause_script()
-                event = _qevent(
-                    "please approve",
-                    placeholder=None,
-                    endpoint=url,
-                    adapter="default",
-                    event_id="ev-wire-dm",
-                )
-                await process(h, event, raw=raw_payload(event))
-            dm_updates = [
-                body for body in bodies
-                if body.get("event") == "reply.update" and body.get("text")
-            ]
-            assert dm_updates, bodies
-            assert dm_updates[-1]["version"] == "1.5"
-            assert dm_updates[-1]["pending_approval_id"] == (
-                "77777777-7777-4777-8777-777777777777"
-            )
+            for version, want_id in (("1.5", True), (None, False)):
+                bodies.clear()
+                binding = _dm_binding()
+                binding.resolved = binding.resolved.model_copy(update={
+                    "endpoint": url,
+                    "adapter": _MAIL_ADAPTER,
+                    "reply_wire_version": version,
+                })
+                binding._by_route[("email", _MAIL_INBOX)] = binding.resolved
+                async with make_harness(
+                    approvals=_DmReceipt("U0EXAMPLE2"),
+                    binding=binding,
+                    identity_authority=Core(),
+                    sink=sink,
+                    approval_pending_retention_enabled=True,
+                ) as h:
+                    h.runner.default_script = _dm_pause_script()
+                    event = email_turn(
+                        "please approve", f"th-wire-dm-{version or 'legacy'}",
+                    )
+                    await process(h, event, raw=raw_payload(event))
+                dm_updates = pause_updates("Awaiting approval")
+                assert dm_updates, bodies
+                posted = dm_updates[-1]
+                if want_id:
+                    assert posted["version"] == "1.5"
+                    assert posted["pending_approval_id"] == (
+                        "77777777-7777-4777-8777-777777777777"
+                    )
+                else:
+                    assert posted["version"] == "1.0"
+                    assert "pending_approval_id" not in posted
+                    PreviousReplyUpdate.model_validate(posted)
         finally:
-            await adapter.aclose()
+            await sink.aclose()
             await server.close()
 
     asyncio.run(go())

@@ -4226,17 +4226,6 @@
           "kind": {
             "title": "Kind",
             "type": "string"
-          },
-          "reply_wire_version": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Reply Wire Version"
           }
         },
         "required": [

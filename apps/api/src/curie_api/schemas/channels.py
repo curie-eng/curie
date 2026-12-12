@@ -5,13 +5,7 @@ from typing import Any, Literal
 from urllib.parse import urlsplit
 
 from aci_protocol.turn import SLACK_KIND, route_identity
-from pydantic import (
-    BaseModel,
-    ConfigDict,
-    SerializerFunctionWrapHandler,
-    model_serializer,
-    model_validator,
-)
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from ..forges.config import MAX_LABEL_LENGTH, valid_config_name
 from ..forges.paths import valid_repository_path
@@ -462,16 +456,9 @@ class ChannelBindingOut(BaseModel):
     trigger_label: str | None = None
     # NULL is the previous reply wire. "1.5" asks for pending_approval_id.
     # Absent on the wire when unset, so a legacy read stays the previous shape.
-    reply_wire_version: str | None = None
-
-    @model_serializer(mode="wrap")
-    def _omit_unset_reply_wire(
-        self, handler: SerializerFunctionWrapHandler
-    ) -> dict[str, Any]:
-        body: dict[str, Any] = handler(self)
-        if body.get("reply_wire_version") is None:
-            body.pop("reply_wire_version", None)
-        return body
+    reply_wire_version: str | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
 
     @model_validator(mode="after")
     def _present_route_identity(self) -> "ChannelBindingOut":

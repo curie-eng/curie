@@ -218,16 +218,29 @@ class _DeliveredEvent(_ReplyEventBase):
             self._require_plain_shape()
             return self
         if self.version == PENDING_APPROVAL_REPLY_WIRE_VERSION:
-            # 1.5 is a 1.0 or 1.4 text update that may name a pending approval.
+            # 1.5 is a 1.0 text update, or a 1.4 plain text update, that may
+            # name a pending approval. Both shapes refuse every other wire's fields.
             if getattr(self, "text_mode", None) == "plain":
                 self._require_plain_shape()
-                return self
+            elif getattr(self, "text_mode", None) is not None or not getattr(self, "text", None):
+                raise PydanticCustomError(
+                    "reply_wire_version",
+                    "reply wire 1.5 is a text update: nonempty text, "
+                    "with text_mode plain or omitted",
+                )
             delivery_id, progress = self._progress_wire()
-            if delivery_id is not None or progress is not None:
+            if (
+                delivery_id is not None
+                or progress is not None
+                or getattr(self, "message", None) is not None
+                or getattr(self, "settled", None) is not None
+                or getattr(self, "nav", None) is not None
+                or getattr(self, "message_mode", None) is not None
+            ):
                 raise PydanticCustomError(
                     "reply_wire_version",
                     "reply wire 1.5 carries pending_approval_id on a text update, "
-                    "not delivery_id or progress",
+                    "not delivery_id, progress, message, settled, nav or message_mode",
                 )
             return self
         if self.version == SCOPED_REPLY_WIRE_VERSION:
@@ -423,8 +436,10 @@ class ReplyUpdate(_DeliveredEvent):
                     "a verbatim update needs nonempty text and no message, settled, "
                     "nav or progress",
                 )
-        elif self.text_mode is not None and self.version not in (
-            PLAIN_REPLY_WIRE_VERSION, PENDING_APPROVAL_REPLY_WIRE_VERSION,
+        elif self.text_mode == "verbatim" or (
+            self.text_mode == "plain"
+            and self.version
+            not in (PLAIN_REPLY_WIRE_VERSION, PENDING_APPROVAL_REPLY_WIRE_VERSION)
         ):
             raise PydanticCustomError(
                 "reply_wire_version", "text_mode verbatim requires reply wire 1.2"

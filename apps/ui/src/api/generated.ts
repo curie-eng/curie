@@ -7337,8 +7337,6 @@ export interface components {
             address: string;
             /** Kind */
             kind: string;
-            /** Reply Wire Version */
-            reply_wire_version?: string | null;
         };
         /**
          * ApproverTicketCeiling
