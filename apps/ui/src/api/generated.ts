@@ -14741,10 +14741,16 @@ export interface components {
             duplicate: boolean;
             /** Event Id */
             event_id: string;
+            /** Principal Id */
+            principal_id?: string | null;
             /** Reply Ref */
             reply_ref?: string | null;
             /** Stream Id */
             stream_id: string | null;
+            /** Subject */
+            subject?: string | null;
+            /** Tenant Id */
+            tenant_id?: string | null;
         };
         /**
          * TurnAuthorityRequestV1

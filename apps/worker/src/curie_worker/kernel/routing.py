@@ -290,6 +290,7 @@ async def _reply_for(
     terminal: bool = True,
     plain_text: bool = False,
     plain_notice: PlainNotice | None = None,
+    pending_approval_id: str | None = None,
 ) -> ReplyAck:
     """Deliver platform-authored text for this turn, adopting any minted ref.
 
@@ -327,6 +328,7 @@ async def _reply_for(
         best_effort_unreachable=best_effort_unreachable,
         plain_text=plain_text,
         plain_notice=plain_notice,
+        pending_approval_id=pending_approval_id,
     )
     self._adopt_ref(qevent, ack)
     return ack
@@ -504,6 +506,7 @@ async def _reply(
     best_effort_unreachable: bool = False,
     plain_text: bool = False,
     plain_notice: PlainNotice | None = None,
+    pending_approval_id: str | None = None,
 ) -> ReplyAck:
     """One ``reply.update`` carrying platform-authored text."""
     return await self._sink.emit(
@@ -514,6 +517,7 @@ async def _reply(
             text=text,
             text_mode="plain" if plain_text else None,
             plain_notice=plain_notice,
+            pending_approval_id=pending_approval_id,
         ),
         route=route,
         best_effort_unreachable=best_effort_unreachable,

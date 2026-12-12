@@ -1654,6 +1654,14 @@ def test_publication_notice_keeps_the_announcement_above_it(
             assert blocks[marker - 1] == (
                 "Working in acme-corp/acme-private, from the repository named in your message."
             )
+            pause = next(
+                event
+                for event, _route, _flag in h.sink.events
+                if isinstance(event, ReplyUpdate)
+                and event.text
+                and "Awaiting approval (approval-example)" in event.text
+            )
+            assert pause.pending_approval_id == "approval-example"
 
     asyncio.run(go())
 
@@ -1682,6 +1690,7 @@ def test_publication_notice_uses_plain_wire(make_harness, monkeypatch, title) ->
                 and "Awaiting approval (approval-example)" in event.text
             ]
             assert len(events) == 1
+            assert events[0].pending_approval_id == "approval-example"
             assert events[0].text_mode == "plain"
             assert " ".join(title.splitlines()) in events[0].text
             await _assert_plain_slack_event(events[0], title)
@@ -4081,6 +4090,63 @@ def test_email_requester_on_approver_dm_keeps_the_marker(make_harness) -> None:
     asyncio.run(go())
 
 
+def _requester_pause_update(h: Any, address: str) -> ReplyUpdate:
+    """The reply.update posted to the requester while the turn is paused."""
+    updates = [
+        event
+        for event, _route, _flag in h.sink.events
+        if isinstance(event, ReplyUpdate) and event.target.address == address and event.text
+    ]
+    assert updates, h.sink.events
+    return updates[-1]
+
+
+def test_approver_dm_pause_puts_the_approval_id_on_the_requester_update(make_harness) -> None:
+    """The requester's paused update carries the approval id beside the plain notice.
+
+    The notice text stays free of the id. The structured field is what a
+    non-Slack adapter binds to.
+    """
+
+    async def go() -> None:
+        from .test_http_approval_pause import process, raw_payload
+        from .test_http_identity_authority import Core
+
+        creator = _DmReceipt("U0EXAMPLE2")
+        async with make_harness(
+            binding=_dm_binding(),
+            identity_authority=Core(),
+            approvals=creator,
+            approval_pending_retention_enabled=True,
+        ) as h:
+            h.runner.default_script = _dm_pause_script()
+            event = _qevent("please approve", placeholder=None, event_id="ev-dm-structured-id")
+            await process(h, event, raw=raw_payload(event))
+            update = _requester_pause_update(h, "C1")
+            assert update.pending_approval_id == creator.created.id
+            assert creator.created.id not in (update.text or "")
+            assert "Awaiting approval (" not in (update.text or "")
+
+    asyncio.run(go())
+
+
+def test_plain_pause_puts_the_approval_id_on_the_requester_update(make_harness) -> None:
+    """A marker pause notice keeps its text and also names the approval id."""
+
+    async def go() -> None:
+        approvals = RecordingApprovals()
+        binding = RoutedBinding({"managers": _resolution_route()})
+        async with make_harness(approvals=approvals, binding=binding) as h:
+            summary = "Ship the patch"
+            h.runner.default_script = _awaiting_routed_script(summary, "managers")
+            await h.kernel.process_event(_qevent("please ship", event_id="ev-structured-pause"))
+            update = _requester_pause_update(h, "C1")
+            assert update.pending_approval_id == "appr-1"
+            assert _notice_block(update.text or "") == _marker_notice("appr-1", summary)
+
+    asyncio.run(go())
+
+
 def test_routed_channel_pause_notice_stays_the_marker(make_harness) -> None:
     """A card routed to another channel keeps the marker notice the CLI parses."""
 
@@ -5425,6 +5491,9 @@ def test_an_in_thread_card_leaves_one_plain_line_above_it(make_harness) -> None:
             placeholder_texts = [text for _, ref, text in h.sink.updates if ref == "p-1"]
             assert placeholder_texts[-1].split("\n\n") == ["Requesting sign-off", _SHORT_NOTICE]
             assert "appr-1" not in placeholder_texts[-1]
+            pause = _requester_pause_update(h, "C1")
+            assert pause.pending_approval_id == "appr-1"
+            assert "appr-1" not in (pause.text or "")
             # And the card is the message after it, in the same thread.
             _channel, _message, _requested_by, thread_ts, _endpoint = h.sink.posts[0]
             assert thread_ts == "th-short"

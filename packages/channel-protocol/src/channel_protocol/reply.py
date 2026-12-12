@@ -121,7 +121,8 @@ DeliveryId = Annotated[
 # than sent as null: a 1.0-built adapter's closed models refuse an unknown key
 # even when its value is null.
 _OPTIONAL_WIRE_FIELDS = (
-    "delivery_id", "progress", "text_mode", "message_mode", "audience_user", "plain_notice"
+    "delivery_id", "progress", "text_mode", "message_mode", "audience_user", "plain_notice",
+    "pending_approval_id",
 )
 _DELIVERY_ID_DESCRIPTION = (
     "Reply wire 1.1. The platform-minted idempotency key of this one post or edit; "
@@ -300,6 +301,16 @@ class ReplyUpdate(_DeliveredEvent):
         description="Reply wire 1.2 verbatim or 1.4 plain-text rendering.",
     )
     plain_notice: PlainNotice | None = None
+    # The approval the requester's pause notice is waiting on. Omitted otherwise.
+    # Adapters bind to it without parsing the notice text. It does not grant authority.
+    pending_approval_id: str | None = Field(
+        default=None,
+        description=(
+            "Set on the requester's paused reply.update, including when the card "
+            "is delivered by approver direct message. Display and correlation for "
+            "the adapter that received the notice."
+        ),
+    )
     message_mode: Literal["replace"] | None = Field(
         default=None,
         description=(

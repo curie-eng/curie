@@ -1112,6 +1112,22 @@ class CurrentHttpInvocation:
         """
         return resolved_identity(self.verified_facts())
 
+    def receipt_correlation(self) -> tuple[str, str | None, str | None]:
+        """Tenant, subject and principal for the enqueue receipt. Not authority.
+
+        The registration tenant is always present. The subject is present only
+        when the directory outcome is resolved. The principal id is present
+        only when a principal row was applied. Valid only while this boundary
+        is open.
+        """
+        identity = self.verified_identity()
+        principal = self.principal_ref
+        return (
+            str(self._registration.tenant_id),
+            None if identity is None else identity.subject,
+            None if principal is None else principal.principal_id,
+        )
+
     def require_original_requester(self) -> None:
         """The original requester, freshly resolved, active and unchanged, or a refusal.
 
