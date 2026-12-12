@@ -517,6 +517,7 @@ def crash_platform():
     import asyncpg
 
     token = uuid.uuid4().hex[:8]
+    worker_token = uuid.uuid4().hex
     network = f"curie-crash-platform-{token}"
     names = {role: f"curie-crash-{role}-{token}" for role in ("postgres", "store", "valkey", "api")}
     api_image = os.environ.get("CURIE_CRASH_API_IMAGE", "curie-ci/api:candidate")
@@ -595,6 +596,7 @@ def crash_platform():
                 "S3_ACCESS_KEY": "rustfs",
                 "S3_SECRET_KEY": "rustfssecret",
                 "API_KEY": "crash-proof-platform-key",
+                "CURIE_INTERNAL_WORKER_TOKEN": worker_token,
                 "OTEL_SDK_DISABLED": "true",
                 "CURIE_WORK_ITEM_RECONCILER_ENABLED": "false",
                 "CURIE_DEPLOY_NOTICE_RECONCILER_ENABLED": "false",
@@ -620,6 +622,7 @@ def crash_platform():
             "network": network,
             "database_url": database_url,
             "api_url": f"http://localhost:{api_port}",
+            "internal_worker_token": worker_token,
             "store_url": f"http://localhost:{store_port}",
         }
     finally:
@@ -731,6 +734,7 @@ def crash_case(tls: ShellTls, tmp_path: Path, phase: str, crash_platform):
             "postgresql://", "postgresql+asyncpg://"
         ),
         api_base_url=crash_platform["api_url"],
+        internal_worker_token=crash_platform["internal_worker_token"],
         runner_api_base_url="http://crash-api:8000",
         api_key="crash-proof-platform-key",
         workspace_enabled=False,
