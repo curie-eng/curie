@@ -18,10 +18,9 @@ creation with a real registration through events, never sleeps:
    registration waits; the ordinary row commits first and the registration
    lands after it, after which the same request is refused.
 
-The legacy owner creates only for an agent outside HTTP identity selection,
-whose requester flag the flag writer refuses to turn on. Storage alone can put
-the two together, so its flag is set with SQL; every other step, the
-registration included, goes through the operator routes.
+The legacy owner uses an unregistered binding of an agent with a separate
+approval-capable receiver. A source ticket signer locks the same connector
+tool pair and leaves the unregistered binding eligible for legacy creation.
 """
 
 from __future__ import annotations
@@ -36,13 +35,10 @@ from types import SimpleNamespace
 from typing import Any
 
 import pytest
-from _migration_support import sql_dicts, sql_rows
 from approver_ticket_support import (
-    CEILING_FILTER,
     LIVE,
+    LOOKUP_URL,
     OTHER_ROUTE,
-    ROUTE,
-    agent_state,
     api_headers,
     approval_rows,
     carried,
@@ -52,15 +48,11 @@ from approver_ticket_support import (
     exactly,
     ingress,
     legacy,
+    operator_app,
+    prepare,
     refused_with,
-    register,
-    route_map,
     selector_key,
-    serve,
-    set_approver_role,
-    write_routes,
 )
-from approver_ticket_support import operator_case as operator_case
 from approver_ticket_support import synthetic_provider as synthetic_provider
 from approver_ticket_support import ticket_case as ticket_case
 from curie_api import identity_fence
@@ -72,8 +64,10 @@ from sqlalchemy import text
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import create_async_engine
 
+from apps.api.tests import test_http_invocation_membership as membership
 from apps.api.tests.test_approver_ticket_creation import receipt
 from apps.api.tests.test_http_approval_creation import accepted
+from apps.api.tests.test_source_ticket_provenance import register_source
 
 PLAIN: dict[str, Any] = {"target": "acct-example-1"}
 WAIT_S = 30
@@ -202,33 +196,22 @@ def test_http_creation_holds_the_agent_row_until_it_commits(
 # --- the legacy creation owner ---------------------------------------------------------
 
 
-def legacy_agent(client: Any) -> dict[str, Any]:
-    """A registrable agent whose approvals the legacy owner still creates."""
+@pytest.fixture
+def legacy_case(clean_db: None) -> Iterator[SimpleNamespace]:
+    """An agent eligible for registration with a sibling binding for legacy requests."""
+    scope = membership._scope(LOOKUP_URL, migrate_invocation=None)
+    runtime = membership._runtime(membership._runtime_api(), scope)
     address = "C0EXAMPLELEGACY"
-    created = client.post(
-        "/agents",
-        json={"name": "legacy-lock-" + uuid.uuid4().hex[:8],
-              "channel": {"kind": "slack", "address": address}},
-        headers=api_headers(),
-    )
-    assert created.status_code == 201, created.text
-    agent = str(created.json()["id"])
-    tenant = sql_dicts(
-        "SELECT tenant_id FROM curie.agents WHERE id = :id", {"id": uuid.UUID(agent)},
-    )[0]["tenant_id"]
-    scope: dict[str, Any] = {
-        "agent": agent, "tenant": str(tenant), "address": address, "role_version": 0,
-    }
-    bound = write_routes(client, agent, route_map(address))
-    assert bound.status_code == 200, bound.text
-    serve(client, agent, ((LIVE, ROUTE), ("Bash", OTHER_ROUTE)))
-    sql_rows(
-        "UPDATE curie.agents SET connector_requester_identity = true WHERE id = :id",
-        {"id": uuid.UUID(agent)},
-    )
-    scope["config_version"] = agent_state(agent)["version"]
-    set_approver_role(scope, CEILING_FILTER)
-    return scope
+    with operator_app(runtime) as client:
+        added = client.post(
+            f"/agents/{scope['agent']}/channels",
+            json={"kind": "slack", "address": address},
+            headers=api_headers(),
+        )
+        assert added.status_code == 201, added.text
+        scope["address"] = address
+        prepare(client, scope, role_filter=None, principals=())
+        yield SimpleNamespace(client=client, scope=scope, key=selector_key())
 
 
 def legacy_body(scope: dict[str, Any]) -> dict[str, Any]:
@@ -260,29 +243,26 @@ def pause_before_classification(monkeypatch: pytest.MonkeyPatch, pause: Pause) -
 
 
 def test_legacy_creation_refuses_a_registration_landing_before_its_commit(
-    operator_case: SimpleNamespace, monkeypatch: pytest.MonkeyPatch,
+    legacy_case: SimpleNamespace, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """@spec REQUEST-APPROVAL-2: the legacy owner judges the locked map before inserting."""
-    client = operator_case.client
-    scope, key = legacy_agent(client), selector_key()
+    client, scope = legacy_case.client, legacy_case.scope
     body, pause = legacy_body(scope), Pause()
     with monkeypatch.context() as patched:
         pause_before_classification(patched, pause)
         with background(lambda: legacy(client, body)) as creation:
             assert pause.reached.wait(WAIT_S)
-            registered = register(client, scope, key)
-            assert registered.status_code == 200, registered.text
+            register_source(legacy_case)
             pause.proceed.set()
             refused_with(creation.result(WAIT_S), 409, "approval_route_locked")
     assert approval_rows(scope["agent"]) == []
 
 
 def test_legacy_creation_holds_the_agent_row_until_it_commits(
-    operator_case: SimpleNamespace, monkeypatch: pytest.MonkeyPatch,
+    legacy_case: SimpleNamespace, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """@spec REQUEST-APPROVAL-2: a registration waits for an in-flight legacy creation."""
-    client = operator_case.client
-    scope, key = legacy_agent(client), selector_key()
+    client, scope = legacy_case.client, legacy_case.scope
     body, pause = legacy_body(scope), Pause()
     with monkeypatch.context() as patched:
         pause_before_insert(patched, pause)
@@ -293,7 +273,6 @@ def test_legacy_creation_holds_the_agent_row_until_it_commits(
             created = creation.result(WAIT_S)
             assert created.status_code == 201, created.text
     assert not agent_row_is_locked(scope["agent"])
-    registered = register(client, scope, key)
-    assert registered.status_code == 200, registered.text
+    register_source(legacy_case)
     assert [row["selection_mode"] for row in approval_rows(scope["agent"])] == ["ordinary"]
     refused_with(legacy(client, legacy_body(scope)), 409, "approval_route_locked")

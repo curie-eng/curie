@@ -201,7 +201,7 @@ def _runtime_api() -> ModuleType:
 
 def _scope(
     endpoint: str, *, grid: bool = False, adopt_identity: bool = True,
-    allowed_callers: list[str] | None = None, migrate_invocation: bool = True,
+    allowed_callers: list[str] | None = None, migrate_invocation: bool | None = True,
 ) -> dict[str, Any]:
     """@spec HTTP-INVOCATION-EXECUTION-4/5/15/21: real adopted scope, no legacy projections."""
     account = GRID_WORKSPACE if grid else ACCOUNT
@@ -281,7 +281,7 @@ def _scope(
                 namespace=NamespaceV1(id=str(namespace.id), authority="", kind=kind, key=key),
                 configuration=configuration,
             )
-        if not adopt_identity:
+        if not adopt_identity or migrate_invocation is None:
             return
         async with factory() as session, session.begin():
             result = await agent_role_policy.apply_role_change(

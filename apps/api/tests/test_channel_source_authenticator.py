@@ -15,6 +15,7 @@ import httpx
 import pytest
 import redis
 from aci_protocol import STREAM_PAYLOAD_FIELD, QueuedTurn
+from approval_answer_support import without_http_selection
 from curie_api import agent_role_policy, channel_token
 from curie_api.config import get_settings
 from curie_api.identity.http_credential_registry import build_provider_credential_registry
@@ -22,7 +23,7 @@ from curie_api.identity.http_invocation import build_http_invocation_runtime
 from curie_api.identity.http_transport import HttpIdentityClient, ProviderBearer
 from curie_api.identity.source_authenticator import SourceAttestationV1, SourceRegistrationV1
 from curie_api.main import create_app
-from curie_api.models import AgentChannel, ConsoleSession, Principal, TenantIdentityProvider
+from curie_api.models import AgentChannel, ConsoleSession, Principal
 from curie_internal.identity_authority import (
     TurnAuthorityRequestV1,
     TurnAuthorityResponseV1,
@@ -37,7 +38,7 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from principal_adoption_support import ISSUER, cookie
 from role_policy_support import change, run
-from sqlalchemy import null, select, update
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
 from apps.api.tests import test_http_invocation_membership as membership
@@ -446,71 +447,66 @@ def test_external_binding_stays_selected_when_tenant_authority_is_unset(
     """@spec HTTP-INVOCATION-EXECUTION-33 HTTP-APPROVAL-CONTINUITY-14."""
     case = external_source
     tenant_id = uuid.UUID(case.scope["tenant"])
+
+    async def worker_classification(active: TestClient) -> bool:
+        engine = create_async_engine(get_settings().database_url)
+        try:
+            async with httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=active.app),
+            ) as transport:
+                resolver = BindingResolver(
+                    engine, WorkerConfig(), tenant_id=tenant_id,
+                    identity_classifier=worker_for(transport),
+                )
+                binding = await resolver.identity_binding(KIND, ADAPTER, case.route["address"])
+                assert binding is not None and str(binding.binding_id) == case.binding
+                return binding.http_identity_required
+        finally:
+            await engine.dispose()
+
     with TestClient(case.app_for()) as client:
         token, generation = mint(client, case)
         proof = signed(case.body, case.registration, generation)
         assert membership._post(client, token, case.body, proof).status_code == 200
         _, _, check = queued_authority(valkey, runs_stream, case, generation)
 
-        async def clear_selection(factory: async_sessionmaker[AsyncSession]) -> None:
-            async with factory() as session, session.begin():
-                await session.execute(
-                    update(TenantIdentityProvider)
-                    .where(TenantIdentityProvider.tenant_id == tenant_id)
-                    .values(http_selection=null()),
-                )
+        with without_http_selection(case.scope["tenant"]):
+            rejected = membership._post(client, token, case.body, proof)
+            assert rejected.status_code == 503 and rejected.json()["detail"] == (
+                "identity_authority_unavailable"
+            )
+            omitted = client.post(
+                "/channels/turns",
+                headers={"X-API-Key": token, "Content-Type": "application/json"},
+                content=case.body.replace(b"acme-delivery", b"acme-without-proof"),
+            )
+            assert "X-Curie-Receiver-Proof" not in omitted.request.headers
+            assert omitted.status_code == 401, omitted.text
+            assert omitted.json() == {"detail": "invalid_http_receiver"}
+            assert valkey.xlen(runs_stream) == 1
+            assert decision(client, check) == ("unavailable", "authority_unavailable")
+            approval = client.post(
+                "/approvals", headers=case.operator,
+                json={
+                    "agent_id": case.scope["agent"], "conversation_id": "acme-thread",
+                    "author": membership.SUBJECT, "summary": "Review the request",
+                    "reply_kind": KIND, "reply_channel": case.route["address"],
+                    "reply_adapter": ADAPTER,
+                    "reply_endpoint": ENDPOINT, "reply_placeholder": "acme-reply",
+                    "dedupe_key": uuid.uuid4().hex, "card_channel": case.route["address"],
+                },
+            )
+            assert approval.status_code == 409, approval.text
+            assert approval.json()["detail"] == "unsupported_approval"
+            assert valkey.xlen(runs_stream) == 1
 
-        run(clear_selection)
-        rejected = membership._post(client, token, case.body, proof)
-        assert rejected.status_code == 503 and rejected.json()["detail"] == (
-            "identity_authority_unavailable"
-        )
-        omitted = client.post(
-            "/channels/turns",
-            headers={"X-API-Key": token, "Content-Type": "application/json"},
-            content=case.body.replace(b"acme-delivery", b"acme-without-proof"),
-        )
-        assert "X-Curie-Receiver-Proof" not in omitted.request.headers
-        assert omitted.status_code == 401 and omitted.json() == {"detail": "invalid_http_receiver"}
-        assert valkey.xlen(runs_stream) == 1
-        assert decision(client, check) == ("unavailable", "authority_unavailable")
-        approval = client.post(
-            "/approvals", headers=case.operator,
-            json={
-                "agent_id": case.scope["agent"], "conversation_id": "acme-thread",
-                "author": membership.SUBJECT, "summary": "Review the request",
-                "reply_kind": KIND, "reply_channel": case.route["address"],
-                "reply_adapter": ADAPTER,
-                "reply_endpoint": ENDPOINT, "reply_placeholder": "acme-reply",
-                "dedupe_key": uuid.uuid4().hex, "card_channel": case.route["address"],
-            },
-        )
-        assert approval.status_code == 409 and approval.json()["detail"] == "unsupported_approval"
-        assert valkey.xlen(runs_stream) == 1
-
-        async def worker_classification(active: TestClient) -> bool:
-            engine = create_async_engine(get_settings().database_url)
-            try:
-                async with httpx.AsyncClient(
-                    transport=httpx.ASGITransport(app=active.app),
-                ) as transport:
-                    resolver = BindingResolver(
-                        engine, WorkerConfig(), tenant_id=tenant_id,
-                        identity_classifier=worker_for(transport),
-                    )
-                    binding = await resolver.identity_binding(KIND, ADAPTER, case.route["address"])
-                    assert binding is not None and str(binding.binding_id) == case.binding
-                    return binding.http_identity_required
-            finally:
-                await engine.dispose()
-
-        assert client.portal is not None and client.portal.call(worker_classification, client)
-    foreign = SourceRegistrationV1.model_validate({
-        **case.registration.model_dump(), "tenant_id": str(uuid.uuid4()),
-    })
-    with TestClient(case.app_for(foreign)) as replacement:
-        assert replacement.portal is not None
-        assert replacement.portal.call(worker_classification, replacement) is False
+            assert client.portal is not None and client.portal.call(worker_classification, client)
+            foreign = SourceRegistrationV1.model_validate({
+                **case.registration.model_dump(), "tenant_id": str(uuid.uuid4()),
+            })
+            with TestClient(case.app_for(foreign)) as replacement:
+                assert replacement.portal is not None
+                assert replacement.portal.call(worker_classification, replacement) is False
 
 
 def test_matching_inactive_external_identity_revokes_console_session(
