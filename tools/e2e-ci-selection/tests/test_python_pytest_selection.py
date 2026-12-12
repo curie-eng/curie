@@ -1679,7 +1679,7 @@ def test_ci_policy_job_runs_after_changes_without_services() -> None:
         "Sync workspace", "Pytest",
     ]
     install, backoff, retry, sync, tests = steps[1:]
-    uv_action = "astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d"
+    uv_action = "astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951"
     assert install["uses"] == retry["uses"] == uv_action
     assert install["with"] == retry["with"] == {"python-version": "3.13"}
     assert install["id"] == "install_uv"

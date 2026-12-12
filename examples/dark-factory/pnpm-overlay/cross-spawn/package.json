@@ -4,6 +4,6 @@
   "private": true,
   "description": "Patched copy swapped into pnpm 9.15.9 node-gyp tree by examples/dark-factory/runner.Dockerfile",
   "dependencies": {
-    "cross-spawn": "7.1.0"
+    "cross-spawn": "7.1.1"
   }
 }
