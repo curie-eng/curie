@@ -345,6 +345,9 @@ _REFUSAL_WORDING = {
     (503, "authority_unavailable"): (
         "Couldn't confirm your permission right now. Try again in a moment."
     ),
+    (503, "identity_admission_unavailable"): (
+        "The system is busy right now, so nothing was queued. Please try again."
+    ),
 }
 
 

@@ -1499,6 +1499,8 @@ async def create_http_approval(
             _refuse(422, "invalid_approval_context")
         if error.status_code == 403:
             _refuse(403, "caller_not_allowed")
+        if error.status_code == 503 and error.detail == ADMISSION_UNAVAILABLE_DETAIL:
+            raise
         if error.status_code == 503:
             _refuse(503, "authority_unavailable")
         raise

@@ -165,7 +165,9 @@ def _definitive_refusal(group: BaseExceptionGroup[Any]) -> HTTPException | None:
             nested = _definitive_refusal(error)
             if nested is not None:
                 return nested
-        elif isinstance(error, HTTPException) and error.status_code < 500:
+        elif isinstance(error, HTTPException) and (
+            error.status_code < 500 or error.detail == ADMISSION_UNAVAILABLE_DETAIL
+        ):
             return error
     return None
 
@@ -188,6 +190,8 @@ def _boundary_refusal(error: BaseException) -> HTTPException:
     if isinstance(error, HTTPException):
         if error.detail == "invalid_http_receiver":
             return _error(403, "caller_not_allowed")
+        if error.status_code == 503 and error.detail == ADMISSION_UNAVAILABLE_DETAIL:
+            return error
         if error.status_code == 503:
             return _error(503, "authority_unavailable")
         return error
@@ -1225,6 +1229,8 @@ async def answer_http_approval(
         # The shared phases name their own refusals; this route keeps fixed ones.
         if error.detail == "invalid_http_receiver":
             _deny()
+        if error.status_code == 503 and error.detail == ADMISSION_UNAVAILABLE_DETAIL:
+            raise
         if error.status_code == 503:
             _unavailable()
         raise

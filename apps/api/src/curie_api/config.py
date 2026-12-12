@@ -1125,6 +1125,7 @@ class Settings(BaseSettings):
     http_identity_admission_wait_seconds: float = Field(
         default=3.0,
         gt=0,
+        allow_inf_nan=False,
         validation_alias="CURIE_HTTP_IDENTITY_ADMISSION_WAIT_SECONDS",
     )
     channel_binding_backlog_limit: int = 64

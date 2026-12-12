@@ -104,6 +104,102 @@ def test_burst_above_the_slot_cap_admits_every_lookup(tmp_path: Path) -> None:
     _run(tmp_path, scenario)
 
 
+def test_expired_exchange_budget_does_not_keep_the_slot(tmp_path: Path) -> None:
+    """A lookup that reserves a slot and then misses the exchange deadline releases it."""
+
+    async def scenario(support: Any, rig: Any) -> None:
+        module = support.transport_api()
+
+        async def paced(reader: Any, writer: Any) -> None:
+            writer.write(support.wire(support.response()))
+            await writer.drain()
+
+        listener = await rig.listen(paced)
+        client = rig.client(
+            module, allow_loopback_http=True, admission_wait_seconds=3.0,
+        )
+        loop = asyncio.get_running_loop()
+        real_time = loop.time
+        armed = {"on": False, "once": False}
+
+        def jumped() -> float:
+            return real_time() + (100.0 if armed["on"] else 0.0)
+
+        class _Slots(set):
+            def add(self, operation: Any) -> None:
+                super().add(operation)
+                if not armed["once"]:
+                    armed["on"] = True
+                    armed["once"] = True
+
+        client._operations = _Slots()
+        loop.time = jumped
+        kwargs = {
+            "target": support.target(module, listener.url),
+            "bearer": module.ProviderBearer(support.TOKEN),
+            "request": support.request(),
+            "limits": support.limits(),
+        }
+        try:
+            missed = await client.lookup(**kwargs, deadline=real_time() + 2.0)
+            assert not isinstance(missed, module.HttpIdentityObservation)
+            armed["on"] = False
+            follow = await client.lookup(
+                **kwargs, deadline=real_time() + 2.0,
+            )
+        finally:
+            loop.time = real_time
+        assert isinstance(follow, module.HttpIdentityObservation)
+        assert listener.connections == 1
+        report = await client.aclose()
+        assert report.state == "closed"
+
+    _run(tmp_path, scenario)
+
+
+def test_slot_wait_past_the_caller_deadline_is_capacity_not_access(tmp_path: Path) -> None:
+    """A 5s admission wait that hits the caller deadline is not an access refusal."""
+
+    async def scenario(support: Any, rig: Any) -> None:
+        module = support.transport_api()
+        release = rig.event()
+
+        async def hold(reader: Any, writer: Any) -> None:
+            await release.wait()
+
+        listener = await rig.listen(hold)
+        client = rig.client(
+            module, allow_loopback_http=True, admission_wait_seconds=5.0,
+        )
+        kwargs = {
+            "target": support.target(module, listener.url),
+            "bearer": module.ProviderBearer(support.TOKEN),
+            "request": support.request(),
+            "limits": support.limits(),
+        }
+        holders = [rig.task(client.lookup(**kwargs)) for _ in range(2)]
+        async with asyncio.timeout(1):
+            while listener.connections != 2:
+                await asyncio.sleep(0)
+        loop = asyncio.get_running_loop()
+        # Shorter than the holders' exchange so the slots are still occupied
+        # when the caller's capacity budget expires. The outer timeout is the
+        # composition budget's stand-in and is registered first.
+        deadline = loop.time() + 0.3
+        try:
+            async with asyncio.timeout_at(deadline):
+                overflow = await client.lookup(**kwargs, deadline=deadline)
+        except TimeoutError:
+            overflow = None
+        finally:
+            release.set()
+            for task in holders:
+                task.cancel()
+        assert isinstance(overflow, module.AdmissionUnavailable)
+
+    _run(tmp_path, scenario)
+
+
 def test_exceeding_the_admission_bound_starts_no_exchange(tmp_path: Path) -> None:
     """A lookup that cannot get a slot within the bound does not call the provider."""
 

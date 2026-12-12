@@ -386,6 +386,7 @@ class _SelectedNotices:
 
     def send(
         self, *, status: str, body: dict[str, Any], event: dict[str, Any], bot_user_id: Any,
+        notice: str | None = None,
     ) -> None:
         """Post the fixed notice to a human sender only; never raises."""
         if status not in {"refused", "unavailable"}:
@@ -403,7 +404,7 @@ class _SelectedNotices:
         ):
             return
         self._post(status=status, event=event, channel=channel, user=user, ts=ts,
-                   thread_ts=thread_ts)
+                   thread_ts=thread_ts, notice=notice)
 
     def _post(
         self, *, status: str, event: dict[str, Any], channel: str, user: str, ts: str,
@@ -1620,7 +1621,7 @@ def register_handlers(
             _delete_placeholder(web_client, log, channel=channel, ts=delivery.placeholder)
         selected_notices.send(
             status=result.status, body=body, event=event,
-            bot_user_id=context.get("bot_user_id"),
+            bot_user_id=context.get("bot_user_id"), notice=result.notice,
         )
 
     @app.event("app_mention", middleware=[_driver_approval_owner])

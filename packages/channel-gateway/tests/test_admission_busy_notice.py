@@ -64,6 +64,26 @@ def test_authority_unavailable_keeps_the_access_message() -> None:
     assert _settle(result.notice) == SELECTED_UNAVAILABLE_TEXT
 
 
+def test_missing_placeholder_still_uses_the_busy_notice() -> None:
+    """A failed placeholder post still tells the sender the system is busy."""
+    web = MagicMock()
+    notices = _SelectedNotices(web, logging.getLogger("admission-busy-test"))
+    notices.send(
+        status="unavailable",
+        body={"event_id": "Ev0EXAMPLE2"},
+        event={
+            "user": "U0EXAMPLE1",
+            "channel": "D0EXAMPLE1",
+            "ts": "1700.0001",
+        },
+        bot_user_id="U0BOT0001",
+        notice="admission_unavailable",
+    )
+    text = str(web.chat_postMessage.call_args.kwargs["text"])
+    assert text == BUSY
+    assert text != SELECTED_UNAVAILABLE_TEXT
+
+
 def test_caller_denial_stays_refused() -> None:
     result = asyncio.run(_response(403, "caller_not_allowed"))
     assert result.status == "refused"

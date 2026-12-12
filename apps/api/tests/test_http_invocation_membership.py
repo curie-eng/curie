@@ -630,3 +630,79 @@ def test_operator_adopts_and_filters_real_tls_membership(
         keys = _keys(valkey, scope["binding"])
         if keys:
             valkey.delete(*keys)
+
+
+def test_admitted_burst_is_enqueued_and_a_full_bound_is_not(
+    clean_db: None, valkey: redis.Redis, runs_stream: str,
+    synthetic_provider: SimpleNamespace,
+) -> None:
+    """Six fast turns are queued. A turn that misses the slot bound is not."""
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+
+    provider = synthetic_provider
+    scope = _scope(provider.url)
+    # Shorter than one exchange, so a turn waiting behind two held lookups
+    # is refused for capacity while those lookups can still finish.
+    identity_client = HttpIdentityClient(
+        tls_context=provider.tls, admission_wait_seconds=0.3,
+    )
+    try:
+        with TestClient(create_app(
+            http_identity_runtime=_runtime(_runtime_api(), scope),
+            http_identity_client=identity_client,
+        )) as client:
+            token = _credential(client, scope)
+
+            def post_one() -> Any:
+                return _post(client, token, *_submission(scope))
+
+            admitted = [post_one() for _index in range(6)]
+            bodies = [(response.status_code, response.text) for response in admitted]
+            assert all(code == 200 for code, _text in bodies), bodies
+            assert all(response.json()["stream_id"] for response in admitted)
+            assert valkey.xlen(runs_stream) == 6
+            queued = valkey.xrange(runs_stream)
+
+            release = threading.Event()
+            arrived = threading.Semaphore(0)
+
+            def hold_two() -> None:
+                arrived.release()
+                release.wait(6)
+
+            def release_after_two() -> None:
+                if not arrived.acquire(timeout=5) or not arrived.acquire(timeout=5):
+                    release.set()
+                    return
+                # Stay past the 0.3s admission wait, and inside the held
+                # lookups' two second exchange, so they can still enqueue.
+                threading.Event().wait(0.6)
+                release.set()
+
+            provider.during_lookup = hold_two
+            releaser = threading.Thread(target=release_after_two)
+            releaser.start()
+            try:
+                with ThreadPoolExecutor(max_workers=3) as pool:
+                    busy = list(pool.map(lambda _index: post_one(), range(3)))
+            finally:
+                release.set()
+                releaser.join(5)
+            details = [
+                response.json().get("detail")
+                for response in busy
+                if response.status_code != 200
+            ]
+            assert "identity_admission_unavailable" in details, [
+                (response.status_code, response.text) for response in busy
+            ]
+            assert valkey.xlen(runs_stream) == 6 + sum(
+                response.status_code == 200 for response in busy
+            )
+            assert valkey.xrange(runs_stream)[:6] == queued
+    finally:
+        provider.during_lookup = None
+        keys = _keys(valkey, scope["binding"])
+        if keys:
+            valkey.delete(*keys)
