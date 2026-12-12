@@ -244,6 +244,17 @@ Every event above is version `"1.0"`. An adapter that decodes only 1.0 keeps
 receiving exactly the bodies it received before progress existed: a 1.1 field
 that is absent is left out of the body, never sent as null.
 
+Version `"1.5"` lets a paused `reply.update` carry `pending_approval_id`, the
+approval the requester is waiting on. When the field is present the event's
+`version` is `"1.5"`. The notice text is unchanged. The value is for
+correlation. It does not grant authority. The platform includes the field
+only when the channel binding's `reply_wire_version` is `"1.5"`. Leave that
+field unset and the pause notice stays on the previous wire, so a closed 1.4
+model still parses it. Set `reply_wire_version` to `"1.5"` when you add the
+binding (`POST /agents/{id}/channels` or the channel on agent create) after
+your adapter models the field. A later move keeps the stored value. Changing
+it is a remove and an add.
+
 Version `"1.1"`
 ([ADR-0130](../adr/0130-deliberate-progress-is-bounded-durable-channel-state.md))
 adds two optional fields to `reply.update` and `reply.post` and nothing else. A

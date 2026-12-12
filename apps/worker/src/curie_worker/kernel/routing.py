@@ -15,6 +15,7 @@ from channel_protocol import (
     scoped_conversation_id,
 )
 from channel_protocol.reply import (
+    PENDING_APPROVAL_REPLY_WIRE_VERSION,
     PLAIN_REPLY_WIRE_VERSION,
     REPLY_WIRE_VERSION,
     NavAffordance,
@@ -528,9 +529,15 @@ async def _reply(
         self, target.kind, route,
     ):
         pending_approval_id = None
+    if pending_approval_id is not None:
+        version = PENDING_APPROVAL_REPLY_WIRE_VERSION
+    elif plain_text:
+        version = PLAIN_REPLY_WIRE_VERSION
+    else:
+        version = REPLY_WIRE_VERSION
     return await self._sink.emit(
         ReplyUpdate(
-            version=PLAIN_REPLY_WIRE_VERSION if plain_text else REPLY_WIRE_VERSION,
+            version=version,
             event="reply.update",
             target=target,
             text=text,

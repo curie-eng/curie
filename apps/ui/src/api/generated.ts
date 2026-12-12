@@ -7337,6 +7337,8 @@ export interface components {
             address: string;
             /** Kind */
             kind: string;
+            /** Reply Wire Version */
+            reply_wire_version?: string | null;
         };
         /**
          * ApproverTicketCeiling
@@ -8209,6 +8211,8 @@ export interface components {
             allowed_callers?: string[] | null;
             /** Kind */
             kind: string;
+            /** Reply Wire Version */
+            reply_wire_version?: string | null;
             /** Trigger Label */
             trigger_label?: string | null;
         };
@@ -8253,6 +8257,8 @@ export interface components {
             endpoint?: string | null;
             /** Kind */
             kind: string;
+            /** Reply Wire Version */
+            reply_wire_version?: "1.5" | null;
             /** Trigger Label */
             trigger_label?: string | null;
         };

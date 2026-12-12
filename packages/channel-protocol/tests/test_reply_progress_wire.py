@@ -99,7 +99,7 @@ def _refused_by_rule(body: dict[str, Any], error_type: str, fragment: str = "") 
 
 
 def test_the_wire_has_five_versions_and_1_0_stays_the_default() -> None:
-    assert get_args(reply_wire.ReplyWireVersion) == ("1.0", "1.1", "1.2", "1.3", "1.4")
+    assert get_args(reply_wire.ReplyWireVersion) == ("1.0", "1.1", "1.2", "1.3", "1.4", "1.5")
     assert REPLY_WIRE_VERSION == "1.0"
     assert reply_wire.PROGRESS_REPLY_WIRE_VERSION == "1.1"
     assert reply_wire.VERBATIM_REPLY_WIRE_VERSION == "1.2"
@@ -138,7 +138,7 @@ def test_the_schema_says_which_events_have_a_1_1_form() -> None:
         assert defs[name]["properties"]["version"]["const"] == "1.0", name
     for name in ("ReplyUpdate", "ReplyPost"):
         versions = (
-            ["1.0", "1.1", "1.2", "1.3", "1.4"]
+            ["1.0", "1.1", "1.2", "1.3", "1.4", "1.5"]
             if name == "ReplyUpdate"
             else ["1.0", "1.1", "1.3", "1.4"]
         )

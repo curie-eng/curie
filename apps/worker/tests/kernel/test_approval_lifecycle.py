@@ -4101,6 +4101,138 @@ def _requester_pause_update(h: Any, address: str) -> ReplyUpdate:
     return updates[-1]
 
 
+def test_http_binding_reply_wire_gates_the_pause_post(make_harness) -> None:
+    """The outgoing HTTP body follows the binding's declared reply wire."""
+    from aiohttp import web
+    from aiohttp.test_utils import TestServer
+    from curie_channel_gateway.reply_transport import HttpReplyAdapter
+    from curie_worker.binding import ResolvedDeployment
+    from curie_worker.reply_sink import ReplySinkRouter
+    from pydantic import BaseModel, ConfigDict
+
+    class PreviousReplyUpdate(BaseModel):
+        model_config = ConfigDict(extra="forbid")
+
+        version: str
+        event: str
+        target: dict[str, Any]
+        text: str | None = None
+        message: dict[str, Any] | None = None
+        settled: dict[str, Any] | None = None
+        nav: dict[str, Any] | None = None
+        delivery_id: str | None = None
+        progress: dict[str, Any] | None = None
+        text_mode: str | None = None
+        plain_notice: dict[str, Any] | None = None
+        message_mode: str | None = None
+
+    class WireBinding(RoutedBinding):
+        def __init__(
+            self, version: str | None, endpoint: str, routes: dict[str, Any] | None = None,
+        ) -> None:
+            super().__init__(routes)
+            self.version = version
+            self.endpoint = endpoint
+
+        async def resolve(self, kind: str, adapter: str | None, channel: str):  # noqa: ANN201
+            resolved = await super().resolve(kind, adapter, channel)
+            assert isinstance(resolved, ResolvedDeployment)
+            return resolved.model_copy(update={
+                "endpoint": self.endpoint,
+                "adapter": "acme-http",
+                "reply_wire_version": self.version,
+            })
+
+    async def go() -> None:
+        bodies: list[dict[str, Any]] = []
+
+        async def accept(request: web.Request) -> web.Response:
+            bodies.append(await request.json())
+            return web.json_response({"ref": "msg-paused"})
+
+        app = web.Application()
+        app.router.add_post("/reply", accept)
+        server = TestServer(app)
+        await server.start_server()
+        url = str(server.make_url("/reply"))
+        adapter = HttpReplyAdapter({
+            "acme-http": "test-egress-secret",
+            "default": "test-egress-secret",
+        })
+        sink = ReplySinkRouter(adapters={}, default=adapter)
+        try:
+            for version, want_id in (("1.5", True), (None, False)):
+                bodies.clear()
+                async with make_harness(
+                    approvals=RecordingApprovals(),
+                    binding=WireBinding(version, url),
+                    sink=sink,
+                ) as h:
+                    h.runner.default_script = _awaiting_script("Ship the patch")
+                    await h.kernel.process_event(_qevent(
+                        "please ship",
+                        endpoint=url,
+                        adapter="acme-http",
+                        event_id=f"ev-wire-{version or 'legacy'}",
+                    ))
+                updates = [
+                    body for body in bodies
+                    if body.get("event") == "reply.update"
+                    and "Approval requested" in str(body.get("text"))
+                ]
+                assert updates, bodies
+                posted = updates[-1]
+                if want_id:
+                    assert posted["version"] == "1.5"
+                    assert posted["pending_approval_id"] == "appr-1"
+                else:
+                    assert posted["version"] == "1.0"
+                    assert "pending_approval_id" not in posted
+                    PreviousReplyUpdate.model_validate(posted)
+            bodies.clear()
+            binding = _dm_binding()
+            binding.resolved = binding.resolved.model_copy(update={
+                "endpoint": url,
+                "adapter": "default",
+                "reply_wire_version": "1.5",
+            })
+            for key in list(binding._by_route):
+                binding._by_route[key] = binding.resolved
+            from .test_http_approval_pause import process, raw_payload
+            from .test_http_identity_authority import Core
+
+            async with make_harness(
+                approvals=_DmReceipt("U0EXAMPLE2"),
+                binding=binding,
+                identity_authority=Core(),
+                sink=sink,
+                approval_pending_retention_enabled=True,
+            ) as h:
+                h.runner.default_script = _dm_pause_script()
+                event = _qevent(
+                    "please approve",
+                    placeholder=None,
+                    endpoint=url,
+                    adapter="default",
+                    event_id="ev-wire-dm",
+                )
+                await process(h, event, raw=raw_payload(event))
+            dm_updates = [
+                body for body in bodies
+                if body.get("event") == "reply.update" and body.get("text")
+            ]
+            assert dm_updates, bodies
+            assert dm_updates[-1]["version"] == "1.5"
+            assert dm_updates[-1]["pending_approval_id"] == (
+                "77777777-7777-4777-8777-777777777777"
+            )
+        finally:
+            await adapter.aclose()
+            await server.close()
+
+    asyncio.run(go())
+
+
 def test_previous_reply_wire_pause_omits_the_pending_approval_id(make_harness) -> None:
     """An adapter on wire 1.4 receives a pause its closed model can parse."""
     from pydantic import BaseModel, ConfigDict

@@ -70,6 +70,13 @@ def test_the_read_side_names_the_identity_and_never_the_endpoint() -> None:
         "allowed_callers": None,
         "trigger_label": None,
     }
+    assert "reply_wire_version" not in out.model_dump()
+    opted = ChannelBindingOut(
+        kind="slack", address="C0EXAMPLE1", adapter="default", reply_wire_version="1.5",
+    )
+    assert opted.model_dump()["reply_wire_version"] == "1.5"
+    with pytest.raises(ValidationError):
+        ChannelBindingWrite(kind="slack", address="C0EXAMPLE1", reply_wire_version="1.4")
 
 
 def test_a_row_an_older_writer_left_null_reads_as_the_default_identity() -> None:

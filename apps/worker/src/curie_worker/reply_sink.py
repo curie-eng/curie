@@ -82,6 +82,9 @@ class TargetRoute(BaseModel):
 
     endpoint: str | None = None
     adapter: str | None = None
+    # The binding's declared reply wire. None keeps the previous bodies.
+    # "1.5" opts the binding into pending_approval_id on pause notices.
+    reply_wire_version: str | None = None
     factory_public: bool = Field(default=False, exclude_if=lambda value: not value)
 
 
