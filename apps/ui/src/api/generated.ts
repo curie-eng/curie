@@ -7591,7 +7591,10 @@ export interface components {
         };
         /** Body_upload_bundle_agents__agent_id__versions__version_id__bundle_put */
         Body_upload_bundle_agents__agent_id__versions__version_id__bundle_put: {
-            /** File */
+            /**
+             * File
+             * Format: binary
+             */
             file: string;
         };
         /**

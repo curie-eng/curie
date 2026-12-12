@@ -135,7 +135,7 @@ def _dockerfile_violations(dockerfile_text: str) -> list[str]:
 
 def test_real_lock_exports_hashes_matching_each_lock_record() -> None:
     lock_text = _UV_LOCK.read_text(encoding="utf-8")
-    packages = {p["name"]: p for p in tomllib.loads(lock_text)["package"]}
+    packages = tomllib.loads(lock_text)["package"]
 
     result = _run_exporter(lock_text)
 
@@ -144,12 +144,20 @@ def test_real_lock_exports_hashes_matching_each_lock_record() -> None:
     assert lines
     for line in lines:
         requirement, hashes = _split_line(line)
-        name = Requirement(requirement.split(" ;")[0]).name
+        pin = Requirement(requirement)
+        (specifier,) = pin.specifier
+        name = pin.name
+        matching = [
+            package
+            for package in packages
+            if package["name"] == name and package.get("version") == specifier.version
+        ]
+        assert specifier.operator == "==" and len(matching) == 1, requirement
         assert hashes, f"{line[:80]} carries no --hash"
         assert all(_HASH_VALUE.fullmatch(h) for h in hashes), line[:120]
         assert hashes == sorted(set(hashes)), f"{name} hashes not sorted and unique"
-        assert set(hashes) == _record_hashes(packages[name]), (
-            f"{name} hashes differ from its uv.lock record"
+        assert set(hashes) == _record_hashes(matching[0]), (
+            f"{name}=={specifier.version} hashes differ from its uv.lock record"
         )
 
 
