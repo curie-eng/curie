@@ -2,7 +2,7 @@
 
 import uuid
 from collections.abc import Iterable
-from typing import Any
+from typing import Any, Literal
 
 from sqlalchemy import (
     delete,
@@ -305,7 +305,7 @@ async def check_requester_identity_invariant(
             )
         return
     missing = await http_identity_shortfall(
-        session, agent, runtime=runtime, allow_external_sources=True,
+        session, agent, runtime=runtime, purpose="connector_requester",
     )
     if missing is not None:
         raise RequesterIdentityRefused(
@@ -315,7 +315,11 @@ async def check_requester_identity_invariant(
 
 
 async def http_identity_shortfall(
-    session: AsyncSession, agent: Agent, *, runtime: object, allow_external_sources: bool = False,
+    session: AsyncSession,
+    agent: Agent,
+    *,
+    runtime: object,
+    purpose: Literal["connector_requester", "approval_separation", "approval_ticket"],
 ) -> str | None:
     """What the agent lacks for verified requester identity, or None.
 
@@ -326,10 +330,14 @@ async def http_identity_shortfall(
     registration of the live runtime. Callers judge it inside the transaction
     that holds the agent row lock and refuse with their own code. The
     connector flag can use a matching external invocation registration.
-    Approval separation still requires an approval capable receiver.
+    Approval separation requires an approval-capable receiver. For standalone
+    ticket registration, apply that receiver requirement only to agents with
+    an external source registration.
     """
 
-    if not await tenant_selects_http_identity(session, agent.tenant_id):
+    if purpose != "approval_ticket" and not await tenant_selects_http_identity(
+        session, agent.tenant_id,
+    ):
         return "the tenant's HTTP identity selection"
     registered = registered_binding_ids(runtime, agent.tenant_id)
     bindings = (await session.scalars(
@@ -339,7 +347,11 @@ async def http_identity_shortfall(
     )).all()
     if any(str(binding.id) in registered for binding in bindings):
         return None
-    if allow_external_sources:
+    if purpose == "approval_ticket" and not any(
+        registered_external_source(runtime, binding) is not None for binding in bindings
+    ):
+        return None
+    if purpose == "connector_requester":
         selection = await session.scalar(select(TenantIdentityProvider.http_selection).where(
             TenantIdentityProvider.tenant_id == agent.tenant_id,
         ))
@@ -546,10 +558,10 @@ async def update_agent_approval_routes(
     map carries any ``approver_ticket`` or ``separation`` key must send it,
     pins every registration's ceiling, bumps the version and writes one
     identity audit row per changed registration or exclusion, all in this one
-    commit. A written map holding ticket authority, static exclusion or an
-    exemption needs an approval capable receiver in ``runtime``.
-    The flag writer takes the same
-    row lock, so two writers that read one version cannot both commit. Writes
+    commit. Static exclusion and exemptions require an approval-capable
+    receiver. An external source registration also requires an
+    approval-capable receiver for ticket authority. The flag writer takes the
+    same row lock, so two writers that read one version cannot both commit. Writes
     with neither key keep the unversioned behavior and do not bump. Raises
     ``ApprovalRoutesRefused``.
     """
@@ -597,7 +609,12 @@ async def update_agent_approval_routes(
             ticket_authority = approver_tickets.has_ticket_authority(written)
             separation_needs_receiver = approver_tickets.separation_needs_http_identity(written)
             if ticket_authority or separation_needs_receiver:
-                missing = await http_identity_shortfall(session, locked, runtime=runtime)
+                missing = await http_identity_shortfall(
+                    session, locked, runtime=runtime,
+                    purpose=(
+                        "approval_separation" if separation_needs_receiver else "approval_ticket"
+                    ),
+                )
                 if missing is not None:
                     if separation_needs_receiver:
                         raise ApprovalRoutesRefused(

@@ -423,8 +423,8 @@ def separation_needs_http_identity(routes: Any) -> bool:
     """Whether a raw map holds a separation choice that needs verified requester identity.
 
     Static exclusion (``exclude_requester`` true on a route without a
-    selector) and any ``exempt_group`` do. A selector route's own exclusion
-    uses the HTTP receiver prerequisite on the registration itself.
+    selector) and any ``exempt_group`` do. A selector's own exclusion is
+    enforced by the HTTP approval creation path.
     Judged on the whole map, so a kept choice is judged like
     a new one. A ``separation`` that cannot be read counts, failing closed.
     """
@@ -521,8 +521,8 @@ async def prepare_selector_write(
     route ``separation`` is stored as written (decision 6). A registration
     identical to the stored one on the same route keeps its pin and is not
     judged against the current policy version. The caller (``crud.agents``)
-    verifies the receiver prerequisite for ticket authority and separation
-    on the map returned here.
+    verifies receiver prerequisites for static exclusion, exemptions, and
+    ticket authority on an agent with an external source registration.
     """
 
     bindings = {name: ApprovalRouteBinding.model_validate(raw) for name, raw in proposed.items()}

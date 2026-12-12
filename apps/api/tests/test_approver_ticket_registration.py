@@ -76,7 +76,6 @@ from approver_ticket_support import ticket_case as ticket_case
 from fastapi.testclient import TestClient
 from sqlalchemy.exc import IntegrityError
 
-from apps.api.tests import test_http_invocation_membership as membership
 from apps.api.tests.test_channel_source_authenticator import external_source as external_source
 from apps.api.tests.test_source_ticket_provenance import source_routes
 
@@ -172,8 +171,7 @@ def test_external_invocation_receiver_cannot_register_approval_authority(
             assert refused.json()["detail"]["code"] == "approver_ticket_requires_http_identity"
             assert agent_state(agent) == before
 
-    runtime = membership._runtime(membership._runtime_api(), case.scope)
-    with operator_app(runtime) as approval_capable:
+    with TestClient(case.app_for(include_slack=True)) as approval_capable:
         for field, routes in proposals.items():
             written = write_routes(approval_capable, agent, routes, expected=version)
             assert written.status_code == 200, written.text

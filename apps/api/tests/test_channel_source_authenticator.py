@@ -127,14 +127,21 @@ def external_source(
         ((scope["configuration"], ProviderBearer(membership.BEARER)),),
     )
 
-    def app_for(selected: SourceRegistrationV1 = registration) -> FastAPI:
-        runtime = build_http_invocation_runtime(
-            providers,
-            (),
-            (("synthetic-context", 1, scope["context_key"]),),
-            signing_key=("synthetic-context", 1),
-            source_authenticators=(selected,),
-        )
+    def app_for(
+        selected: SourceRegistrationV1 = registration, *, include_slack: bool = False,
+    ) -> FastAPI:
+        if include_slack:
+            runtime = membership._runtime(
+                membership._runtime_api(), scope, source_authenticators=(selected,),
+            )
+        else:
+            runtime = build_http_invocation_runtime(
+                providers,
+                (),
+                (("synthetic-context", 1, scope["context_key"]),),
+                signing_key=("synthetic-context", 1),
+                source_authenticators=(selected,),
+            )
         return create_app(
             http_identity_runtime=runtime,
             http_identity_client=HttpIdentityClient(tls_context=synthetic_provider.tls),

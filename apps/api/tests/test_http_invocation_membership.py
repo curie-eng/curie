@@ -31,6 +31,7 @@ from curie_api.identity.http_transport import (
     HttpIdentityObservation,
     ProviderBearer,
 )
+from curie_api.identity.source_authenticator import SourceRegistrationV1
 from curie_api.main import create_app
 from curie_api.models import (
     AgentChannel,
@@ -201,7 +202,7 @@ def _runtime_api() -> ModuleType:
 
 def _scope(
     endpoint: str, *, grid: bool = False, adopt_identity: bool = True,
-    allowed_callers: list[str] | None = None, migrate_invocation: bool | None = True,
+    allowed_callers: list[str] | None = None, migrate_invocation: bool = True,
 ) -> dict[str, Any]:
     """@spec HTTP-INVOCATION-EXECUTION-4/5/15/21: real adopted scope, no legacy projections."""
     account = GRID_WORKSPACE if grid else ACCOUNT
@@ -281,7 +282,7 @@ def _scope(
                 namespace=NamespaceV1(id=str(namespace.id), authority="", kind=kind, key=key),
                 configuration=configuration,
             )
-        if not adopt_identity or migrate_invocation is None:
+        if not adopt_identity:
             return
         async with factory() as session, session.begin():
             result = await agent_role_policy.apply_role_change(
@@ -303,7 +304,12 @@ def _scope(
     return scope
 
 
-def _runtime(module: ModuleType, scope: dict[str, Any]) -> Any:
+def _runtime(
+    module: ModuleType,
+    scope: dict[str, Any],
+    *,
+    source_authenticators: tuple[SourceRegistrationV1, ...] = (),
+) -> Any:
     """@spec HTTP-INVOCATION-EXECUTION-1/15: explicit operator registrations only."""
     providers = build_provider_credential_registry(
         ((scope["configuration"], ProviderBearer(BEARER)),)
@@ -329,6 +335,7 @@ def _runtime(module: ModuleType, scope: dict[str, Any]) -> Any:
         ((registration, scope["receiver_key"]),),
         (("synthetic-context", 1, scope["context_key"]),),
         signing_key=("synthetic-context", 1),
+        source_authenticators=source_authenticators,
     )
 
 

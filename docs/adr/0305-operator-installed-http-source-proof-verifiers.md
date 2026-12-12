@@ -35,8 +35,9 @@ principal state and revoke sessions. Execution requires a matching active
 human and the current invocation role plus the target binding's caller
 restrictions. An external route requires an invocation filter or a migrated
 role narrowed by its own caller list. Connector requester projection may use
-that route after an operator opts in. Approval eligibility still requires an
-approval capable receiver.
+that route after an operator opts in. Registering approval ticket authority
+for an agent with an external source registration requires a separate
+approval-capable receiver for that agent.
 
 The proposed realizing code uses
 `curie_api.identity.source_authenticator.load_source_authenticator`,

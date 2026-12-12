@@ -107,8 +107,9 @@ subject or group filter to apply the same identity policy across bindings.
 
 A missing registration, unsupported identity mode, invalid proof or unverifiable
 subject refuses HTTP identity admission. A matching external binding can qualify
-an agent to opt in to connector requester identity. Approval routing, approval
-eligibility and resume support still require the existing approval capable
+an agent to opt in to connector requester identity. To register approval ticket
+authority for that agent, also configure an approval-capable receiver for one of
+its bindings. Approval creation and resume use the existing approval-capable
 receiver types.
 
 ## Adopt and inspect
