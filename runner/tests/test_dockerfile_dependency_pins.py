@@ -9,6 +9,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 import pytest
+from packaging.requirements import Requirement
 from runner_dockerfile_support import logical_instructions
 
 _REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -736,6 +737,44 @@ dependencies = [
     assert "invalid uv.lock" in result.stderr
 
 
+_SPLIT_LOCK = _EXPORTER_LOCK_HEADER + """\
+    { name = "split", version = "1.0.0", source = { registry = "https://pypi.org/simple" }, \
+      marker = "python_full_version < '3.15'" },
+    { name = "split", version = "2.0.0", source = { registry = "https://pypi.org/simple" }, \
+      marker = "python_full_version >= '3.15'" },
+]
+
+[[package]]
+name = "split"
+version = "1.0.0"
+source = { registry = "https://pypi.org/simple" }
+sdist = { hash = "sha256:1111111111111111111111111111111111111111111111111111111111111111" }
+
+[[package]]
+name = "split"
+version = "2.0.0"
+source = { registry = "https://pypi.org/simple" }
+sdist = { hash = "sha256:2222222222222222222222222222222222222222222222222222222222222222" }
+"""
+
+
+def test_dependency_exporter_exports_the_right_hashes_for_each_split_version() -> None:
+    assert _export_runner_dependencies(_SPLIT_LOCK) == [
+        f"split==1.0.0 ; python_full_version < '3.15'{_HASH}",
+        f"split==2.0.0 ; python_full_version >= '3.15' --hash=sha256:{'2' * 64}",
+    ]
+
+
+def test_dependency_exporter_rejects_an_ambiguous_split_reference() -> None:
+    lock_text = _SPLIT_LOCK.replace(', version = "1.0.0"', "", 1)
+
+    result = _run_dependency_exporter(lock_text)
+
+    assert result.returncode != 0
+    assert result.stdout == ""
+    assert "invalid uv.lock" in result.stderr
+
+
 def test_dependency_exporter_reflects_a_lock_version_bump() -> None:
     lock_text = _UV_LOCK.read_text(encoding="utf-8")
     expected = _locked_runner_dependencies(lock_text)
@@ -798,22 +837,33 @@ def test_dependency_exporter_rejects_malformed_lock_input() -> None:
     assert "invalid uv.lock" in result.stderr
 
 
-def _exact_pins_by_name(output: str, source: str) -> dict[str, str]:
+def _exact_pins_by_name(output: str, source: str, python_full_version: str) -> dict[str, str]:
     pins: dict[str, str] = {}
     for raw_line in output.splitlines():
         line = raw_line.strip()
         if not line or line.startswith("#"):
             continue
-        requirement = line.split(";", 1)[0].split(" --hash=", 1)[0].strip()
-        name, separator, version = requirement.partition("==")
-        assert separator and name and version, f"{source} emitted a non-exact pin: {raw_line!r}"
-        normalized = _normalize_python_name(name)
+        requirement = Requirement(line.split(" --hash=", 1)[0].strip())
+        if requirement.marker is not None and not requirement.marker.evaluate(
+            {
+                "python_full_version": python_full_version,
+                "python_version": python_full_version.rsplit(".", 1)[0],
+            }
+        ):
+            continue
+        assert len(requirement.specifier) == 1, f"{source} emitted a non-exact pin: {raw_line!r}"
+        (pin,) = requirement.specifier
+        assert pin.operator == "==" and "*" not in pin.version, (
+            f"{source} emitted a non-exact pin: {raw_line!r}"
+        )
+        normalized = _normalize_python_name(requirement.name)
         assert normalized not in pins, f"{source} emitted {normalized} more than once"
-        pins[normalized] = version
+        pins[normalized] = pin.version
     return pins
 
 
-def test_dependency_exporter_real_lock_matches_uv() -> None:
+@pytest.mark.parametrize("python_full_version", ["3.13.18", "3.14.0", "3.15.0"])
+def test_dependency_exporter_real_lock_matches_uv(python_full_version: str) -> None:
     exporter = subprocess.run(
         [sys.executable, str(_EXPORTER)],
         input=_UV_LOCK.read_text(encoding="utf-8"),
@@ -844,8 +894,8 @@ def test_dependency_exporter_real_lock_matches_uv() -> None:
     )
     assert uv_export.returncode == 0, uv_export.stderr
 
-    exported = _exact_pins_by_name(exporter.stdout, "the dependency exporter")
-    expected = _exact_pins_by_name(uv_export.stdout, "uv export")
+    exported = _exact_pins_by_name(exporter.stdout, "the dependency exporter", python_full_version)
+    expected = _exact_pins_by_name(uv_export.stdout, "uv export", python_full_version)
     assert exported, "the dependency exporter emitted no pins for the real uv.lock"
     assert expected, "uv export emitted no pins for the real uv.lock"
 

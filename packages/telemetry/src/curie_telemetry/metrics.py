@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import math
 import re
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from copy import deepcopy
 from dataclasses import dataclass
 from typing import Any, Final
@@ -1268,18 +1268,19 @@ def configure_meter_provider(provider: MeterProvider) -> MeterProvider:
     if provider is _provider:
         return provider
     meter = provider.get_meter("curie-telemetry")
+    factories: dict[str, Callable[[str, str, str], object]] = {
+        "counter": meter.create_counter,
+        "up_down_counter": meter.create_up_down_counter,
+        "histogram": meter.create_histogram,
+        "gauge": meter.create_gauge,
+    }
     instruments: dict[str, Any] = {}
     for name, definition in _METRICS.items():
-        factory = {
-            "counter": meter.create_counter,
-            "up_down_counter": meter.create_up_down_counter,
-            "histogram": meter.create_histogram,
-            "gauge": meter.create_gauge,
-        }[definition["type"]]
+        factory = factories[definition["type"]]
         instruments[name] = factory(
             name,
-            unit=definition["unit"],
-            description=definition["description"],
+            definition["unit"],
+            definition["description"],
         )
     _provider = provider
     _instruments = instruments

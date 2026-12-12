@@ -13,7 +13,8 @@ from functools import lru_cache
 from typing import IO, Any
 
 from opentelemetry import trace
-from opentelemetry.sdk._logs import LoggerProvider, LoggingHandler
+from opentelemetry.instrumentation.logging.handler import LoggingHandler
+from opentelemetry.sdk.logs import LoggerProvider
 
 from .redact import RedactingLogFilter, held_secrets_version, redact_text
 
@@ -298,7 +299,7 @@ def configure_service_logging(
         for handler in logger.handlers
     ):
         otel_handler = _OtelRedactingLogHandler(
-            level=logging.NOTSET, logger_provider=logger_provider
+            level=logging.NOTSET, logger_provider=logger_provider, log_code_attributes=True
         )
         otel_handler._curie_otel_handler = True  # type: ignore[attr-defined]
         otel_handler._curie_logger_provider = wanted_provider  # type: ignore[attr-defined]
@@ -377,7 +378,7 @@ def install_library_log_backstop(
         for handler in root.handlers
     ):
         otel_handler = _OtelRedactingLogHandler(
-            level=logging.WARNING, logger_provider=logger_provider
+            level=logging.WARNING, logger_provider=logger_provider, log_code_attributes=True
         )
         otel_handler._curie_library_backstop = True  # type: ignore[attr-defined]
         otel_handler._curie_otel_handler = True  # type: ignore[attr-defined]
