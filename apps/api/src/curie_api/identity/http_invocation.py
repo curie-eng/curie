@@ -634,12 +634,17 @@ def enforce_expected_identity(
     """Refuse when a signed expectation is not the identity the lookup resolved.
 
     The comparison is exact on the canonical issuer and subject already on
-    ``facts``. It does not look the subject up again, and the refusal names
-    no identity values.
+    ``facts``. A lookup that did not resolve, or that resolved a value the
+    canonical identity cannot hold, is a mismatch. It does not look the
+    subject up again, and the refusal names no identity values.
     """
     if expected is None:
         return
-    if resolved_identity(facts) != expected:
+    try:
+        resolved = resolved_identity(facts)
+    except ValueError:
+        resolved = None
+    if resolved != expected:
         raise HTTPException(403, "identity_mismatch")
 
 
@@ -1043,11 +1048,15 @@ def lookup_request(
 
 def source_facts(
     response_bytes: bytes, lookup: LookupRequestV1, credential: ResolvedProviderCredential,
+    *, expected: codec.ContextCanonicalV1 | None = None,
 ) -> ValidatedFacts:
     """@spec HTTP-INVOCATION-EXECUTION-4/5."""
     facts = validate_lookup(response_bytes, lookup, credential.limits, now=datetime.now(UTC))
     if isinstance(facts, FactsRefusal):
         _unavailable()
+    # Before the service and human denials, so an expected identity that the
+    # lookup did not resolve still refuses as identity_mismatch.
+    enforce_expected_identity(facts, expected)
     if facts.sender_kind in {"service", "agent"}:
         _deny()
     if facts.outcome != "unresolved" and (
@@ -1395,6 +1404,13 @@ async def current_source_authority(
                     ):
                         continue
                     _unavailable()
+                if source.expected_identity is not None:
+                    # Refuse before the writer and its Valkey fence. A mismatch
+                    # must not change admission state.
+                    source_facts(
+                        observation.response_bytes, lookup, credential,
+                        expected=source.expected_identity,
+                    )
                 async with identity_fence.mutation(factory, valkey) as writer:
                     async with writer.begin():
                         current, _ = await capture_source(
@@ -1402,8 +1418,10 @@ async def current_source_authority(
                         )
                         if current != captured:
                             raise _StaleCapture
-                        facts = source_facts(observation.response_bytes, lookup, credential)
-                        enforce_expected_identity(facts, source.expected_identity)
+                        facts = source_facts(
+                            observation.response_bytes, lookup, credential,
+                            expected=source.expected_identity,
+                        )
                         identity = facts.identity
                         if source.represented is not None and (
                             identity is None or identity.issuer != source.represented.issuer

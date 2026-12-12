@@ -158,6 +158,16 @@ def synthetic_provider(tmp_path: Path) -> Iterator[SimpleNamespace]:
                 if provider.account_status != "active":
                     response["outcome"] = "inactive"
                     response["membership"] = None
+                sender_kind = getattr(provider, "sender_kind", None)
+                if sender_kind is not None:
+                    response["sender_kind"] = sender_kind
+                    if response.get("identity") is not None:
+                        response["identity"]["kind"] = sender_kind
+                if getattr(provider, "outcome_override", None) == "unresolved":
+                    response["outcome"] = "unresolved"
+                    response["identity"] = None
+                    response["membership"] = None
+                    response["sender_kind"] = sender_kind or "service"
                 provider.requests.append(request)
                 provider.responses.append(copy.deepcopy(response))
                 writer.write(harness.wire(json.dumps(response).encode()))

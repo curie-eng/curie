@@ -23,6 +23,7 @@ from curie_api.identity.http_credential_registry import build_provider_credentia
 from curie_api.identity.http_invocation import build_http_invocation_runtime
 from curie_api.identity.http_transport import HttpIdentityClient, ProviderBearer
 from curie_api.identity.source_authenticator import SourceAttestationV1, SourceRegistrationV1
+from curie_api.identity_fence import FENCE_KEY
 from curie_api.main import create_app
 from curie_api.models import AgentChannel, ConsoleSession, IdentityAuditEvent, Principal
 from curie_internal.identity_authority import (
@@ -38,6 +39,7 @@ from curie_worker.identity_authority import HttpTurnAuthorityClient
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from principal_adoption_support import ISSUER, cookie
+from pydantic import ValidationError
 from role_policy_support import change, run
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
@@ -57,7 +59,22 @@ async def verify_example_proof(proof: str) -> SourceAttestationV1 | None:
         signature, hmac.digest(TEST_KEY, claims.encode(), "sha256").hex(),
     ):
         return None
-    return SourceAttestationV1.model_validate_json(claims)
+    try:
+        return SourceAttestationV1.model_validate_json(claims)
+    except ValidationError:
+        # A model that does not know expected_identity still accepts the same
+        # signed delivery. The field stays in the signature and is kept when
+        # the model declares it.
+        data = json.loads(claims)
+        if not isinstance(data, dict):
+            return None
+        allowed = set(SourceAttestationV1.model_fields)
+        try:
+            return SourceAttestationV1.model_validate(
+                {key: value for key, value in data.items() if key in allowed},
+            )
+        except ValidationError:
+            return None
 
 
 def signed(body: bytes, registration: SourceRegistrationV1, generation: int, **changes: Any) -> str:
@@ -658,6 +675,10 @@ def test_signed_expected_identity_match_enqueues(
         assert valkey.xlen(runs_stream) == 1
 
 
+def _fence(valkey: redis.Redis) -> bytes | str | None:
+    return valkey.get(FENCE_KEY)
+
+
 def test_signed_expected_subject_mismatch_refuses_before_enqueue(
     external_source: SimpleNamespace,
     valkey: redis.Redis,
@@ -673,8 +694,13 @@ def test_signed_expected_subject_mismatch_refuses_before_enqueue(
             case.body, case.registration, generation,
             **_expectation(ISSUER, OTHER_SUBJECT),
         )
+        fence = _fence(valkey)
         refused = membership._post(client, token, case.body, proof)
+        assert refused.status_code == 403, refused.text
         _assert_mismatch(refused, caplog)
+        again = membership._post(client, token, case.body, proof)
+        _assert_mismatch(again, caplog)
+        assert _fence(valkey) == fence
         _unchanged(valkey, runs_stream, case.binding, audits)
 
 
@@ -717,6 +743,55 @@ def test_signed_expected_identity_refuses_when_lookup_resolves_none(
         )
         refused = membership._post(client, token, case.body, proof)
         _assert_mismatch(refused, caplog)
+        _unchanged(valkey, runs_stream, case.binding, audits)
+
+
+def test_expected_identity_refuses_unresolved_service_sender(
+    external_source: SimpleNamespace,
+    valkey: redis.Redis,
+    runs_stream: str,
+    synthetic_provider: SimpleNamespace,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    case = external_source
+    audits = _audit_rows()
+    caplog.set_level(logging.INFO)
+    synthetic_provider.outcome_override = "unresolved"
+    synthetic_provider.sender_kind = "service"
+    with TestClient(case.app_for()) as client:
+        token, generation = mint(client, case)
+        proof = signed(
+            case.body, case.registration, generation,
+            **_expectation(ISSUER, membership.SUBJECT),
+        )
+        fence = _fence(valkey)
+        refused = membership._post(client, token, case.body, proof)
+        _assert_mismatch(refused, caplog)
+        assert _fence(valkey) == fence
+        _unchanged(valkey, runs_stream, case.binding, audits)
+
+
+def test_expected_identity_refuses_resolved_subject_longer_than_canonical(
+    external_source: SimpleNamespace,
+    valkey: redis.Redis,
+    runs_stream: str,
+    synthetic_provider: SimpleNamespace,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    case = external_source
+    audits = _audit_rows()
+    caplog.set_level(logging.INFO)
+    synthetic_provider.subject = "s" * 257
+    with TestClient(case.app_for()) as client:
+        token, generation = mint(client, case)
+        proof = signed(
+            case.body, case.registration, generation,
+            **_expectation(ISSUER, membership.SUBJECT),
+        )
+        fence = _fence(valkey)
+        refused = membership._post(client, token, case.body, proof)
+        _assert_mismatch(refused, caplog)
+        assert _fence(valkey) == fence
         _unchanged(valkey, runs_stream, case.binding, audits)
 
 
