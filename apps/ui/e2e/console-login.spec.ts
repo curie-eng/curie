@@ -201,44 +201,68 @@ test("T15: an api_key URL parameter never authenticates and never reaches an API
   }
 });
 
-// The Work items toolbar's own Refresh.
-const workItemsRefresh = (page: Page) => page.getByRole("button", { name: "Refresh", exact: true });
+function approval() {
+  // ApprovalOut, apps/api/src/curie_api/schemas.py (same row approvals-wired.spec.ts uses).
+  return {
+    id: "ap-1",
+    agent_id: "ag-1",
+    conversation_id: "C-thread-1",
+    author: "U-alice",
+    summary: "Refund $4,200 to ACME Corp",
+    reply_channel: "C0DEALS",
+    reply_placeholder: "ts-1",
+    reply_endpoint: null,
+    dedupe_key: "dk-1",
+    route: "managers",
+    card_channel: "C0MANAGERS",
+    gate_kind: "permission",
+    granted_tool: "issue_refund",
+    status: "pending",
+    expires_at: "2026-07-24T00:00:00+00:00",
+    resolved_by: null,
+    resolution_note: null,
+    created_at: "2026-07-23T00:00:00+00:00",
+    resolved_at: null,
+  };
+}
 
-const NO_WORK_ITEMS = { items: [], limit: 50, truncated: false };
+// The Approvals toolbar's own Refresh (other panels have one too).
+const approvalsRefresh = (page: Page) =>
+  page.getByTestId("approvals-status-filter").locator("..").getByRole("button", { name: "Refresh" });
 
-async function openWorkItems(page: Page) {
-  await page.getByRole("navigation").getByText("Coworker", { exact: true }).click();
-  await page.getByRole("button", { name: "Work items", exact: true }).click();
+async function openApprovals(page: Page) {
+  await page.getByRole("navigation").getByText("Approvals", { exact: true }).click();
+  await page.locator(".app-main").getByRole("button", { name: "Approvals", exact: true }).click();
 }
 
 test("T16: a session that expires mid-use returns to login, then a new code resumes work", async ({ page }) => {
   const h = await stubConsole(page, { signedIn: true });
   await page.route(/\/api\/agents(\?.*)?$/, (route) => json(route, 200, [AGENT]));
-  let workItemsStatus = 200;
-  const workItemStatuses: number[] = [];
+  let approvalsStatus = 200;
+  const approvalStatuses: number[] = [];
   await page.route(
-    (url) => url.pathname === "/api/work-items",
+    (url) => url.pathname === "/api/approvals",
     (route) => {
-      workItemStatuses.push(workItemsStatus);
-      return workItemsStatus === 200 ? json(route, 200, NO_WORK_ITEMS) : json(route, 401, NO_CREDENTIAL);
+      approvalStatuses.push(approvalsStatus);
+      return approvalsStatus === 200 ? json(route, 200, [approval()]) : json(route, 401, NO_CREDENTIAL);
     },
   );
   await recordApi(page, h);
 
   await page.goto("/?api=1");
-  await openWorkItems(page);
-  await expect(page.getByText(/no coworker work items/i)).toBeVisible();
-  const okBefore = workItemStatuses.length;
-  expect(workItemStatuses).not.toContain(401);
+  await openApprovals(page);
+  await expect(page.getByTestId("approval-summary")).toContainText("Refund $4,200 to ACME Corp");
+  const okBefore = approvalStatuses.length;
+  expect(approvalStatuses).not.toContain(401);
 
   // The server revokes the session: the next real request the user sends 401s.
-  workItemsStatus = 401;
+  approvalsStatus = 401;
   h.signedIn = false;
   const probesBefore = h.sessionGets().length;
-  await workItemsRefresh(page).click();
+  await approvalsRefresh(page).click();
 
   // The refusal was actually exercised, and the gate re-probed the session.
-  await expect.poll(() => workItemStatuses.filter((s) => s === 401).length).toBe(1);
+  await expect.poll(() => approvalStatuses.filter((s) => s === 401).length).toBe(1);
   await expect.poll(() => h.sessionGets().length).toBeGreaterThan(probesBefore);
   await expect(page.getByTestId("console-login")).toBeVisible();
   await expect(page.getByTestId("console-login-notice")).toContainText("expired or was revoked");
@@ -246,15 +270,15 @@ test("T16: a session that expires mid-use returns to login, then a new code resu
 
   // Recovery: a fresh code signs in (the exchange flips the session back on),
   // and the same protected read succeeds again.
-  workItemsStatus = 200;
+  approvalsStatus = 200;
   await signInWith(page, "second-code-example");
   await expect(page.getByRole("navigation")).toBeVisible();
   expect(h.exchanges()).toHaveLength(1);
-  await openWorkItems(page);
-  await expect(page.getByText(/no coworker work items/i)).toBeVisible();
-  await workItemsRefresh(page).click();
-  await expect.poll(() => workItemStatuses.length).toBeGreaterThan(okBefore + 2);
-  const afterRefusal = workItemStatuses.slice(workItemStatuses.indexOf(401) + 1);
+  await openApprovals(page);
+  await expect(page.getByTestId("approval-summary")).toContainText("Refund $4,200 to ACME Corp");
+  await approvalsRefresh(page).click();
+  await expect.poll(() => approvalStatuses.length).toBeGreaterThan(okBefore + 2);
+  const afterRefusal = approvalStatuses.slice(approvalStatuses.indexOf(401) + 1);
   expect(afterRefusal.length).toBeGreaterThan(0);
   expect(afterRefusal.every((s) => s === 200)).toBe(true);
   await expect(page.getByTestId("console-login")).toHaveCount(0);

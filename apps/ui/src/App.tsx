@@ -9,6 +9,9 @@ import { Notice, Toast } from "./primitives";
 
 import { WiredOverview } from "./views/wired/WiredOverview";
 
+const Observability = lazy(() =>
+  import("./views/Observability").then((m) => ({ default: m.Observability })),
+);
 const WiredAgents = lazy(() =>
   import("./views/wired/WiredAgents").then((m) => ({ default: m.WiredAgents })),
 );
@@ -54,6 +57,8 @@ function Main() {
       return <WiredMemoryPage />;
     case "evals":
       return <WiredEvals />;
+    case "observability":
+      return <Observability />;
     case "versions":
       return <WiredVersions />;
     case "connections":

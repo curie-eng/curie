@@ -67,10 +67,11 @@ proof specs pass before retaining the change.
 
 Build from the repository root with `docker build -f apps/ui/Dockerfile .`.
 The build stage retains the repository-relative paths of the generated ACI types
-and the shared vector `tests/vectors/personal-enrollment-token.json`. TypeScript
-checks the unit tests against that vector during `pnpm build`, so the container
-context must include the same vector as a checkout build. Admit only that vector
-from the root tests directory; other test fixtures stay outside the UI build context.
+and the shared vectors `tests/vectors/user-action-wording.json` and
+`tests/vectors/personal-enrollment-token.json`. TypeScript checks the unit tests
+against those vectors during `pnpm build`, so the container context must include
+the same vectors as a checkout build. Admit only those vectors from the root tests
+directory; other test fixtures stay outside the UI build context.
 
 ## Structure
 
@@ -79,12 +80,13 @@ from the root tests directory; other test fixtures stay outside the UI build con
   navigation + modal + deploy-feedback state) and its types, plus `wired.tsx`,
   the real-data layer that fetches `GET /agents` and `GET /config`.
 - `src/primitives/` — hand-rolled design-system primitives (Button, Card, Chip,
-  Dot, Tabs, Modal, Toast, EmptyState, SectionTitle, CopyButton). No component library.
+  Dot, Tabs, Modal, Toast, Table, EmptyState, SectionTitle, Sparkline,
+  AreaChart, CopyButton). No component library.
 - `src/components/` — app chrome (Sidebar, Topbar, Confetti) and the create-agent
   modal (`modals/`).
 - `src/views/` — the wired views: `wired/*` (Overview, Agents, AgentDetail,
-  Versions, Evals, and the `ComingSoon`/stub views in `WiredStubs.tsx`), and
-  `wired/WiredMemoryPage.tsx` (the left navigation Memory page).
+  Versions, Evals, and the `ComingSoon`/stub views in `WiredStubs.tsx`), `Observability.tsx`
+  (the sidebar's Approvals page) and its `obs/*` panels (RealCost, RealApprovals), and `wired/WiredMemoryPage.tsx` (the left navigation Memory page).
 - `e2e/` — Playwright specs. `design-review/` — committed side-by-side fidelity
   screenshots (impl vs the design canon).
 
@@ -105,15 +107,43 @@ honest `ComingSoon` stub (the Workspace section of Settings).
   patch). The declarative settings pack is schema-only today, so its declared
   knobs are shown read-only and round-tripped unchanged. Edits apply at the
   agent's next bind, not mid-turn.
+- Cost tab (Approvals > Cost): agent-scoped (an agent selector, since
+  the cost endpoints are per agent). Total spend + daily chart from
+  `GET /agents/{id}/cost` (honest empty state when the series is all zero, e.g. a
+  fresh agent); budget display + edit against `GET/PUT /agents/{id}/budget`
+  (client-side positive-number validation, server 422 surfaced inline); and the
+  kill switch over `GET/POST /agents/{id}/kill` + `POST /agents/{id}/resume` --
+  an emergency stop with confirm-before-kill and an unmistakable red killed-state
+  banner. The wired Cost view is per-agent panels rather than the fixture fleet
+  table (the API is per agent).
 - Memory page (left navigation, after Factory): agent-scoped (an agent selector,
   since the endpoints are per agent). Learned rules sub-tab: the proposed and
   in force rules of one repository from `GET /agents/{id}/memory/rules`, with
   Accept, Dismiss and Remove against `POST .../rules/{rule_id}/{accept,reject,remove}`
   (each sends the rule's `version` as `expected_version`, then reloads), refusals
   shown on the rule's card, and the order of authority. Facts sub-tab: the
-  `WiredAgentMemory` panel (`GET /agents/{id}/memory`, `PUT` and `DELETE /agents/{id}/memory/{index}`);
-  edits/deletes take effect at the
+  `WiredAgentMemory` panel (`GET /agents/{id}/memory`, `PUT` and `DELETE /agents/{id}/memory/{index}`) that the
+  Observability Memory tab used to carry; edits/deletes take effect at the
   agent's next session boot.
+- Approvals tab (Approvals > Approvals): the operator visibility + resolve
+  surface for durable approvals (#867). Lists approvals (pending by default,
+  with a status filter) from `GET /approvals`; a row opens a detail with the
+  audit trail (`GET /approvals/{id}/audit`) and, for a pending record, drives
+  the resolve-once route (`POST /approvals/{id}/resolve`) with Approve/Reject
+  and an optional note. Resolver identity is the immutable subject of a live,
+  HttpOnly same-origin Console session: the UI has no free-text identity or
+  actor-channel field. A CLI-minted, single-use login code is exchanged for that
+  session; missing, revoked, or expired sessions return to the console login screen.
+  Console principals carry no Slack channel evidence. They can resolve an
+  explicit-user route containing their subject or a Slack user-group route when
+  the server verifies that subject's membership; they cannot satisfy the default
+  channel-membership set. Requester equality neither grants nor vetoes membership,
+  so an authenticated requester admitted by the selected set may self-confirm.
+  The resolve route's designed failure statuses are surfaced
+  distinctly (401 session invalid, 403 not authorized, 409 already resolved,
+  410 expired). Audit rows label `principal_kind` and `authenticated`; historical
+  assertion-era rows remain visibly unauthenticated. Read + resolve only -- it
+  never creates approvals (that is the worker's job).
 
 **Not wired yet (honest stubs, no demo data):** the Workspace section of
 Settings renders a `ComingSoon` placeholder (`src/views/wired/WiredStubs.tsx`). It
@@ -130,7 +160,8 @@ every cache, storage and log.
 **API access.** The console never holds the platform key (ADR-0083).
 - A login screen exchanges a code from `curie local console login` or
   `curie cluster console login` for an HttpOnly `__Host-curie_console_session`
-  cookie, and every call sends only that cookie.
+  cookie, and every call sends only that cookie. Approval resolution sends a body
+  of `decision` plus optional `note`.
 - A 401 re-checks the session and returns to the login screen only if the session
   is gone.
 - Limitation: the cookie is `__Host-` prefixed and `Secure`, so the browser stores
@@ -145,11 +176,15 @@ every cache, storage and log.
   has no CORS middleware, so the browser must reach it same-origin.
 
 **Client layer.** `src/api/`: `client.ts` (typed calls + `BundleValidationError`,
-the metrics call `getMetricsSummary`, `getAgents`, and the behavior-packs calls
+the metrics call `getMetricsSummary`,
+and the cost calls `getCost`/`getBudget`/`putBudget`/`getKillState`/`killAgent`/
+`resumeAgent`/`getAgents`, and the behavior-packs calls
 `getBehaviorPacks`/`putBehaviorPacks`), `bundle.ts` (jszip packaging + the testable
-`bundleFileTree`), `hooks.ts` (`useTraces`/`useMetricsSummary`/`useAgents`),
-`config.ts` (same-origin API prefix). Deploy failures flow through the store
-reducer actions `deployFailedValidation` / `deployFailed`.
+`bundleFileTree`), `hooks.ts` (`useTraces`/`useMetricsSummary`/
+`useAgents`/`useCost`), `config.ts` (same-origin API prefix). Deploy
+failures flow through the store reducer actions `deployFailedValidation` /
+`deployFailed`. The Approvals page lives in `src/views/obs/Real*.tsx`
+(`RealCost`, `RealApprovals`), dispatched by tab in `Observability.tsx`.
 
 **Integration E2E (needs the live stack).** With the compose dev stack up and
 apps/api on 8000:
@@ -176,11 +211,20 @@ version + stored bundle via the API, checks the malformed-skill.md validator
 error inline. The default
 `pnpm exec playwright test` excludes it, so stackless CI stays green.
 
+The wired Approvals page is covered in the **stackless** suite (`e2e/approvals-wired.spec.ts`,
+and `e2e/cost-kill-wired.spec.ts` for the Cost tab and kill switch):
+stubbed `GET /approvals`/`/audit` and Console session exchange plus a
+`POST /resolve` interceptor asserting the immutable subject, cookie-authenticated
+decision/note payload, authenticated-versus-historical audit proof, and the 409
+conflict state. Against a real API on the dev box, runner-logs returns 502 rather than
+503 because a kubeconfig is present (the 401-rejecting cluster), which the UI
+renders as the "Cluster error" state.
+
 Config reference: `.env.example`.
 
 ## Wiring the rest
 
-- The remaining `ComingSoon` stub (Workspace settings) binds to their
+- The remaining `ComingSoon` stub (Workspace settings) binds to its
   API endpoint once it exists; until then they must stay honest stubs, never
   demo data.
 
@@ -192,3 +236,10 @@ Config reference: `.env.example`.
   `PUT`/`DELETE /agents/{id}/memory/{index}` (#869), reusing the `WiredAgentMemory` panel from the agent detail page behind
   an agent selector. The ACI (Agent Container Interface) `memory_ref` seam
   stays in the contract.
+
+Approval metadata references follow the same sentence boundary rules across API,
+worker, runner and the UI fallback for older API responses. A tool identifier
+followed by a sentence-ending period (including whitespace or closing punctuation)
+uses its plain action label. Filenames, extensions, paths, URLs and identifiers
+embedded within another word remain literal data, including Unicode text. The
+stored summary, exact grant target, arguments and nested content remain unchanged.

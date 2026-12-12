@@ -19,6 +19,7 @@ import {
   getConfig,
   getAgents,
   listStateNamespaces,
+  resolveApproval,
   getConsoleSession,
   exchangeConsoleLoginCode,
   onUnauthorized,
@@ -417,14 +418,26 @@ describe("console cookie auth (#1047)", () => {
     model: null,
     created_at: "2026-07-23T00:00:00+00:00",
   };
-  const DEPLOYMENT = {
-    id: "d1",
+  const APPROVAL = {
+    id: "ap-1",
     agent_id: "a1",
-    version_id: "v1",
-    environment: "prod",
-    commit_sha: null,
-    status: "active",
-    deployed_at: "2026-07-23T00:00:00+00:00",
+    conversation_id: "C-thread-1",
+    author: "U-alice",
+    summary: "Refund $4,200 to ACME Corp",
+    reply_channel: "C0DEALS",
+    reply_placeholder: "ts-1",
+    reply_endpoint: null,
+    dedupe_key: "dk-1",
+    route: "managers",
+    card_channel: "C0MANAGERS",
+    gate_kind: "permission",
+    granted_tool: "issue_refund",
+    status: "approved",
+    expires_at: "2026-07-24T00:00:00+00:00",
+    resolved_by: "U0AUTHENTICATED",
+    resolution_note: null,
+    created_at: "2026-07-23T00:00:00+00:00",
+    resolved_at: "2026-07-23T01:00:00+00:00",
   };
   const BUNDLE = { agent_id: "a1", version_id: "v1", sha256: "abc", size: 10, stored_at: "now" };
 
@@ -433,7 +446,7 @@ describe("console cookie auth (#1047)", () => {
       if (input === "/api/agents") return Promise.resolve(jsonResponse(200, [AGENT]));
       if (input.endsWith("/bundle")) return Promise.resolve(jsonResponse(201, BUNDLE));
       if (input.endsWith("/state")) return Promise.resolve(jsonResponse(200, []));
-      if (input === "/api/deployments") return Promise.resolve(jsonResponse(201, DEPLOYMENT));
+      if (input.endsWith("/resolve")) return Promise.resolve(jsonResponse(200, APPROVAL));
       if (input === "/api/config") return Promise.resolve(jsonResponse(200, { org_name: "Globex Corporation" }));
       return Promise.resolve(jsonResponse(404, { detail: "Not Found" }));
     });
@@ -444,7 +457,7 @@ describe("console cookie auth (#1047)", () => {
     await createAgent({ name: "deal-desk", channel: { kind: "slack", address: "C0EXAMPLE1" } });
     await uploadBundle("a1", "v1", archive);
     await listStateNamespaces("a1");
-    await createDeployment({ agent_id: "a1", version_id: "v1", environment: "prod" });
+    await resolveApproval("ap-1", { decision: "approved" });
     await getConfig();
 
     expect(fetchMock).toHaveBeenCalledTimes(6);
@@ -498,7 +511,7 @@ describe("console cookie auth (#1047)", () => {
     expect(err.message).toBe("missing or invalid API key");
     expect(spy).toHaveBeenCalledTimes(1);
 
-    // Calls with their own error handling (multipart upload, deployment write) notify too.
+    // Calls with their own error handling (multipart upload, resolve) notify too.
     const archive = await buildBundleZip({ agentName: "x", versionLabel: "v0", skillMd: "ok" });
     vi.stubGlobal("fetch", vi.fn().mockImplementation(() =>
       Promise.resolve(jsonResponse(401, { detail: "missing or invalid API key" })),
@@ -508,7 +521,7 @@ describe("console cookie auth (#1047)", () => {
     vi.stubGlobal("fetch", vi.fn().mockResolvedValue(
       jsonResponse(401, { detail: "missing, invalid, or expired console session" }),
     ));
-    await expect(createDeployment({ agent_id: "a1", version_id: "v1", environment: "prod" })).rejects.toMatchObject({ status: 401 });
+    await expect(resolveApproval("ap-1", { decision: "rejected" })).rejects.toMatchObject({ status: 401 });
     expect(spy).toHaveBeenCalledTimes(3);
 
     unsubscribe();

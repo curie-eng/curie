@@ -14,8 +14,8 @@ structure and wiring detail in `apps/ui/README.md`.
   mode and no `isWired()` branch** (#542). Every view fetches from `apps/api`;
   a fresh workspace degrades honestly (empty lists, zero metrics).
 - **Not everything is wired yet, but unwired surfaces are honest stubs, never
-  demo data.** Create-agent + Deploy, Agents/Fleet, Memory, Versions, and Evals
-  call the real API (Evals reads `GET /evals/matrix` in
+  demo data.** Create-agent + Deploy, Agents/Fleet, Memory, Versions, Approvals
+  (with Cost and the kill switch), and Evals call the real API (Evals reads `GET /evals/matrix` in
   `src/views/wired/WiredEvals.tsx`). The Workspace settings section renders a
   `ComingSoon` placeholder (`src/views/wired/WiredStubs.tsx`). Before
   wiring one of these, check `apps/ui/README.md`'s "Not wired yet" list; when

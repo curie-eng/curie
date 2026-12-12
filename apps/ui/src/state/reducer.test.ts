@@ -69,6 +69,12 @@ describe("reducer state machine", () => {
     expect(s.env).toBe("dev");
   });
 
+  it("setObsTab switches between the Approvals and Cost tabs", () => {
+    expect(fresh().obsTab).toBe("approvals");
+    const s = reducer(fresh(), { type: "setObsTab", tab: "cost" });
+    expect(s.obsTab).toBe("cost");
+  });
+
   it("go work-items opens Factory on its Work items tab", () => {
     const s = reducer(fresh(), { type: "go", nav: "work-items" });
     expect(s.nav).toBe("factory");

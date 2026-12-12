@@ -3,6 +3,7 @@ import {
   listTraces,
   getMetricsSummary,
   getAgents,
+  getCost,
   getEvalMatrix,
   listVersions,
   listDeployments,
@@ -13,6 +14,7 @@ import {
   type MetricsSummary,
   type MetricFilter,
   type AgentOut,
+  type CostReport,
   type EvalMatrix,
   type VersionOut,
   type DeploymentOut,
@@ -83,7 +85,7 @@ export function useMetricsSummary(enabled: boolean, filter: MetricFilter): Async
   return asyncFrom(enabled, query);
 }
 
-// Fetch the agent list (for the Versions view's agent selector).
+// Fetch the agent list (for the Cost view's agent selector).
 export function useAgents(enabled: boolean): Async<AgentOut[]> {
   const query = useQuery({
     queryKey: ["agents"],
@@ -115,6 +117,16 @@ export function useEvalMatrix(suite: string, versions = 5): Async<EvalMatrix> {
     queryFn: () => getEvalMatrix(suite, versions),
   });
   return asyncFrom(gate, query);
+}
+
+// Fetch the per-agent cost report (total + daily points).
+export function useCost(agentId: string | null): Async<CostReport> {
+  const query = useQuery({
+    queryKey: ["cost", agentId],
+    enabled: !!agentId,
+    queryFn: () => getCost(agentId!),
+  });
+  return asyncFrom(!!agentId, query);
 }
 
 // ---- FX2: agent detail — versions + active version + bundle files ----

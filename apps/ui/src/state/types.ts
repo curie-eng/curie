@@ -7,12 +7,14 @@ export type Nav =
   | "factory"
   | "memory"
   | "evals"
+  | "observability"
   | "versions"
   | "connections"
   | "settings";
 
 export type Env = "prod" | "dev";
 
+export type ObsTab = "approvals" | "cost";
 export type FactoryTab = "overview" | "on-its-own" | "autonomy" | "work-items" | "agent";
 export type ModalKind = "new-agent";
 
@@ -29,6 +31,7 @@ export interface AppState {
   // Which Settings section shows; its path is /settings or /settings/claude-plan.
   settingsSection: SettingsSection;
   env: Env;
+  obsTab: ObsTab;
   factoryTab: FactoryTab;
   modal: ModalKind | null;
   toast: string | null;
@@ -52,6 +55,7 @@ export type Action =
   | { type: "closeModal" }
   | { type: "toast"; message: string | null }
   | { type: "setEnv"; env: Env }
+  | { type: "setObsTab"; tab: ObsTab }
   | { type: "setFactoryTab"; tab: FactoryTab }
   | { type: "openAgentDetail"; id: string }
   | { type: "closeAgentDetail" }

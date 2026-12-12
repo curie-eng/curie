@@ -9,6 +9,8 @@ export { cliCommand, type ActionId, type CliContext } from "./cliCommand";
 export { SectionTitle } from "./SectionTitle";
 export { EmptyState } from "./EmptyState";
 export { Notice } from "./Notice";
+export { Sparkline, AreaChart } from "./Charts";
 export { Tabs } from "./Tabs";
 export { Modal } from "./Modal";
 export { Toast } from "./Toast";
+export { Table, type TableRow } from "./Table";

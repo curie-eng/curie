@@ -1,7 +1,7 @@
 import { test, expect } from "@playwright/test";
 import { stubConsoleSession } from "./support/consoleSession";
 
-// The console sidebar after the Observability page was removed: render it at a
+// The console sidebar after the Traces, Logs, Metrics and Usage views were removed: render it at a
 // phone width and a desktop width and check what a person sees. Items must be
 // exactly the kept pages, in order, each inside the viewport, with no sideways
 // scroll. At 1280px the sidebar is a column beside the page; at 390px it stacks
@@ -14,7 +14,7 @@ test.beforeEach(async ({ page }) => {
   );
 });
 
-const ITEMS = ["Overview", "Agents", "Coworker", "Memory", "Evals", "Versions", "Connections", "Settings"];
+const ITEMS = ["Overview", "Agents", "Coworker", "Memory", "Evals", "Approvals", "Versions", "Connections", "Settings"];
 
 for (const [width, height] of [
   [1280, 900],

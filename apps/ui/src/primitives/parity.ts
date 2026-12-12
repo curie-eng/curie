@@ -48,7 +48,10 @@ export const WIRED_ACTIONS = [
   { id: "status-cluster", label: "Overview / versions status (prod)", mapping: { command: "cluster.status" } },
   { id: "status-local", label: "Overview / versions status (dev)", mapping: { command: "local.status" } },
 
-  // Lifecycle controls — a real verb since #149 landed delete.
+  // Lifecycle controls — real verbs since #149 landed kill/resume/budget/delete.
+  { id: "kill", label: "Kill a run", mapping: { command: "cluster.kill" } },
+  { id: "resume", label: "Resume a run", mapping: { command: "cluster.resume" } },
+  { id: "budget", label: "Set budget", mapping: { command: "cluster.budget" } },
   { id: "delete", label: "Delete an agent", mapping: { command: "cluster.delete" } },
 
   // WiredThreadReset (#871) — force a thread's sandbox to be released. Env-scoped

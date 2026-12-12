@@ -21,6 +21,7 @@ const SHARED_NAV = new Set<string>([
   "factory",
   "memory",
   "evals",
+  "observability",
   "versions",
   "connections",
 ]);
@@ -51,6 +52,7 @@ export function initialState(): AppState {
     nav,
     settingsSection: route.settingsSection,
     env: "prod",
+    obsTab: "approvals",
     factoryTab: rawNav === "work-items" ? "work-items" : "overview",
     modal: null,
     toast: null,
@@ -97,6 +99,8 @@ export function reducer(s: AppState, a: Action): AppState {
       return { ...s, toast: a.message };
     case "setEnv":
       return { ...s, env: a.env };
+    case "setObsTab":
+      return { ...s, obsTab: a.tab };
     case "setFactoryTab":
       return { ...s, factoryTab: a.tab };
     case "openAgentDetail":
@@ -155,6 +159,7 @@ function hasCoreChanged(prev: AppState, next: AppState): boolean {
     next.nav !== prev.nav ||
     next.settingsSection !== prev.settingsSection ||
     next.env !== prev.env ||
+    next.obsTab !== prev.obsTab ||
     next.factoryTab !== prev.factoryTab ||
     next.confettiDone !== prev.confettiDone ||
     next.deploying !== prev.deploying ||

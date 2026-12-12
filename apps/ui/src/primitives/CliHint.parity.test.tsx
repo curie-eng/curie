@@ -257,9 +257,9 @@ describe("console/CLI parity registry (#280)", () => {
     }
   });
 
-  it("the former parity-gap delete action resolves to a real CLI verb", () => {
-    // #149 landed the delete verb, so it is a command, not a gap.
-    for (const id of ["delete"]) {
+  it("the four former parity-gap actions now resolve to real CLI verbs", () => {
+    // #149 landed kill/resume/budget/delete, so these are commands, not gaps.
+    for (const id of ["kill", "resume", "budget", "delete"]) {
       const action = WIRED_ACTIONS.find((a) => a.id === id);
       expect(action, `missing wired action: ${id}`).toBeDefined();
       expect("command" in action!.mapping).toBe(true);
@@ -333,7 +333,7 @@ describe("console/CLI parity registry (#280)", () => {
   });
 
   it("removes the issue scoped unrendered registry entries", () => {
-    const staleIds = ["message-cluster", "message-local", "eval", "kill", "resume", "budget"];
+    const staleIds = ["message-cluster", "message-local", "eval"];
     expect(WIRED_ACTIONS.filter((action) => staleIds.includes(action.id))).toEqual([]);
   });
 });

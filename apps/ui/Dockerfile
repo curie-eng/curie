@@ -2,9 +2,9 @@
 # Curie UI image: static Vite build served by non-root nginx.
 #
 # BUILD FROM THE REPO ROOT, not from apps/ui/, because the UI reads the shared
-# enrollment token vector (tests/vectors/personal-enrollment-token.json), which
-# lives outside apps/ui. The repo layout is replicated in the build stage so that
-# relative path resolves:
+# wording vector (tests/vectors/user-action-wording.json), which lives outside
+# apps/ui. The repo layout is replicated in the build stage so that relative path
+# resolves:
 #
 #   docker build -f apps/ui/Dockerfile -t curie-ui .
 #
@@ -24,9 +24,10 @@ RUN corepack enable && corepack prepare pnpm@9.15.9 --activate
 COPY apps/ui/package.json apps/ui/pnpm-lock.yaml ./apps/ui/
 WORKDIR /app/apps/ui
 RUN pnpm install --frozen-lockfile
-# The shared enrollment token vector, then the UI sources. All
+# The shared wording and enrollment token vectors, then the UI sources. All
 # land at their repo-relative paths so `../../tests/...` resolves from apps/ui.
 WORKDIR /app
+COPY tests/vectors/user-action-wording.json ./tests/vectors/user-action-wording.json
 COPY tests/vectors/personal-enrollment-token.json ./tests/vectors/personal-enrollment-token.json
 COPY apps/ui ./apps/ui
 WORKDIR /app/apps/ui
