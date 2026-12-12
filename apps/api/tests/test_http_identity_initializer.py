@@ -12,6 +12,7 @@ import copy
 import importlib
 import json
 import uuid
+from importlib import metadata
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -123,6 +124,49 @@ def test_complete_operator_document_builds_the_runtime(tmp_path: Path) -> None:
     runtime = module.load_http_identity_runtime(str(tmp_path))
     assert type(runtime) is HttpInvocationRuntime
     assert repr(runtime) == "HttpInvocationRuntime()"
+
+
+@pytest.mark.parametrize(
+    "problem", [None, "unknown", "duplicate_plugin", "duplicate_binding", "builtin"],
+)
+def test_operator_selects_a_unique_external_source_authenticator(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, problem: str | None,
+) -> None:
+    """@spec HTTP-INVOCATION-EXECUTION-33."""
+    async def verify(_proof: str) -> None:
+        return None
+
+    source = {
+        "schema_version": 1,
+        "receiver_id": RECEIVER,
+        "generation": 1,
+        "tenant_id": TENANT,
+        "channel_identity_id": IDENTITY,
+        "provider_installation_id": INSTALLATION,
+        "binding_id": BINDING,
+        "kind": "acme-events" if problem != "builtin" else "discord",
+        "namespace": {"id": NAMESPACE, "authority": "", "kind": "account", "key": "acme"},
+        "issuer": "https://identity.example.com",
+        "authenticator": "acme-source",
+    }
+    entry = SimpleNamespace(name="acme-source", load=lambda: verify)
+    available = [] if problem == "unknown" else [entry]
+    if problem == "duplicate_plugin":
+        available.append(entry)
+    def entry_points(*, group: str, name: str) -> list[SimpleNamespace]:
+        assert (group, name) == ("curie.channel_source_authenticator.v1", "acme-source")
+        return available
+
+    monkeypatch.setattr(metadata, "entry_points", entry_points)
+    sources = [source]
+    if problem == "duplicate_binding":
+        sources.append({**source, "receiver_id": str(uuid.uuid4())})
+    write(tmp_path, document(receivers=[], source_authenticators=sources))
+    if problem is None:
+        assert type(api().load_http_identity_runtime(str(tmp_path))) is HttpInvocationRuntime
+    else:
+        expected = "invalid_document" if problem == "builtin" else "invalid_runtime"
+        assert refused(api(), tmp_path) == expected
 
 
 def mutate(path: str, value: Any) -> dict[str, Any]:

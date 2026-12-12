@@ -98,7 +98,7 @@ def synthetic_provider(tmp_path: Path) -> Iterator[SimpleNamespace]:
     harness = _transport_harness()
     stop, ready = threading.Event(), threading.Event()
     provider = SimpleNamespace(
-        member=True, requests=[], responses=[], errors=[], during_lookup=None,
+        member=True, subject=SUBJECT, requests=[], responses=[], errors=[], during_lookup=None,
     )
 
     async def serve() -> None:
@@ -128,7 +128,7 @@ def synthetic_provider(tmp_path: Path) -> Iterator[SimpleNamespace]:
                     sender_kind="human",
                     identity={
                         "issuer": request["scope"]["expected_issuer"],
-                        "subject": SUBJECT,
+                        "subject": provider.subject,
                         "kind": "human",
                         "account_status": "active",
                     },
