@@ -199,6 +199,15 @@
           "pattern": "^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$",
           "title": "Pool",
           "type": "string"
+        },
+        "probes": {
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/RepoRunnerProbe"
+          },
+          "maxItems": 8,
+          "title": "Probes",
+          "type": "array"
         }
       },
       "required": [
@@ -218,6 +227,35 @@
         ]
       },
       "title": "RepoRunnerPool",
+      "type": "object"
+    },
+    "RepoRunnerProbe": {
+      "additionalProperties": false,
+      "description": "One operator-declared command probe of a repository runner (#6236).\n\n``command`` is a bounded argv executed without a shell in the selected\ncredential-free runner; a blank argument beyond the executable stays valid,\nmatching the api's build-probe contract.",
+      "properties": {
+        "command": {
+          "items": {
+            "maxLength": 256,
+            "type": "string"
+          },
+          "maxItems": 16,
+          "minItems": 1,
+          "title": "Command",
+          "type": "array"
+        },
+        "name": {
+          "maxLength": 63,
+          "minLength": 1,
+          "pattern": "\\S",
+          "title": "Name",
+          "type": "string"
+        }
+      },
+      "required": [
+        "name",
+        "command"
+      ],
+      "title": "RepoRunnerProbe",
       "type": "object"
     },
     "ToolDaemonConfig": {

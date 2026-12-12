@@ -72,9 +72,11 @@ from .resources import (
 )
 from .tool_probe import (
     PROBE_PREFIX,
+    DeclaredProbe,
     ProbeResult,
     ProbeSelection,
-    parse_probe,
+    parse_probe_commands,
+    probe_outcome,
     probe_template,
     reported_digest,
 )
@@ -1074,8 +1076,14 @@ class KubernetesSandboxClient:
             _request_timeout=_claim_timeout(deadline),
         )
 
-    def read_tool_probe(self, sandbox: str, *, deadline: float) -> ProbeResult | None:
-        """Read only the fixed result and the cluster-reported container identity."""
+    def read_tool_probe(
+        self, sandbox: str, *, deadline: float, probes: tuple[DeclaredProbe, ...] = ()
+    ) -> ProbeResult | None:
+        """Read only the fixed result and the cluster-reported container identity.
+
+        The declared probes' bounded exit codes ride in the same container's
+        output; their stdout and stderr are never read or stored (#6236).
+        """
         pod = self._core_api.read_namespaced_pod(
             sandbox, self._namespace, _request_timeout=_claim_timeout(deadline)
         )
@@ -1103,8 +1111,15 @@ class KubernetesSandboxClient:
         )
         if not isinstance(container.image_id, str):
             raise ValueError("runner image identity unavailable")
-        present, platform = parse_probe(output)
-        return ProbeResult(present, reported_digest(container.image_id), platform, user_id)
+        present, platform, codes = parse_probe_commands(output, len(probes))
+        # The one container is the cluster-reported identity every outcome is
+        # verified against; probe outcomes align with the declared probes.
+        outcomes = tuple(
+            probe_outcome(probe.name, code) for probe, code in zip(probes, codes, strict=True)
+        )
+        return ProbeResult(
+            present, reported_digest(container.image_id), platform, user_id, outcomes
+        )
 
     def delete_tool_probe(self, name: str, *, deadline: float) -> bool:
         if not name.startswith(PROBE_PREFIX):

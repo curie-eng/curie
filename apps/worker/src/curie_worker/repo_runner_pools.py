@@ -11,9 +11,10 @@ import json
 import re
 from collections.abc import Mapping
 from ipaddress import ip_network
-from typing import Annotated, Any, Literal
+from typing import Annotated, Any, Literal, Self
 
 from pydantic import (
+    AfterValidator,
     BaseModel,
     ConfigDict,
     Field,
@@ -40,6 +41,41 @@ RepositoryPath = Annotated[
 PoolName = Annotated[
     StrictStr, Field(max_length=63, pattern=r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$")
 ]
+# The api's build-probe name semantics (``NonBlank``: contains a non-whitespace
+# character) within the observation bounds. NUL cannot be stored in a facts row.
+MAX_PROBES = 8
+MAX_PROBE_ARGUMENTS = 16
+MAX_PROBE_ARGUMENT_LENGTH = 256
+ProbeName = Annotated[StrictStr, Field(min_length=1, max_length=63, pattern=r"\S")]
+ProbeArgument = Annotated[StrictStr, Field(max_length=256)]
+
+
+def _probe_executable(command: tuple[str, ...]) -> tuple[str, ...]:
+    if not command[0].strip():
+        raise ValueError("a probe command must start with a non-blank executable")
+    if command[0].startswith("-"):
+        # The no-shell transport execs the argv directly, so a dash-initial
+        # executable could be parsed as an option and never become a pass.
+        raise ValueError("a probe executable must not begin with a dash")
+    return command
+
+
+def _probe_transport_safe(command: tuple[str, ...]) -> tuple[str, ...]:
+    for word in command:
+        if "\x00" in word:
+            raise ValueError("probe arguments must not contain NUL")
+        if "$" in word:
+            raise ValueError(
+                "probe arguments must not contain a dollar sign: the credential-free "
+                "probe transport executes argv literally and does not expand variables"
+            )
+    return command
+
+
+def _probe_name_without_nul(name: str) -> str:
+    if "\x00" in name:
+        raise ValueError("probe names must not contain NUL")
+    return name
 
 
 class _Model(BaseModel):
@@ -66,6 +102,23 @@ class EgressRule(_Model):
         return value
 
 
+class RepoRunnerProbe(_Model):
+    """One operator-declared command probe of a repository runner (#6236).
+
+    ``command`` is a bounded argv executed without a shell in the selected
+    credential-free runner; a blank argument beyond the executable stays valid,
+    matching the api's build-probe contract.
+    """
+
+    name: Annotated[ProbeName, AfterValidator(_probe_name_without_nul)]
+    command: Annotated[
+        tuple[ProbeArgument, ...],
+        Field(min_length=1, max_length=MAX_PROBE_ARGUMENTS),
+        AfterValidator(_probe_executable),
+        AfterValidator(_probe_transport_safe),
+    ]
+
+
 class RepoRunnerPool(_Model):
     """An opaque pool with index, amd64 and arm64 image identities in order."""
 
@@ -82,7 +135,17 @@ class RepoRunnerPool(_Model):
     base: Digest
     docker: StrictBool
     egress: tuple[EgressRule, ...] = ()
+    probes: tuple[RepoRunnerProbe, ...] = Field(
+        default=(), max_length=MAX_PROBES, exclude_if=lambda value: not value
+    )
     daemon: ToolDaemonConfig | None = Field(default=None, exclude_if=lambda value: value is None)
+
+    @model_validator(mode="after")
+    def check_unique_probe_names(self) -> Self:
+        names = [probe.name for probe in self.probes]
+        if len(set(names)) != len(names):
+            raise ValueError("repository runner probes must have unique names")
+        return self
 
     @model_validator(mode="before")
     @classmethod

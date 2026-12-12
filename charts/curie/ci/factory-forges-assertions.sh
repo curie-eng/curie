@@ -125,6 +125,18 @@ for doc in docs:
                 expected_daemon["selectorLabels"]["app.kubernetes.io/instance"] = "rel"
                 if pools["acme-corp/api"].get("daemon") != expected_daemon:
                     fail("Docker repository runner must receive the complete daemon handoff")
+                # #6236: the operator-declared probes reach the worker
+                # observation input verbatim, and carrying them
+                # changes nothing about the repository binding image identity.
+                digest = lambda c: "sha256:" + c * 64
+                if pools["acme-corp/api"].get("probes") != [
+                    {"name": "check", "command": ["check", "", "--version"]}
+                ]:
+                    fail("repository runner probes must reach CURIE_REPO_RUNNER_POOLS verbatim")
+                if (pools["acme-corp/api"]["digests"], pools["acme-corp/api"]["base"]) != (
+                    [digest("a"), digest("b"), digest("c")], digest("d")
+                ):
+                    fail("carrying probes changed the repository binding image identity")
         stale = [e["name"] for e in c.get("env", []) or [] if e["name"].startswith(OLD_ENV_PREFIX)]
         if stale:
             fail("%s/%s still renders %s" % (doc["metadata"]["name"], c["name"], stale))
@@ -319,6 +331,30 @@ refused "empty probe argv" "command" render -f "$WORK/tools.yaml" \
   --set-json "$PREFIX.runner.probes=[{\"name\":\"check\",\"command\":[]}]"
 refused "blank probe executable" "command" render -f "$WORK/tools.yaml" \
   --set-json "$PREFIX.runner.probes=[{\"name\":\"check\",\"command\":[\" \t\"]}]"
+# #6236: the chart enforces the worker's observation bounds, so the worker
+# never receives an invalid or unbounded probe definition through the chart.
+NINE_PROBES="$(python3 -c 'import json; print(json.dumps([{"name": f"probe-{i}", "command": ["true"]} for i in range(9)]))')"
+SEVENTEEN_ARGUMENTS="$(python3 -c 'import json; print(json.dumps([{"name": "check", "command": ["x"] * 17}]))')"
+LONG_ARGUMENT="$(python3 -c 'import json; print(json.dumps([{"name": "check", "command": ["x" * 257]}]))')"
+LONG_NAME="$(python3 -c 'import json; print(json.dumps([{"name": "x" * 64, "command": ["true"]}]))')"
+DOLLAR_ARGUMENT="$(python3 -c 'import json; print(json.dumps([{"name": "check", "command": ["echo", "$PATH"]}]))')"
+refused "nine repository runner probes" "at most 8" render -f "$WORK/tools.yaml" \
+  --set-json "$PREFIX.runner.probes=$NINE_PROBES"
+refused "seventeen probe arguments" "1 and 16" render -f "$WORK/tools.yaml" \
+  --set-json "$PREFIX.runner.probes=$SEVENTEEN_ARGUMENTS"
+refused "overlong probe argument" "at most 256" render -f "$WORK/tools.yaml" \
+  --set-json "$PREFIX.runner.probes=$LONG_ARGUMENT"
+refused "overlong probe name" "at most 63" render -f "$WORK/tools.yaml" \
+  --set-json "$PREFIX.runner.probes=$LONG_NAME"
+refused "dollar sign in a probe argument" "dollar sign" render -f "$WORK/tools.yaml" \
+  --set-json "$PREFIX.runner.probes=$DOLLAR_ARGUMENT"
+refused "dash-initial probe executable" "dash" render -f "$WORK/tools.yaml" \
+  --set-json "$PREFIX.runner.probes=[{\"name\":\"check\",\"command\":[\"--\",\"true\"]}]"
+refused "duplicate probe names" "unique names" render -f "$WORK/tools.yaml" \
+  --set-json "$PREFIX.runner.probes=[{\"name\":\"check\",\"command\":[\"check\"]},{\"name\":\"check\",\"command\":[\"check\"]}]"
+# The api's build-probe contract stays compatible: names may contain spaces
+# and arguments may be blank beyond the executable.
+render -f "$WORK/tools.yaml" --set-json "$PREFIX.runner.probes=[{\"name\":\"cargo clippy\",\"command\":[\"cargo\",\"\",\"--version\"]}]" >/dev/null
 refused "Docker enabled without CLI" "runner" render -f "$WORK/tools.yaml" \
   --set-json "$PREFIX.runner.tools=[\"uv\"]"
 refused "Docker enabled without runner" "runner" render -f "$WORK/factory.yaml" \

@@ -2324,7 +2324,38 @@ true
 {{- $egress = append $egress (set (deepCopy .) "ports" $ports) -}}
 {{- end -}}
 {{- end -}}
+{{- /* #6236: operator-declared command probes reach the worker's
+       selected-runner observation input. The chart enforces the same bounds
+       the worker input model enforces, so the worker never receives an
+       invalid or unbounded definition through the chart: at most 8 probes,
+       unique non-blank names of at most 63 characters, and argv of 1 to 16
+       arguments of at most 256 characters each with a non-blank executable
+       (values.schema.json) and no dollar sign -- the credential-free probe
+       transport executes argv literally and never expands variables. */ -}}
+{{- $probes := get . "probes" | default list -}}
+{{- if gt (len $probes) 8 -}}{{ fail (printf "%s.probes must declare at most 8 probes" $source) }}{{ end -}}
+{{- $probeNames := dict -}}
+{{- range $probe := $probes -}}
+{{- if not (kindIs "map" $probe) }}{{ fail (printf "%s.probes entries must be objects with a name and a command" $source) }}{{ end -}}
+{{- $probeName := get $probe "name" | default "" | toString -}}
+{{- if or (gt (len $probeName) 63) (not (regexMatch "\\S" $probeName)) }}{{ fail (printf "%s.probes names must be non-blank and at most 63 characters" $source) }}{{ end -}}
+{{- if regexMatch "\\x00" $probeName }}{{ fail (printf "%s.probes names must not contain NUL" $source) }}{{ end -}}
+{{- if hasKey $probeNames $probeName }}{{ fail (printf "%s.probes must have unique names" $source) }}{{ end -}}
+{{- $_ := set $probeNames $probeName true -}}
+{{- $probeCommand := get $probe "command" | default list -}}
+{{- if or (eq (len $probeCommand) 0) (gt (len $probeCommand) 16) }}{{ fail (printf "%s.probes command must have between 1 and 16 arguments" $source) }}{{ end -}}
+{{- if regexMatch "^-" (index $probeCommand 0 | toString) }}{{ fail (printf "%s.probes executable must not begin with a dash: the credential-free transport execs argv directly and never parses options" $source) }}{{ end -}}
+{{- range $argument := $probeCommand -}}
+{{- if not (kindIs "string" $argument) }}{{ fail (printf "%s.probes arguments must be strings" $source) }}{{ end -}}
+{{- if gt (len $argument) 256 }}{{ fail (printf "%s.probes arguments must be at most 256 characters" $source) }}{{ end -}}
+{{- if regexMatch "\\x00" $argument }}{{ fail (printf "%s.probes arguments must not contain NUL" $source) }}{{ end -}}
+{{- if regexMatch "\\$" $argument }}{{ fail (printf "%s.probes arguments must not contain a dollar sign: the credential-free probe transport executes argv literally and never expands variables" $source) }}{{ end -}}
+{{- end -}}
+{{- end -}}
 {{- $descriptor := dict "path" $path "agent" $agent "prefix" $prefix "template" $template "pool" $pool "image" $image "digests" (list $index $amd64 $arm64) "base" $base "docker" $dockerOn "egress" $egress "source" $source -}}
+{{- if gt (len $probes) 0 -}}
+{{- $_ := set $descriptor "probes" $probes -}}
+{{- end -}}
 {{- if and $dockerOn $root.Values.worker.deploy -}}
 {{- $_ := set $descriptor "daemon" (include "curie.factory.dockerConfig" $root | fromJson) -}}
 {{- end -}}
@@ -2340,7 +2371,7 @@ true
 {{- define "curie.factory.repoRunnerPoolsJson" -}}
 {{- $out := dict -}}
 {{- range . -}}
-{{- $_ := set $out .path (pick . "pool" "digests" "base" "docker" "egress" "daemon") -}}
+{{- $_ := set $out .path (pick . "pool" "digests" "base" "docker" "egress" "probes" "daemon") -}}
 {{- end -}}
 {{- toJson $out -}}
 {{- end -}}
