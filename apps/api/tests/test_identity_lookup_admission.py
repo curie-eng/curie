@@ -8,6 +8,8 @@ returns a capacity result and does not open another exchange.
 from __future__ import annotations
 
 import asyncio
+import importlib.util
+from pathlib import Path
 from typing import Any
 
 from curie_api.config import Settings
@@ -21,19 +23,41 @@ _COMPOSITION_BUDGET_SECONDS = IDENTITY_CALLER_WAIT_SECONDS - 1.0
 _LOOKUP_DELAY_SECONDS = 1.05
 
 
+def _support() -> Any:
+    path = Path(__file__).resolve().parents[3] / "tests/http_identity/conftest.py"
+    spec = importlib.util.spec_from_file_location("identity_lookup_admission_support", path)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def _run(tmp_path: Path, scenario: Any) -> None:
+    support = _support()
+
+    async def guarded() -> None:
+        rig = support.Rig(tmp_path)
+        try:
+            async with asyncio.timeout(14):
+                await scenario(support, rig)
+        finally:
+            await rig.cleanup()
+
+    asyncio.run(guarded())
+
+
 def test_admission_wait_default_matches_the_settings_field() -> None:
     """The documented default is the transport constant the API setting uses."""
     field = Settings.model_fields["http_identity_admission_wait_seconds"]
     assert field.default == ADMISSION_WAIT_SECONDS == 3.0
 
 
-def test_burst_above_the_slot_cap_admits_every_lookup(
-    support: Any, run_transport: Any,
-) -> None:
+def test_burst_above_the_slot_cap_admits_every_lookup(tmp_path: Path) -> None:
     """Six fast lookups against two slots all finish inside the composition budget."""
-    module = support.api()
 
-    async def scenario(rig: Any) -> None:
+    async def scenario(support: Any, rig: Any) -> None:
+        module = support.transport_api()
+
         async def paced(reader: Any, writer: Any) -> None:
             # Hold the exchange long enough that a slot wait inside the two
             # second budget cannot finish the third wave of a six lookup burst.
@@ -46,11 +70,13 @@ def test_burst_above_the_slot_cap_admits_every_lookup(
 
         listener = await rig.listen(paced)
         client = rig.client(
-            module, allow_loopback_http=True, admission_wait_seconds=ADMISSION_WAIT_SECONDS,
+            module,
+            allow_loopback_http=True,
+            admission_wait_seconds=ADMISSION_WAIT_SECONDS,
         )
         kwargs = {
             "target": support.target(module, listener.url),
-            "bearer": module.ProviderBearer(support.token),
+            "bearer": module.ProviderBearer(support.TOKEN),
             "request": support.request(),
             "limits": support.limits(),
         }
@@ -75,16 +101,14 @@ def test_burst_above_the_slot_cap_admits_every_lookup(
         assert kinds == ["ok"] * 6
         assert listener.connections == 6
 
-    run_transport(scenario)
+    _run(tmp_path, scenario)
 
 
-def test_exceeding_the_admission_bound_starts_no_exchange(
-    support: Any, run_transport: Any,
-) -> None:
+def test_exceeding_the_admission_bound_starts_no_exchange(tmp_path: Path) -> None:
     """A lookup that cannot get a slot within the bound does not call the provider."""
-    module = support.api()
 
-    async def scenario(rig: Any) -> None:
+    async def scenario(support: Any, rig: Any) -> None:
+        module = support.transport_api()
         release = rig.event()
 
         async def hold(reader: Any, writer: Any) -> None:
@@ -98,7 +122,7 @@ def test_exceeding_the_admission_bound_starts_no_exchange(
         )
         kwargs = {
             "target": support.target(module, listener.url),
-            "bearer": module.ProviderBearer(support.token),
+            "bearer": module.ProviderBearer(support.TOKEN),
             "request": support.request(),
             "limits": support.limits(),
         }
@@ -113,4 +137,4 @@ def test_exceeding_the_admission_bound_starts_no_exchange(
         for task in holders:
             assert isinstance(await task, module.HttpIdentityObservation)
 
-    run_transport(scenario)
+    _run(tmp_path, scenario)
