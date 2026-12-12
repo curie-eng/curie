@@ -420,11 +420,11 @@ async def _complete(
     constants._LIFECYCLE_OUTCOME.set(telemetry_outcome)
     if notice is not None and hook_carry is not None:
         hook_carry.notice_pending = None
-    acknowledged = False
+    acknowledged = _UNCONFIRMED
     if record.answer is not None:
         acknowledged = await self._deliver_completion(record, generation=generation)
         if notice is not None:
-            if acknowledged:
+            if acknowledged.cleared:
                 await self._post_coverage_notice(qevent, route, notice)
             else:
                 logger.warning("coverage notice dropped while terminal answer remains owed")
@@ -432,7 +432,7 @@ async def _complete(
         if notice is not None:
             await self._post_coverage_notice(qevent, route, notice)
         acknowledged = await self._deliver_completion(record, generation=generation)
-    if acknowledged and self.record_channel_turns:
+    if acknowledged.cleared and self.record_channel_turns:
         recorded = outcome
         if outcome == "delivered" and not acknowledged.reply_acked:
             recorded = "reply-unreachable"
@@ -591,9 +591,6 @@ class _Delivery:
     cleared: bool
     reply_acked: bool
 
-    def __bool__(self) -> bool:
-        return self.cleared
-
 
 _UNCONFIRMED = _Delivery(cleared=False, reply_acked=False)
 
@@ -603,8 +600,8 @@ async def _deliver_completion(
 ) -> _Delivery:
     """Emit a stored completion and clear it, or leave it owed.
 
-    Truthy when the outbox cleared. ``reply_acked`` is true only when the
-    answer, if there was one, came back as a real provider ack. An approval
+    ``cleared`` is true when the outbox cleared. ``reply_acked`` is true only
+    when the answer, if there was one, came back as a real provider ack. An approval
     resume whose endpoint is unreachable returns ``BestEffortUnreachableAck``
     and does not count.
 
@@ -799,7 +796,9 @@ async def sweep_pending_completions(self: Kernel) -> None:
             continue
         if age < self._config.completion_sweep_grace_s:
             continue
-        if await self._deliver_completion(record, generation=stored.generation):
+        if (
+            await self._deliver_completion(record, generation=stored.generation)
+        ).cleared:
             sent += 1
     if sent:
         logger.info("completion sweep delivered %d owed turn.completed event(s)", sent)
