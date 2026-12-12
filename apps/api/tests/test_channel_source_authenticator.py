@@ -4,6 +4,7 @@ import asyncio
 import hashlib
 import hmac
 import json
+import logging
 import sys
 import uuid
 from collections.abc import Iterator
@@ -23,7 +24,7 @@ from curie_api.identity.http_invocation import build_http_invocation_runtime
 from curie_api.identity.http_transport import HttpIdentityClient, ProviderBearer
 from curie_api.identity.source_authenticator import SourceAttestationV1, SourceRegistrationV1
 from curie_api.main import create_app
-from curie_api.models import AgentChannel, ConsoleSession, Principal
+from curie_api.models import AgentChannel, ConsoleSession, IdentityAuditEvent, Principal
 from curie_internal.identity_authority import (
     TurnAuthorityRequestV1,
     TurnAuthorityResponseV1,
@@ -38,7 +39,7 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from principal_adoption_support import ISSUER, cookie
 from role_policy_support import change, run
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
 from apps.api.tests import test_http_invocation_membership as membership
@@ -562,3 +563,198 @@ def test_matching_inactive_external_identity_revokes_console_session(
         assert stored_states == [("active", False), ("disabled", True)]
         assert membership._post(client, token, case.body, proof).status_code == 403
         assert valkey.xlen(runs_stream) == 1
+
+
+OTHER_ISSUER = "https://expected.example.test/other"
+OTHER_SUBJECT = "ExpectedOtherSubject"
+
+
+def _expectation(issuer: str, subject: str) -> dict[str, dict[str, str]]:
+    return {"expected_identity": {"issuer": issuer, "subject": subject}}
+
+
+def _audit_rows() -> int:
+    found: list[int] = []
+
+    async def read(factory: async_sessionmaker[AsyncSession]) -> None:
+        async with factory() as session:
+            count = await session.scalar(select(func.count()).select_from(IdentityAuditEvent))
+            found.append(int(count or 0))
+
+    run(read)
+    return found[0]
+
+
+def _unchanged(valkey: redis.Redis, runs_stream: str, binding: str, audits: int) -> None:
+    assert valkey.xlen(runs_stream) == 0
+    assert not membership._keys(valkey, binding)
+    assert _audit_rows() == audits
+
+
+def _post_admission(client: TestClient, token: str, body: bytes, proof: str) -> Any:
+    return client.post(
+        "/channels/turns/admission",
+        content=body,
+        headers={
+            "X-API-Key": token,
+            "X-Curie-Receiver-Proof": proof,
+            "Content-Type": "application/json",
+        },
+    )
+
+
+def _assert_mismatch(response: Any, caplog: pytest.LogCaptureFixture) -> None:
+    assert response.status_code == 403
+    assert response.json() == {"detail": "identity_mismatch"}
+    assert response.json()["detail"] != "caller_not_allowed"
+    text = response.text
+    assert OTHER_SUBJECT not in text and OTHER_ISSUER not in text
+    assert ISSUER not in text and membership.SUBJECT not in text
+    logged = "\n".join(
+        record.getMessage()
+        for record in caplog.records
+        if record.levelno >= logging.INFO
+        and record.name.startswith(("curie_api.identity", "curie_api.routers.channels"))
+    )
+    assert OTHER_SUBJECT not in logged and OTHER_ISSUER not in logged
+    assert membership.SUBJECT not in logged and ISSUER not in logged
+
+
+def test_absent_expected_identity_omits_the_field_from_the_attestation_dump() -> None:
+    claims = {
+        "schema_version": 1,
+        "receiver_id": str(uuid.uuid4()),
+        "receiver_generation": 1,
+        "binding_id": str(uuid.uuid4()),
+        "binding_generation": 1,
+        "body_sha256": "a" * 64,
+        "delivery_id": "acme-delivery",
+        "issuer": ISSUER,
+        "subject": membership.SUBJECT,
+    }
+    absent = SourceAttestationV1.model_validate(claims)
+    explicit = SourceAttestationV1.model_validate({**claims, "expected_identity": None})
+    assert "expected_identity" not in absent.model_dump(mode="json")
+    assert absent.model_dump(mode="json") == explicit.model_dump(mode="json")
+
+
+def test_signed_expected_identity_match_enqueues(
+    external_source: SimpleNamespace,
+    valkey: redis.Redis,
+    runs_stream: str,
+) -> None:
+    case = external_source
+    with TestClient(case.app_for()) as client:
+        token, _generation = mint(client, case)
+        proof = signed(
+            case.body, case.registration, _generation,
+            **_expectation(ISSUER, membership.SUBJECT),
+        )
+        preflight = _post_admission(client, token, case.body, proof)
+        assert preflight.status_code == 204, preflight.text
+        accepted = membership._post(client, token, case.body, proof)
+        assert accepted.status_code == 200, accepted.text
+        assert accepted.json()["duplicate"] is False
+        assert valkey.xlen(runs_stream) == 1
+
+
+def test_signed_expected_subject_mismatch_refuses_before_enqueue(
+    external_source: SimpleNamespace,
+    valkey: redis.Redis,
+    runs_stream: str,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    case = external_source
+    audits = _audit_rows()
+    caplog.set_level(logging.INFO)
+    with TestClient(case.app_for()) as client:
+        token, generation = mint(client, case)
+        proof = signed(
+            case.body, case.registration, generation,
+            **_expectation(ISSUER, OTHER_SUBJECT),
+        )
+        refused = membership._post(client, token, case.body, proof)
+        _assert_mismatch(refused, caplog)
+        _unchanged(valkey, runs_stream, case.binding, audits)
+
+
+def test_signed_expected_issuer_mismatch_refuses_before_enqueue(
+    external_source: SimpleNamespace,
+    valkey: redis.Redis,
+    runs_stream: str,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    case = external_source
+    audits = _audit_rows()
+    caplog.set_level(logging.INFO)
+    with TestClient(case.app_for()) as client:
+        token, generation = mint(client, case)
+        proof = signed(
+            case.body, case.registration, generation,
+            **_expectation(OTHER_ISSUER, membership.SUBJECT),
+        )
+        refused = membership._post(client, token, case.body, proof)
+        _assert_mismatch(refused, caplog)
+        _unchanged(valkey, runs_stream, case.binding, audits)
+
+
+def test_signed_expected_identity_refuses_when_lookup_resolves_none(
+    external_source: SimpleNamespace,
+    valkey: redis.Redis,
+    runs_stream: str,
+    synthetic_provider: SimpleNamespace,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    case = external_source
+    audits = _audit_rows()
+    caplog.set_level(logging.INFO)
+    synthetic_provider.account_status = "disabled"
+    with TestClient(case.app_for()) as client:
+        token, generation = mint(client, case)
+        proof = signed(
+            case.body, case.registration, generation,
+            **_expectation(ISSUER, membership.SUBJECT),
+        )
+        refused = membership._post(client, token, case.body, proof)
+        _assert_mismatch(refused, caplog)
+        _unchanged(valkey, runs_stream, case.binding, audits)
+
+
+def test_absent_expected_identity_keeps_today_behavior(
+    external_source: SimpleNamespace,
+    valkey: redis.Redis,
+    runs_stream: str,
+    synthetic_provider: SimpleNamespace,
+) -> None:
+    case = external_source
+    with TestClient(case.app_for()) as client:
+        token, generation = mint(client, case)
+        proof = signed(case.body, case.registration, generation)
+        accepted = membership._post(client, token, case.body, proof)
+        assert accepted.status_code == 200, accepted.text
+        assert valkey.xlen(runs_stream) == 1
+        synthetic_provider.subject = "SyntheticOtherSubject"
+        refused = membership._post(client, token, case.body, proof)
+        assert refused.status_code == 403
+        assert refused.json() == {"detail": "caller_not_allowed"}
+        assert valkey.xlen(runs_stream) == 1
+
+
+def test_admission_preflight_returns_identity_mismatch(
+    external_source: SimpleNamespace,
+    valkey: redis.Redis,
+    runs_stream: str,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    case = external_source
+    audits = _audit_rows()
+    caplog.set_level(logging.INFO)
+    with TestClient(case.app_for()) as client:
+        token, generation = mint(client, case)
+        proof = signed(
+            case.body, case.registration, generation,
+            **_expectation(ISSUER, OTHER_SUBJECT),
+        )
+        refused = _post_admission(client, token, case.body, proof)
+        _assert_mismatch(refused, caplog)
+        _unchanged(valkey, runs_stream, case.binding, audits)

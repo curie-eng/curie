@@ -98,7 +98,14 @@ Submit an existing binding scoped channel credential in `X-API-Key` and the
 verifier's opaque proof in `X-Curie-Receiver-Proof`. The verifier authenticates
 the source and returns a `SourceAttestationV1` for the registration and
 binding generations, SHA-256 of the exact submitted body, delivery ID and
-stable issuer and subject. It returns `None` for an invalid proof. Use the
+stable issuer and subject. It returns `None` for an invalid proof. The
+attestation may also carry `expected_identity`, an issuer and subject pair for
+the directory identity the source expects the lookup to resolve. The pair is
+inside the verified attestation, so the verifier signature covers it. When it
+is present, Curie compares it with the resolved identity after lookup and
+before enqueue, and refuses `identity_mismatch` when they differ or the lookup
+resolves no identity. The refusal names no identity values. When the field is
+absent, admission is unchanged. Use the
 same stable subject as the turn's `author` and in any binding caller list.
 The external HTTP identity authority must resolve that issuer and subject to
 the same active human.

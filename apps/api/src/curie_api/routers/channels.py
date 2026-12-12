@@ -109,7 +109,11 @@ from ..delivery import (
 from ..deps import SessionDep
 from ..factory_slack import mapped_slack_root
 from ..identity import connect
-from ..identity.http_invocation import binding_requires_http_identity, current_http_invocation
+from ..identity.http_invocation import (
+    binding_requires_http_identity,
+    current_http_invocation,
+    enforce_expected_identity,
+)
 from ..identity.slack import SlackEvidence
 from ..models import AgentChannel
 from ..wirebody import read_bounded_body
@@ -659,6 +663,14 @@ async def _stored_identity_echo(
     return http_invocation.sealed_receipt_identity(text(capsule))
 
 
+def _enforce_signed_identity(current: Any) -> None:
+    """Compare a signed expectation with the identity this lookup already resolved.
+
+    The boundary has finished lookup. This does not look the subject up again.
+    """
+    enforce_expected_identity(current.verified_facts(), current.expected_resolved_identity())
+
+
 def _duplicate(
     event_id: str,
     current: str,
@@ -704,7 +716,8 @@ async def check_receiver_admission(
         async with current_http_invocation(
             request, body=body, submitted_bytes=raw,
             channel_credential=x_api_key, receiver_proof=x_curie_receiver_proof,
-        ):
+        ) as current:
+            _enforce_signed_identity(current)
             return Response(status_code=204, headers={"Cache-Control": "private, no-store"})
     except DeliveryGuardRefusal:
         raise HTTPException(503, "identity_authority_unavailable") from None
@@ -793,6 +806,7 @@ async def ingest_turn(
                 request, body=body, submitted_bytes=raw,
                 channel_credential=x_api_key, receiver_proof=x_curie_receiver_proof,
             ) as current:
+                _enforce_signed_identity(current)
                 return await _enqueue_turn(
                     request, response, current.session, current.row, body, claims,
                     http_invocation=current,

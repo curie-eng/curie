@@ -2,11 +2,11 @@
 
 from importlib import metadata
 from inspect import iscoroutinefunction
-from typing import Annotated, Protocol, Self, cast
+from typing import Annotated, Any, Protocol, Self, cast
 
 from curie_internal import identity_context as codec
 from curie_internal.identity_authority import BUILTIN_CHANNEL_KINDS
-from pydantic import Field, model_validator
+from pydantic import Field, SerializerFunctionWrapHandler, model_serializer, model_validator
 
 from curie_api.schemas.channels import CHANNEL_KIND
 from curie_api.schemas.http_identity import FactsModel, Issuer
@@ -42,8 +42,20 @@ class SourceRegistrationV1(FactsModel):
         return (self.binding_id,)
 
 
+class ExpectedIdentityV1(FactsModel):
+    """Directory identity a source signs as the lookup result it expects."""
+
+    issuer: SourceIssuer
+    subject: codec.Identifier
+
+
 class SourceAttestationV1(FactsModel):
-    """Claims authenticated by the installed verifier from one opaque proof."""
+    """Claims authenticated by the installed verifier from one opaque proof.
+
+    ``expected_identity`` is optional. When it is absent, admission is unchanged.
+    When it is present, the verified proof binds the issuer and subject the
+    source expects the directory lookup to resolve.
+    """
 
     schema_version: codec.Version
     receiver_id: codec.CanonicalUUID
@@ -54,6 +66,17 @@ class SourceAttestationV1(FactsModel):
     delivery_id: codec.Identifier
     issuer: SourceIssuer
     subject: codec.Identifier
+    expected_identity: ExpectedIdentityV1 | None = None
+
+    @model_serializer(mode="wrap")
+    def omit_absent_expectation(
+        self, handler: SerializerFunctionWrapHandler,
+    ) -> dict[str, Any]:
+        """Keep an absent expectation out of the signed delivery digest."""
+        payload = cast("dict[str, Any]", handler(self))
+        if self.expected_identity is None:
+            payload.pop("expected_identity", None)
+        return payload
 
 
 class SourceAuthenticatorV1(Protocol):

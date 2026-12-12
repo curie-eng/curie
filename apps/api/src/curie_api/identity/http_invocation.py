@@ -628,6 +628,21 @@ def _deny() -> Never:
     raise HTTPException(403, "caller_not_allowed")
 
 
+def enforce_expected_identity(
+    facts: ValidatedFacts, expected: codec.ContextCanonicalV1 | None,
+) -> None:
+    """Refuse when a signed expectation is not the identity the lookup resolved.
+
+    The comparison is exact on the canonical issuer and subject already on
+    ``facts``. It does not look the subject up again, and the refusal names
+    no identity values.
+    """
+    if expected is None:
+        return
+    if resolved_identity(facts) != expected:
+        raise HTTPException(403, "identity_mismatch")
+
+
 class OriginalAssociation(Protocol):
     """Preserved invoker provenance a later phase checks. @spec HTTP-APPROVAL-CONTINUITY-8."""
 
@@ -666,6 +681,7 @@ class AuthenticatedSource:
     agent_id: str | None = None
     address: str | None = None
     represented: codec.ContextCanonicalV1 | None = None
+    expected_identity: codec.ContextCanonicalV1 | None = None
 
 
 def _receiver_source(
@@ -835,16 +851,21 @@ async def _external_receiver_source(
         or proof.subject != body.author
     ):
         _invalid_receiver()
+    signed_expectation = proof.expected_identity
     return registration, _external_source(
         registration, binding_generation=claims.generation,
         represented=codec.ContextCanonicalV1(issuer=proof.issuer, subject=proof.subject),
         address=body.address,
+        expected_identity=None if signed_expectation is None else codec.ContextCanonicalV1(
+            issuer=signed_expectation.issuer, subject=signed_expectation.subject,
+        ),
     ), proof
 
 
 def _external_source(
     registration: SourceRegistrationV1, *, binding_generation: int,
     represented: codec.ContextCanonicalV1, agent_id: str | None = None, address: str | None = None,
+    expected_identity: codec.ContextCanonicalV1 | None = None,
 ) -> AuthenticatedSource:
     return AuthenticatedSource(
         registration.binding_id, binding_generation,
@@ -855,6 +876,7 @@ def _external_source(
             native_id=represented.subject,
         ),
         agent_id=agent_id, address=address, represented=represented,
+        expected_identity=expected_identity,
     )
 
 
@@ -1035,8 +1057,10 @@ def source_permission(
     capture: SourceCapture, binding: AgentChannel, facts: ValidatedFacts, independent_human: bool,
     original: codec.InvocationContextV1 | OriginalAssociation | None = None,
     *, role_name: Role = "invocation", represented: codec.ContextCanonicalV1 | None = None,
+    expected_identity: codec.ContextCanonicalV1 | None = None,
 ) -> None:
     """@spec HTTP-INVOCATION-EXECUTION-5/15/33 HTTP-APPROVAL-CONTINUITY-8."""
+    enforce_expected_identity(facts, expected_identity)
     if represented is not None and resolved_identity(facts) != represented:
         _deny()
     if not admission.admit(binding, [capture.sender.native_id]).allowed:
@@ -1148,6 +1172,15 @@ class CurrentHttpInvocation:
         if opened.principal is not None:
             fields["principal_id"] = opened.principal.principal_id
         return fields
+
+    def expected_resolved_identity(self) -> codec.ContextCanonicalV1 | None:
+        """The signed directory identity, when the source attestation carried one.
+
+        Valid only while the boundary is open. Absent means no signed expectation.
+        """
+        if not self._open or not self.session.in_transaction():
+            _unavailable()
+        return self._source.expected_identity
 
     def require_original_requester(self) -> None:
         """The original requester, freshly resolved, active and unchanged, or a refusal.
@@ -1366,6 +1399,7 @@ async def current_source_authority(
                         if current != captured:
                             raise _StaleCapture
                         facts = source_facts(observation.response_bytes, lookup, credential)
+                        enforce_expected_identity(facts, source.expected_identity)
                         identity = facts.identity
                         if source.represented is not None and (
                             identity is None or identity.issuer != source.represented.issuer
@@ -1431,6 +1465,7 @@ async def current_source_authority(
                         current, binding, facts,
                         independent_human(registration, current.sender.native_id), original,
                         represented=source.represented,
+                        expected_identity=source.expected_identity,
                     )
                     stable = await valkey.get(identity_fence.FENCE_KEY)
                     if isinstance(stable, bytes):
