@@ -65,38 +65,44 @@ def _registry_hashes(package: dict[str, Any], name: str) -> list[str]:
 
 def _runner_dependency_pins(lock: dict[str, Any]) -> list[str]:
     packages = _require_package_records(lock)
-    package_by_name: dict[str, dict[str, Any]] = {}
-    for package in packages:
+    packages_by_name: dict[str, list[int]] = {}
+    for index, package in enumerate(packages):
         name = _package_name(package, "uv.lock package record")
-        if name in package_by_name:
-            raise InvalidLock(f"uv.lock resolves {name} more than once")
-        package_by_name[name] = package
+        candidates = packages_by_name.setdefault(name, [])
+        if any(
+            packages[candidate].get("version") == package.get("version")
+            and packages[candidate].get("source") == package.get("source")
+            for candidate in candidates
+        ):
+            raise InvalidLock(f"uv.lock repeats a package record for {name}")
+        candidates.append(index)
 
-    runner = package_by_name.get("curie-runner")
-    if runner is None:
+    runner_ids = packages_by_name.get("curie-runner", [])
+    if len(runner_ids) != 1:
         raise InvalidLock("uv.lock must contain exactly one curie-runner record")
+    (runner_id,) = runner_ids
 
-    pins: dict[str, str] = {}
-    pin_hashes: dict[str, list[str]] = {}
-    reachable_conditions: dict[str, set[frozenset[str]]] = {}
+    pins: dict[int, tuple[str, str, list[str]]] = {}
+    reachable_conditions: dict[int, set[frozenset[str]]] = {}
     traversed_states: dict[
-        str, set[tuple[frozenset[str], frozenset[str]]]
+        int, set[tuple[frozenset[str], frozenset[str]]]
     ] = {}
 
     def visit(
-        package: dict[str, Any],
+        package_id: int,
         path_conditions: frozenset[str],
         requested_extras: frozenset[str],
     ) -> None:
+        package = packages[package_id]
         name = _package_name(package, "reachable uv.lock package record")
-        known_conditions = reachable_conditions.setdefault(name, set())
+        known_conditions = reachable_conditions.setdefault(package_id, set())
         if not any(known <= path_conditions for known in known_conditions):
             known_conditions.difference_update(
                 {known for known in known_conditions if path_conditions <= known}
             )
             known_conditions.add(path_conditions)
 
-        known_states = traversed_states.setdefault(name, set())
+        known_states = traversed_states.setdefault(package_id, set())
         if any(
             known_conditions <= path_conditions and known_extras >= requested_extras
             for known_conditions, known_extras in known_states
@@ -121,8 +127,7 @@ def _runner_dependency_pins(lock: dict[str, Any]) -> list[str]:
                 raise InvalidLock(
                     f"uv.lock registry package {name} must declare a version"
                 )
-            pins[name] = version
-            pin_hashes[name] = _registry_hashes(package, name)
+            pins[package_id] = name, version, _registry_hashes(package, name)
 
         def visit_dependencies(
             dependencies: Any, dependency_context: str
@@ -130,7 +135,7 @@ def _runner_dependency_pins(lock: dict[str, Any]) -> list[str]:
             if not isinstance(dependencies, list):
                 raise InvalidLock(f"{dependency_context} must contain records")
 
-            dependency_names: set[str] = set()
+            dependency_ids: set[int] = set()
             for dependency in dependencies:
                 if not isinstance(dependency, dict):
                     raise InvalidLock(
@@ -139,12 +144,26 @@ def _runner_dependency_pins(lock: dict[str, Any]) -> list[str]:
                 dependency_name = _package_name(
                     dependency, f"each {dependency_context} entry"
                 )
-                if dependency_name in dependency_names:
+                matches = [
+                    candidate
+                    for candidate in packages_by_name.get(dependency_name, [])
+                    if all(
+                        key not in dependency or packages[candidate].get(key) == dependency[key]
+                        for key in ("version", "source")
+                    )
+                ]
+                if len(matches) != 1:
+                    raise InvalidLock(
+                        f"uv.lock must resolve {name} dependency {dependency_name} "
+                        "to exactly one package record"
+                    )
+                (dependency_id,) = matches
+                if dependency_id in dependency_ids:
                     raise InvalidLock(
                         f"{dependency_context} dependency {dependency_name} "
                         "is duplicated"
                     )
-                dependency_names.add(dependency_name)
+                dependency_ids.add(dependency_id)
 
                 marker = dependency.get("marker")
                 if marker is not None and (
@@ -166,16 +185,10 @@ def _runner_dependency_pins(lock: dict[str, Any]) -> list[str]:
                         "extras must be names"
                     )
 
-                resolved = package_by_name.get(dependency_name)
-                if resolved is None:
-                    raise InvalidLock(
-                        f"uv.lock does not resolve {name} dependency "
-                        f"{dependency_name}"
-                    )
                 dependency_conditions = path_conditions
                 if marker is not None:
                     dependency_conditions = path_conditions | {marker}
-                visit(resolved, dependency_conditions, frozenset(extras))
+                visit(dependency_id, dependency_conditions, frozenset(extras))
 
         visit_dependencies(
             package.get("dependencies", []), f"uv.lock package {name} dependencies"
@@ -198,16 +211,16 @@ def _runner_dependency_pins(lock: dict[str, Any]) -> list[str]:
                     f"uv.lock package {name} extra {extra} dependencies",
                 )
 
-    runner_dependencies = runner.get("dependencies")
+    runner_dependencies = packages[runner_id].get("dependencies")
     if not isinstance(runner_dependencies, list):
         raise InvalidLock("curie-runner must declare dependency records")
-    visit(runner, frozenset(), frozenset())
-    pins.pop("curie-runner", None)
+    visit(runner_id, frozenset(), frozenset())
+    pins.pop(runner_id, None)
 
     requirements: list[str] = []
-    for name, version in sorted(pins.items()):
-        conditions = reachable_conditions[name]
-        hash_options = "".join(f" --hash={value}" for value in pin_hashes[name])
+    for package_id, (name, version, hashes) in sorted(pins.items(), key=lambda item: item[1]):
+        conditions = reachable_conditions[package_id]
+        hash_options = "".join(f" --hash={value}" for value in hashes)
         if frozenset() in conditions:
             requirements.append(f"{name}=={version}{hash_options}")
             continue
