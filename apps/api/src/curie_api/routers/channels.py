@@ -635,6 +635,30 @@ def _identity_echo(http_invocation: CurrentHttpInvocation | None) -> dict[str, s
     return fields
 
 
+async def _stored_identity_echo(
+    client: Any,
+    stream: str,
+    current: str,
+    http_invocation: CurrentHttpInvocation | None,
+) -> dict[str, str]:
+    """The identity sealed on the original turn, or nothing if it cannot be read.
+
+    A pending claim has not sealed a turn yet. A readable stream entry is the
+    original capsule, never the retry's fresh lookup.
+    """
+
+    if http_invocation is None or current.startswith("pending:"):
+        return {}
+    rows = await client.xrange(stream, min=current, max=current, count=1)
+    if not rows:
+        return {}
+    fields = {text(name): value for name, value in (rows[0][1] or {}).items()}
+    capsule = fields.get("curie_identity_context_v1")
+    if capsule is None:
+        return {}
+    return http_invocation.sealed_receipt_identity(text(capsule))
+
+
 def _duplicate(
     event_id: str,
     current: str,
@@ -813,7 +837,7 @@ async def _enqueue_turn(
 ) -> TurnAccepted:
     """Use the existing delivery owner inside the caller's live boundary."""
     settings = get_settings()
-    identity = _identity_echo(http_invocation)
+    fresh_identity = _identity_echo(http_invocation)
     # One hash of the `delivery_id`, shared by the two names derived from it.
     digest = sha16(body.delivery_id)
     event_id = _event_id(row.id, digest)
@@ -976,7 +1000,7 @@ async def _enqueue_turn(
                         row.kind,
                     )
                     return TurnAccepted(
-                        event_id=event_id, stream_id=current, duplicate=False, **identity
+                        event_id=event_id, stream_id=current, duplicate=False, **fresh_identity
                     )
                 # Branch (c): our lease was re-claimed while we were slow. The other
                 # claimant owns the delivery; we do not enqueue on top of it.
@@ -987,7 +1011,10 @@ async def _enqueue_turn(
                         client, key=key, receipt_key=f"{key}:identity",
                         intent_digest=http_invocation.intent_digest,
                     )
-                return _duplicate(event_id, current, response, reply_ref=slot, identity=identity)
+                stored = await _stored_identity_echo(
+                    client, settings.runs_stream, current, http_invocation,
+                )
+                return _duplicate(event_id, current, response, reply_ref=slot, identity=stored)
             except BaseException:
                 await settle_failed_delivery(
                     client,
@@ -1009,10 +1036,14 @@ async def _enqueue_turn(
         else:
             held = await client.get(key)
         if held is not None:
-            return _duplicate(event_id, text(held), response, reply_ref=slot, identity=identity)
+            held_text = text(held)
+            stored = await _stored_identity_echo(
+                client, settings.runs_stream, held_text, http_invocation,
+            )
+            return _duplicate(event_id, held_text, response, reply_ref=slot, identity=stored)
 
     response.status_code = status.HTTP_202_ACCEPTED
-    return TurnAccepted(event_id=event_id, stream_id=None, duplicate=True, **identity)
+    return TurnAccepted(event_id=event_id, stream_id=None, duplicate=True)
 
 
 class SlackRootIn(BaseModel):

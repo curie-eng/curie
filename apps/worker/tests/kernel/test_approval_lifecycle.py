@@ -4101,6 +4101,47 @@ def _requester_pause_update(h: Any, address: str) -> ReplyUpdate:
     return updates[-1]
 
 
+def test_previous_reply_wire_pause_omits_the_pending_approval_id(make_harness) -> None:
+    """An adapter on wire 1.4 receives a pause its closed model can parse."""
+    from pydantic import BaseModel, ConfigDict
+
+    from .conftest import FakeSink
+
+    class PreviousReplyUpdate(BaseModel):
+        model_config = ConfigDict(extra="forbid")
+
+        version: str
+        event: str
+        target: dict[str, Any]
+        text: str | None = None
+        message: dict[str, Any] | None = None
+        settled: dict[str, Any] | None = None
+        nav: dict[str, Any] | None = None
+        delivery_id: str | None = None
+        progress: dict[str, Any] | None = None
+        text_mode: str | None = None
+        plain_notice: dict[str, Any] | None = None
+        message_mode: str | None = None
+
+    async def go() -> None:
+        approvals = RecordingApprovals()
+        binding = RoutedBinding({"managers": _resolution_route()})
+        async with make_harness(
+            approvals=approvals,
+            binding=binding,
+            sink=FakeSink(reply_wire_version="1.4"),
+        ) as h:
+            summary = "Ship the patch"
+            h.runner.default_script = _awaiting_routed_script(summary, "managers")
+            await h.kernel.process_event(_qevent("please ship", event_id="ev-previous-wire"))
+            update = _requester_pause_update(h, "C1")
+            assert update.pending_approval_id is None
+            assert _notice_block(update.text or "") == _marker_notice("appr-1", summary)
+            PreviousReplyUpdate.model_validate(update.model_dump())
+
+    asyncio.run(go())
+
+
 def test_approver_dm_pause_puts_the_approval_id_on_the_requester_update(make_harness) -> None:
     """The requester's paused update carries the approval id beside the plain notice.
 

@@ -497,6 +497,19 @@ async def _drop_sibling_turn(
     await self._complete(qevent, route, "dropped", telemetry_outcome="interrupted", lease=lease)
 
 
+def _accepts_pending_approval_id(self: Kernel, kind: str, route: TargetRoute) -> bool:
+    """Whether this route's adapter declared support for the pause approval id.
+
+    A sink without the declaration is a previous-release adapter. Its closed
+    reply model rejects an unknown field, so the id stays off the body.
+    """
+
+    check = getattr(self._sink, "accepts_pending_approval_id", None)
+    if check is None:
+        return False
+    return bool(check(kind, route))
+
+
 async def _reply(
     self: Kernel,
     target: ReplyTarget,
@@ -509,6 +522,12 @@ async def _reply(
     pending_approval_id: str | None = None,
 ) -> ReplyAck:
     """One ``reply.update`` carrying platform-authored text."""
+    # Adapters on wire 1.4 and earlier use closed models. Omit the id unless
+    # this route's sink declares that its adapter accepts the field.
+    if pending_approval_id is not None and not _accepts_pending_approval_id(
+        self, target.kind, route,
+    ):
+        pending_approval_id = None
     return await self._sink.emit(
         ReplyUpdate(
             version=PLAIN_REPLY_WIRE_VERSION if plain_text else REPLY_WIRE_VERSION,

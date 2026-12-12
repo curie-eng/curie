@@ -1128,6 +1128,22 @@ class CurrentHttpInvocation:
             None if principal is None else principal.principal_id,
         )
 
+    def sealed_receipt_identity(self, capsule: str) -> dict[str, str]:
+        """Display fields from the capsule sealed with the original turn.
+
+        A duplicate retry must not substitute a fresh lookup. An unreadable
+        capsule yields nothing, so the receipt omits the echo.
+        """
+        opened = codec.open_invocation_context(capsule, self._runtime._context_keys)
+        if not isinstance(opened, codec.InvocationContextV1):
+            return {}
+        fields = {"tenant_id": str(opened.scope.tenant_id)}
+        if opened.outcome == "resolved" and opened.canonical is not None:
+            fields["subject"] = opened.canonical.subject
+        if opened.principal is not None:
+            fields["principal_id"] = opened.principal.principal_id
+        return fields
+
     def require_original_requester(self) -> None:
         """The original requester, freshly resolved, active and unchanged, or a refusal.
 

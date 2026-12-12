@@ -706,10 +706,43 @@ def test_http_identity_receipts_echo_the_admitted_identity(stores: SimpleNamespa
             assert waiting.status_code == 202, waiting.text
             inflight = waiting.json()
             assert inflight["stream_id"] is None and inflight["duplicate"] is True
-            assert inflight["tenant_id"] == receipt["tenant_id"]
-            assert inflight["subject"] == receipt["subject"]
-            assert inflight["principal_id"] == receipt["principal_id"]
+            assert "tenant_id" not in inflight
+            assert "subject" not in inflight
+            assert "principal_id" not in inflight
             assert "reply_ref" not in inflight
+        assert identity_client.close_status().state == "closed"
+    finally:
+        keys = membership._keys(valkey, scope["binding"])
+        if keys:
+            valkey.delete(*keys)
+
+
+def test_a_duplicate_receipt_keeps_the_sealed_identity_when_the_directory_changes(
+    stores: SimpleNamespace,
+) -> None:
+    """A retry whose directory now names someone else still echoes the sealed turn."""
+    provider, valkey = stores.provider, stores.valkey
+    scope = membership._scope(provider.url)
+    identity_client = HttpIdentityClient(tls_context=provider.tls)
+    try:
+        with TestClient(create_app(
+            http_identity_runtime=membership._runtime(membership._runtime_api(), scope),
+            http_identity_client=identity_client,
+        )) as client:
+            credential = membership._credential(client, scope)
+            body, proof = membership._submission(scope)
+            accepted = membership._post(client, credential, body, proof)
+            assert accepted.status_code == 200, accepted.text
+            receipt = accepted.json()
+            provider.subjects[membership.SENDER] = "SyntheticRemappedSubject"
+            duplicate = membership._post(client, credential, body, proof)
+            assert duplicate.status_code == 200, duplicate.text
+            again = duplicate.json()
+            assert again["duplicate"] is True
+            assert again["tenant_id"] == receipt["tenant_id"]
+            assert again["subject"] == receipt["subject"]
+            assert again["principal_id"] == receipt["principal_id"]
+            assert again["subject"] != "SyntheticRemappedSubject"
         assert identity_client.close_status().state == "closed"
     finally:
         keys = membership._keys(valkey, scope["binding"])
