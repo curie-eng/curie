@@ -39,11 +39,11 @@ def _valid_files() -> dict[str, str]:
     }
 
 
-def _tar_gz(files: dict[str, str], top: str = "demo-plugin") -> bytes:
+def _tar_gz(files: dict[str, str | bytes], top: str = "demo-plugin") -> bytes:
     buf = io.BytesIO()
     with tarfile.open(fileobj=buf, mode="w:gz") as tf:
         for rel, content in files.items():
-            data = content.encode("utf-8")
+            data = content if isinstance(content, bytes) else content.encode("utf-8")
             info = tarfile.TarInfo(f"{top}/{rel}")
             info.size = len(data)
             tf.addfile(info, io.BytesIO(data))
@@ -103,6 +103,35 @@ def test_read_bundle_text_files_includes_bare_root_manifest() -> None:
     }
     returned = dict(bundles.read_bundle_text_files(_tar_gz(files)))
     assert returned["plugin.json"] == MANIFEST
+
+
+def test_read_bundle_text_files_lists_every_json_and_md_under_evals() -> None:
+    files = {
+        "plugin.json": MANIFEST,
+        "evals/cases.json": "[]",
+        "evals/investigation-cases.json": "[1]",
+        "evals/question-format.md": "# Format\n",
+        "evals/notes.txt": "skipped",
+        "evals/nested/deep.json": "[]",
+    }
+    returned = dict(bundles.read_bundle_text_files(_tar_gz(files)))
+    assert {p for p in returned if p.startswith("evals/")} == {
+        "evals/cases.json",
+        "evals/investigation-cases.json",
+        "evals/question-format.md",
+    }
+    assert returned["evals/question-format.md"] == "# Format\n"
+
+
+def test_read_bundle_text_files_leaves_out_a_binary_eval_file() -> None:
+    files: dict[str, str | bytes] = {
+        "plugin.json": MANIFEST,
+        "evals/cases.json": "[]",
+        "evals/ok.md": "ok",
+        "evals/binary.json": b"\xff\xfe\x00\x80",
+    }
+    returned = dict(bundles.read_bundle_text_files(_tar_gz(files)))
+    assert {p for p in returned if p.startswith("evals/")} == {"evals/cases.json", "evals/ok.md"}
 
 
 def test_non_archive_is_rejected(tmp_path: Path) -> None:

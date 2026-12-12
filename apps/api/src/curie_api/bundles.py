@@ -670,21 +670,28 @@ def _collect_text_files(root: Path) -> list[tuple[str, str]]:
     """The bundle's known text files as (bundle-relative posix path, content).
 
     Deliberately an allowlist of the bundle's structured text surfaces -- the
-    manifest, skill docs, agent definitions, and eval cases -- so binaries and
-    other files are skipped, not just filtered by a guessed encoding. Paths are
+    manifest, skill docs, agent definitions, and the .json and .md files directly
+    under evals/ -- so binaries and other files are skipped, not just filtered by
+    a guessed encoding. Paths are
     relative to the bundle root and posix so the UI reads a stable shape.
     """
 
     candidates: list[Path] = []
-    for fixed in (*MANIFEST_LOCATIONS, Path("evals/cases.json")):
+    for fixed in MANIFEST_LOCATIONS:
         if (root / fixed).is_file():
             candidates.append(root / fixed)
+    for pattern in ("evals/*.json", "evals/*.md"):
+        candidates.extend(p for p in root.glob(pattern) if p.is_file())
     candidates.extend(p for p in root.glob("skills/**/SKILL.md") if p.is_file())
     candidates.extend(p for p in root.glob("agents/*.md") if p.is_file())
 
     files: list[tuple[str, str]] = []
     for path in candidates:
-        files.append((path.relative_to(root).as_posix(), path.read_text("utf-8")))
+        try:
+            content = path.read_text("utf-8")
+        except UnicodeDecodeError:
+            continue
+        files.append((path.relative_to(root).as_posix(), content))
     return sorted(files, key=lambda item: item[0])
 
 
