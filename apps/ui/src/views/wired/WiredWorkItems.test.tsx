@@ -477,6 +477,7 @@ const PERMITS_AUTONOMOUS =
 
 function decision(overrides: Partial<WorkItemDecision> = {}): WorkItemDecision {
   return {
+    url: null,
     id: "0a1b2c3d-0000-4000-8000-000000000001",
     reference: "D-0a1b2c3dv1",
     question_version: 1,

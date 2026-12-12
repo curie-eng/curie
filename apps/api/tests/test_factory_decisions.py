@@ -1215,7 +1215,7 @@ def test_resolve_reference_maps_a_displayed_reference_to_its_decision(
 
 
 def test_github_reconciliation_reads_pending_and_posted_digests(
-    factory_db: None, monkeypatch: pytest.MonkeyPatch
+    factory_db: None, monkeypatch: pytest.MonkeyPatch, client: Any, auth_headers: dict[str, str]
 ) -> None:
     case = _case()
     view = _pending(case, SHARED)
@@ -1231,6 +1231,9 @@ def test_github_reconciliation_reads_pending_and_posted_digests(
         "pending",
         None,
     )
+    pending = client.get(f"/work-items/{view.work_item_id}", headers=auth_headers)
+    assert pending.status_code == 200, pending.text
+    assert pending.json()["decision"]["url"] is None
     other = dataclasses.replace(case.workflow.repository, project_id="424242")
     assert case.call(needing, other) == []
 
@@ -1249,6 +1252,10 @@ def test_github_reconciliation_reads_pending_and_posted_digests(
     (posted,) = case.call(needing, case.workflow.repository)
     assert (posted.github_comment_state, posted.github_comment_id) == ("posted", "77001")
     assert posted.github_body_sha256 == digest
+    detail = client.get(f"/work-items/{view.work_item_id}", headers=auth_headers)
+    assert detail.status_code == 200, detail.text
+    result = detail.json()
+    assert result["decision"]["url"] == f'{result["tracker"]["url"]}#issuecomment-77001'
 
 
 def test_a_stale_view_cannot_mark_the_comment_posted(factory_db: None) -> None:
