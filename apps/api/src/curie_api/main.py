@@ -89,6 +89,7 @@ from .routers import (
     bundles,
     channel_identities,
     channel_read,
+    channel_turns,
     channels,
     cluster_message_replies,
     coding_instructions,
@@ -1005,6 +1006,8 @@ def create_app(
     app.include_router(factory_status.router)
     app.include_router(forge_credential_health.router)
     app.include_router(turn_progress.router)
+    app.include_router(channel_turns.router)
+    app.include_router(channel_turns.usage_router)
     app.include_router(work_item_outcomes.router)
     app.include_router(cluster_message_replies.router)
     app.include_router(cluster_message_replies.internal_router)

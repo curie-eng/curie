@@ -641,6 +641,7 @@ class RunnerClient:
         remaining_s: float | None = None,
         capacity_admission: bool = False,
         progress: Mapping[str, str] | None = None,
+        turn_correlation: Mapping[str, str] | None = None,
     ) -> TurnStream:
         """Open a turn. Capacity turns need a separate post-lock grant.
 
@@ -668,6 +669,8 @@ class RunnerClient:
                 request_headers[_CAPACITY_ADMISSION_HEADER] = "wait"
             if progress:
                 request_headers.update(progress)
+            if turn_correlation:
+                request_headers.update(turn_correlation)
             resp = await self._session.post(
                 f"{base_url}/v1/event",
                 json=event.model_dump(mode="json"),

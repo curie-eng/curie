@@ -215,6 +215,7 @@ from .state import (
 from .subprocess_env import lock_process_environ
 from .tool_access import TurnToolAccess, front_can_use_tool, front_pre_tool_use_hooks
 from .tool_names import STATE_SERVER_NAME, platform_slack_tool_names
+from .turn_correlation import TurnCorrelation
 from .turn_progress import (
     PROGRESS_PREAMBLE,
     TurnProgress,
@@ -1246,6 +1247,7 @@ def build_runner(
         )
         approval_gate.memory_tools_mounted = memory_tools_mounted
     workspace_cwd = str(mounted_workspace) if mounted_workspace is not None else None
+    turn_correlation = TurnCorrelation()
     with _reuse_connector_yaml():
         derived_mcp_servers = derive_mcp_servers(
             config.session.plugin_dir,
@@ -1421,6 +1423,7 @@ def build_runner(
             derived_headers=derived_headers,
             env={**os.environ, **(sdk_env or {})},
             release=(spawn_env, os.environ),
+            turn=turn_correlation,
         )
         relay_held = hosted_header_values(cli_connector_servers)
         register_held_secrets(relay_held)
@@ -1929,6 +1932,7 @@ def build_runner(
             history_resumed=conversation_replay.present,
             progress_activity=progress_activity if progress is not None else None,
             turn_progress=turn_progress,
+            turn_correlation=turn_correlation,
             usage_reporter=usage_reporter,
             primary_model=config.model,
             connector_failures=connector_failures

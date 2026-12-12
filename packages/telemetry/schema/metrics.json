@@ -1482,6 +1482,8 @@
           "/v1/internal/identity/approval-grant/check",
           "/v1/internal/identity/binding-classification/check",
           "/channel-read",
+          "/channel-turns",
+          "/channel-turns/{turn_id}",
           "/channels/admission",
           "/channels/factory-slack/mapped-root",
           "/channels/token",
@@ -1635,6 +1637,7 @@
           "/v1/work-item-progress/{request_id}/handoff",
           "/v1/work-item-progress/{request_id}/usage",
           "/v1/work-item-progress/{request_id}/verification",
+          "/v1/channel-turns/{turn_id}/usage",
           "/v1/turn-progress/{progress_id}",
           "/v1/factory/cards/{token}.svg",
           "/v1/connector-proofs/exchange",
@@ -1684,7 +1687,7 @@
           "5xx"
         ]
       },
-      "cardinality_bound": 11120
+      "cardinality_bound": 11240
     },
     "curie.http.server.request.duration": {
       "type": "histogram",
@@ -1794,6 +1797,8 @@
           "/v1/internal/identity/approval-grant/check",
           "/v1/internal/identity/binding-classification/check",
           "/channel-read",
+          "/channel-turns",
+          "/channel-turns/{turn_id}",
           "/channels/admission",
           "/channels/factory-slack/mapped-root",
           "/channels/token",
@@ -1947,6 +1952,7 @@
           "/v1/work-item-progress/{request_id}/handoff",
           "/v1/work-item-progress/{request_id}/usage",
           "/v1/work-item-progress/{request_id}/verification",
+          "/v1/channel-turns/{turn_id}/usage",
           "/v1/turn-progress/{progress_id}",
           "/v1/factory/cards/{token}.svg",
           "/v1/connector-proofs/exchange",
@@ -1996,7 +2002,7 @@
           "5xx"
         ]
       },
-      "cardinality_bound": 11120
+      "cardinality_bound": 11240
     },
     "curie.http.server.active": {
       "type": "up_down_counter",
@@ -2106,6 +2112,8 @@
           "/v1/internal/identity/approval-grant/check",
           "/v1/internal/identity/binding-classification/check",
           "/channel-read",
+          "/channel-turns",
+          "/channel-turns/{turn_id}",
           "/channels/admission",
           "/channels/factory-slack/mapped-root",
           "/channels/token",
@@ -2259,6 +2267,7 @@
           "/v1/work-item-progress/{request_id}/handoff",
           "/v1/work-item-progress/{request_id}/usage",
           "/v1/work-item-progress/{request_id}/verification",
+          "/v1/channel-turns/{turn_id}/usage",
           "/v1/turn-progress/{progress_id}",
           "/v1/factory/cards/{token}.svg",
           "/v1/connector-proofs/exchange",
@@ -2301,7 +2310,7 @@
           "OTHER"
         ]
       },
-      "cardinality_bound": 2224
+      "cardinality_bound": 2248
     },
     "curie.background.loop": {
       "type": "counter",

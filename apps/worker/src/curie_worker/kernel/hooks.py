@@ -13,6 +13,7 @@ from aci_protocol import (
     TurnSource,
 )
 
+from .. import channel_turns
 from ..delivery_lease import DeliveryLease
 from ..hook_runs import HookRunOutcome, HookRunRecorder, HookRunRecorderError, HookRunState
 from ..runner_client import (
@@ -243,6 +244,10 @@ async def _start_turn_under_hook_control(
     )
     if progress is not None:
         extra["progress"] = progress
+    if self.record_channel_turns:
+        turn_headers = await channel_turns.attach_channel_turn(self._config)
+        if turn_headers:
+            extra["turn_correlation"] = turn_headers
     # ADR-0188: mint the memory credential here, after the claim, from the
     # same ``remaining_s`` the stream timeout is bound from.
     mint = constants._MEMORY_MINT.get()

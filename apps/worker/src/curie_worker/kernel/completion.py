@@ -21,7 +21,7 @@ from curie_channel_gateway.reply_errors import (
 )
 from curie_telemetry import agent_metric_label
 
-from .. import sweep
+from .. import channel_turns, sweep
 from ..behaviorpacks import (
     BehaviorPacks,
     sample_load,
@@ -118,6 +118,8 @@ async def _complete(
     entry stays pending for whoever now holds the fence. Without that, a turn
     whose settle was refused would be acked with no completion written at all.
     """
+    if self.record_channel_turns:
+        await channel_turns.finish_channel_turn(self._config, outcome, now=datetime.now(UTC))
     parsed = parse_work_item_event_id(qevent.event_id)
     run = (
         self._work_item_runs.get(parsed.request_id)

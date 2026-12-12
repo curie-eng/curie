@@ -19,7 +19,7 @@ from curie_internal import sandbox_token
 from curie_telemetry import agent_metric_label
 from opentelemetry.trace import SpanKind, StatusCode
 
-from .. import personal_execution, sweep
+from .. import channel_turns, personal_execution, sweep
 from ..behaviorpacks import (
     BehaviorPacks,
 )
@@ -313,6 +313,7 @@ async def _process_event(
     personal_token = constants._PERSONAL_LAUNCH.set(None)
     publication_token = constants._PUBLICATION_CONTEXT.set(None)
     progress_token = constants._TURN_PROGRESS.set(None)
+    channel_turn_token = channel_turns.CURRENT.set(None)
     try:
         if await self._markers.is_terminal(event_id):
             # ``is_terminal``, not ``is_done``: a DONE outbox record proves
@@ -1358,6 +1359,22 @@ async def _process_event(
         # surface, so only an eligible human Slack sandbox gets the boot
         # marker. _boots_differently fences adoption across this boundary.
         factory_work_item = self._is_factory_work_item_turn(event_id)
+        turn_agent = locals().get("agent_id")
+        turn_resolved = locals().get("resolved")
+        surface = (
+            channel_turns.channel_surface(qevent, factory_work_item=factory_work_item)
+            if isinstance(turn_agent, uuid.UUID)
+            else None
+        )
+        if surface is not None and isinstance(turn_agent, uuid.UUID):
+            channel_turns.CURRENT.set(
+                channel_turns.ChannelTurnPlan(
+                    agent_id=turn_agent,
+                    surface=surface,
+                    event_id=event_id,
+                    model_id=getattr(turn_resolved, "model", None),
+                )
+            )
         if (
             self._progress is not None
             and self._config.api_key
@@ -2216,6 +2233,7 @@ async def _process_event(
         constants._PERSONAL_LAUNCH.reset(personal_token)
         constants._PUBLICATION_CONTEXT.reset(publication_token)
         constants._TURN_PROGRESS.reset(progress_token)
+        channel_turns.CURRENT.reset(channel_turn_token)
         release_order()
         # Lower the assistant-thread "shimmer" raised above, on every exit
         # path (success, escalate, drop, or error). Best-effort and

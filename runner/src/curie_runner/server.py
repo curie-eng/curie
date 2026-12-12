@@ -607,6 +607,7 @@ async def _event(request: web.Request) -> web.StreamResponse:
             frame, parent=parent, turn_epoch=turn_epoch,
             admission_required=admission_header == "wait",
             progress=progress,
+            turn_correlation=request.headers,
         )
     ) as stream:
         async for line in stream:

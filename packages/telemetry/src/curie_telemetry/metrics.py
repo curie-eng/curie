@@ -441,6 +441,8 @@ _HTTP_OPERATIONS = [
     # @spec HTTP-INVOCATION-EXECUTION-22
     "/v1/internal/identity/binding-classification/check",
     "/channel-read",
+    "/channel-turns",
+    "/channel-turns/{turn_id}",
     "/channels/admission",
     "/channels/factory-slack/mapped-root",
     "/channels/token",
@@ -609,6 +611,7 @@ _HTTP_OPERATIONS = [
     "/v1/work-item-progress/{request_id}/usage",
     "/v1/work-item-progress/{request_id}/verification",
     # Deliberate progress from a running turn (ADR 0130).
+    "/v1/channel-turns/{turn_id}/usage",
     "/v1/turn-progress/{progress_id}",
     "/v1/factory/cards/{token}.svg",
     "/v1/connector-proofs/exchange",

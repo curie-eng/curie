@@ -29,7 +29,7 @@ import os
 import time
 import uuid
 from collections import OrderedDict
-from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable
+from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Mapping
 from dataclasses import replace
 
 import aiohttp
@@ -135,6 +135,7 @@ from .translate import (
     map_error_classification,
     translate_message,
 )
+from .turn_correlation import TurnCorrelation
 from .turn_progress import ProgressCapability, TurnProgress
 from .usage_report import UsageSink
 
@@ -506,6 +507,7 @@ class SessionRunner:
         usage_reporter: UsageSink | None = None,
         primary_model: str | None = None,
         turn_progress: TurnProgress | None = None,
+        turn_correlation: TurnCorrelation | None = None,
         memory_turn: MemoryTurn | None = None,
         channel_read: ChannelReadTurn | None = None,
         attachment_access: AttachmentAccessTurn | None = None,
@@ -576,6 +578,9 @@ class SessionRunner:
         # tool: opened with each turn's capability, closed when the turn ends.
         # None when the tool is not mounted (a factory execution).
         self._turn_progress = turn_progress
+        # The channel turn id the hosted connector relay reads on each call.
+        # None when this boot did not mount hosted connectors.
+        self._turn_correlation = turn_correlation
         self._ceiling = ceiling
         self._max_usd_per_day = max_usd_per_day
         self._tracer = tracer
@@ -1101,6 +1106,15 @@ class SessionRunner:
     async def _report_usage(self, message: ResultMessage) -> None:
         """Report turn usage without ever failing the turn or cancelling peers."""
 
+        if self._turn_correlation is not None:
+            try:
+                await self._turn_correlation.report(message, self._primary_model)
+            except Exception as exc:  # noqa: BLE001 - never fail the turn over a usage line
+                logger.warning(
+                    "channel turn usage failed session=%s error_class=%s",
+                    self._session_id,
+                    type(exc).__name__,
+                )
         if self._usage_reporter is None:
             return
         try:
@@ -1511,6 +1525,7 @@ class SessionRunner:
         turn_epoch: str | None = None,
         admission_required: bool = False,
         progress: ProgressCapability | None = None,
+        turn_correlation: Mapping[str, str] | None = None,
     ) -> AsyncGenerator[str]:
         """Run one turn, streaming ACI NDJSON lines and enforcing the budget.
 
@@ -1530,6 +1545,7 @@ class SessionRunner:
                 turn_epoch=turn_epoch,
                 admission_required=admission_required,
                 progress=progress,
+                turn_correlation=turn_correlation,
             )
         ) as stream:
             async for line in stream:
@@ -1561,6 +1577,7 @@ class SessionRunner:
         turn_epoch: str | None,
         admission_required: bool,
         progress: ProgressCapability | None,
+        turn_correlation: Mapping[str, str] | None,
     ) -> AsyncGenerator[str]:
         async with self._turn_lock:
             start = time.monotonic()
@@ -1580,6 +1597,8 @@ class SessionRunner:
             self._terminal_persistence_ran = False
             if self._turn_progress is not None:
                 self._turn_progress.open(progress)
+            if self._turn_correlation is not None:
+                self._turn_correlation.open(turn_correlation)
             # Not ready until turn-start connector recovery completes (#2634):
             # the turn is accepted and owns its epoch, but no query has been
             # sent, so steer is refused and a stop is recorded without an SDK
@@ -1990,6 +2009,8 @@ class SessionRunner:
                     self._channel_read.end()
                 if self._turn_progress is not None:
                     self._turn_progress.close()
+                if self._turn_correlation is not None:
+                    self._turn_correlation.close()
                 if self._approval_gate is not None:
                     self._approval_gate.clear_publication_context()
                 try:
@@ -2260,8 +2281,7 @@ class SessionRunner:
                     # positive total and would hide the later one.
                     held_for_background = True
                     end_invocation(state)
-                    if self._usage_reporter is not None:
-                        await self._usage_reporter.report(message, self._primary_model)
+                    await self._report_usage(message)
                     continue
                 budget_hit = tracker.exceeded
                 events = translate_message(
