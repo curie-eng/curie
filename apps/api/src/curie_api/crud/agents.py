@@ -2,7 +2,7 @@
 
 import uuid
 from collections.abc import Iterable
-from typing import Any
+from typing import Any, Literal
 
 from sqlalchemy import (
     delete,
@@ -14,12 +14,14 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
 from curie_api.schemas.agents import AgentCreate, HookPartitionConfig, SourceBindingConfig
+from curie_api.schemas.http_authority import HttpSelectionV1
 
 from .. import approver_tickets, identity_audit
 from ..approver_dm import dm_route
 from ..identity.http_invocation import (
     HttpInvocationRuntime,
     registered_binding_ids,
+    registered_external_source,
     tenant_selects_http_identity,
 )
 from ..models import (
@@ -31,6 +33,7 @@ from ..models import (
     Deployment,
     HostedConnectorRegistration,
     PublicationCandidateGroup,
+    TenantIdentityProvider,
     WorkItem,
     WorkspaceRecoveryGroup,
 )
@@ -301,7 +304,9 @@ async def check_requester_identity_invariant(
                 "every registration first",
             )
         return
-    missing = await http_identity_shortfall(session, agent, runtime=runtime)
+    missing = await http_identity_shortfall(
+        session, agent, runtime=runtime, purpose="connector_requester",
+    )
     if missing is not None:
         raise RequesterIdentityRefused(
             REQUESTER_IDENTITY_REQUIRES_HTTP_IDENTITY,
@@ -310,7 +315,11 @@ async def check_requester_identity_invariant(
 
 
 async def http_identity_shortfall(
-    session: AsyncSession, agent: Agent, *, runtime: object
+    session: AsyncSession,
+    agent: Agent,
+    *,
+    runtime: object,
+    purpose: Literal["connector_requester", "approval_separation", "approval_ticket"],
 ) -> str | None:
     """What the agent lacks for verified requester identity, or None.
 
@@ -319,20 +328,45 @@ async def http_identity_shortfall(
     approval route (ADR 0271 decision 6): the tenant's HTTP identity selection,
     and at least one of the agent's bindings listed in an operator receiver
     registration of the live runtime. Callers judge it inside the transaction
-    that holds the agent row lock and refuse with their own code.
+    that holds the agent row lock and refuse with their own code. The
+    connector flag can use a matching external invocation registration.
+    Approval separation requires an approval-capable receiver. For standalone
+    ticket registration, apply that receiver requirement only to agents with
+    an external source registration.
     """
 
-    if not await tenant_selects_http_identity(session, agent.tenant_id):
+    if purpose != "approval_ticket" and not await tenant_selects_http_identity(
+        session, agent.tenant_id,
+    ):
         return "the tenant's HTTP identity selection"
     registered = registered_binding_ids(runtime, agent.tenant_id)
-    bindings = await session.scalars(
-        select(AgentChannel.id).where(
+    bindings = (await session.scalars(
+        select(AgentChannel).where(
             AgentChannel.agent_id == agent.id, AgentChannel.tenant_id == agent.tenant_id
         )
-    )
-    if not any(str(binding) in registered for binding in bindings):
-        return "an operator receiver registration that lists one of this agent's bindings"
-    return None
+    )).all()
+    if any(str(binding.id) in registered for binding in bindings):
+        return None
+    if purpose == "approval_ticket" and not any(
+        registered_external_source(runtime, binding) is not None for binding in bindings
+    ):
+        return None
+    if purpose == "connector_requester":
+        selection = await session.scalar(select(TenantIdentityProvider.http_selection).where(
+            TenantIdentityProvider.tenant_id == agent.tenant_id,
+        ))
+        try:
+            authority = HttpSelectionV1.model_validate(selection)
+        except ValueError:
+            return "the tenant's active HTTP identity selection"
+        for binding in bindings:
+            source = registered_external_source(runtime, binding)
+            if (
+                source is not None and source.issuer == authority.issuer
+                and binding.endpoint is not None and binding.adapter is not None
+            ):
+                return None
+    return "an operator receiver registration that lists one of this agent's bindings"
 
 
 async def update_agent_connector_requester_identity(
@@ -524,10 +558,10 @@ async def update_agent_approval_routes(
     map carries any ``approver_ticket`` or ``separation`` key must send it,
     pins every registration's ceiling, bumps the version and writes one
     identity audit row per changed registration or exclusion, all in this one
-    commit. A written map holding static exclusion or an exemption on any
-    route, kept or newly enabled, also needs ``http_identity_shortfall`` to
-    find nothing missing against ``runtime``. The flag writer takes the same
-    row lock, so two writers that read one version cannot both commit. Writes
+    commit. Static exclusion and exemptions require an approval-capable
+    receiver. An external source registration also requires an
+    approval-capable receiver for ticket authority. The flag writer takes the
+    same row lock, so two writers that read one version cannot both commit. Writes
     with neither key keep the unversioned behavior and do not bump. Raises
     ``ApprovalRoutesRefused``.
     """
@@ -572,14 +606,27 @@ async def update_agent_approval_routes(
                 )
             except approver_tickets.ApproverTicketRefusal as exc:
                 raise ApprovalRoutesRefused(exc.status, exc.code, str(exc)) from None
-            if approver_tickets.separation_needs_http_identity(written):
-                missing = await http_identity_shortfall(session, locked, runtime=runtime)
+            ticket_authority = approver_tickets.has_ticket_authority(written)
+            separation_needs_receiver = approver_tickets.separation_needs_http_identity(written)
+            if ticket_authority or separation_needs_receiver:
+                missing = await http_identity_shortfall(
+                    session, locked, runtime=runtime,
+                    purpose=(
+                        "approval_separation" if separation_needs_receiver else "approval_ticket"
+                    ),
+                )
                 if missing is not None:
+                    if separation_needs_receiver:
+                        raise ApprovalRoutesRefused(
+                            422,
+                            approver_tickets.SEPARATION_REQUIRES_HTTP_IDENTITY,
+                            "enabling requester exclusion or an exempt_group on an approval "
+                            f"route requires {missing}",
+                        )
                     raise ApprovalRoutesRefused(
                         422,
-                        approver_tickets.SEPARATION_REQUIRES_HTTP_IDENTITY,
-                        "enabling requester exclusion or an exempt_group on an approval "
-                        f"route requires {missing}",
+                        approver_tickets.TICKET_REQUIRES_HTTP_IDENTITY,
+                        f"registering approval ticket authority requires {missing}",
                     )
             locked.approval_routes = written or None
             locked.connector_requester_identity_version = current + 1

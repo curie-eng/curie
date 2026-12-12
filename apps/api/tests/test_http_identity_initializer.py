@@ -12,6 +12,7 @@ import copy
 import importlib
 import json
 import uuid
+from importlib import metadata
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -123,6 +124,84 @@ def test_complete_operator_document_builds_the_runtime(tmp_path: Path) -> None:
     runtime = module.load_http_identity_runtime(str(tmp_path))
     assert type(runtime) is HttpInvocationRuntime
     assert repr(runtime) == "HttpInvocationRuntime()"
+
+
+async def verify_external_source_fixture(_proof: str) -> None:
+    return None
+
+
+def sync_external_source_fixture(_proof: str) -> None:
+    return None
+
+
+@pytest.mark.parametrize(
+    "problem",
+    [
+        None, "unknown", "duplicate_plugin", "sync", "duplicate_binding", "builtin",
+        "slack_binding", "slack_identity", "slack_namespace", "conflicting_namespace",
+        "issuer_length",
+    ],
+)
+def test_operator_selects_a_unique_external_source_authenticator(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, problem: str | None,
+) -> None:
+    """@spec HTTP-INVOCATION-EXECUTION-33."""
+    source = {
+        "schema_version": 1,
+        "receiver_id": str(uuid.uuid4()),
+        "generation": 1,
+        "tenant_id": TENANT,
+        "channel_identity_id": IDENTITY if problem == "slack_identity" else str(uuid.uuid4()),
+        "provider_installation_id": str(uuid.uuid4()),
+        "binding_id": BINDING if problem == "slack_binding" else str(uuid.uuid4()),
+        "kind": "acme-events" if problem != "builtin" else "discord",
+        "namespace": {
+            "id": NAMESPACE if problem == "slack_namespace" else str(uuid.uuid4()),
+            "authority": "", "kind": "account", "key": "acme",
+        },
+        "issuer": (
+            "https://identity.example.com/" + "a" * 2048
+            if problem == "issuer_length" else "https://identity.example.com"
+        ),
+        "authenticator": "acme-source",
+    }
+    function = (
+        "sync_external_source_fixture" if problem == "sync" else "verify_external_source_fixture"
+    )
+    entry = metadata.EntryPoint(
+        name="acme-source", value=f"{__name__}:{function}",
+        group="curie.channel_source_authenticator.v1",
+    )
+    available = () if problem == "unknown" else (entry,)
+    if problem == "duplicate_plugin":
+        available += (entry,)
+
+    def entry_points(*, group: str, name: str) -> metadata.EntryPoints:
+        return metadata.EntryPoints(available).select(group=group, name=name)
+
+    monkeypatch.setattr(metadata, "entry_points", entry_points)
+    sources = [source]
+    if problem in {"duplicate_binding", "conflicting_namespace"}:
+        sibling = {
+            **source,
+            "receiver_id": str(uuid.uuid4()),
+            "channel_identity_id": str(uuid.uuid4()),
+            "provider_installation_id": str(uuid.uuid4()),
+        }
+        if problem == "conflicting_namespace":
+            sibling["binding_id"] = str(uuid.uuid4())
+            sibling["namespace"] = {**source["namespace"], "key": "other"}
+        sources.append(sibling)
+    config = document(source_authenticators=sources)
+    if problem not in {"slack_binding", "slack_identity", "slack_namespace"}:
+        config["receivers"] = []
+    write(tmp_path, config)
+    if problem is None:
+        assert type(api().load_http_identity_runtime(str(tmp_path))) is HttpInvocationRuntime
+    else:
+        document_problems = {"builtin", "issuer_length"}
+        expected = "invalid_document" if problem in document_problems else "invalid_runtime"
+        assert refused(api(), tmp_path) == expected
 
 
 def mutate(path: str, value: Any) -> dict[str, Any]:
