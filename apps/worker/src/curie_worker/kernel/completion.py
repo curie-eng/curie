@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any, cast
 
@@ -19,6 +20,7 @@ from curie_channel_gateway.reply_errors import (
     DeletedReplyTargetError,
     ProviderEgressRefusedError,
 )
+from curie_channel_gateway.reply_transport import BestEffortUnreachableAck
 from curie_telemetry import agent_metric_label
 
 from .. import channel_turns, sweep
@@ -431,7 +433,12 @@ async def _complete(
             await self._post_coverage_notice(qevent, route, notice)
         acknowledged = await self._deliver_completion(record, generation=generation)
     if acknowledged and self.record_channel_turns:
-        await channel_turns.finish_channel_turn(self._config, outcome, now=datetime.now(UTC))
+        recorded = outcome
+        if outcome == "delivered" and not acknowledged.reply_acked:
+            recorded = "reply-unreachable"
+        await channel_turns.finish_channel_turn(
+            self._config, recorded, now=datetime.now(UTC)
+        )
     attributes = {
         "service.name": "curie-worker",
         "source": "worker",
@@ -573,16 +580,42 @@ def _record_agent_turn(self: Kernel, telemetry_outcome: str) -> str:
     return label
 
 
-async def _deliver_completion(self: Kernel, record: CompletionRecord, *, generation: str) -> bool:
-    """Emit a stored completion and clear it, or leave it owed. True on send.
+@dataclass(frozen=True)
+class _Delivery:
+    """Whether the outbox cleared, and whether the answer itself was acked.
 
-    The clear is compare-and-checked against ``generation`` -- the identity of
-    the record this caller actually read -- so a pass holding a stale record
+    A best-effort unreachable ack clears the outbox and is still not a
+    delivery: the person never received the reply.
+    """
+
+    cleared: bool
+    reply_acked: bool
+
+    def __bool__(self) -> bool:
+        return self.cleared
+
+
+_UNCONFIRMED = _Delivery(cleared=False, reply_acked=False)
+
+
+async def _deliver_completion(
+    self: Kernel, record: CompletionRecord, *, generation: str
+) -> _Delivery:
+    """Emit a stored completion and clear it, or leave it owed.
+
+    Truthy when the outbox cleared. ``reply_acked`` is true only when the
+    answer, if there was one, came back as a real provider ack. An approval
+    resume whose endpoint is unreachable returns ``BestEffortUnreachableAck``
+    and does not count.
+
+    The clear is compare-and-checked against ``generation``, the identity of
+    the record this caller actually read, so a pass holding a stale record
     can never delete the fresh one a concurrent retry wrote for the same
     event id.
     """
     try:
         completed = record.event
+        reply_acked = record.answer is None
         if record.answer is not None:
             self._terminal_reply_attempted.add(record.event_id)
             ack = await ObservedReplySink(self._sink).emit(
@@ -590,6 +623,7 @@ async def _deliver_completion(self: Kernel, record: CompletionRecord, *, generat
                 route=record.route,
                 best_effort_unreachable=record.answer_best_effort,
             )
+            reply_acked = not isinstance(ack, BestEffortUnreachableAck)
             if ack.ref and completed.target.reply_ref is None:
                 completed = completed.model_copy(
                     update={"target": completed.target.model_copy(update={"reply_ref": ack.ref})}
@@ -600,7 +634,7 @@ async def _deliver_completion(self: Kernel, record: CompletionRecord, *, generat
             record, generation=generation, reason=exc.reason
         ):
             logger.warning("turn.completed dead-lettered: %s", exc.reason)
-        return False
+        return _UNCONFIRMED
     except ProviderEgressRefusedError:
         try:
             await self._markers.note_provider_egress_refusal(record.event_id, generation=generation)
@@ -614,7 +648,7 @@ async def _deliver_completion(self: Kernel, record: CompletionRecord, *, generat
             "turn.completed provider egress refused for %s; the outbox record stands",
             record.event_id,
         )
-        return False
+        return _UNCONFIRMED
     except Exception as exc:  # noqa: BLE001 - the turn is already durably done
         try:
             await self._markers.clear_completion_cause(record.event_id, generation=generation)
@@ -629,9 +663,9 @@ async def _deliver_completion(self: Kernel, record: CompletionRecord, *, generat
             record.event_id,
             exc,
         )
-        return False
+        return _UNCONFIRMED
     await self._markers.clear_completion(record.event_id, generation=generation)
-    return True
+    return _Delivery(cleared=True, reply_acked=reply_acked)
 
 
 async def _reemit_pending_completion(self: Kernel, event_id: str) -> None:

@@ -24,10 +24,12 @@ from aiohttp import web
 from aiohttp.test_utils import TestServer
 from alembic import command
 from alembic.config import Config
+from channel_protocol.reply import ReplyAck, ReplyEvent
 from claude_agent_sdk import AssistantMessage, ResultMessage, TextBlock, ToolUseBlock
 from curie_api.config import get_settings
 from curie_api.main import create_app as create_api
 from curie_api.resumequeue import resume_event_id
+from curie_channel_gateway.reply_transport import BestEffortUnreachableAck
 from curie_internal.turn_correlation import TURN_ID_HEADER
 from curie_runner.approval import ApprovalGate
 from curie_runner.fake import FakeModelSession, call_connectors
@@ -459,5 +461,102 @@ def test_channel_turn_records_the_id_the_connector_received(
         assert body["cache_write_tokens"] == 1
         assert "cost" not in body
         assert "price" not in body
+
+    asyncio.run(scenario())
+
+
+class _UnreachableSink:
+    """The provider transport when an approval resume cannot reach the endpoint.
+
+    A best-effort call returns the same ack the HTTP reply adapter returns
+    when the endpoint is unreachable. Every other emit is a normal ack.
+    """
+
+    async def emit(
+        self,
+        event: ReplyEvent,
+        *,
+        route: object,
+        best_effort_unreachable: bool = False,
+    ) -> ReplyAck:
+        del event, route
+        if best_effort_unreachable:
+            return BestEffortUnreachableAck(ref=None)
+        return ReplyAck(ref=None)
+
+
+def test_an_unreachable_resume_reply_is_not_delivered(
+    make_harness, channel_api: tuple[str, str]
+) -> None:
+    api_url, database_url = channel_api
+
+    async def scenario() -> None:
+        seen: list[str | None] = []
+        connector, servers, stop = await _connector(seen)
+        holder = TurnCorrelation()
+        gate = ApprovalGate(required=frozenset({_GATED}))
+        model = _Model(servers, holder, gate)
+        runner = SessionRunner(
+            session_factory=lambda: model,
+            tracer=RunTracer(None),
+            classifier=SideEffectClassifier(),
+            trace_name="channel-turn-unreachable",
+            ceiling=0,
+            max_usd_per_day=None,
+            held_secrets=frozenset(),
+            approval_gate=gate,
+            turn_correlation=holder,
+        )
+        headers = {"X-API-Key": get_settings().api_key}
+        async with httpx.AsyncClient(base_url=api_url, timeout=10) as http:
+            created = await http.post(
+                "/agents",
+                json={
+                    "name": "acmeunreach",
+                    "channel": {"kind": "slack", "address": "C0EXAMPLE3"},
+                },
+                headers=headers,
+            )
+            assert created.status_code == 201, created.text
+            agent_id = uuid.UUID(created.json()["id"])
+            approvals = _Approvals(database_url)
+            try:
+                async with make_harness(
+                    runner_app=create_app(runner),
+                    binding=_Binding(agent_id, email=False),
+                    approvals=approvals,
+                    api_base_url=api_url,
+                    shimmer=False,
+                    sink=_UnreachableSink(),
+                ) as harness:
+                    harness.kernel.record_channel_turns = True
+                    first = qevent(
+                        "Check the sample",
+                        thread="th-unreach-1",
+                        event_id="unreach-origin",
+                        kind="slack",
+                        channel="C0EXAMPLE1",
+                        placeholder="p-1",
+                    )
+                    await harness.kernel.process_event(first)
+                    assert approvals.ids, "the pause did not open an approval"
+                    resume = qevent(
+                        "The sample is approved",
+                        thread="th-unreach-2",
+                        event_id=resume_event_id(approvals.ids[0]),
+                        kind="slack",
+                        channel="C0EXAMPLE1",
+                        placeholder="p-2",
+                    )
+                    await harness.kernel.process_event(resume)
+                    record = await http.get(f"/channel-turns/{seen[0]}", headers=headers)
+            finally:
+                stop.set()
+                await connector.close()
+        assert record.status_code == 200, record.text
+        body = record.json()
+        assert body["replied_at"] is None
+        assert body["outcome"] != "delivered"
+        assert body["outcome"] == "reply-unreachable"
 
     asyncio.run(scenario())
