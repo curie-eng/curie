@@ -9,8 +9,9 @@ import type { FactoryTab } from "../../state/types";
 import { FactoryDetail } from "./FactoryDetail";
 import { WiredFactoryAutonomy } from "./WiredFactoryAutonomy";
 import { WiredFactoryAgent } from "./WiredFactoryAgent";
+import { WiredFactoryOnItsOwn, WaitingLink } from "./WiredFactoryOnItsOwn";
 import { WiredWorkItems } from "./WiredWorkItems";
-import { ExtLink, REFETCH_MS, StatePill, issueRef, type State } from "./factoryParts";
+import { ExtLink, OriginChip, REFETCH_MS, StatePill, issueRef, type State } from "./factoryParts";
 
 // Factory: the one console page for factory work (#6201). A tab row over one
 // agent selector. State and cause strings come straight from the API and are
@@ -19,6 +20,7 @@ import { ExtLink, REFETCH_MS, StatePill, issueRef, type State } from "./factoryP
 // Adding a tab is one line here, plus its case in `FactoryTabs`.
 const TABS: [FactoryTab, string][] = [
   ["overview", "Overview"],
+  ["on-its-own", "On its own"],
   ["autonomy", "Autonomy"],
   ["work-items", "Work items"],
   ["agent", "Agent"],
@@ -164,6 +166,8 @@ function FactoryTabs({
           </div>
         </div>
       );
+    case "on-its-own":
+      return <WiredFactoryOnItsOwn key={agentId} agentId={agentId} />;
     case "work-items":
       return <WiredWorkItems key={agentId} agentId={agentId} />;
     case "agent":
@@ -241,9 +245,7 @@ function Overview({ items, query }: { items: WorkItemOutcome[]; query: Parameter
                   {g.waiting.map((i) => (
                     <Line key={i.id} item={i} selected={i.id === selectedId} onSelect={setSelectedId}>
                       <span style={{ color: C.muted, fontSize: 12 }}>{`${i.actionable_cause} · ${ago(fetchedAt, i.updated_at)}`}</span>
-                      <ExtLink href={i.tracker.url} style={{ fontSize: 12 }}>
-                        open the issue
-                      </ExtLink>
+                      <WaitingLink item={i} />
                     </Line>
                   ))}
                 </section>
@@ -347,6 +349,7 @@ function Line({
       </ExtLink>
       <span style={{ minWidth: 0, overflowWrap: "anywhere" }}>{item.title ?? ref}</span>
       <StatePill state={item.state} />
+      <OriginChip item={item} />
       {children}
     </div>
   );

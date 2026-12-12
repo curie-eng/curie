@@ -449,6 +449,26 @@ export async function getWorkItemUsage(id: string): Promise<WorkItemUsage> {
   return jsonOrThrow<WorkItemUsage>(resp);
 }
 
+// ---- Scheduled routines (hooks) of one agent ----
+
+export type AgentSchedules = Schemas["AgentSchedulesOut"];
+export type ScheduleHook = Schemas["ScheduleHookOut"];
+export type HookRunReason = NonNullable<ScheduleHook["last_reason"]>;
+
+export async function listSchedules(agent: string): Promise<AgentSchedules[]> {
+  const resp = await request(`/schedules${query({ agent })}`);
+  return (await jsonOrThrow<Schemas["ScheduleListOut"]>(resp)).schedules;
+}
+
+// Pause or resume one hook. A refusal (409) throws an ApiError with its detail.
+export async function setSchedulePaused(agent: string, name: string, paused: boolean): Promise<void> {
+  const resp = await request(
+    `/schedules/${encodeURIComponent(agent)}/${encodeURIComponent(name)}/${paused ? "pause" : "resume"}`,
+    { method: "POST" },
+  );
+  await jsonOrThrow<Schemas["ScheduleControlOut"]>(resp);
+}
+
 // ---- Factory work-item decisions (ADR 0299) ----
 //
 // A governed factory repair above its workflow's autonomy level stops and asks.

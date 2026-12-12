@@ -16,7 +16,7 @@ export type Nav =
 export type Env = "prod" | "dev";
 
 export type ObsTab = "traces" | "metrics" | "logs" | "usage" | "cost" | "approvals";
-export type FactoryTab = "overview" | "autonomy" | "work-items" | "agent";
+export type FactoryTab = "overview" | "on-its-own" | "autonomy" | "work-items" | "agent";
 export type ModalKind = "new-agent";
 
 // A plugin-format validator issue, surfaced inline when a wired deploy is
