@@ -8,6 +8,7 @@ import logging
 import sys
 import uuid
 from collections.abc import Iterator
+from contextlib import asynccontextmanager
 from importlib import metadata
 from types import SimpleNamespace
 from typing import Any
@@ -19,11 +20,11 @@ from aci_protocol import STREAM_PAYLOAD_FIELD, QueuedTurn
 from approval_answer_support import without_http_selection
 from curie_api import agent_role_policy, channel_token
 from curie_api.config import get_settings
+from curie_api.identity import http_invocation
 from curie_api.identity.http_credential_registry import build_provider_credential_registry
 from curie_api.identity.http_invocation import build_http_invocation_runtime
 from curie_api.identity.http_transport import HttpIdentityClient, ProviderBearer
 from curie_api.identity.source_authenticator import SourceAttestationV1, SourceRegistrationV1
-from curie_api.identity_fence import FENCE_KEY
 from curie_api.main import create_app
 from curie_api.models import AgentChannel, ConsoleSession, IdentityAuditEvent, Principal
 from curie_internal.identity_authority import (
@@ -675,8 +676,19 @@ def test_signed_expected_identity_match_enqueues(
         assert valkey.xlen(runs_stream) == 1
 
 
-def _fence(valkey: redis.Redis) -> bytes | str | None:
-    return valkey.get(FENCE_KEY)
+def _mutation_entries(monkeypatch: pytest.MonkeyPatch) -> list[int]:
+    """Count calls to the identity writer. A mismatch must not enter it."""
+    counted = [0]
+    original = http_invocation.identity_fence.mutation
+
+    @asynccontextmanager
+    async def spy(*args: Any, **kwargs: Any):
+        counted[0] += 1
+        async with original(*args, **kwargs) as session:
+            yield session
+
+    monkeypatch.setattr(http_invocation.identity_fence, "mutation", spy)
+    return counted
 
 
 def test_signed_expected_subject_mismatch_refuses_before_enqueue(
@@ -684,6 +696,7 @@ def test_signed_expected_subject_mismatch_refuses_before_enqueue(
     valkey: redis.Redis,
     runs_stream: str,
     caplog: pytest.LogCaptureFixture,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     case = external_source
     audits = _audit_rows()
@@ -694,13 +707,13 @@ def test_signed_expected_subject_mismatch_refuses_before_enqueue(
             case.body, case.registration, generation,
             **_expectation(ISSUER, OTHER_SUBJECT),
         )
-        fence = _fence(valkey)
+        entries = _mutation_entries(monkeypatch)
         refused = membership._post(client, token, case.body, proof)
         assert refused.status_code == 403, refused.text
         _assert_mismatch(refused, caplog)
         again = membership._post(client, token, case.body, proof)
         _assert_mismatch(again, caplog)
-        assert _fence(valkey) == fence
+        assert entries[0] == 0
         _unchanged(valkey, runs_stream, case.binding, audits)
 
 
@@ -752,6 +765,7 @@ def test_expected_identity_refuses_unresolved_service_sender(
     runs_stream: str,
     synthetic_provider: SimpleNamespace,
     caplog: pytest.LogCaptureFixture,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     case = external_source
     audits = _audit_rows()
@@ -764,10 +778,10 @@ def test_expected_identity_refuses_unresolved_service_sender(
             case.body, case.registration, generation,
             **_expectation(ISSUER, membership.SUBJECT),
         )
-        fence = _fence(valkey)
+        entries = _mutation_entries(monkeypatch)
         refused = membership._post(client, token, case.body, proof)
         _assert_mismatch(refused, caplog)
-        assert _fence(valkey) == fence
+        assert entries[0] == 0
         _unchanged(valkey, runs_stream, case.binding, audits)
 
 
@@ -777,6 +791,7 @@ def test_expected_identity_refuses_resolved_subject_longer_than_canonical(
     runs_stream: str,
     synthetic_provider: SimpleNamespace,
     caplog: pytest.LogCaptureFixture,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     case = external_source
     audits = _audit_rows()
@@ -788,10 +803,10 @@ def test_expected_identity_refuses_resolved_subject_longer_than_canonical(
             case.body, case.registration, generation,
             **_expectation(ISSUER, membership.SUBJECT),
         )
-        fence = _fence(valkey)
+        entries = _mutation_entries(monkeypatch)
         refused = membership._post(client, token, case.body, proof)
         _assert_mismatch(refused, caplog)
-        assert _fence(valkey) == fence
+        assert entries[0] == 0
         _unchanged(valkey, runs_stream, case.binding, audits)
 
 
