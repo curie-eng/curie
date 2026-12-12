@@ -311,7 +311,7 @@ function MemoryBody({
         title="Memory"
         sub={
           section === "rules" && scope
-            ? `What this factory has learned on ${scope.label}. A rule applies only after someone who can merge here accepts it.`
+            ? `What this coworker has learned on ${scope.label}. A rule applies only after someone who can merge here accepts it.`
             : undefined
         }
         right={
@@ -391,7 +391,7 @@ function MemoryBody({
                   <RuleCard key={rule.id} rule={rule} refusal={refusals[rule.id]?.text}>
                     <div style={{ display: "flex", gap: 18, flexWrap: "wrap", ...meta }}>
                       <span>Scope: this repository</span>
-                      <span>Applies to: every factory run here, for everyone</span>
+                      <span>Applies to: every coworker run here, for everyone</span>
                     </div>
                     <div style={{ display: "flex", alignItems: "center", gap: 8, marginTop: 12 }}>
                       <Button

@@ -997,8 +997,12 @@ def _stack_base(
 
 
 @pytest.fixture
-def stack(clean_db: None, monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Iterator[Stack]:
-    with _stack_base(monkeypatch, tmp_path, github=httpx.MockTransport(GitHubAPI().handle)) as base:
+def stack(
+    clean_db: None, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, request: pytest.FixtureRequest
+) -> Iterator[Stack]:
+    github = GitHubAPI()
+    github.visibility = getattr(request, "param", "public")
+    with _stack_base(monkeypatch, tmp_path, github=httpx.MockTransport(github.handle)) as base:
         built = Stack(
             client=base.client,
             slack=base.slack,

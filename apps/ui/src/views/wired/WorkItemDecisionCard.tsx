@@ -114,16 +114,16 @@ function WorkflowReadback({ agentId, decision }: { agentId: string; decision: Wo
   let text: string;
   if (query.isPending) text = "Loading the workflow's level…";
   else if (query.error) text = `Could not load the workflow's level: ${query.error instanceof Error ? query.error.message : String(query.error)}`;
-  else if (!policy || !workflow) text = "This workflow is no longer enrolled in the factory's autonomy policy.";
+  else if (!policy || !workflow) text = "This workflow is no longer enrolled in the coworker's autonomy policy.";
   else {
     const name = policy.levels.find((l) => l.level === workflow.effective.level)?.name ?? `Level ${workflow.effective.level}`;
     if (workflow.effective.source === "override") {
       text = `Workflow level now: ${name} (explicit), changed by ${workflow.updated_by.login}`;
     } else {
       const byDefault = policy.default.updated_by
-        ? `factory default changed by ${policy.default.updated_by.login}`
-        : "factory default never changed";
-      text = `Workflow level now: ${name} (inherited from the factory default), ${byDefault}; workflow setting changed by ${workflow.updated_by.login}`;
+        ? `coworker default changed by ${policy.default.updated_by.login}`
+        : "coworker default never changed";
+      text = `Workflow level now: ${name} (inherited from the coworker default), ${byDefault}; workflow setting changed by ${workflow.updated_by.login}`;
     }
   }
   return (
@@ -166,7 +166,7 @@ export function WorkItemDecisionCard({
   const offersAlways = decision.offered.includes("always") && proposed !== null;
   const workflow = decision.workflow;
   const where = `${workflow.repository.path} workflow ${workflow.workflow_id}`;
-  const effectiveHow = decision.effective.source === "override" ? "explicit" : "inherited from the factory default";
+  const effectiveHow = decision.effective.source === "override" ? "explicit" : "inherited from the coworker default";
 
   const answer = async (choice: WorkItemDecisionChoice) => {
     if (busy) return;
