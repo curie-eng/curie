@@ -1,43 +1,41 @@
 """Ordinary channel turns operators join to a hosted connector call.
 
 ``POST /channel-turns`` (internal worker token) opens a turn, or returns the
-one already stored for that agent and originating event. An approval resume
-event id resolves through the approval's ``dedupe_key``, so the pause and the
-resume share one id.
+one already stored for that agent and originating event. The worker may name
+the id. An approval resume walks the approval chain back to the event that
+opened the turn, bounded so a cycle cannot run away, and returns that row.
 
-``POST /v1/channel-turns/{id}/usage`` (a ``channel.turn`` sandbox token bound
-to that id) adds one segment's token counts. Posting the same segment id
-again replaces that segment and recomputes the sums.
+``POST /channel-turns/{id}/usage`` (the same worker token) adds one segment's
+token counts. Posting the same segment id again replaces that segment and
+recomputes the sums. A missing row is created from the identity on the body.
 
 ``PATCH /channel-turns/{id}`` records the outcome and, when the worker sends
-them, the end time and the final reply time.
+them, the end time and the final reply time. The worker sends those clocks
+only after the provider has acknowledged the reply.
 
-``GET /channel-turns/{id}`` (platform key) is the operator read. It publishes
-the id, agent, surface, times, outcome, model, and token counts. It has no
-price or cost field.
+``GET /channel-turns/{id}`` (platform key) is the operator read. Any holder
+of the platform key can read any turn in the installation, the same as other
+operator reads. It publishes the id, agent, surface, times, outcome, model,
+and token counts. It has no price or cost field.
 """
 
 from __future__ import annotations
 
 import uuid
 from datetime import datetime
-from typing import Annotated, Any, cast
+from typing import Any, cast
 
-from curie_internal import sandbox_token
-from curie_internal.turn_correlation import TURN_USAGE_SCOPE
-from fastapi import APIRouter, Depends, Header, HTTPException, Response, status
+from fastapi import APIRouter, Depends, HTTPException, Response, status
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 
 from ..auth import require_internal_worker_token, require_platform_key
-from ..config import get_settings
 from ..deps import SessionDep
 from ..models import Approval, ChannelTurn
 from ..resumequeue import parse_resume_event_id
 
 router = APIRouter(prefix="/channel-turns", tags=["channel-turns"])
-usage_router = APIRouter(prefix="/v1/channel-turns", tags=["channel-turns"])
 
 _SURFACES = frozenset({"slack", "email"})
 _COUNT_FIELDS = (
@@ -47,6 +45,7 @@ _COUNT_FIELDS = (
     "cache_write_tokens",
 )
 _MAX_SEGMENTS = 32
+_MAX_ORIGIN_HOPS = 8
 
 
 class _Strict(BaseModel):
@@ -54,6 +53,7 @@ class _Strict(BaseModel):
 
 
 class ChannelTurnOpen(_Strict):
+    id: uuid.UUID | None = None
     agent_id: uuid.UUID
     surface: str
     event_id: str = Field(min_length=1, max_length=512)
@@ -64,6 +64,9 @@ class ChannelTurnPatch(_Strict):
     outcome: str = Field(min_length=1, max_length=64)
     ended_at: datetime | None = None
     replied_at: datetime | None = None
+    agent_id: uuid.UUID | None = None
+    surface: str | None = None
+    event_id: str | None = Field(default=None, min_length=1, max_length=512)
 
 
 class UsageModel(_Strict):
@@ -82,6 +85,9 @@ class ChannelTurnUsage(_Strict):
     cached_input_tokens: int = Field(ge=0)
     cache_write_tokens: int = Field(ge=0)
     models: list[UsageModel] = Field(default_factory=list, max_length=8)
+    agent_id: uuid.UUID | None = None
+    surface: str | None = None
+    event_id: str | None = Field(default=None, min_length=1, max_length=512)
 
 
 class ChannelTurnOut(_Strict):
@@ -132,15 +138,61 @@ async def _by_origin(
 
 
 async def _origin_event_id(session: SessionDep, event_id: str) -> str:
-    """The queue event that opened the turn, following an approval resume."""
+    """The queue event that opened the turn, walking every approval hop."""
 
-    approval_id = parse_resume_event_id(event_id)
-    if approval_id is None:
-        return event_id
-    approval = await session.get(Approval, approval_id)
-    if approval is None or not approval.dedupe_key:
-        return event_id
-    return approval.dedupe_key
+    current = event_id
+    seen: set[str] = set()
+    for _ in range(_MAX_ORIGIN_HOPS):
+        if current in seen:
+            return current
+        seen.add(current)
+        approval_id = parse_resume_event_id(current)
+        if approval_id is None:
+            return current
+        approval = await session.get(Approval, approval_id)
+        if approval is None or not approval.dedupe_key:
+            return current
+        current = approval.dedupe_key
+    return current
+
+
+def _json(row: ChannelTurn, code: int) -> Response:
+    return Response(
+        content=_out(row).model_dump_json(),
+        media_type="application/json",
+        status_code=code,
+    )
+
+
+async def _insert(
+    session: SessionDep,
+    *,
+    turn_id: uuid.UUID,
+    agent_id: uuid.UUID,
+    surface: str,
+    origin: str,
+    model_id: str | None,
+) -> ChannelTurn:
+    row = ChannelTurn(
+        id=turn_id,
+        agent_id=agent_id,
+        surface=surface,
+        event_id=origin,
+        model_id=model_id,
+        segments=[],
+    )
+    session.add(row)
+    try:
+        await session.flush()
+    except IntegrityError:
+        await session.rollback()
+        existing = await _by_origin(session, agent_id, origin)
+        if existing is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND, detail="agent not found"
+            ) from None
+        return existing
+    return row
 
 
 @router.post("", dependencies=[Depends(require_internal_worker_token)])
@@ -150,38 +202,50 @@ async def open_channel_turn(body: ChannelTurnOpen, session: SessionDep) -> Respo
     origin = await _origin_event_id(session, body.event_id)
     existing = await _by_origin(session, body.agent_id, origin)
     if existing is not None:
-        return Response(
-            content=_out(existing).model_dump_json(),
-            media_type="application/json",
-            status_code=status.HTTP_200_OK,
-        )
-    row = ChannelTurn(
+        return _json(existing, status.HTTP_200_OK)
+    row = await _insert(
+        session,
+        turn_id=body.id or uuid.uuid4(),
         agent_id=body.agent_id,
         surface=body.surface,
-        event_id=origin,
+        origin=origin,
         model_id=body.model_id,
-        segments=[],
     )
-    session.add(row)
-    try:
-        await session.commit()
-    except IntegrityError:
-        await session.rollback()
-        existing = await _by_origin(session, body.agent_id, origin)
-        if existing is None:
-            raise HTTPException(
-                status_code=status.HTTP_404_NOT_FOUND, detail="agent not found"
-            ) from None
-        return Response(
-            content=_out(existing).model_dump_json(),
-            media_type="application/json",
-            status_code=status.HTTP_200_OK,
-        )
+    await session.commit()
     await session.refresh(row)
-    return Response(
-        content=_out(row).model_dump_json(),
-        media_type="application/json",
-        status_code=status.HTTP_201_CREATED,
+    created = row.id == body.id if body.id is not None else True
+    return _json(row, status.HTTP_201_CREATED if created else status.HTTP_200_OK)
+
+
+async def _row_for_write(
+    session: SessionDep,
+    turn_id: uuid.UUID,
+    *,
+    agent_id: uuid.UUID | None,
+    surface: str | None,
+    event_id: str | None,
+    model_id: str | None,
+) -> ChannelTurn:
+    row = await session.scalar(
+        select(ChannelTurn).where(ChannelTurn.id == turn_id).with_for_update()
+    )
+    if row is not None:
+        return row
+    if agent_id is None or surface is None or event_id is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="turn not found")
+    if surface not in _SURFACES:
+        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail="surface")
+    origin = await _origin_event_id(session, event_id)
+    existing = await _by_origin(session, agent_id, origin)
+    if existing is not None:
+        return existing
+    return await _insert(
+        session,
+        turn_id=turn_id,
+        agent_id=agent_id,
+        surface=surface,
+        origin=origin,
+        model_id=model_id,
     )
 
 
@@ -189,9 +253,14 @@ async def open_channel_turn(body: ChannelTurnOpen, session: SessionDep) -> Respo
 async def patch_channel_turn(
     turn_id: uuid.UUID, body: ChannelTurnPatch, session: SessionDep
 ) -> ChannelTurnOut:
-    row = await session.get(ChannelTurn, turn_id)
-    if row is None:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="turn not found")
+    row = await _row_for_write(
+        session,
+        turn_id,
+        agent_id=body.agent_id,
+        surface=body.surface,
+        event_id=body.event_id,
+        model_id=None,
+    )
     row.outcome = body.outcome
     if "ended_at" in body.model_fields_set and body.ended_at is not None:
         row.ended_at = body.ended_at
@@ -244,32 +313,22 @@ def _apply_segment(row: ChannelTurn, body: ChannelTurnUsage) -> None:
         row.model_id = body.model_id
 
 
-@usage_router.post("/{turn_id}/usage", status_code=status.HTTP_204_NO_CONTENT)
+@router.post(
+    "/{turn_id}/usage",
+    status_code=status.HTTP_204_NO_CONTENT,
+    dependencies=[Depends(require_internal_worker_token)],
+)
 async def record_channel_turn_usage(
-    turn_id: uuid.UUID,
-    body: ChannelTurnUsage,
-    session: SessionDep,
-    token: Annotated[str | None, Header(alias="X-API-Key")] = None,
+    turn_id: uuid.UUID, body: ChannelTurnUsage, session: SessionDep
 ) -> Response:
-    settings = get_settings()
-    if (
-        sandbox_token.decode(
-            token or "",
-            settings.api_key,
-            agent=str(turn_id),
-            scope=TURN_USAGE_SCOPE,
-        )
-        is None
-    ):
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="missing or invalid turn usage token",
-        )
-    row = await session.scalar(
-        select(ChannelTurn).where(ChannelTurn.id == turn_id).with_for_update()
+    row = await _row_for_write(
+        session,
+        turn_id,
+        agent_id=body.agent_id,
+        surface=body.surface,
+        event_id=body.event_id,
+        model_id=body.model_id,
     )
-    if row is None:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="turn not found")
     _apply_segment(row, body)
     await session.commit()
     return Response(status_code=status.HTTP_204_NO_CONTENT)

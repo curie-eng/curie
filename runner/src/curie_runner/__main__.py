@@ -1403,6 +1403,7 @@ def build_runner(
                     failures,
                     reprobe_servers,
                     {**(reprobe_env or {}), **reprobe_grant} if reprobe_grant else reprobe_env,
+                    turn_id=turn_correlation.turn_id,
                 )
 
             connector_reprobe = reprobe
@@ -1866,6 +1867,7 @@ def build_runner(
                     name: derived_mcp_servers[name]
                     for name in proxied_connector_servers(derived_mcp_servers)
                 },
+                turn=turn_correlation,
                 # The real session's cwd, so a scripted write lands in the
                 # mounted checkout a factory turn publishes (#5429).
                 cwd=workspace_cwd,

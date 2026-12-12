@@ -1,19 +1,22 @@
 """Open and finish the operator record for one ordinary channel turn.
 
 The record's id is the ``X-Curie-Turn-Id`` the runner puts on each hosted
-connector call during the turn. An approval resume sends its own queue event
-id. The API resolves that id through the approval's ``dedupe_key`` and
-returns the record the original turn opened, so the header does not change.
+connector call during the turn. The worker mints that id before it asks the
+API to store the row. An approval resume sends its own queue event id. The
+API walks the approval chain back to the event that opened the turn and
+returns that row, so the header does not change.
 
-Factory runs are not channel turns. They keep the run identity on the caller
-token and this module does not open a record for them.
+The runner returns each segment's token counts with the turn result. This
+module records them on the worker token, keyed by the segment's queue event
+id. Factory runs are not channel turns. They keep the run identity on the
+caller token and this module does not open a record for them.
 """
 
 from __future__ import annotations
 
 import logging
-import time
 import uuid
+from collections.abc import Mapping
 from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -22,16 +25,8 @@ from typing import Any
 import httpx
 from aci_protocol import QueuedTurn, TurnSource
 from aci_protocol.turn import CLUSTER_MESSAGE_ADAPTER
-from curie_internal import sandbox_token
-from curie_internal.turn_correlation import (
-    TURN_ID_HEADER,
-    TURN_SEGMENT_HEADER,
-    TURN_USAGE_SCOPE,
-    TURN_USAGE_TOKEN_HEADER,
-    TURN_USAGE_URL_HEADER,
-)
+from curie_internal.turn_correlation import TURN_ID_HEADER, TURN_SEGMENT_HEADER
 
-from .binding import SANDBOX_TOKEN_TTL_SECONDS
 from .config import WorkerConfig
 
 logger = logging.getLogger(__name__)
@@ -102,6 +97,7 @@ async def _post_open(config: WorkerConfig, plan: ChannelTurnPlan) -> str | None:
     if headers is None:
         return None
     payload: dict[str, Any] = {
+        "id": plan.turn_id,
         "agent_id": str(plan.agent_id),
         "surface": plan.surface,
         "event_id": plan.event_id,
@@ -128,40 +124,86 @@ async def _post_open(config: WorkerConfig, plan: ChannelTurnPlan) -> str | None:
     return turn_id
 
 
-def correlation_headers(config: WorkerConfig, plan: ChannelTurnPlan) -> dict[str, str] | None:
+def correlation_headers(plan: ChannelTurnPlan) -> dict[str, str] | None:
     """Runner control headers for a turn that already has an id."""
 
     if plan.turn_id is None:
         return None
-    headers = {
+    return {
         TURN_ID_HEADER: plan.turn_id,
         TURN_SEGMENT_HEADER: plan.event_id,
     }
-    if not config.api_key:
-        return headers
-    issued = int(time.time())
-    headers[TURN_USAGE_URL_HEADER] = (
-        config.runner_facing_api_base_url.rstrip("/")
-        + f"/v1/channel-turns/{plan.turn_id}/usage"
-    )
-    headers[TURN_USAGE_TOKEN_HEADER] = sandbox_token.mint(
-        config.api_key,
-        agent=plan.turn_id,
-        scope=TURN_USAGE_SCOPE,
-        exp=issued + SANDBOX_TOKEN_TTL_SECONDS,
-    )
-    return headers
 
 
 async def attach_channel_turn(config: WorkerConfig) -> dict[str, str] | None:
-    """Open the record if this delivery has not, and return the runner headers."""
+    """Mint the id, open the record, and return the runner headers.
+
+    The id exists before the open call. A failed open still returns it, so
+    the connector calls of this turn stay correlated. A successful open
+    replaces it with the id the API already stored for this turn.
+    """
 
     plan = CURRENT.get()
     if plan is None:
         return None
     if plan.turn_id is None:
-        plan.turn_id = await _post_open(config, plan)
-    return correlation_headers(config, plan)
+        plan.turn_id = str(uuid.uuid4())
+    recorded = await _post_open(config, plan)
+    if recorded is not None:
+        plan.turn_id = recorded
+    return correlation_headers(plan)
+
+
+def _identity(plan: ChannelTurnPlan) -> dict[str, str]:
+    return {
+        "agent_id": str(plan.agent_id),
+        "surface": plan.surface,
+        "event_id": plan.event_id,
+    }
+
+
+async def record_segment(config: WorkerConfig, usage: Mapping[str, Any] | None) -> None:
+    """Store one segment's counts. The segment id is this delivery's event id.
+
+    The same event posted again replaces that segment, so a retry or a worker
+    restart does not add the counts a second time. A missing record is created
+    from the plan. A failure never fails the turn.
+    """
+
+    plan = CURRENT.get()
+    headers = _worker_headers(config)
+    if plan is None or plan.turn_id is None or headers is None or not isinstance(usage, Mapping):
+        return
+    counts: dict[str, int] = {}
+    for name in (
+        "input_tokens",
+        "output_tokens",
+        "cached_input_tokens",
+        "cache_write_tokens",
+    ):
+        value = usage.get(name, 0)
+        if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+            return
+        counts[name] = value
+    if not any(counts.values()):
+        return
+    payload: dict[str, Any] = {
+        "segment_id": plan.event_id,
+        **_identity(plan),
+        **counts,
+    }
+    model_id = usage.get("model_id")
+    if isinstance(model_id, str) and model_id:
+        payload["model_id"] = model_id
+    url = config.api_base_url.rstrip("/") + f"/channel-turns/{plan.turn_id}/usage"
+    try:
+        async with httpx.AsyncClient(timeout=_OPEN_TIMEOUT_S) as client:
+            response = await client.post(url, json=payload, headers=headers)
+    except httpx.HTTPError as exc:
+        logger.warning("channel turn usage failed: %s", type(exc).__name__)
+        return
+    if response.status_code != 204:
+        logger.warning("channel turn usage not recorded: status=%s", response.status_code)
 
 
 async def finish_channel_turn(config: WorkerConfig, outcome: str, *, now: datetime) -> None:
@@ -175,7 +217,7 @@ async def finish_channel_turn(config: WorkerConfig, outcome: str, *, now: dateti
     try:
         async with httpx.AsyncClient(timeout=_OPEN_TIMEOUT_S) as client:
             response = await client.patch(
-                url, json=finish_fields(outcome, now), headers=headers
+                url, json={**finish_fields(outcome, now), **_identity(plan)}, headers=headers
             )
     except httpx.HTTPError as exc:
         logger.warning("channel turn finish failed: %s", type(exc).__name__)

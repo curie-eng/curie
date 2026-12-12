@@ -118,8 +118,6 @@ async def _complete(
     entry stays pending for whoever now holds the fence. Without that, a turn
     whose settle was refused would be acked with no completion written at all.
     """
-    if self.record_channel_turns:
-        await channel_turns.finish_channel_turn(self._config, outcome, now=datetime.now(UTC))
     parsed = parse_work_item_event_id(qevent.event_id)
     run = (
         self._work_item_runs.get(parsed.request_id)
@@ -420,17 +418,20 @@ async def _complete(
     constants._LIFECYCLE_OUTCOME.set(telemetry_outcome)
     if notice is not None and hook_carry is not None:
         hook_carry.notice_pending = None
+    acknowledged = False
     if record.answer is not None:
-        delivered = await self._deliver_completion(record, generation=generation)
+        acknowledged = await self._deliver_completion(record, generation=generation)
         if notice is not None:
-            if delivered:
+            if acknowledged:
                 await self._post_coverage_notice(qevent, route, notice)
             else:
                 logger.warning("coverage notice dropped while terminal answer remains owed")
     else:
         if notice is not None:
             await self._post_coverage_notice(qevent, route, notice)
-        await self._deliver_completion(record, generation=generation)
+        acknowledged = await self._deliver_completion(record, generation=generation)
+    if acknowledged and self.record_channel_turns:
+        await channel_turns.finish_channel_turn(self._config, outcome, now=datetime.now(UTC))
     attributes = {
         "service.name": "curie-worker",
         "source": "worker",

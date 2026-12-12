@@ -2296,6 +2296,8 @@ class SessionRunner:
                         self._primary_model = getattr(message, "model", None) or None
                     if self._usage_reporter is not None:
                         self._usage_reporter.observe(message)
+                    if self._turn_correlation is not None:
+                        self._turn_correlation.observe(message)
                 if state.usage_limited and not isinstance(message, ResultMessage):
                     # Stop on the refusal's own iteration, before the SDK retries
                     # or the parent continues after a failed reviewer. Interrupt
@@ -2336,7 +2338,10 @@ class SessionRunner:
                                 self._reclassify(sdk_final), state
                             )
                     gen.record_result_usage(getattr(message, "usage", None))
-                    if self._usage_reporter is not None:
+                    if self._usage_reporter is not None or (
+                        self._turn_correlation is not None
+                        and self._turn_correlation.turn_id is not None
+                    ):
                         pending_usage_result = message
                     gen.result_boundary_observed(
                         failed=result_failed,
@@ -2968,6 +2973,13 @@ class SessionRunner:
                 )
             ),
         ]
+
+    def take_channel_usage(self) -> dict[str, object] | None:
+        """The channel segment counts retained for the turn that just finished."""
+
+        if self._turn_correlation is None:
+            return None
+        return self._turn_correlation.take_usage()
 
     async def _refresh_connector_failures(self) -> None:
         """Re-probe failed connectors at turn start and publish what remains (#2634).

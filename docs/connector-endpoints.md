@@ -115,9 +115,11 @@ do not send it. They keep `X-Curie-Run` and `X-Curie-Work-Item`, which the
 proxy sets from the caller token.
 
 Operators read the same id at `GET /channel-turns/{id}` with the platform
-key. The record names the agent, the surface (`slack` or `email`), the
-start time, the final reply time (`replied_at`), the end time, the outcome,
-the model id, and the token counts (`input_tokens`, `output_tokens`,
-`cached_input_tokens`, `cache_write_tokens`). Counts for a turn that paused
-and resumed are the sum of the segments. The record has no price and no
+key. Any holder of that key can read any turn in the installation, the same
+as other operator reads. The record names the agent, the surface (`slack` or
+`email`), the start time, the final reply time (`replied_at`), the end time,
+the outcome, the model id, and the token counts (`input_tokens`,
+`output_tokens`, `cached_input_tokens`, `cache_write_tokens`). Counts for a
+turn that paused and resumed are the sum of the segments. A repeat of one
+segment replaces that segment's counts. The record has no price and no
 cost. Apply a dated price to the counts outside Curie.

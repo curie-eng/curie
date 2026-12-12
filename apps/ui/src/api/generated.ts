@@ -2192,6 +2192,23 @@ export interface paths {
         patch: operations["patch_channel_turn_channel_turns__turn_id__patch"];
         trace?: never;
     };
+    "/channel-turns/{turn_id}/usage": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Record Channel Turn Usage */
+        post: operations["record_channel_turn_usage_channel_turns__turn_id__usage_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/channels/admission": {
         parameters: {
             query?: never;
@@ -3841,23 +3858,6 @@ export interface paths {
         get: operations["directory_metrics_teams_metrics_get"];
         put?: never;
         post?: never;
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/v1/channel-turns/{turn_id}/usage": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get?: never;
-        put?: never;
-        /** Record Channel Turn Usage */
-        post: operations["record_channel_turn_usage_v1_channel_turns__turn_id__usage_post"];
         delete?: never;
         options?: never;
         head?: never;
@@ -8723,6 +8723,8 @@ export interface components {
             agent_id: string;
             /** Event Id */
             event_id: string;
+            /** Id */
+            id?: string | null;
             /** Model Id */
             model_id?: string | null;
             /** Surface */
@@ -8770,19 +8772,29 @@ export interface components {
         };
         /** ChannelTurnPatch */
         ChannelTurnPatch: {
+            /** Agent Id */
+            agent_id?: string | null;
             /** Ended At */
             ended_at?: string | null;
+            /** Event Id */
+            event_id?: string | null;
             /** Outcome */
             outcome: string;
             /** Replied At */
             replied_at?: string | null;
+            /** Surface */
+            surface?: string | null;
         };
         /** ChannelTurnUsage */
         ChannelTurnUsage: {
+            /** Agent Id */
+            agent_id?: string | null;
             /** Cache Write Tokens */
             cache_write_tokens: number;
             /** Cached Input Tokens */
             cached_input_tokens: number;
+            /** Event Id */
+            event_id?: string | null;
             /** Input Tokens */
             input_tokens: number;
             /** Model Id */
@@ -8793,6 +8805,8 @@ export interface components {
             output_tokens: number;
             /** Segment Id */
             segment_id: string;
+            /** Surface */
+            surface?: string | null;
         };
         /**
          * ClusterMessageReplyAck
@@ -21232,6 +21246,41 @@ export interface operations {
             };
         };
     };
+    record_channel_turn_usage_channel_turns__turn_id__usage_post: {
+        parameters: {
+            query?: never;
+            header?: {
+                "X-Curie-Worker-Token"?: string | null;
+            };
+            path: {
+                turn_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ChannelTurnUsage"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     check_admission_channels_admission_post: {
         parameters: {
             query?: never;
@@ -24576,41 +24625,6 @@ export interface operations {
         responses: {
             /** @description Successful Response */
             200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content?: never;
-            };
-            /** @description Validation Error */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
-                };
-            };
-        };
-    };
-    record_channel_turn_usage_v1_channel_turns__turn_id__usage_post: {
-        parameters: {
-            query?: never;
-            header?: {
-                "X-API-Key"?: string | null;
-            };
-            path: {
-                turn_id: string;
-            };
-            cookie?: never;
-        };
-        requestBody: {
-            content: {
-                "application/json": components["schemas"]["ChannelTurnUsage"];
-            };
-        };
-        responses: {
-            /** @description Successful Response */
-            204: {
                 headers: {
                     [name: string]: unknown;
                 };

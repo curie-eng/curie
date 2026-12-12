@@ -123,3 +123,34 @@ def test_a_resumed_turn_reuses_the_id_the_api_returns() -> None:
         "ev-original",
         "approval-00000000-0000-4000-8000-000000000001-resolved",
     ]
+
+
+def test_a_failed_open_still_sends_a_minted_id() -> None:
+    agent = uuid.uuid4()
+
+    async def handler(_request: web.Request) -> web.Response:
+        return web.Response(status=500)
+
+    async def scenario() -> dict[str, str] | None:
+        app = web.Application()
+        app.router.add_post("/channel-turns", handler)
+        server = TestServer(app)
+        await server.start_server()
+        config = WorkerConfig(
+            api_base_url=str(server.make_url("")).rstrip("/"),
+            internal_worker_token="worker-token",
+        )
+        plan = ChannelTurnPlan(
+            agent_id=agent, surface="email", event_id="ev-mail", model_id="example-model"
+        )
+        token = CURRENT.set(plan)
+        try:
+            return await attach_channel_turn(config)
+        finally:
+            CURRENT.reset(token)
+            await server.close()
+
+    headers = anyio.run(scenario)
+    assert headers is not None
+    assert uuid.UUID(headers[TURN_ID_HEADER])
+    assert headers["X-Curie-Turn-Segment"] == "ev-mail"

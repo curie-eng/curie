@@ -31,6 +31,7 @@ from typing import IO, Any, Literal, TypeVar
 import aiohttp
 from aci_protocol import Event, Final, Interrupt, OutboundEvent, parse_ndjson_line
 from aiohttp.helpers import sentinel
+from curie_internal.turn_correlation import TURN_USAGE_FRAME
 from curie_telemetry import inject_trace_context, operation_span, record_metric
 from opentelemetry.trace import SpanKind, StatusCode
 from pydantic import ValidationError
@@ -328,6 +329,7 @@ class TurnStream:
         self._response = response
         self.turn_epoch = turn_epoch
         self.verbatim_answer = verbatim_answer
+        self.channel_usage: dict[str, Any] | None = None
         # ADR 0270 decision 3: set by the kernel when the requester token
         # window, not the configured bound, set this stream's deadline.
         self.requester_window_bound = False
@@ -447,16 +449,35 @@ class TurnStream:
         """
         if not self._saw_final or self._response.content.at_eof():
             return
+        pending = ""
         try:
             async with asyncio.timeout(_POST_FINAL_CLEANUP_TIMEOUT_S):
                 while not self._response.content.at_eof():
                     chunk = await self._response.content.read(_POST_FINAL_DISCARD_CHUNK_BYTES)
                     if not chunk:
                         break
+                    pending += chunk.decode("utf-8", errors="replace")
+                    while "\n" in pending:
+                        line, pending = pending.split("\n", 1)
+                        self._take_usage_line(line)
         except TimeoutError:
             return
         except Exception:  # noqa: BLE001 - post-Final cleanup is best-effort
             return
+        self._take_usage_line(pending)
+
+    def _take_usage_line(self, line: str) -> None:
+        """Keep the one non-ACI usage line the runner writes after the final."""
+
+        text = line.strip()
+        if not text or self.channel_usage is not None:
+            return
+        try:
+            body = json.loads(text)
+        except ValueError:
+            return
+        if isinstance(body, dict) and body.get("type") == TURN_USAGE_FRAME:
+            self.channel_usage = body
 
     def close(self) -> None:
         self._response.release()

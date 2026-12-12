@@ -13,8 +13,6 @@ from datetime import UTC, datetime
 
 from curie_api.config import get_settings
 from curie_api.resumequeue import resume_event_id
-from curie_internal import sandbox_token
-from curie_internal.turn_correlation import TURN_USAGE_SCOPE
 from fastapi.testclient import TestClient
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import create_async_engine
@@ -107,13 +105,7 @@ def test_slack_and_mail_turns_publish_the_connector_id(
     resumed = _open(client, slack_agent, "slack", resume_event_id(approval_id))
     assert resumed["id"] == slack["id"]
 
-    token = sandbox_token.mint(
-        get_settings().api_key,
-        agent=str(slack["id"]),
-        scope=TURN_USAGE_SCOPE,
-        exp=int(datetime.now(UTC).timestamp()) + 300,
-    )
-    usage_headers = {"X-API-Key": token}
+    token = _worker()
     first = {
         "segment_id": "slack-event-1",
         "model_id": "example-model",
@@ -132,13 +124,13 @@ def test_slack_and_mail_turns_publish_the_connector_id(
     }
     assert (
         client.post(
-            f"/v1/channel-turns/{slack['id']}/usage", json=first, headers=usage_headers
+            f"/channel-turns/{slack['id']}/usage", json=first, headers=token
         ).status_code
         == 204
     )
     assert (
         client.post(
-            f"/v1/channel-turns/{slack['id']}/usage", json=second, headers=usage_headers
+            f"/channel-turns/{slack['id']}/usage", json=second, headers=token
         ).status_code
         == 204
     )
@@ -146,14 +138,14 @@ def test_slack_and_mail_turns_publish_the_connector_id(
     replay = {**first, "input_tokens": 11}
     assert (
         client.post(
-            f"/v1/channel-turns/{slack['id']}/usage", json=replay, headers=usage_headers
+            f"/channel-turns/{slack['id']}/usage", json=replay, headers=token
         ).status_code
         == 204
     )
     refused = client.post(
-        f"/v1/channel-turns/{slack['id']}/usage",
+        f"/channel-turns/{slack['id']}/usage",
         json={**first, "cost_usd": "1.00"},
-        headers=usage_headers,
+        headers=token,
     )
     assert refused.status_code == 422
 
@@ -192,3 +184,59 @@ def test_slack_and_mail_turns_publish_the_connector_id(
     assert mail_record.status_code == 200
     assert mail_record.json()["surface"] == "email"
     assert client.get(f"/channel-turns/{slack['id']}").status_code == 401
+
+
+def test_two_approval_pauses_keep_the_origin_id(
+    client: TestClient, auth_headers: dict[str, str]
+) -> None:
+    agent_id = _agent(client, auth_headers, "twopause")
+    opened = _open(client, agent_id, "slack", "origin-event")
+    first = uuid.uuid4()
+    second = uuid.uuid4()
+
+    async def seed() -> None:
+        engine = create_async_engine(get_settings().database_url)
+        try:
+            async with engine.begin() as conn:
+                await conn.execute(
+                    text(
+                        "INSERT INTO curie.approvals (id, agent_id, conversation_id, author, "
+                        "summary, reply_kind, reply_channel, dedupe_key, status) "
+                        "VALUES (:id, :agent_id, :conversation_id, :author, :summary, "
+                        ":reply_kind, :reply_channel, :dedupe_key, 'approved')"
+                    ),
+                    {
+                        "id": first,
+                        "agent_id": agent_id,
+                        "conversation_id": "thread-1",
+                        "author": "person@example.com",
+                        "summary": "first pause",
+                        "reply_kind": "slack",
+                        "reply_channel": "C0EXAMPLE1",
+                        "dedupe_key": "origin-event",
+                    },
+                )
+                await conn.execute(
+                    text(
+                        "INSERT INTO curie.approvals (id, agent_id, conversation_id, author, "
+                        "summary, reply_kind, reply_channel, dedupe_key, status) "
+                        "VALUES (:id, :agent_id, :conversation_id, :author, :summary, "
+                        ":reply_kind, :reply_channel, :dedupe_key, 'approved')"
+                    ),
+                    {
+                        "id": second,
+                        "agent_id": agent_id,
+                        "conversation_id": "thread-1",
+                        "author": "person@example.com",
+                        "summary": "second pause",
+                        "reply_kind": "slack",
+                        "reply_channel": "C0EXAMPLE1",
+                        "dedupe_key": resume_event_id(first),
+                    },
+                )
+        finally:
+            await engine.dispose()
+
+    asyncio.run(seed())
+    resumed = _open(client, agent_id, "slack", resume_event_id(second))
+    assert resumed["id"] == opened["id"]

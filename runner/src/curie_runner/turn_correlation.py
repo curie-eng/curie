@@ -2,8 +2,12 @@
 
 Hosted connector HTTP clients outlive a single turn, so the id cannot be
 baked into the session headers at boot. The relay reads ``turn_id`` when it
-sends each request. The worker sends the id, the segment id, and a usage
-capability as control headers on ``POST /v1/event``. They are not ACI fields.
+sends each request. The worker sends the id as a control header on
+``POST /v1/event``. It is not an ACI field.
+
+The segment's token counts stay in this process until the turn result is
+written. The worker records them. A failed record does not move the
+baseline, so a later result in this process can still report the counts.
 
 Factory runs leave the holder closed. Their connector calls keep the run
 identity the caller proxy sets from the caller token.
@@ -16,13 +20,7 @@ import re
 from collections.abc import Mapping
 from typing import Any
 
-import aiohttp
-from curie_internal.turn_correlation import (
-    TURN_ID_HEADER,
-    TURN_SEGMENT_HEADER,
-    TURN_USAGE_TOKEN_HEADER,
-    TURN_USAGE_URL_HEADER,
-)
+from curie_internal.turn_correlation import TURN_ID_HEADER
 
 from .usage_report import _USAGE_KEYS, _WIRE_KEYS, _count, _parse_model_usage
 
@@ -31,7 +29,6 @@ logger = logging.getLogger(__name__)
 _TURN_ID = re.compile(
     r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"
 )
-_TIMEOUT_S = 5.0
 
 
 class TurnCorrelation:
@@ -39,127 +36,114 @@ class TurnCorrelation:
 
     def __init__(self) -> None:
         self.turn_id: str | None = None
-        self._segment_id: str | None = None
-        self._url: str | None = None
-        self._token: str | None = None
-        # Absolute per-model totals already observed in this process. The SDK's
+        # Absolute per-model totals already handed to the worker. The SDK's
         # model_usage on a long-lived session is a running total.
         self._cumulative: dict[str, dict[str, int]] = {}
+        self._seen_messages: set[str] = set()
+        self._observed: dict[str, int] = dict.fromkeys(_WIRE_KEYS, 0)
+        self._observed_model: str | None = None
+        self._usage: dict[str, Any] | None = None
 
     def open(self, headers: Mapping[str, str] | None) -> None:
         """Adopt the turn the worker named, or clear it when the headers omit one."""
 
         self.turn_id = None
-        self._segment_id = None
-        self._url = None
-        self._token = None
+        self._seen_messages = set()
+        self._observed = dict.fromkeys(_WIRE_KEYS, 0)
+        self._observed_model = None
+        self._usage = None
         if not headers:
             return
         turn_id = str(headers.get(TURN_ID_HEADER) or "").strip()
         if _TURN_ID.fullmatch(turn_id):
             self.turn_id = turn_id
-        segment = str(headers.get(TURN_SEGMENT_HEADER) or "").strip()
-        if (
-            segment
-            and len(segment) <= 256
-            and not any(character.isspace() for character in segment)
-        ):
-            self._segment_id = segment
-        url = str(headers.get(TURN_USAGE_URL_HEADER) or "").strip()
-        token = str(headers.get(TURN_USAGE_TOKEN_HEADER) or "").strip()
-        if url.startswith(("https://", "http://")) and token:
-            self._url = url
-            self._token = token
 
-    def close(self) -> None:
-        """Drop the turn id so a later call in this process does not reuse it."""
+    def observe(self, message: Any) -> None:
+        """Keep one assistant message's counts when the turn has no result yet."""
 
-        self.turn_id = None
-        self._segment_id = None
-        self._url = None
-        self._token = None
+        if self.turn_id is None:
+            return
+        message_id = getattr(message, "message_id", None)
+        if isinstance(message_id, str) and message_id:
+            if message_id in self._seen_messages:
+                return
+            self._seen_messages.add(message_id)
+        usage = getattr(message, "usage", None)
+        model = getattr(message, "model", None)
+        if not isinstance(usage, dict):
+            return
+        if isinstance(model, str) and model:
+            self._observed_model = model
+        for source, wire in _USAGE_KEYS.items():
+            self._observed[wire] += _count(usage.get(source))
 
-    def _delta(
-        self, message: Any, primary_model: str | None
-    ) -> tuple[str | None, dict[str, int], list[dict[str, Any]]]:
+    def _store(self, model_id: str | None, totals: Mapping[str, int]) -> None:
+        if not any(int(totals.get(key, 0)) for key in _WIRE_KEYS):
+            return
+        body: dict[str, Any] = {key: int(totals.get(key, 0)) for key in _WIRE_KEYS}
+        if model_id:
+            body["model_id"] = model_id
+        self._usage = body
+        self._observed = dict.fromkeys(_WIRE_KEYS, 0)
+
+    def _capture(self, message: Any, primary_model: str | None) -> None:
         model_usage = getattr(message, "model_usage", None)
         parsed = _parse_model_usage(model_usage) if isinstance(model_usage, dict) else {}
-        models: list[dict[str, Any]] = []
         if parsed:
             decreased = any(
                 counts[key] < self._cumulative.get(model, {}).get(key, 0)
                 for model, counts in parsed.items()
                 for key in _WIRE_KEYS
             )
-            if decreased:
-                self._cumulative = {}
-            delta: dict[str, dict[str, int]] = {}
+            baseline = {} if decreased else self._cumulative
+            totals: dict[str, int] = dict.fromkeys(_WIRE_KEYS, 0)
+            chosen = primary_model
             for model, counts in parsed.items():
-                prior = self._cumulative.get(model, {})
-                turned = {
-                    key: max(counts[key] - prior.get(key, 0), 0) for key in _WIRE_KEYS
-                }
-                if any(turned.values()):
-                    delta[model] = turned
-            merged = {model: dict(counts) for model, counts in self._cumulative.items()}
+                prior = baseline.get(model, {})
+                turned = {key: max(counts[key] - prior.get(key, 0), 0) for key in _WIRE_KEYS}
+                if not any(turned.values()):
+                    continue
+                if chosen is None or chosen not in parsed:
+                    chosen = model
+                for key in _WIRE_KEYS:
+                    totals[key] += turned[key]
+            if not any(totals.values()):
+                return
+            merged = {model: dict(counts) for model, counts in baseline.items()}
             for model, counts in parsed.items():
                 merged[model] = dict(counts)
+            self._store(chosen if chosen in parsed else primary_model, totals)
             self._cumulative = merged
-            chosen = primary_model if primary_model in delta else next(iter(delta), primary_model)
-        else:
-            usage = getattr(message, "usage", None)
-            if not isinstance(usage, dict) or primary_model is None:
-                return primary_model, {}, []
-            counts = {wire: _count(usage.get(source)) for source, wire in _USAGE_KEYS.items()}
-            if not any(counts.values()):
-                return primary_model, {}, []
-            delta = {primary_model: counts}
-            chosen = primary_model
-        totals: dict[str, int] = dict.fromkeys(_WIRE_KEYS, 0)
-        for model, counts in delta.items():
-            if not any(counts.get(key, 0) for key in _WIRE_KEYS):
-                continue
-            entry: dict[str, Any] = {"model": model}
-            for key in _WIRE_KEYS:
-                value = int(counts.get(key, 0))
-                entry[key] = value
-                totals[key] += value
-            models.append(entry)
-        return chosen, totals, models
+            return
+        usage = getattr(message, "usage", None)
+        if not isinstance(usage, dict):
+            return
+        totals = {wire: _count(usage.get(source)) for source, wire in _USAGE_KEYS.items()}
+        self._store(primary_model, totals)
 
     async def report(self, message: Any, primary_model: str | None) -> None:
-        """POST this segment's token counts. A failure never fails the turn."""
+        """Retain this segment's counts for the turn result. Never fails the turn."""
 
-        if (
-            self.turn_id is None
-            or self._segment_id is None
-            or self._url is None
-            or self._token is None
-        ):
+        if self.turn_id is None:
             return
         try:
-            model_id, totals, models = self._delta(message, primary_model)
+            self._capture(message, primary_model)
         except Exception as exc:  # noqa: BLE001 - never fail the turn over a usage line
             logger.warning("channel turn usage build failed: %s", type(exc).__name__)
-            return
-        if not models:
-            return
-        body: dict[str, Any] = {
-            "segment_id": self._segment_id,
-            "model_id": model_id,
-            **totals,
-            "models": models,
-        }
-        timeout = aiohttp.ClientTimeout(total=_TIMEOUT_S)
-        status: int | None = None
-        try:
-            async with (
-                aiohttp.ClientSession(timeout=timeout) as session,
-                session.post(self._url, json=body, headers={"X-API-Key": self._token}) as response,
-            ):
-                status = response.status
-        except (aiohttp.ClientError, TimeoutError) as exc:
-            logger.warning("channel turn usage transport failure: %s", type(exc).__name__)
-            return
-        if status is None or status >= 300:
-            logger.warning("channel turn usage not recorded: status=%s", status)
+
+    def close(self) -> None:
+        """Drop the turn id. Keep counts the result did not already store."""
+
+        if self._usage is None and any(self._observed.values()):
+            self._store(self._observed_model, self._observed)
+        self.turn_id = None
+        self._seen_messages = set()
+        self._observed = dict.fromkeys(_WIRE_KEYS, 0)
+        self._observed_model = None
+
+    def take_usage(self) -> dict[str, Any] | None:
+        """The segment counts for the turn that just finished, once."""
+
+        usage = self._usage
+        self._usage = None
+        return usage

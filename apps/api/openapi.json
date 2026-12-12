@@ -7359,6 +7359,18 @@
             "title": "Event Id",
             "type": "string"
           },
+          "id": {
+            "anyOf": [
+              {
+                "format": "uuid",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Id"
+          },
           "model_id": {
             "anyOf": [
               {
@@ -7498,6 +7510,18 @@
       "ChannelTurnPatch": {
         "additionalProperties": false,
         "properties": {
+          "agent_id": {
+            "anyOf": [
+              {
+                "format": "uuid",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Agent Id"
+          },
           "ended_at": {
             "anyOf": [
               {
@@ -7509,6 +7533,19 @@
               }
             ],
             "title": "Ended At"
+          },
+          "event_id": {
+            "anyOf": [
+              {
+                "maxLength": 512,
+                "minLength": 1,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Event Id"
           },
           "outcome": {
             "maxLength": 64,
@@ -7527,6 +7564,17 @@
               }
             ],
             "title": "Replied At"
+          },
+          "surface": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Surface"
           }
         },
         "required": [
@@ -7538,6 +7586,18 @@
       "ChannelTurnUsage": {
         "additionalProperties": false,
         "properties": {
+          "agent_id": {
+            "anyOf": [
+              {
+                "format": "uuid",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Agent Id"
+          },
           "cache_write_tokens": {
             "minimum": 0.0,
             "title": "Cache Write Tokens",
@@ -7547,6 +7607,19 @@
             "minimum": 0.0,
             "title": "Cached Input Tokens",
             "type": "integer"
+          },
+          "event_id": {
+            "anyOf": [
+              {
+                "maxLength": 512,
+                "minLength": 1,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Event Id"
           },
           "input_tokens": {
             "minimum": 0.0,
@@ -7583,6 +7656,17 @@
             "minLength": 1,
             "title": "Segment Id",
             "type": "string"
+          },
+          "surface": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Surface"
           }
         },
         "required": [
@@ -34702,6 +34786,68 @@
         ]
       }
     },
+    "/channel-turns/{turn_id}/usage": {
+      "post": {
+        "operationId": "record_channel_turn_usage_channel_turns__turn_id__usage_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "turn_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "title": "Turn Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "X-Curie-Worker-Token",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "X-Curie-Worker-Token"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ChannelTurnUsage"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "204": {
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Record Channel Turn Usage",
+        "tags": [
+          "channel-turns"
+        ]
+      }
+    },
     "/channels/admission": {
       "post": {
         "description": "Answer whether a caller may start a turn on a route (platform key only).\n\nThe Slack dispatcher's half of ADR 0175 decision 2: it has no database, so\nit asks here, after its own filters and before it claims the event or posts\na placeholder. The answer comes from the same `admission.admit` the channel\nport runs, so the two channels cannot disagree about one list.\n\nPlatform key only, never a `chn` token or an adapter principal: an adapter\nalready gets its answer as the 403 on `POST /channels/turns`, and this\nroute would otherwise let a token scoped to one binding ask about every\nother binding's list.\n\nAn unbound route answers allowed and unrestricted: the list lives on the\nbinding, and what happens to a mention of an unbound channel is routing's\ncall, unchanged by this ADR.",
@@ -41074,68 +41220,6 @@
         "summary": "Directory Metrics",
         "tags": [
           "teams"
-        ]
-      }
-    },
-    "/v1/channel-turns/{turn_id}/usage": {
-      "post": {
-        "operationId": "record_channel_turn_usage_v1_channel_turns__turn_id__usage_post",
-        "parameters": [
-          {
-            "in": "path",
-            "name": "turn_id",
-            "required": true,
-            "schema": {
-              "format": "uuid",
-              "title": "Turn Id",
-              "type": "string"
-            }
-          },
-          {
-            "in": "header",
-            "name": "X-API-Key",
-            "required": false,
-            "schema": {
-              "anyOf": [
-                {
-                  "type": "string"
-                },
-                {
-                  "type": "null"
-                }
-              ],
-              "title": "X-Api-Key"
-            }
-          }
-        ],
-        "requestBody": {
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/ChannelTurnUsage"
-              }
-            }
-          },
-          "required": true
-        },
-        "responses": {
-          "204": {
-            "description": "Successful Response"
-          },
-          "422": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            },
-            "description": "Validation Error"
-          }
-        },
-        "summary": "Record Channel Turn Usage",
-        "tags": [
-          "channel-turns"
         ]
       }
     },
