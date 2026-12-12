@@ -1,3 +1,5 @@
+import { execFileSync } from "node:child_process";
+import { resolve } from "node:path";
 import { expect, test, request, type Page } from "@playwright/test";
 
 // Live-backend E2E for #6201: an issue the GitHub stub admits shows up on
@@ -92,11 +94,29 @@ test("an issue the stub admits appears on Factory Overview and Work items", asyn
     )
     .toBe(true);
 
-  await page.getByRole("navigation").getByText("Factory", { exact: true }).click();
+  await page.getByRole("navigation").getByText("Coworker", { exact: true }).click();
+  await expect(page.getByRole("heading", { name: "Coworker", exact: true })).toBeVisible();
   // Overview groups the admitted item; the repository path and issue number name it.
   const ref = `${REPOSITORY}#${ISSUE}`;
   await expect(page.getByTestId("factory-line").filter({ hasText: ref })).toBeVisible({ timeout: 30_000 });
 
   await page.getByRole("button", { name: "Work items", exact: true }).click();
   await expect(page.getByTestId("work-item-row").filter({ hasText: ref })).toBeVisible();
+});
+
+// Against an API seeded by seed_factory.py (no GitHub stub needed): the page
+// heading reads Coworker and the seeded work items list on the Work items tab.
+test("a seeded API shows the Coworker heading and its work items", async ({ page }) => {
+  const out = execFileSync("uv", ["run", "python", "apps/ui/e2e/integration/seed_factory.py"], {
+    cwd: resolve(process.cwd(), "../.."),
+    encoding: "utf8",
+  });
+  const seeded = JSON.parse(out.trim().split("\n").pop()!);
+  expect(seeded.selected_work_item_id).toBeTruthy();
+
+  await signIn(page);
+  await page.getByRole("navigation").getByText("Coworker", { exact: true }).click();
+  await expect(page.getByRole("heading", { name: "Coworker", exact: true })).toBeVisible();
+  await page.getByRole("button", { name: "Work items", exact: true }).click();
+  await expect(page.getByTestId("work-item-row").first()).toBeVisible({ timeout: 30_000 });
 });

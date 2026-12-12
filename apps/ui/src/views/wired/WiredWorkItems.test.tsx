@@ -245,7 +245,7 @@ describe("WiredWorkItems (#2577)", () => {
     vi.mocked(listWorkItems).mockResolvedValue({ items: [], limit: 50, truncated: false });
     renderView();
 
-    expect(await screen.findByText(/no factory work items/i)).toBeInTheDocument();
+    expect(await screen.findByText(/no coworker work items/i)).toBeInTheDocument();
     expect(screen.queryAllByTestId("work-item-row")).toHaveLength(0);
     expect(screen.queryByRole("alert")).toBeNull();
   });
@@ -318,7 +318,7 @@ describe("WiredWorkItems (#2577)", () => {
     renderView();
 
     expect(await screen.findByText(/zq-list-boom/)).toBeInTheDocument();
-    expect(screen.queryByText(/no factory work items/i)).toBeNull();
+    expect(screen.queryByText(/no coworker work items/i)).toBeNull();
   });
 
   it("filters by agent through the API, not client-side", async () => {
@@ -367,7 +367,7 @@ describe("WiredWorkItems (#2577)", () => {
     await waitFor(() => expect(within(select).getByRole("option", { name: "other-factory" })).toBeInTheDocument());
     await userEvent.selectOptions(select, "ag-2");
 
-    await screen.findByText(/no factory work items/i);
+    await screen.findByText(/no coworker work items/i);
     await waitFor(() => expect(screen.queryByTestId("work-item-detail")).toBeNull());
     expect(screen.queryByText(/zq-agent-a-detail/)).toBeNull();
   });
@@ -408,7 +408,7 @@ describe("WiredWorkItems (#2577)", () => {
     vi.mocked(listWorkItems).mockResolvedValue({ items: [], limit: 50, truncated: false });
     renderView();
 
-    await screen.findByText(/no factory work items/i);
+    await screen.findByText(/no coworker work items/i);
     expect(
       screen.getByRole("button", { name: /copy command: curie (local|cluster) work-items/i }),
     ).toBeInTheDocument();
@@ -582,7 +582,7 @@ describe("WorkItemDecisionCard (ADR 0299)", () => {
     );
 
     expect(within(card).getByTestId("work-item-decision-current")).toHaveTextContent(
-      "Guided (inherited from the factory default)",
+      "Guided (inherited from the coworker default)",
     );
     expect(within(card).getByRole("button", { name: "Allow once" })).toBeInTheDocument();
     expect(within(card).queryByRole("button", { name: "Always allow" })).toBeNull();
@@ -668,7 +668,7 @@ describe("WorkItemDecisionCard (ADR 0299)", () => {
     );
     expect(within(card).getByTestId("work-item-decision-reference")).toHaveTextContent("D-0a1b2c3dv2");
     expect(within(card).getByTestId("work-item-decision-current")).toHaveTextContent(
-      "Supervised (inherited from the factory default)",
+      "Supervised (inherited from the coworker default)",
     );
     // Asked again: the confirm step is required again for the refreshed offer.
     expect(within(card).queryByTestId("work-item-decision-confirm")).toBeNull();
@@ -792,7 +792,7 @@ describe("WorkItemDecisionCard (ADR 0299)", () => {
     );
   });
 
-  it("names the factory default's actor for an inherited level, apart from the workflow setting's", async () => {
+  it("names the coworker default's actor for an inherited level, apart from the workflow setting's", async () => {
     const inherited = policy();
     inherited.default = { level: 4, updated_by: { id: "7702", login: "defaulter" }, updated_at: "2026-12-03T09:00:00Z" };
     inherited.workflows[0] = {
@@ -806,7 +806,7 @@ describe("WorkItemDecisionCard (ADR 0299)", () => {
 
     const readback = await within(card).findByTestId("work-item-decision-readback");
     expect(readback).toHaveTextContent(
-      "Workflow level now: Autonomous (inherited from the factory default), factory default changed by defaulter; workflow setting changed by octocat",
+      "Workflow level now: Autonomous (inherited from the coworker default), coworker default changed by defaulter; workflow setting changed by octocat",
     );
     expect(readback).not.toHaveTextContent("), changed by octocat");
   });
