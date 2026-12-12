@@ -595,20 +595,21 @@ async def update_agent_approval_routes(
             except approver_tickets.ApproverTicketRefusal as exc:
                 raise ApprovalRoutesRefused(exc.status, exc.code, str(exc)) from None
             ticket_authority = approver_tickets.has_ticket_authority(written)
-            if ticket_authority or approver_tickets.separation_needs_http_identity(written):
+            separation_needs_receiver = approver_tickets.separation_needs_http_identity(written)
+            if ticket_authority or separation_needs_receiver:
                 missing = await http_identity_shortfall(session, locked, runtime=runtime)
                 if missing is not None:
-                    if ticket_authority:
+                    if separation_needs_receiver:
                         raise ApprovalRoutesRefused(
                             422,
-                            approver_tickets.TICKET_REQUIRES_HTTP_IDENTITY,
-                            f"registering approval ticket authority requires {missing}",
+                            approver_tickets.SEPARATION_REQUIRES_HTTP_IDENTITY,
+                            "enabling requester exclusion or an exempt_group on an approval "
+                            f"route requires {missing}",
                         )
                     raise ApprovalRoutesRefused(
                         422,
-                        approver_tickets.SEPARATION_REQUIRES_HTTP_IDENTITY,
-                        "enabling requester exclusion or an exempt_group on an approval "
-                        f"route requires {missing}",
+                        approver_tickets.TICKET_REQUIRES_HTTP_IDENTITY,
+                        f"registering approval ticket authority requires {missing}",
                     )
             locked.approval_routes = written or None
             locked.connector_requester_identity_version = current + 1
