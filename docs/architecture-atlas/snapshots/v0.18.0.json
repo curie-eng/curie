@@ -4,8 +4,8 @@
   "repository": {
     "name": "curie-eng/curie",
     "branch": "task/release-v0.18.0",
-    "commit": "22e5890a0ee1de59d5f25bd316509929a69d178f",
-    "shortCommit": "22e5890a",
+    "commit": "ca833f8efc59b1b7d78d672e80cdba5365bcf3d6",
+    "shortCommit": "ca833f8e",
     "release": "v0.18.0"
   },
   "title": "Curie architecture atlas",
