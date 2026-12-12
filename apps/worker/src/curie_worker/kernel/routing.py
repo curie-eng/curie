@@ -23,6 +23,7 @@ from channel_protocol.reply import (
     ReplyAck,
     ReplyTarget,
     ReplyUpdate,
+    ReplyWireVersion,
     TurnCompleted,
 )
 
@@ -529,6 +530,7 @@ async def _reply(
         self, target.kind, route,
     ):
         pending_approval_id = None
+    version: ReplyWireVersion
     if pending_approval_id is not None:
         version = PENDING_APPROVAL_REPLY_WIRE_VERSION
     elif plain_text:
