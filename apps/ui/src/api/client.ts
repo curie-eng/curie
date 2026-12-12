@@ -305,8 +305,6 @@ export async function getMetricsSummary(filter: MetricFilter = {}): Promise<Metr
   return jsonOrThrow<MetricsSummary>(resp);
 }
 
-// ---- L1: per-agent cost, budget, and the kill switch ----
-
 // The forced-thread-reset state (#737/#735). `requested` is true from the moment
 // the POST enqueues a reset until the worker's maintenance tick has actually
 // released the thread's sandbox, then false. Operators poll it to know the
@@ -959,8 +957,6 @@ export async function getThreadResetState(
   );
   return jsonOrThrow<ThreadResetState>(resp);
 }
-
-// ---- Durable approvals: operator visibility + resolve-once (#867, ADR-0010) ----
 
 export type ConsoleSession = Schemas["ConsoleSessionOut"];
 export type ConsoleSignInMethods = Schemas["ConsoleSignInMethodsOut"];

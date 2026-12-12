@@ -56,8 +56,7 @@ platform key values. It verifies the session cookie and requires successful
 protected API calls. The login exchange must post only the code and return only
 identity and expiry fields. An unauthenticated request from the fresh Playwright
 context through the preview's `/api/agents` proxy must receive 401. It uses the
-real API without route interception and does not need the existing wiring spec's
-OTLP trace seed.
+real API without route interception.
 
 Verify the assertions with a local negative control: temporarily reintroduce a
 platform-key query path, rebuild, and run the same proof. The run must fail on a
@@ -68,11 +67,10 @@ proof specs pass before retaining the change.
 
 Build from the repository root with `docker build -f apps/ui/Dockerfile .`.
 The build stage retains the repository-relative paths of the generated ACI types
-and the shared vectors `tests/vectors/user-action-wording.json` and
-`tests/vectors/personal-enrollment-token.json`. TypeScript checks the unit tests
-against those vectors during `pnpm build`, so the container context must include
-the same vectors as a checkout build. Admit only those vectors from the root tests
-directory; other test fixtures stay outside the UI build context.
+and the shared vector `tests/vectors/personal-enrollment-token.json`. TypeScript
+checks the unit tests against that vector during `pnpm build`, so the container
+context must include the same vector as a checkout build. Admit only that vector
+from the root tests directory; other test fixtures stay outside the UI build context.
 
 ## Structure
 
@@ -132,8 +130,7 @@ every cache, storage and log.
 **API access.** The console never holds the platform key (ADR-0083).
 - A login screen exchanges a code from `curie local console login` or
   `curie cluster console login` for an HttpOnly `__Host-curie_console_session`
-  cookie, and every call sends only that cookie. Approval resolution sends a body
-  of `decision` plus optional `note`.
+  cookie, and every call sends only that cookie.
 - A 401 re-checks the session and returns to the login screen only if the session
   is gone.
 - Limitation: the cookie is `__Host-` prefixed and `Secure`, so the browser stores
@@ -195,10 +192,3 @@ Config reference: `.env.example`.
   `PUT`/`DELETE /agents/{id}/memory/{index}` (#869), reusing the `WiredAgentMemory` panel from the agent detail page behind
   an agent selector. The ACI (Agent Container Interface) `memory_ref` seam
   stays in the contract.
-
-Approval metadata references follow the same sentence boundary rules across API,
-worker and runner. A tool identifier
-followed by a sentence-ending period (including whitespace or closing punctuation)
-uses its plain action label. Filenames, extensions, paths, URLs and identifiers
-embedded within another word remain literal data, including Unicode text. The
-stored summary, exact grant target, arguments and nested content remain unchanged.

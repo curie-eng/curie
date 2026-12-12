@@ -40,7 +40,7 @@ function statusColor(status: string | null): string {
 
 // Versions table for one agent: real versions joined with their deployments
 // (environment, status, deployed_at). No Eval column. Agent-scoped via a
-// selector, matching the Cost view. Falls back to ComingSoon when the API is
+// selector. Falls back to ComingSoon when the API is
 // unreachable (there is no fixture leak in wired mode).
 // The version+environment a rollback confirmation is pending for. Local to the
 // table — no global ModalKind — so the confirm dialog is self-contained.

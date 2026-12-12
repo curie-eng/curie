@@ -20,8 +20,8 @@ import { StoreProvider } from "./store";
 // (and no protected request is sent) until GET /console/session confirms a
 // live, subject-bound session. Mounted in main.tsx outside WiredProvider. The
 // gate owns the client store: the login screen and each signed-in identity get
-// their own StoreProvider, so nothing one identity put in the store (a logs
-// prefill, a toast from a late write) reaches the next.
+// their own StoreProvider, so nothing one identity put in the store (a toast
+// from a late write) reaches the next.
 //
 // 401 policy: a 401 from a protected call does NOT sign the operator out by
 // itself, because some routes refuse a live session by design (the state
