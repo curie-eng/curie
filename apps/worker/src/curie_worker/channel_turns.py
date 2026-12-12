@@ -14,9 +14,10 @@ caller token and this module does not open a record for them.
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import uuid
-from collections.abc import Mapping
+from collections.abc import Awaitable, Callable, Mapping
 from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -32,6 +33,8 @@ from .config import WorkerConfig
 logger = logging.getLogger(__name__)
 
 _OPEN_TIMEOUT_S = 5.0
+_USAGE_ATTEMPTS = 3
+_USAGE_BACKOFF_S = (0.05, 0.2)
 
 
 @dataclass
@@ -162,12 +165,21 @@ def _identity(plan: ChannelTurnPlan) -> dict[str, str]:
     }
 
 
-async def record_segment(config: WorkerConfig, usage: Mapping[str, Any] | None) -> None:
+async def record_segment(
+    config: WorkerConfig,
+    usage: Mapping[str, Any] | None,
+    *,
+    pause: Callable[[float], Awaitable[None]] | None = None,
+) -> None:
     """Store one segment's counts. The segment id is this delivery's event id.
 
     The same event posted again replaces that segment, so a retry or a worker
-    restart does not add the counts a second time. A missing record is created
-    from the plan. A failure never fails the turn.
+    restart does not add the counts a second time. A transport error or a 5xx
+    is tried a few times. A missing record is created from the plan. A failure
+    never fails the turn.
+
+    ``pause`` waits between attempts. Tests pass their own so they do not
+    sleep. Production waits on the clock.
     """
 
     plan = CURRENT.get()
@@ -196,14 +208,33 @@ async def record_segment(config: WorkerConfig, usage: Mapping[str, Any] | None) 
     if isinstance(model_id, str) and model_id:
         payload["model_id"] = model_id
     url = config.api_base_url.rstrip("/") + f"/channel-turns/{plan.turn_id}/usage"
-    try:
-        async with httpx.AsyncClient(timeout=_OPEN_TIMEOUT_S) as client:
-            response = await client.post(url, json=payload, headers=headers)
-    except httpx.HTTPError as exc:
-        logger.warning("channel turn usage failed: %s", type(exc).__name__)
-        return
-    if response.status_code != 204:
-        logger.warning("channel turn usage not recorded: status=%s", response.status_code)
+    wait = asyncio.sleep if pause is None else pause
+    last_status: int | None = None
+    error_name: str | None = None
+    for attempt in range(_USAGE_ATTEMPTS):
+        try:
+            async with httpx.AsyncClient(timeout=_OPEN_TIMEOUT_S) as client:
+                response = await client.post(url, json=payload, headers=headers)
+        except httpx.HTTPError as exc:
+            last_status = None
+            error_name = type(exc).__name__
+        else:
+            if response.status_code == 204:
+                return
+            last_status = response.status_code
+            error_name = None
+            if response.status_code < 500:
+                break
+        if attempt + 1 < _USAGE_ATTEMPTS:
+            await wait(_USAGE_BACKOFF_S[attempt])
+    logger.warning(
+        "channel turn usage not recorded turn_id=%s segment_id=%s attempts=%s status=%s error=%s",
+        plan.turn_id,
+        plan.event_id,
+        attempt + 1,
+        last_status if last_status is not None else "-",
+        error_name or "-",
+    )
 
 
 async def finish_channel_turn(config: WorkerConfig, outcome: str, *, now: datetime) -> None:

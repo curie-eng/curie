@@ -23,6 +23,7 @@ from curie_worker.channel_turns import (
     attach_channel_turn,
     channel_surface,
     finish_fields,
+    record_segment,
 )
 from curie_worker.config import WorkerConfig
 from multidict import CIMultiDict
@@ -154,3 +155,56 @@ def test_a_failed_open_still_sends_a_minted_id() -> None:
     assert headers is not None
     assert uuid.UUID(headers[TURN_ID_HEADER])
     assert headers["X-Curie-Turn-Segment"] == "ev-mail"
+
+
+def test_usage_post_retries_then_records_the_same_segment() -> None:
+    agent = uuid.uuid4()
+    segments: list[str] = []
+    waits: list[float] = []
+
+    async def handler(request: web.Request) -> web.Response:
+        body = await request.json()
+        segments.append(str(body["segment_id"]))
+        if len(segments) == 1:
+            return web.Response(status=503)
+        return web.Response(status=204)
+
+    async def pause(seconds: float) -> None:
+        waits.append(seconds)
+
+    async def scenario() -> None:
+        app = web.Application()
+        app.router.add_post("/channel-turns/{turn_id}/usage", handler)
+        server = TestServer(app)
+        await server.start_server()
+        config = WorkerConfig(
+            api_base_url=str(server.make_url("")).rstrip("/"),
+            internal_worker_token="worker-token",
+        )
+        plan = ChannelTurnPlan(
+            agent_id=agent,
+            surface="slack",
+            event_id="ev-segment",
+            model_id="example-model",
+            turn_id="44444444-4444-4444-8444-444444444444",
+        )
+        token = CURRENT.set(plan)
+        try:
+            await record_segment(
+                config,
+                {
+                    "model_id": "example-model",
+                    "input_tokens": 10,
+                    "output_tokens": 4,
+                    "cached_input_tokens": 3,
+                    "cache_write_tokens": 1,
+                },
+                pause=pause,
+            )
+        finally:
+            CURRENT.reset(token)
+            await server.close()
+
+    anyio.run(scenario)
+    assert segments == ["ev-segment", "ev-segment"]
+    assert waits == [0.05]
