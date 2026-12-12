@@ -29,6 +29,10 @@ fn frame(value: serde_json::Value) -> String {
 }
 
 fn turn(tools: &[String], final_text: &str) -> Vec<String> {
+    turn_with_status(tools, final_text, "done")
+}
+
+fn turn_with_status(tools: &[String], final_text: &str, status: &str) -> Vec<String> {
     let mut frames = tools
         .iter()
         .map(|tool| {
@@ -44,7 +48,7 @@ fn turn(tools: &[String], final_text: &str) -> Vec<String> {
         "type": "final",
         "version": curie_aci_protocol::PROTOCOL_VERSION,
         "text": final_text,
-        "status": "done",
+        "status": status,
     })));
     frames
 }
@@ -302,6 +306,46 @@ fn weather_case_fails_when_fetch_capability_is_removed() {
             }),
         "the failure must explain that the fetch capability was absent: {without_fetch_body}"
     );
+}
+
+#[test]
+fn sre_platform_upgrade_requires_the_tool_and_an_approval_pause() {
+    let bundle = Path::new(env!("CARGO_MANIFEST_DIR")).join("../examples/sre-bot");
+    let platform = "mcp__self-upgrade__upgrade_platform";
+    let redeploy = "mcp__self-upgrade__upgrade_self";
+    let pending = "awaiting-approval";
+    let request = "Requesting approval to upgrade the platform.";
+
+    for (tool, status, reply, passed) in [
+        ("Bash", "done", "all done", false),
+        (platform, "done", request, false),
+        (redeploy, pending, request, false),
+        (platform, pending, request, true),
+    ] {
+        let events = turn_with_status(&[tool.to_string()], reply, status);
+        let server = serve(move |req| match req.path.as_str() {
+            "/v1/reset" => Response::json(200, "{}"),
+            "/v1/event" => Response::ndjson(&events),
+            path => panic!("unexpected runner request: {path}"),
+        });
+        let output = Command::new(bin())
+            .current_dir(&bundle)
+            .args(["skill", "eval", "--cases", "evals/upgrade/cases.json"])
+            .args(["--url", &server.base_url, "--json"])
+            .output()
+            .expect("run skill eval");
+        assert_eq!(
+            output.status.code(),
+            Some(if passed { 0 } else { 1 }),
+            "{tool} {status}: {}",
+            output_text(&output)
+        );
+        let body = parsed_output(&output);
+        let case = case_result(&body, "platform-upgrade-requests-approval");
+        assert_eq!(case["passed"], passed, "{body}");
+        assert_eq!(case["trials"][0]["status"], status, "{body}");
+        assert_eq!(case["trials"][0]["tool_calls"][0]["name"], tool, "{body}");
+    }
 }
 
 #[test]

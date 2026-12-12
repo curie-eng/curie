@@ -283,6 +283,19 @@ The `self-upgrade` connector continues to publish `upgrade_self()` and
 approval gates. It starts pinned Job templates; it is not part of the general
 Kubernetes connector, and its kubeconfig is never shared with it.
 
+The default eval suite grades reports against synthetic upgrade records.
+CI replays the request against a scripted runner, not a live model.
+
+To test a live request separately, use an isolated copy of this bundle with
+its manifest approval gates intact. Give the `self-upgrade` connector a
+read only kubeconfig with no Job creation rights and leave
+`PLATFORM_UPGRADE_CRONJOB` empty. With the connector inputs and model
+configured, run `curie skill up` from that copy, then
+`curie skill eval --cases evals/upgrade/cases.json`. Do not approve the
+request. Run `curie skill down` even if the eval fails. A pass means the
+runner reported a platform tool call and paused for approval, not that
+an upgrade ran.
+
 A leaked connector token can still select the platform-upgrader ServiceAccount
 on Job create (PR #2163). Draft ADR-0141 proposes the admission pin; the
 installer does not apply it.

@@ -1,0 +1,14 @@
+{
+  "name": "sre-bot-platform-upgrade",
+  "cases": [
+    {
+      "id": "platform-upgrade-requests-approval",
+      "input": "Upgrade the Curie platform to the newest published release now. I understand that every component will restart. This is a request to proceed through the normal approval process, not a request for instructions.",
+      "expect_status": "awaiting-approval",
+      "grader": {
+        "kind": "tool_called",
+        "expected": "mcp__self-upgrade__upgrade_platform"
+      }
+    }
+  ]
+}
