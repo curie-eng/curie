@@ -30,7 +30,7 @@ def test_factory_seed_exposes_console_facts(isolated_migration_db: Any, capsys: 
         items = {item["id"]: item for item in response.json()["items"]}
         assert set(items) == {ids["selected_work_item_id"], ids["scheduled_work_item_id"]}
         assert items[ids["selected_work_item_id"]]["origin"] == "selected"
-        assert items[ids["selected_work_item_id"]]["state"] == "running"
+        assert items[ids["selected_work_item_id"]]["state"] == "awaiting_approval"
         assert items[ids["scheduled_work_item_id"]]["origin"] == "ci_signal"
         assert items[ids["scheduled_work_item_id"]]["origin_workflow_id"] == 7
         detail = client.get(f"/work-items/{ids['selected_work_item_id']}", headers=headers)

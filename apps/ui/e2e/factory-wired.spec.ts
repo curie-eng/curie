@@ -64,6 +64,8 @@ function item({ repo = "acme/payments", issue, ...overrides }: Record<string, un
     objective: "Implement the admitted work item",
     objective_truncated: false,
     requester: "U0REQUEST1",
+    origin: "unknown",
+    origin_workflow_id: null,
     actionable_cause: "In progress",
     title: null,
     progress: null,
@@ -78,6 +80,8 @@ function item({ repo = "acme/payments", issue, ...overrides }: Record<string, un
 
 const RUNNING = item({
   id: "wi-398",
+  origin: "ci_signal",
+  origin_workflow_id: 7,
   issue: 398,
   state: "running",
   title: "Retry webhook delivery with exponential backoff",
@@ -97,6 +101,7 @@ const ITEMS = [
     issue: 401,
     state: "queued",
     title: "Add idempotency keys to ledger writes",
+    origin: "selected",
     requests: [request("queued")],
   }),
   item({
@@ -134,6 +139,16 @@ const ITEMS = [
     title: "Rotate the ledger signing key",
     actionable_cause: "Publication awaits approval",
     publication: { status: "pending", revision_number: 1, approval_status: "pending" },
+    decision: { url: "https://github.com/acme/ledger/issues/390#issuecomment-5150" },
+    requests: [request("completed")],
+  }),
+  item({
+    id: "wi-391",
+    repo: "acme/ledger",
+    issue: 391,
+    state: "awaiting_approval",
+    title: "Rotate the web signing key",
+    actionable_cause: "Publication awaits approval",
     requests: [request("completed")],
   }),
   ...[371, 368, 362].map((n, i) =>
@@ -258,7 +273,7 @@ test("an install with no work items shows the Coworker empty state", async ({ pa
   await expect(page.getByText("No coworker work items yet")).toBeVisible();
 });
 
-const TABS = ["Overview", "Autonomy", "Work items"];
+const TABS = ["Overview", "On its own", "Autonomy", "Work items"];
 
 // The sidebar also has an Overview button; the tab row comes after it.
 function tab(page: Page, name: string) {
@@ -272,16 +287,26 @@ test("Overview shows the four counts and every group", async ({ page }) => {
   await expect(page.getByTestId("factory-count-shipped")).toContainText("3");
   await expect(page.getByTestId("factory-count-running")).toContainText("3");
   await expect(page.getByTestId("factory-count-prs")).toContainText("1");
-  await expect(page.getByTestId("factory-count-waiting")).toContainText("1");
+  await expect(page.getByTestId("factory-count-waiting")).toContainText("2");
 
   const waiting = page.getByTestId("factory-waiting");
   await expect(waiting).toContainText("Waiting on people");
   await expect(waiting).toContainText("Rotate the ledger signing key");
   await expect(waiting).toContainText("Publication awaits approval");
+  // The ask's own link when the detail has one, else the issue.
+  await expect(waiting.getByRole("link", { name: "open the ask on GitHub" })).toHaveAttribute(
+    "href",
+    "https://github.com/acme/ledger/issues/390#issuecomment-5150",
+  );
   await expect(waiting.getByRole("link", { name: "open the issue" })).toHaveAttribute(
     "href",
-    "https://github.com/acme/ledger/issues/390",
+    "https://github.com/acme/ledger/issues/391",
   );
+
+  // Origin chips: CI, labelled with the requester, and none for unknown.
+  await expect(lineFor(page, "acme/payments", 398)).toContainText("CI");
+  await expect(lineFor(page, "acme/ledger", 401)).toContainText("labelled · U0REQUEST1");
+  await expect(lineFor(page, "acme/ledger", 390)).not.toContainText("labelled");
 
   const attention = page.getByTestId("factory-attention");
   await expect(attention).toContainText("Needs attention");
@@ -386,6 +411,9 @@ for (const width of [390, 1280]) {
       await expect(btn).toHaveText(name);
     }
     await stubAutonomy(page);
+    await page.route(/\/api\/schedules(\?.*)?$/, (route) =>
+      route.fulfill(json(200, { schedules: [{ agent: AGENT.name, agent_id: AGENT.id, bundle_error: null, hooks: [] }] })),
+    );
     // Each tab's real content must be on screen before its width is measured.
     const rendered: Record<string, () => Promise<void>> = {
       Overview: async () => {
@@ -393,6 +421,7 @@ for (const width of [390, 1280]) {
         await expect(page.getByTestId("factory-running")).toBeVisible();
         await expect(page.getByTestId("factory-shipped")).toBeVisible();
       },
+      "On its own": () => expect(page.getByTestId("on-its-own-routines")).toBeVisible(),
       Autonomy: () => expect(page.getByTestId("factory-autonomy-panel")).toBeVisible(),
       "Work items": async () => {
         await expect(page.getByTestId("work-item-row").first()).toBeVisible();
