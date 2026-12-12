@@ -224,15 +224,15 @@ describe("WiredFactory (#6201)", () => {
       .getAllByRole("button")
       .map((button) => button.textContent?.trim());
     expect(labels).not.toContain("Work items");
-    expect(labels).toContain("Factory");
+    expect(labels).toContain("Coworker");
   });
 
   it("shows the title, subtitle and the three tabs", async () => {
     vi.mocked(listWorkItems).mockResolvedValue(list([]));
     renderView();
-    expect(await screen.findByText("Factory", { exact: true })).toBeInTheDocument();
+    expect(await screen.findByText("Coworker", { exact: true })).toBeInTheDocument();
     expect(
-      screen.getByText("Admin view. Engineers work with the factory in GitHub and Slack and never need this page."),
+      screen.getByText("Admin view. Engineers work with the coworker in GitHub and Slack and never need this page."),
     ).toBeInTheDocument();
     for (const name of ["Overview", "Autonomy", "Work items"]) {
       expect(await screen.findByRole("button", { name })).toBeInTheDocument();
@@ -398,7 +398,7 @@ describe("WiredFactory (#6201)", () => {
       vi.mocked(listWorkItems).mockResolvedValue(list([]));
       renderView();
       await waitFor(() => expect(listWorkItems).toHaveBeenCalled());
-      await screen.findByText("No factory work items yet");
+      await screen.findByText("No coworker work items yet");
       expect(screen.queryAllByTestId("factory-line")).toHaveLength(0);
     });
 
@@ -474,7 +474,7 @@ describe("WiredFactory (#6201)", () => {
       await userEvent.click((await screen.findAllByTestId("factory-line"))[0]);
       await screen.findByTestId("factory-detail");
       await userEvent.selectOptions(screen.getByRole("combobox", { name: "Agent" }), "ag-a");
-      await screen.findByText("No factory work items yet");
+      await screen.findByText("No coworker work items yet");
       expect(screen.queryByTestId("factory-detail")).toBeNull();
       for (const id of ["shipped", "running", "prs", "waiting"]) {
         expect(screen.getByTestId(`factory-count-${id}`)).toHaveTextContent("0");

@@ -4,6 +4,9 @@ Date: 2026-12-03
 
 Status: Accepted
 
+**Amended by [ADR-0304](0304-a-factory-ask-is-addressed-to-a-person.md)** in
+Decision clause 3, for addressing a work-item decision.
+
 The maintainer explicitly approved this decision as written on 2026-12-03 and
 authorized publishing it as Accepted before any implementation, under
 [ADR 0085](0085-acceptance-not-implementation-authorizes-an-adr.md) as amended

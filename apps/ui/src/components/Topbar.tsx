@@ -14,7 +14,7 @@ const CRUMB: Record<Nav, string> = {
   overview: "Overview",
   agents: "Agents",
   "work-items": "Work items",
-  factory: "Factory",
+  factory: "Coworker",
   memory: "Memory",
   evals: "Evals",
   observability: "Observability",

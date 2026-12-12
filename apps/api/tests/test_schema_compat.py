@@ -101,8 +101,8 @@ CONTRACT = "0041"
 # The 0203 merge revision joins both chains.
 # Factory autonomy policy (ADR 0299) requires 0204.
 # Scheduled CI intake (ADR 0299) requires 0205.
-# Closure of decisions after binding removal requires 0208.
-APP_SCHEMA_MIN = "0208"
+# Addressed factory question rounds require 0209.
+APP_SCHEMA_MIN = "0209"
 REVIEW_SCHEMA_MIN = "0063"
 PREV = "0040"
 
@@ -135,7 +135,7 @@ def test_released_application_declares_a_machine_readable_window() -> None:
     window = load_window()
     assert window.schema_min == APP_SCHEMA_MIN
     assert window.schema_head == HEAD
-    assert HEAD == "0208"
+    assert HEAD == "0209"
     kinds = load_kinds()
     assert kinds[CONTRACT] == KIND_CONTRACT
     # 0103 drops the GitHub identity columns (ADR 0197): a contract below the floor.
@@ -288,6 +288,7 @@ def test_upgrade_from_either_train_applies_the_missing_sibling_and_preserves_row
             "0206",
             "0207",
             "0208",
+            "0209",
         } <= pending
         assert not pending & {"0091", "0092", "0093"}
     else:
@@ -377,8 +378,9 @@ def test_upgrade_from_either_train_applies_the_missing_sibling_and_preserves_row
             "0206",
             "0207",
             "0208",
+            "0209",
         }
-    assert current_revision() == "0208"
+    assert current_revision() == "0209"
     assert sql_rows("SELECT name FROM curie.agents WHERE id=:id", {"id": agent_id}) == [
         ("merge-example",)
     ]
@@ -513,8 +515,8 @@ def test_agent_reads_refuse_the_schema_before_deploy_notification_expand() -> No
     # The 0203 merge revision joins both chains.
     # Factory autonomy policy (ADR 0299) requires 0204.
     # Scheduled CI intake (ADR 0299) requires 0205.
-    # Closure of decisions after binding removal requires 0208.
-    for revision in sorted(known - {"0208"}):
+    # Addressed factory question rounds require 0209.
+    for revision in sorted(known - {"0209"}):
         assert can_serve(revision, window, known) is False
     assert can_serve("0140", window, known) is False
     assert can_serve("0141", window, known) is False
@@ -575,7 +577,8 @@ def test_agent_reads_refuse_the_schema_before_deploy_notification_expand() -> No
     assert can_serve("0204", window, known) is False
     assert can_serve("0205", window, known) is False
     assert can_serve("0206", window, known) is False
-    assert can_serve("0208", window, known) is True
+    assert can_serve("0208", window, known) is False
+    assert can_serve("0209", window, known) is True
 
 
 def test_planner_refuses_irreversible_before_mutation() -> None:

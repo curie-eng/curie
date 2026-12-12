@@ -240,7 +240,7 @@ _ROOT_PAYLOAD_SQL = """
 """
 # The kinds this lane delivers. Rows of the pre-card kinds stay in the table
 # and neither deliver nor hold a later post back.
-_DELIVERED_KINDS_SQL = "'root', 'card', 'needs_person', 'ready', 'maintenance'"
+_DELIVERED_KINDS_SQL = "'root', 'card', 'needs_person', 'needs_answer', 'ready', 'maintenance'"
 _LIVE_SQL = "'queued', 'waiting', 'running', 'cancellation_requested'"
 _CARD_SEND_TIMEOUT: Final = 30.0
 # The latest implementation request at or after the thread's first sequence,
@@ -699,6 +699,17 @@ class PostgresFactorySlackStore:
         self._origin_threads = f'"{schema}".factory_slack_threads'
         self._ledger = f'"{schema}".factory_steering_ledger'
         self._decisions = f'"{schema}".factory_work_item_decisions'
+        self._question_rounds = f'"{schema}".factory_question_rounds'
+        self._question_surface = "slack_public" if public_role else "slack_origin"
+        self._question_reply_due = f"""
+            EXISTS (
+                SELECT 1 FROM {self._question_rounds} r
+                 WHERE r.work_item_id = p.work_item_id
+                   AND p.post_key = 'needs_answer:' || r.asking_request_id
+                   AND r.state = 'outstanding'
+                   AND r.addressed_surface = '{self._question_surface}'
+            )
+        """
         self._threads = self._public_threads if public_role else self._origin_threads
         post_table = "factory_slack_public_posts" if public_role else "factory_slack_posts"
         self._posts = f'"{schema}".{post_table}'
@@ -968,6 +979,7 @@ class PostgresFactorySlackStore:
                       JOIN {self._agents} a ON a.id = t.agent_id
                      WHERE p.id = :post AND p.lease_owner = :owner AND p.failed_at IS NULL
                        AND p.posted_at IS NULL AND {self._role_eligible}
+                       AND (p.kind <> 'needs_answer' OR {self._question_reply_due})
                        AND {self._bound_thread} AND {self._post_delivery_enabled})
             """),
                 {"post": work.post_id, "owner": self._lease_owner},
@@ -1128,7 +1140,7 @@ class PostgresFactorySlackStore:
         if self.public_role and work.kind == "ready":
             publication = await self._publication_text(work.work_item_id)
         payload = dict(work.payload)
-        if work.kind in {"ready", "needs_person"}:
+        if work.kind in {"ready", "needs_person", "needs_answer"}:
             async with self._engine.connect() as connection:
                 payload["user"] = await connection.scalar(
                     text(f"""
@@ -1139,6 +1151,13 @@ class PostgresFactorySlackStore:
                 """),
                     {"id": work.work_item_id},
                 )
+        if work.kind == "needs_answer":
+            who = mention(_user(payload))
+            sentence = (
+                "Curie has questions on this ticket and is waiting on your answer. "
+                "Answer in a plain comment on the ticket."
+            )
+            return f"{who} {sentence}" if who else sentence
         if not self.public_role:
             return render_post(work.kind, payload)
         who = mention(_user(payload))
@@ -1354,6 +1373,32 @@ class PostgresFactorySlackStore:
             ON CONFLICT (work_item_id, post_key) DO NOTHING
             """
         )
+        needs_answer = text(
+            f"""
+            INSERT INTO {self._posts}
+                   (work_item_id, post_key, kind, sequence, rank, ordinal, payload)
+            SELECT t.work_item_id, 'needs_answer:' || q.id, 'needs_answer',
+                   q.sequence, 3, 0, '{{}}'::jsonb
+              FROM ({live_threads}) t
+              JOIN {self._question_rounds} r ON r.work_item_id = t.work_item_id
+              JOIN {self._requests} q
+                ON q.id = r.asking_request_id AND q.sequence >= t.first_sequence
+             WHERE q.terminal_at IS NOT NULL
+               AND r.state = 'outstanding'
+               AND r.addressed_surface = '{self._question_surface}'
+            ON CONFLICT (work_item_id, post_key) DO NOTHING
+            """
+        )
+        discard_stale_questions = text(
+            f"""
+            UPDATE {self._posts} p
+               SET failed_at = now(), last_error = 'question_round_inactive'
+             WHERE p.kind = 'needs_answer'
+               AND p.posted_at IS NULL AND p.failed_at IS NULL
+               AND (p.lease_expires_at IS NULL OR p.lease_expires_at < now())
+               AND NOT {self._question_reply_due}
+            """
+        )
         # One ready reply per implementation request whose own publication
         # succeeded on the WorkItem's pull request while it is still open; a
         # merged or closed one is not ready for review. A pre-card
@@ -1490,6 +1535,8 @@ class PostgresFactorySlackStore:
             await self._steering_events(connection)
             await connection.execute(cards)
             await connection.execute(needs_person)
+            await connection.execute(needs_answer)
+            await connection.execute(discard_stale_questions)
             await connection.execute(ready)
             await connection.execute(maintenance)
             await connection.execute(decisions)

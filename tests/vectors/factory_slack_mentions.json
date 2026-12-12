@@ -1,0 +1,10 @@
+[
+  {"name": "kickoff-requester", "origin": "kickoff", "kickoff_user": "U0EXAMPLE1", "expected": "U0EXAMPLE1"},
+  {"name": "kickoff-request-fallback", "origin": "kickoff", "requester": "slack:U0EXAMPLE2", "expected": "U0EXAMPLE2"},
+  {"name": "one-link", "links": [["requester", "U0EXAMPLE3", false]], "expected": "U0EXAMPLE3"},
+  {"name": "two-links", "links": [["requester", "U0EXAMPLE3", false], ["requester", "U0EXAMPLE4", false]], "expected": null},
+  {"name": "revoked-link", "links": [["requester", "U0EXAMPLE3", true]], "expected": null},
+  {"name": "inactive-workspace", "status": "disabled", "links": [["requester", "U0EXAMPLE3", false]], "expected": null},
+  {"name": "owner-preferred", "owner": true, "links": [["requester", "U0EXAMPLE3", false], ["owner", "U0EXAMPLE4", false]], "expected": "U0EXAMPLE4"},
+  {"name": "owner-without-link", "owner": true, "links": [["requester", "U0EXAMPLE3", false]], "expected": null}
+]

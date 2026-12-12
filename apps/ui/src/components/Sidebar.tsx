@@ -8,7 +8,7 @@ import type { Nav } from "../state/types";
 const ITEMS: [Nav, string][] = [
   ["overview", "Overview"],
   ["agents", "Agents"],
-  ["factory", "Factory"],
+  ["factory", "Coworker"],
   ["memory", "Memory"],
   ["evals", "Evals"],
   ["observability", "Observability"],

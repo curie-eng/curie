@@ -134,7 +134,7 @@ test("Memory page shows the design, accepts a proposed rule and removes it again
 
   // Heading, description, repository chip, sub-tabs.
   await expect(
-    page.getByText(`What this factory has learned on ${REPO}. A rule applies only after someone who can merge here accepts it.`),
+    page.getByText(`What this coworker has learned on ${REPO}. A rule applies only after someone who can merge here accepts it.`),
   ).toBeVisible();
   await expect(page.getByText(REPO, { exact: true })).toBeVisible();
   const sections = page.getByRole("group", { name: "Memory sections" });
@@ -154,7 +154,7 @@ test("Memory page shows the design, accepts a proposed rule and removes it again
   );
   await expect(card.getByText("Why this is a rule and not a one-off: Reviewers asked for it twice.")).toBeVisible();
   await expect(card.getByText("Scope: this repository")).toBeVisible();
-  await expect(card.getByText("Applies to: every factory run here, for everyone")).toBeVisible();
+  await expect(card.getByText("Applies to: every coworker run here, for everyone")).toBeVisible();
   await expect(card.getByRole("button", { name: "Accept", exact: true })).toBeVisible();
   await expect(card.getByRole("button", { name: "Dismiss", exact: true })).toBeVisible();
   await expect(page.getByRole("heading", { name: "In force" })).toBeVisible();
@@ -192,7 +192,7 @@ test("Memory page shows the design, accepts a proposed rule and removes it again
   await expect(sections.getByRole("button", { name: "Facts" })).toHaveAttribute("aria-pressed", "true");
   await expect(page.getByTestId("agent-memory")).toBeVisible();
   await expect(page.getByText("deploy is a git push")).toBeVisible();
-  await expect(page.getByText(/What this factory has learned on/)).toHaveCount(0);
+  await expect(page.getByText(/What this coworker has learned on/)).toHaveCount(0);
 });
 
 test("Memory page dismisses a proposed rule for good", async ({ page }) => {
