@@ -115,11 +115,11 @@ class TurnCorrelation:
                 return primary_model, {}, []
             delta = {primary_model: counts}
             chosen = primary_model
-        totals = dict.fromkeys(_WIRE_KEYS, 0)
+        totals: dict[str, int] = dict.fromkeys(_WIRE_KEYS, 0)
         for model, counts in delta.items():
             if not any(counts.get(key, 0) for key in _WIRE_KEYS):
                 continue
-            entry = {"model": model}
+            entry: dict[str, Any] = {"model": model}
             for key in _WIRE_KEYS:
                 value = int(counts.get(key, 0))
                 entry[key] = value

@@ -21,7 +21,7 @@ from __future__ import annotations
 
 import uuid
 from datetime import datetime
-from typing import Annotated, Any
+from typing import Annotated, Any, cast
 
 from curie_internal import sandbox_token
 from curie_internal.turn_correlation import TURN_USAGE_SCOPE
@@ -121,10 +121,13 @@ def _out(row: ChannelTurn) -> ChannelTurnOut:
 async def _by_origin(
     session: SessionDep, agent_id: uuid.UUID, event_id: str
 ) -> ChannelTurn | None:
-    return await session.scalar(
-        select(ChannelTurn).where(
-            ChannelTurn.agent_id == agent_id, ChannelTurn.event_id == event_id
-        )
+    return cast(
+        ChannelTurn | None,
+        await session.scalar(
+            select(ChannelTurn).where(
+                ChannelTurn.agent_id == agent_id, ChannelTurn.event_id == event_id
+            )
+        ),
     )
 
 
