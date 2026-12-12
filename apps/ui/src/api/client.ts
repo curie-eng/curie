@@ -48,17 +48,8 @@ export interface BundleIssue {
   location: string;
 }
 
-export type ObservationNode = Schemas["ObservationNode"];
-
-export type TraceTree = Schemas["TraceTree"];
-
 // A raw Langfuse trace row (opaque; we read a few well-known fields defensively).
 export type RawTrace = Record<string, unknown>;
-
-// An eval case in the frozen eval-case format (#8/#259): an input prompt plus a
-// deterministic grader. Returned by promoteTraceToEvalCase.
-export type GraderOut = Schemas["GraderOut"];
-export type EvalCaseOut = Schemas["EvalCaseOut"];
 
 /** Thrown when the bundle validator rejects the archive (HTTP 422). */
 export class BundleValidationError extends Error {
@@ -263,20 +254,6 @@ export async function listTraces(limit = 20, agentId?: string): Promise<RawTrace
   return jsonOrThrow<RawTrace[]>(resp);
 }
 
-export async function getTrace(traceId: string): Promise<TraceTree> {
-  const resp = await request(`/langfuse/traces/${encodeURIComponent(traceId)}`);
-  return jsonOrThrow<TraceTree>(resp);
-}
-
-// Promote a trace into an anonymized, runnable eval case (#259). The API reads
-// the trace, scrubs PII, and returns a case in the frozen eval-case format.
-export async function promoteTraceToEvalCase(traceId: string): Promise<EvalCaseOut> {
-  const resp = await request(`/langfuse/traces/${encodeURIComponent(traceId)}/eval-case`, {
-    method: "POST",
-  });
-  return jsonOrThrow<EvalCaseOut>(resp);
-}
-
 // ---- K1: the eval matrix — cases × versions grid + per-model rollup ----
 
 // One cell of the eval matrix: a case's outcome on a version column.
@@ -303,27 +280,9 @@ export async function getEvalMatrix(suite: string, versions = 5): Promise<EvalMa
   return jsonOrThrow<EvalMatrix>(resp);
 }
 
-// ---- observability (OB1): Langfuse-backed metrics + runner-pod log proxy ----
-
-export type MetricKey = "runs" | "latency_p95_ms" | "tokens" | "cost_usd" | "error_rate";
-export type Granularity = "hour" | "day" | "week";
+// ---- Langfuse-backed metrics summary ----
 
 export type MetricsSummary = Schemas["MetricsSummary"];
-
-export type MetricPoint = Schemas["MetricPoint"];
-
-export type MetricSeries = Schemas["MetricSeries"];
-
-export type PodLogs = Schemas["PodLogs"];
-
-export type RunnerPods = Schemas["RunnerPods"];
-
-// List the runner sandbox pods in a namespace (populates the Logs dropdown).
-// Non-2xx throws ApiError carrying the status: 503 (no cluster), 502 (other).
-export async function listRunnerPods(namespace?: string): Promise<RunnerPods> {
-  const resp = await request(`/observability/runners${query({ namespace })}`);
-  return jsonOrThrow<RunnerPods>(resp);
-}
 
 // The per-agent filter is a trace-name substring server-side, so it is passed as
 // a plain `agent` query param, not a promise of exact matching.
@@ -344,36 +303,6 @@ function query(params: Record<string, string | number | boolean | undefined>): s
 export async function getMetricsSummary(filter: MetricFilter = {}): Promise<MetricsSummary> {
   const resp = await request(`/observability/metrics/summary${query({ ...filter })}`);
   return jsonOrThrow<MetricsSummary>(resp);
-}
-
-export async function getMetricSeries(
-  metric: MetricKey,
-  granularity: Granularity,
-  filter: MetricFilter = {},
-): Promise<MetricSeries> {
-  const resp = await request(
-    `/observability/metrics/series${query({ metric, granularity, ...filter })}`,
-  );
-  return jsonOrThrow<MetricSeries>(resp);
-}
-
-export interface RunnerLogsQuery {
-  container?: string;
-  tail_lines?: number;
-  previous?: boolean;
-}
-
-// Fetch runner-pod logs. Non-2xx throws ApiError carrying the status so the view
-// can render distinct states: 503 (no cluster), 404 (missing pod), 502 (other).
-export async function getRunnerLogs(
-  namespace: string,
-  pod: string,
-  opts: RunnerLogsQuery = {},
-): Promise<PodLogs> {
-  const resp = await request(
-    `/observability/runners/${encodeURIComponent(namespace)}/${encodeURIComponent(pod)}/logs${query({ ...opts })}`,
-  );
-  return jsonOrThrow<PodLogs>(resp);
 }
 
 // ---- L1: per-agent cost, budget, and the kill switch ----

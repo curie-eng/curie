@@ -231,8 +231,8 @@ const approvalsRefresh = (page: Page) =>
   page.getByTestId("approvals-status-filter").locator("..").getByRole("button", { name: "Refresh" });
 
 async function openApprovals(page: Page) {
-  await page.getByRole("navigation").getByText("Observability", { exact: true }).click();
-  await page.getByRole("button", { name: "Approvals" }).click();
+  await page.getByRole("navigation").getByText("Approvals", { exact: true }).click();
+  await page.locator(".app-main").getByRole("button", { name: "Approvals", exact: true }).click();
 }
 
 test("T16: a session that expires mid-use returns to login, then a new code resumes work", async ({ page }) => {

@@ -134,14 +134,6 @@ export function WiredAgents() {
               </button>
               <button
                 type="button"
-                data-testid="view-traces-link"
-                onClick={() => dispatch({ type: "viewTraces", agentId: a.id })}
-                style={{ marginLeft: "auto", background: "none", border: "none", color: C.link, fontSize: 13, cursor: "pointer" }}
-              >
-                View traces →
-              </button>
-              <button
-                type="button"
                 data-testid="delete-agent"
                 aria-label={`Delete ${a.name}`}
                 title="Delete agent"
@@ -155,6 +147,7 @@ export function WiredAgents() {
                   cursor: deletingId === a.id ? "default" : "pointer",
                   opacity: deletingId === a.id ? 0.5 : 1,
                   padding: 0,
+                  marginLeft: "auto",
                 }}
               >
                 {deletingId === a.id ? "Deleting…" : "Delete"}

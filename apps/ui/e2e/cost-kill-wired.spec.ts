@@ -68,8 +68,8 @@ async function stubL1(page: Page, override: Partial<StubState> = {}) {
 
 async function openCost(page: Page) {
   await page.goto("/?state=3&api=1");
-  await page.getByRole("navigation").getByText("Observability", { exact: true }).click();
-  await page.getByRole("button", { name: "Cost" }).click();
+  await page.getByRole("navigation").getByText("Approvals", { exact: true }).click();
+  await page.locator(".app-main").getByRole("button", { name: "Cost", exact: true }).click();
 }
 
 test("Cost view renders total, chart, and budget from the API", async ({ page }) => {
