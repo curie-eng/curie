@@ -105,7 +105,12 @@ def synthetic_provider(tmp_path: Path) -> Iterator[SimpleNamespace]:
 
     async def serve() -> None:
         """@spec HTTP-INVOCATION-EXECUTION-12: all external observations are synthetic."""
+        from concurrent.futures import ThreadPoolExecutor
+
         rig = harness.Rig(tmp_path)
+        # A private pool so a held lookup does not block this loop, and so the
+        # pool is joined before the transport rig checks for surviving threads.
+        hold_pool = ThreadPoolExecutor(max_workers=8, thread_name_prefix="synthetic-lookup-hold")
         try:
             server_tls, provider.tls = rig.certificates()
             assert provider.tls.verify_mode == ssl.CERT_REQUIRED and provider.tls.check_hostname
@@ -116,7 +121,11 @@ def synthetic_provider(tmp_path: Path) -> Iterator[SimpleNamespace]:
                 request = json.loads(raw)
                 if provider.during_lookup is not None:
                     # Lookups run outside SQL, where another writer may commit meanwhile.
-                    joined(provider.during_lookup)
+                    # The callback must not block this event loop: a second lookup
+                    # has to enter while the first is still inside the callback.
+                    await asyncio.get_running_loop().run_in_executor(
+                        hold_pool, provider.during_lookup,
+                    )
                 assert first == b"POST /lookup HTTP/1.1"
                 assert headers["authorization"] == "Bearer " + BEARER
                 assert "cookie" not in headers
@@ -160,6 +169,7 @@ def synthetic_provider(tmp_path: Path) -> Iterator[SimpleNamespace]:
             while not stop.is_set():
                 await asyncio.sleep(0.01)
         finally:
+            hold_pool.shutdown(wait=True, cancel_futures=True)
             await rig.cleanup()
 
     def start() -> None:
@@ -636,7 +646,7 @@ def test_admitted_burst_is_enqueued_and_a_full_bound_is_not(
     clean_db: None, valkey: redis.Redis, runs_stream: str,
     synthetic_provider: SimpleNamespace,
 ) -> None:
-    """Six fast turns are queued. A turn that misses the slot bound is not."""
+    """Six concurrent turns enqueue. Two held lookups both enqueue; the overflow does not."""
     import threading
     from concurrent.futures import ThreadPoolExecutor
 
@@ -657,31 +667,36 @@ def test_admitted_burst_is_enqueued_and_a_full_bound_is_not(
             def post_one() -> Any:
                 return _post(client, token, *_submission(scope))
 
-            admitted = [post_one() for _index in range(6)]
+            with ThreadPoolExecutor(max_workers=6) as pool:
+                admitted = list(pool.map(lambda _index: post_one(), range(6)))
             bodies = [(response.status_code, response.text) for response in admitted]
             assert all(code == 200 for code, _text in bodies), bodies
             assert all(response.json()["stream_id"] for response in admitted)
             assert valkey.xlen(runs_stream) == 6
             queued = valkey.xrange(runs_stream)
 
+            # Both provider callbacks must be inside the hold together. A barrier
+            # of two does that without blocking the provider event loop.
+            entered = threading.Barrier(2)
+            both_inside = threading.Event()
             release = threading.Event()
-            arrived = threading.Semaphore(0)
 
             def hold_two() -> None:
-                arrived.release()
-                release.wait(6)
+                entered.wait(timeout=5)
+                both_inside.set()
+                release.wait(5)
 
-            def release_after_two() -> None:
-                if not arrived.acquire(timeout=5) or not arrived.acquire(timeout=5):
+            def release_after_both() -> None:
+                # Both callbacks are in the provider. Stay past the 0.3s
+                # admission wait so the overflow is refused, then let both enqueue.
+                if not both_inside.wait(timeout=5):
                     release.set()
                     return
-                # Stay past the 0.3s admission wait, and inside the held
-                # lookups' two second exchange, so they can still enqueue.
-                threading.Event().wait(0.6)
+                threading.Event().wait(0.5)
                 release.set()
 
             provider.during_lookup = hold_two
-            releaser = threading.Thread(target=release_after_two)
+            releaser = threading.Thread(target=release_after_both)
             releaser.start()
             try:
                 with ThreadPoolExecutor(max_workers=3) as pool:
@@ -689,17 +704,13 @@ def test_admitted_burst_is_enqueued_and_a_full_bound_is_not(
             finally:
                 release.set()
                 releaser.join(5)
-            details = [
-                response.json().get("detail")
-                for response in busy
-                if response.status_code != 200
-            ]
-            assert "identity_admission_unavailable" in details, [
-                (response.status_code, response.text) for response in busy
-            ]
-            assert valkey.xlen(runs_stream) == 6 + sum(
-                response.status_code == 200 for response in busy
-            )
+            holders = [response for response in busy if response.status_code == 200]
+            refused = [response for response in busy if response.status_code == 503]
+            assert len(holders) == 2, [(response.status_code, response.text) for response in busy]
+            assert len(refused) == 1, [(response.status_code, response.text) for response in busy]
+            assert refused[0].json() == {"detail": "identity_admission_unavailable"}
+            assert all(response.json()["stream_id"] for response in holders)
+            assert valkey.xlen(runs_stream) == 8
             assert valkey.xrange(runs_stream)[:6] == queued
     finally:
         provider.during_lookup = None
