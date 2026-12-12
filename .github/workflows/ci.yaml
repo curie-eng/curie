@@ -2462,11 +2462,19 @@ jobs:
         run: |
           set -euo pipefail
 
-          # Resolve the hashed asset path from the running container rather
-          # than hardcoding a hash that changes on every build.
-          JS_ASSET_NAME="$(docker exec curie-ui-smoke sh -c 'cd /usr/share/nginx/html/assets && ls *.js' | sed -n '1p')"
+          # Resolve the largest hashed JS asset from the running container rather
+          # than hardcoding a hash or taking alphabetical `ls` order, which can
+          # pick a small lazy route chunk below nginx's gzip_min_length floor.
+          GZIP_MIN="$(docker exec curie-ui-smoke sh -c "awk '/gzip_min_length/ {gsub(/[^0-9]/, \"\", \$2); print \$2}' /etc/nginx/conf.d/default.conf" | sed -n '1p')"
+          GZIP_MIN="${GZIP_MIN:-1024}"
+          JS_ASSET_NAME="$(docker exec curie-ui-smoke sh -c 'cd /usr/share/nginx/html/assets && ls -S *.js 2>/dev/null' | head -n 1 || true)"
           if [ -z "$JS_ASSET_NAME" ]; then
             echo "No hashed JS asset found in the built image" >&2
+            exit 1
+          fi
+          JS_ASSET_SIZE="$(docker exec curie-ui-smoke sh -c "wc -c < /usr/share/nginx/html/assets/${JS_ASSET_NAME}" | tr -d '[:space:]')"
+          if [ "$JS_ASSET_SIZE" -lt "$GZIP_MIN" ]; then
+            echo "Largest JS asset ${JS_ASSET_NAME} is ${JS_ASSET_SIZE} bytes, below gzip_min_length (${GZIP_MIN}); cannot verify gzip compression" >&2
             exit 1
           fi
           ASSET_PATH="/assets/${JS_ASSET_NAME}"
@@ -2654,8 +2662,7 @@ jobs:
           # floor nginx correctly declines to compress it, so the check falls
           # back to asserting the config declares text/css as compressible.
           # Skip gracefully if the build emits no CSS asset at all.
-          GZIP_MIN="$(docker exec curie-ui-smoke sh -c "awk '/gzip_min_length/ {gsub(/[^0-9]/, \"\", \$2); print \$2}' /etc/nginx/conf.d/default.conf" | sed -n '1p')"
-          GZIP_MIN="${GZIP_MIN:-1024}"
+          # GZIP_MIN is already computed above before the JS size check.
           CSS_ASSET_NAME="$(docker exec curie-ui-smoke sh -c 'cd /usr/share/nginx/html/assets && ls *.css 2>/dev/null || true' | sed -n '1p')"
           if [ -n "$CSS_ASSET_NAME" ]; then
             CSS_ASSET_SIZE="$(docker exec curie-ui-smoke sh -c "wc -c < /usr/share/nginx/html/assets/${CSS_ASSET_NAME}" | tr -d '[:space:]')"
