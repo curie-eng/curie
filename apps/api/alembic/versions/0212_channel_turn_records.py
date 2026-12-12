@@ -5,7 +5,7 @@ hosted connector receives as ``X-Curie-Turn-Id``. Token columns are counts,
 never prices.
 
 Revision ID: 0212
-Revises: 0209
+Revises: 0211
 """
 
 from collections.abc import Sequence
@@ -15,7 +15,7 @@ from alembic import op
 from sqlalchemy.dialects import postgresql
 
 revision: str = "0212"
-down_revision: str = "0209"
+down_revision: str = "0211"
 branch_labels: str | Sequence[str] | None = None
 depends_on: str | Sequence[str] | None = None
 

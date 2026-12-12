@@ -17,7 +17,6 @@ from collections.abc import Mapping
 from typing import Any
 
 import aiohttp
-from claude_agent_sdk import ResultMessage
 from curie_internal.turn_correlation import (
     TURN_ID_HEADER,
     TURN_SEGMENT_HEADER,
@@ -81,7 +80,7 @@ class TurnCorrelation:
         self._token = None
 
     def _delta(
-        self, message: ResultMessage, primary_model: str | None
+        self, message: Any, primary_model: str | None
     ) -> tuple[str | None, dict[str, int], list[dict[str, Any]]]:
         model_usage = getattr(message, "model_usage", None)
         parsed = _parse_model_usage(model_usage) if isinstance(model_usage, dict) else {}
@@ -128,7 +127,7 @@ class TurnCorrelation:
             models.append(entry)
         return chosen, totals, models
 
-    async def report(self, message: ResultMessage, primary_model: str | None) -> None:
+    async def report(self, message: Any, primary_model: str | None) -> None:
         """POST this segment's token counts. A failure never fails the turn."""
 
         if (
