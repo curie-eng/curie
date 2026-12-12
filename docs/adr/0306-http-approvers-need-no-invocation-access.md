@@ -2,7 +2,7 @@
 
 Date: 2026-12-12
 
-Status: Draft
+Status: Accepted
 
 ## Context
 
