@@ -1015,6 +1015,54 @@ def test_wiring_full_mode_needs_a_model_key_and_stop_mode_does_not(
     assert ran == [{"stop_after": "links", "attempt": 1}]
 
 
+@pytest.mark.parametrize(
+    ("proxy", "key", "reason"),
+    [
+        (False, "example-proxy-key", "requires --model-base-url"),
+        (True, "sk-or-example", "refuses an OpenRouter model key"),
+        (True, "example-proxy-key", None),
+    ],
+)
+def test_wiring_non_metered_chain_requires_a_proxy_and_non_openrouter_key(
+    proxy: bool,
+    key: str,
+    reason: str | None,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    _main_env(monkeypatch, tmp_path, CURIE_FACTORY_MODEL_API_KEY=key)
+    ran: list[dict[str, Any]] = []
+
+    def run(preflight: Any, _driver: Any) -> None:
+        chain = lgc.chain_of(preflight)
+        lgc.sample_usage(preflight, chain, "before_a")
+        ran.append(chain.record["usage"])
+
+    def unexpected_lookup(_preflight: Any) -> Any:
+        raise AssertionError("non-metered usage must stay unknown")
+
+    monkeypatch.setattr(fe.Preflight, "run", run)
+    monkeypatch.setattr(fe.Preflight, "model_usage", unexpected_lookup)
+    monkeypatch.setattr(fe, "SCENARIO_HOOKS", {})
+    code = fe.main(
+        [
+            "run", "--scenario", lgc.SCENARIO, "--non-metered",
+            "--evidence", str(tmp_path / "e.json"),
+            *(["--model-base-url", "http://192.0.2.10:8317"] if proxy else []),
+        ]
+    )
+    if reason:
+        assert code == fe.EXIT_CONFIG
+        assert reason in capsys.readouterr().err
+        assert ran == []
+    else:
+        assert code == 0
+        assert ran == [
+            {"mode": "non_metered_proxy", "samples": [{"label": "before_a", "usage": None}]}
+        ]
+
+
 @pytest.mark.parametrize("value", [None, "", "abc", "12a", "0", "-5", "1e3"])
 def test_wiring_reader_id_missing_or_not_numeric_is_refused_before_readiness(
     value: str | None,
@@ -1396,21 +1444,27 @@ def _status_body(lead: str | None) -> str:
 
 
 @pytest.mark.parametrize(
-    ("reads", "reason"),
+    ("reads", "reason", "question_login"),
     [
         # The status comment reads with its lead, then gains the questions, then
         # is edited in place to its terminal body before the quiet snapshot.
-        ([["lead"], ["lead", "questions"], ["terminal", "questions"]], None),
+        ([["lead"], ["lead", "questions"], ["terminal", "questions"]], None, "acme-writer"),
         # Counterexample: the lead appears only 200 s after the label.
-        ([[], ["late-lead", "questions"], ["terminal", "questions"]], "came late"),
+        ([[], ["late-lead", "questions"], ["terminal", "questions"]], "came late", "acme-writer"),
         # Counterexample: no read from label time on ever shows the lead.
-        ([["terminal"], ["terminal", "questions"]], "no investigating status comment"),
+        (
+            [["terminal"], ["terminal", "questions"]],
+            "no investigating status comment",
+            "acme-writer",
+        ),
+        ([["lead", "questions"]], None, "acme-other"),
     ],
-    ids=["edited-in-place", "lead-late", "lead-never-seen"],
+    ids=["edited-in-place", "lead-late", "lead-never-seen", "wrong-question-recipient"],
 )
 def test_wiring_beat_a_keeps_the_first_read_of_the_investigating_lead(
     reads: list[list[str]],
     reason: str | None,
+    question_login: str,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1431,7 +1485,11 @@ def test_wiring_beat_a_keeps_the_first_read_of_the_investigating_lead(
             status, _status_body(None), app, "2000-01-01T00:00:20Z", "2000-01-01T00:05:05Z"
         ),
         "questions": _gh_comment(
-            502, PASSING["beat_a"]["comments"][1]["body"], app, "2000-01-01T00:05:00Z"
+            502,
+            f"@{question_login}, Curie needs your answer to continue.\n\n"
+            + PASSING["beat_a"]["comments"][1]["body"],
+            app,
+            "2000-01-01T00:05:00Z",
         ),
     }
     pending = [[comments[name] for name in read] for read in reads]
@@ -1441,7 +1499,11 @@ def test_wiring_beat_a_keeps_the_first_read_of_the_investigating_lead(
         return copy.deepcopy(pending.pop(0) if len(pending) > 1 else pending[0])
 
     monkeypatch.setattr(lgc, "issue_comments", issue_comments)
-    monkeypatch.setattr(lgc, "open_and_label", lambda *_a: ({"number": 11, "id": 99}, labelled))
+    monkeypatch.setattr(
+        lgc,
+        "open_and_label",
+        lambda *_a: ({"number": 11, "id": 99, "user": {"login": "acme-writer"}}, labelled),
+    )
     monkeypatch.setattr(lgc, "work_item_for_issue", lambda *_a: "work-item-a")
     rows = [
         _row(
@@ -1457,6 +1519,12 @@ def test_wiring_beat_a_keeps_the_first_read_of_the_investigating_lead(
     monkeypatch.setattr(p, "as_actor", lambda *_a, **_k: (200, labels))
     monkeypatch.setattr(fe, "POLL_SECONDS", 0)
     _fake_cli(monkeypatch, lambda args: (0, "{}" if "on" in args else _overrides(True), 0.1))
+
+    if question_login != "acme-writer":
+        with pytest.raises(lgc.ChainStopped, match="does not address the actor"):
+            lgc.beat_a(p, chain)
+        assert "beat_a" not in chain.record
+        return
 
     lgc.beat_a(p, chain)
 

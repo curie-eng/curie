@@ -2667,6 +2667,8 @@ class FactoryQuestionRound(Base):
     asking_request_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True))
     comment_id: Mapped[str | None] = mapped_column(Text, default=None)
     body_sha256: Mapped[str] = mapped_column(Text)
+    addressed_login: Mapped[str | None] = mapped_column(Text, default=None)
+    addressed_surface: Mapped[str | None] = mapped_column(Text, default=None)
     # Set when a round's comment is posted; #5786 reads it as the answer fence.
     answer_after: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), default=None)
     # The newest request an answer created (#5786); the question route never
@@ -3032,6 +3034,7 @@ FACTORY_SLACK_POST_KINDS = (
     "terminal",
     "card",
     "needs_person",
+    "needs_answer",
     "ready",
     "maintenance",
     "steering_applied",
