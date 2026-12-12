@@ -546,9 +546,9 @@ async def update_agent_approval_routes(
     map carries any ``approver_ticket`` or ``separation`` key must send it,
     pins every registration's ceiling, bumps the version and writes one
     identity audit row per changed registration or exclusion, all in this one
-    commit. A written map holding static exclusion or an exemption on any
-    route, kept or newly enabled, also needs ``http_identity_shortfall`` to
-    find nothing missing against ``runtime``. The flag writer takes the same
+    commit. A written map holding ticket authority, static exclusion or an
+    exemption needs an approval capable receiver in ``runtime``.
+    The flag writer takes the same
     row lock, so two writers that read one version cannot both commit. Writes
     with neither key keep the unversioned behavior and do not bump. Raises
     ``ApprovalRoutesRefused``.
@@ -594,9 +594,16 @@ async def update_agent_approval_routes(
                 )
             except approver_tickets.ApproverTicketRefusal as exc:
                 raise ApprovalRoutesRefused(exc.status, exc.code, str(exc)) from None
-            if approver_tickets.separation_needs_http_identity(written):
+            ticket_authority = approver_tickets.has_ticket_authority(written)
+            if ticket_authority or approver_tickets.separation_needs_http_identity(written):
                 missing = await http_identity_shortfall(session, locked, runtime=runtime)
                 if missing is not None:
+                    if ticket_authority:
+                        raise ApprovalRoutesRefused(
+                            422,
+                            approver_tickets.TICKET_REQUIRES_HTTP_IDENTITY,
+                            f"registering approval ticket authority requires {missing}",
+                        )
                     raise ApprovalRoutesRefused(
                         422,
                         approver_tickets.SEPARATION_REQUIRES_HTTP_IDENTITY,

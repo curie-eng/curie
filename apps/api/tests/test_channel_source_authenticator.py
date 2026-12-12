@@ -1,8 +1,10 @@
 """External source admission through the real channel and worker HTTP boundaries."""
 
+import asyncio
 import hashlib
 import hmac
 import json
+import sys
 import uuid
 from collections.abc import Iterator
 from importlib import metadata
@@ -265,11 +267,15 @@ def test_external_source_enqueues_only_the_live_authorized_requester(
         assert conflict.json()["detail"] == "delivery_intent_conflict"
 
         assert decision(client, check) == ("continue", "current_authority")
+        agent_path = f"/agents/{case.scope['agent']}"
+        current = client.get(agent_path, headers=case.operator).raise_for_status().json()
         opted_in = client.patch(
-            f"/agents/{case.scope['agent']}", headers=case.operator,
+            agent_path, headers=case.operator,
             json={
                 "connector_requester_identity": True,
-                "connector_requester_identity_expected_version": 0,
+                "connector_requester_identity_expected_version": current[
+                    "connector_requester_identity_version"
+                ],
             },
         )
         assert opted_in.status_code == 200, opted_in.text
@@ -341,6 +347,59 @@ def test_external_source_enqueues_only_the_live_authorized_requester(
         assert valkey.xlen(runs_stream) == 1
 
 
+@pytest.mark.parametrize("failure", ["exception", "timeout"])
+def test_external_verifier_failure_refuses_before_lookup_or_enqueue(
+    external_source: SimpleNamespace,
+    valkey: redis.Redis,
+    runs_stream: str,
+    synthetic_provider: SimpleNamespace,
+    monkeypatch: pytest.MonkeyPatch,
+    failure: str,
+) -> None:
+    """@spec HTTP-INVOCATION-EXECUTION-33."""
+    case = external_source
+    received: list[str] = []
+    cancelled: list[bool] = []
+
+    async def unavailable(proof: str) -> SourceAttestationV1 | None:
+        received.append(proof)
+        if failure == "exception":
+            raise OSError("synthetic verifier failure")
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            cancelled.append(True)
+            raise
+        return None
+
+    monkeypatch.setattr(sys.modules[__name__], "verify_example_proof", unavailable)
+    with TestClient(case.app_for()) as client:
+        token, generation = mint(client, case)
+        proof = signed(case.body, case.registration, generation)
+
+        async def submit() -> httpx.Response:
+            async with (
+                httpx.AsyncClient(transport=httpx.ASGITransport(app=client.app)) as transport,
+                asyncio.timeout(8),
+            ):
+                return await transport.post(
+                    "http://curie.example.com/channels/turns", content=case.body,
+                    headers={
+                        "X-API-Key": token, "X-Curie-Receiver-Proof": proof,
+                        "Content-Type": "application/json",
+                    },
+                )
+
+        assert client.portal is not None
+        refused = client.portal.call(submit)
+        assert refused.status_code == 503
+        assert refused.json() == {"detail": "identity_authority_unavailable"}
+        assert received == [proof]
+        assert cancelled == ([True] if failure == "timeout" else [])
+        assert synthetic_provider.requests == []
+        assert not membership._keys(valkey, case.binding) and valkey.xlen(runs_stream) == 0
+
+
 @pytest.mark.parametrize("registration_change", ["remove", "rotate"])
 def test_external_registration_change_refuses_issued_authority(
     external_source: SimpleNamespace,
@@ -406,7 +465,14 @@ def test_external_binding_stays_selected_when_tenant_authority_is_unset(
         assert rejected.status_code == 503 and rejected.json()["detail"] == (
             "identity_authority_unavailable"
         )
-        assert membership._post(client, token, case.body, "").status_code == 401
+        omitted = client.post(
+            "/channels/turns",
+            headers={"X-API-Key": token, "Content-Type": "application/json"},
+            content=case.body.replace(b"acme-delivery", b"acme-without-proof"),
+        )
+        assert "X-Curie-Receiver-Proof" not in omitted.request.headers
+        assert omitted.status_code == 401 and omitted.json() == {"detail": "invalid_http_receiver"}
+        assert valkey.xlen(runs_stream) == 1
         assert decision(client, check) == ("unavailable", "authority_unavailable")
         approval = client.post(
             "/approvals", headers=case.operator,
