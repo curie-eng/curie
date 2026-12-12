@@ -259,12 +259,19 @@ async function stubFactory(page: Page, items: object[] = ITEMS): Promise<Hits> {
 
 async function openFactory(page: Page) {
   await page.goto("/?api=1");
-  await page.getByRole("navigation").getByText("Factory", { exact: true }).click();
+  await page.getByRole("navigation").getByText("Coworker", { exact: true }).click();
+  await expect(page.getByRole("heading", { name: "Coworker", exact: true })).toBeVisible();
 }
 
 function lineFor(page: Page, repo: string, issue: number) {
   return page.getByTestId("factory-line").filter({ hasText: `${repo}#${issue}` });
 }
+
+test("an install with no work items shows the Coworker empty state", async ({ page }) => {
+  await stubFactory(page, []);
+  await openFactory(page);
+  await expect(page.getByText("No coworker work items yet")).toBeVisible();
+});
 
 const TABS = ["Overview", "On its own", "Autonomy", "Work items"];
 
@@ -352,7 +359,7 @@ test("the sidebar has no Work items entry and its nav id opens that tab", async 
   await stubFactory(page);
   await page.goto("/?api=1");
   await expect(page.getByRole("navigation").getByText("Work items", { exact: true })).toHaveCount(0);
-  await page.getByRole("navigation").getByText("Factory", { exact: true }).click();
+  await page.getByRole("navigation").getByText("Coworker", { exact: true }).click();
   for (const name of TABS) await expect(tab(page, name)).toBeVisible();
   await tab(page, "Work items").click();
   await expect(page.getByTestId("work-item-row").first()).toBeVisible();

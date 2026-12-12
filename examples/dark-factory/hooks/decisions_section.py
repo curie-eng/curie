@@ -81,6 +81,10 @@ def parse_decisions_section(body: object) -> list[dict[str, Any]]:
     for line in lines[headings[0] + 1 :]:
         if line.startswith("## ") or line == SECTION_END:
             break
+        if line in ("<details>", "</details>") or (
+            line.startswith("<summary>") and line.endswith("</summary>")
+        ):
+            continue
         if line.strip():
             size += len(line)
             if size > MAX_SECTION_CHARACTERS:

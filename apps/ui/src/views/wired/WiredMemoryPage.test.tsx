@@ -169,7 +169,7 @@ describe("WiredMemoryPage layout (#5800)", () => {
 
     expect(
       await screen.findByText(
-        `What this factory has learned on ${REPO}. A rule applies only after someone who can merge here accepts it.`,
+        `What this coworker has learned on ${REPO}. A rule applies only after someone who can merge here accepts it.`,
       ),
     ).toBeInTheDocument();
     expect(screen.getByText(REPO)).toBeInTheDocument(); // the chip: one repository
@@ -186,7 +186,7 @@ describe("WiredMemoryPage layout (#5800)", () => {
     expect(source).toHaveAttribute("href", "https://github.com/acme-corp/acme-bot/pull/12");
     expect(within(proposedCard).getByText(/Why this is a rule and not a one-off: Reviewers asked for it twice\./)).toBeInTheDocument();
     expect(within(proposedCard).getByText("Scope: this repository")).toBeInTheDocument();
-    expect(within(proposedCard).getByText("Applies to: every factory run here, for everyone")).toBeInTheDocument();
+    expect(within(proposedCard).getByText("Applies to: every coworker run here, for everyone")).toBeInTheDocument();
     expect(within(proposedCard).getByRole("button", { name: "Accept" })).toBeEnabled();
     expect(within(proposedCard).getByRole("button", { name: "Dismiss" })).toBeEnabled();
 
@@ -575,7 +575,7 @@ describe("WiredMemoryPage Facts (#5800)", () => {
     expect(await screen.findByText("deploy is a git push")).toBeInTheDocument();
     expect(listMemory).toHaveBeenCalledWith("ag-1");
     // The rules description belongs to Learned rules only.
-    expect(screen.queryByText(/What this factory has learned on/)).toBeNull();
+    expect(screen.queryByText(/What this coworker has learned on/)).toBeNull();
     expect(screen.getByRole("button", { name: "Edit" })).toBeEnabled();
     expect(screen.getByRole("button", { name: "Delete" })).toBeEnabled();
   });

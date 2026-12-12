@@ -2362,11 +2362,13 @@ def test_enabled_gateway_builds_and_imports_the_dispatcher_image_the_chart_names
         ca_configmap="ca",
         runner_image="localhost:5000/curie-runner",
         slack_api_base_url="http://192.0.2.1:7/api/",
+        image_tag=run.owned_build_tag,
     )
     assert values["dispatcher"]["slack"]["botToken"], "the gateway is enabled"
     image = values["dispatcher"]["image"]
     chart_image = f"{image['repository']}:{image['tag']}"
-    assert chart_image == sk.GATEWAY_IMAGE
+    assert chart_image == f"curie-dispatcher:{run.owned_build_tag}"
+    assert chart_image != sk.GATEWAY_IMAGE
 
     monkeypatch.setattr(sk.shutil, "which", lambda binary: f"/usr/bin/{binary}")
     monkeypatch.setattr(sk.ScriptedRun, "check_disk", lambda _self, _stage, **_kwargs: None)
@@ -3198,3 +3200,25 @@ def test_kind_create_failure_names_its_phases(
         "  ✗ Starting control-plane \U0001f579️",
     ]
     assert "/home/example" not in err
+
+
+def test_parallel_publication_builds_use_disjoint_candidate_tags(tmp_path: Path) -> None:
+    first_args = _replay_args(tmp_path)
+    first_args.build_images = True
+    first = sk.ScriptedRun(first_args)
+    second = sk.ScriptedRun(first_args)
+    assert first.owned_build_tag and second.owned_build_tag
+    assert set(first.image_refs).isdisjoint(second.image_refs)
+    assert first.runner_source in first.image_refs
+    for run in (first, second):
+        values = sk.scripted_values(
+            model_base_url="http://192.0.2.1:9",
+            github_api="https://192.0.2.1:8443/api/v3",
+            clone_base="https://192.0.2.1:8443",
+            ca_configmap="ca",
+            runner_image="localhost:5000/curie-runner",
+            image_tag=run.owned_build_tag,
+        )
+        for component in ("api", "worker", "ui", "dispatcher"):
+            image = values[component]["image"]
+            assert f"{image['repository']}:{image['tag']}" in run.image_refs

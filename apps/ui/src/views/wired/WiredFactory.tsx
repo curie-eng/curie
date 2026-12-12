@@ -81,9 +81,9 @@ export function WiredFactory() {
     <div>
       <div style={{ display: "flex", alignItems: "flex-start", gap: 16, flexWrap: "wrap", marginBottom: 18 }}>
         <div style={{ minWidth: 0 }}>
-          <h1 style={{ fontSize: 20, fontWeight: 600, color: C.text, margin: "0 0 4px" }}>Factory</h1>
+          <h1 style={{ fontSize: 20, fontWeight: 600, color: C.text, margin: "0 0 4px" }}>Coworker</h1>
           <div style={{ fontSize: 13, color: C.muted }}>
-            Admin view. Engineers work with the factory in GitHub and Slack and never need this page.
+            Admin view. Engineers work with the coworker in GitHub and Slack and never need this page.
           </div>
         </div>
         <div style={{ marginLeft: "auto", display: "flex", alignItems: "center", gap: 10 }}>
@@ -214,7 +214,7 @@ function Overview({ items, query }: { items: WorkItemOutcome[]; query: Parameter
         </div>
       ) : null}
       {!query.isPending && !query.error && items.length === 0 ? (
-        <EmptyState title="No factory work items yet" sub="Once the factory agent picks up a GitHub issue, it shows up here." />
+        <EmptyState title="No coworker work items yet" sub="Once the coworker picks up a GitHub issue, it shows up here." />
       ) : null}
       {items.length > 0 ? (
         <>

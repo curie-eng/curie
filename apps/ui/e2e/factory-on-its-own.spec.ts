@@ -120,7 +120,7 @@ async function stub(page: Page, opts: { policy?: object | null } = {}): Promise<
 
 async function openTab(page: Page) {
   await page.goto("/?api=1");
-  await page.getByRole("navigation").getByText("Factory", { exact: true }).click();
+  await page.getByRole("navigation").getByText("Coworker", { exact: true }).click();
   await page.getByRole("button", { name: "On its own", exact: true }).last().click();
 }
 

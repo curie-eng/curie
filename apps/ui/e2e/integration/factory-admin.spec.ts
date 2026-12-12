@@ -54,7 +54,7 @@ async function hookPaused(agentId: string, name: string): Promise<boolean> {
 test("Factory shows origins, the ask link, an answerable decision and the routines", async ({ page }) => {
   const ids = seed();
   await signIn(page);
-  await page.getByRole("navigation").getByText("Factory", { exact: true }).click();
+  await page.getByRole("navigation").getByText("Coworker", { exact: true }).click();
   const picker = page.getByLabel("Agent");
   if (await picker.count()) await picker.selectOption(ids.agent_id);
 

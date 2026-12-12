@@ -57,12 +57,12 @@ describe("chrome workspace name", () => {
 });
 
 describe("sidebar navigation order", () => {
-  it("lists Memory directly after Factory", () => {
+  it("lists Memory directly after Coworker", () => {
     vi.mocked(useWired).mockReturnValue(wiredValue({}));
     renderChrome();
     const labels = within(screen.getByRole("navigation")).getAllByRole("button").map((b) => b.textContent ?? "");
     const at = (name: string) => labels.findIndex((l) => l.startsWith(name));
-    expect(at("Memory")).toBe(at("Factory") + 1);
+    expect(at("Memory")).toBe(at("Coworker") + 1);
     expect(at("Memory")).toBeGreaterThan(-1);
   });
 });

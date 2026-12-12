@@ -3137,20 +3137,24 @@ class Preflight:
         )
 
     def egress_cidrs(self) -> list[str]:
-        """Model egress for the sandbox: OpenRouter, with a real model. GitHub
-        is forge egress, reached through factory.sandboxEgress (#4397)."""
+        """Model provider egress; GitHub uses factory.sandboxEgress (#4397)."""
 
         return self.model_provider_cidrs()
 
     def model_provider_cidrs(self) -> list[str]:
-        """OpenRouter's current IPv4 addresses with a real model, else none."""
+        """Resolve the model provider's current IPv4 addresses, or none for a fake model."""
 
         if not self.config.model_api_key:
             return []
+        host = (
+            "api.anthropic.com"
+            if self.config.model_api_key.startswith("sk-ant-")
+            else OPENROUTER_HOST
+        )
         try:
-            infos = socket.getaddrinfo(OPENROUTER_HOST, 443, socket.AF_INET, socket.SOCK_STREAM)
+            infos = socket.getaddrinfo(host, 443, socket.AF_INET, socket.SOCK_STREAM)
         except OSError as exc:
-            raise PreflightFailed(f"could not resolve {OPENROUTER_HOST}: {exc}") from None
+            raise PreflightFailed(f"could not resolve {host}: {exc}") from None
         return [f"{address}/32" for address in sorted({str(info[4][0]) for info in infos})]
 
     def port_forward(self) -> None:
@@ -3427,6 +3431,14 @@ class Preflight:
             bundle=f"{manifest.get('name')}@{manifest.get('version')}",
             publication_policy="auto",
         )
+        if self.config.model_base_url:
+            reviewer = os.environ.get("CURIE_FACTORY_REVIEWER_MODEL") or "claude-opus-5-5"
+            self._curie(
+                ["cluster", "overrides", FACTORY_AGENT, "--reviewer-model", reviewer, *common],
+                env,
+                secrets,
+            )
+            self.step("factory reviewer model set", reviewer_model=reviewer)
 
     def tunnel(self) -> None:
         if self._tunnel_proc is not None:
@@ -4111,7 +4123,7 @@ class Preflight:
     def model_usage(self) -> float | None:
         """OpenRouter's cumulative USD usage for the model key, or None."""
 
-        if not self.config.model_api_key:
+        if not self.config.model_api_key or not self.config.model_api_key.startswith("sk-or-"):
             return None
         try:
             status, body = http_json(
@@ -6946,6 +6958,11 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         help="live-github-chain: which of the at most two attempts this run is (default 1)",
     )
     scenario.add_argument(
+        "--non-metered",
+        action="store_true",
+        help="live-github-chain: record USD usage as unknown for a non-metered model proxy",
+    )
+    scenario.add_argument(
         "--expect",
         choices=EXPECTATIONS,
         default="any",
@@ -7558,6 +7575,13 @@ def main(argv: list[str] | None = None) -> int:
                 ):
                     if value is not None:
                         raise ConfigError(f"{flag} applies only to {LIVE_CHAIN_SCENARIO}")
+            if args.non_metered:
+                if args.scenario != LIVE_CHAIN_SCENARIO or args.stop_after is not None:
+                    raise ConfigError(
+                        f"--non-metered applies only to a full {LIVE_CHAIN_SCENARIO} run"
+                    )
+                if not args.model_base_url:
+                    raise ConfigError("--non-metered requires --model-base-url")
             if args.scenario != ONE_TICKET_SCENARIO and args.answer_file is not None:
                 raise ConfigError(f"--answer-file applies only to {ONE_TICKET_SCENARIO}")
             forge = loop_forge(args.scenario, args.forge)
@@ -7647,6 +7671,12 @@ def main(argv: list[str] | None = None) -> int:
             config = load_config(os.environ, context=args.context)
         if args.model_base_url:
             config = dataclasses.replace(config, model_base_url=args.model_base_url)
+        if (
+            args.mode == "run"
+            and args.non_metered
+            and (config.model_api_key or "").startswith("sk-or-")
+        ):
+            raise ConfigError("--non-metered refuses an OpenRouter model key")
         if args.mode == "run" and (
             args.scenario in ("revision", "cancel-running", "evaluation", "quiesce")
             or args.scenario in LOOP_SCENARIOS
@@ -7716,6 +7746,8 @@ def main(argv: list[str] | None = None) -> int:
         preflight.scenario_options.update(
             stop_after=args.stop_after, attempt=args.live_chain_attempt or 1
         )
+        if args.non_metered:
+            preflight.scenario_options["non_metered_proxy"] = True
     if answer_text is not None:
         preflight.scenario_options["answer_text"] = answer_text
 

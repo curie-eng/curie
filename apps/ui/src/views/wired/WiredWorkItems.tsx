@@ -62,7 +62,7 @@ export function WiredWorkItems({ agentId: fixedAgentId }: { agentId?: string } =
           <div>
             <SectionTitle
               title="Work items"
-              sub="Issues the factory agent has taken on, and where each one stands."
+              sub="Issues the coworker has taken on, and where each one stands."
               right={
                 <CliHint command={cliCommand(state.env === "prod" ? "cluster.work-items" : "local.work-items")} />
               }
@@ -116,7 +116,7 @@ export function WiredWorkItems({ agentId: fixedAgentId }: { agentId?: string } =
       {listQuery.isPending ? <Notice>Loading work items…</Notice> : null}
       {listQuery.error ? <Notice>{`Could not load work items: ${String(listQuery.error)}`}</Notice> : null}
       {!listQuery.isPending && !listQuery.error && items.length === 0 ? (
-        <EmptyState title="No factory work items yet" sub="Once the factory agent picks up a GitHub issue, it shows up here." />
+        <EmptyState title="No coworker work items yet" sub="Once the coworker picks up a GitHub issue, it shows up here." />
       ) : null}
 
       {items.length > 0 ? (
