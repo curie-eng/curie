@@ -64,8 +64,22 @@ describes the protected files and activation wiring.
 
 ## Register an external channel source
 
-Install the verifier package in the API environment and add a
-`source_authenticators` entry to the protected `api-runtime.json`. Each
+This extension is proposed in
+[Draft ADR 0305](adr/0305-operator-installed-http-source-proof-verifiers.md).
+
+For Helm deployments, derive an image from the Curie API image for the selected
+release. At image build time, install the verifier wheel and its pinned
+dependencies into `/app/.venv` using a build stage with a Python package installer.
+For example, run `uv pip install --python /app/.venv/bin/python /wheels/acme_source-1.0.0-py3-none-any.whl`
+with the wheel and installer available in the build stage. Retain the base
+image's runtime user and startup command. Push the derived image and configure
+`api.image.repository` and `api.image.digest` to select it. Mount the protected
+runtime file with `api.httpIdentity.existingSecret`. Rebuild the derived image
+for each API upgrade and deploy it with matching worker code. The worker needs
+its normal internal API URL and worker credential to classify external bindings
+and recheck current authority.
+
+Add a `source_authenticators` entry to `api-runtime.json`. Each
 [registration](../apps/api/src/curie_api/identity/source_authenticator.py)
 names one binding UUID and its channel kind, the API's configured identity
 scope, a represented issuer, a receiver UUID and generation, and the verifier
@@ -83,13 +97,19 @@ same stable subject as the turn's `author` and in any binding caller list.
 The external HTTP identity authority must resolve that issuer and subject to
 the same active human.
 
-Configure the agent's invocation role with a filter or migrate the role to
-HTTP identity before using this path. The current invocation role and any
-binding caller list both apply at submission and when the worker rechecks the
-turn. An absent registration, unsupported identity mode, invalid proof, or
-unverifiable subject refuses HTTP identity admission. The authenticator
-extension covers turn invocation. Approval routing and resume support are
-limited to the existing supported channel kinds.
+Configure an invocation filter for the agent, or use a migrated invocation role
+with an explicit caller list on the target binding. A migrated role with
+neither restriction refuses. Enqueue and worker revalidation apply the agent's
+current invocation role, any retained team restriction, and the target binding's
+caller list. A caller list on another binding applies there only. Surface account
+selectors match the registered source kind, namespace and subject. Use an issuer
+subject or group filter to apply the same identity policy across bindings.
+
+A missing registration, unsupported identity mode, invalid proof or unverifiable
+subject refuses HTTP identity admission. A matching external binding can qualify
+an agent to opt in to connector requester identity. Approval routing, approval
+eligibility and resume support still require the existing approval capable
+receiver types.
 
 ## Adopt and inspect
 

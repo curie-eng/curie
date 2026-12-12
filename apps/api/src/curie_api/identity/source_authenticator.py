@@ -5,14 +5,15 @@ from inspect import iscoroutinefunction
 from typing import Annotated, Protocol, Self, cast
 
 from curie_internal import identity_context as codec
+from curie_internal.identity_authority import BUILTIN_CHANNEL_KINDS
 from pydantic import Field, model_validator
 
 from curie_api.schemas.channels import CHANNEL_KIND
 from curie_api.schemas.http_identity import FactsModel, Issuer
 
-BUILTIN_CHANNEL_KINDS = frozenset({"slack", "email", "discord", "github", "gitlab", "jira"})
 ENTRY_POINT_GROUP = "curie.channel_source_authenticator.v1"
 Slug = Annotated[str, Field(max_length=256, pattern=CHANNEL_KIND.pattern)]
+SourceIssuer = Annotated[Issuer, Field(max_length=2048)]
 
 
 class SourceRegistrationV1(FactsModel):
@@ -27,7 +28,7 @@ class SourceRegistrationV1(FactsModel):
     binding_id: codec.CanonicalUUID
     kind: Slug
     namespace: codec.ContextNamespaceV1
-    issuer: Issuer
+    issuer: SourceIssuer
     authenticator: Slug
 
     @model_validator(mode="after")
@@ -51,7 +52,7 @@ class SourceAttestationV1(FactsModel):
     binding_generation: codec.ChannelGeneration
     body_sha256: codec.Digest
     delivery_id: codec.Identifier
-    issuer: Issuer
+    issuer: SourceIssuer
     subject: codec.Identifier
 
 
@@ -64,7 +65,7 @@ def load_source_authenticator(name: str) -> SourceAuthenticatorV1:
     matches = metadata.entry_points(group=ENTRY_POINT_GROUP, name=name)
     if len(matches) != 1:
         raise ValueError("invalid_source_authenticator")
-    verifier = matches[0].load()
+    verifier = next(iter(matches)).load()
     if not iscoroutinefunction(verifier):
         raise ValueError("invalid_source_authenticator")
     return cast("SourceAuthenticatorV1", verifier)

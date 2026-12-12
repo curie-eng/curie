@@ -14,12 +14,14 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
 from curie_api.schemas.agents import AgentCreate, HookPartitionConfig, SourceBindingConfig
+from curie_api.schemas.http_authority import HttpSelectionV1
 
 from .. import approver_tickets, identity_audit
 from ..approver_dm import dm_route
 from ..identity.http_invocation import (
     HttpInvocationRuntime,
     registered_binding_ids,
+    registered_external_source,
     tenant_selects_http_identity,
 )
 from ..models import (
@@ -31,6 +33,7 @@ from ..models import (
     Deployment,
     HostedConnectorRegistration,
     PublicationCandidateGroup,
+    TenantIdentityProvider,
     WorkItem,
     WorkspaceRecoveryGroup,
 )
@@ -301,7 +304,9 @@ async def check_requester_identity_invariant(
                 "every registration first",
             )
         return
-    missing = await http_identity_shortfall(session, agent, runtime=runtime)
+    missing = await http_identity_shortfall(
+        session, agent, runtime=runtime, allow_external_sources=True,
+    )
     if missing is not None:
         raise RequesterIdentityRefused(
             REQUESTER_IDENTITY_REQUIRES_HTTP_IDENTITY,
@@ -310,7 +315,7 @@ async def check_requester_identity_invariant(
 
 
 async def http_identity_shortfall(
-    session: AsyncSession, agent: Agent, *, runtime: object
+    session: AsyncSession, agent: Agent, *, runtime: object, allow_external_sources: bool = False,
 ) -> str | None:
     """What the agent lacks for verified requester identity, or None.
 
@@ -319,20 +324,37 @@ async def http_identity_shortfall(
     approval route (ADR 0271 decision 6): the tenant's HTTP identity selection,
     and at least one of the agent's bindings listed in an operator receiver
     registration of the live runtime. Callers judge it inside the transaction
-    that holds the agent row lock and refuse with their own code.
+    that holds the agent row lock and refuse with their own code. The
+    connector flag can use a matching external invocation registration.
+    Approval separation still requires an approval capable receiver.
     """
 
     if not await tenant_selects_http_identity(session, agent.tenant_id):
         return "the tenant's HTTP identity selection"
     registered = registered_binding_ids(runtime, agent.tenant_id)
-    bindings = await session.scalars(
-        select(AgentChannel.id).where(
+    bindings = (await session.scalars(
+        select(AgentChannel).where(
             AgentChannel.agent_id == agent.id, AgentChannel.tenant_id == agent.tenant_id
         )
-    )
-    if not any(str(binding) in registered for binding in bindings):
-        return "an operator receiver registration that lists one of this agent's bindings"
-    return None
+    )).all()
+    if any(str(binding.id) in registered for binding in bindings):
+        return None
+    if allow_external_sources:
+        selection = await session.scalar(select(TenantIdentityProvider.http_selection).where(
+            TenantIdentityProvider.tenant_id == agent.tenant_id,
+        ))
+        try:
+            authority = HttpSelectionV1.model_validate(selection)
+        except ValueError:
+            return "the tenant's active HTTP identity selection"
+        for binding in bindings:
+            source = registered_external_source(runtime, binding)
+            if (
+                source is not None and source.issuer == authority.issuer
+                and binding.endpoint is not None and binding.adapter is not None
+            ):
+                return None
+    return "an operator receiver registration that lists one of this agent's bindings"
 
 
 async def update_agent_connector_requester_identity(

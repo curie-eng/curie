@@ -98,7 +98,8 @@ def synthetic_provider(tmp_path: Path) -> Iterator[SimpleNamespace]:
     harness = _transport_harness()
     stop, ready = threading.Event(), threading.Event()
     provider = SimpleNamespace(
-        member=True, subject=SUBJECT, requests=[], responses=[], errors=[], during_lookup=None,
+        member=True, subject=SUBJECT, account_status="active", requests=[], responses=[],
+        errors=[], during_lookup=None,
     )
 
     async def serve() -> None:
@@ -130,7 +131,7 @@ def synthetic_provider(tmp_path: Path) -> Iterator[SimpleNamespace]:
                         "issuer": request["scope"]["expected_issuer"],
                         "subject": provider.subject,
                         "kind": "human",
-                        "account_status": "active",
+                        "account_status": provider.account_status,
                     },
                     identity_observation=observation,
                     membership={
@@ -144,6 +145,9 @@ def synthetic_provider(tmp_path: Path) -> Iterator[SimpleNamespace]:
                         "observation": observation,
                     },
                 )
+                if provider.account_status != "active":
+                    response["outcome"] = "inactive"
+                    response["membership"] = None
                 provider.requests.append(request)
                 provider.responses.append(copy.deepcopy(response))
                 writer.write(harness.wire(json.dumps(response).encode()))
@@ -197,7 +201,7 @@ def _runtime_api() -> ModuleType:
 
 def _scope(
     endpoint: str, *, grid: bool = False, adopt_identity: bool = True,
-    allowed_callers: list[str] | None = None,
+    allowed_callers: list[str] | None = None, migrate_invocation: bool = True,
 ) -> dict[str, Any]:
     """@spec HTTP-INVOCATION-EXECUTION-4/5/15/21: real adopted scope, no legacy projections."""
     account = GRID_WORKSPACE if grid else ACCOUNT
@@ -285,7 +289,7 @@ def _scope(
                 change=change(
                     tenant,
                     agent,
-                    operation="migrate_role",
+                    operation="migrate_role" if migrate_invocation else "set_filter",
                     filter={
                         "entries": [
                             {"kind": "issuer_group", "group": {"issuer": ISSUER, "id": GROUP}}

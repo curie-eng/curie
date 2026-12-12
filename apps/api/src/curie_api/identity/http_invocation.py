@@ -60,7 +60,6 @@ from curie_api.identity.slack import (
     derive_registered_sender,
 )
 from curie_api.identity.source_authenticator import (
-    BUILTIN_CHANNEL_KINDS,
     SourceAttestationV1,
     SourceAuthenticatorV1,
     SourceRegistrationV1,
@@ -317,19 +316,7 @@ def build_http_invocation_runtime(
             receivers[pair] = registration
             receiver_keys.append((*pair, material))
         email, email_keys = _email_registrations(email_receivers, receivers, materials)
-        sources = {}
-        receiver_ids = {receiver_id for receiver_id, _ in (*receivers, *email)}
-        for configured in source_authenticators:
-            source_registration = SourceRegistrationV1.model_validate(configured)
-            if (
-                source_registration.binding_id in sources
-                or source_registration.receiver_id in receiver_ids
-            ):
-                raise ValueError
-            sources[source_registration.binding_id] = (
-                source_registration, load_source_authenticator(source_registration.authenticator),
-            )
-            receiver_ids.add(source_registration.receiver_id)
+        sources = _source_registrations(source_authenticators, slack=receivers, email=email)
         context_ring = codec.build_identity_keyring("context", context_keys)
         references = set()
         for key_id, generation, material in context_keys:
@@ -429,6 +416,67 @@ def _email_registrations(
     return registrations, tuple(keys)
 
 
+def _source_registrations(
+    supplied: tuple[SourceRegistrationV1, ...],
+    *,
+    slack: Mapping[tuple[str, int], ReceiverRegistrationV1],
+    email: Mapping[tuple[str, int], EmailReceiverRegistrationV1],
+) -> dict[str, tuple[SourceRegistrationV1, SourceAuthenticatorV1]]:
+    """Keep external source registrations disjoint from built-in identities."""
+    builtins: tuple[ReceiverRegistrationV1 | EmailReceiverRegistrationV1, ...] = (
+        *slack.values(), *email.values(),
+    )
+    bindings = {binding for registration in builtins for binding in registration.binding_ids}
+    receiver_ids = {registration.receiver_id for registration in builtins}
+    scope_ids = {
+        value for registration in builtins
+        for value in (registration.channel_identity_id, registration.provider_installation_id)
+    }
+    builtin_namespace_ids = {
+        item.id for registration in slack.values()
+        for item in (registration.namespace, *registration.trusted_namespaces)
+    } | {item.id for registration in email.values() for item in registration.domains}
+    sources = {}
+    namespaces: dict[str, tuple[str, str, codec.ContextNamespaceV1]] = {}
+    for configured in supplied:
+        if type(configured) is not SourceRegistrationV1:
+            raise ValueError
+        registration = SourceRegistrationV1.model_validate(configured)
+        own_scope = {registration.channel_identity_id, registration.provider_installation_id}
+        namespace = registration.namespace
+        descriptor = (registration.tenant_id, registration.kind, namespace)
+        if (
+            registration.binding_id in bindings or registration.receiver_id in receiver_ids
+            or len(own_scope) != 2 or own_scope & scope_ids
+            or namespace.id in builtin_namespace_ids
+            or namespaces.get(namespace.id, descriptor) != descriptor
+        ):
+            raise ValueError
+        sources[registration.binding_id] = (
+            registration, load_source_authenticator(registration.authenticator),
+        )
+        bindings.add(registration.binding_id)
+        receiver_ids.add(registration.receiver_id)
+        scope_ids |= own_scope
+        namespaces[namespace.id] = descriptor
+    return sources
+
+
+def registered_external_source(
+    runtime: object, binding: AgentChannel,
+) -> SourceRegistrationV1 | None:
+    """Match an operator registration to the current target binding."""
+    if type(runtime) is not HttpInvocationRuntime:
+        return None
+    selected = runtime._sources.get(str(binding.id))
+    if selected is None:
+        return None
+    source, _ = selected
+    if source.kind != binding.kind or source.tenant_id != str(binding.tenant_id):
+        return None
+    return source
+
+
 def registers_binding_identity(
     runtime: HttpInvocationRuntime | None, *, tenant_id: uuid.UUID, kind: str, adapter: str | None,
 ) -> bool:
@@ -504,10 +552,7 @@ async def binding_requires_http_identity(
     registration requires HTTP identity even when no authority is selected.
     @spec REQUEST-APPROVAL-5/6 HTTP-INVOCATION-EXECUTION-33.
     """
-    if (
-        runtime is not None and binding.kind not in BUILTIN_CHANNEL_KINDS
-        and str(binding.id) in runtime._sources
-    ):
+    if registered_external_source(runtime, binding) is not None:
         return True
     if not await tenant_selects_http_identity(session, binding.tenant_id):
         return False
@@ -904,7 +949,10 @@ async def capture_source(
     if isinstance(registration, ReceiverRegistrationV1):
         await current_slack_scope(session, registration, tenant_id)
     role_config = None if policy is None else getattr(policy.roles, role)
-    if isinstance(registration, SourceRegistrationV1) and not _role_requires_http(role_config):
+    if isinstance(registration, SourceRegistrationV1) and (
+        role_config is None or not _role_requires_http(role_config)
+        or (role_config.filter is None and binding.allowed_callers is None)
+    ):
         _deny()
     team_id = None if policy_row is None else (
         policy_row.invocation_team_id if role == "invocation" else policy_row.approver_team_id
@@ -981,9 +1029,11 @@ def source_facts(
 def source_permission(
     capture: SourceCapture, binding: AgentChannel, facts: ValidatedFacts, independent_human: bool,
     original: codec.InvocationContextV1 | OriginalAssociation | None = None,
-    *, role_name: Role = "invocation",
+    *, role_name: Role = "invocation", represented: codec.ContextCanonicalV1 | None = None,
 ) -> None:
-    """@spec HTTP-INVOCATION-EXECUTION-5/15 HTTP-APPROVAL-CONTINUITY-8."""
+    """@spec HTTP-INVOCATION-EXECUTION-5/15/33 HTTP-APPROVAL-CONTINUITY-8."""
+    if represented is not None and resolved_identity(facts) != represented:
+        _deny()
     if not admission.admit(binding, [capture.sender.native_id]).allowed:
         _deny()
     role = None if capture.policy is None else getattr(capture.policy.roles, role_name)
@@ -1276,8 +1326,10 @@ async def current_source_authority(
                         if current != captured:
                             raise _StaleCapture
                         facts = source_facts(observation.response_bytes, lookup, credential)
+                        identity = facts.identity
                         if source.represented is not None and (
-                            resolved_identity(facts) != source.represented
+                            identity is None or identity.issuer != source.represented.issuer
+                            or identity.subject != source.represented.subject
                         ):
                             _deny()
                         if (
@@ -1338,6 +1390,7 @@ async def current_source_authority(
                     source_permission(
                         current, binding, facts,
                         independent_human(registration, current.sender.native_id), original,
+                        represented=source.represented,
                     )
                     stable = await valkey.get(identity_fence.FENCE_KEY)
                     if isinstance(stable, bytes):

@@ -419,6 +419,8 @@ Independent tests drive the actual Bolt mention and `message` listeners with rec
 
 <!-- @spec HTTP-INVOCATION-EXECUTION-33 -->
 
+Proposed in [Draft ADR 0305](../../adr/0305-operator-installed-http-source-proof-verifiers.md).
+
 The API selects the verifier through the protected registration for the UUID
 in a verified channel credential. An external source attests the receiver and
 binding generations, exact body digest, delivery ID and represented issuer
@@ -426,9 +428,14 @@ and subject. The core checks them against the registration, credential and
 submission. Built-in channel kinds retain their established verifiers.
 
 Enqueue requires an explicit HTTP invocation role and a fresh external identity
-result naming the attested active human. The core applies the live agent role
-and any binding caller list before claiming a delivery. The existing guarded
-append seals the original identity and payload. The worker's current authority
-check requires the corresponding registration and applies both current policies
-to the same represented identity. A removed grant, unavailable authority,
+result naming the attested active human. A matching inactive observation
+deactivates the principal and revokes console sessions before refusing the
+turn. The core applies the live agent role and target binding caller list
+before claiming a delivery. A migrated role with neither an invocation filter
+nor a caller list on the target binding refuses. The existing guarded append
+seals the original identity and payload. The worker's current authority check
+requires the corresponding registration and applies both current policies to
+the same represented identity. A tenant matched registration keeps the API,
+worker and approval classifiers on the HTTP path even if the tenant's HTTP
+identity selection is unset. A removed grant, unavailable authority,
 unsupported approval origin or mismatched registration fails closed.
