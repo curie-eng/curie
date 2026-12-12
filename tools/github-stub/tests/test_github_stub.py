@@ -45,6 +45,36 @@ def _stub_type() -> Any:
     return module.GithubStub
 
 
+def test_repeated_fixture_reads_release_database_connections(tmp_path: Path) -> None:
+    database = tmp_path / "fixture.sqlite"
+    connection = sqlite3.connect(database)
+    try:
+        connection.execute("CREATE TABLE objects(kind TEXT, id INTEGER, body TEXT)")
+        connection.execute("INSERT INTO objects VALUES ('issue', 1, '{\"number\": 1}')")
+        connection.commit()
+    finally:
+        connection.close()
+    code = """
+import gc, importlib.util, pathlib, resource, sys
+resource.setrlimit(resource.RLIMIT_NOFILE, (64, resource.getrlimit(resource.RLIMIT_NOFILE)[1]))
+spec = importlib.util.spec_from_file_location('github_fixture', sys.argv[1])
+module = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(module)
+stub = object.__new__(module.GithubStub)
+stub._database = pathlib.Path(sys.argv[2])
+gc.disable()
+for _ in range(200):
+    assert stub._rows('issue') == [{'number': 1}]
+"""
+    result = subprocess.run(
+        [sys.executable, "-c", code, str(STUB_ROOT / "github_stub.py"), str(database)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+
+
 def _app_key() -> str:
     return (
         rsa.generate_private_key(public_exponent=65537, key_size=2048)
@@ -190,7 +220,13 @@ def test_github_link_oauth_identity_revoke_and_label_actor(stub: Any, github: ht
         == "bad_verification_code"
     )
     headers = {"Authorization": "Bearer " + token}
-    assert github.get("/api/v3/user", headers=headers).json()["id"] == 6601
+    # A known user token is the authenticated user and is not an auth rejection.
+    # https://docs.github.com/en/rest/users/users#get-the-authenticated-user
+    known = github.get("/api/v3/user", headers=headers)
+    assert known.status_code == 200
+    assert known.json()["id"] == 6601
+    assert stub.rejected_auth == []
+    assert stub.unknown_requests == []
     revoke_path = f"/api/v3/applications/{stub.oauth_client_id}/token"
     assert github.request("DELETE", revoke_path, json={"access_token": token}).status_code == 401
     assert (
@@ -202,7 +238,13 @@ def test_github_link_oauth_identity_revoke_and_label_actor(stub: Any, github: ht
         ).status_code
         == 204
     )
-    assert github.get("/api/v3/user", headers=headers).status_code == 401
+    # An unknown bearer is 401 and is recorded as the request, never the token.
+    # https://docs.github.com/en/rest/users/users#get-the-authenticated-user
+    rejected = github.get("/api/v3/user", headers=headers)
+    assert rejected.status_code == 401
+    assert rejected.json() == {"message": "Bad credentials"}
+    assert stub.rejected_auth == ["GET /user"]
+    assert stub.unknown_requests == []
     labelled = github.post(
         f"/repos/{REPO}/issues/3815/labels",
         json={"labels": ["github-link-fixture"]},
@@ -219,7 +261,7 @@ def test_github_link_oauth_identity_revoke_and_label_actor(stub: Any, github: ht
             connection.execute("SELECT * FROM oauth_tokens").fetchall()
         )
     for sentinel in (token, returned["code"][0], params["state"], stub.oauth_client_secret):
-        assert sentinel not in rows + str(stub.request_log)
+        assert sentinel not in rows + str(stub.request_log) + str(stub.rejected_auth)
 
 
 def test_tls_requires_the_generated_ca(stub: Any) -> None:
@@ -564,6 +606,28 @@ def test_git_smart_http_clones_pushes_and_exposes_the_pushed_ref(
     assert pull["base"]["ref"] == "main"
     fetched = _ok(github.get(f"/repos/{REPO}/pulls/{pull['number']}"))
     assert fetched["html_url"] == pull["html_url"]
+    # The individual PR response exposes its mergeability against the current base.
+    # https://docs.github.com/en/rest/pulls/pulls#get-a-pull-request
+    assert fetched["mergeable"] is True
+    git("switch", "main", cwd=checkout)
+    (checkout / "example.txt").write_text("The target added different content.\n")
+    git("add", "example.txt", cwd=checkout)
+    git(
+        "-c",
+        "user.name=Example Author",
+        "-c",
+        "user.email=author@example.com",
+        "commit",
+        "-m",
+        "Advance the current target",
+        cwd=checkout,
+    )
+    git("push", "origin", "main", cwd=checkout)
+    dirty = _ok(github.get(f"/repos/{REPO}/pulls/{pull['number']}"))
+    assert (dirty["mergeable"], dirty["mergeable_state"]) == (False, "dirty")
+    assert dirty["head"]["sha"] == pushed_sha
+    assert dirty["base"]["ref"] == "main"
+    assert dirty["base"]["sha"] == git("rev-parse", "main", cwd=checkout)
     # GitHub returns a global node ID on every pull request
     # (https://docs.github.com/en/rest/pulls/pulls#get-a-pull-request), and the
     # API's publication identity check refuses a pull request without one.
@@ -1436,3 +1500,26 @@ def test_close_ends_a_stalled_tls_handshake_at_once(
             assert stalled.recv(1) == b""
     finally:
         server.close()
+
+
+def test_repeated_fixture_reads_release_database_descriptors(github: httpx.Client) -> None:
+    import gc
+
+    descriptors = Path('/proc/self/fd')
+    if not descriptors.is_dir():
+        if os.environ.get('CI'):
+            pytest.fail('descriptor inspection is required in CI')
+        pytest.skip('descriptor inspection requires procfs')
+    assert github.get(f'/repos/{REPO}/issues').status_code == 200
+    gc.collect()
+    before = len(list(descriptors.iterdir()))
+    enabled = gc.isenabled()
+    gc.disable()
+    try:
+        for _ in range(40):
+            assert github.get(f'/repos/{REPO}/issues').status_code == 200
+        after = len(list(descriptors.iterdir()))
+    finally:
+        if enabled:
+            gc.enable()
+    assert after <= before + 8

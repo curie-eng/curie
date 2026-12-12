@@ -53,16 +53,19 @@ from starlette.concurrency import run_in_threadpool
 
 from curie_api.factory_label_reconcile import (
     bound_repositories,
+    cancellable_github_item,
     open_work_item_repositories,
     parse_time,
     tracker_work_item_repositories,
 )
 
 from . import (
+    factory_decision_github,
     factory_intake_notices,
     factory_notices,
     factory_questions,
     factory_rediscovery,
+    factory_scheduled_intake,
     github_factory,
 )
 from .code_host_trust import code_host_verify
@@ -99,7 +102,7 @@ from .forges.registry import forges_registry
 from .forges.surfaces import bound_labels
 from .forges.types import TrackerIssueRef
 from .github_app import GitHubAppError, GitHubInstallationRefused
-from .github_factory_events import FactoryNotice, mentions_factory
+from .github_factory_events import FactoryNotice, is_voice_body, mentions_factory
 from .github_review_events import FeedbackIgnored, FeedbackUnavailable
 from .github_review_truth import VerifiedRepository
 from .models import (
@@ -143,6 +146,7 @@ class Cadence:
     interval: float
     due: float = 0.0
     next_repository: str | None = None
+    next_scheduled: str | None = None
     last_clean: dict[str, float] = field(default_factory=dict)
 
 
@@ -294,6 +298,7 @@ async def _poll_locked(
         bound = await bound_repositories(session)
         open_items = await open_work_item_repositories(session)
         tracker_items = await tracker_work_item_repositories(session)
+        scheduled_owed = await factory_scheduled_intake.scheduled_repositories(session, settings)
     served: dict[str, bool] = {}
     for repository, serves in [*((r, True) for r in bound), *((r, False) for r in open_items)]:
         try:
@@ -311,10 +316,19 @@ async def _poll_locked(
             continue
         feedback_only.add(repo)
         served.setdefault(repo, False)
+    # A repository still owing scheduled work keeps its pass with no binding
+    # or WorkItem left, so every scheduled row settles (#6065).
+    for repository in scheduled_owed:
+        try:
+            repo = normalize_repo_full_name(repository)
+        except InvalidRepoFullName:
+            continue
+        served.setdefault(repo, False)
     clock = cadence.clock if cadence else IntakeClock.production()
     last_clean = cadence.last_clean if cadence else {}
     limit = asyncio.Semaphore(REPOSITORY_CONCURRENCY)
     traffic: dict[str, Callable[[], Awaitable[None]]] = {}
+    scheduled: dict[str, Callable[[], Awaitable[None]]] = {}
 
     async def labels(repo: str, serves: bool) -> None:
         if not repository_is_allowed(repo, settings.github_repo_allowlist):
@@ -323,7 +337,7 @@ async def _poll_locked(
         clean = False
         async with limit:
             try:
-                traffic[repo], clean = await _poll_repository(
+                traffic[repo], clean, step = await _poll_repository(
                     sessionmaker,
                     settings,
                     client,
@@ -331,6 +345,8 @@ async def _poll_locked(
                     serves=serves,
                     feedback=serves or repo in feedback_only,
                 )
+                if step is not None:
+                    scheduled[repo] = step
             except (
                 Unavailable,
                 PollUnavailable,
@@ -379,6 +395,40 @@ async def _poll_locked(
             if clock.time() >= cadence.due:
                 break
             cadence.next_repository = order[(index + 1) % len(order)]
+    await _poll_scheduled(scheduled, cadence)
+
+
+async def _poll_scheduled(
+    steps: dict[str, Callable[[], Awaitable[None]]], cadence: Cadence | None
+) -> None:
+    """Scheduled CI intake, after every repository's ordinary pass (#6065).
+
+    It takes only what is left of the pass budget, starting where the last
+    pass stopped; a failure or an overrun ends that repository's step alone.
+    """
+
+    order = list(steps)
+    if cadence and cadence.next_scheduled in order:
+        start = order.index(cadence.next_scheduled)
+        order = order[start:] + order[:start]
+    for index, repo in enumerate(order):
+        if cadence:
+            cadence.next_scheduled = repo
+            if cadence.clock.time() >= cadence.due:
+                logger.info(
+                    "factory scheduled intake deferred for %s repositories: pass budget spent",
+                    len(order) - index,
+                )
+                return
+        try:
+            if cadence:
+                await _until_due(steps[repo](), cadence)
+            else:
+                await steps[repo]()
+        except Exception:
+            logger.exception("factory scheduled intake for %s failed", repo)
+        if cadence:
+            cadence.next_scheduled = order[(index + 1) % len(order)]
 
 
 async def _poll_repository(
@@ -389,11 +439,13 @@ async def _poll_repository(
     *,
     serves: bool,
     feedback: bool,
-) -> tuple[Callable[[], Awaitable[None]], bool]:
-    """One repository's pass. ``serves`` is False for a repository no surface
-    binds any more: it gets the cancellation pass alone, plus the review
-    feedback pass when ``feedback`` (it hosts another tracker's open pull
-    requests, #4358 plan D10). Feedback includes pull request conversation
+) -> tuple[Callable[[], Awaitable[None]], bool, Callable[[], Awaitable[None]] | None]:
+    """One repository's pass, plus its scheduled CI step when a configured
+    source names it (run by the caller after every repository's pass).
+    ``serves`` is False for a repository no surface binds any more: it gets
+    the cancellation pass alone, plus the review feedback pass when
+    ``feedback`` (it hosts another tracker's open pull requests, #4358 plan
+    D10). Feedback includes pull request conversation
     comments; issue mentions are admitted only when ``serves`` (#4910)."""
 
     now = datetime.now(UTC)
@@ -416,6 +468,23 @@ async def _poll_repository(
         raise Unavailable(repo_path)
     if not isinstance(repository.get("full_name"), str):
         raise Unavailable(repo_path)
+    scheduled: Callable[[], Awaitable[None]] | None = None
+    if factory_scheduled_intake.sources_for(settings, repository_id):
+        # A configured scheduled source names this repository by its id
+        # (#6065): its step reuses this pass's token, client and read.
+        async def scheduled_step() -> None:
+            await factory_scheduled_intake.poll_scheduled(
+                sessionmaker,
+                settings,
+                client,
+                repo=repo,
+                api=api,
+                token=token,
+                installation_id=installation_id,
+                repository=repository,
+            )
+
+        scheduled = scheduled_step
     # Review feedback reuses this pass's installation check and repository
     # read; each piece still reads its pull request and author permission.
     verified = VerifiedRepository(api, token, installation_id, repository)
@@ -484,7 +553,7 @@ async def _poll_repository(
         finally:
             await _save_cursor(sessionmaker, scope, cursor, labels=False)
 
-    return traffic, clean
+    return traffic, clean, scheduled
 
 
 async def _poll_traffic(
@@ -511,6 +580,15 @@ async def _poll_traffic(
     # answer in the same pass refuses that answer as such (``ticket_closed``,
     # ``trigger_label_absent``), as when the answer is read first (#5787
     # criterion 4), instead of the cancellation deleting its round unseen.
+    # Every decision comment of this repository still owed is delivered first
+    # (ADR 0299); a failure leaves it owed for the next pass.
+    await factory_decision_github.reconcile_decisions(
+        sessionmaker,
+        settings,
+        client,
+        repository_ref(settings, path=repo, project_id=repository_id),
+        tracker=tracker,
+    )
     answering = (
         await _answering_issue_numbers(sessionmaker, tracker) if serves and feedback else set()
     )
@@ -724,7 +802,7 @@ async def _cancel_stale(
             await session.scalars(
                 select(WorkItem).where(
                     *_in_scope(tracker),
-                    WorkItem.cancelled_at.is_(None),
+                    cancellable_github_item(),
                 )
             )
         )
@@ -732,12 +810,12 @@ async def _cancel_stale(
         # Each WorkItem against the label that admitted it (#4361 decision 10).
         # A Slack kickoff's WorkItem has none (#5380): it is watched for its
         # issue closing alone, so no label removal, earlier or later, cancels it.
-        watched: dict[int, str | None] = {}
+        watched: dict[int, tuple[str | None, bool]] = {}
         for item in items:
             label = github_factory.admitting_label(registry, item, kickoff_items=kickoff)
             if label is not None or item.id in kickoff:
-                watched[int(item.tracker_issue_id)] = label
-    keys = {_etag_key(number, label) for number, label in watched.items()}
+                watched[int(item.tracker_issue_id)] = (label, item.cancelled_at is not None)
+    keys = {_etag_key(number, label) for number, (label, _) in watched.items()}
     if only is None:
         for key in list(cursor.etags):
             if key.startswith("issue:") and key not in keys:
@@ -745,7 +823,7 @@ async def _cancel_stale(
     for number in sorted(watched):
         if only is not None and number not in only:
             continue
-        label = watched[number]
+        label, cancelled = watched[number]
         key = _etag_key(number, label)
         try:
             issue, etag = await tracker.conditional_issue(number, cursor.etags.get(key))
@@ -756,7 +834,7 @@ async def _cancel_stale(
                 raise Unavailable(f"issue {number}")
             if issue.get("state") == "closed":
                 action, kind = "closed", "closed"
-            elif label is not None and label not in names:
+            elif not cancelled and label is not None and label not in names:
                 action, kind = "unlabeled", "unlabeled"
             else:
                 if etag:
@@ -879,6 +957,56 @@ def _answer_notice(
     )
 
 
+async def _admit_decision(
+    sessionmaker: async_sessionmaker[AsyncSession],
+    settings: Settings,
+    client: httpx.AsyncClient,
+    tracker: GitHubTracker,
+    comment: dict[str, Any],
+    *,
+    repository_id: int,
+    defer: bool = True,
+) -> bool:
+    """Offer one listed or re-read issue comment to the decision reply intake
+    (ADR 0299). True when it was decided as a decision reply, False when it is
+    not one. A reply that cannot be decided yet is kept under an
+    ``answer-retry:`` key when ``defer`` (the listing), and raises
+    `FeedbackUnavailable` otherwise (the retry, which keeps its key)."""
+
+    comment_id = comment.get("id")
+    number = trailing_id(comment.get("issue_url"))
+    if type(comment_id) is not int or comment_id <= 0 or number is None:
+        return False
+    claimed = human_actor({"user": comment.get("user")})
+    try:
+        result = await factory_decision_github.admit_decision_reply(
+            sessionmaker,
+            settings,
+            client,
+            issue=tracker.issue(number),
+            comment_id=comment_id,
+            claimed_body=comment.get("body"),
+            claimed_author_id=None if claimed is None else claimed[0],
+            tracker=tracker,
+        )
+    except (ForgeError, FeedbackUnavailable):
+        if not defer:
+            raise
+        async with sessionmaker() as session:
+            await github_factory.add_answer_retry(
+                session,
+                kind=tracker.kind,
+                host=tracker.host,
+                scope_id=str(repository_id),
+                scope_path=tracker.repo_full_name,
+                comment_id=comment_id,
+            )
+            await session.commit()
+        logger.info("factory decision reply deferred comment=%s", comment_id)
+        return True
+    return result is not None
+
+
 async def _admit_answer(
     sessionmaker: async_sessionmaker[AsyncSession],
     settings: Settings,
@@ -926,6 +1054,7 @@ async def retry_answers(
     *,
     installation_id: int,
     comment_ids: Iterable[int],
+    client: httpx.AsyncClient | None = None,
 ) -> dict[int, RetryResult]:
     """Read each deferred answer comment again and offer it to the answer
     intake (#5787); the one retry rule of the poll pass and of the webhook
@@ -935,12 +1064,38 @@ async def retry_answers(
     ``settled``: gone, or not an answer (its round ended, or its body is now a
     facts request), so the key goes and a listing may still apply the mention
     or facts rules to it; ``deferred``: still undecidable, the key stays.
+
+    A decision reply (ADR 0299) shares the key and is decided first; it needs
+    ``client`` for its authority check, so without one it stays ``deferred``.
     """
 
     results: dict[int, RetryResult] = {}
     for comment_id in comment_ids:
         try:
             value = await tracker.issue_comment(comment_id)
+            if settings.factory_voice_enabled and is_voice_body(
+                value.get("body"), tracker.mention, await tracker.app_slug()
+            ):
+                results[comment_id] = "settled"
+                continue
+            number = trailing_id(value.get("issue_url"))
+            if number is not None and await factory_decision_github.is_decision_reply(
+                sessionmaker, tracker.issue(number), value.get("body")
+            ):
+                if client is None:
+                    results[comment_id] = "deferred"
+                    continue
+                if await _admit_decision(
+                    sessionmaker,
+                    settings,
+                    client,
+                    tracker,
+                    value,
+                    repository_id=tracker.repository_id,
+                    defer=False,
+                ):
+                    results[comment_id] = "handled"
+                    continue
             notice = _answer_notice(value, tracker, installation_id=installation_id, mention=False)
             handled = notice is not None and await _admit_answer(
                 sessionmaker, settings, tracker, notice, value
@@ -962,6 +1117,7 @@ async def drain_answer_retries(
     *,
     installation_id: int,
     serves: bool = True,
+    client: httpx.AsyncClient | None = None,
 ) -> set[int]:
     """Retry the ``answer-retry:`` keys of ``tracker``'s scope (#5787) and
     return the comment ids decided as answers.
@@ -988,6 +1144,7 @@ async def drain_answer_retries(
             tracker,
             installation_id=installation_id,
             comment_ids=[comment_id for comment_id in keys.values() if comment_id is not None],
+            client=client,
         )
         if serves
         else {}
@@ -1088,7 +1245,12 @@ async def _admit_mentions(
             cursor.etags.pop(key, None)
     # A comment decided as an answer here is not decided again by the listing.
     retried |= await drain_answer_retries(
-        sessionmaker, settings, tracker, installation_id=installation_id, serves=serves
+        sessionmaker,
+        settings,
+        tracker,
+        installation_id=installation_id,
+        serves=serves,
+        client=client,
     )
     since = since_param(cursor.comments_since, now)
     listed, etag = await tracker.issue_comments_since(since, cursor.etags.get("issue-comments"))
@@ -1098,18 +1260,33 @@ async def _admit_mentions(
         return
     factory_issues = await _issue_numbers(sessionmaker, tracker) if serves else set()
     answering = await _answering_issue_numbers(sessionmaker, tracker) if serves else set()
+    deciding = await factory_decision_github.decision_issue_numbers(sessionmaker, tracker)
     owned_pulls = set(
         await open_pulls(
             sessionmaker, repository_ref(settings, path=repo, project_id=repository_id)
         )
     )
     app_slug = await tracker.app_slug()
+    factory_conversations = factory_issues | owned_pulls
     for comment in listed:
         if not isinstance(comment, dict):
             continue
         body = comment.get("body")
-        if comment.get("id") in retried:
+        answer_on = trailing_id(comment.get("issue_url"))
+        if comment.get("id") in retried or (
+            settings.factory_voice_enabled
+            and answer_on in factory_conversations
+            and is_voice_body(body, tracker.mention, app_slug)
+        ):
             continue
+        if answer_on in deciding and answer_on not in owned_pulls:
+            # A decision reply is decided whatever the question round and the
+            # trigger label (ADR 0299); any other comment goes on unchanged.
+            decided = await _admit_decision(
+                sessionmaker, settings, client, tracker, comment, repository_id=repository_id
+            )
+            if decided:
+                continue
         if (
             isinstance(body, str)
             and REQUEST_MARKER in body
@@ -1130,7 +1307,6 @@ async def _admit_mentions(
         # was already decided as an answer replays its receipt and is never
         # also a mention after the round ends. A comment on an owned pull
         # request stays review feedback.
-        answer_on = trailing_id(comment.get("issue_url"))
         mentioned = isinstance(body, str) and mentions_factory(body, tracker.mention, app_slug)
         if (
             answer_on is not None

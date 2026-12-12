@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import dataclasses
+import hashlib
 import json
 import logging
 import uuid
@@ -126,6 +127,39 @@ def test_acquire_grant_carries_the_publication_recovery_candidate() -> None:
     assert (plain.execution_kind, plain.recovery_candidate_id) == ("implementation", None)
 
 
+@pytest.mark.parametrize("running", [False, True])
+@pytest.mark.parametrize("sha_length", [40, 64])
+def test_conflict_workspace_pins_are_a_pair_on_the_authenticated_request(
+    running: bool, sha_length: int
+) -> None:
+    def read(fields: dict[str, object]) -> WorkItemAcquireGrant | WorkItemRunning:
+        if running:
+            return _run(
+                lambda _: httpx.Response(200, json={**_running_body(), **fields}),
+                lambda client: client.running_for_conversation("thread", wake=WAKE),
+            )
+        return _acquire({**BASE, **fields})
+
+    head, base = "a" * sha_length, "b" * sha_length
+    fields = {"conflict_head_sha": head, "conflict_base_sha": base, "conflict_paths": ["rules"]}
+    pins = read(fields).conflict_workspace
+    assert pins is not None and (pins.head_sha, pins.base_sha) == (head, base)
+    assert pins.paths == ("rules",)
+    assert read({}).conflict_workspace is None
+    for invalid in (
+        {**fields, "conflict_paths": []},
+        {**fields, "conflict_paths": None},
+        {**fields, "conflict_paths": ["rules", "rules"]},
+        {"conflict_head_sha": head},
+        {"conflict_base_sha": base},
+        {**fields, "conflict_base_sha": head},
+        {**fields, "conflict_head_sha": "main"},
+        {**fields, "conflict_base_sha": "release"},
+    ):
+        with pytest.raises(WorkItemTransportError):
+            read(invalid)
+
+
 @pytest.mark.parametrize(
     ("kind", "candidate"),
     [
@@ -242,6 +276,34 @@ def test_acquire_sends_wake_and_initial_authority_explicitly() -> None:
     assert granted.wait_deadline == datetime(2026, 9, 23, 2, tzinfo=UTC)  # type: ignore[attr-defined]
 
 
+def test_only_matching_execute_delivery_attests_to_its_received_text() -> None:
+    from channel_protocol.work_item_events import ci_event_id, execute_event_id
+
+    received = "Preserve this line exactly.\n\tRésumé "
+    observed = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        observed.append(json.loads(request.content).get("input_sha256"))
+        return httpx.Response(200, json=BASE)
+
+    async def acquire_for_delivery(client: WorkItemDispatchClient) -> None:
+        async def acquire_once(request_id: uuid.UUID, generation: int) -> None:
+            await client.acquire(
+                request_id, owner="reader", generation=generation, wake=WAKE, context=None
+            )
+
+        with workitem_dispatch.received_execution_input(execute_event_id(REQUEST_ID, 4), received):
+            await acquire_once(REQUEST_ID, 4)
+            await acquire_once(REQUEST_ID, 3)
+            await acquire_once(uuid.uuid4(), 4)
+        with workitem_dispatch.received_execution_input(ci_event_id(REQUEST_ID, 2), received):
+            await acquire_once(REQUEST_ID, 2)
+        await acquire_once(REQUEST_ID, 4)
+
+    _run(handler, acquire_for_delivery)
+    assert observed == [hashlib.sha256(received.encode()).hexdigest(), None, None, None, None]
+
+
 def _running_body() -> dict[str, object]:
     # The running lookup carries no execution kind, gate or fence: only acquire
     # grants them, and a running request is past its start.
@@ -319,6 +381,7 @@ def test_a_stale_completion_field_in_the_dispatch_body_is_ignored(stale: object)
         "recovery_candidate_id",
         "resource_gate",
         "predecessor_claim_name",
+        "conflict_workspace",
     }
 
     found = _run(

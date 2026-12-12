@@ -40,7 +40,7 @@ import re
 import uuid
 from dataclasses import dataclass
 from datetime import datetime
-from typing import Final
+from typing import Final, cast
 
 import httpx
 from sqlalchemy import and_, delete, exists, func, not_, or_, select, update
@@ -49,6 +49,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import aliased
 
 from . import completion_contract as runtime
+from . import factory_decisions
 from .config import Settings, get_settings
 from .factory_comment_text import publishable_model_text
 from .forges.errors import ForgeError
@@ -59,10 +60,18 @@ from .forges.types import MarkedComment, ReplyTarget, TrackerIssueRef
 from .github_app import GitHubAppError
 from .models import (
     FACTORY_QUESTION_ROUND_LIMIT,
+    Agent,
+    ChannelIdentity,
     ExecutionRequest,
     FactoryAnswerReceipt,
     FactoryQuestionRound,
     FactoryQuestionRoundCount,
+    FactorySlackPublicThread,
+    FactorySlackThread,
+    FactoryStatusComment,
+    IdentityLink,
+    IdentityNamespace,
+    ProviderInstallation,
     Publication,
     ThreadPublicationLineage,
     WorkItem,
@@ -75,15 +84,17 @@ QUESTIONS_ASKED: Final = "questions_asked"
 QUESTION_ROUNDS_EXHAUSTED: Final = "question_rounds_exhausted"
 QUESTIONS_LABEL: Final = "curie-factory:questions"
 MARKER_PREFIX: Final = "curie-factory-questions:"
+_GITHUB_REQUESTER = re.compile(r"github:[0-9]+:([A-Za-z0-9][A-Za-z0-9-]{0,38})")
 ANSWER_LINE: Final = (
     "Answer in a plain comment on this ticket. Anyone who could have started this "
     "ticket can answer; no mention or relabel is needed."
 )
 
-# Input bounds (decision 2): a blank line would break the numbered list on
-# every tracker renderer, and the totals keep the composed body under Jira's
-# 30,000 character comment cut.
-SUMMARY_MAX_CHARS: Final = 4_000
+# Input bounds (decision 2). The posted summary is capped at 600 characters
+# so the comment stays a short finding plus the questions. A blank line would
+# break the numbered list on every tracker renderer, and the totals keep the
+# composed body under Jira's 30,000 character comment cut.
+SUMMARY_MAX_CHARS: Final = 600
 QUESTION_MAX_CHARS: Final = 1_000
 QUESTIONS_MAX: Final = 10
 # The composed comment, after sanitization and redaction, is refused above
@@ -176,9 +187,11 @@ _FENCE_RUN = re.compile(r"`{3,}|~{3,}")
 _BLOCK_OPENER = re.compile(r"#{1,6}(?=[ \t]|$)|>|[-+*](?=[ \t]|$)|<|\|")
 # A thematic break or a setext underline.
 _RULE_LINE = re.compile(r"(?:[-*_][ \t]*){3,}|=+[ \t]*|-+[ \t]*")
-# An ordered list marker; the summary must not open or continue a list that
-# merges with the numbered questions.
+# An ordered list marker. The summary and a question line must not open or
+# continue a list that merges with the numbered questions.
 _ORDERED_MARKER = re.compile(r"^([ \t]*\d{1,9})([.)])(?=[ \t]|$)", re.MULTILINE)
+# A summary line that opens with `<` is an HTML block on CommonMark. Escaped,
+# it stays text, so it cannot swallow the questions or the answer line.
 _HTML_OPENER = re.compile(r"^([ \t]*)<", re.MULTILINE)
 
 
@@ -189,8 +202,8 @@ def _inert(text: str) -> str:
     (hiding what follows or imitating a platform marker) or mention anyone,
     exactly like the tracker result (``publishable_model_text``). A run of
     three or more backticks or tildes gets a U+200B between its characters, so
-    an unclosed code fence in the summary cannot swallow the numbered
-    questions or the answer line below it.
+    an unclosed code fence in the summary or a question cannot swallow the
+    numbered questions or the answer line below it.
     """
 
     return _FENCE_RUN.sub(lambda run: "\u200b".join(run.group(0)), publishable_model_text(text))
@@ -199,13 +212,14 @@ def _inert(text: str) -> str:
 def compose_body(round_number: int, summary: str, questions: list[str]) -> str:
     """The comment the platform writes for one round (decision 4).
 
-    The model supplies only the summary and the questions; the heading, the
+    The model supplies the summary and the questions. The heading, the
     numbering and the answer line are fixed, so the wording is identical on
-    every tracker. Each question stays one list item: its continuation lines
-    are indented to the item's content column and none of its lines can open
-    a block. The summary cannot open an ordered list or an HTML block, so the
-    questions are the comment's only ordered list and nothing above them can
-    swallow them.
+    every tracker. The summary is the short finding the decision requires,
+    escaped so it cannot open a list, a fence or an HTML block. Each question
+    stays one list item: its continuation lines are indented to the item's
+    content column and none of its lines can open a block. The marker a
+    tracker adds around this body is separate and is not part of the composed
+    text.
     """
 
     numbered = "\n".join(
@@ -293,6 +307,97 @@ async def _refuse_after_commit(session: AsyncSession, code: str) -> QuestionsRef
     return QuestionsRefused(code)
 
 
+async def slack_mention_user(
+    session: AsyncSession, thread: FactorySlackThread | FactorySlackPublicThread
+) -> str | None:
+    """Resolve the same recipient as the worker's Slack progress mention rule."""
+    if thread.origin == "kickoff":
+        if thread.requester_slack_user is not None:
+            return thread.requester_slack_user
+        requester = func.nullif(func.split_part(ExecutionRequest.requester, ":", 2), "")
+        user = await session.scalar(
+            select(requester).where(
+                ExecutionRequest.work_item_id == thread.work_item_id,
+                ExecutionRequest.sequence == thread.first_sequence,
+                ExecutionRequest.requester.like("slack:%"),
+            )
+        )
+        return cast(str | None, user)
+
+    user = await session.scalar(
+        select(func.min(IdentityLink.provider_native_id))
+        .select_from(WorkItem)
+        .join(Agent, Agent.id == thread.agent_id)
+        .join(
+            ChannelIdentity,
+            and_(
+                ChannelIdentity.tenant_id == Agent.tenant_id,
+                ChannelIdentity.provider == "slack",
+                ChannelIdentity.name == thread.channel_identity,
+                not_(ChannelIdentity.installation_mismatch),
+            ),
+        )
+        .join(
+            ProviderInstallation,
+            and_(
+                ProviderInstallation.id == ChannelIdentity.provider_installation_id,
+                ProviderInstallation.provider == "slack",
+            ),
+        )
+        .join(
+            IdentityNamespace,
+            and_(
+                IdentityNamespace.tenant_id == ChannelIdentity.tenant_id,
+                IdentityNamespace.provider == "slack",
+                IdentityNamespace.kind == "slack_workspace",
+                IdentityNamespace.authority == ProviderInstallation.authority,
+                IdentityNamespace.key == ProviderInstallation.external_account_id,
+                IdentityNamespace.status == "active",
+            ),
+        )
+        .join(
+            IdentityLink,
+            and_(
+                IdentityLink.identity_namespace_id == IdentityNamespace.id,
+                IdentityLink.tenant_id == IdentityNamespace.tenant_id,
+                IdentityLink.revoked_at.is_(None),
+                IdentityLink.principal_id
+                == func.coalesce(WorkItem.owner_principal_id, WorkItem.requester_principal_id),
+            ),
+        )
+        .where(WorkItem.id == thread.work_item_id)
+        .having(func.count() == 1)
+    )
+    return cast(str | None, user)
+
+
+async def _choose_address(
+    session: AsyncSession, work_item_id: uuid.UUID
+) -> tuple[str | None, str | None]:
+    requester = await session.scalar(
+        select(ExecutionRequest.requester).where(
+            ExecutionRequest.work_item_id == work_item_id, ExecutionRequest.sequence == 1
+        )
+    )
+    match = _GITHUB_REQUESTER.fullmatch(requester or "")
+    if match is None:
+        return None, None
+    login = match.group(1)
+    origin = await session.get(FactorySlackThread, work_item_id)
+    if origin is not None and await slack_mention_user(session, origin) is not None:
+        return login, "slack_origin"
+    public = await session.get(FactorySlackPublicThread, work_item_id)
+    if public is not None and await slack_mention_user(session, public) is not None:
+        return login, "slack_public"
+    return login, "tracker"
+
+
+def _address_body(body: str, login: str | None, surface: str | None) -> str:
+    if login is not None and surface == "tracker":
+        return f"@{login}, Curie needs your answer to continue.\n\n{body}"
+    return body
+
+
 async def begin_round(
     session: AsyncSession,
     *,
@@ -343,19 +448,22 @@ async def begin_round(
     row = await _round_row(session, work_item.id)
     if row is not None and row.state == EXHAUSTED:
         raise await _refuse_after_commit(session, QUESTION_ROUNDS_EXHAUSTED)
-    if row is not None and row.asking_request_id == request.id and row.state != POSTING:
-        # This request's round is posted: the same body is a replay, any
-        # other is a second ask.
-        if body_sha256(compose_body(row.rounds_used, summary, questions)) == row.body_sha256:
-            await session.commit()
-            return Posted(round=row.rounds_used)
-        raise await _refuse_after_commit(session, ALREADY_ASKED)
+    address: tuple[str | None, str | None]
+    if row is not None and row.asking_request_id == request.id:
+        address = (row.addressed_login, row.addressed_surface)
+        if row.state != POSTING:
+            replay_body = _address_body(compose_body(row.rounds_used, summary, questions), *address)
+            if body_sha256(replay_body) == row.body_sha256:
+                await session.commit()
+                return Posted(round=row.rounds_used)
+            raise await _refuse_after_commit(session, ALREADY_ASKED)
+    else:
+        address = (None, None)
     # Read under the question row lock: a round being recorded holds it, so
     # this sees that round's count.
     lifetime = await _lifetime_rounds(session, work_item.id)
     round_number = lifetime + 1
     body = compose_body(round_number, summary, questions)
-    digest = body_sha256(body)
     if lifetime >= ROUND_LIMIT:
         # The refused request becomes the row's asker, so its own settlement
         # finds the exhausted ending and then clears the row; the lifetime
@@ -367,7 +475,7 @@ async def begin_round(
                     rounds_used=lifetime,
                     state=EXHAUSTED,
                     asking_request_id=request.id,
-                    body_sha256=digest,
+                    body_sha256=body_sha256(body),
                 )
             )
         else:
@@ -378,11 +486,18 @@ async def begin_round(
                     state=EXHAUSTED,
                     rounds_used=lifetime,
                     asking_request_id=request.id,
+                    addressed_login=None,
+                    addressed_surface=None,
                     version=FactoryQuestionRound.version + 1,
                     updated_at=func.clock_timestamp(),
                 )
             )
         raise await _refuse_after_commit(session, QUESTION_ROUNDS_EXHAUSTED)
+
+    if row is None or row.asking_request_id != request.id:
+        address = await _choose_address(session, work_item.id)
+    body = _address_body(body, *address)
+    digest = body_sha256(body)
 
     # The count row exists before the tracker write, so recording the round
     # updates it without a foreign key check against the WorkItem (which a
@@ -400,6 +515,8 @@ async def begin_round(
                 state=POSTING,
                 asking_request_id=request.id,
                 body_sha256=digest,
+                addressed_login=address[0],
+                addressed_surface=address[1],
             )
         )
     else:
@@ -415,6 +532,8 @@ async def begin_round(
                 asking_request_id=request.id,
                 comment_id=None,
                 body_sha256=digest,
+                addressed_login=address[0],
+                addressed_surface=address[1],
                 version=FactoryQuestionRound.version + 1,
                 updated_at=func.clock_timestamp(),
             )
@@ -556,18 +675,20 @@ async def question_ending(
     ``questions_asked`` when this request's round is posted (``outstanding``,
     or ``answered`` because an answer came before it settled);
     ``question_rounds_exhausted`` when its ask was refused because its
-    WorkItem's rounds are spent. The caller holds the WorkItem lock.
+    WorkItem's rounds are spent. A request that asked a factory decision
+    (ADR 0299, outstanding or resolved since) also earns ``questions_asked``:
+    it settles exactly like a posted round, and its decision, not a plain
+    comment, continues the work. The caller holds the WorkItem lock.
     """
 
     row = await _round_row(session, work_item_id)
-    if row is None:
-        return None
-    if row.asking_request_id != request_id:
-        return None
-    if row.state in (OUTSTANDING, ANSWERED):
+    if row is not None and row.asking_request_id == request_id:
+        if row.state in (OUTSTANDING, ANSWERED):
+            return QUESTIONS_ASKED
+        if row.state == EXHAUSTED:
+            return QUESTION_ROUNDS_EXHAUSTED
+    if await factory_decisions.request_asked_decision(session, request_id):
         return QUESTIONS_ASKED
-    if row.state == EXHAUSTED:
-        return QUESTION_ROUNDS_EXHAUSTED
     return None
 
 
@@ -578,7 +699,9 @@ async def round_posted(
 
     The same rule as ``question_ending`` returning ``questions_asked``, for a
     reader that holds no WorkItem lock and must not wait on an ask that is
-    writing to the tracker (the internal request view, #5785).
+    writing to the tracker (the internal request view, #5785). A request that
+    asked a factory decision (ADR 0299) reads as posted too, so the worker
+    never re-prompts it.
     """
 
     row = (
@@ -589,7 +712,9 @@ async def round_posted(
             )
         )
     ).first()
-    return row is not None and row.state in (OUTSTANDING, ANSWERED)
+    if row is not None and row.state in (OUTSTANDING, ANSWERED):
+        return True
+    return await factory_decisions.request_asked_decision(session, request_id)
 
 
 async def rounds_exhausted_for(
@@ -617,9 +742,14 @@ async def settle_round(
        pending request, round count and fence are unchanged. Nothing here
        cancels or rewrites that request; the queued revision promotion starts
        it once this one is terminal.
-    2. Otherwise a ``questions_asked`` ending makes the row ``outstanding``.
+    2. Otherwise a ``questions_asked`` ending that this row's own posted
+       round earned (the request is its asker and the round is
+       ``outstanding`` or ``answered``) makes the row ``outstanding``.
     3. Otherwise any terminal outcome makes it ``cleared``, a ``posting`` row
-       included (its round never counted).
+       included (its round never counted). A ``questions_asked`` ending a
+       factory decision earned (ADR 0299) lands here: the request that
+       answered this round, or whose own round never posted, asked a
+       decision instead, and that never reopens a question round.
 
     A cancelled WorkItem's row was deleted with the cancellation.
     """
@@ -638,7 +768,12 @@ async def settle_round(
         if pending_status is not None and pending_status not in _TERMINAL_STATUSES:
             state = ANSWERED
     if state is None:
-        asked = request.status == "completed" and request.terminal_cause == QUESTIONS_ASKED
+        own_round = row.asking_request_id == request.id and row.state in (OUTSTANDING, ANSWERED)
+        asked = (
+            own_round
+            and request.status == "completed"
+            and request.terminal_cause == QUESTIONS_ASKED
+        )
         state = OUTSTANDING if asked and row.rounds_used >= 1 else CLEARED
     if state == row.state:
         return
@@ -653,6 +788,27 @@ async def settle_round(
     )
 
 
+async def _reopen_questions_status(session: AsyncSession, request_id: uuid.UUID) -> None:
+    """Let the status pass rewrite this request's questions comment once.
+
+    The comment finalizes when the questions are posted. An answer or a
+    cancellation changes the pill, so the next pass has to edit it. A sync
+    that already holds the lease keeps the row due on its writeback.
+    """
+
+    await session.execute(
+        update(FactoryStatusComment)
+        .where(
+            FactoryStatusComment.execution_request_id == request_id,
+            FactoryStatusComment.refused_at.is_(None),
+        )
+        .values(
+            finalized_at=None,
+            sync_invalidated=FactoryStatusComment.sync_owner.is_not(None),
+        )
+    )
+
+
 async def delete_for_cancellation(session: AsyncSession, work_item_id: uuid.UUID) -> None:
     """Delete the WorkItem's question row in its cancellation transaction.
 
@@ -661,9 +817,18 @@ async def delete_for_cancellation(session: AsyncSession, work_item_id: uuid.UUID
     queued answer follow-up. The lifetime round count is a separate row that
     stays, so a relabel, which reuses the WorkItem, does not reset the cap
     (ADR 0286 decision 8). The caller holds the WorkItem lock; a round being
-    recorded holds the question row, so this waits for it.
+    recorded holds the question row, so this waits for it. The asking
+    request's status comment is reopened first, so it stops saying the run is
+    waiting on an answer.
     """
 
+    asking_request_id = await session.scalar(
+        select(FactoryQuestionRound.asking_request_id).where(
+            FactoryQuestionRound.work_item_id == work_item_id
+        )
+    )
+    if asking_request_id is not None:
+        await _reopen_questions_status(session, asking_request_id)
     await session.execute(
         delete(FactoryQuestionRound).where(FactoryQuestionRound.work_item_id == work_item_id)
     )
@@ -1091,9 +1256,14 @@ async def _decide(session: AsyncSession, work_item: WorkItem, facts: AnswerFacts
         raise AnswerNotAdmitted(QUESTION_POSTING)
     if row is None or row.state not in (OUTSTANDING, ANSWERED):
         return AnswerOutcome(NOT_OUTSTANDING, None, False)
+    if await factory_decisions.has_outstanding_decision(session, work_item.id):
+        # ADR 0299: while a factory decision waits, only its reply forms
+        # continue the work; a plain comment never does.
+        return AnswerOutcome(NOT_OUTSTANDING, None, False)
     if not _after_fence(facts.created_at, facts.comment_id, row.answer_after, row.comment_id):
         return AnswerOutcome(NOT_AFTER_QUESTION, None, False)
     seen_version, seen_state, seen_pending = row.version, row.state, row.pending_request_id
+    asking_request_id = row.asking_request_id
     pending = seen_pending
     # A waiting request past its wait deadline can no longer be claimed; the
     # expiry sweep (on the same clock) ends it, so an answer never coalesces
@@ -1165,4 +1335,5 @@ async def _decide(session: AsyncSession, work_item: WorkItem, facts: AnswerFacts
             # Unreachable while the WorkItem lock is held: every other writer
             # of an outstanding or answered row takes it first.
             raise AnswerNotAdmitted("question_row_changed")
+        await _reopen_questions_status(session, asking_request_id)
     return result

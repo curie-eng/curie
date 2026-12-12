@@ -23,6 +23,14 @@ per-connector requirement its sibling check,
 connector to. For each connector it tells you whether the connector shipped at
 least one test file at all, and whether every one of those files falls under a
 configured ``testpaths`` root, which is the failure that stayed invisible.
+
+The same audit also watches the local integration tier. ``cli/tests/local``
+sits outside every ``testpaths`` root on purpose, but it is exempt per FILE
+through the explicit accounting in ``LOCAL_TIER_CI_RUN`` and
+``LOCAL_TIER_NOT_IN_CI``, never per directory: before that listing the whole
+directory was skipped wholesale, so a feature's only proof could land there and
+run in no CI job again (#5739, #5431). A new local test file is reported until
+it is listed, and a listed path that no longer exists fails the audit.
 """
 
 import tomllib
@@ -73,24 +81,177 @@ def _is_collected(test_file: Path, testpaths: list[str], repo: Path = REPO) -> b
     return False
 
 
-def _uncollected_python_tests(repo: Path, testpaths: list[str]) -> list[Path]:
-    """Find Python tests missed by the root suite, including new untracked tests."""
-    local_tier = repo / "cli/tests/local"
-    return [
-        test_file.relative_to(repo)
-        for test_file in sorted(repo.rglob("test_*.py"))
-        if not any(
+# @spec #5739: the local integration tier is exempt from this check per FILE,
+# never per directory. Before this listing the whole ``cli/tests/local`` tree
+# was skipped wholesale, so a feature's only proof could land there and never
+# run in any CI job again (#5431). Both sets are keyed by repo-relative POSIX
+# path; every entry names, in one sentence, either the ``ci.yaml`` step that
+# runs it or the capability no CI job provides. A new local-tier test file is
+# reported by the audit until it is listed, and a listed path that no longer
+# exists fails the audit instead of leaving a silent hole for its successor.
+LOCAL_TIER = Path("cli/tests/local")
+CI_WORKFLOW = REPO / ".github/workflows/ci.yaml"
+
+# Files a named .github/workflows/ci.yaml step runs as their own pytest
+# invocation, outside the sharded python-pytest job.
+LOCAL_TIER_CI_RUN: dict[str, str] = {
+    "cli/tests/local/test_commissioning_claim_execution.py": (
+        "Runs as its own step, Protected commissioning crash recovery, in the "
+        "python-container-fixtures job of .github/workflows/ci.yaml, which "
+        "starts no Postgres, Valkey or S3."
+    ),
+}
+
+# Files no CI job runs; each reason names the specific capability the file
+# needs that no CI job provides, taken from reading the file.
+LOCAL_TIER_NOT_IN_CI: dict[str, str] = {
+    "cli/tests/local/test_api_key_help_redaction.py": (
+        "Needs a Docker daemon, a cargo-built source CLI and a freshly built "
+        "API image to start a private Compose stack keyed with the sentinel."
+    ),
+    "cli/tests/local/test_connector_deploy_approval_routes.py": (
+        "Needs a Docker daemon to build the API image and a cargo-built "
+        "release CLI to provision approval routes against a private Compose stack."
+    ),
+    "cli/tests/local/test_console_login.py": (
+        "Needs a Docker daemon for a fresh Compose project with real backing "
+        "stores, and a cargo-built CLI driving both CLI tiers."
+    ),
+    "cli/tests/local/test_cron_trigger_warning.py": (
+        "Needs a Docker daemon to run a private Compose stack with real "
+        "Postgres and Valkey for the cron trigger report."
+    ),
+    "cli/tests/local/test_isolated_test_env.py": (
+        "Needs an actual Docker daemon to run its sentinel containers and "
+        "verify concurrent store ownership and cleanup."
+    ),
+    "cli/tests/local/test_mail_self_rotation.py": (
+        "Needs a Docker-backed real API with its live backing services, plus "
+        "two one-minute credential renewals that exceed the PR shards' case budget."
+    ),
+    "cli/tests/local/test_memory_credential_scope.py": (
+        "Needs a Docker daemon to run a private Compose stack with real "
+        "Postgres so the #3623 sandbox probe can be replayed against a real API."
+    ),
+    "cli/tests/local/test_operator_memory_facts.py": (
+        "Needs a Docker daemon, a cargo-built CLI and a private Compose API "
+        "stack to read and delete real operator facts through both tiers."
+    ),
+    "cli/tests/local/test_otel_perms_volume.py": (
+        "Needs a Docker daemon to run the full compose.dev.yaml profile and "
+        "verify its named volumes are wiped by curie local down --wipe."
+    ),
+    "cli/tests/local/test_personal_mode_refusal.py": (
+        "Needs a Docker engine (DOCKER_HOST or the active context) and a built "
+        "candidate binary to start and tear down a real runner container."
+    ),
+    "cli/tests/local/test_portable_history_groups.py": (
+        "Needs a Docker daemon to build the runner image from this checkout "
+        "and run the candidate container on an owned internal network."
+    ),
+    "cli/tests/local/test_remote_docker_files.py": (
+        "Needs a real Docker daemon to run the ladder's OTel file-transfer slice through it."
+    ),
+    "cli/tests/local/test_remote_docker_worker_inputs.py": (
+        "Needs a real Docker daemon running the production sandbox substrate "
+        "to exercise worker input permissions."
+    ),
+    "cli/tests/local/test_static_connector_host.py": (
+        "Needs a Docker daemon to run the portable connector host and its "
+        "Valkey with real TLS and scoped ACLs."
+    ),
+    "cli/tests/local/test_webhook_wake_qualification.py": (
+        "Needs the sibling worker fixture's owned kind install and a "
+        "WAKE_TEST_MODEL_CREDENTIAL for its live signed-HTTP cases."
+    ),
+    "cli/tests/local/test_webhook_wake_worker.py": (
+        "Needs an owned kind Kubernetes cluster running the ADR 0274 install "
+        "with real migrated SQL rows and Valkey entries."
+    ),
+    "cli/tests/local/test_work_item_retry.py": (
+        "Needs a Postgres server for its own migrated database and a "
+        "cargo-built curie binary to retry a work item against a real local API."
+    ),
+    "cli/tests/local/test_work_item_start_diagnostic.py": (
+        "Needs an owned kind cluster with the real chart to drive the "
+        "pre-start archive diagnostic through API, worker and runner."
+    ),
+}
+
+_LOCAL_TIER_ACCOUNTED_FOR = frozenset(LOCAL_TIER_CI_RUN) | frozenset(LOCAL_TIER_NOT_IN_CI)
+
+
+def _uncollected_python_tests(
+    repo: Path,
+    testpaths: list[str],
+    local_tier_accounted_for: frozenset[str] = _LOCAL_TIER_ACCOUNTED_FOR,
+) -> list[Path]:
+    """Find Python tests missed by the root suite, including new untracked tests.
+
+    The local integration tier is exempt per FILE through
+    ``local_tier_accounted_for``, never per directory: a ``cli/tests/local``
+    test file the accounting does not list is reported, so a new local test
+    cannot land silently, and the location gate keeps a listed path from
+    exempting a file outside the local tier.
+    """
+    uncollected: list[Path] = []
+    for test_file in sorted(repo.rglob("test_*.py")):
+        relative = test_file.relative_to(repo)
+        if any(
             part.startswith(".") or part in {"node_modules", "target", "fixtures"}
-            for part in test_file.relative_to(repo).parts
-        )
-        and not test_file.is_relative_to(local_tier)
-        and not _is_collected(test_file, testpaths, repo)
-    ]
+            for part in relative.parts
+        ):
+            continue
+        if relative.is_relative_to(LOCAL_TIER) and relative.as_posix() in local_tier_accounted_for:
+            continue
+        if _is_collected(test_file, testpaths, repo):
+            continue
+        uncollected.append(relative)
+    return uncollected
 
 
 def test_all_python_tests_are_collected() -> None:
     missing = _uncollected_python_tests(REPO, _testpaths())
     assert not missing, f"Python tests outside pytest testpaths: {missing!r}"
+
+
+def test_local_tier_listing_has_no_stale_entries() -> None:
+    listed_twice = sorted(frozenset(LOCAL_TIER_CI_RUN) & frozenset(LOCAL_TIER_NOT_IN_CI))
+    assert not listed_twice, f"local-tier paths listed in both sets: {listed_twice!r}"
+    listed = sorted(frozenset(LOCAL_TIER_CI_RUN) | frozenset(LOCAL_TIER_NOT_IN_CI))
+    stale = [path for path in listed if not (REPO / path).is_file()]
+    assert not stale, (
+        f"local-tier accounting names files that no longer exist: {stale!r}. "
+        "A deleted or renamed test must not leave a silent hole for its successor."
+    )
+    present = sorted(
+        path.relative_to(REPO).as_posix() for path in (REPO / LOCAL_TIER).rglob("test_*.py")
+    )
+    assert listed == present, (
+        "every cli/tests/local test file must be listed exactly once: "
+        f"listed but not present: {sorted(set(listed) - set(present))!r}, "
+        f"present but not listed: {sorted(set(present) - set(listed))!r}"
+    )
+
+
+def test_local_tier_entries_state_a_reason() -> None:
+    for path, reason in LOCAL_TIER_NOT_IN_CI.items():
+        assert len(reason) >= 20, (
+            f"'{path}' must explain, in at least 20 characters, what it needs "
+            "that no CI job provides; a bare 'local tier' label would recreate "
+            "the blanket exemption."
+        )
+    for path, reason in LOCAL_TIER_CI_RUN.items():
+        assert reason, f"'{path}' must name the ci.yaml step and job that runs it"
+
+
+def test_ci_run_local_tier_file_is_named_in_ci_yaml() -> None:
+    workflow = CI_WORKFLOW.read_text(encoding="utf-8")
+    for path in LOCAL_TIER_CI_RUN:
+        assert path in workflow, (
+            f"'{path}' is listed as run by CI, but .github/workflows/ci.yaml "
+            "does not name it; move it to LOCAL_TIER_NOT_IN_CI with a reason."
+        )
 
 
 # @spec ACTION-EXECUTOR-9: the reference reversible connector is a hosted test
@@ -124,6 +285,25 @@ def test_collection_audit_rejects_a_planted_test(tmp_path: Path) -> None:
     assert _uncollected_python_tests(tmp_path, ["examples/tests"]) == [
         Path("observability/test_planted.py")
     ]
+
+
+def test_collection_audit_rejects_an_unlisted_local_tier_test(tmp_path: Path) -> None:
+    # The default is the real tree's accounting, which does not list this
+    # file, so the audit must report it instead of exempting the directory.
+    planted = tmp_path / "cli/tests/local/test_planted.py"
+    planted.parent.mkdir(parents=True)
+    planted.write_text("def test_planted(): pass\n", encoding="utf-8")
+    assert _uncollected_python_tests(tmp_path, ["examples/tests"]) == [
+        Path("cli/tests/local/test_planted.py")
+    ]
+
+
+def test_collection_audit_accepts_a_listed_local_tier_test(tmp_path: Path) -> None:
+    planted = tmp_path / "cli/tests/local/test_planted.py"
+    planted.parent.mkdir(parents=True)
+    planted.write_text("def test_planted(): pass\n", encoding="utf-8")
+    accounted = frozenset({"cli/tests/local/test_planted.py"})
+    assert _uncollected_python_tests(tmp_path, ["examples/tests"], accounted) == []
 
 
 def test_the_discovery_finds_connectors_and_test_files() -> None:

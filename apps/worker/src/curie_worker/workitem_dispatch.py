@@ -9,9 +9,12 @@ run record keyed by request id.
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import logging
 import uuid
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any, Literal
@@ -24,6 +27,7 @@ from channel_protocol.work_item_events import (
 
 from .api_retry import DEFAULT_BUDGET_S, post_with_retry
 from .binding import FactoryContext, FactoryWake
+from .workspace import ConflictWorkspace
 
 logger = logging.getLogger(__name__)
 
@@ -132,6 +136,8 @@ class WorkItemAcquireGrant:
     # before this request claims. None on every other request.
     resource_gate: ResourceGate | None
     predecessor_claim_name: str | None
+    conflict_workspace: ConflictWorkspace | None = None
+
     @property
     def agent_id(self) -> uuid.UUID:
         return self.context.agent_id
@@ -159,6 +165,7 @@ class WorkItemRunning:
     execution_deadline: datetime
     context: FactoryContext | None
     refusal: str | None
+    conflict_workspace: ConflictWorkspace | None = None
 
 
 @dataclass(frozen=True)
@@ -237,6 +244,36 @@ def parse_work_item_event_id(event_id: str) -> WorkItemEvent | None:
     )
 
 
+_received_input: ContextVar[tuple[WorkItemEvent, str] | None] = ContextVar(
+    "received_execution_input", default=None
+)
+
+
+@contextmanager
+def received_execution_input(event_id: str, text: str) -> Iterator[None]:
+    event = parse_work_item_event_id(event_id)
+    evidence = (
+        (event, hashlib.sha256(text.encode("utf-8")).hexdigest())
+        if event is not None and event.kind == "execute"
+        else None
+    )
+    token = _received_input.set(evidence)
+    try:
+        yield
+    finally:
+        _received_input.reset(token)
+
+
+def _input_evidence(request_id: uuid.UUID, generation: int) -> dict[str, str]:
+    received = _received_input.get()
+    if received is None:
+        return {}
+    event, digest = received
+    if event.request_id == request_id and event.generation == generation:
+        return {"input_sha256": digest}
+    return {}
+
+
 def _conflict_code(response: httpx.Response) -> str:
     try:
         body = response.json()
@@ -306,6 +343,19 @@ def _optional_name(value: object) -> str | None:
     return None if value is None else _required_string(value)
 
 
+def _conflict_workspace(body: dict[str, Any]) -> ConflictWorkspace | None:
+    head = body.get("conflict_head_sha")
+    base = body.get("conflict_base_sha")
+    paths = body.get("conflict_paths")
+    if head is None and base is None and paths is None:
+        return None
+    if not isinstance(paths, list):
+        raise ValueError("missing admitted conflict paths")
+    return ConflictWorkspace(
+        _required_string(head), _required_string(base), tuple(_required_string(p) for p in paths)
+    )
+
+
 def _execution_kind(body: dict[str, Any]) -> tuple[ExecutionKind, uuid.UUID | None]:
     """The request's execution kind and recovery candidate, read strictly.
 
@@ -365,10 +415,14 @@ class WorkItemDispatchClient:
                 "generation": generation,
                 "wake": wake.model_dump(mode="json"),
                 "context": context.model_dump(mode="json") if context is not None else None,
+                **_input_evidence(request_id, generation),
             },
         )
         try:
             execution_kind, recovery_candidate_id = _execution_kind(body)
+            conflict = _conflict_workspace(body)
+            if conflict is not None and execution_kind != EXECUTION_IMPLEMENTATION:
+                raise ValueError("conflict workspace requires an implementation request")
             return WorkItemAcquireGrant(
                 generation=_required_positive_int(body["generation"]),
                 work_item_id=uuid.UUID(str(body["work_item_id"])),
@@ -380,6 +434,7 @@ class WorkItemDispatchClient:
                 recovery_candidate_id=recovery_candidate_id,
                 resource_gate=_resource_gate(body["resource_gate"]),
                 predecessor_claim_name=_optional_name(body["predecessor_claim_name"]),
+                conflict_workspace=conflict,
             )
         except (KeyError, TypeError, ValueError) as exc:
             raise WorkItemTransportError(
@@ -445,6 +500,7 @@ class WorkItemDispatchClient:
                     "sandbox_name": sandbox_name,
                     "context": context.model_dump(mode="json"),
                     "delivered_limits": delivered_limits,
+                    **_input_evidence(request_id, generation),
                 },
             )
         except WorkItemConflict as exc:
@@ -538,6 +594,7 @@ class WorkItemDispatchClient:
                 execution_deadline=_parse_datetime(body["execution_deadline"]),
                 context=context,
                 refusal=refusal,
+                conflict_workspace=_conflict_workspace(body),
             )
         except (KeyError, TypeError, ValueError) as exc:
             raise WorkItemTransportError(
@@ -887,6 +944,7 @@ class WorkItemRun:
         self.conversation_id = grant.conversation_id
         self.wait_deadline = grant.wait_deadline
         self.context = grant.context
+        self.conflict_workspace = grant.conflict_workspace
         # Fixed at admission and learned only at acquire (#5429). A run adopted
         # from its running row is a continuation (an approval resume or a CI
         # round), never the execute wake a recovery runs on, so it has none.

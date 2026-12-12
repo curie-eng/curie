@@ -67,7 +67,7 @@ import logging
 import re
 import uuid
 from collections.abc import Awaitable, Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any, Final
 
 import httpx
@@ -80,9 +80,12 @@ from channel_protocol import (
     OutboundMessage,
     ReplyPost,
     ReplyTarget,
+    ReplyUpdate,
 )
+from curie_internal.factory_cause import PERSONAL_RESUME_RUNTIME_LIVE
 from curie_internal.issue_links import find_issue_links
 from curie_internal.slack_mention_receipt import (
+    FACTORY_VOICE_TURN,
     MalformedMentionReceiptError,
     SlackMentionReceipt,
     kickoff_request_id,
@@ -126,6 +129,13 @@ _READ_ERRORS: Final = (SQLAlchemyError, OSError, TimeoutError)
 
 _HEADLINES: Final = {
     ADMITTED: "Revision queued for this pull request.",
+    "queued": "Your guidance is queued for the next eligible execution.",
+    "applied": "An execution has applied your guidance.",
+    "source_changed": "The source of this guidance changed.",
+    "target_mismatch": "This guidance belongs to a different factory run.",
+    "guidance_queue_full": "This run already has eight pending messages.",
+    "guidance_expired": "This guidance expired before an execution could apply it.",
+    "invalid_text": "The guidance was empty.",
     EVIDENCE_MISSING: "This factory run cannot be steered from this message.",
     UNCONFIGURED: "Steering is not configured on this worker, so it did not ask for a decision.",
     BUDGET_EXPIRED: (
@@ -151,6 +161,15 @@ _HEADLINES: Final = {
     "pull_request_branch_mismatch": "This factory run's pull request moved to another branch.",
     "objective_too_large": "This message is too long to queue as a revision.",
     "admission_refused": "This message was refused as a revision.",
+    # A decision reply (ADR 0299); ``render_decision_reply`` names the reference.
+    "decision_applied": "The decision was recorded. The run continues.",
+    "decision_already_decided": "This decision was already decided. Nothing changed.",
+    "decision_stale": "This decision is out of date, so nothing changed.",
+    "decision_not_eligible": "You cannot make this decision for this run. Nothing changed.",
+    "decision_unavailable": (
+        "This decision could not be checked right now. It is still waiting; reply again later."
+    ),
+    "decision_not_found": "No such decision is waiting in this run's thread. Nothing changed.",
 }
 _FALLBACK_HEADLINE: Final = "This message was refused as a revision."
 # Every refusal can follow an earlier attempt of the same delivery whose
@@ -237,15 +256,19 @@ class SteeringReply:
     text: str
     request_id: str | None = None
     pull_request_url: str | None = None
+    delivered: bool = False
     # An admitted kickoff, fresh or replayed (#5715): the turn posts no reply
     # and leaves the placeholder alone, because the progress lane renders the
     # run's card into it (or posts the card first when there is none).
     progress_card: bool = False
+    # A decision reply's answer (ADR 0299): its text names only the decision
+    # reference, so a public thread shows it as it is.
+    decision: bool = False
 
     @property
     def admitted(self) -> bool:
         """Whether the decision queued (or had already queued) the request."""
-        return self.outcome == ADMITTED
+        return self.outcome in {ADMITTED, "queued", "applied"} or self.delivered
 
 
 @dataclass(frozen=True)
@@ -254,6 +277,7 @@ class MappedRoot:
 
     work_item_id: uuid.UUID
     kickoff_replay: bool
+    destination_role: str
 
 
 @dataclass(frozen=True)
@@ -284,6 +308,7 @@ def render_reply(
     outcome: str,
     *,
     reason: str | None = None,
+    request_id: str | None = None,
     pull_request_url: str | None = None,
     replayed: bool = False,
 ) -> str:
@@ -292,13 +317,77 @@ def render_reply(
     headline = _HEADLINES.get(outcome, _FALLBACK_HEADLINE)
     if outcome == ADMITTED and replayed:
         headline = "This revision was already queued."
+    elif outcome == "admission_refused" and reason == "runtime_live":
+        headline = PERSONAL_RESUME_RUNTIME_LIVE
+    elif outcome == "queued" and replayed:
+        headline = "Your guidance was already queued."
     lines = [headline]
     if outcome == ADMITTED and pull_request_url:
         lines.append(f"Pull request: {_plain(pull_request_url)}")
-    if outcome != ADMITTED and outcome != BUDGET_EXPIRED:
+    if outcome in {"applied", "queued"} and request_id:
+        try:
+            lines.append(f"Execution: {uuid.UUID(request_id)}")
+        except ValueError:
+            pass
+    if outcome not in {ADMITTED, "applied", "queued", BUDGET_EXPIRED}:
         lines.append(_EARLIER_ATTEMPTS)
     lines.append(_detail(outcome, reason))
     return "\n".join(lines)
+
+
+# A decision reply's outcomes (ADR 0299). The API answers them before, and
+# instead of, steering; the text names only the decision reference, which is
+# public-safe, so the same text serves a public thread.
+DECISION_OUTCOMES: Final = frozenset(
+    {
+        "decision_applied",
+        "decision_already_decided",
+        "decision_stale",
+        "decision_not_eligible",
+        "decision_unavailable",
+        "decision_not_found",
+    }
+)
+_DECISION_CLOSED: Final = frozenset({"not_governed", "work_item_cancelled"})
+
+
+def render_decision_reply(
+    outcome: str,
+    *,
+    reference: str | None,
+    current: str | None = None,
+    reason: str | None = None,
+) -> str:
+    """The plain reply to one decision answer; it always names the outcome code."""
+
+    ref = _plain(reference) if reference else "this decision"
+    if outcome == "decision_applied":
+        headline = (
+            f"Decision {ref} recorded: always allowed for this workflow. The run continues."
+            if reason == "always"
+            else f"Decision {ref} recorded: allowed once. The run continues."
+        )
+    elif outcome == "decision_already_decided":
+        headline = f"Decision {ref} was already decided. Nothing changed."
+    elif outcome == "decision_stale":
+        latest = f" The current decision is {_plain(current)}." if current else ""
+        headline = f"Decision {ref} is out of date, so nothing changed.{latest} Reply to that one."
+    elif outcome == "decision_not_eligible" and reason == "choice_not_offered":
+        headline = f"That choice is not offered for decision {ref}. Nothing changed."
+    elif outcome == "decision_not_eligible" and reason in _DECISION_CLOSED:
+        headline = f"Decision {ref} can no longer be answered. Nothing changed."
+    elif outcome == "decision_not_eligible":
+        headline = f"You cannot decide {ref} for this run. Nothing changed."
+    elif outcome == "decision_unavailable":
+        headline = (
+            f"Decision {ref} could not be checked right now. "
+            "It is still waiting; reply again later."
+        )
+    elif outcome == "decision_not_found":
+        headline = f"No decision {ref} is waiting in this run's thread. Nothing changed."
+    else:
+        headline = _HEADLINES.get(outcome, _FALLBACK_HEADLINE)
+    return "\n".join([headline, _detail(outcome, reason)])
 
 
 def render_kickoff_reply(outcome: str, *, reason: str | None = None) -> str:
@@ -358,7 +447,7 @@ class FactorySteeringClient:
         if not _SAFE_SCHEMA.fullmatch(schema):
             raise ValueError("factory steering database schema is invalid")
         self._engine = engine
-        self._threads = f'"{schema}".factory_slack_threads'
+        self._threads = f'"{schema}".factory_slack_mapped_roots'
         self._requests = f'"{schema}".execution_requests'
         self._channels = f'"{schema}".agent_channels'
         self._redis = redis
@@ -382,7 +471,7 @@ class FactorySteeringClient:
                 await connection.execute(
                     text(
                         f"""
-                        SELECT t.work_item_id,
+                        SELECT t.work_item_id, t.destination_role,
                                EXISTS (
                                    SELECT 1
                                      FROM {self._requests} r
@@ -406,7 +495,8 @@ class FactorySteeringClient:
         if row is None:
             return None
         return MappedRoot(
-            work_item_id=uuid.UUID(str(row.work_item_id)), kickoff_replay=bool(row.kickoff_replay)
+            work_item_id=uuid.UUID(str(row.work_item_id)), kickoff_replay=bool(row.kickoff_replay),
+            destination_role=str(row.destination_role),
         )
 
     async def _factory_agent(self, identity: str, channel: str) -> bool:
@@ -488,7 +578,83 @@ class FactorySteeringClient:
             return await self._kickoff(
                 turn, mapped=True, deadline=deadline, record_intent=record_intent
             )
-        return await self._steer(turn, deadline=deadline, record_intent=record_intent)
+        try:
+            answer = await self._steer(
+                turn,
+                deadline=deadline,
+                record_intent=record_intent,
+                public=mapping.destination_role == "public",
+            )
+        except SteeringUnavailable as exc:
+            if mapping.destination_role == "public":
+                raise SteeringUnavailable("factory public steering is unavailable") from exc
+            raise
+        from .factory_slack_voice import VoiceSteeringReply
+
+        if mapping.destination_role != "public" or isinstance(answer, VoiceSteeringReply):
+            return answer
+        await self._public_ack(turn, answer, deadline)
+        return replace(answer, text="", progress_card=True, delivered=True)
+
+    async def _public_ack(
+        self,
+        turn: _Turn,
+        answer: SteeringReply,
+        deadline: float | None,
+    ) -> None:
+        if answer.outcome in {"queued", "applied"}:
+            if not turn.handle.placeholder:
+                return
+            status = "received"
+            body = "Received."
+        elif answer.decision:
+            # A decision answer's text names only its reference: public-safe.
+            status = answer.outcome
+            body = answer.text
+        else:
+            status = answer.outcome if answer.outcome in _HEADLINES else "admission_refused"
+            body = f"{_HEADLINES[status]}\nOutcome: {status}"
+        delivery = str(
+            uuid.uuid5(
+                uuid.NAMESPACE_URL,
+                f"factory-public-decision:{status}:{turn.identity}:{turn.qevent.event_id}",
+            )
+        )
+        message = OutboundMessage(version=MESSAGE_VERSION, text=body)
+        target = ReplyTarget(
+            kind=_SLACK_KIND,
+            address=turn.handle.channel,
+            conversation_id=turn.root_ts,
+            reply_ref=turn.handle.placeholder,
+        )
+        event: ReplyPost | ReplyUpdate
+        if turn.handle.placeholder:
+            event = ReplyUpdate(
+                version=SCOPED_REPLY_WIRE_VERSION,
+                event="reply.update",
+                target=target,
+                message_mode="replace",
+                message=message,
+                delivery_id=delivery,
+            )
+        else:
+            event = ReplyPost(
+                version="1.1",
+                event="reply.post",
+                target=target,
+                message=message,
+                delivery_id=delivery,
+                requested_by="",
+            )
+        try:
+            async with asyncio.timeout_at(deadline):
+                await self._replies.emit(
+                    event,
+                    route=TargetRoute(adapter=turn.identity, factory_public=True),
+                    best_effort_unreachable=False,
+                )
+        except Exception as exc:
+            raise SteeringUnavailable("factory public acknowledgement is unavailable") from exc
 
     async def _steer(
         self,
@@ -496,6 +662,7 @@ class FactorySteeringClient:
         *,
         deadline: float | None,
         record_intent: Callable[[], Awaitable[None]],
+        public: bool = False,
     ) -> SteeringReply:
         """A turn in a mapped root that is not its own kickoff's replay."""
 
@@ -519,6 +686,14 @@ class FactorySteeringClient:
             return _refused()
         except RedisError as exc:
             raise SteeringUnavailable("mention receipt could not be read") from exc
+        from .factory_slack_voice import decide_voice_receipt, matches_voice_receipt, voice_refused
+
+        if matches_voice_receipt(receipt, turn):
+            if qevent.text != FACTORY_VOICE_TURN or qevent.attachments:
+                return voice_refused("invalid_source")
+            return await decide_voice_receipt(
+                self, turn, receipt, deadline=deadline, record_intent=record_intent
+            )
         if receipt is None or not self._matches(receipt, turn):
             logger.info("factory steering refused %s: no matching receipt", qevent.event_id)
             return _refused()
@@ -532,10 +707,26 @@ class FactorySteeringClient:
             pending_text=UNCONFIRMED_TEXT,
         )
         outcome, reason, request_id, replayed = _decision(body, UNCONFIRMED_TEXT)
-        try:
-            pull_request_url = _optional_text(body, "pull_request_url")
-        except SteeringUnavailable as exc:
-            raise SteeringUnavailable(str(exc), pending_text=UNCONFIRMED_TEXT) from exc
+        if outcome != NOT_MAPPED and (
+            outcome in DECISION_OUTCOMES or body.get("decision_reference") is not None
+        ):
+            # A decision reply: the API answered it instead of steering.
+            logger.info("factory decision reply %s outcome=%s", qevent.event_id, outcome)
+            try:
+                reference = _optional_text(body, "decision_reference")
+                current = _optional_text(body, "current_decision_reference")
+            except SteeringUnavailable as exc:
+                raise SteeringUnavailable(str(exc), pending_text=UNCONFIRMED_TEXT) from exc
+            return SteeringReply(
+                outcome=outcome,
+                text=render_decision_reply(
+                    outcome, reference=reference, current=current, reason=reason
+                ),
+                decision=True,
+            )
+        url = None
+        if outcome == ADMITTED and not public:
+            url = _optional_text(body, "pull_request_url")
         if outcome == NOT_MAPPED:
             # The local read said mapped. A disagreement is never ordinary chat.
             logger.warning("factory steering %s: API reports an unmapped root", qevent.event_id)
@@ -546,11 +737,12 @@ class FactorySteeringClient:
             text=render_reply(
                 outcome,
                 reason=reason,
-                pull_request_url=pull_request_url,
+                request_id=request_id,
+                pull_request_url=url,
                 replayed=replayed,
             ),
             request_id=request_id,
-            pull_request_url=pull_request_url,
+            pull_request_url=url,
         )
 
     async def _unmapped(
@@ -880,12 +1072,14 @@ __all__ = [
     "KICKOFF_UNCONFIGURED",
     "KICKOFF_UNCONFIRMED_TEXT",
     "FactorySteeringClient",
+    "DECISION_OUTCOMES",
     "MappedRoot",
     "STEER_PATH",
     "SteeringReply",
     "SteeringUnavailable",
     "UNCONFIRMED_TEXT",
     "UNCONFIGURED",
+    "render_decision_reply",
     "render_kickoff_reply",
     "render_reply",
 ]

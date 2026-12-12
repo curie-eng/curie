@@ -904,6 +904,8 @@ def test_the_exemption_set_matches_what_a_memory_boot_publishes(
         PROGRESS_TOOL_NAME,
         PROPOSE_RULE_TOOL_NAME,
         QUESTION_TOOL_NAME,
+        RUN_HANDOFF_TOOL_NAME,
+        SCOPE_TOOL_NAME,
         TURN_PROGRESS_TOOL_NAME,
         platform_tool_names,
     )
@@ -913,15 +915,18 @@ def test_the_exemption_set_matches_what_a_memory_boot_publishes(
     expected = platform_tool_names(state_server_mounted=False, memory_tools_mounted=True)
     # The probe boots with no potential write tool, progress URL or issue reader,
     # so approval, progress, issue and question tools are
-    # absent, as is propose_rule; the three memory tools are.
+    # absent, as are propose_rule and propose_repair_scope; the three memory
+    # tools are.
     assert MEMORY_TOOLS <= published
     assert published == expected - {
         PROGRESS_TOOL_NAME,
+        RUN_HANDOFF_TOOL_NAME,
         TURN_PROGRESS_TOOL_NAME,
         APPROVAL_TOOL_NAME,
         ISSUE_TOOL_NAME,
         QUESTION_TOOL_NAME,
         PROPOSE_RULE_TOOL_NAME,
+        SCOPE_TOOL_NAME,
     }
 
 

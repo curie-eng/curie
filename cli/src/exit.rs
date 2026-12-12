@@ -2,7 +2,7 @@
 //! contract (ADR-0021 decision 1).
 //!
 //! An agent driving `curie` needs to branch on *why* a command failed without
-//! parsing prose. The scheme is five stable exit classes:
+//! parsing prose. The scheme is six stable exit classes:
 //!
 //! - `0` Success: the command did what was asked.
 //! - `1` Failure: a genuine runtime failure (the request was well-formed but the
@@ -14,6 +14,11 @@
 //! - `4` Unsupported: the verb exists at this tier but the concept it inspects
 //!   does not exist here by construction (issue #459). No input and no retry
 //!   changes that; the fix is another tier, which the hint names.
+//! - `5` Conflict: a compare-and-set write was refused because the state moved
+//!   since the version it was based on (a stale write). Nothing was written.
+//!   The same argv fails again; reread, decide, and retry against the current
+//!   version, which the command's own result names. Used by
+//!   `<tier> factory-autonomy` (`409 policy_version_conflict`).
 //!
 //! A command tags an input error by returning [`usage`] (or building a
 //! [`CliError`] directly) and a tier-absent concept by returning [`unsupported`];
@@ -24,7 +29,7 @@
 //! payload. Command-specific wrapped payloads are exposed by
 //! [`wrapped_json_payload`] for the centralized emitter to select.
 
-/// The five semantic exit classes. The `#[repr(i32)]` values are the process
+/// The six semantic exit classes. The `#[repr(i32)]` values are the process
 /// exit codes and are a stable contract agents branch on.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 #[repr(i32)]
@@ -34,6 +39,7 @@ pub enum ExitClass {
     Usage = 2,
     Transient = 3,
     Unsupported = 4,
+    Conflict = 5,
 }
 
 impl ExitClass {
@@ -299,6 +305,19 @@ mod tests {
     #[test]
     fn unsupported_class_code_is_four() {
         assert_eq!(ExitClass::Unsupported.code(), 4);
+    }
+
+    #[test]
+    fn conflict_class_code_is_five_and_distinct() {
+        assert_eq!(ExitClass::Conflict.code(), 5);
+        let others = [
+            ExitClass::Success,
+            ExitClass::Failure,
+            ExitClass::Usage,
+            ExitClass::Transient,
+            ExitClass::Unsupported,
+        ];
+        assert!(others.iter().all(|class| class.code() != 5));
     }
 
     #[test]

@@ -63,6 +63,10 @@
       "schema": "WorkItemOutcomeOut",
       "omissions": [
         {
+          "field": "decision",
+          "why": "The console Factory view and the GitHub and Slack surfaces render and answer an outstanding work-item decision (ADR 0299); the work-items verbs render state, cause and PR only, and their --json output is unchanged."
+        },
+        {
           "field": "progress",
           "why": "The console Factory view reads the stage progress; the work-items verbs render state, cause and PR only, and #4102 keeps their --json output unchanged."
         },
@@ -72,11 +76,7 @@
         },
         {
           "field": "coding_instructions",
-          "why": "cli/src/commands/work.rs renders lifecycle state, cause and publication. Admission selection metadata is exposed by the API and is outside the versioned work-items/v2.2 JSON projection."
-        },
-        {
-          "field": "memory_rules",
-          "why": "cli/src/commands/work.rs renders lifecycle state, cause and publication. The learned rules pinned at admission (#5798) are exposed by the API and are outside the versioned work-items/v2.2 JSON projection."
+          "why": "cli/src/commands/work.rs renders lifecycle state, cause and publication. Admission selection metadata is exposed by the API and is outside the versioned work-items/v2.5 JSON projection."
         },
         {
           "field": "requester_principal_id",
@@ -84,13 +84,18 @@
         },
         {
           "field": "automatic_retries_used",
-          "why": "cli/src/commands/work.rs renders state, cause and publication. The WorkItem's used automatic retry allowance (ADR 0269) is exposed by the API and is outside the versioned work-items/v2.2 JSON projection."
+          "why": "cli/src/commands/work.rs renders state, cause and publication. The WorkItem's used automatic retry allowance (ADR 0269) is exposed by the API and is outside the versioned work-items/v2.5 JSON projection."
         },
         {
           "field": "automatic_retry_limit",
-          "why": "cli/src/commands/work.rs renders state, cause and publication. The automatic retry limit (ADR 0269) is exposed by the API and is outside the versioned work-items/v2.2 JSON projection."
+          "why": "cli/src/commands/work.rs renders state, cause and publication. The automatic retry limit (ADR 0269) is exposed by the API and is outside the versioned work-items/v2.5 JSON projection."
         }
       ]
+    },
+    {
+      "struct": "WorkItemMemoryRules",
+      "schema": "MemoryRulesMetadata",
+      "omissions": []
     },
     {
       "struct": "WorkItemTracker",
@@ -128,6 +133,11 @@
       "omissions": []
     },
     {
+      "struct": "WorkItemMaintenanceEvent",
+      "schema": "WorkItemMaintenanceEventOut",
+      "omissions": []
+    },
+    {
       "struct": "WorkItemRequest",
       "schema": "WorkItemRequestOut",
       "omissions": [
@@ -137,23 +147,23 @@
         },
         {
           "field": "coding_instructions_selection_id",
-          "why": "cli/src/commands/work.rs reports request lifecycle and deferral facts. The admission selection reference is exposed by the API and is outside the versioned work-items/v2.2 JSON projection."
+          "why": "cli/src/commands/work.rs reports request lifecycle and deferral facts. The admission selection reference is exposed by the API and is outside the versioned work-items/v2.5 JSON projection."
         },
         {
           "field": "coding_instructions_evidence",
-          "why": "cli/src/commands/work.rs does not apply or acknowledge coding instructions. Per-request selection evidence is exposed by the API and is outside the versioned work-items/v2.2 JSON projection."
+          "why": "cli/src/commands/work.rs does not apply or acknowledge coding instructions. Per-request selection evidence is exposed by the API and is outside the versioned work-items/v2.5 JSON projection."
         },
         {
           "field": "memory_rules_evidence",
-          "why": "cli/src/commands/work.rs does not apply or acknowledge learned rules. Per-request learned rules evidence (#5798) is exposed by the API and is outside the versioned work-items/v2.2 JSON projection."
+          "why": "cli/src/commands/work.rs does not apply or acknowledge learned rules. Per-request learned rules evidence (#5798) is exposed by the API and is outside the versioned work-items/v2.5 JSON projection."
         },
         {
           "field": "retry_of_request_id",
-          "why": "cli/src/commands/work.rs renders request lifecycle and deferral facts. Automatic retry lineage (ADR 0269) is exposed by the API and is outside the versioned work-items/v2.2 JSON projection."
+          "why": "cli/src/commands/work.rs renders request lifecycle and deferral facts. Automatic retry lineage (ADR 0269) is exposed by the API and is outside the versioned work-items/v2.5 JSON projection."
         },
         {
           "field": "retry_kind",
-          "why": "cli/src/commands/work.rs renders the item's actionable_cause, which already says when a request is an automatic retry. The retry kind (ADR 0269) is outside the versioned work-items/v2.2 JSON projection."
+          "why": "cli/src/commands/work.rs renders the item's actionable_cause, which already says when a request is an automatic retry. The retry kind (ADR 0269) is outside the versioned work-items/v2.5 JSON projection."
         },
         {
           "field": "dispatch_not_before",
@@ -165,11 +175,11 @@
         },
         {
           "field": "retry_safety",
-          "why": "cli/src/commands/work.rs does not decide retries. The worker's side effect fact (ADR 0269) is exposed by the API and is outside the versioned work-items/v2.2 JSON projection."
+          "why": "cli/src/commands/work.rs does not decide retries. The worker's side effect fact (ADR 0269) is exposed by the API and is outside the versioned work-items/v2.5 JSON projection."
         },
         {
           "field": "resource_gate",
-          "why": "The CLI renders a blocked retry's named condition through the item's actionable_cause; the raised limit a resource gated retry waits for (#5427) is outside the versioned work-items/v2.2 JSON projection."
+          "why": "The CLI renders a blocked retry's named condition through the item's actionable_cause; the raised limit a resource gated retry waits for (#5427) is outside the versioned work-items/v2.5 JSON projection."
         }
       ]
     },
@@ -1325,6 +1335,7 @@
         {"field": "publication_policy_version", "why": "Publication policy has its own operator command."},
         {"field": "publication_draft", "why": "Publication policy has its own operator command."},
         {"field": "publication_branch_prefix", "why": "Publication policy has its own operator command."},
+        {"field": "factory_public_slack_channel", "why": "The public run channel belongs to factory-progress."},
         {"field": "factory_slack_channel", "why": "The factory Slack progress channel has its own operator command, factory-progress."},
         {"field": "connector_requester_identity", "why": "The connector requester identity flag belongs to approvals --requester-identity."},
         {"field": "connector_requester_identity_version", "why": "The connector requester identity flag belongs to approvals --requester-identity."}
@@ -1431,6 +1442,10 @@
         {
           "field": "publication_branch_prefix",
           "why": "Publication policy has its own verb. Emitting it from overrides would imply that verb can change it."
+        },
+        {
+          "field": "factory_public_slack_channel",
+          "why": "The public run channel belongs to factory-progress."
         },
         {
           "field": "factory_slack_channel",

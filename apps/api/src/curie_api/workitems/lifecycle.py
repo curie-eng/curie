@@ -23,10 +23,19 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import aliased
 from sqlalchemy.sql.elements import ColumnElement
 
-from .. import factory_questions, factory_retry_policy, memory_rules_admission, transcripts
+from .. import (
+    factory_decisions,
+    factory_questions,
+    factory_retry_policy,
+    factory_steering_execution,
+    memory_rules_admission,
+    transcripts,
+)
 from ..config import get_settings
+from ..factory_no_change import no_change_marker_line
 from ..factory_reply_target import is_issue_follow_up, is_relabel_objective
 from ..factory_retry_policy import Disposition, DispositionKind, RetryFacts, RetrySafety
+from ..factory_slack_public import reserve_public_root
 from ..forges.errors import ForgeError
 from ..forges.registry import forges_registry
 from ..forges.trackers import comment_prefix, issue_link, reply_route
@@ -38,6 +47,7 @@ from ..models import (
     Deployment,
     ExecutionRequest,
     FactoryBaseTransition,
+    FactoryMaintenanceAdmission,
     FactoryStatusComment,
     Publication,
     ThreadPublicationLineage,
@@ -120,12 +130,11 @@ AUTOMATIC_RETRY_JITTER = 0.2
 # Started terminal statuses whose runtime teardown an enrollment fence can owe
 # (#5377). A force-settled ``cancelled`` request owes one too, by its own path.
 TEARDOWN_TERMINAL_STATUSES = ("completed", "failed", "expired")
-# A personal request ending with one of these is resumed by its owner after a
-# replace or reconnect, so its WorkItem keeps its transcript (#5377). A personal
-# request whose start deferrals ran out (``start_failed``, #5378) is resumed the
-# same way, after reconnect and revalidation.
+# Keep the transcript for owner resume by verified re-label or via an app
+# mention in the Slack thread when the run has an open pull request. A personal
+# start failure also keeps it (#5378).
 _RESUMABLE_PERSONAL_CAUSES = frozenset(
-    {"enrollment_fenced", "authentication_required", "start_failed"}
+    {"authentication_required", "enrollment_fenced", "start_failed"}
 )
 
 
@@ -582,9 +591,12 @@ async def settle_terminal(
     revision, an active request (an owner_lost successor, ADR 0206) or a
     pending relabel continues the WorkItem, so its transcript survives. So
     does a personal request stopped by an enrollment fence or ending
-    authentication-required on an uncancelled WorkItem (#5377, ADR 0268
-    section 3): its owner resumes it after a replace or reconnect. A personal
-    request that ended ``start_failed`` keeps it too (#5378).
+    authentication-required (#5377, ADR 0268 section 3). Removing the trigger
+    label preserves a pending enrollment fence so teardown can retain the
+    transcript. After replacing or reconnecting, the owner can remove and
+    reapply the trigger label, or mention the app in the Slack thread if the
+    run has an open pull request. A personal request that ended
+    ``start_failed`` keeps the transcript too (#5378).
     """
 
     if request.terminal_at is None:
@@ -602,7 +614,7 @@ async def settle_terminal(
     resumable = (
         request.model_auth_mode == "personal"
         and request.terminal_cause in _RESUMABLE_PERSONAL_CAUSES
-        and work_item.cancelled_at is None
+        and (work_item.cancelled_at is None or request.terminal_cause == "enrollment_fenced")
     )
     if continuing is None and work_item.readmit_request_id is None and not resumable:
         await transcripts.expire_for_work_item(session, work_item)
@@ -1022,7 +1034,7 @@ async def create_or_get_work_item(
     return await outcome(session, work_item, None, replayed=inserted_id is None)
 
 
-async def _insert_waiting_request(
+async def insert_waiting_request(
     session: AsyncSession,
     work_item: WorkItem,
     *,
@@ -1094,6 +1106,7 @@ async def _insert_waiting_request(
             )
         )
         await session.flush()
+        await reserve_public_root(session, work_item.id, sequence)
     return True
 
 
@@ -1127,7 +1140,7 @@ async def create_execution_request(
         return await _conflict(session, "active_request", work_item=work_item, request=active)
 
     try:
-        allocation_changed = await _insert_waiting_request(
+        allocation_changed = await insert_waiting_request(
             session,
             work_item,
             request_id=request_id,
@@ -1240,6 +1253,7 @@ async def create_revision_request(
                 )
             )
             await session.flush()
+            await reserve_public_root(session, work_item.id, sequence)
     except IntegrityError:
         await session.rollback()
         return await _conflict(session, "stale_version", work_item_id=work_item_id)
@@ -1279,14 +1293,7 @@ def _has_no_change_marker(detail: str | None) -> bool:
     line does not count, and "No changes needed because" does not count.
     """
 
-    if not detail:
-        return False
-    marker = "No changes needed:"
-    for line in detail.splitlines():
-        candidate = line.lstrip().lstrip(">*_").lstrip()
-        if candidate.startswith(marker):
-            return True
-    return False
+    return no_change_marker_line(detail) is not None
 
 
 async def _unchanged_follow_up(
@@ -2054,6 +2061,7 @@ async def terminalize_execution(
     retry_condition: RetryConditionFact | None,
     exhausted_volume: str | None,
     finisher: Literal["worker", "control_plane"],
+    verified_ci: tuple[str, bool] | None = None,
 ) -> WorkItemResult:
     """Settle a running request completed or failed.
 
@@ -2098,8 +2106,19 @@ async def terminalize_execution(
         "ci_timeout",
         "ci_unverified",
         "merge_conflict",
+        "nightly_dispatch_refused",
         "pr_closed",
     }
+    is_maintenance = (
+        await session.scalar(
+            select(FactoryMaintenanceAdmission.id).where(
+                FactoryMaintenanceAdmission.repair_request_id == request.id
+            )
+        )
+        is not None
+    )
+    if is_maintenance and status == "completed" and not (verified_ci and verified_ci[1]):
+        return await _conflict(session, "publication_pending", work_item=work_item, request=request)
     opened = (status == "completed" or ci_cause) and await _opened_pull_request(
         session, work_item, request
     )
@@ -2172,10 +2191,10 @@ async def terminalize_execution(
             return await _conflict(
                 session, "publication_pending", work_item=work_item, request=request
             )
-        if await _unchanged_follow_up(session, work_item, request, detail):
+        if not is_maintenance and await _unchanged_follow_up(session, work_item, request, detail):
             status = "completed"
             cause = "completed"
-        elif (
+        elif not is_maintenance and (
             await factory_questions.question_ending(session, work_item.id, request.id)
             == factory_questions.QUESTIONS_ASKED
         ):
@@ -2281,6 +2300,13 @@ async def terminalize_execution(
             )
         return await _conflict(session, "stale_version", work_item=work_item, request=request)
     request = await reload_request(session, request_id)
+    if request.status == "completed" and verified_ci is not None:
+        from ..factory_maintenance_progress import record_ci_settlement
+        from ..factory_maintenance_store import pin_origin
+
+        head_sha, green = verified_ci
+        await pin_origin(session, work_item, request, head_sha=head_sha, green=green)
+        await record_ci_settlement(session, work_item, request, head_sha=head_sha, green=green)
     if request.status == "failed":
         disposition = factory_retry_policy.decide(
             RetryFacts(
@@ -2454,6 +2480,7 @@ async def settle_ci_verdict(
     status: Literal["completed", "failed"],
     cause: str,
     detail: str | None,
+    verified_ci: Literal["green", "no_ci"] | None = None,
 ) -> WorkItemResult:
     work_item = await lock_work_item(session, work_item_id)
     request = (
@@ -2467,6 +2494,7 @@ async def settle_ci_verdict(
         and not await _ci_fence_holds(session, work_item, request_id, expected_subject)
     ):
         return await _conflict(session, "stale_version", work_item=work_item, request=request)
+    proof = (expected_subject.head_sha, verified_ci == "green") if verified_ci else None
     if isinstance(expected_subject, BaseTransitionCISubject):
         async with AsyncSession(
             bind=await session.connection(),
@@ -2488,6 +2516,7 @@ async def settle_ci_verdict(
                 retry_condition=None,
                 exhausted_volume=None,
                 finisher="control_plane",
+                verified_ci=proof,
             )
         if isinstance(result, WorkItemOutcome):
             await session.execute(
@@ -2518,6 +2547,7 @@ async def settle_ci_verdict(
         retry_condition=None,
         exhausted_volume=None,
         finisher="control_plane",
+        verified_ci=proof,
     )
 
 
@@ -2596,6 +2626,7 @@ async def request_cancellation(
     work_item_id: uuid.UUID,
     expected_work_item_version: int,
     cause: CancellationCause = "issue_cancelled",
+    retain_personal_resume: bool = False,
 ) -> WorkItemResult:
     work_item = await lock_work_item(session, work_item_id)
     if work_item is None:
@@ -2605,6 +2636,14 @@ async def request_cancellation(
     if work_item.cancelled_at is not None:
         active = await lock_active_request(session, work_item_id)
         await _cancel_queued_requests(session, work_item_id, await database_now(session), cause)
+        if not retain_personal_resume:
+            if active is None:
+                await transcripts.expire_for_work_item(session, work_item)
+            elif (
+                active.status == "cancellation_requested"
+                and active.terminal_cause == "enrollment_fenced"
+            ):
+                active = await _supersede_stop_cause(session, active, cause)
         if work_item.readmit_request_id is None:
             return await outcome(session, work_item, active, replayed=True)
         # The last label action wins: an unlabel drops a pending relabel.
@@ -2645,6 +2684,8 @@ async def request_cancellation(
     # deleted, so no comment is an answer; the sweep above cancelled any
     # queued answer follow-up. The lifetime round count stays.
     await factory_questions.delete_for_cancellation(session, work_item_id)
+    # Its outstanding work-item decision ends with it too (ADR 0299).
+    await factory_decisions.delete_for_cancellation(session, work_item_id)
 
     active = await lock_active_request(session, work_item_id)
     if active is not None and active.status == "waiting":
@@ -2689,28 +2730,45 @@ async def request_cancellation(
         active is not None
         and active.status == "cancellation_requested"
         and active.terminal_cause in ("execution_deadline", "owner_lost", "enrollment_fenced")
+        and not (retain_personal_resume and active.terminal_cause == "enrollment_fenced")
     ):
-        await session.execute(
-            update(ExecutionRequest)
-            .where(
-                ExecutionRequest.id == active.id,
-                ExecutionRequest.work_item_id == work_item_id,
-                ExecutionRequest.version == active.version,
-                ExecutionRequest.status == "cancellation_requested",
-            )
-            .values(
-                terminal_cause=cause,
-                version=ExecutionRequest.version + 1,
-                updated_at=func.clock_timestamp(),
-            )
-        )
-        active = await reload_request(session, active.id)
+        active = await _supersede_stop_cause(session, active, cause)
     work_item = await reload_work_item(session, work_item_id)
     if active is None:
+        retain = False
+        if retain_personal_resume and work_item.model_auth_mode == "personal":
+            latest_cause = await session.scalar(
+                select(ExecutionRequest.terminal_cause)
+                .where(ExecutionRequest.work_item_id == work_item_id)
+                .order_by(ExecutionRequest.sequence.desc())
+                .limit(1)
+            )
+            retain = latest_cause in _RESUMABLE_PERSONAL_CAUSES
         # Nothing is left to run, so the cancelled WorkItem is terminal now. A
-        # waiting or running request expires the transcript when it settles.
-        await transcripts.expire_for_work_item(session, work_item)
+        # verified unlabel can be the first half of an owner's re-label.
+        if not retain:
+            await transcripts.expire_for_work_item(session, work_item)
     return await outcome(session, work_item, active)
+
+
+async def _supersede_stop_cause(
+    session: AsyncSession, request: ExecutionRequest, cause: CancellationCause
+) -> ExecutionRequest:
+    await session.execute(
+        update(ExecutionRequest)
+        .where(
+            ExecutionRequest.id == request.id,
+            ExecutionRequest.work_item_id == request.work_item_id,
+            ExecutionRequest.version == request.version,
+            ExecutionRequest.status == "cancellation_requested",
+        )
+        .values(
+            terminal_cause=cause,
+            version=ExecutionRequest.version + 1,
+            updated_at=func.clock_timestamp(),
+        )
+    )
+    return await reload_request(session, request.id)
 
 
 async def readmit(
@@ -2761,8 +2819,10 @@ async def readmit(
     if work_item.cancelled_at is not None:
         # A cancellation deletes the question row, but one an older API
         # replica took during a rolling upgrade kept it; the relabel must not
-        # inherit the cancelled round (#5785).
+        # inherit the cancelled round (#5785). The same holds for its
+        # outstanding work-item decision (ADR 0299): the readmission asks afresh.
         await factory_questions.delete_for_cancellation(session, work_item_id)
+        await factory_decisions.delete_for_cancellation(session, work_item_id)
     now = await database_now(session)
     moving = await session.scalar(
         select(FactoryBaseTransition)
@@ -2920,8 +2980,10 @@ async def admit_pending_readmit(
         await session.commit()
         return None
     if work_item.cancelled_at is not None:
-        # As in readmit: drop a round an older replica's cancellation kept.
+        # As in readmit: drop a round, and an outstanding decision, an older
+        # replica's cancellation kept.
         await factory_questions.delete_for_cancellation(session, work_item_id)
+        await factory_decisions.delete_for_cancellation(session, work_item_id)
     moving = await session.scalar(
         select(FactoryBaseTransition.id)
         .where(
@@ -3433,9 +3495,12 @@ async def admit_automatic_successor(
 
     Every origin refuses a cancelled WorkItem, a pending relabel, a closed
     pull request lineage, a request its publication still owns, a Curie
-    budget refusal, a spent allowance and a request whose ask was refused
+    budget refusal, a spent allowance, a request whose ask was refused
     for the question round cap (ADR 0286 decision 8), whatever its cause,
-    so owner loss cannot outrun the cap. Owner loss keeps its teardown based
+    so owner loss cannot outrun the cap, and a request that asked a factory
+    decision (ADR 0299): that decision's answer creates the one
+    continuation, whether it lands before or after this request's teardown,
+    so no automatic successor runs beside it. Owner loss keeps its teardown based
     exception: it needs no safety fact and adds no delay. An
     ordinary failure needs the worker's proved ``no_effects``, a policy
     disposition that allows a successor, and no queued newer revision. A
@@ -3460,7 +3525,14 @@ async def admit_automatic_successor(
         or work_item.automatic_retries_used >= AUTOMATIC_RETRY_LIMIT
         or predecessor.terminal_cause
         in ("budget_exceeded", factory_questions.QUESTION_ROUNDS_EXHAUSTED)
+        or await session.scalar(
+            select(FactoryMaintenanceAdmission.id).where(
+                FactoryMaintenanceAdmission.repair_request_id == predecessor.id
+            )
+        )
+        is not None
         or await factory_questions.rounds_exhausted_for(session, work_item.id, predecessor.id)
+        or await factory_decisions.request_asked_decision(session, predecessor.id)
     ):
         return False
     if (
@@ -3562,7 +3634,10 @@ async def admit_automatic_successor(
             dispatch_not_before = wait_deadline
         else:
             dispatch_not_before = due
-    admitted = await _insert_waiting_request(
+    objective = await factory_steering_execution.execute_text(session, predecessor)
+    if objective is None and predecessor.objective is not None:
+        return False
+    admitted = await insert_waiting_request(
         session,
         work_item,
         request_id=uuid.uuid4(),
@@ -3571,7 +3646,7 @@ async def admit_automatic_successor(
         reserve_automatic_retry=True,
         columns={
             "owner_lost_retry": origin == "owner_loss",
-            "objective": predecessor.objective,
+            "objective": objective,
             "requester": predecessor.requester,
             "reply_kind": predecessor.reply_kind,
             "reply_address": predecessor.reply_address,
@@ -3656,7 +3731,7 @@ async def _admit_publication_recovery(
     request_id = uuid.uuid4()
     try:
         async with session.begin_nested():
-            admitted = await _insert_waiting_request(
+            admitted = await insert_waiting_request(
                 session,
                 work_item,
                 request_id=request_id,

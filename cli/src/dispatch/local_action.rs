@@ -648,11 +648,18 @@ pub(super) async fn run(action: LocalAction) -> Result<()> {
             agent,
             slack_channel,
             no_slack_channel,
+            public_slack_channel,
+            no_public_slack_channel,
             api_url,
             api_key,
             dry_run,
         } => {
-            let change = commands::FactoryProgressChange::resolve(slack_channel, no_slack_channel)?;
+            let change = commands::FactoryProgressChange::resolve(
+                slack_channel,
+                no_slack_channel,
+                public_slack_channel,
+                no_public_slack_channel,
+            )?;
             emit(
                 commands::factory_progress(
                     AgentActionOpts {
@@ -666,6 +673,33 @@ pub(super) async fn run(action: LocalAction) -> Result<()> {
                 )
                 .await?,
             )
+        }
+        LocalAction::FactoryAutonomy {
+            change,
+            api_url,
+            api_key,
+            dry_run,
+        } => {
+            let (agent, flags) = change.into_parts();
+            let (change, expected_version) = commands::FactoryAutonomyChange::resolve(flags)?;
+            let connection = commands::factory_autonomy_connection_words(
+                None,
+                Some(api_url.as_str()),
+                None,
+                None,
+            );
+            let output = commands::factory_autonomy(commands::FactoryAutonomyOpts {
+                api_url,
+                api_key,
+                agent,
+                tier: "local",
+                connection,
+                change,
+                expected_version,
+                dry_run,
+            })
+            .await?;
+            commands::emit_factory_autonomy(output, ())
         }
         LocalAction::Surfaces {
             target,

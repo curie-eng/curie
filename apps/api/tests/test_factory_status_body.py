@@ -6,14 +6,17 @@ import asyncio
 import json
 import uuid
 import xml.etree.ElementTree as ET
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from types import SimpleNamespace
 
 import httpx
 import pytest
 from curie_api.factory_card import HEIGHT, CardInput, render_card
 from curie_api.factory_comment_text import github_ask_line, marker_for
 from curie_api.factory_notices import FINAL_MARKER, result_section, status_body
+from curie_api.factory_progress import pill_for
 from curie_api.factory_reply_target import is_issue_follow_up, is_relabel_objective
 from curie_api.forges.github.comments import GitHubMarkedComments, static_token
 from curie_api.forges.github.marked_comments import (
@@ -36,16 +39,42 @@ CARD = "https://curie.example.com/v1/factory/cards/abc.svg"
 WAITING = "_Waiting for the agent to report progress._"
 
 
-def test_github_issue_ask_line_says_comment_on_this_issue() -> None:
-    issue = github_ask_line("curie", "issue")
-    pull = github_ask_line("curie", "pull_request")
-    assert issue == "Ask the factory: comment on this issue and mention @curie."
-    assert "first 10 revisions" not in issue
-    assert pull == (
-        "Ask the factory: comment on this pull request. "
-        "The first 10 revisions need no mention; after that, mention @curie."
+@pytest.mark.parametrize(
+    ("final", "pr_url", "awaiting", "view", "result", "first"),
+    [
+        (True, "https://example.com/pull/1", True, None, "Done.",
+         "Curie · ready for review: https://example.com/pull/1"),
+        (True, None, True, None, "Cancelled. More detail.", "Curie · stopped: Cancelled."),
+        (True, None, False, None,
+         "## Run outcome\n\n### Recorded result\nCould not complete: Missing input. More detail.",
+         "Curie · stopped: Could not complete: Missing input."),
+        (False, None, True, None, "Answer this question.", "Curie · needs an answer"),
+        (False, None, False, "stage", "Questions answered.", "Curie · Plan (2 of 3)"),
+        (False, None, False, None, None, "Curie · starting"),
+    ],
+)
+def test_status_first_line_and_details(
+    final: bool, pr_url: str | None, awaiting: bool, view: str | None,
+    result: str | None, first: str,
+) -> None:
+    body = status_body(
+        request_id=REQUEST,
+        card_url=None,
+        pill_label="RUNNING",
+        phase_view=_view() if view == "stage" else None,
+        result=result,
+        final=final,
+        pr_url=pr_url,
+        awaiting_answer=awaiting,
     )
-    assert "pull request" not in issue
+    assert body.splitlines()[0] == first
+    before, details = body.split("<details><summary>Details</summary>", 1)
+    inside, after = details.split("</details>", 1)
+    assert "Status: RUNNING" in inside
+    assert marker_for(REQUEST) in after
+    assert (FINAL_MARKER in after) == (result is not None)
+    if result is not None:
+        assert result in (before if awaiting and not final else inside)
 
 
 def _view(round_label: str | None = "round 1 of 3") -> PhaseView:
@@ -85,23 +114,164 @@ def _view(round_label: str | None = "round 1 of 3") -> PhaseView:
     )
 
 
+def test_stage_headline_stays_one_inert_line() -> None:
+    view = _view()
+    current = replace(view.stages[1], label="Plan\n@reviewers")
+    view = replace(view, stages=(view.stages[0], current, view.stages[2]))
+    body = status_body(
+        request_id=REQUEST, card_url=None, pill_label="RUNNING", phase_view=view,
+        result=None, final=False, pr_url=None, awaiting_answer=False,
+    )
+    assert body.splitlines()[0] == "Curie · Plan @\u200breviewers (2 of 3)"
+    assert "@reviewers" not in body
+
+
+@pytest.mark.parametrize(
+    ("detail", "field", "value", "command"),
+    [
+        ("output token budget exceeded (max_output_tokens_per_run=64000)",
+         "max_output_tokens_per_run", "64000",
+         "curie cluster budget <agent> --output-tokens <tokens>"),
+        ("USD budget exceeded (max_usd_per_day=6.5)",
+         "max_usd_per_day", "6.5", "curie cluster budget <agent> --limit <usd>"),
+    ],
+)
+def test_budget_stop_shows_one_remedy_outside_details(
+    detail: str, field: str, value: str, command: str,
+) -> None:
+    body = status_body(
+        request_id=REQUEST, card_url=None, pill_label="NEEDS HUMAN", phase_view=None,
+        result=result_section("budget_exceeded", pr_url=None, detail=detail),
+        final=True, pr_url=None, awaiting_answer=False,
+    )
+    visible, details = body.split("<details>", 1)
+    assert field in visible.splitlines()[0] and value in visible.splitlines()[0]
+    assert f"`{command}`" in visible
+    assert body.count(f"`{command}`") == 1
+    assert "Cause: budget_exceeded" in details
+
+
+def test_history_capacity_stop_explains_retry_without_repeating_the_cause() -> None:
+    body = status_body(
+        request_id=REQUEST, card_url=None, pill_label="NEEDS HUMAN", phase_view=None,
+        result=result_section(
+            "history_capacity", pr_url=None, detail="conversation history capacity exceeded"
+        ),
+        final=True, pr_url=None, awaiting_answer=False,
+    )
+    assert body.lower().count("history capacity exceeded") == 1
+    assert "retry" in body.lower()
+    assert "Cause: history_capacity" in body
+
+
+def test_questions_only_status_says_waiting_on_answers() -> None:
+    label, color, live = pill_for("completed", False, waiting_on_answers=True)
+    assert (label, color, live) == ("WAITING ON ANSWERS", "#0969da", False)
+    asked, asked_color, asked_live = pill_for("completed", False, questions_asked=True)
+    assert (asked, asked_color, asked_live) == ("QUESTIONS ASKED", "#0969da", False)
+    assert pill_for("completed", False)[0] == "SUCCEEDED"
+    declaration = {
+        "phases": [
+            {"id": "investigate", "label": "Investigate"},
+            {"id": "implement", "label": "Implement"},
+            {"id": "publish", "label": "Publish PR"},
+            {"id": "wait_ci", "label": "Wait for CI"},
+        ],
+        "loops": [],
+    }
+    view = phase_view(
+        declaration,
+        [SimpleNamespace(id=1, phase="investigate", loop_round=None)],
+        "completed",
+        "questions_asked",
+    )
+    body = status_body(
+        final=True, pr_url=None, awaiting_answer=False,
+        request_id=REQUEST,
+        card_url=None,
+        pill_label=label,
+        phase_view=view,
+        result="Questions asked (round 1 of 3). Answer in a plain comment on this ticket.\n",
+    )
+    assert "Status: WAITING ON ANSWERS" in body
+    assert "Status: SUCCEEDED" not in body
+    assert "- [x] Investigate" in body
+    assert "- [ ] Implement" in body
+    assert "- [ ] Publish PR" in body
+    assert "- [ ] Wait for CI" in body
+    assert "- [x] Implement" not in body
+
+
+def test_an_answered_questions_result_does_not_ask_for_an_answer() -> None:
+    waiting = result_section(
+        "questions_asked", pr_url=None, question_round=1, waiting_on_answers=True
+    )
+    answered = result_section(
+        "questions_asked", pr_url=None, question_round=1, waiting_on_answers=False
+    )
+    assert waiting == (
+        "Questions asked (round 1 of 3). Answer in a plain comment on this ticket.\n"
+    )
+    assert answered == "Questions asked (round 1 of 3).\n"
+    assert "Answer in a plain comment" not in answered
+
+
+def test_github_issue_ask_line_says_comment_on_this_issue() -> None:
+    issue = github_ask_line("curie", "issue")
+    pull = github_ask_line("curie", "pull_request")
+    assert issue == "Ask the factory: comment on this issue and mention @curie."
+    assert "first 10 revisions" not in issue
+    assert pull == (
+        "Ask the factory: comment on this pull request. "
+        "The first 10 revisions need no mention; after that, mention @curie."
+    )
+    assert "pull request" not in issue
+
+
+def test_revision_result_names_the_short_commit_sha() -> None:
+    full = "c281fb1f" + "ab" * 16
+    feedback = "https://github.com/acme-corp/acme-bot/pull/77#issuecomment-88121"
+    body = result_section(
+        "completed",
+        pr_url="https://github.com/acme-corp/acme-bot/pull/77",
+        feedback_url=feedback,
+        commit_sha=full,
+    )
+    assert body.startswith(
+        f"The requested revision is pushed to this pull request as `c281fb1` ({full}).\n"
+    )
+    assert full in body
+    assert f"In response to {feedback}\n" in body
+
+
 def test_a_card_url_emits_no_checklist_while_running() -> None:
     body = status_body(
+        final=False, pr_url=None, awaiting_answer=False,
         request_id=REQUEST, card_url=CARD, pill_label="RUNNING", phase_view=_view(), result=None
     )
-    assert body == f"![Curie status]({CARD})\n\nStatus: RUNNING\n\n{marker_for(REQUEST)}\n"
+    assert body == (
+        "Curie · Plan (2 of 3)\n\n<details><summary>Details</summary>\n\n"
+        f"![Curie status]({CARD})\n\nStatus: RUNNING\n\n</details>\n\n{marker_for(REQUEST)}\n"
+    )
 
 
 def test_a_card_url_emits_no_waiting_placeholder() -> None:
     body = status_body(
+        final=False, pr_url=None, awaiting_answer=False,
         request_id=REQUEST, card_url=CARD, pill_label="QUEUED", phase_view=None, result=None
     )
     assert WAITING not in body
-    assert body == f"![Curie status]({CARD})\n\nStatus: QUEUED\n\n{marker_for(REQUEST)}\n"
+    assert body == (
+        "Curie · starting\n\n<details><summary>Details</summary>\n\n"
+        f"![Curie status]({CARD})\n\nStatus: QUEUED\n\n</details>\n\n{marker_for(REQUEST)}\n"
+    )
 
 
 def test_a_card_url_final_body_keeps_the_result_and_card_only() -> None:
     body = status_body(
+        final=True,
+        pr_url="https://github.com/acme/fixture/pull/7",
+        awaiting_answer=False,
         request_id=REQUEST,
         card_url=CARD,
         pill_label="PR OPEN",
@@ -109,24 +279,29 @@ def test_a_card_url_final_body_keeps_the_result_and_card_only() -> None:
         result="Opened https://github.com/acme/fixture/pull/7\n",
     )
     assert body == (
-        "Opened https://github.com/acme/fixture/pull/7\n\n"
-        f"![Curie status]({CARD})\n\nStatus: PR OPEN\n\n{FINAL_MARKER}\n\n{marker_for(REQUEST)}\n"
+        "Curie · ready for review: https://github.com/acme/fixture/pull/7\n\n"
+        "<details><summary>Details</summary>\n\nOpened https://github.com/acme/fixture/pull/7\n\n"
+        f"![Curie status]({CARD})\n\nStatus: PR OPEN\n\n</details>\n\n"
+        f"{FINAL_MARKER}\n\n{marker_for(REQUEST)}\n"
     )
 
 
 def test_without_a_card_url_the_checklist_is_the_fallback() -> None:
     body = status_body(
+        final=False, pr_url=None, awaiting_answer=False,
         request_id=REQUEST, card_url=None, pill_label="RUNNING", phase_view=_view(), result=None
     )
     assert body == (
+        "Curie · Plan (2 of 3)\n\n<details><summary>Details</summary>\n\n"
         "- [x] Read issue\n- [ ] **Plan** (in progress, round 1 of 3)\n- [ ] Wait for CI\n\n"
-        f"Status: RUNNING\n\n{marker_for(REQUEST)}\n"
+        f"Status: RUNNING\n\n</details>\n\n{marker_for(REQUEST)}\n"
     )
 
 
 @pytest.mark.parametrize("round_label", [None, "round 2 of 3"])
 def test_a_live_phase_keeps_its_progress_and_round_label(round_label: str | None) -> None:
     body = status_body(
+        final=False, pr_url=None, awaiting_answer=False,
         request_id=REQUEST,
         card_url=None,
         pill_label="RUNNING",
@@ -145,6 +320,7 @@ def test_a_live_phase_keeps_its_progress_and_round_label(round_label: str | None
 def test_a_final_phase_shows_where_the_run_stopped(cause: str, round_label: str | None) -> None:
     view = _view(round_label)
     body = status_body(
+        final=True, pr_url=None, awaiting_answer=False,
         request_id=REQUEST,
         card_url=None,
         pill_label="FAILED",
@@ -159,6 +335,7 @@ def test_a_final_phase_shows_where_the_run_stopped(cause: str, round_label: str 
     assert body.count(FINAL_MARKER) == 1
     assert body.count(marker_for(REQUEST)) == 1
     live = status_body(
+        final=False, pr_url=None, awaiting_answer=False,
         request_id=REQUEST,
         card_url=None,
         pill_label="RUNNING",
@@ -172,9 +349,11 @@ def test_a_final_phase_shows_where_the_run_stopped(cause: str, round_label: str 
 
 def test_without_a_card_url_the_waiting_placeholder_stays() -> None:
     body = status_body(
+        final=False, pr_url=None, awaiting_answer=False,
         request_id=REQUEST, card_url=None, pill_label="QUEUED", phase_view=None, result=None
     )
-    assert body == f"{WAITING}\n\nStatus: QUEUED\n\n{marker_for(REQUEST)}\n"
+    assert body == (f"Curie · starting\n\n<details><summary>Details</summary>\n\n"
+                    f"{WAITING}\n\nStatus: QUEUED\n\n</details>\n\n{marker_for(REQUEST)}\n")
 
 
 _WORKSPACE = "acme-provider-workspace"
@@ -209,6 +388,7 @@ def test_final_status_redacts_provider_metadata_in_quotes_and_cause_lines(cause:
     result = result_section(cause, pr_url=None, detail=_PROVIDER_DETAIL)
     result += f"Cause: key_id={_KEY_ID}; workspace: {_WORKSPACE}\n{_PR_URL}\n"
     body = status_body(
+        final=True, pr_url=None, awaiting_answer=False,
         request_id=REQUEST,
         card_url=CARD,
         pill_label="FAILED",
@@ -225,6 +405,7 @@ def test_final_status_redacts_provider_metadata_in_quotes_and_cause_lines(cause:
 
 def test_running_status_redacts_metadata_outside_the_terminal_result() -> None:
     body = status_body(
+        final=False, pr_url=None, awaiting_answer=False,
         request_id=REQUEST,
         card_url=None,
         pill_label="RUNNING",
@@ -257,6 +438,7 @@ def test_status_redacts_contextual_names_without_removing_workspace_failure_text
         detail=f"The repository workspace could not be prepared. {metadata}",
     )
     body = status_body(
+        final=True, pr_url=None, awaiting_answer=False,
         request_id=REQUEST,
         card_url=None,
         pill_label="FAILED",
@@ -281,6 +463,7 @@ def test_backtick_labels_and_escaped_json_values_are_redacted() -> None:
         ),
     )
     body = status_body(
+        final=True, pr_url=None, awaiting_answer=False,
         request_id=REQUEST,
         card_url=None,
         pill_label="FAILED",
@@ -296,6 +479,7 @@ def test_backtick_labels_and_escaped_json_values_are_redacted() -> None:
 def test_an_empty_key_label_does_not_consume_the_cause_line() -> None:
     result = result_section("model_error", pr_url=None, detail="Key ID:")
     body = status_body(
+        final=True, pr_url=None, awaiting_answer=False,
         request_id=REQUEST,
         card_url=None,
         pill_label="FAILED",
@@ -317,6 +501,7 @@ def test_bold_labels_and_capitalized_workspace_names_are_redacted() -> None:
         ),
     )
     body = status_body(
+        final=True, pr_url=None, awaiting_answer=False,
         request_id=REQUEST,
         card_url=None,
         pill_label="FAILED",
@@ -337,6 +522,7 @@ def test_underscore_emphasis_labels_are_redacted() -> None:
         detail=(f'_key_id_: "{_KEY_ID}"; _workspace_: "{team}"\n__key_id__: "{_KEY_ID}"'),
     )
     body = status_body(
+        final=True, pr_url=None, awaiting_answer=False,
         request_id=REQUEST,
         card_url=None,
         pill_label="FAILED",
@@ -357,6 +543,7 @@ def test_equals_assignment_redacts_a_lowercase_workspace_name() -> None:
         detail=f"workspace={name}; workspace_name={name}",
     )
     body = status_body(
+        final=True, pr_url=None, awaiting_answer=False,
         request_id=REQUEST,
         card_url=None,
         pill_label="FAILED",
@@ -375,6 +562,7 @@ def test_workspace_diagnostic_prose_stays_while_a_slug_is_redacted() -> None:
         detail=f"{prose}. workspace: {_WORKSPACE}",
     )
     body = status_body(
+        final=True, pr_url=None, awaiting_answer=False,
         request_id=REQUEST,
         card_url=None,
         pill_label="FAILED",
@@ -388,6 +576,7 @@ def test_workspace_diagnostic_prose_stays_while_a_slug_is_redacted() -> None:
 
 def test_provider_key_url_with_pull_request_path_is_still_redacted() -> None:
     body = status_body(
+        final=False, pr_url=None, awaiting_answer=False,
         request_id=REQUEST,
         card_url=None,
         pill_label="RUNNING",
@@ -403,6 +592,7 @@ def test_github_pull_request_in_a_keys_repository_stays_usable() -> None:
     pr_url = "https://github.com/acme-corp/keys/pull/7#issuecomment-3936"
     result = result_section("completed", pr_url=pr_url)
     body = status_body(
+        final=True, pr_url=None, awaiting_answer=False,
         request_id=REQUEST,
         card_url=None,
         pill_label="PR OPEN",
@@ -691,6 +881,84 @@ def _bundle_card(status: str, phases: tuple[str, ...]) -> tuple[PhaseView, str]:
     return view, svg
 
 
+def test_a_questions_only_card_says_waiting_on_answers() -> None:
+    declaration = json.loads(BUNDLE_PHASES.read_text())
+    reports = [
+        ExecutionRequestPhaseReport(
+            id=1, execution_request_id=REQUEST, phase="investigate", loop_round=None
+        )
+    ]
+    view = phase_view(declaration, reports, "completed", "questions_asked")
+    now = datetime(2026, 11, 16, 12, 30, 5, tzinfo=UTC)
+    svg = render_card(
+        CardInput(
+            repo="acme-corp/acme-bot",
+            issue_number=42,
+            title="Add Kelvin to the unit converter",
+            revision_pr=None,
+            status="completed",
+            publishing=False,
+            started_at=now - timedelta(minutes=12),
+            terminal_at=now,
+            now=now,
+            activity=None,
+            note=None,
+            phase_view=view,
+            cause_text=None,
+            waiting_on_answers=True,
+        )
+    )
+    assert "WAITING ON ANSWERS" in svg
+    assert "Waiting on answers" in svg
+    assert "SUCCEEDED" not in svg
+
+
+def test_a_questions_only_card_does_not_say_succeeded_once_the_round_ends() -> None:
+    declaration = json.loads(BUNDLE_PHASES.read_text())
+    reports = [
+        ExecutionRequestPhaseReport(
+            id=1, execution_request_id=REQUEST, phase="investigate", loop_round=None
+        )
+    ]
+    view = phase_view(declaration, reports, "completed", "questions_asked")
+    now = datetime(2026, 11, 16, 12, 30, 5, tzinfo=UTC)
+    svg = render_card(
+        CardInput(
+            repo="acme-corp/acme-bot",
+            issue_number=42,
+            title="Add Kelvin to the unit converter",
+            revision_pr=None,
+            status="completed",
+            publishing=False,
+            started_at=now - timedelta(minutes=12),
+            terminal_at=now,
+            now=now,
+            activity=None,
+            note=None,
+            phase_view=view,
+            cause_text=None,
+            questions_asked=True,
+        )
+    )
+    assert "QUESTIONS ASKED" in svg
+    assert "Questions asked" in svg
+    assert "WAITING ON ANSWERS" not in svg
+    assert "Waiting on answers" not in svg
+    assert "SUCCEEDED" not in svg
+    assert "Completed" not in svg
+    assert "#0969da" in svg
+    root = ET.fromstring(svg)
+    states = {
+        group.get("data-stage"): (group.get("class") or "").split()[-1]
+        for group in root.iter(f"{SVG_NS}g")
+        if group.get("data-stage")
+    }
+    assert states["investigate"] == "done"
+    assert states["implement"] == "pending"
+    assert states["publish"] == "pending"
+    assert states["wait_ci"] == "pending"
+
+
 @pytest.mark.parametrize(
     ("status", "phases", "pill", "states"),
     [
@@ -711,6 +979,7 @@ def test_status_body_embeds_the_card_of_the_eight_bundle_stages(
         None if status == "running" else "Opened https://github.com/acme-corp/acme-bot/pull/7\n"
     )
     body = status_body(
+        final=True, pr_url=None, awaiting_answer=False,
         request_id=REQUEST, card_url=CARD, pill_label=pill, phase_view=view, result=result
     )
     assert f"![Curie status]({CARD})" in body

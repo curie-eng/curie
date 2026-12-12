@@ -36,7 +36,7 @@ from dataclasses import dataclass, field
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
-from urllib.parse import parse_qs
+from urllib.parse import parse_qs, urlsplit
 
 REVISION_PLACEHOLDER = "{{observed_revision}}"
 IMPLEMENTATION = "implementation"
@@ -292,6 +292,8 @@ class SlackRecorder:
         self._lock = threading.Lock()
         self.calls: list[dict[str, Any]] = []
         self.unauthenticated = 0
+        self._voice_messages: dict[tuple[str, str, str], dict[str, Any]] = {}
+        self._voice_files: dict[str, dict[str, Any]] = {}
         recorder = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -319,6 +321,17 @@ class SlackRecorder:
     def start(self) -> None:
         self._thread.start()
 
+    def add_voice_message(self, event: dict[str, Any], *, accessible: bool) -> None:
+        """Slack owns the canonical message and file independently of Socket Mode delivery."""
+        with self._lock:
+            key = (event["channel"], event["thread_ts"], event["ts"])
+            self._voice_messages[key] = {**event, "type": "message"}
+            if accessible:
+                for upload in event.get("files", []):
+                    self._voice_files[upload["id"]] = {
+                        **upload, "url_private_download": "https://files.slack.com/" + upload["id"]
+                    }
+
     def close(self) -> None:
         if self._closed:
             return
@@ -339,6 +352,8 @@ class SlackRecorder:
             body = {key: values[0] for key, values in parse_qs(raw.decode()).items()}
         if not isinstance(body, dict):
             body = {}
+        query = parse_qs(urlsplit(handler.path).query)
+        body = {key: values[0] for key, values in query.items()} | body
         authorization = handler.headers.get("Authorization", "")
         with self._lock:
             if not authorization.startswith("Bearer "):
@@ -366,6 +381,47 @@ class SlackRecorder:
             payload |= {"channel": body.get("channel"), "ts": body.get("ts")}
         elif method == "auth.test":
             payload |= {"user_id": "U0EXAMPLE9", "team_id": "T0EXAMPLE1", "bot_id": "B0EXAMPLE1"}
+        elif method == "bots.info":
+            payload["bot"] = {"id": "B0EXAMPLE1", "app_id": "A0EXAMPLE1"}
+        elif method == "files.info":
+            with self._lock:
+                upload = self._voice_files.get(body.get("file", ""))
+            payload = (
+                {"ok": True, "file": upload} if upload else {"ok": False, "error": "file_not_found"}
+            )
+        elif method == "conversations.info":
+            from scripted_scenario import SLACK_CHANNEL
+
+            if body.get("channel") != SLACK_CHANNEL:
+                payload = {"ok": False, "error": "channel_not_found"}
+            else:
+                payload["channel"] = {
+                    "id": SLACK_CHANNEL,
+                    "context_team_id": "T0EXAMPLE1",
+                    "is_channel": True,
+                    "is_private": False,
+                    "is_group": False,
+                    "is_im": False,
+                    "is_mpim": False,
+                    "is_shared": False,
+                    "is_ext_shared": False,
+                    "is_org_shared": False,
+                    "is_pending_ext_shared": False,
+                    "is_archived": False,
+                }
+        elif method == "conversations.replies":
+            payload["messages"] = [
+                {"ts": post.ts, "text": post.text, "user": "U0EXAMPLE9", "bot_id": "B0EXAMPLE1"}
+                for post in self.posts()
+                if post.method == "chat.postMessage" and post.thread_ts is None
+                and post.channel == body.get("channel") and post.ts == body.get("ts")
+            ]
+            with self._lock:
+                message = self._voice_messages.get(
+                    (body.get("channel", ""), body.get("ts", ""), body.get("oldest", ""))
+                )
+            if message and body.get("latest") == message["ts"]:
+                payload["messages"].append(message)
         encoded = json.dumps(payload).encode()
         handler.send_response(200)
         handler.send_header("Content-Type", "application/json")

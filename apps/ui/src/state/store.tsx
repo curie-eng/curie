@@ -12,6 +12,26 @@ import {
 import type { Action, AppState, Nav } from "./types";
 import { pathForRoute, routeForPath } from "./route";
 
+// Views other than Settings share "/". Their history entry records which one,
+// because the path alone cannot. Settings is named by its path.
+const SHARED_NAV = new Set<string>([
+  "overview",
+  "agents",
+  "work-items",
+  "factory",
+  "memory",
+  "evals",
+  "observability",
+  "versions",
+  "connections",
+]);
+
+function restoredNav(value: unknown): Nav | null {
+  if (!value || typeof value !== "object" || !("nav" in value)) return null;
+  const nav = (value as { nav: unknown }).nav;
+  return typeof nav === "string" && SHARED_NAV.has(nav) ? (nav as Nav) : null;
+}
+
 // The first paint opens Settings for the two Settings paths; every other URL,
 // including /agents, stays on Overview.
 export function navForPath(pathname: string): Nav {
@@ -21,50 +41,54 @@ export function navForPath(pathname: string): Nav {
 export function initialState(): AppState {
   const pathname = typeof window === "undefined" ? "/" : window.location.pathname;
   const route = routeForPath(pathname);
+  // "/" does not name the view. A reload keeps the history entry, so the first
+  // paint shows the view that entry recorded. A fresh load has none and stays
+  // on Overview. A Settings path names its own view and ignores the entry.
+  const recorded = typeof window === "undefined" ? null : restoredNav(window.history.state);
+  const rawNav = pathname === "/" && recorded ? recorded : route.nav;
+  // Work items now lives on the Factory page; the id still opens it there.
+  const nav = rawNav === "work-items" ? "factory" : rawNav;
   return {
-    nav: route.nav,
+    nav,
     settingsSection: route.settingsSection,
     env: "prod",
-    obsTab: "traces",
+    obsTab: "approvals",
+    factoryTab: rawNav === "work-items" ? "work-items" : "overview",
     modal: null,
     toast: null,
     confetti: false,
     confettiDone: false,
     deploying: false,
     agentDetail: null,
-    traceOpen: null,
-    tracesAgentId: null,
-    logsPod: null,
     deployIssues: null,
     deployError: null,
-    promotedEvalCases: [],
   };
 }
 
 export function reducer(s: AppState, a: Action): AppState {
   switch (a.type) {
     case "go":
-      return { ...s, nav: a.nav, agentDetail: null, traceOpen: null, tracesAgentId: null, logsPod: null };
+      if (a.nav === "work-items") {
+        return { ...s, nav: "factory", factoryTab: "work-items", agentDetail: null };
+      }
+      return { ...s, nav: a.nav, agentDetail: null };
     case "settingsSection":
       return {
         ...s,
         nav: "settings",
         settingsSection: a.section,
         agentDetail: null,
-        traceOpen: null,
-        tracesAgentId: null,
-        logsPod: null,
       };
     case "locate": {
       const route = routeForPath(a.pathname);
+      const located = a.pathname === "/" && a.nav && SHARED_NAV.has(a.nav) ? a.nav : route.nav;
+      const nav = located === "work-items" ? "factory" : located;
       return {
         ...s,
-        nav: route.nav,
+        nav,
+        factoryTab: located === "work-items" ? "work-items" : s.factoryTab,
         settingsSection: route.settingsSection,
         agentDetail: null,
-        traceOpen: null,
-        tracesAgentId: null,
-        logsPod: null,
       };
     }
     case "openModal":
@@ -73,48 +97,12 @@ export function reducer(s: AppState, a: Action): AppState {
       return { ...s, modal: null, deployIssues: null, deployError: null };
     case "toast":
       return { ...s, toast: a.message };
-    case "addPromotedEvalCase":
-      // Newest first; dedupe by id so re-promoting the same trace replaces it.
-      return {
-        ...s,
-        promotedEvalCases: [
-          a.evalCase,
-          ...s.promotedEvalCases.filter((c) => c.id !== a.evalCase.id),
-        ],
-      };
     case "setEnv":
       return { ...s, env: a.env };
     case "setObsTab":
-      // A manual tab switch clears any sandbox-logs prefill (openLogs sets the
-      // tab directly, so its prefill survives; a subsequent user click drops it).
-      return { ...s, obsTab: a.tab, traceOpen: null, tracesAgentId: null, logsPod: null };
-    case "viewTraces":
-      // Jump to the Traces tab pre-filtered to one agent.
-      return {
-        ...s,
-        nav: "observability",
-        obsTab: "traces",
-        agentDetail: null,
-        traceOpen: null,
-        tracesAgentId: a.agentId,
-      };
-    case "openTrace":
-      return { ...s, traceOpen: a.id };
-    case "closeTrace":
-      return { ...s, traceOpen: null };
-    case "openLogs":
-      // Jump from a trace's detail into the Logs tab preselected to the serving
-      // sandbox. The sandbox id doubles as the pod-name prefill (RealLogs notes
-      // the sandbox_id<->pod-name assumption).
-      return {
-        ...s,
-        nav: "observability",
-        obsTab: "logs",
-        traceOpen: null,
-        agentDetail: null,
-        tracesAgentId: null,
-        logsPod: a.sandboxId,
-      };
+      return { ...s, obsTab: a.tab };
+    case "setFactoryTab":
+      return { ...s, factoryTab: a.tab };
     case "openAgentDetail":
       return { ...s, agentDetail: a.id };
     case "closeAgentDetail":
@@ -172,15 +160,12 @@ function hasCoreChanged(prev: AppState, next: AppState): boolean {
     next.settingsSection !== prev.settingsSection ||
     next.env !== prev.env ||
     next.obsTab !== prev.obsTab ||
+    next.factoryTab !== prev.factoryTab ||
     next.confettiDone !== prev.confettiDone ||
     next.deploying !== prev.deploying ||
     next.agentDetail !== prev.agentDetail ||
-    next.traceOpen !== prev.traceOpen ||
-    next.tracesAgentId !== prev.tracesAgentId ||
-    next.logsPod !== prev.logsPod ||
     next.deployIssues !== prev.deployIssues ||
-    next.deployError !== prev.deployError ||
-    next.promotedEvalCases !== prev.promotedEvalCases
+    next.deployError !== prev.deployError
   );
 }
 
@@ -347,19 +332,26 @@ export function StoreProvider({ children }: { children: ReactNode }) {
   // Keep the address bar on the section the console shows, and show the section
   // the bar names after Back or Forward. The first render adopts the URL it was
   // opened at, so an unknown path is left alone until the person navigates.
-  const synced = useRef(pathForRoute(coreState.nav, coreState.settingsSection));
+  // Entries for "/" carry the view, because Agents and Overview share that path.
+  const synced = useRef({ path: pathForRoute(coreState.nav, coreState.settingsSection), nav: coreState.nav });
   useEffect(() => {
-    const onPop = () => controller.dispatch({ type: "locate", pathname: window.location.pathname });
+    const onPop = (event: PopStateEvent) =>
+      controller.dispatch({ type: "locate", pathname: window.location.pathname, nav: restoredNav(event.state) });
     window.addEventListener("popstate", onPop);
     return () => window.removeEventListener("popstate", onPop);
   }, [controller]);
   useEffect(() => {
     const path = pathForRoute(coreState.nav, coreState.settingsSection);
-    if (path === synced.current) return;
-    synced.current = path;
+    if (path === synced.current.path && coreState.nav === synced.current.nav) return;
+    synced.current = { path, nav: coreState.nav };
     // Already showing what the address names (after Back or Forward): no new entry.
     const shown = routeForPath(window.location.pathname);
-    if (pathForRoute(shown.nav, shown.settingsSection) !== path) window.history.pushState({}, "", path);
+    const shownPath = pathForRoute(shown.nav, shown.settingsSection);
+    const recorded = restoredNav(window.history.state);
+    const already =
+      shownPath === path &&
+      (path !== "/" || recorded === coreState.nav || (recorded === null && shown.nav === coreState.nav));
+    if (!already) window.history.pushState({ nav: coreState.nav }, "", path);
   }, [coreState.nav, coreState.settingsSection]);
 
   const coreValue = useMemo<CoreStore>(

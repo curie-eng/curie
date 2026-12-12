@@ -6,6 +6,7 @@ import asyncio
 import uuid
 from dataclasses import dataclass
 from datetime import timedelta
+from typing import Literal
 
 import httpx
 import redis.asyncio as redis
@@ -16,7 +17,8 @@ from sqlalchemy.orm import aliased
 
 from . import factory_ci, factory_notices
 from .config import Settings
-from .forges.errors import ForgeError
+from .factory_scheduled_intake import scheduled_work_items
+from .forges.errors import ForgeError, NotFound
 from .forges.registry import forges_registry
 from .forges.trackers import (
     code_host_for_repository,
@@ -28,6 +30,7 @@ from .models import (
     ExecutionRequest,
     FactoryBaseTransition,
     FactoryCiObservation,
+    FactoryScheduledItem,
     Publication,
     ThreadPublicationLineage,
     WorkItem,
@@ -38,11 +41,13 @@ WINDOW_SECONDS = 86400
 RECOVERABLE = ("ci_timeout", "ci_unverified")
 
 
-async def _facts(
+async def settled_ci_facts(
     session: AsyncSession,
     item: WorkItem,
     request: ExecutionRequest,
     lineage: ThreadPublicationLineage,
+    *,
+    request_status: Literal["failed", "completed"] = "failed",
 ) -> factory_ci.CiFacts | None:
     if not lineage.head_sha:
         return None
@@ -84,7 +89,7 @@ async def _facts(
             request.terminal_cause or "",
             subject,
         ),
-        recovery=True,
+        request_status=request_status,
     )
 
 
@@ -120,6 +125,7 @@ async def _seed(session: AsyncSession, limit: int) -> None:
                     newer.work_item_id == WorkItem.id, newer.sequence > ExecutionRequest.sequence
                 ),
                 ~exists().where(FactoryCiObservation.request_id == ExecutionRequest.id),
+                ~exists().where(FactoryScheduledItem.work_item_id == WorkItem.id),
             )
             .order_by(ExecutionRequest.terminal_at)
             .limit(limit)
@@ -127,7 +133,7 @@ async def _seed(session: AsyncSession, limit: int) -> None:
         )
     ).all()
     for item, request, lineage in items:
-        if await _facts(session, item, request, lineage) is None:
+        if await settled_ci_facts(session, item, request, lineage) is None:
             continue
         now = await lifecycle.database_now(session)
         inserted = await session.scalar(
@@ -203,7 +209,7 @@ async def _claim(session: AsyncSession) -> _Claim | None:
         await session.commit()
         return None
     assert item is not None and request is not None and lineage is not None
-    facts = await _facts(session, item, request, lineage)
+    facts = await settled_ci_facts(session, item, request, lineage)
     if facts is None:
         row.reason = "publication_evidence_unavailable"
         row.next_due_at = now + timedelta(seconds=factory_ci.CI_POLL_SECONDS)
@@ -261,17 +267,31 @@ async def _read(
             item.code_host_installation_id,
             label=item.trigger_label,
         )
-        cancellation = MarkedNotice(
-            item.tracker_issue,
-            item.trigger_label or "",
-            Actor("observation", "observation"),
-            "ci-observation",
-            Disposition.CANCEL,
-            "",
-            None,
-        )
-        if await tracker.verify_current(cancellation):
-            return "invalidated", "tracker_cancelled"
+        async with sessionmaker() as session:
+            scheduled = item.id in await scheduled_work_items(session, [item.id])
+        if scheduled and item.trigger_label is None:
+            # No label started a scheduled repair (#6065): its issue's state
+            # alone decides. A closed or deleted issue cancels it.
+            try:
+                ticket = await tracker.ticket_labels(item.tracker_issue)
+            except NotFound:
+                return "invalidated", "tracker_cancelled"
+            if ticket.verified_open_issue is None:
+                return "observing", "issue_state_unavailable"
+            if not ticket.verified_open_issue:
+                return "invalidated", "tracker_cancelled"
+        else:
+            cancellation = MarkedNotice(
+                item.tracker_issue,
+                item.trigger_label or "",
+                Actor("observation", "observation"),
+                "ci-observation",
+                Disposition.CANCEL,
+                "",
+                None,
+            )
+            if await tracker.verify_current(cancellation):
+                return "invalidated", "tracker_cancelled"
         code_host = code_host_for_repository(
             registry,
             client,
@@ -304,6 +324,8 @@ async def _read(
             and view.merged is False
             and verdict.kind == "green"
         ):
+            if scheduled:
+                return "invalidated", "scheduled_repair_requires_original_assertion"
             return "completed", None
         return "observing", verdict.reason or verdict.kind
     except ForgeError as exc:

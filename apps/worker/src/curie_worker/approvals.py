@@ -30,6 +30,7 @@ import httpx
 from aci_protocol import READER_CONTEXT, ApprovalRequest, PublicationContext, QueuedTurn
 from channel_protocol import MessageField, OutboundMessage
 from curie_channel_gateway.slack.approval_actions import parse_decision_time
+from curie_internal.factory_scope import ChangedPath
 from curie_internal.identity_approval import (
     ApprovalCardRegistrationRequestV1,
     ApprovalCardRegistrationResponseV1,
@@ -240,6 +241,7 @@ class PublicationCreateRequest:
     observed_body_sha256: str | None = None
     observed_lineage_id: uuid.UUID | None = None
     observed_lineage_version: int | None = None
+    validated_changes: tuple[ChangedPath, ...] | None = None
 
     def to_json(self) -> dict[str, Any]:
         if len(self.patch) > self.max_patch_bytes:
@@ -287,6 +289,11 @@ class PublicationCreateRequest:
             payload["observed_lineage_id"] = str(self.observed_lineage_id)
         if self.observed_lineage_version is not None:
             payload["observed_lineage_version"] = self.observed_lineage_version
+        if self.validated_changes is not None:
+            payload["validated_changes"] = [
+                {"path": change.path, "status": change.status}
+                for change in self.validated_changes
+            ]
         return payload
 
 
@@ -397,6 +404,11 @@ class SettledApproval:
     # When the decision was recorded, aware UTC; None when the record omits it.
     resolved_at: datetime | None = None
     expires_at: datetime | None = None
+    id: str | None = None
+    dedupe_key: str | None = None
+    agent_id: str | None = None
+    conversation_id: str | None = None
+    reply_channel: str | None = None
 
 
 class ApprovalMissing(Exception):
@@ -951,6 +963,11 @@ class ApprovalClient:
                 resolution_note=body.get("resolution_note"),
                 resolved_at=parse_decision_time(body.get("resolved_at")),
                 expires_at=parse_decision_time(body.get("expires_at")),
+                id=body.get("id"),
+                dedupe_key=body.get("dedupe_key"),
+                agent_id=body.get("agent_id"),
+                conversation_id=body.get("conversation_id"),
+                reply_channel=body.get("reply_channel"),
             )
         except (ValueError, KeyError) as exc:
             logger.warning("approval read returned an unusable body for %s: %s", approval_id, exc)

@@ -402,10 +402,11 @@ pub struct Agent {
     pub publication_draft: bool,
     #[serde(default)]
     pub publication_branch_prefix: Option<String>,
-    /// The Slack channel a factory run's progress posts to. `None` means no
-    /// Slack progress. Set through `<tier> factory-progress`.
+    /// The original factory Slack progress destination.
     #[serde(default)]
     pub factory_slack_channel: Option<String>,
+    #[serde(default)]
+    pub factory_public_slack_channel: Option<String>,
     /// Whether this agent's connector calls carry the verified requester (ADR
     /// 0270 decision 1). `None` means a platform older than the flag, which
     /// `approvals --requester-identity` reports instead of reading it as off.
@@ -1244,6 +1245,9 @@ pub struct MemoryRuleScope {
     pub scope_key: String,
     pub scope_label: String,
     pub in_force_count: i64,
+    /// Whether the requesting person could decide a rule of this scope now:
+    /// `None` when the API could not tell.
+    pub can_decide: Option<bool>,
 }
 
 /// `GET /agents/{id}/memory/rules` (`MemoryRulesOut`).
@@ -1846,6 +1850,8 @@ pub struct RemediationPolicyGeneration {
 pub struct WorkItemOutcome {
     pub id: String,
     pub agent_id: String,
+    pub origin: Option<String>,
+    pub origin_workflow_id: Option<i64>,
     #[serde(default)]
     pub tenant_id: Option<String>,
     #[serde(default)]
@@ -1869,7 +1875,23 @@ pub struct WorkItemOutcome {
     pub correctness: WorkItemCorrectness,
     pub ci: Option<WorkItemCi>,
     pub ci_observation: Option<WorkItemCiObservation>,
+    #[serde(default)]
+    pub maintenance_history: Vec<WorkItemMaintenanceEvent>,
     pub requests: Vec<WorkItemRequest>,
+    pub memory_rules: WorkItemMemoryRules,
+}
+
+/// `MemoryRulesMetadata`: the learned rules pinned at the work item's
+/// admission (#5798). Numbers and digest only; the API never sends the text.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WorkItemMemoryRules {
+    pub state: String,
+    #[serde(default)]
+    pub count: u64,
+    #[serde(default)]
+    pub rule_numbers: Vec<u64>,
+    pub sha256: Option<String>,
+    pub format_version: Option<u64>,
 }
 
 /// `WorkItemRetryOut`: the answer to `POST /work-items/{id}/retry` (#5431),
@@ -1967,6 +1989,20 @@ pub struct WorkItemCiObservation {
     pub created_at: String,
     pub expires_at: String,
     pub observed_at: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WorkItemMaintenanceEvent {
+    pub id: u64,
+    pub recorded_at: String,
+    pub lineage_id: String,
+    pub source_request_id: String,
+    pub repair_request_id: Option<String>,
+    pub reason: String,
+    pub outcome: String,
+    pub head_sha: String,
+    pub base_ref: Option<String>,
+    pub base_sha: Option<String>,
 }
 
 /// `WorkItemRequestOut`: one execution request of a work item.
@@ -2309,7 +2345,7 @@ pub fn resolve_local_api_key(base_url: &str, api_key: &str) -> String {
 /// second, equal bound would only be a second number to keep in step.
 ///
 /// Returns reqwest's own error so each caller keeps its own `.context`.
-fn http_client(
+pub(crate) fn http_client(
     base_url: &str,
     connect_timeout: Option<std::time::Duration>,
 ) -> std::result::Result<reqwest::Client, reqwest::Error> {
@@ -3830,32 +3866,24 @@ impl ApiClient {
             .context("decoding updated agent")
     }
 
-    /// `PATCH /agents/{id}` carrying only `factory_slack_channel`: a channel
-    /// sets it, `None` sends an explicit `null` and clears it.
-    ///
-    /// A 409 whose body is `{"detail": {"code": "factory_slack_channel_unbound"}}`
-    /// becomes a failure that names the exact `surfaces` command for `tier`
-    /// that fits how many Slack bindings the agent holds for the channel. The command is only named, never run: a surface binding also
-    /// makes the agent answer in that channel and picks its Slack identity,
-    /// which is a separate decision from where factory progress posts. A 422
-    /// is a usage error carrying the API's message. Everything else falls
-    /// through to [`Self::expect_ok`].
+    /// Update the selected factory progress destination and explain binding refusals.
     pub async fn update_agent_factory_slack_channel(
         &self,
         agent: &Agent,
-        channel: Option<&str>,
+        body: &AgentUpdate,
         tier: &str,
     ) -> Result<Agent> {
-        let body = AgentUpdate {
-            factory_slack_channel: Some(channel.map(str::to_string)),
-            ..AgentUpdate::default()
-        };
+        let channel = body
+            .factory_public_slack_channel
+            .as_ref()
+            .or(body.factory_slack_channel.as_ref())
+            .and_then(Option::as_deref);
         let resp = self
             .send_request(
                 self.http
                     .patch(format!("{}/agents/{}", self.base_url, agent.id))
                     .header("X-API-Key", &self.api_key)
-                    .json::<AgentUpdate>(&body),
+                    .json::<AgentUpdate>(body),
                 "PATCH /agents/{id}",
             )
             .await?;

@@ -48,17 +48,8 @@ export interface BundleIssue {
   location: string;
 }
 
-export type ObservationNode = Schemas["ObservationNode"];
-
-export type TraceTree = Schemas["TraceTree"];
-
 // A raw Langfuse trace row (opaque; we read a few well-known fields defensively).
 export type RawTrace = Record<string, unknown>;
-
-// An eval case in the frozen eval-case format (#8/#259): an input prompt plus a
-// deterministic grader. Returned by promoteTraceToEvalCase.
-export type GraderOut = Schemas["GraderOut"];
-export type EvalCaseOut = Schemas["EvalCaseOut"];
 
 /** Thrown when the bundle validator rejects the archive (HTTP 422). */
 export class BundleValidationError extends Error {
@@ -263,20 +254,6 @@ export async function listTraces(limit = 20, agentId?: string): Promise<RawTrace
   return jsonOrThrow<RawTrace[]>(resp);
 }
 
-export async function getTrace(traceId: string): Promise<TraceTree> {
-  const resp = await request(`/langfuse/traces/${encodeURIComponent(traceId)}`);
-  return jsonOrThrow<TraceTree>(resp);
-}
-
-// Promote a trace into an anonymized, runnable eval case (#259). The API reads
-// the trace, scrubs PII, and returns a case in the frozen eval-case format.
-export async function promoteTraceToEvalCase(traceId: string): Promise<EvalCaseOut> {
-  const resp = await request(`/langfuse/traces/${encodeURIComponent(traceId)}/eval-case`, {
-    method: "POST",
-  });
-  return jsonOrThrow<EvalCaseOut>(resp);
-}
-
 // ---- K1: the eval matrix — cases × versions grid + per-model rollup ----
 
 // One cell of the eval matrix: a case's outcome on a version column.
@@ -303,27 +280,9 @@ export async function getEvalMatrix(suite: string, versions = 5): Promise<EvalMa
   return jsonOrThrow<EvalMatrix>(resp);
 }
 
-// ---- observability (OB1): Langfuse-backed metrics + runner-pod log proxy ----
-
-export type MetricKey = "runs" | "latency_p95_ms" | "tokens" | "cost_usd" | "error_rate";
-export type Granularity = "hour" | "day" | "week";
+// ---- Langfuse-backed metrics summary ----
 
 export type MetricsSummary = Schemas["MetricsSummary"];
-
-export type MetricPoint = Schemas["MetricPoint"];
-
-export type MetricSeries = Schemas["MetricSeries"];
-
-export type PodLogs = Schemas["PodLogs"];
-
-export type RunnerPods = Schemas["RunnerPods"];
-
-// List the runner sandbox pods in a namespace (populates the Logs dropdown).
-// Non-2xx throws ApiError carrying the status: 503 (no cluster), 502 (other).
-export async function listRunnerPods(namespace?: string): Promise<RunnerPods> {
-  const resp = await request(`/observability/runners${query({ namespace })}`);
-  return jsonOrThrow<RunnerPods>(resp);
-}
 
 // The per-agent filter is a trace-name substring server-side, so it is passed as
 // a plain `agent` query param, not a promise of exact matching.
@@ -344,36 +303,6 @@ function query(params: Record<string, string | number | boolean | undefined>): s
 export async function getMetricsSummary(filter: MetricFilter = {}): Promise<MetricsSummary> {
   const resp = await request(`/observability/metrics/summary${query({ ...filter })}`);
   return jsonOrThrow<MetricsSummary>(resp);
-}
-
-export async function getMetricSeries(
-  metric: MetricKey,
-  granularity: Granularity,
-  filter: MetricFilter = {},
-): Promise<MetricSeries> {
-  const resp = await request(
-    `/observability/metrics/series${query({ metric, granularity, ...filter })}`,
-  );
-  return jsonOrThrow<MetricSeries>(resp);
-}
-
-export interface RunnerLogsQuery {
-  container?: string;
-  tail_lines?: number;
-  previous?: boolean;
-}
-
-// Fetch runner-pod logs. Non-2xx throws ApiError carrying the status so the view
-// can render distinct states: 503 (no cluster), 404 (missing pod), 502 (other).
-export async function getRunnerLogs(
-  namespace: string,
-  pod: string,
-  opts: RunnerLogsQuery = {},
-): Promise<PodLogs> {
-  const resp = await request(
-    `/observability/runners/${encodeURIComponent(namespace)}/${encodeURIComponent(pod)}/logs${query({ ...opts })}`,
-  );
-  return jsonOrThrow<PodLogs>(resp);
 }
 
 // ---- L1: per-agent cost, budget, and the kill switch ----
@@ -417,7 +346,11 @@ export type WorkItemCi = Schemas["WorkItemCiOut"];
 
 export type WorkItemRequest = Schemas["WorkItemRequestOut"];
 
-export type WorkItemOutcome = Schemas["WorkItemOutcomeOut"];
+// The detail read carries the factory decision the work item waits on, else its
+// latest resolved one (ADR 0299); null on the list read.
+export type WorkItemOutcome = Omit<Schemas["WorkItemOutcomeOut"], "decision"> & {
+  decision?: WorkItemDecision | null;
+};
 
 export type WorkItemsList = Schemas["WorkItemOutcomeList"];
 
@@ -443,6 +376,120 @@ export async function getWorkItem(id: string): Promise<WorkItemOutcome> {
 export async function getWorkItemUsage(id: string): Promise<WorkItemUsage> {
   const resp = await request(`/work-items/${encodeURIComponent(id)}/usage`);
   return jsonOrThrow<WorkItemUsage>(resp);
+}
+
+// ---- Scheduled routines (hooks) of one agent ----
+
+export type AgentSchedules = Schemas["AgentSchedulesOut"];
+export type ScheduleHook = Schemas["ScheduleHookOut"];
+export type HookRunReason = NonNullable<ScheduleHook["last_reason"]>;
+
+export async function listSchedules(agent: string): Promise<AgentSchedules[]> {
+  const resp = await request(`/schedules${query({ agent })}`);
+  return (await jsonOrThrow<Schemas["ScheduleListOut"]>(resp)).schedules;
+}
+
+// Pause or resume one hook. A refusal (409) throws an ApiError with its detail.
+export async function setSchedulePaused(agent: string, name: string, paused: boolean): Promise<void> {
+  const resp = await request(
+    `/schedules/${encodeURIComponent(agent)}/${encodeURIComponent(name)}/${paused ? "pause" : "resume"}`,
+    { method: "POST" },
+  );
+  await jsonOrThrow<Schemas["ScheduleControlOut"]>(resp);
+}
+
+// ---- Factory work-item decisions (ADR 0299) ----
+//
+// A governed factory repair above its workflow's autonomy level stops and asks.
+// "once" allows this work item's proposed repair only; "always" sets the
+// workflow's own level to the level the repair needs, offered only when that
+// level is known. The answer names the decision, the version and the level the
+// person saw, so an offer refreshed in the meantime is answered `stale` with the
+// current one. `request_key` names one submission: resending it returns the
+// recorded result. The evidence a decision records never reaches the console.
+
+export type WorkItemDecisionChoice = "once" | "always";
+
+export interface WorkItemDecisionLevel {
+  level: number;
+  name: string;
+  permits: string;
+}
+
+export interface WorkItemDecision {
+  id: string;
+  url: string | null;
+  reference: string;
+  question_version: number;
+  state: "outstanding" | "allowed_once" | "always_allowed" | "binding_removed";
+  category: string;
+  required_level: number | "unknown";
+  offered: WorkItemDecisionChoice[];
+  effective: { level: number; name: string; source: "default" | "override"; policy_version: number };
+  proposed: WorkItemDecisionLevel | null;
+  workflow: {
+    repository: { kind: string; host: string; project_id: string; path: string };
+    workflow_id: number;
+  };
+  outcome: {
+    choice: WorkItemDecisionChoice;
+    actor: { id: string; login: string };
+    surface: "github" | "slack" | "console";
+    resolved_at: string;
+    policy_version: number | null;
+  } | null;
+}
+
+export interface WorkItemDecisionAnswer {
+  decision_id: string;
+  question_version: number;
+  choice: WorkItemDecisionChoice;
+  displayed_level: number | "unknown";
+  request_key: string;
+}
+
+export interface WorkItemDecisionApplied {
+  result: "allowed_once" | "always_allowed";
+  decision: WorkItemDecision;
+}
+
+/**
+ * A coded refusal of the decision route: `link_required`, `link_ambiguous`,
+ * `not_eligible`, `authority_unavailable`, `already_decided` and `stale` (both
+ * with the decision as it now stands), `closed`, `choice_not_offered`, ...
+ */
+export class WorkItemDecisionRefusal extends ApiError {
+  code: string;
+  decision: WorkItemDecision | null;
+  constructor(status: number, code: string, message: string, decision: WorkItemDecision | null) {
+    super(status, message);
+    this.name = "WorkItemDecisionRefusal";
+    this.code = code;
+    this.decision = decision;
+  }
+}
+
+export async function decideWorkItem(
+  agentId: string,
+  workItemId: string,
+  answer: WorkItemDecisionAnswer,
+): Promise<WorkItemDecisionApplied> {
+  const resp = await request(
+    `/agents/${encodeURIComponent(agentId)}/work-items/${encodeURIComponent(workItemId)}/decision`,
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(answer),
+    },
+  );
+  if (resp.ok) return (await resp.json()) as WorkItemDecisionApplied;
+  const body = await resp.json().catch(() => null);
+  const detail = detailOf(body);
+  if (detail && typeof detail.code === "string" && typeof detail.message === "string") {
+    const decision = detail.decision && typeof detail.decision === "object" ? (detail.decision as WorkItemDecision) : null;
+    throw new WorkItemDecisionRefusal(resp.status, detail.code, detail.message, decision);
+  }
+  throw new ApiError(resp.status, describeError(body) || resp.statusText || `HTTP ${resp.status}`);
 }
 
 // The open /config endpoint (no credential required) carries the configurable
@@ -1191,4 +1238,113 @@ export async function putBehaviorPacks(
     body: JSON.stringify(config),
   });
   return jsonOrThrow<BehaviorPacksConfig>(resp);
+}
+
+// ---- Factory autonomy: which engineering decisions a factory may make (ADR 0299) ----
+//
+// The readback is the factory's whole policy: the default level, each enrolled CI
+// workflow with its override and effective level, who changed each and when, and
+// the level names and descriptions (the one copy lives in the API). Every write is
+// a compare-and-set: it sends the readback's `version` as `expected_version`, and a
+// stale version is refused with 409 carrying the current readback, so the console
+// can show what is there now instead of silently overwriting it.
+
+export type FactoryAutonomy = Schemas["FactoryAutonomyOut"];
+export type FactoryAutonomyLevel = Schemas["FactoryAutonomyLevelOut"];
+export type FactoryAutonomyWorkflow = Schemas["FactoryAutonomyWorkflowOut"];
+export type FactoryAutonomyDefaultIn = Schemas["FactoryAutonomyDefaultIn"];
+export type FactoryAutonomyWorkflowIn = Schemas["FactoryAutonomyWorkflowIn"];
+export type FactoryAutonomyConflict = Schemas["FactoryAutonomyConflict"];
+export type FactoryAutonomyRefusal = Schemas["FactoryAutonomyRefusal"];
+export type FactoryAutonomyRefusalCode = FactoryAutonomyRefusal["detail"]["code"];
+
+/** A write refused because the policy moved since it was read (409). */
+export class FactoryAutonomyConflictError extends ApiError {
+  currentVersion: number;
+  current: FactoryAutonomy;
+  constructor(conflict: FactoryAutonomyConflict) {
+    super(409, `The policy is now at version ${conflict.detail.current_version}.`);
+    this.name = "FactoryAutonomyConflictError";
+    this.currentVersion = conflict.detail.current_version;
+    this.current = conflict.detail.current;
+  }
+}
+
+/** A coded refusal from the factory autonomy routes (unknown factory, workflow not enrolled, ...). */
+export class FactoryAutonomyRefusalError extends ApiError {
+  code: FactoryAutonomyRefusalCode;
+  constructor(status: number, refusal: FactoryAutonomyRefusal) {
+    super(status, refusal.detail.message);
+    this.name = "FactoryAutonomyRefusalError";
+    this.code = refusal.detail.code;
+  }
+}
+
+function detailOf(body: unknown): Record<string, unknown> | null {
+  if (!body || typeof body !== "object" || !("detail" in body)) return null;
+  const detail = (body as { detail: unknown }).detail;
+  return detail && typeof detail === "object" && !Array.isArray(detail)
+    ? (detail as Record<string, unknown>)
+    : null;
+}
+
+function isConflictBody(body: unknown): body is FactoryAutonomyConflict {
+  const detail = detailOf(body);
+  return (
+    !!detail &&
+    detail.code === "policy_version_conflict" &&
+    typeof detail.current_version === "number" &&
+    !!detail.current &&
+    typeof detail.current === "object" &&
+    typeof (detail.current as { version?: unknown }).version === "number"
+  );
+}
+
+function isRefusalBody(body: unknown): body is FactoryAutonomyRefusal {
+  const detail = detailOf(body);
+  return !!detail && typeof detail.code === "string" && typeof detail.message === "string";
+}
+
+async function factoryAutonomyOrThrow(resp: Response): Promise<FactoryAutonomy> {
+  if (resp.ok) return (await resp.json()) as FactoryAutonomy;
+  const body = await resp.json().catch(() => null);
+  if (resp.status === 409 && isConflictBody(body)) throw new FactoryAutonomyConflictError(body);
+  if (isRefusalBody(body)) throw new FactoryAutonomyRefusalError(resp.status, body);
+  throw new ApiError(resp.status, describeError(body) || resp.statusText || `HTTP ${resp.status}`);
+}
+
+function factoryAutonomyPath(agentId: string, suffix = ""): string {
+  return `/agents/${encodeURIComponent(agentId)}/factory-autonomy${suffix}`;
+}
+
+export async function getFactoryAutonomy(agentId: string): Promise<FactoryAutonomy> {
+  return factoryAutonomyOrThrow(await request(factoryAutonomyPath(agentId)));
+}
+
+// Set the factory default level (0 to 4). Returns the new readback; a stale
+// `expected_version` throws FactoryAutonomyConflictError carrying the current one.
+export async function setFactoryAutonomyDefault(
+  agentId: string,
+  input: FactoryAutonomyDefaultIn,
+): Promise<FactoryAutonomy> {
+  const resp = await request(factoryAutonomyPath(agentId, "/default"), {
+    method: "PUT",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(input),
+  });
+  return factoryAutonomyOrThrow(resp);
+}
+
+// Set one enrolled workflow's override, or "inherit" to follow the factory default.
+// The repository is named by its immutable identity; the display path is not sent.
+export async function setFactoryAutonomyWorkflow(
+  agentId: string,
+  input: FactoryAutonomyWorkflowIn,
+): Promise<FactoryAutonomy> {
+  const resp = await request(factoryAutonomyPath(agentId, "/workflow"), {
+    method: "PUT",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(input),
+  });
+  return factoryAutonomyOrThrow(resp);
 }

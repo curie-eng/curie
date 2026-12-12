@@ -16,6 +16,7 @@ STATE_READ_TOOL_NAMES: Final[frozenset[str]] = frozenset(
     f"mcp__{STATE_SERVER_NAME}__{name}" for name in ("get", "list")
 )
 PROGRESS_TOOL: Final = "report_progress"
+RUN_HANDOFF_TOOL: Final = "report_run_handoff"
 TURN_PROGRESS_TOOL: Final = "progress"
 # The platform channel read tools (ADR 0100, #2877), mounted on the reserved
 # ``curie-slack`` server only for a ``channelRead``-granted, real-model boot. They are governed
@@ -76,3 +77,8 @@ QUESTION_TOOL: Final = "ask_questions"
 # revision run proposes one standing rule for its repository from the reviewer
 # feedback it is revising. Mounted only when the completion contract offers it.
 PROPOSE_RULE_TOOL: Final = "propose_rule"
+
+# The factory policy stop on the ``curie`` server (ADR 0299): a run whose work
+# item an autonomy policy governs proposes its repair scope before publishing.
+# Mounted only when the completion contract answers ``scope_check`` true.
+SCOPE_TOOL: Final = "propose_repair_scope"

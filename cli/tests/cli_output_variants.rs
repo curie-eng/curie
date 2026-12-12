@@ -43,11 +43,11 @@ use curie::api::{
 use curie::channel_token::ChannelTokenOutput;
 use curie::commands::{
     AccessPolicyOutput, ActionsOutput, ApprovalsOutput, BudgetOutput, CallersOutput,
-    ChannelsOutput, CodingInstructionsOutput, DeleteOutput, DirectoryOutput, FactoryProgressOutput,
-    HookFireOutput, HookOutput, KillOutput, MemoryChannel, MemoryOutput, MemoryRulesOutput,
-    OverridesOutput, PublicationPolicyOutput, ResetThreadOutput, ResumeOutput, SchedulesOutput,
-    SkillApprovalsOutput, SubscriptionOutput, SubscriptionVerb, VersionsOutput, WakeKeyOutput,
-    WorkItemsOutput,
+    ChannelsOutput, CodingInstructionsOutput, DeleteOutput, DirectoryOutput, FactoryAutonomyOutput,
+    FactoryProgressOutput, HookFireOutput, HookOutput, KillOutput, MemoryChannel, MemoryOutput,
+    MemoryRulesOutput, OverridesOutput, PublicationPolicyOutput, ResetThreadOutput, ResumeOutput,
+    SchedulesOutput, SkillApprovalsOutput, SubscriptionOutput, SubscriptionVerb, VersionsOutput,
+    WakeKeyOutput, WorkItemsOutput,
 };
 use curie::comms::CommsOutput;
 use curie::factory_intake::FactoryIntakeOutput;
@@ -189,6 +189,46 @@ macro_rules! samples {
     };
 }
 
+fn autonomy_context() -> curie::commands::AutonomyContext {
+    curie::commands::AutonomyContext {
+        tier: "cluster",
+        agent_id: "agent-1".to_string(),
+        connection: Vec::new(),
+        policy: curie::commands::AutonomyPolicy::from_value(&serde_json::json!({
+            "version": 2,
+            "default": {
+                "level": 2,
+                "updated_by": {"id": "platform-key", "login": "platform key"},
+                "updated_at": "2026-12-01T00:00:00Z",
+            },
+            "workflows": [{
+                "repository": {"kind": "github", "host": "github.com", "project_id": "1", "path": "acme/app"},
+                "workflow_id": 7,
+                "override": "inherit",
+                "effective": {"level": 2, "source": "default"},
+                "enrolled_at": "2026-12-01T00:00:00Z",
+                "updated_by": {"id": "platform-key", "login": "platform key"},
+                "updated_at": "2026-12-01T00:00:00Z",
+            }],
+            "levels": [{"level": 2, "name": "Guided", "description": "Decide details."}],
+            "always_ask": "Architectural and unknown scope always ask.",
+        }))
+        .expect("a valid readback"),
+    }
+}
+
+fn autonomy_override() -> curie::commands::FactoryAutonomyChange {
+    curie::commands::FactoryAutonomyChange::Override {
+        repository: curie::commands::AutonomyRepositoryIdentity {
+            kind: "github".to_string(),
+            host: "github.com".to_string(),
+            project_id: "1".to_string(),
+        },
+        workflow_id: 7,
+        value: curie::commands::AutonomyOverride::Level(4),
+    }
+}
+
 fn plan() -> DryRunPlan {
     DryRunPlan {
         lines: vec!["a planned step".to_string()],
@@ -242,6 +282,8 @@ fn work_item_outcome() -> Box<curie::api::WorkItemOutcome> {
         serde_json::from_value(serde_json::json!({
             "id": "33333333-3333-4333-8333-333333333333",
             "agent_id": "44444444-4444-4444-8444-444444444444",
+            "origin": "ci_signal",
+            "origin_workflow_id": 7,
             "tenant_id": "55555555-5555-4555-8555-555555555555",
             "model_auth_mode": "personal",
             "owner_principal_id": "66666666-6666-4666-8666-666666666666",
@@ -298,7 +340,14 @@ fn work_item_outcome() -> Box<curie::api::WorkItemOutcome> {
                     "capacity_deferrals": 0,
                     "last_deferral_reason": null
                 }
-            ]
+            ],
+            "memory_rules": {
+                "state": "absent",
+                "count": 0,
+                "rule_numbers": [],
+                "sha256": null,
+                "format_version": null
+            }
         }))
         .expect("WorkItemOutcome mirror deserializes from its own wire shape"),
     )
@@ -473,12 +522,41 @@ fn registry() -> BTreeMap<&'static str, Vec<VariantJson>> {
         ],
     );
     m.insert(
+        "FactoryAutonomyOutput",
+        samples![
+            "Read" => FactoryAutonomyOutput::Read(autonomy_context()),
+            "DryRun" => FactoryAutonomyOutput::DryRun {
+                context: autonomy_context(),
+                change: curie::commands::FactoryAutonomyChange::Default { level: 3 },
+                request: curie::commands::factory_autonomy_request(
+                    "agent-1",
+                    &curie::commands::FactoryAutonomyChange::Default { level: 3 },
+                    2,
+                ),
+            },
+            "Written" => FactoryAutonomyOutput::Written {
+                context: autonomy_context(),
+                change: autonomy_override(),
+                request: curie::commands::factory_autonomy_request("agent-1", &autonomy_override(), 2)
+                    .expect("a write"),
+                changed: true,
+            },
+            "Conflict" => FactoryAutonomyOutput::Conflict {
+                context: autonomy_context(),
+                change: autonomy_override(),
+                request: curie::commands::factory_autonomy_request("agent-1", &autonomy_override(), 1)
+                    .expect("a write"),
+            },
+        ],
+    );
+    m.insert(
         "FactoryProgressOutput",
         samples![
             "DryRun" => FactoryProgressOutput::DryRun(plan()),
             "Done" => FactoryProgressOutput::Done {
                 agent: "acme-bot".to_string(),
                 factory_slack_channel: Some("C0EXAMPLE1".to_string()),
+                factory_public_slack_channel: None,
                 changed: false,
             },
         ],

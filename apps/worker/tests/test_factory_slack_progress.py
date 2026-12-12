@@ -43,43 +43,58 @@ from __future__ import annotations
 import contextlib
 import itertools
 import uuid
+from dataclasses import replace
 from typing import Any
 
 import pytest
 from curie_api.config import get_settings
+from curie_api.factory_maintenance import MaintenanceObservation
+from curie_api.factory_maintenance_progress import record_ci_settlement, record_event
+from curie_api.models import ExecutionRequest, WorkItem
 from curie_channel_gateway.slack.slack_sink import SlackReplyAdapter
 from curie_internal.factory_cause import cause_text
 from curie_worker.factory_slack_progress import (
     FactorySlackProgressError,
     FactorySlackProgressLoop,
     PostgresFactorySlackStore,
+    render_post,
     render_refusal,
 )
 from sqlalchemy import text
 from sqlalchemy.exc import DBAPIError
-from sqlalchemy.ext.asyncio import create_async_engine
+from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, create_async_engine
 
 from apps.api.tests.conftest import _disposable_db as _disposable_db
 from apps.api.tests.conftest import clean_db as clean_db
 from apps.api.tests.conftest import identity_fence_backend as identity_fence_backend
 from apps.api.tests.conftest import identity_fence_key as identity_fence_key
 from apps.api.tests.conftest import migrated as migrated
+from apps.api.tests.factory_slack_mention_support import (
+    mention_cases,
+    seed_identity_graph,
+    seed_principal,
+)
 from apps.api.tests.test_factory_slack_runtime import (
     CARD_POST,
     CHANNEL,
     DEFAULT_TOKEN,
+    HEAD,
     NEEDS_YOU,
     OTHER_CHANNEL,
     READY,
     REPO,
     Stack,
+    _admit_revision_directly,
     _age_card,
     _card_edits,
     _card_ts,
     _channel_posts,
     _chat_since,
+    _db,
+    _enroll,
     _kickoff_thread,
     _last_card,
+    _owner,
     _post_kinds,
     _replies,
     _rows,
@@ -88,6 +103,140 @@ from apps.api.tests.test_factory_slack_runtime import stack as stack
 
 _ISSUES = itertools.count(8401)
 _PULLS = itertools.count(9401)
+
+
+def test_maintenance_messages_distinguish_published_verified_and_permitted_no_ci() -> None:
+    head = "a1" * 20
+    payload = {"head_sha": head, "reason": "ci_settlement", "objective": "<!channel>"}
+    assert render_post("maintenance", {**payload, "outcome": "green"}) == (
+        f"CI verified green on {head}."
+    )
+    assert render_post("maintenance", {**payload, "outcome": "no_ci"}) == (
+        f"No CI checks applied to {head}. Policy permits completion."
+    )
+    assert "green" not in render_post("ready", {"url": "https://example.com/pull/1"})
+    assert render_post("maintenance", {**payload, "outcome": "foreign_head"}) == (
+        "Repair paused because the pull request head differs from the factory head."
+    )
+    assert "<!channel>" not in render_post(
+        "maintenance", {"head_sha": "<!channel>", "outcome": "green"}
+    )
+
+
+@pytest.mark.parametrize("destination", [False, True], ids=["no-channel", "configured"])
+def test_maintenance_history_survives_polls_and_worker_restart(
+    stack: Stack, destination: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(get_settings(), "factory_maintenance_repair_enabled", False)
+    if destination:
+        assert stack.enable_destination().status_code == 200
+    number = next(_ISSUES)
+    source_id, item_id = stack.admit(number)
+    epoch = stack.start(source_id)
+    lineage_id, _branch = stack.own_pull_request(item_id, next(_PULLS))
+    stack.finish(source_id, epoch, published=True)
+    successor_id = uuid.uuid4()
+    _admit_revision_directly(stack, number, successor_id)
+    observation = MaintenanceObservation(
+        work_item_id=item_id,
+        request_id=source_id,
+        lineage_id=lineage_id,
+        work_item_version=1,
+        request_version=1,
+        lineage_version=1,
+        head_sha=HEAD,
+        base_ref="private-branch-sentinel",
+        base_sha="b2" * 20,
+        reason="late_ci_red",
+    )
+
+    async def record_disabled(engine: AsyncEngine) -> None:
+        async with AsyncSession(engine) as session, session.begin():
+            item = await session.get(WorkItem, item_id, with_for_update=True)
+            source = await session.get(ExecutionRequest, source_id)
+            assert item is not None and source is not None
+            await record_ci_settlement(session, item, source, head_sha=HEAD, green=True)
+            await record_ci_settlement(session, item, source, head_sha=HEAD, green=False)
+            await record_event(session, observation, "repair_disabled")
+
+    _db(record_disabled)
+    stack.drain()
+    stack.drain(fresh=True)
+    assert [row for row in _posts(item_id) if row["kind"] == "maintenance"] == []
+
+    async def record_enabled(engine: AsyncEngine) -> None:
+        async with AsyncSession(engine) as session, session.begin():
+            item = await session.get(WorkItem, item_id, with_for_update=True)
+            source = await session.get(ExecutionRequest, source_id)
+            assert item is not None and source is not None
+            await record_ci_settlement(session, item, source, head_sha=HEAD, green=True)
+            await record_ci_settlement(session, item, source, head_sha=HEAD, green=False)
+            for outcome in ("foreign_head", "foreign_head", "evidence_unavailable", "foreign_head"):
+                await record_event(session, observation, outcome)
+                await record_event(session, replace(observation, base_sha="c3" * 20), outcome)
+            await record_event(session, observation, "admitted", repair_request_id=successor_id)
+            await record_event(
+                session,
+                replace(observation, base_sha="c3" * 20),
+                "admitted",
+                repair_request_id=successor_id,
+            )
+            await record_event(session, observation, "budget_exhausted")
+            await record_event(session, observation, "base_changed")
+            await record_event(session, replace(observation, base_sha="c3" * 20), "base_changed")
+            await record_event(session, replace(observation, head_sha="d4" * 20), "base_changed")
+
+    with monkeypatch.context() as enabled:
+        enabled.setattr(get_settings(), "factory_maintenance_repair_enabled", True)
+        _db(record_enabled)
+    stack.drain()
+    stack.drain(fresh=True)
+    response = stack.client.get(
+        "/work-items", headers=stack.platform, params={"agent_id": stack.agent_id}
+    )
+    assert response.status_code == 200, response.text
+    history = response.json()["items"][0]["maintenance_history"]
+    assert [event["outcome"] for event in history[:3]] == ["green", "no_ci", "repair_disabled"]
+    assert [event["outcome"] for event in history[3:]] == [
+        "green",
+        "no_ci",
+        "foreign_head",
+        "evidence_unavailable",
+        "foreign_head",
+        "admitted",
+        "admitted",
+        "budget_exhausted",
+        "base_changed",
+        "base_changed",
+        "base_changed",
+    ]
+    assert history[3]["head_sha"] == HEAD
+    assert history[9]["repair_request_id"] == str(successor_id)
+    assert history[10]["repair_request_id"] is None
+    if destination:
+        (thread,) = stack.threads(item_id)
+        messages = _texts(stack, thread["root_ts"])
+        expected = [
+            f"CI verified green on {HEAD}.",
+            f"No CI checks applied to {HEAD}. Policy permits completion.",
+            "Repair paused because the pull request head differs from the factory head.",
+            "Curie could not verify the current repair evidence.",
+            "Repair paused because the pull request head differs from the factory head.",
+            "Curie queued a repair for failing CI.",
+            "Curie queued a repair for failing CI.",
+            "The automatic repair allowance has been spent.",
+            "The base branch changed.",
+            "The base branch changed.",
+            "The base branch changed.",
+        ]
+        assert messages[-len(expected) :] == expected
+        assert all("private-branch-sentinel" not in message for message in messages)
+        assert [row["post_key"] for row in _posts(item_id) if row["kind"] == "maintenance"] == [
+            f"maintenance:{event['id']}" for event in history[3:]
+        ]
+    else:
+        assert _posts(item_id) == []
+        assert stack.slack.delivered_posts(stack.factory_token) == []
 
 
 # --- fixture state and views ---------------------------------------------------------
@@ -146,17 +295,25 @@ def _unbind(stack: Stack, channel: str, adapter: str) -> None:
     assert response.status_code == 204, response.text
 
 
-def _kickoff_run(stack: Stack) -> tuple[int, uuid.UUID, uuid.UUID, int, str]:
+def _kickoff_run(
+    stack: Stack, *, requester: str | None = None
+) -> tuple[int, uuid.UUID, uuid.UUID, int, str]:
     """A started request whose WorkItem's thread a kickoff rooted in ``CHANNEL``."""
 
     number = next(_ISSUES)
-    request_id, work_item_id = stack.admit(number)
+    request_id, work_item_id = stack.admit(number, requester=requester)
     epoch = stack.start(request_id)
     root_ts = _kickoff_thread(stack, work_item_id, request_id)
     return number, request_id, work_item_id, epoch, root_ts
 
 
-async def _pass_as(lease_owner: str, slack_url: str, identity: str, token: str) -> None:
+async def _pass_as(
+    lease_owner: str,
+    slack_url: str,
+    identity: str,
+    token: str,
+    public_role: bool = False,
+) -> None:
     """One production pass in a new process: a new engine, store, lease owner and loop."""
 
     engine = create_async_engine(get_settings().database_url)
@@ -166,6 +323,7 @@ async def _pass_as(lease_owner: str, slack_url: str, identity: str, token: str) 
                 engine,
                 schema=get_settings().db_schema,
                 lease_owner=lease_owner,
+                public_role=public_role,
             ),
             replies=SlackReplyAdapter(
                 DEFAULT_TOKEN, identity_tokens={identity: token}, base_url=slack_url
@@ -849,3 +1007,272 @@ def test_progress_card_lost_ack_replays_the_edit_without_another_card_post(stack
     assert len(edits) == 2
     assert edits[0].params["blocks"] == edits[1].params["blocks"]
     assert len(_texts(stack, root)) == 1
+
+
+def _posted_question_round(work_item_id: uuid.UUID, request_id: uuid.UUID) -> None:
+    """The round row a posted question leaves, without a tracker write.
+
+    The finish route reads this row and settles an unpublished ending as
+    ``questions_asked``. The Slack stand-in has no tracker to post through.
+    """
+
+    _rows(
+        "INSERT INTO curie.factory_question_rounds "
+        "(work_item_id, rounds_used, state, asking_request_id, body_sha256, answer_after) "
+        "VALUES (:item, 1, 'outstanding', :request, :digest, now())",
+        {
+            "item": work_item_id,
+            "request": request_id,
+            "digest": "ab" * 32,
+        },
+    )
+
+
+
+_QUESTION_NOTIFY = (
+    "Curie has questions on this ticket and is waiting on your answer. "
+    "Answer in a plain comment on the ticket."
+)
+
+
+def _finish_questions(stack: Stack, request: uuid.UUID, epoch: int) -> None:
+    finished = stack.client.post(
+        f"/v1/internal/work-items/requests/{request}/finish",
+        headers=stack.internal,
+        json={
+            "runtime_epoch": epoch,
+            "outcome": "failed",
+            "cause": "no_pull_request",
+            "retry_safety": "no_effects",
+        },
+    )
+    assert finished.status_code == 200, finished.text
+    assert finished.json()["terminal_cause"] == "questions_asked"
+
+
+def _set_round_surface(item: uuid.UUID, surface: str | None) -> None:
+    _rows(
+        "UPDATE curie.factory_question_rounds SET addressed_surface = CAST(:surface AS text), "
+        "addressed_login = CASE WHEN CAST(:surface AS text) IS NOT NULL THEN 'acme-author' END "
+        "WHERE work_item_id = :item",
+        {"item": item, "surface": surface},
+    )
+
+
+@pytest.mark.parametrize("case", mention_cases())
+def test_slack_mention_vectors(stack: Stack, case: dict[str, Any]) -> None:
+    owner = None
+    if case.get("owner"):
+        owner = seed_principal(_rows, "owner")
+        _enroll(owner)
+        request, item = stack.admit(next(_ISSUES), owner=_owner(owner))
+        epoch = stack.start(request)
+        root = _kickoff_thread(stack, item, request)
+    else:
+        _, request, item, epoch, root = _kickoff_run(stack, requester=case.get("requester"))
+    seed_identity_graph(_rows, item, case, identity=stack.identity, owner=owner)
+    _rows(
+        "UPDATE curie.factory_slack_threads SET origin = :origin, requester_slack_user = :user "
+        "WHERE work_item_id = :item",
+        {
+            "origin": case.get("origin", "configured"),
+            "user": case.get("kickoff_user"),
+            "item": item,
+        },
+    )
+    if case.get("origin") != "kickoff":
+        _destination(stack, CHANNEL)
+    _posted_question_round(item, request)
+    _set_round_surface(item, "slack_origin")
+    _finish_questions(stack, request, epoch)
+    stack.drain()
+
+    wanted = f"<@{case['expected']}> {_QUESTION_NOTIFY}" if case["expected"] else _QUESTION_NOTIFY
+    assert [body for body in _texts(stack, root) if _QUESTION_NOTIFY in body] == [wanted]
+
+
+def _public_question_thread(stack: Stack, item: uuid.UUID) -> str:
+    _bind(stack, OTHER_CHANNEL, stack.identity)
+    stack.slack.public_channels.add(OTHER_CHANNEL)
+    _rows(
+        "UPDATE curie.agents SET factory_public_slack_channel = :channel, "
+        "factory_slack_since = now() WHERE id = :agent",
+        {"agent": uuid.UUID(stack.agent_id), "channel": OTHER_CHANNEL},
+    )
+    root = "1800000300.333333"
+    _rows(
+        "INSERT INTO curie.factory_slack_public_threads "
+        "(work_item_id, agent_id, channel_identity, channel, root_ts, first_sequence, origin) "
+        "VALUES (:item, :agent, :identity, :channel, :root, 1, 'configured')",
+        {
+            "item": item,
+            "agent": uuid.UUID(stack.agent_id),
+            "identity": stack.identity,
+            "channel": OTHER_CHANNEL,
+            "root": root,
+        },
+    )
+    return root
+
+
+@pytest.mark.parametrize("stack", ["private"], indirect=True)
+@pytest.mark.parametrize(
+    ("surface", "state", "linked"),
+    [
+        ("slack_origin", "outstanding", True),
+        ("slack_public", "outstanding", True),
+        ("slack_public", "outstanding", False),
+        ("tracker", "outstanding", True),
+        (None, "outstanding", True),
+        ("slack_origin", "answered", True),
+        ("slack_public", "answered", True),
+    ],
+)
+def test_needs_answer_posts_once_only_on_the_stored_surface(
+    stack: Stack, surface: str | None, state: str, linked: bool
+) -> None:
+    _, request, item, epoch, origin = _kickoff_run(stack)
+    public = _public_question_thread(stack, item)
+    seed_identity_graph(
+        _rows,
+        item,
+        {"links": [["requester", "U0EXAMPLE3", False]]},
+        identity=stack.identity,
+    )
+    if linked:
+        _rows(
+            "UPDATE curie.factory_slack_threads SET requester_slack_user = 'U0EXAMPLE3' "
+            "WHERE work_item_id = :item",
+            {"item": item},
+        )
+    _posted_question_round(item, request)
+    _set_round_surface(item, surface)
+
+    def drain_both() -> None:
+        stack.drain(fresh=True)
+        stack.client.portal.call(
+            _pass_as, "question-test-public", stack.slack.base_url, stack.identity,
+            stack.factory_token, True,
+        )
+
+    drain_both()
+    for root in (origin, public):
+        assert all(_QUESTION_NOTIFY not in body for body in _texts(stack, root))
+    _finish_questions(stack, request, epoch)
+    if not linked:
+        _rows(
+            "UPDATE curie.identity_links SET revoked_at = now() "
+            "WHERE provider_native_id = 'U0EXAMPLE3' AND revoked_at IS NULL",
+        )
+    if state == "answered":
+        _rows(
+            "UPDATE curie.factory_question_rounds SET state = 'answered' "
+            "WHERE work_item_id = :item",
+            {"item": item},
+        )
+    drain_both()
+    drain_both()
+
+    for kind, root, table in (
+        ("slack_origin", origin, "factory_slack_posts"),
+        ("slack_public", public, "factory_slack_public_posts"),
+    ):
+        rows = _rows(
+            f"SELECT post_key, posted_at FROM curie.{table} "
+            "WHERE work_item_id = :item AND kind = 'needs_answer'",
+            {"item": item},
+        )
+        delivered = [body for body in _texts(stack, root) if _QUESTION_NOTIFY in body]
+        if kind == surface and state == "outstanding":
+            (row,) = rows
+            assert row["post_key"] == f"needs_answer:{request}" and row["posted_at"] is not None
+            expected = f"<@U0EXAMPLE3> {_QUESTION_NOTIFY}" if linked else _QUESTION_NOTIFY
+            assert delivered == [expected]
+            assert REPO not in delivered[0] and "://" not in delivered[0]
+        else:
+            assert rows == []
+            assert delivered == []
+
+
+def test_queued_needs_answer_is_discarded_when_the_round_is_answered(stack: Stack) -> None:
+    _, request, item, epoch, root = _kickoff_run(stack)
+    _posted_question_round(item, request)
+    _set_round_surface(item, "slack_origin")
+    _finish_questions(stack, request, epoch)
+
+    async def materialize() -> None:
+        store = PostgresFactorySlackStore(
+            stack.worker.engine, schema=get_settings().db_schema, lease_owner="question-test",
+        )
+        await store.materialize()
+
+    stack.client.portal.call(materialize)
+    (queued,) = [post for post in _posts(item) if post["kind"] == "needs_answer"]
+    assert queued["posted_at"] is None
+    _rows(
+        "UPDATE curie.factory_question_rounds SET state = 'answered' WHERE work_item_id = :item",
+        {"item": item},
+    )
+    stack.drain()
+    assert not any(_QUESTION_NOTIFY in body for body in _texts(stack, root))
+    (post,) = _rows(
+        "SELECT failed_at, last_error FROM curie.factory_slack_posts "
+        "WHERE work_item_id = :item AND kind = 'needs_answer'",
+        {"item": item},
+    )
+    assert post["failed_at"] is not None and post["last_error"] == "question_round_inactive"
+
+
+def test_a_cancelled_questions_run_refreshes_the_acknowledged_waiting_card(stack: Stack) -> None:
+    """Cancelling after the waiting card is acknowledged edits that card.
+
+    The claim path has to select the card again. Passing the cancellation
+    flag into the renderer does not prove the posted card changes.
+    """
+
+    _number, request_id, work_item_id, epoch, _root = _kickoff_run(stack)
+    _posted_question_round(work_item_id, request_id)
+    finished = stack.client.post(
+        f"/v1/internal/work-items/requests/{request_id}/finish",
+        headers=stack.internal,
+        json={
+            "runtime_epoch": epoch,
+            "outcome": "failed",
+            "cause": "no_pull_request",
+            "retry_safety": "no_effects",
+        },
+    )
+    assert finished.status_code == 200, finished.text
+    assert finished.json()["status"] == "completed"
+    assert finished.json()["terminal_cause"] == "questions_asked"
+
+    stack.drain()
+    waiting = _last_card(stack, work_item_id)
+    assert "Waiting on answers" in waiting
+    assert "Reply on the ticket" in waiting
+    (acked,) = _rows(
+        "SELECT card_edited_at > q.terminal_at AS after_terminal "
+        "FROM curie.factory_slack_threads t "
+        "JOIN curie.execution_requests q ON q.work_item_id = t.work_item_id "
+        "WHERE t.work_item_id = :id AND q.id = :request",
+        {"id": work_item_id, "request": request_id},
+    )
+    assert acked["after_terminal"] is True
+
+    since = len(stack.slack.calls)
+    stack.drain()
+    assert _updates_since(stack, since) == []
+
+    (version,) = _rows("SELECT version FROM curie.work_items WHERE id = :id", {"id": work_item_id})
+    cancelled = stack.client.post(
+        f"/v1/internal/work-items/{work_item_id}/cancel",
+        headers=stack.internal,
+        json={"expected_version": version["version"]},
+    )
+    assert cancelled.status_code == 200, cancelled.text
+    stack.drain()
+    stopped = _last_card(stack, work_item_id)
+    assert "Waiting on answers" not in stopped
+    assert "Reply on the ticket" not in stopped
+    assert "The factory label was removed, so an answer starts nothing." in stopped
+    assert "Factory run: stopped" in stopped

@@ -15,6 +15,12 @@ malformed value never blocks the run. True mounts ``propose_rule``
 (`curie_runner.propose_rule`), which posts to the sibling
 ``/work-items/rule-proposal``.
 
+The answer also says whether an autonomy policy governs this run's work item
+(ADR 0299): ``scope_check`` reads true only for exactly JSON ``true`` on an
+implementation contract, and absent or any other value reads false. True
+mounts ``propose_repair_scope`` (`curie_runner.scope_tool`), which posts to the
+sibling ``/work-items/scope`` before any publication.
+
 The contract is a security boundary, so discovering it fails closed: a route
 that is not the expected sibling, a transport failure after the bounded
 attempts, any non-200 answer, an unparseable or oversized body, an unknown
@@ -56,6 +62,7 @@ _ISSUE_READ_SUFFIX = "/work-items/" + ISSUE_READ_SEGMENT
 _CONTRACT_SEGMENT = "completion-contract"
 _QUESTIONS_SEGMENT = "questions"
 _RULE_PROPOSAL_SEGMENT = "rule-proposal"
+_SCOPE_SEGMENT = "scope"
 
 # ``ContractUnavailable.reason`` codes. Fixed strings only.
 REASON_ROUTE_INVALID = "route_invalid"
@@ -125,6 +132,10 @@ class CompletionContract:
     # ADR 0287 (#5796): the API offers this run the ``propose_rule`` tool.
     # A permanent field: later narrowing of the contract keeps it.
     rule_proposal: bool = False
+    # ADR 0299: an autonomy policy governs this run's work item, so the run
+    # must propose its repair scope (``propose_repair_scope``) before it
+    # publishes. Read as true only for exactly JSON ``true``.
+    scope_check: bool = False
 
     @property
     def publication_recovery(self) -> bool:
@@ -142,6 +153,8 @@ class SiblingUrls:
     questions: str
     # The ``propose_rule`` route (ADR 0287, #5796), beside the issue read route.
     rule_proposal: str
+    # The ``propose_repair_scope`` route (ADR 0299), beside the issue read route.
+    scope: str
 
 
 ResultHandler = Callable[[dict[str, Any]], Awaitable[dict[str, Any]]]
@@ -164,6 +177,9 @@ class BoundContract:
     # when the API offered it on an implementation contract and the session
     # is not the fake model.
     rule_handler: ResultHandler | None = None
+    # The plain async handler of ``propose_repair_scope`` (ADR 0299), set only
+    # when the API answered ``scope_check`` on an implementation contract.
+    scope_handler: ResultHandler | None = None
 
 
 def sibling_urls(issue_read_url: str) -> SiblingUrls:
@@ -198,6 +214,7 @@ def sibling_urls(issue_read_url: str) -> SiblingUrls:
         at(_CONTRACT_SEGMENT),
         at(_QUESTIONS_SEGMENT),
         at(_RULE_PROPOSAL_SEGMENT),
+        at(_SCOPE_SEGMENT),
     )
 
 
@@ -270,11 +287,15 @@ def parse_contract(payload: Any) -> CompletionContract:
     # Exactly JSON true offers the tool; anything else, absent included, is
     # false and never a contract failure.
     rule_proposal = payload.get("rule_proposal") is True
+    scope_check = payload.get("scope_check") is True
     return (
         IMPLEMENTATION
-        if execution is None and not rule_proposal
+        if execution is None and not rule_proposal and not scope_check
         else CompletionContract(
-            CONTRACT_IMPLEMENTATION, execution=execution, rule_proposal=rule_proposal
+            CONTRACT_IMPLEMENTATION,
+            execution=execution,
+            rule_proposal=rule_proposal,
+            scope_check=scope_check,
         )
     )
 
@@ -396,6 +417,7 @@ async def bind_completion_contract(
     delay: Delay = anyio.sleep,
     deadline_s: float = CONTRACT_DEADLINE_SECONDS,
     on_questions_posted: Callable[[], None] | None = None,
+    on_decision_pending: Callable[[], None] | None = None,
 ) -> BoundContract:
     """Discover this execution's contract from the injected issue read capability.
 
@@ -407,6 +429,9 @@ async def bind_completion_contract(
     with the ``propose_rule`` handler (ADR 0287, #5796), except for the fake
     model (``fake_model``), which never gets one. ``on_questions_posted`` is
     what ``ask_questions`` calls once its round is posted, to end the turn.
+    An implementation contract that sets ``scope_check`` (ADR 0299) also
+    comes back with the ``propose_repair_scope`` handler, which calls
+    ``on_decision_pending`` once a person must decide, to end the turn.
     """
 
     if issue_read is None:
@@ -429,10 +454,15 @@ async def bind_completion_contract(
     # post and refusal helpers.
     from .question_tool import questions_handler
 
+    scope_handler_: ResultHandler | None = None
+    if contract.scope_check:
+        # Imported here for the same reason: it builds on the shared helpers.
+        from .scope_tool import scope_handler
+
+        scope_handler_ = scope_handler(urls.scope, token, on_pending=on_decision_pending)
     return BoundContract(
         contract,
-        question_handler=questions_handler(
-            urls.questions, token, on_posted=on_questions_posted
-        ),
+        question_handler=questions_handler(urls.questions, token, on_posted=on_questions_posted),
         rule_handler=rule_handler,
+        scope_handler=scope_handler_,
     )

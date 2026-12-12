@@ -129,11 +129,25 @@ def graph_payload() -> dict[str, Any]:
         ("0185", False),
         ("0186", False),
         ("0188", False),
+        ("0189", False),
+        ("0196", False),
+        ("0191", False),
+        ("0194", False),
+        ("0195", False),
+        ("0193", False),
+        ("0197", False),
         ("0198", False),
         ("0199", False),
         ("0200", False),
         ("0201", False),
-        ("0202", True),
+        ("0202", False),
+        ("0203", False),
+        ("0204", False),
+        ("0205", False),
+        ("0206", False),
+        ("0207", False),
+        ("0208", False),
+        ("0209", True),
         ("0000", True),
         ("future-expand", True),
     ],
@@ -156,7 +170,7 @@ def test_installed_candidate_decision_preserves_unknown_revision_policy(
     )
 
 
-def test_candidate_window_raises_the_floor_to_0174() -> None:
+def test_candidate_window_requires_schema_for_decision_closure() -> None:
     """@spec CONNECTOR-REQUESTER-1: agent ORM reads require the 0151 requester columns.
 
     Approval ORM reads require the 0154 reminder cursor, and dynamic approval
@@ -190,10 +204,18 @@ def test_candidate_window_raises_the_floor_to_0174() -> None:
     Connector approval redemptions require the 0200 schema.
     Hosted connector peer configuration requires the 0201 schema.
     Source-ticket provenance requires the 0202 schema.
+    Reading sealed execution input requires schema revision 0195.
+    Maintenance refusal settlement requires 0197.
+    The 0203 merge revision joins both chains.
+    Factory autonomy policy (ADR 0299) requires 0204.
+    Scheduled CI intake (ADR 0299) requires 0205.
+    Publication scope verdicts (ADR 0299) require 0207.
+    Closure of decisions after binding removal requires 0208.
+    Addressed factory question rounds require 0209.
     """
     window = shared().load_metadata().window
-    assert window.schema_min == "0202"
-    assert window.schema_head == "0202"
+    assert window.schema_min == "0209"
+    assert window.schema_head == "0209"
 
 
 @pytest.mark.parametrize("mutation", ["bounds", "parent", "cycle", "duplicate", "type"])

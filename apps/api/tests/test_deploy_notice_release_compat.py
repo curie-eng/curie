@@ -86,7 +86,13 @@ def test_candidate_does_not_rewrite_released_windows() -> None:
     # Hosted connector registrations require the 0199 schema.
     # Hosted connector peer configuration requires the 0201 schema.
     # Source-ticket provenance requires the 0202 schema.
-    candidate = {"schema_min": "0202", "schema_head": "0202"}
+    # Reading sealed execution input requires schema revision 0195.
+    # Maintenance refusal settlement requires 0197.
+    # The 0203 merge revision joins both chains.
+    # Factory autonomy policy (ADR 0299) requires 0204.
+    # Scheduled CI intake (ADR 0299) requires 0205.
+    # Addressed factory question rounds require 0209.
+    candidate = {"schema_min": "0209", "schema_head": "0209"}
     assert catalog["windows"]["0.12.0"] == released
     assert catalog["windows"]["0.12.0-rc.1"] == released
     assert catalog["windows"]["0.12.1"] == stable
@@ -94,7 +100,7 @@ def test_candidate_does_not_rewrite_released_windows() -> None:
     assert catalog["windows"]["0.12.3"] == {"schema_min": "0076", "schema_head": "0093"}
     assert catalog["candidate"] == candidate
     assert catalog["windows"]["0.13.0"] == released_0130
-    assert catalog["revisions"][-72:] == [
+    assert catalog["revisions"][-86:] == [
         "0095",
         "0096",
         "0097",
@@ -162,11 +168,25 @@ def test_candidate_does_not_rewrite_released_windows() -> None:
         "0185",
         "0186",
         "0188",
+        "0189",
+        "0196",
+        "0191",
+        "0194",
+        "0195",
+        "0193",
+        "0197",
         "0198",
         "0199",
         "0200",
         "0201",
         "0202",
+        "0203",
+        "0204",
+        "0205",
+        "0206",
+        "0207",
+        "0208",
+        "0209",
     ]
     assert "0074" not in catalog["revisions"]
     prior_windows = json.loads(

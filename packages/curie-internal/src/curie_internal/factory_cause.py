@@ -6,6 +6,13 @@ The API status comment and the worker Slack progress lane both import
 
 from __future__ import annotations
 
+PERSONAL_RESUME_RUNTIME_LIVE = "Curie is still stopping the previous run. Try again shortly."
+PERSONAL_RESUME_STEPS = (
+    "The owner can reconnect or replace the enrollment on the Claude plan page if needed. "
+    "To resume, the owner can remove and reapply the issue's trigger label, or mention the app "
+    "in the run's Slack thread if the run has an open pull request."
+)
+
 # The operator-facing sentence for each terminus cause (#3073). The raw code
 # still appears on the comment, but never as its headline.
 _CAUSE_TEXT = {
@@ -99,6 +106,7 @@ _CAUSE_TEXT = {
     ),
     "execution_deadline": "the run did not finish before its deadline.",
     "capacity_wait_expired": "sandbox admission did not complete before the wait expired.",
+    "maintenance_refused": "maintenance repair was refused before it started.",
     "retry_condition_expired": (
         "the automatic retry was still blocked on its named condition when its wait expired."
     ),
@@ -107,13 +115,11 @@ _CAUSE_TEXT = {
     # Personal Claude execution (#5377, ADR 0268 section 3).
     "enrollment_fenced": (
         "the run was stopped because its owner replaced or disconnected their personal "
-        "Claude enrollment. The work is kept; the owner reconnects or replaces the "
-        "enrollment, then resumes it."
+        f"Claude enrollment. The work is kept. {PERSONAL_RESUME_STEPS}"
     ),
     "authentication_required": (
         "the owner's personal Claude grant was missing or refused by the model provider. "
-        "The work is kept; the owner reconnects or replaces the personal Claude "
-        "enrollment, then resumes it."
+        f"The work is kept. {PERSONAL_RESUME_STEPS}"
     ),
     "issue_cancelled": "the request was cancelled.",
     "issue_deleted": "the tracker issue no longer exists.",
@@ -158,9 +164,20 @@ _CAUSE_TEXT = {
         "no pull request checks. The pull request stays open; resolve the conflicts "
         "to continue."
     ),
+    "nightly_dispatch_refused": (
+        "GitHub refused the nightly dispatch for this scheduled repair, so the repair "
+        "could not be verified and the run did not complete. The factory GitHub App "
+        "most likely lacks Actions: Read and write. Raise that permission in the App "
+        "settings, accept it on the installation, then retry. The pull request stays "
+        "open; check it yourself."
+    ),
     "pr_closed": "a person closed the pull request without merging it during the CI wait.",
     "ci_fix_unpublished": (
         "a CI fix round ended without pushing a fix. The pull request stays open."
+    ),
+    "scope_widened_after_decision": (
+        "the cumulative CI repair scope exceeded what was authorized. "
+        "No new revision was published, and the pull request stays open."
     ),
 }
 

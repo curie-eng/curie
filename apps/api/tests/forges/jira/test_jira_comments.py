@@ -108,6 +108,7 @@ async def test_jira_comments_a_rendered_final_handoff_keeps_its_marks_and_list()
         "2. Pick the parser."
     )
     body = status_body(
+        final=True, pr_url=None, awaiting_answer=False,
         request_id=REQUEST_ID,
         card_url=None,
         pill_label="FAILED",
@@ -149,6 +150,7 @@ async def test_jira_comments_handoff_keeps_inert_prose_and_encoded_code(
 ) -> None:
     fake, tracker, target = _setup()
     body = status_body(
+        final=True, pr_url=None, awaiting_answer=False,
         request_id=REQUEST_ID,
         card_url=None,
         pill_label="FAILED",
@@ -209,6 +211,7 @@ async def test_jira_comments_handoff_links_stay_inert_and_visible(url: str) -> N
     fake, tracker, target = _setup()
     card_url = "https://example.com/status.svg?a=1&b=2"
     body = status_body(
+        final=True, pr_url=None, awaiting_answer=False,
         request_id=REQUEST_ID,
         card_url=card_url,
         pill_label="FAILED",
@@ -242,6 +245,7 @@ async def test_jira_comments_handoff_uses_only_schema_valid_quote_children(
     fake, tracker, target = _setup()
     message += "\n\n**Ordinary prose.**\n\n1. Ordered item.\n\n- Bullet item.\n\n```text\ncode\n```"
     body = "# Top-level\n\n---\n\n" + status_body(
+        final=True, pr_url=None, awaiting_answer=False,
         request_id=REQUEST_ID,
         card_url=None,
         pill_label="FAILED",

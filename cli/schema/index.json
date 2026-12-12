@@ -394,10 +394,16 @@
       "version": "1.0"
     },
     {
+      "result": "FactoryAutonomyOutput",
+      "kind": "CliOutput",
+      "schema": "factory-autonomy.schema.json",
+      "version": "1.0"
+    },
+    {
       "result": "FactoryProgressOutput",
       "kind": "CliOutput",
       "schema": "factory-progress.schema.json",
-      "version": "1.0"
+      "version": "1.1"
     },
     {
       "result": "QuickstartOutput",
@@ -508,6 +514,12 @@
       "version": "1.0"
     },
     {
+      "result": "VoiceFixturesOutput",
+      "kind": "CliOutput",
+      "schema": "regenerate-voice-fixtures.schema.json",
+      "version": "1.0"
+    },
+    {
       "result": "WakeKeyOutput",
       "kind": "CliOutput",
       "schema": "wake-key.schema.json",
@@ -523,7 +535,7 @@
       "result": "WorkItemsOutput",
       "kind": "CliOutput",
       "schema": "work-items.schema.json",
-      "version": "2.2"
+      "version": "2.5"
     },
     {
       "result": "all_targets_deploy_failure_json",

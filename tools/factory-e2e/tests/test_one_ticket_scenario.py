@@ -23,6 +23,7 @@ from typing import Any
 import httpx
 import pytest
 from curie_api import factory_poll_intake
+from curie_api.config import get_settings
 from curie_api.forges.github.comments import static_token
 from curie_api.forges.github.tracker import GitHubTracker
 from curie_api.github_review_events import FeedbackIgnored, label_actor
@@ -416,11 +417,18 @@ def _offered_to_the_answer_intake(
     async def no_retries(*_args: Any, **_kwargs: Any) -> set[int]:
         return set()
 
+    async def no_decisions(*_args: Any) -> set[int]:
+        return set()
+
     monkeypatch.setattr(factory_poll_intake, "FactsExchange", _NoFacts)
     monkeypatch.setattr(factory_poll_intake, "drain_answer_retries", no_retries)
     monkeypatch.setattr(factory_poll_intake, "_issue_numbers", numbers)
     monkeypatch.setattr(factory_poll_intake, "_answering_issue_numbers", numbers)
     monkeypatch.setattr(factory_poll_intake, "open_pulls", nothing)
+    # No issue of this scenario asks a factory decision (ADR 0299).
+    monkeypatch.setattr(
+        factory_poll_intake.factory_decision_github, "decision_issue_numbers", no_decisions
+    )
     monkeypatch.setattr(factory_poll_intake, "_admit_answer", record)
     monkeypatch.setattr(factory_poll_intake, "repository_ref", lambda *_a, **_k: "repository")
 
@@ -430,7 +438,7 @@ def _offered_to_the_answer_intake(
             cursor = factory_poll_intake.Cursor(comments_since=ots.instant(since))
             await factory_poll_intake._admit_mentions(
                 object(),  # type: ignore[arg-type]
-                object(),  # type: ignore[arg-type]
+                get_settings(),
                 client,
                 cursor,
                 _tracker(stub, client),

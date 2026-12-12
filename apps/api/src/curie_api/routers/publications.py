@@ -27,6 +27,7 @@ from curie_api.crud import lineages as crud_lineages
 from curie_api.crud import publication_queries as crud_publication_queries
 from curie_api.crud import publications as crud_publications
 from curie_api.crud import workspaces as crud_workspaces
+from curie_api.factory_maintenance_observer import repair_refusal
 from curie_api.schemas.publications import (
     PublicationContextMint,
     PublicationCreate,
@@ -39,7 +40,15 @@ from curie_api.schemas.publications import (
 )
 from curie_api.schemas.workspaces import RepositoryCredentialOut
 
-from .. import factory_ci, factory_progress, memory_rules_context, requester_instruction_context
+from .. import (
+    factory_ci,
+    factory_decision_github,
+    factory_decisions_section,
+    factory_progress,
+    factory_publication_scope,
+    memory_rules_context,
+    requester_instruction_context,
+)
 from ..auth import (
     require_api_key,
     require_internal_worker_token,
@@ -66,6 +75,7 @@ from ..forges.types import (
 from ..identity.http_approval import identity_runtime
 from ..models import (
     ExecutionRequest,
+    FactoryMaintenanceAdmission,
     Publication,
     PublicationReviewReservation,
     ThreadPublicationLineage,
@@ -544,7 +554,8 @@ async def create_publication(
         work_item_request_id = data.work_item_request_id
         # Everything the platform adds below follows the agent's text. Close a
         # trailing Decisions section first so none of it joins that section.
-        sectioned = end_trailing_decisions(data.body or "")
+        folded = factory_decisions_section.fold_decisions_section(data.body or "")
+        sectioned = end_trailing_decisions(folded)
         if sectioned != (data.body or ""):
             data = data.model_copy(update={"body": sectioned})
         prior_paths = (
@@ -672,8 +683,29 @@ async def create_publication(
             data = data.model_copy(update={"body": annotated})
 
     async def metadata_check() -> None:
+        refusal = await repair_refusal(
+            session, data.work_item_request_id, settings, request.app.state.http_client, record=True
+        )
+        if refusal:
+            await session.commit()
+            raise crud_errors.PublicationLineageConflict(
+                refusal, "Maintenance publication authority changed."
+            )
         if patch:
             return
+        if (
+            data.work_item_request_id is not None
+            and await session.scalar(
+                select(FactoryMaintenanceAdmission.id).where(
+                    FactoryMaintenanceAdmission.repair_request_id == data.work_item_request_id
+                )
+            )
+            is not None
+        ):
+            raise crud_errors.PublicationLineageConflict(
+                "publication.repair_patch_required",
+                "A maintenance repair must publish a new commit.",
+            )
         if (
             data.work_item_request_id is None
             or data.work_item_runtime_epoch is None
@@ -733,6 +765,17 @@ async def create_publication(
                 "neither files nor pull request metadata changed",
             )
 
+    async def record_scope(agent_id: uuid.UUID, conversation_id: str) -> None:
+        await factory_publication_scope.record_scope_verdict(
+            request.app.state.sessionmaker,
+            settings,
+            request.app.state.http_client,
+            data,
+            patch,
+            agent_id=agent_id,
+            conversation_id=conversation_id,
+        )
+
     try:
         publication, created = await crud_publications.create_publication(
             session,
@@ -741,7 +784,40 @@ async def create_publication(
             metadata_check=metadata_check,
             traceparent=traceparent,
             identity_runtime=identity_runtime(request.app.state),
+            record_scope=record_scope if data.validated_changes is not None else None,
         )
+    except factory_publication_scope.ScopeDecisionRequired as exc:
+        await session.rollback()
+        if exc.created:
+            try:
+                await factory_decision_github.publish_decision(
+                    request.app.state.sessionmaker,
+                    settings,
+                    request.app.state.http_client,
+                    exc.view.id,
+                )
+            except Exception as error:  # noqa: BLE001 - delivery is reconciled later
+                logger.info(
+                    "factory decision comment left for reconciliation decision=%s reason=%s",
+                    exc.view.id,
+                    type(error).__name__,
+                )
+        raise HTTPException(
+            status.HTTP_409_CONFLICT,
+            {
+                "code": factory_publication_scope.DECISION_REQUIRED,
+                "message": f"A factory decision is required for this patch ({exc.view.reference}).",
+            },
+        ) from exc
+    except factory_publication_scope.ScopeUnavailable as exc:
+        await session.rollback()
+        raise HTTPException(
+            status.HTTP_503_SERVICE_UNAVAILABLE,
+            {
+                "code": "publication.scope_unavailable",
+                "message": "The scope of this patch could not be verified.",
+            },
+        ) from exc
     except PublicationPrecheckRefused as exc:
         raise HTTPException(
             status.HTTP_409_CONFLICT,
@@ -915,7 +991,11 @@ async def advance_publication_lineage(
             raise LookupError("publication lineage not found")
         identity = await _verified_identity(request, session, publication, data)
         first_parent_proof: VerifiedPublicationCommit | None = None
-        if publication.lineage.head_sha is None or publication.lineage.pr_number is None:
+        if (
+            publication.lineage.head_sha is None
+            or publication.lineage.pr_number is None
+            or publication.publication_mode == "base_conflict_merge"
+        ):
             repository = await lineage_repository(session, settings, publication.lineage)
             code_host = publishing_code_host(settings, request.app.state.http_client, repository)
             base_branch = await publication_base_ref(session, code_host, publication, repository)
@@ -1134,6 +1214,18 @@ async def redeem_publication_credential(
         await refused(
             status.HTTP_403_FORBIDDEN,
             "publication repository is no longer authorized for this thread",
+        )
+    maintenance_refusal = await repair_refusal(
+        session,
+        publication.execution_request_id,
+        settings,
+        request.app.state.http_client,
+        record=True,
+    )
+    if maintenance_refusal:
+        await refused(
+            status.HTTP_409_CONFLICT,
+            {"code": maintenance_refusal, "message": "Maintenance publication authority changed."},
         )
     agent = await crud_agents.get_agent(session, deployment.agent_id)
     if not policy_still_authorizes(agent, approval):

@@ -15,6 +15,7 @@ from datetime import datetime
 from typing import Any
 
 import httpx
+from curie_internal.factory_cause import PERSONAL_RESUME_RUNTIME_LIVE
 from fastapi import HTTPException
 from sqlalchemy import cast, func, select, text
 from sqlalchemy.dialects.postgresql import JSONB
@@ -30,7 +31,13 @@ from curie_api.workitems.lifecycle import (
     same_repository,
 )
 
-from . import factory_intake_notices, factory_questions, factory_rediscovery, workitem_dispatch
+from . import (
+    factory_decision_github,
+    factory_intake_notices,
+    factory_questions,
+    factory_rediscovery,
+    workitem_dispatch,
+)
 from .config import Settings, get_settings
 from .factory_admission import (
     LABEL_REFUSAL_MARKER,
@@ -80,7 +87,12 @@ from .models import (
     PersonalClaudeEnrollment,
     WorkItem,
 )
-from .personal_execution import ModelAuthMode, OwnerContext, existing_work_item_refusal
+from .personal_execution import (
+    ContextConflict,
+    ModelAuthMode,
+    OwnerContext,
+    existing_work_item_refusal,
+)
 from .workitem_dispatch import Admission, DispatchConflict
 from .workspace_policy import repository_is_allowed
 
@@ -129,6 +141,8 @@ IGNORED = {
     "installation_mismatch",
     "not_outstanding",
     "not_after_question",
+    # Decision replies (ADR 0299): a reply that changed nothing.
+    *factory_decision_github.REFUSALS,
 }
 
 
@@ -327,7 +341,7 @@ async def work_item_for(session: AsyncSession, issue: TrackerIssueRef) -> WorkIt
 
 
 def admission_result(
-    result: WorkItemOutcome | WorkItemConflict | DispatchConflict,
+    result: WorkItemOutcome | WorkItemConflict | DispatchConflict | ContextConflict,
     request_id: uuid.UUID,
 ) -> WebhookResult:
     if isinstance(result, WorkItemOutcome):
@@ -347,15 +361,30 @@ def admission_result(
 async def kickoff_work_items(
     session: AsyncSession, item_ids: Collection[uuid.UUID]
 ) -> frozenset[uuid.UUID]:
-    """The WorkItems among ``item_ids`` a Slack kickoff started (#5380).
+    """The WorkItems among ``item_ids`` no label started: a Slack kickoff's
+    (#5380) or a scheduled CI item's (ADR 0299 decision 2, #6065).
 
-    No label admitted them (no stored trigger label) and their factory Slack
-    thread's origin is ``kickoff``. A WorkItem a label later readmitted stores
-    that label, so it is not one of them.
+    No label admitted them (no stored trigger label). A kickoff's factory Slack
+    thread's origin is ``kickoff``; a scheduled one is linked from its
+    scheduled item (`factory_scheduled_intake.scheduled_work_items`). A
+    WorkItem a label later readmitted stores that label, so it is not one of
+    them.
     """
 
     if not item_ids:
         return frozenset()
+    from .factory_scheduled_intake import scheduled_work_items
+
+    scheduled = await scheduled_work_items(session, item_ids)
+    unlabeled = (
+        await session.scalars(
+            select(WorkItem.id).where(
+                WorkItem.id.in_(list(scheduled)), WorkItem.trigger_label.is_(None)
+            )
+        )
+        if scheduled
+        else ()
+    )
     found = await session.scalars(
         select(WorkItem.id)
         .join(FactorySlackThread, FactorySlackThread.work_item_id == WorkItem.id)
@@ -365,7 +394,7 @@ async def kickoff_work_items(
             FactorySlackThread.origin == "kickoff",
         )
     )
-    return frozenset(found)
+    return frozenset(found) | frozenset(unlabeled)
 
 
 def admitting_label(
@@ -374,8 +403,8 @@ def admitting_label(
     """The label whose removal cancels ``item`` (#4361 decision 10), or None.
 
     The label stored when it was admitted or last readmitted. A WorkItem a
-    Slack kickoff started (one of ``kickoff_items``, from
-    `kickoff_work_items`) has none: no label removal, earlier or later,
+    Slack kickoff or a scheduled CI item started (one of ``kickoff_items``,
+    from `kickoff_work_items`) has none: no label removal, earlier or later,
     cancels it, while closing its issue still does (#5380). Any other WorkItem
     with no stored label predates the column, when the configured GitHub
     tracker label was the only install label, so it compares with that alone.
@@ -532,7 +561,7 @@ class Selected:
     outcome: WebhookResult
     notice_reason: str | None = None
     publication_url: str | None = None
-    result: WorkItemOutcome | WorkItemConflict | DispatchConflict | None = None
+    result: WorkItemOutcome | WorkItemConflict | DispatchConflict | ContextConflict | None = None
 
 
 async def admit_selection(
@@ -546,6 +575,7 @@ async def admit_selection(
     client: httpx.AsyncClient,
     reconcile_only: bool = False,
     publications: factory_rediscovery.PassPublications | None = None,
+    verified_relabel_principal: uuid.UUID | None = None,
 ) -> Selected:
     """The trusted-selection half of admission, shared by every path (#5588 decision 7).
 
@@ -585,6 +615,7 @@ async def admit_selection(
         return Selected(ignored("work_item_present"))
     if existing is None and selection.disposition == "admit":
         facts = replace(facts, requester_principal_id=selection.principal, owner=selection.owner)
+    result: WorkItemOutcome | WorkItemConflict | DispatchConflict | ContextConflict
     # Dispatch helpers commit between WorkItem creation and request creation.
     # Keep those commits inside savepoints so the caller's issue lock remains
     # held until admission and delivery settlement commit together.
@@ -595,6 +626,15 @@ async def admit_selection(
     ) as admission:
         if selection.disposition == "mention":
             result = await workitem_dispatch.admit_revision(admission, facts)
+        elif existing is not None and verified_relabel_principal is not None:
+            result = await workitem_dispatch.admit_for_verified_owner(
+                admission,
+                facts,
+                work_item_id=existing.id,
+                principal_id=verified_relabel_principal,
+                admit=workitem_dispatch.readmit,
+            )
+            await admission.commit()
         else:
             result = await workitem_dispatch.readmit(admission, facts)
         if existing is None and isinstance(result, WorkItemOutcome):
@@ -608,6 +648,18 @@ async def admit_selection(
                 settings=settings,
             )
         outcome = admission_result(result, facts.request_id)
+    if isinstance(result, ContextConflict):
+        if result.code == "enrollment_inactive":
+            return Selected(outcome, notice_reason=result.code, result=result)
+        if result.code == "runtime_live":
+            try:
+                await verified.tracker.marked_comments.upsert_marked(
+                    ReplyTarget.on_issue(verified.tracker.issue(selection.issue_number)),
+                    f"curie-factory-resume:{selection.request_id}",
+                    f"{PERSONAL_RESUME_RUNTIME_LIVE} Remove and reapply the trigger label.",
+                )
+            except ForgeError:
+                raise FeedbackUnavailable("label_refusal_unavailable") from None
     if selection.disposition == "admit" and isinstance(result, DispatchConflict):
         reason: str | None = None
         if result.code == "personal_owner_required":
@@ -649,6 +701,7 @@ async def admit_notice(
     # again (a fresh admission) or kept (ADR 0186 decision 5).
     existing = await work_item_for(session, notice_issue(notice, registry))
     principal: uuid.UUID | None = None
+    verified_relabel_principal: uuid.UUID | None = None
     owner: OwnerContext | None = None
     if notice.disposition == "admit":
         issue = notice_issue(notice, registry)
@@ -671,7 +724,13 @@ async def admit_notice(
         reason = notice.actor_refusal
         if reason is None:
             reason = await verified.tracker.label_permission(notice)
-        if reason is None and existing is None and agent_id is not None:
+        can_resume = (
+            existing is not None
+            and existing.model_auth_mode == "personal"
+            and not reconcile_only
+            and _same_notice_identity(existing, notice, registry)
+        )
+        if reason is None and agent_id is not None and (existing is None or can_resume):
             from .factory_slack import resolve_github_requester
 
             principal = await resolve_github_requester(
@@ -680,8 +739,13 @@ async def admit_notice(
                 tracker_host=issue.host,
                 account_id=notice.sender_id,
             )
-            owner = None
-            if principal is not None and settings.factory_model_auth_mode == "personal":
+            if can_resume:
+                verified_relabel_principal = principal
+            if (
+                existing is None
+                and principal is not None
+                and settings.factory_model_auth_mode == "personal"
+            ):
                 enrollment = await session.scalar(
                     select(PersonalClaudeEnrollment).where(
                         PersonalClaudeEnrollment.principal_id == principal,
@@ -734,6 +798,7 @@ async def admit_notice(
         client=client,
         reconcile_only=reconcile_only,
         publications=publications,
+        verified_relabel_principal=verified_relabel_principal,
     )
     if selected.notice_reason is not None:
         await factory_intake_notices.record_notice(
@@ -804,7 +869,9 @@ async def cancel_notice(
         )
         if admitting is None or notice.label != admitting:
             return ignored("label_not_admitting")
-    return await cancel_work_item(session, item)
+    return await cancel_work_item(
+        session, item, retain_personal_resume=notice.action == "unlabeled"
+    )
 
 
 # Answers to the factory's questions (#5787) -----------------------------------
@@ -1183,7 +1250,10 @@ async def handle_factory_delivery(
         return ignored(audit.reason)
     try:
         registry = forges_registry(settings)
-        intake = factory_tracker(registry).config
+        tracker = registry.github_tracker()
+        if tracker is None:
+            raise FactoryRefused("tracker_unconfigured")
+        intake = tracker.config
         # A label event is judged against the labels bound on its repository
         # (#4361 decision 15), so a repository outside the allowlist is
         # refused before its surfaces are read.
@@ -1205,9 +1275,30 @@ async def handle_factory_delivery(
             mention=intake.mention,
             app_slug=await factory_app_slug(registry),
         )
-        await lock_issue(session, notice_issue(notice, registry))
         answered: WebhookResult | None = None
-        if notice.event == "issue_comment":
+        if notice.event == "issue_comment" and notice.comment_id is not None:
+            # A decision reply is decided first (ADR 0299), before the issue
+            # lock: its read back from GitHub and its authority check hold no
+            # lock. Any other comment goes on unchanged.
+            replying = notice
+            try:
+                answered = await factory_decision_github.admit_decision_reply(
+                    async_sessionmaker(session.bind, expire_on_commit=False),
+                    settings,
+                    client,
+                    issue=notice_issue(notice, registry),
+                    comment_id=notice.comment_id,
+                    claimed_body=notice.comment_body,
+                    claimed_author_id=notice.sender_id or None,
+                    tracker=lambda: _tracker(replying, registry=registry, client=client),
+                )
+            except FeedbackUnavailable:
+                # Settled with the retryable audit below, in this transaction.
+                await record_answer_retry(session, replying, registry)
+                raise
+        if answered is None:
+            await lock_issue(session, notice_issue(notice, registry))
+        if answered is None and notice.event == "issue_comment":
             # A comment is an answer first (#5787 decision 4); only a comment
             # that is not one goes on to today's mention or comment rules.
             commented = notice

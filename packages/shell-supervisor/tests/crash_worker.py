@@ -8,6 +8,7 @@ import logging
 import os
 import signal
 
+import httpx
 import redis
 from curie_channel_gateway.reply_transport import HttpReplyAdapter
 from curie_worker.binding import BindingResolver
@@ -15,6 +16,7 @@ from curie_worker.bundle_store import BundleStore
 from curie_worker.config import WorkerConfig
 from curie_worker.consumer import Consumer, refuse_unconfigured_reminder
 from curie_worker.delivery_lease import DeliveryLeaseStore
+from curie_worker.identity_authority import HttpTurnAuthorityClient
 from curie_worker.kernel.core import Kernel
 from curie_worker.markers import Markers
 from curie_worker.runner_client import RunnerClient
@@ -42,7 +44,12 @@ async def main() -> None:
     )
     sync = redis.Redis(**connection)
     engine = create_async_engine(config.database_url, pool_size=4, max_overflow=0)
-    async with Redis(**connection) as store:
+    async with Redis(**connection) as store, httpx.AsyncClient() as api_http:
+        identity_authority = HttpTurnAuthorityClient(
+            api_base_url=config.api_base_url,
+            worker_token=config.internal_worker_token,
+            client=api_http,
+        )
         client = StaticPoolSandboxClient(
             slots=[
                 StaticShellSlot(f"proof-{index}", "localhost", port, "crash-pool")
@@ -76,7 +83,10 @@ async def main() -> None:
                 sink=sink,
                 config=config,
                 markers=Markers(store, config),
-                binding=BindingResolver(engine, config),
+                binding=BindingResolver(
+                    engine, config, identity_classifier=identity_authority, http_client=api_http,
+                ),
+                identity_authority=identity_authority,
                 lock=ThreadLock(
                     store, ttl_ms=config.lock_ttl_ms, acquire_timeout_s=5, poll_interval_s=0.02
                 ),

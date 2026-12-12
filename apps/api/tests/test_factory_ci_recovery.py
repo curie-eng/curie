@@ -83,7 +83,8 @@ def _execution_at_0163(request_id: Any) -> dict[str, Any]:
                 "- 'retry_condition_reason' - 'retry_condition_retry_at' "
                 "- 'retry_condition_scope_key' - 'delivered_limits' - 'resource_gate' "
                 "- 'execution_kind' - 'recovery_candidate_id' - 'recovery_candidate_sha256' "
-                "- 'guarded_dispatch_not_before' - 'memory_rules_evidence')::text "
+                "- 'guarded_dispatch_not_before' - 'memory_rules_evidence' "
+                "- 'steering_sealed_at' - 'publication_scope_verdict')::text "
                 "AS bytes "
                 "FROM curie.execution_requests r WHERE id = :id",
                 {"id": request_id},
@@ -163,6 +164,8 @@ def test_later_green_records_item_completion_without_changing_failed_request(
     assert result["requests"][-1]["status"] == "failed"
     assert _snapshot(request_id) == before
     assert _observation(request_id)["expires_at"] == original["expires_at"]
+    assert result["maintenance_history"] == []
+    assert len(result["requests"]) == 1
     assert _stream_turns() == turns
     assert _rows("SELECT id FROM curie.publications") == publications
     assert _rows("SELECT id FROM curie.execution_request_model_usage") == []
@@ -418,7 +421,8 @@ def test_cancellation_during_green_read_cannot_commit_completion(admitted: Any) 
 
 
 @pytest.mark.parametrize(
-    "cause", ["ci_failed", "ci_fix_unpublished", "merge_conflict", "pr_closed"]
+    "cause",
+    ["ci_failed", "ci_fix_unpublished", "merge_conflict", "nightly_dispatch_refused", "pr_closed"],
 )
 def test_other_terminal_causes_never_start_recovery(admitted: Any, cause: str) -> None:
     client, github, sink = admitted

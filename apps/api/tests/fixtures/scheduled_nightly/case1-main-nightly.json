@@ -1,0 +1,656 @@
+{
+ "note": "Scheduled kind CI run 47051389100 (cron 15 6, main nightly) and its dispatched CI run 47051415522; recorded read-only.",
+ "source": {
+  "workflow": {
+   "repository": {
+    "kind": "github",
+    "host": "github.com",
+    "project_id": "1290031396",
+    "path": "curie-eng/curie"
+   },
+   "workflow_id": 364994617
+  },
+  "cron": "15 6 * * *",
+  "target_ref": "main",
+  "child_workflow_id": 307513450,
+  "job": "UI (lint + vitest + build + Playwright)",
+  "test_step": "Unit tests (vitest)"
+ },
+ "repository": {
+  "kind": "github",
+  "host": "github.com",
+  "project_id": "1290031396",
+  "path": "curie-eng/curie"
+ },
+ "exchanges": [
+  {
+   "method": "GET",
+   "url": "/actions/runs/47051389100",
+   "status": 200,
+   "json": {
+    "id": 47051389100,
+    "workflow_id": 364994617,
+    "event": "schedule",
+    "run_attempt": 1,
+    "status": "completed",
+    "head_sha": "21e5d0fc22e994b6e777d81a0c99a3641aee1a82",
+    "repository": {
+     "id": 1290031396
+    }
+   }
+  },
+  {
+   "method": "GET",
+   "url": "/actions/runs/47051389100/attempts/1/jobs?per_page=30&page=1",
+   "status": 200,
+   "json": {
+    "total_count": 3,
+    "jobs": [
+     {
+      "id": 144063916450,
+      "name": "Dispatch scheduled kind CI",
+      "status": "completed",
+      "conclusion": "success",
+      "started_at": "2026-12-03T06:37:01Z",
+      "completed_at": "2026-12-03T06:37:11Z"
+     },
+     {
+      "id": 144064017526,
+      "name": "Verify scheduled kind CI",
+      "status": "completed",
+      "conclusion": "success",
+      "started_at": "2026-12-03T06:37:14Z",
+      "completed_at": "2026-12-03T07:29:28Z"
+     },
+     {
+      "id": 144087264934,
+      "name": "Report scheduled kind CI result",
+      "status": "completed",
+      "conclusion": "success",
+      "started_at": "2026-12-03T07:29:31Z",
+      "completed_at": "2026-12-03T07:29:43Z"
+     }
+    ]
+   }
+  },
+  {
+   "method": "GET",
+   "url": "/actions/jobs/144063916450/logs",
+   "status": 302,
+   "headers": {
+    "location": "https://productionresultssa16.blob.core.windows.net/actions-results/440c1998-e8a5-8a1d-a6c4-68155be81db6/workflow-job-run-b14b8f8c-3dde-579e-b916-8dd3ca00548c/logs/job/job-logs.txt?sv=recorded&sig=redacted"
+   }
+  },
+  {
+   "method": "GET",
+   "url": "https://productionresultssa16.blob.core.windows.net/actions-results/440c1998-e8a5-8a1d-a6c4-68155be81db6/workflow-job-run-b14b8f8c-3dde-579e-b916-8dd3ca00548c/logs/job/job-logs.txt?sv=recorded&sig=redacted",
+   "status": 200,
+   "text": "﻿2026-12-03T06:37:02.0260921Z ##[group]Run set -euo pipefail\n2026-12-03T06:37:02.0261727Z \u001b[36;1mset -euo pipefail\u001b[0m\n2026-12-03T06:37:04.3147664Z shell: /usr/bin/bash -e {0}\n2026-12-03T06:37:04.3148554Z env:\n2026-12-03T06:37:04.3150807Z   GH_TOKEN: ***\n2026-12-03T06:37:04.3151303Z   GH_REPO: curie-eng/curie\n2026-12-03T06:37:04.3151630Z   EVENT_NAME: schedule\n2026-12-03T06:37:04.3151932Z   SCHEDULE: 15 6 * * *\n2026-12-03T06:37:04.3152231Z   INPUT_REF: \n2026-12-03T06:37:04.3152494Z   INPUT_NIGHTLY: \n2026-12-03T06:37:04.3153083Z ##[endgroup]\n2026-12-03T06:37:04.3452822Z ##[group]Run set -euo pipefail\n2026-12-03T06:37:04.3453214Z \u001b[36;1mset -euo pipefail\u001b[0m\n2026-12-03T06:37:04.3480922Z shell: /usr/bin/bash -e {0}\n2026-12-03T06:37:04.3481308Z env:\n2026-12-03T06:37:04.3483320Z   GH_TOKEN: ***\n2026-12-03T06:37:04.3483602Z   GH_REPO: curie-eng/curie\n2026-12-03T06:37:04.3483917Z   TARGET_REF: main\n2026-12-03T06:37:04.3484223Z   NIGHTLY: true\n2026-12-03T06:37:04.3484509Z ##[endgroup]\n"
+  },
+  {
+   "method": "GET",
+   "url": "/actions/jobs/144064017526/logs",
+   "status": 302,
+   "headers": {
+    "location": "https://productionresultssa16.blob.core.windows.net/actions-results/440c1998-e8a5-8a1d-a6c4-68155be81db6/workflow-job-run-2379d07b-3e58-558f-afd7-4ae3b3789215/logs/job/job-logs.txt?sv=recorded&sig=redacted"
+   }
+  },
+  {
+   "method": "GET",
+   "url": "https://productionresultssa16.blob.core.windows.net/actions-results/440c1998-e8a5-8a1d-a6c4-68155be81db6/workflow-job-run-2379d07b-3e58-558f-afd7-4ae3b3789215/logs/job/job-logs.txt?sv=recorded&sig=redacted",
+   "status": 200,
+   "text": "﻿2026-12-03T06:37:15.2100601Z ##[group]Run python3 - <<'PY'\n2026-12-03T06:37:15.2101989Z \u001b[36;1mpython3 - <<'PY'\u001b[0m\n2026-12-03T06:37:15.2992189Z shell: /usr/bin/bash -e {0}\n2026-12-03T06:37:15.2993524Z env:\n2026-12-03T06:37:15.3000475Z   GH_TOKEN: ***\n2026-12-03T06:37:15.3001030Z   GH_REPO: curie-eng/curie\n2026-12-03T06:37:15.3001557Z   CI_RUN_ID: 47051415522\n2026-12-03T06:37:15.3002350Z ##[endgroup]\n"
+  },
+  {
+   "method": "GET",
+   "url": "/actions/runs/47051415522",
+   "status": 200,
+   "json": {
+    "id": 47051415522,
+    "workflow_id": 307513450,
+    "event": "workflow_dispatch",
+    "run_attempt": 1,
+    "status": "completed",
+    "head_sha": "21e5d0fc22e994b6e777d81a0c99a3641aee1a82",
+    "repository": {
+     "id": 1290031396
+    },
+    "head_branch": "main",
+    "created_at": "2026-12-03T06:37:08Z",
+    "actor": {
+     "login": "github-actions[bot]",
+     "type": "Bot"
+    }
+   }
+  },
+  {
+   "method": "GET",
+   "url": "/actions/runs/47051415522/attempts/1/jobs?per_page=30&page=1",
+   "status": 200,
+   "json": {
+    "total_count": 93,
+    "jobs": [
+     {
+      "id": 144064015376,
+      "name": "UI (lint + vitest + build + Playwright)",
+      "run_id": 47051415522,
+      "run_attempt": 1,
+      "status": "completed",
+      "conclusion": "success",
+      "head_sha": "21e5d0fc22e994b6e777d81a0c99a3641aee1a82",
+      "steps": [
+       {
+        "number": 1,
+        "name": "Set up job",
+        "conclusion": "success"
+       },
+       {
+        "number": 2,
+        "name": "Initialize containers",
+        "conclusion": "success"
+       },
+       {
+        "number": 3,
+        "name": "Run actions/checkout@v7",
+        "conclusion": "success"
+       },
+       {
+        "number": 4,
+        "name": "Trust the checked out workspace in this container",
+        "conclusion": "success"
+       },
+       {
+        "number": 5,
+        "name": "Install pnpm",
+        "conclusion": "success"
+       },
+       {
+        "number": 6,
+        "name": "Back off before retrying Install pnpm",
+        "conclusion": "skipped"
+       },
+       {
+        "number": 7,
+        "name": "Install pnpm (retry)",
+        "conclusion": "skipped"
+       },
+       {
+        "number": 8,
+        "name": "Install Node",
+        "conclusion": "success"
+       },
+       {
+        "number": 9,
+        "name": "Back off before retrying Install Node",
+        "conclusion": "skipped"
+       },
+       {
+        "number": 10,
+        "name": "Install Node (retry)",
+        "conclusion": "skipped"
+       },
+       {
+        "number": 11,
+        "name": "Install dependencies",
+        "conclusion": "success"
+       },
+       {
+        "number": 12,
+        "name": "Command manifest is current",
+        "conclusion": "success"
+       },
+       {
+        "number": 13,
+        "name": "API types are current",
+        "conclusion": "success"
+       },
+       {
+        "number": 14,
+        "name": "Lint",
+        "conclusion": "success"
+       },
+       {
+        "number": 15,
+        "name": "Unit tests (vitest)",
+        "conclusion": "success"
+       },
+       {
+        "number": 16,
+        "name": "Build",
+        "conclusion": "success"
+       },
+       {
+        "number": 17,
+        "name": "E2E (Playwright, stackless)",
+        "conclusion": "success"
+       },
+       {
+        "number": 31,
+        "name": "Post Install Node",
+        "conclusion": "success"
+       },
+       {
+        "number": 32,
+        "name": "Post Install pnpm",
+        "conclusion": "success"
+       },
+       {
+        "number": 33,
+        "name": "Post Run actions/checkout@v7",
+        "conclusion": "success"
+       },
+       {
+        "number": 34,
+        "name": "Stop containers",
+        "conclusion": "success"
+       },
+       {
+        "number": 35,
+        "name": "Complete job",
+        "conclusion": "success"
+       }
+      ]
+     },
+     {
+      "id": 144064015656,
+      "name": "SRE bot adapter credential reconciliation"
+     },
+     {
+      "id": 144064015697,
+      "name": "Turn canary contract"
+     },
+     {
+      "id": 144064015733,
+      "name": "Contracts (generated TypeScript compiles)"
+     },
+     {
+      "id": 144064015737,
+      "name": "Rust (fmt + clippy)"
+     },
+     {
+      "id": 144064015738,
+      "name": "Preserve next on release merge"
+     },
+     {
+      "id": 144064015765,
+      "name": "Select end to end tiers"
+     },
+     {
+      "id": 144064015771,
+      "name": "Compose (release stack validates)"
+     },
+     {
+      "id": 144064015823,
+      "name": "Action SHA pins"
+     },
+     {
+      "id": 144064017462,
+      "name": "Commit messages (no AI attribution)"
+     },
+     {
+      "id": 144064214076,
+      "name": "Python container fixtures (pytest)"
+     },
+     {
+      "id": 144064214079,
+      "name": "Python dry run fixture (pytest)"
+     },
+     {
+      "id": 144064214107,
+      "name": "CI policy (workflow meta-tests)"
+     },
+     {
+      "id": 144064214108,
+      "name": "Build CI images (no push)"
+     },
+     {
+      "id": 144064214161,
+      "name": "E2E cluster upgrade matrix shards"
+     },
+     {
+      "id": 144064214164,
+      "name": "Python static gates"
+     },
+     {
+      "id": 144064214176,
+      "name": "Select Rust tests"
+     },
+     {
+      "id": 144064214179,
+      "name": "Build the curie release binary"
+     },
+     {
+      "id": 144064214185,
+      "name": "CLI runs on old glibc (and publishes per-commit binaries)"
+     },
+     {
+      "id": 144064214190,
+      "name": "Runtime assertion registration"
+     },
+     {
+      "id": 144064214195,
+      "name": "Forge instance regression (kind, second-gitlab)"
+     },
+     {
+      "id": 144064214200,
+      "name": "Forge instance regression (kind, stale-observation)"
+     },
+     {
+      "id": 144064214223,
+      "name": "Python pytest (shard 6/6)"
+     },
+     {
+      "id": 144064214236,
+      "name": "Python pytest (shard 2/6)"
+     },
+     {
+      "id": 144064214259,
+      "name": "Python pytest (shard 1/6)"
+     },
+     {
+      "id": 144064214287,
+      "name": "Python pytest (shard 3/6)"
+     },
+     {
+      "id": 144064214292,
+      "name": "Python pytest (shard 4/6)"
+     },
+     {
+      "id": 144064214297,
+      "name": "Forge instance regression (kind, interrupted-resources)"
+     },
+     {
+      "id": 144064214313,
+      "name": "Forge instance regression (kind, jira-sites)"
+     },
+     {
+      "id": 144064214333,
+      "name": "Build sre-bot-metrics image (no push)"
+     }
+    ]
+   }
+  },
+  {
+   "method": "GET",
+   "url": "/actions/runs/47051415522/attempts/1/jobs?per_page=30&page=2",
+   "status": 200,
+   "json": {
+    "total_count": 93,
+    "jobs": [
+     {
+      "id": 144064214337,
+      "name": "Build github-activity-github image (no push)"
+     },
+     {
+      "id": 144064214342,
+      "name": "Build sre-bot-self-upgrade image (no push)"
+     },
+     {
+      "id": 144064214369,
+      "name": "Build sre-bot-restarter image (no push)"
+     },
+     {
+      "id": 144064214379,
+      "name": "Build sre-bot-tempo image (no push)"
+     },
+     {
+      "id": 144064214391,
+      "name": "CLI builds for macOS (the fourth release target)"
+     },
+     {
+      "id": 144064214409,
+      "name": "Build sre-bot-scaler image (no push)"
+     },
+     {
+      "id": 144064214491,
+      "name": "Python pytest (shard 5/6)"
+     },
+     {
+      "id": 144064771139,
+      "name": "Rust test build"
+     },
+     {
+      "id": 144065606807,
+      "name": "Image proofs (smoke, Docker daemon, toolchain)"
+     },
+     {
+      "id": 144065663490,
+      "name": "Eval falsifiability gate (fake model, offline)"
+     },
+     {
+      "id": 144065663577,
+      "name": "E2E released chart upgrade (released install to candidate)"
+     },
+     {
+      "id": 144065663602,
+      "name": "E2E OIDC console login (real Dex)"
+     },
+     {
+      "id": 144065663615,
+      "name": "E2E parity ladder (skill + local, fake model)"
+     },
+     {
+      "id": 144065663628,
+      "name": "E2E parity ladder (local-release, fake model)"
+     },
+     {
+      "id": 144065663644,
+      "name": "E2E approval resume after worker and store restarts (kind)"
+     },
+     {
+      "id": 144065663656,
+      "name": "E2E parity ladder (cluster rung on kind, fake model)"
+     },
+     {
+      "id": 144065663705,
+      "name": "E2E rollout-free invocation and dead-consumer recovery (kind)"
+     },
+     {
+      "id": 144065663720,
+      "name": "Admitted agent runtime regressions (kind, shard 6/7)"
+     },
+     {
+      "id": 144065663751,
+      "name": "Admitted agent runtime regressions (kind, shard 2/7)"
+     },
+     {
+      "id": 144065663752,
+      "name": "Admitted agent runtime regressions (kind, shard 5/7)"
+     },
+     {
+      "id": 144065663757,
+      "name": "Admitted agent runtime regressions (kind, shard 3/7)"
+     },
+     {
+      "id": 144065663763,
+      "name": "E2E chart runtime regressions (kind, Calico, upgrade)"
+     },
+     {
+      "id": 144065663765,
+      "name": "E2E released chart upgrade negative control (nil unsafe helpers)"
+     },
+     {
+      "id": 144065663767,
+      "name": "Admitted agent runtime regressions (kind, shard 7/7)"
+     },
+     {
+      "id": 144065663790,
+      "name": "Admitted agent runtime regressions (kind, shard 1/7)"
+     },
+     {
+      "id": 144065663791,
+      "name": "E2E chart runtime regressions (kind, Calico, chart)"
+     },
+     {
+      "id": 144065663797,
+      "name": "Admitted agent runtime regressions (kind, shard 4/7)"
+     },
+     {
+      "id": 144065663807,
+      "name": "E2E chart runtime regressions (kind, Calico, workload-1)"
+     },
+     {
+      "id": 144065663808,
+      "name": "E2E scripted factory (kind, scripted model, initial-binding-2)"
+     },
+     {
+      "id": 144065663815,
+      "name": "E2E scripted factory (kind, scripted model, learned-rules)"
+     }
+    ]
+   }
+  },
+  {
+   "method": "GET",
+   "url": "/actions/runs/47051415522/attempts/1/jobs?per_page=30&page=3",
+   "status": 200,
+   "json": {
+    "total_count": 93,
+    "jobs": [
+     {
+      "id": 144065663821,
+      "name": "E2E scripted factory (kind, scripted model, scenario)"
+     },
+     {
+      "id": 144065663827,
+      "name": "E2E scripted factory (kind, scripted model, initial-binding-1)"
+     },
+     {
+      "id": 144065663856,
+      "name": "E2E scripted factory (kind, scripted model, initial-binding-3)"
+     },
+     {
+      "id": 144065663865,
+      "name": "E2E scripted factory (kind, scripted model, static-token-rotation)"
+     },
+     {
+      "id": 144065663875,
+      "name": "E2E scripted factory (kind, scripted model, jira-one-ticket)"
+     },
+     {
+      "id": 144065663888,
+      "name": "E2E chart runtime regressions (kind, Calico, workload-2)"
+     },
+     {
+      "id": 144065663896,
+      "name": "E2E scripted factory (kind, scripted model, fresh-install)"
+     },
+     {
+      "id": 144065664126,
+      "name": "E2E cluster upgrade matrix (s04)"
+     },
+     {
+      "id": 144065664140,
+      "name": "E2E cluster upgrade matrix (s01)"
+     },
+     {
+      "id": 144065664171,
+      "name": "E2E cluster upgrade matrix (s02)"
+     },
+     {
+      "id": 144065664175,
+      "name": "E2E cluster upgrade matrix (s18)"
+     },
+     {
+      "id": 144065664228,
+      "name": "E2E cluster upgrade matrix (s19)"
+     },
+     {
+      "id": 144065664256,
+      "name": "E2E cluster upgrade matrix (s13)"
+     },
+     {
+      "id": 144065664258,
+      "name": "E2E cluster upgrade matrix (s06)"
+     },
+     {
+      "id": 144065664275,
+      "name": "E2E cluster upgrade matrix (s07)"
+     },
+     {
+      "id": 144065664286,
+      "name": "E2E cluster upgrade matrix (s08)"
+     },
+     {
+      "id": 144065664290,
+      "name": "E2E cluster upgrade matrix (s14)"
+     },
+     {
+      "id": 144065664298,
+      "name": "E2E cluster upgrade matrix (s16)"
+     },
+     {
+      "id": 144065664308,
+      "name": "E2E cluster upgrade matrix (s03)"
+     },
+     {
+      "id": 144065664317,
+      "name": "E2E cluster upgrade matrix (s05)"
+     },
+     {
+      "id": 144065664323,
+      "name": "E2E cluster upgrade matrix (s11)"
+     },
+     {
+      "id": 144065664329,
+      "name": "E2E cluster upgrade matrix (s21)"
+     },
+     {
+      "id": 144065664340,
+      "name": "E2E cluster upgrade matrix (s17)"
+     },
+     {
+      "id": 144065664368,
+      "name": "E2E cluster upgrade matrix (s15)"
+     },
+     {
+      "id": 144065664387,
+      "name": "E2E cluster upgrade matrix (s20)"
+     },
+     {
+      "id": 144065664532,
+      "name": "E2E cluster upgrade matrix (s09)"
+     },
+     {
+      "id": 144066928017,
+      "name": "Rust test (partition 3/3)"
+     },
+     {
+      "id": 144066928048,
+      "name": "Rust convergence regressions (kind)"
+     },
+     {
+      "id": 144066928096,
+      "name": "Rust test (partition 1/3)"
+     },
+     {
+      "id": 144066928097,
+      "name": "Rust test (partition 2/3)"
+     }
+    ]
+   }
+  },
+  {
+   "method": "GET",
+   "url": "/actions/runs/47051415522/attempts/1/jobs?per_page=30&page=4",
+   "status": 200,
+   "json": {
+    "total_count": 93,
+    "jobs": [
+     {
+      "id": 144074949519,
+      "name": "Rust (fmt + clippy + test)"
+     },
+     {
+      "id": 144082075130,
+      "name": "Python (ruff + mypy + pytest)"
+     },
+     {
+      "id": 144087004814,
+      "name": "E2E required"
+     }
+    ]
+   }
+  }
+ ]
+}

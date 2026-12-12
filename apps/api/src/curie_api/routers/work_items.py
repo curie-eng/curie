@@ -124,6 +124,7 @@ class AcquireBody(BaseModel):
     generation: int = Field(ge=1)
     wake: workitem_dispatch.FactoryWake
     context: workitem_dispatch.FactoryContext | None
+    input_sha256: str | None = Field(default=None, pattern="^[0-9a-f]{64}$")
 
 
 class DeferBody(BaseModel):
@@ -169,6 +170,7 @@ class StartBody(BaseModel):
     sandbox_name: str = Field(min_length=1)
     context: workitem_dispatch.FactoryContext
     delivered_limits: DeliveredLimitsIn
+    input_sha256: str | None = Field(default=None, pattern="^[0-9a-f]{64}$")
 
 
 class HeartbeatBody(BaseModel):
@@ -258,6 +260,9 @@ class RunningWorkItemRequest(BaseModel):
     repository_path: str
     context: workitem_dispatch.FactoryContext | None
     refusal: workitem_dispatch.RefusalCode | None
+    conflict_head_sha: str | None = None
+    conflict_base_sha: str | None = None
+    conflict_paths: tuple[str, ...] | None = None
 
 
 class PersonalContextRequestOut(BaseModel):
@@ -392,6 +397,9 @@ async def running_work_item_request(
         repository_path=row.repository_path,
         context=row.context,
         refusal=row.refusal,
+        conflict_head_sha=row.conflict_head_sha,
+        conflict_base_sha=row.conflict_base_sha,
+        conflict_paths=row.conflict_paths,
     )
 
 
@@ -513,6 +521,7 @@ async def acquire_work_item_request(
         wake=body.wake,
         context=body.context,
         client=request.app.state.http_client,
+        input_sha256=body.input_sha256,
     )
     if isinstance(result, DispatchConflict):
         _raise_conflict(result)
@@ -528,6 +537,9 @@ async def acquire_work_item_request(
         "recovery_candidate_id": result.recovery_candidate_id,
         "resource_gate": result.resource_gate,
         "predecessor_claim_name": result.predecessor_claim_name,
+        "conflict_head_sha": result.conflict_head_sha,
+        "conflict_base_sha": result.conflict_base_sha,
+        "conflict_paths": result.conflict_paths,
     }
 
 
@@ -567,6 +579,7 @@ async def start_work_item_request(
         sandbox_name=body.sandbox_name,
         context=body.context,
         delivered_limits=body.delivered_limits.model_dump(),
+        input_sha256=body.input_sha256,
     )
     if isinstance(result, DispatchConflict):
         _raise_conflict(result)

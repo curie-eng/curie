@@ -65,7 +65,12 @@ PERMANENT = [
     "no_head_sha",
 ]
 TRANSIENT = [
-    "timeout", "observation_busy", "github_rate_limited", "github_error", "listing_incomplete"
+    "timeout",
+    "observation_busy",
+    "github_rate_limited",
+    "github_error",
+    "listing_incomplete",
+    "nightly_dispatch_checks_unavailable",
 ]
 
 
@@ -228,7 +233,14 @@ def test_bounds_are_the_planned_constants() -> None:
 
 def test_ci_causes_match_the_literal_set_in_workitems() -> None:
     assert factory_ci.CI_CAUSES == frozenset(
-        {"ci_failed", "ci_timeout", "ci_unverified", "merge_conflict", "pr_closed"}
+        {
+            "ci_failed",
+            "ci_timeout",
+            "ci_unverified",
+            "merge_conflict",
+            "nightly_dispatch_refused",
+            "pr_closed",
+        }
     )
     assert "ci_fix_unpublished" not in factory_ci.CI_CAUSES
     source = ast.parse(inspect.getsource(lifecycle.terminalize_execution))
@@ -2253,6 +2265,18 @@ def test_a_delegated_check_failing_on_the_base_is_unverified() -> None:
 
     assert verdict.kind == "unverified"
     assert verdict.reason == "delegated_ci_failed_on_base"
+
+
+def test_late_red_requires_delegated_evidence_even_with_an_attributable_failure() -> None:
+    detail = _detail(
+        _run("lint", conclusion="failure"),
+        _delegated_run(conclusion="failure"),
+        base_runs=(_run(DELEGATED, conclusion="failure", run_id=90),),
+    )
+    active = _decide(detail, 30, delegated_checks=(DELEGATED,))
+    late = _decide(detail, 30, delegated_checks=(DELEGATED,), require_complete_evidence=True)
+    assert active.kind == "failing"
+    assert (late.kind, late.reason) == ("unverified", "delegated_ci_failed_on_base")
 
 
 def test_a_delegated_status_failing_on_the_base_is_unverified() -> None:

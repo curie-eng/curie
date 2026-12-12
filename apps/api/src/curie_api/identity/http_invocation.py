@@ -59,6 +59,12 @@ from curie_api.identity.slack import (
     SlackEvidence,
     derive_registered_sender,
 )
+from curie_api.identity.source_authenticator import (
+    SourceAttestationV1,
+    SourceAuthenticatorV1,
+    SourceRegistrationV1,
+    load_source_authenticator,
+)
 from curie_api.models import (
     Agent,
     AgentAccessPolicy,
@@ -71,7 +77,11 @@ from curie_api.models import (
     Tenant,
     TenantIdentityProvider,
 )
-from curie_api.schemas.agent_access import AgentRolePolicyV1, SurfaceAccountSelectorV1
+from curie_api.schemas.agent_access import (
+    AgentRolePolicyV1,
+    RoleConfigurationV1,
+    SurfaceAccountSelectorV1,
+)
 from curie_api.schemas.http_authority import HttpSelectionV1
 from curie_api.schemas.http_identity import (
     CanonicalUUID,
@@ -209,7 +219,9 @@ class EmailReceiverRegistrationV1(FactsModel):
         return next((domain for domain in self.domains if domain.key == key), None)
 
 
-AnyReceiverRegistration = ReceiverRegistrationV1 | EmailReceiverRegistrationV1
+AnyReceiverRegistration = (
+    ReceiverRegistrationV1 | EmailReceiverRegistrationV1 | SourceRegistrationV1
+)
 
 
 def independent_human(registration: AnyReceiverRegistration, native_id: str) -> bool:
@@ -224,7 +236,7 @@ class HttpInvocationRuntime:
 
     __slots__ = (
         "_providers", "_receivers", "_receiver_keys", "_email_receivers", "_email_keys",
-        "_context_keys", "_signing_key",
+        "_context_keys", "_signing_key", "_sources",
     )
     _providers: ProviderCredentialRegistry
     _receivers: Mapping[tuple[str, int], ReceiverRegistrationV1]
@@ -233,6 +245,7 @@ class HttpInvocationRuntime:
     _email_keys: codec.IdentityKeyring
     _context_keys: codec.IdentityKeyring
     _signing_key: tuple[str, int]
+    _sources: Mapping[str, tuple[SourceRegistrationV1, SourceAuthenticatorV1]]
 
     def __new__(cls, *args: object, **kwargs: object) -> Self:
         """@spec HTTP-INVOCATION-EXECUTION-15."""
@@ -270,6 +283,7 @@ def build_http_invocation_runtime(
     *,
     signing_key: tuple[str, int],
     email_receivers: tuple[tuple[EmailReceiverRegistrationV1, bytes], ...] = (),
+    source_authenticators: tuple[SourceRegistrationV1, ...] = (),
 ) -> HttpInvocationRuntime:
     """@spec HTTP-INVOCATION-EXECUTION-1/15/29."""
     try:
@@ -277,7 +291,8 @@ def build_http_invocation_runtime(
             type(providers) is not ProviderCredentialRegistry
             or type(receiver_registrations) is not tuple or len(receiver_registrations) > 256
             or type(email_receivers) is not tuple or len(email_receivers) > 256
-            or not receiver_registrations and not email_receivers
+            or type(source_authenticators) is not tuple or len(source_authenticators) > 256
+            or not (receiver_registrations or email_receivers or source_authenticators)
             or type(context_keys) is not tuple or type(signing_key) is not tuple
             or len(signing_key) != 2
         ):
@@ -301,6 +316,7 @@ def build_http_invocation_runtime(
             receivers[pair] = registration
             receiver_keys.append((*pair, material))
         email, email_keys = _email_registrations(email_receivers, receivers, materials)
+        sources = _source_registrations(source_authenticators, slack=receivers, email=email)
         context_ring = codec.build_identity_keyring("context", context_keys)
         references = set()
         for key_id, generation, material in context_keys:
@@ -325,6 +341,7 @@ def build_http_invocation_runtime(
         ))
         object.__setattr__(runtime, "_context_keys", context_ring)
         object.__setattr__(runtime, "_signing_key", signing_key)
+        object.__setattr__(runtime, "_sources", MappingProxyType(sources))
         return runtime
     except Exception:  # noqa: BLE001 - initializer failures never disclose key material.
         raise ValueError("invalid_http_invocation_runtime") from None
@@ -399,6 +416,67 @@ def _email_registrations(
     return registrations, tuple(keys)
 
 
+def _source_registrations(
+    supplied: tuple[SourceRegistrationV1, ...],
+    *,
+    slack: Mapping[tuple[str, int], ReceiverRegistrationV1],
+    email: Mapping[tuple[str, int], EmailReceiverRegistrationV1],
+) -> dict[str, tuple[SourceRegistrationV1, SourceAuthenticatorV1]]:
+    """Keep external source registrations disjoint from built-in identities."""
+    builtins: tuple[ReceiverRegistrationV1 | EmailReceiverRegistrationV1, ...] = (
+        *slack.values(), *email.values(),
+    )
+    bindings = {binding for registration in builtins for binding in registration.binding_ids}
+    receiver_ids = {registration.receiver_id for registration in builtins}
+    scope_ids = {
+        value for registration in builtins
+        for value in (registration.channel_identity_id, registration.provider_installation_id)
+    }
+    builtin_namespace_ids = {
+        item.id for registration in slack.values()
+        for item in (registration.namespace, *registration.trusted_namespaces)
+    } | {item.id for registration in email.values() for item in registration.domains}
+    sources = {}
+    namespaces: dict[str, tuple[str, str, codec.ContextNamespaceV1]] = {}
+    for configured in supplied:
+        if type(configured) is not SourceRegistrationV1:
+            raise ValueError
+        registration = SourceRegistrationV1.model_validate(configured)
+        own_scope = {registration.channel_identity_id, registration.provider_installation_id}
+        namespace = registration.namespace
+        descriptor = (registration.tenant_id, registration.kind, namespace)
+        if (
+            registration.binding_id in bindings or registration.receiver_id in receiver_ids
+            or len(own_scope) != 2 or own_scope & scope_ids
+            or namespace.id in builtin_namespace_ids
+            or namespaces.get(namespace.id, descriptor) != descriptor
+        ):
+            raise ValueError
+        sources[registration.binding_id] = (
+            registration, load_source_authenticator(registration.authenticator),
+        )
+        bindings.add(registration.binding_id)
+        receiver_ids.add(registration.receiver_id)
+        scope_ids |= own_scope
+        namespaces[namespace.id] = descriptor
+    return sources
+
+
+def registered_external_source(
+    runtime: object, binding: AgentChannel,
+) -> SourceRegistrationV1 | None:
+    """Match an operator registration to the current target binding."""
+    if type(runtime) is not HttpInvocationRuntime:
+        return None
+    selected = runtime._sources.get(str(binding.id))
+    if selected is None:
+        return None
+    source, _ = selected
+    if source.kind != binding.kind or source.tenant_id != str(binding.tenant_id):
+        return None
+    return source
+
+
 def registers_binding_identity(
     runtime: HttpInvocationRuntime | None, *, tenant_id: uuid.UUID, kind: str, adapter: str | None,
 ) -> bool:
@@ -470,8 +548,12 @@ async def binding_requires_http_identity(
 
     So does every binding of an agent whose route map registers a selector,
     enforces requester exclusion or an exemption, or cannot be read: only HTTP
-    facts can judge those routes (ADR 0271 decision 5). @spec REQUEST-APPROVAL-5/6.
+    facts can judge those routes (ADR 0271 decision 5). A protected external
+    registration requires HTTP identity even when no authority is selected.
+    @spec REQUEST-APPROVAL-5/6 HTTP-INVOCATION-EXECUTION-33.
     """
+    if registered_external_source(runtime, binding) is not None:
+        return True
     if not await tenant_selects_http_identity(session, binding.tenant_id):
         return False
     if registers_binding_identity(
@@ -518,9 +600,12 @@ async def _roles_need_http_facts(session: AsyncSession, binding: AgentChannel) -
     if policy is None:
         return False
     return any(
-        role is not None and (role.legacy_state == "migrated" or role.filter is not None)
-        for role in (policy.roles.invocation, policy.roles.approver)
+        _role_requires_http(role) for role in (policy.roles.invocation, policy.roles.approver)
     )
+
+
+def _role_requires_http(role: RoleConfigurationV1 | None) -> bool:
+    return role is not None and (role.legacy_state == "migrated" or role.filter is not None)
 
 
 def _invalid_receiver() -> Never:
@@ -575,6 +660,7 @@ class AuthenticatedSource:
     sender: SenderV1
     agent_id: str | None = None
     address: str | None = None
+    represented: codec.ContextCanonicalV1 | None = None
 
 
 def _receiver_source(
@@ -712,6 +798,61 @@ def _email_receiver_source(
     ), proof
 
 
+async def _external_receiver_source(
+    runtime: HttpInvocationRuntime, receiver_proof: str,
+    claims: channel_token.ChannelClaims, body: Any, submitted_bytes: bytes,
+) -> tuple[SourceRegistrationV1, AuthenticatedSource, SourceAttestationV1]:
+    """@spec HTTP-INVOCATION-EXECUTION-33."""
+    configured = runtime._sources.get(claims.channel_id)
+    if configured is None or len(receiver_proof) > 16_384:
+        _invalid_receiver()
+    registration, authenticate = configured
+    if body.kind != registration.kind:
+        _invalid_receiver()
+    try:
+        async with asyncio.timeout(2):
+            result = await authenticate(receiver_proof)
+    except Exception:  # noqa: BLE001 - never expose a proof or verifier configuration.
+        _unavailable()
+    if type(result) is not SourceAttestationV1:
+        _invalid_receiver()
+    try:
+        proof = SourceAttestationV1.model_validate(result)
+    except ValueError:
+        _invalid_receiver()
+    if (
+        proof.receiver_id != registration.receiver_id
+        or proof.receiver_generation != registration.generation
+        or proof.binding_id != registration.binding_id
+        or proof.binding_generation != claims.generation
+        or proof.body_sha256 != hashlib.sha256(submitted_bytes).hexdigest()
+        or proof.delivery_id != body.delivery_id or proof.issuer != registration.issuer
+        or proof.subject != body.author
+    ):
+        _invalid_receiver()
+    return registration, _external_source(
+        registration, binding_generation=claims.generation,
+        represented=codec.ContextCanonicalV1(issuer=proof.issuer, subject=proof.subject),
+        address=body.address,
+    ), proof
+
+
+def _external_source(
+    registration: SourceRegistrationV1, *, binding_generation: int,
+    represented: codec.ContextCanonicalV1, agent_id: str | None = None, address: str | None = None,
+) -> AuthenticatedSource:
+    return AuthenticatedSource(
+        registration.binding_id, binding_generation,
+        SenderV1(
+            provider=registration.kind, channel_identity_id=registration.channel_identity_id,
+            provider_installation_id=registration.provider_installation_id,
+            namespace=NamespaceV1.model_validate(registration.namespace.model_dump()),
+            native_id=represented.subject,
+        ),
+        agent_id=agent_id, address=address, represented=represented,
+    )
+
+
 Role = Literal["invocation", "approver"]
 
 
@@ -777,6 +918,14 @@ async def capture_source(
             or source.sender.namespace not in registration.domains
         ):
             _invalid_receiver()
+    elif isinstance(registration, SourceRegistrationV1):
+        if (
+            binding.kind != registration.kind or binding.endpoint is None
+            or binding.adapter is None or role != "invocation"
+        ):
+            _invalid_receiver()
+        if config.selection.issuer != registration.issuer:
+            _unavailable()
     elif (
         (binding.kind != "slack" and not email_origin)
         or (binding_identity and (binding.adapter or "default")
@@ -800,6 +949,11 @@ async def capture_source(
     if isinstance(registration, ReceiverRegistrationV1):
         await current_slack_scope(session, registration, tenant_id)
     role_config = None if policy is None else getattr(policy.roles, role)
+    if isinstance(registration, SourceRegistrationV1) and (
+        role_config is None or not _role_requires_http(role_config)
+        or (role_config.filter is None and binding.allowed_callers is None)
+    ):
+        _deny()
     team_id = None if policy_row is None else (
         policy_row.invocation_team_id if role == "invocation" else policy_row.approver_team_id
     )
@@ -875,9 +1029,11 @@ def source_facts(
 def source_permission(
     capture: SourceCapture, binding: AgentChannel, facts: ValidatedFacts, independent_human: bool,
     original: codec.InvocationContextV1 | OriginalAssociation | None = None,
-    *, role_name: Role = "invocation",
+    *, role_name: Role = "invocation", represented: codec.ContextCanonicalV1 | None = None,
 ) -> None:
-    """@spec HTTP-INVOCATION-EXECUTION-5/15 HTTP-APPROVAL-CONTINUITY-8."""
+    """@spec HTTP-INVOCATION-EXECUTION-5/15/33 HTTP-APPROVAL-CONTINUITY-8."""
+    if represented is not None and resolved_identity(facts) != represented:
+        _deny()
     if not admission.admit(binding, [capture.sender.native_id]).allowed:
         _deny()
     role = None if capture.policy is None else getattr(capture.policy.roles, role_name)
@@ -1052,13 +1208,13 @@ async def current_http_invocation(
     if claims is None:
         _invalid_receiver()
     registration: AnyReceiverRegistration
-    verified: codec.ReceiverProofV1 | codec.EmailReceiverProofV1
+    verified: codec.ReceiverProofV1 | codec.EmailReceiverProofV1 | SourceAttestationV1
     if body.kind == "email":
         # @spec HTTP-INVOCATION-EXECUTION-29: only an email proof names an email sender.
         registration, source, verified = _email_receiver_source(
             runtime, receiver_proof, claims, body, submitted_bytes,
         )
-    else:
+    elif body.kind == "slack":
         proof = codec.verify_receiver_proof(receiver_proof, runtime._receiver_keys)
         if not isinstance(proof, codec.ReceiverProofV1):
             _invalid_receiver()
@@ -1067,6 +1223,10 @@ async def current_http_invocation(
             _invalid_receiver()
         registration, source = slack, _receiver_source(slack, proof, claims, body)
         verified = proof
+    else:
+        registration, source, verified = await _external_receiver_source(
+            runtime, receiver_proof, claims, body, submitted_bytes,
+        )
     async with current_source_authority(
         request, runtime=runtime, client=client, registration=registration, source=source,
         intent_digest=delivery_intent_digest(verified, body),
@@ -1075,16 +1235,16 @@ async def current_http_invocation(
 
 
 def delivery_intent_digest(
-    proof: codec.ReceiverProofV1 | codec.EmailReceiverProofV1, body: Any,
+    proof: codec.ReceiverProofV1 | codec.EmailReceiverProofV1 | SourceAttestationV1, body: Any,
 ) -> str:
     """The immutable delivery a receipt records, excluding the authenticated reply slot.
 
     Receiver, binding, native delivery, conversation and sender evidence come from
     the verified proof without its body digest; address, author, text and
     attachments come from the parsed body without reply_ref. A Slack redelivery
-    with a fresh placeholder is therefore the same intent. An email delivery has
-    no reply slot, so its whole body, reply_ref included, is the intent.
-    @spec HTTP-INVOCATION-EXECUTION-27/29.
+    with a fresh placeholder is therefore the same intent. Email and external
+    deliveries have no reply slot, so their intent includes reply_ref.
+    @spec HTTP-INVOCATION-EXECUTION-27/29/33.
     """
     slot = {"reply_ref"} if isinstance(proof, codec.ReceiverProofV1) else set()
     delivery = body.model_dump(mode="json", exclude=slot)
@@ -1165,7 +1325,13 @@ async def current_source_authority(
                         )
                         if current != captured:
                             raise _StaleCapture
-                        source_facts(observation.response_bytes, lookup, credential)
+                        facts = source_facts(observation.response_bytes, lookup, credential)
+                        identity = facts.identity
+                        if source.represented is not None and (
+                            identity is None or identity.issuer != source.represented.issuer
+                            or identity.subject != source.represented.subject
+                        ):
+                            _deny()
                         if (
                             preserve_inactive and original is not None
                             and original.principal is not None
@@ -1224,6 +1390,7 @@ async def current_source_authority(
                     source_permission(
                         current, binding, facts,
                         independent_human(registration, current.sender.native_id), original,
+                        represented=source.represented,
                     )
                     stable = await valkey.get(identity_fence.FENCE_KEY)
                     if isinstance(stable, bytes):
@@ -1415,16 +1582,35 @@ def invocation_source(
 def turn_invocation_source(
     runtime: HttpInvocationRuntime, context: codec.InvocationContextV1 | OriginalAssociation,
 ) -> tuple[AnyReceiverRegistration, AuthenticatedSource]:
-    """The original invoker's source: an email sender only from its email registration.
+    """Reconstruct the original invoker from the current source registration.
 
-    The turn check, and approval creation, answer and resume of an email turn
-    (ADR 0267), all reconstruct the invoker here; a Slack context keeps
-    ``invocation_source``.
-    @spec HTTP-INVOCATION-EXECUTION-16/29 HTTP-APPROVAL-CONTINUITY-4/11.
+    The turn check and approval continuity share the built-in source paths.
+    @spec HTTP-INVOCATION-EXECUTION-16/29/33 HTTP-APPROVAL-CONTINUITY-4/11.
     """
     scope = context.scope
-    if scope.provider != "email":
+    if scope.provider == "slack":
         return invocation_source(runtime, context)
+    if scope.provider != "email":
+        configured = runtime._sources.get(scope.binding_id)
+        if configured is None:
+            _invalid_receiver()
+        external, _ = configured
+        canonical = context.canonical
+        if (
+            scope.tenant_id != external.tenant_id or scope.provider != external.kind
+            or scope.channel_identity_id != external.channel_identity_id
+            or scope.provider_installation_id != external.provider_installation_id
+            or scope.namespace != external.namespace or context.independent_human is not False
+            or context.receiver_id != external.receiver_id
+            or context.receiver_generation != external.generation
+            or canonical is None or canonical.issuer != external.issuer
+            or canonical.subject != scope.native_id
+        ):
+            _invalid_receiver()
+        return external, _external_source(
+            external, binding_generation=scope.binding_generation,
+            represented=canonical, agent_id=scope.agent_id,
+        )
     registration = runtime._email_receivers.get((context.receiver_id, context.receiver_generation))
     namespace = None
     if registration is not None:

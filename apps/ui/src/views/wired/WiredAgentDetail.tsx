@@ -7,6 +7,7 @@ import { WiredAgentState } from "./WiredAgentState";
 import { WiredThreadReset } from "./WiredThreadReset";
 import { WiredAgentBehaviorPacks } from "./WiredAgentBehaviorPacks";
 import { WiredAgentFactoryProgress } from "./WiredAgentFactoryProgress";
+import { WiredFactoryAutonomy } from "./WiredFactoryAutonomy";
 import { useStore } from "../../state/store";
 import { useWired } from "../../state/wired";
 import { useAgentVersions, useVersionFiles } from "../../api/hooks";
@@ -766,6 +767,12 @@ export function WiredAgentDetail() {
           </div>
         </div>
       )}
+
+      {agentId ? (
+        <div style={{ marginTop: 16 }}>
+          <WiredFactoryAutonomy key={agentId} agentId={agentId} />
+        </div>
+      ) : null}
 
       {agentId ? (
         <div style={{ marginTop: 16 }}>

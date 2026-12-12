@@ -260,7 +260,7 @@ export function WiredEvals() {
     <div>
       <SectionTitle
         title="Evals"
-        sub="Fixed test cases run against a version + model, on demand and on every PR. This is not live traffic (see Observability)."
+        sub="Fixed test cases run against a version + model, on demand and on every PR. This is not live traffic."
         right={<CliHint noCliEquivalent={PARITY_TRACKING_ISSUE} actionIds={["eval-matrix"]} label="No CLI equivalent" />}
       />
       <form

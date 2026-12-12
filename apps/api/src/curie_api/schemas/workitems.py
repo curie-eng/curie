@@ -14,6 +14,7 @@ from pydantic import (
 )
 
 from curie_api.factory_retry_policy import RetrySafety
+from curie_api.schemas.factory_decisions import WorkItemDecisionOut
 
 
 class IssueReadContextMint(BaseModel):
@@ -97,7 +98,7 @@ class QuestionsSubmission(BaseModel):
 
     summary: Any = Field(
         default=None,
-        description="What the investigation found, 1 to 4,000 characters, including a "
+        description="What the investigation found, 1 to 600 characters, including a "
         "reproduction result when there is one.",
     )
     questions: Any = Field(
@@ -372,9 +373,24 @@ class WorkItemCiObservationOut(BaseModel):
     observed_at: datetime | None
 
 
+class WorkItemMaintenanceEventOut(BaseModel):
+    id: int
+    recorded_at: datetime
+    lineage_id: uuid.UUID
+    source_request_id: uuid.UUID
+    repair_request_id: uuid.UUID | None
+    reason: str
+    outcome: str
+    head_sha: str
+    base_ref: str | None
+    base_sha: str | None
+
+
 class WorkItemOutcomeOut(BaseModel):
     id: uuid.UUID
     agent_id: uuid.UUID
+    origin: Literal["ci_signal", "selected", "unknown"]
+    origin_workflow_id: int | None
     tracker: WorkItemTrackerOut
     repository: WorkItemRepositoryOut
     cancelled_at: datetime | None
@@ -391,6 +407,7 @@ class WorkItemOutcomeOut(BaseModel):
     # Null on the list route: CI is observed live on the detail route only.
     ci: WorkItemCiOut | None
     ci_observation: WorkItemCiObservationOut | None = None
+    maintenance_history: list[WorkItemMaintenanceEventOut] = Field(default_factory=list)
     requests: list[WorkItemRequestOut]
     # ``derive_outcome`` stays pure and leaves these null; ``_views`` fills
     # them from the factory status comment rows and phase reports.
@@ -410,6 +427,9 @@ class WorkItemOutcomeOut(BaseModel):
     # by owner loss and ordinary failures together, and the limit.
     automatic_retries_used: int
     automatic_retry_limit: int
+    # The factory decision this work item waits on, else its latest resolved
+    # one (ADR 0299). Null on the list route and when it never asked one.
+    decision: WorkItemDecisionOut | None = None
 
 
 class WorkItemOutcomeList(BaseModel):
@@ -422,6 +442,13 @@ class WorkItemOutcomeList(BaseModel):
 # final for its delivery; only an unavailable code host answers 503.
 FactorySlackSteerOutcome = Literal[
     "admitted",
+    "queued",
+    "applied",
+    "source_changed",
+    "target_mismatch",
+    "guidance_queue_full",
+    "guidance_expired",
+    "invalid_text",
     "not_mapped",
     "receipt_mismatch",
     "sender_unverified",
@@ -439,6 +466,13 @@ FactorySlackSteerOutcome = Literal[
     "authority_changed",
     "objective_too_large",
     "admission_refused",
+    # A decision reply in the run's thread (ADR 0299); it never steers.
+    "decision_applied",
+    "decision_already_decided",
+    "decision_stale",
+    "decision_not_eligible",
+    "decision_unavailable",
+    "decision_not_found",
 ]
 
 
@@ -467,7 +501,20 @@ class FactorySlackSteerOut(BaseModel):
     request_id: str | None = None
     request_status: str | None = None
     replayed: bool = False
-    pull_request_url: str | None = None
+    pull_request_url: str | None = Field(default=None, exclude_if=lambda value: value is None)
+    reason: str | None = None
+    # A decision reply's reference as the person typed it, and for
+    # ``decision_stale`` the reference of the current offer.
+    decision_reference: str | None = Field(default=None, exclude_if=lambda value: value is None)
+    current_decision_reference: str | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+
+
+class FactorySlackVoiceOut(BaseModel):
+    outcome: Literal["pending", "draft", "confirmed", "rejected", "refused"]
+    disposition: Literal["queued", "applied"] | None = None
+    replayed: bool = False
     reason: str | None = None
 
 

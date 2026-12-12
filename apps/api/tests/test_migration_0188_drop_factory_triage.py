@@ -947,9 +947,6 @@ def test_retained_triage_requests_stay_quiet_in_the_slack_progress_lane(
     ), cutoffs
 
     command.upgrade(alembic_config(), REVISION)
-    slack = RecordingSlack()
-    _progress_pass(slack)
-    assert slack.calls == []
     retired = sql_dicts(
         "SELECT work_item_id, failed_at IS NOT NULL AS failed, last_error "
         "FROM curie.factory_slack_posts WHERE kind = 'needs_person' ORDER BY work_item_id"
@@ -965,6 +962,11 @@ def test_retained_triage_requests_stay_quiet_in_the_slack_progress_lane(
         ),
         key=lambda row: str(row["work_item_id"]),
     )
+
+    command.upgrade(alembic_config(), load_window().schema_min)
+    slack = RecordingSlack()
+    _progress_pass(slack)
+    assert slack.calls == []
 
     # Liveness: the quieting is per retained request, not per thread.
     _batch(
@@ -1042,9 +1044,6 @@ def test_an_undiscovered_triage_work_item_stays_quiet_until_its_next_request(
     assert sql_rows("SELECT count(*) FROM curie.factory_slack_threads") == [(0,)]
 
     command.upgrade(alembic_config(), REVISION)
-    slack = RecordingSlack()
-    _progress_pass(slack)
-    assert slack.calls == []
     threads = sql_dicts(
         "SELECT work_item_id, first_sequence, root_ts, channel_identity, channel "
         "FROM curie.factory_slack_threads"
@@ -1062,6 +1061,11 @@ def test_an_undiscovered_triage_work_item_stays_quiet_until_its_next_request(
         ),
         key=lambda row: str(row["work_item_id"]),
     )
+
+    command.upgrade(alembic_config(), load_window().schema_min)
+    slack = RecordingSlack()
+    _progress_pass(slack)
+    assert slack.calls == []
 
     # Liveness: the next request on the WorkItem gets the thread a newly
     # discovered one would get, and the other WorkItem stays silent.

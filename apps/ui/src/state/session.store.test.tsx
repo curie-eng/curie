@@ -4,17 +4,15 @@ import userEvent from "@testing-library/user-event";
 import type { ReactNode } from "react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { ConsoleSessionGate, useConsoleSession } from "./session";
-import { useStore } from "./store";
 import { WiredProvider } from "./wired";
 import { getAgents } from "../api/client";
 import { Toast } from "../primitives";
-import { RealLogs } from "../views/obs/RealLogs";
 import { WiredSettings } from "../views/wired/WiredStubs";
 
 // The client store belongs to one signed-in identity. When another tab swaps the
 // shared session cookie and this tab adopts the new identity, nothing the old
-// identity put in the store (a logs prefill, a toast from a write that settles
-// late) may reach the new one. The tree mirrors main.tsx, over a stubbed fetch.
+// identity put in the store (a toast from a write that settles late) may reach
+// the new one. The tree mirrors main.tsx, over a stubbed fetch.
 
 const EXPIRES_AT = "2026-07-24T12:00:00+00:00";
 const principal = (id: string, name: string) => ({
@@ -83,38 +81,7 @@ async function swapToBob() {
   await waitFor(() => expect(screen.getByTestId("whoami")).toHaveTextContent(BOB.subject));
 }
 
-function ViewSandboxLogs() {
-  const { dispatch } = useStore();
-  return (
-    <button type="button" onClick={() => dispatch({ type: "openLogs", sandboxId: "sbx-alice" })}>
-      View sandbox logs
-    </button>
-  );
-}
-
 describe("ConsoleSessionGate: the client store across identities", () => {
-  it("does not carry the old identity's sandbox logs prefill into the new identity's pod dropdown", async () => {
-    routes["GET /api/observability/runners"] = () => json(200, { namespace: "curie", pods: ["pod-alice"] });
-    mount(
-      <>
-        <ViewSandboxLogs />
-        <RealLogs />
-      </>,
-    );
-    await waitFor(() => expect(screen.getByTestId("whoami")).toHaveTextContent(ALICE.subject));
-    const options = () =>
-      Array.from((screen.getByTestId("logs-pod-select") as HTMLSelectElement).options).map((o) => o.value);
-
-    await userEvent.click(screen.getByRole("button", { name: "View sandbox logs" }));
-    await waitFor(() => expect(options()).toContain("sbx-alice"));
-
-    routes["GET /api/observability/runners"] = () => json(200, { namespace: "curie", pods: ["pod-bob"] });
-    await swapToBob();
-
-    await waitFor(() => expect(options()).toContain("pod-bob"));
-    expect(options()).not.toContain("sbx-alice");
-  });
-
   it("does not show the new identity a toast from the old identity's write that settles late", async () => {
     window.history.pushState({}, "", "/settings/claude-plan");
     const absent = {

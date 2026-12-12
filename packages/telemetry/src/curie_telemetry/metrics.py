@@ -362,6 +362,10 @@ _HTTP_OPERATIONS = [
     "/agents/{agent_id}/connectors/{connector}/proxy-key",
     "/agents/{agent_id}/connectors/{connector}/peer-credential",
     "/agents/{agent_id}/cost",
+    "/agents/{agent_id}/factory-autonomy",
+    "/agents/{agent_id}/factory-autonomy/default",
+    "/agents/{agent_id}/factory-autonomy/workflow",
+    "/agents/{agent_id}/factory-autonomy/workflows",
     "/agents/{agent_id}/hook-secret",
     "/agents/{agent_id}/kill",
     "/agents/{agent_id}/memory",
@@ -402,6 +406,7 @@ _HTTP_OPERATIONS = [
     "/agents/{agent_id}/versions/{version_id}/bundle",
     "/agents/{agent_id}/versions/{version_id}/connectors",
     "/agents/{agent_id}/versions/{version_id}/files",
+    "/agents/{agent_id}/work-items/{work_item_id}/decision",
     "/approvals",
     "/approvals/principals/adapter",
     "/approvals/principals/adapter/rotate",
@@ -436,6 +441,7 @@ _HTTP_OPERATIONS = [
     "/v1/internal/identity/binding-classification/check",
     "/channel-read",
     "/channels/admission",
+    "/channels/factory-slack/mapped-root",
     "/channels/token",
     "/channels/turns",
     "/channels/turns/admission",
@@ -588,7 +594,9 @@ _HTTP_OPERATIONS = [
     "/v1/internal/work-items/requests/{request_id}/memory-rules-context/acknowledgment",
     # Factory Slack run steering (#5414) and kickoff (#5380).
     "/v1/internal/factory-slack/steer",
+    "/v1/internal/factory-slack/voice",
     "/v1/internal/factory-slack/kickoff",
+    "/v1/internal/factory-slack/publication/{work_item_id}",
     "/v1/internal/channel-read/context",
     # The thread attachment ledger (ADR 0205).
     "/v1/internal/thread-attachments/query",
@@ -596,6 +604,7 @@ _HTTP_OPERATIONS = [
     # Automated remediation nominations (AUTOMATED-REMEDIATION-6).
     "/v1/internal/remediation/nominations",
     "/v1/work-item-progress/{request_id}",
+    "/v1/work-item-progress/{request_id}/handoff",
     "/v1/work-item-progress/{request_id}/usage",
     "/v1/work-item-progress/{request_id}/verification",
     # Deliberate progress from a running turn (ADR 0130).
@@ -618,6 +627,7 @@ _HTTP_OPERATIONS = [
     "/work-items/issue-read",
     "/work-items/questions",
     "/work-items/rule-proposal",
+    "/work-items/scope",
     "/work-items/{work_item_id}",
     "/work-items/{work_item_id}/usage",
     "/work-items/{work_item_id}/retry",
@@ -737,7 +747,9 @@ _WORK_ITEM_RECONCILER_STEP_ATTRIBUTES = {
         "settle_overdue_cancellations",
         "redrive_question_rounds",
         "readmit_pending",
+        "redrive_steering",
         "drain_answer_retries",
+        "deliver_decision_comments",
         "reconcile_missed_labels",
         "poll_trackers",
         "sync_status_comments",
@@ -860,6 +872,31 @@ _METRICS: dict[str, dict[str, Any]] = {
     ),
     "curie.factory.intake.notice.oldest_owed_age_seconds": _definition(
         "gauge", "s", "Age of the oldest refused trigger-label notice awaiting delivery.", False, {}
+    ),
+    "curie.factory.scheduled.observations": _definition(
+        "counter",
+        "{run}",
+        "Scheduled CI wrapper runs settled by factory intake, by outcome and reason.",
+        True,
+        {
+            "outcome": ["admitted", "excluded", "refused"],
+            "reason": [
+                "admitted",
+                "personal_owner_required",
+                "lookback_expired",
+                "not_scheduled",
+                "wrapper_rerun",
+                "cron_not_selected",
+                "wrong_branch",
+                "no_child",
+                "job_not_failed",
+                "failed_before_tests",
+                "no_assertion",
+                "too_many_failures",
+                "already_fixed",
+                "unresolved",
+            ],
+        },
     ),
     "curie.turn.accepted": _definition(
         "counter", "{turn}", "Turns accepted for processing.", True, _TURN_ATTRIBUTES

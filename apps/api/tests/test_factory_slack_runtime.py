@@ -194,6 +194,7 @@ class FakeSlack:
     def __init__(self) -> None:
         self.calls: list[SlackCall] = []
         self.base_url = ""
+        self.public_channels: set[str] = set()
         self._failures: list[tuple[str, str | None, str]] = []
         self._lock = threading.Lock()
         self._ts = itertools.count(1)
@@ -256,6 +257,18 @@ class FakeSlack:
         return web.json_response(response)
 
     def _answer(self, method: str, params: dict[str, Any]) -> dict[str, Any]:
+        if method == "auth.test":
+            # https://docs.slack.dev/reference/methods/auth.test/
+            return {"ok": True, "team_id": TEAM, "bot_id": FACTORY_BOT_ID}
+        if method == "conversations.info":
+            # https://docs.slack.dev/reference/objects/conversation-object/
+            channel = params["channel"]
+            return {"ok": True, "channel": {
+                "id": channel, "context_team_id": TEAM, "is_channel": True,
+                "is_private": channel not in self.public_channels, "is_group": False,
+                "is_im": False, "is_mpim": False, "is_shared": False, "is_ext_shared": False,
+                "is_org_shared": False, "is_pending_ext_shared": False, "is_archived": False,
+            }}
         if method == "chat.postMessage":
             ts = self.mint_ts()
             return {
@@ -555,15 +568,16 @@ class Stack:
         assert response.status_code == 200, response.text
         return response.json()
 
-    def start(self, request_id: uuid.UUID) -> int:
+    def acquire(
+        self, request_id: uuid.UUID, *, input_sha256: str | None = None
+    ) -> httpx.Response:
         view = self.request_view(request_id)
-        generation = view["dispatch_generation"]
-        acquired = self.client.post(
+        return self.client.post(
             f"/v1/internal/work-items/requests/{request_id}/acquire",
             headers=self.internal,
             json={
                 "owner": OWNER,
-                "generation": generation,
+                "generation": view["dispatch_generation"],
                 "wake": {
                     "kind": view["reply_kind"],
                     "address": view["reply_address"],
@@ -571,18 +585,30 @@ class Stack:
                     "conversation_id": view["reply_conversation_id"],
                 },
                 "context": None,
+                "input_sha256": input_sha256,
             },
         )
+
+    def start(self, request_id: uuid.UUID, *, input_sha256: str | None = None) -> int:
+        acquired = self.acquire(request_id, input_sha256=input_sha256)
         assert acquired.status_code == 200, acquired.text
-        started = self.client.post(
+        started = self.start_acquired(request_id, acquired.json(), input_sha256=input_sha256)
+        assert started.status_code == 200, started.text
+        return int(started.json()["runtime_epoch"])
+
+    def start_acquired(
+        self, request_id: uuid.UUID, grant: dict[str, Any], *, input_sha256: str | None = None
+    ) -> httpx.Response:
+        return self.client.post(
             f"/v1/internal/work-items/requests/{request_id}/start",
             headers=self.internal,
             json={
                 "owner": OWNER,
-                "generation": generation,
+                "generation": grant["generation"],
                 "claim_name": f"claim-{request_id.hex[:12]}",
                 "sandbox_name": f"sbx-{request_id.hex[:12]}",
-                "context": acquired.json()["context"],
+                "context": grant["context"],
+                "input_sha256": input_sha256,
                 "delivered_limits": {
                     "memory_bytes": None,
                     "ephemeral_storage_bytes": None,
@@ -591,8 +617,6 @@ class Stack:
                 },
             },
         )
-        assert started.status_code == 200, started.text
-        return int(started.json()["runtime_epoch"])
 
     def finish(self, request_id: uuid.UUID, epoch: int, *, published: bool = False) -> None:
         """End a running request as the worker's settlement does.
@@ -917,7 +941,9 @@ def _stack_base(
         global _DB
         _DB = _SharedDb(client.portal, client.portal.call(_shared_engine))
         owned.callback(_release_db)
-        external = httpx.AsyncClient(transport=github)
+        external = httpx.AsyncClient(
+            transport=github, mounts={"http://127.0.0.1": httpx.AsyncHTTPTransport()}
+        )
         owned.callback(client.portal.call, external.aclose)
         client.app.state.http_client = external
         slack = FakeSlack()
@@ -971,8 +997,12 @@ def _stack_base(
 
 
 @pytest.fixture
-def stack(clean_db: None, monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Iterator[Stack]:
-    with _stack_base(monkeypatch, tmp_path, github=httpx.MockTransport(GitHubAPI().handle)) as base:
+def stack(
+    clean_db: None, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, request: pytest.FixtureRequest
+) -> Iterator[Stack]:
+    github = GitHubAPI()
+    github.visibility = getattr(request, "param", "public")
+    with _stack_base(monkeypatch, tmp_path, github=httpx.MockTransport(github.handle)) as base:
         built = Stack(
             client=base.client,
             slack=base.slack,
@@ -1619,14 +1649,15 @@ async def _switched_progress_pass(
         )
         sink = build_reply_sink(config)
         try:
-            loop = _build_factory_slack_progress(config, worker.engine, sink)
-            if loop is None:
-                return False
-            await loop.run_pass()
-            for _ in range(100):
-                if not await loop.deliver_once():
-                    break
-            return True
+            async with httpx.AsyncClient() as http:
+                loop = _build_factory_slack_progress(config, worker.engine, sink, http)
+                if loop is None:
+                    return False
+                await loop.run_pass()
+                for _ in range(100):
+                    if not await loop.deliver_once():
+                        break
+                return True
         finally:
             await sink.aclose()
 
@@ -2078,6 +2109,8 @@ class GitHubTruth(GitHubAPI):
 
     def __init__(self) -> None:
         super().__init__()
+        self.public_repository = False
+        self.check_conclusion: str | None = None
         self.accounts: dict[int, Account] = {}
         self.pulls: dict[int, dict[str, Any]] = {}
         self.paths: list[str] = []
@@ -2117,6 +2150,23 @@ class GitHubTruth(GitHubAPI):
     def handle(self, request: httpx.Request) -> httpx.Response:
         path = request.url.path
         self.paths.append(path)
+        if path == f"/repositories/{REPO_ID}" and request.method == "GET":
+            # https://docs.github.com/en/rest/repos/repos#get-a-repository
+            payload = super().handle(request).json()
+            payload.update(private=not self.public_repository,
+                           visibility="public" if self.public_repository else "private")
+            return httpx.Response(200, json=payload)
+        if path == f"/repos/{REPO}/commits/{HEAD}/check-runs":
+            # https://docs.github.com/en/rest/checks/runs#list-check-runs-for-a-git-reference
+            check = {"id": 11, "name": "unit", "head_sha": HEAD, "app": {"id": 1},
+                     "status": "completed" if self.check_conclusion else "in_progress",
+                     "conclusion": self.check_conclusion}
+            return httpx.Response(200, json={"total_count": 1, "check_runs": [check]})
+        if path == f"/repos/{REPO}/commits/{HEAD}/status":
+            # https://docs.github.com/en/rest/commits/statuses#get-the-combined-status-for-a-specific-reference
+            return httpx.Response(
+                200, json={"sha": HEAD, "state": "pending", "statuses": [], "total_count": 0}
+            )
         if request.method == "GET" and path.startswith("/user/"):
             account = self.accounts.get(int(path.removeprefix("/user/")))
             if account is None:
@@ -2995,6 +3045,7 @@ class SteeringStack(Stack):
         text_: str,
         *,
         thread_ts: str,
+        channel: str = CHANNEL,
         team: str = TEAM,
         bot_id: str | None = None,
         event_id: str | None = None,
@@ -3015,7 +3066,7 @@ class SteeringStack(Stack):
         message_ts = message_ts or f"1800000500.{next(self._ts):06d}"
         event: dict[str, Any] = {
             "type": "app_mention",
-            "channel": CHANNEL,
+            "channel": channel,
             "text": text_ if raw else f"<@{FACTORY_BOT_USER}> {text_}",
             "ts": message_ts,
             "thread_ts": thread_ts,
@@ -3376,7 +3427,7 @@ def _set_mapping_readable(stack: SteeringStack, readable: bool) -> None:
     schema = get_settings().db_schema
     verb = "GRANT SELECT ON" if readable else "REVOKE SELECT ON"
     preposition = "TO" if readable else "FROM"
-    _rows(f'{verb} "{schema}".factory_slack_threads {preposition} "{stack.role}"')
+    _rows(f'{verb} "{schema}".factory_slack_mapped_roots {preposition} "{stack.role}"')
 
 
 @contextlib.contextmanager
@@ -5332,6 +5383,13 @@ def test_grant_notice_is_owed_once_while_that_generation_is_still_active(stack: 
     assert owed[0]["posted_at"] is not None
     assert owed[0]["payload"]["issue_key"] == f"#{first}"
     assert owed[0]["payload"]["title"] == "Fix the greeting"
+    (dm,) = [
+        call
+        for call in stack.slack.calls
+        if call.method == "chat.postMessage" and call.params.get("channel") == slack_user
+    ]
+    assert "remove and reapply the issue's trigger label" in dm.text
+    assert "Slack thread if the run has an open pull request" in dm.text
     assert f"#{second}" not in json.dumps(owed[0]["payload"])
     assert _grant_rows(disconnected) == []
     assert _grant_rows(replaced) == []
@@ -5363,7 +5421,10 @@ def test_grant_notice_card_names_the_claude_plan_page(stack: Stack) -> None:
     stack.drain()
 
     card = _last_card(stack, work_item_id)
-    assert "Your Claude plan was rejected. Reconnect it on the Claude plan page." in card
+    assert "Your Claude plan was rejected." in card
+    assert "Claude plan page" in card
+    assert "remove and reapply the issue's trigger label" in card
+    assert "Slack thread if the run has an open pull request" in card
     assert "personal Claude grant was missing" not in card
     assert _replies(stack, root, NEEDS_YOU) == [
         f"{NEEDS_YOU}{cause_text('authentication_required')}"
@@ -5378,7 +5439,7 @@ def test_grant_notice_card_keeps_a_rejection_after_the_owner_reconnects(stack: S
     the Claude plan sentence. The notify reply keeps the shared cause sentence.
     """
 
-    rejection = "Your Claude plan was rejected. Reconnect it on the Claude plan page."
+    rejection = "Your Claude plan was rejected."
     _seed_receiving_identity(stack.identity)
 
     def ended_card(owner: uuid.UUID, *, active: bool, generation: int) -> tuple[str, str]:

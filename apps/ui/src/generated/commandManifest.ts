@@ -1982,6 +1982,86 @@ export const commandManifest = {
               "positional": false
             },
             {
+              "id": "public_slack_channel",
+              "long": "public-slack-channel",
+              "positional": false
+            },
+            {
+              "id": "no_public_slack_channel",
+              "long": "no-public-slack-channel",
+              "positional": false
+            },
+            {
+              "id": "api_url",
+              "long": "api-url",
+              "positional": false
+            },
+            {
+              "id": "api_key",
+              "long": "api-key",
+              "positional": false
+            },
+            {
+              "id": "dry_run",
+              "long": "dry-run",
+              "positional": false
+            }
+          ]
+        },
+        {
+          "name": "factory-autonomy",
+          "args": [
+            {
+              "id": "agent",
+              "long": "agent",
+              "positional": false
+            },
+            {
+              "id": "default_level",
+              "long": "default",
+              "positional": false
+            },
+            {
+              "id": "override_level",
+              "long": "override",
+              "positional": false
+            },
+            {
+              "id": "enroll",
+              "long": "enroll",
+              "positional": false
+            },
+            {
+              "id": "workflow_id",
+              "long": "workflow-id",
+              "positional": false
+            },
+            {
+              "id": "repository_kind",
+              "long": "repository-kind",
+              "positional": false
+            },
+            {
+              "id": "repository_host",
+              "long": "repository-host",
+              "positional": false
+            },
+            {
+              "id": "repository_id",
+              "long": "repository-id",
+              "positional": false
+            },
+            {
+              "id": "repository_path",
+              "long": "repository-path",
+              "positional": false
+            },
+            {
+              "id": "expected_version",
+              "long": "expected-version",
+              "positional": false
+            },
+            {
               "id": "api_url",
               "long": "api-url",
               "positional": false
@@ -3956,6 +4036,96 @@ export const commandManifest = {
             {
               "id": "no_slack_channel",
               "long": "no-slack-channel",
+              "positional": false
+            },
+            {
+              "id": "public_slack_channel",
+              "long": "public-slack-channel",
+              "positional": false
+            },
+            {
+              "id": "no_public_slack_channel",
+              "long": "no-public-slack-channel",
+              "positional": false
+            },
+            {
+              "id": "api_url",
+              "long": "api-url",
+              "positional": false
+            },
+            {
+              "id": "api_key",
+              "long": "api-key",
+              "positional": false
+            },
+            {
+              "id": "namespace",
+              "long": "namespace",
+              "positional": false
+            },
+            {
+              "id": "release",
+              "long": "release",
+              "positional": false
+            },
+            {
+              "id": "dry_run",
+              "long": "dry-run",
+              "positional": false
+            }
+          ]
+        },
+        {
+          "name": "factory-autonomy",
+          "args": [
+            {
+              "id": "agent",
+              "long": "agent",
+              "positional": false
+            },
+            {
+              "id": "default_level",
+              "long": "default",
+              "positional": false
+            },
+            {
+              "id": "override_level",
+              "long": "override",
+              "positional": false
+            },
+            {
+              "id": "enroll",
+              "long": "enroll",
+              "positional": false
+            },
+            {
+              "id": "workflow_id",
+              "long": "workflow-id",
+              "positional": false
+            },
+            {
+              "id": "repository_kind",
+              "long": "repository-kind",
+              "positional": false
+            },
+            {
+              "id": "repository_host",
+              "long": "repository-host",
+              "positional": false
+            },
+            {
+              "id": "repository_id",
+              "long": "repository-id",
+              "positional": false
+            },
+            {
+              "id": "repository_path",
+              "long": "repository-path",
+              "positional": false
+            },
+            {
+              "id": "expected_version",
+              "long": "expected-version",
               "positional": false
             },
             {
@@ -6280,6 +6450,16 @@ export const commandManifest = {
             {
               "id": "durations",
               "long": "durations",
+              "positional": false
+            }
+          ]
+        },
+        {
+          "name": "regenerate-voice-fixtures",
+          "args": [
+            {
+              "id": "check",
+              "long": "check",
               "positional": false
             }
           ]

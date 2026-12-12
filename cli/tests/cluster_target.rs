@@ -119,6 +119,10 @@ fn cluster_cases() -> Vec<ClusterCase> {
             args: &["factory-progress", "acme-bot", "--dry-run"],
         },
         ClusterCase {
+            name: "factory-autonomy",
+            args: &["factory-autonomy", "--agent", "acme-bot", "--dry-run"],
+        },
+        ClusterCase {
             name: "surfaces",
             args: &["surfaces", "acme-bot", "--dry-run"],
         },
@@ -402,7 +406,7 @@ fn coverage_inventory_names_every_cluster_verb() {
     let covered_names: BTreeSet<&str> = cluster_cases().iter().map(|case| case.name).collect();
 
     assert_eq!(covered_names, manifest_names);
-    assert_eq!(covered_names.len(), 44);
+    assert_eq!(covered_names.len(), 45);
 }
 
 #[test]
@@ -567,6 +571,10 @@ fn connection_backed_verbs_discover_the_file_target() {
         (
             "factory-progress",
             &["cluster", "factory-progress", "acme-bot"],
+        ),
+        (
+            "factory-autonomy",
+            &["cluster", "factory-autonomy", "--agent", "acme-bot"],
         ),
         ("surfaces", &["cluster", "surfaces", "acme-bot"]),
         (

@@ -1,5 +1,5 @@
-import { useEffect, useState, type ReactNode } from "react";
-import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { useEffect, useMemo, useState, type ReactNode } from "react";
+import { useQuery, useQueryClient, type QueryClient } from "@tanstack/react-query";
 import { C } from "../../tokens";
 import { Button, Card, CliHint, Modal, Notice, cliCommand } from "../../primitives";
 import { useStore } from "../../state/store";
@@ -30,8 +30,53 @@ import { LinkedAccounts } from "./LinkedAccounts";
 
 // Keyed by identity: a write that settles after another tab swapped the session
 // must not fill the next identity's status from the shared query client.
-const statusKey = (identity: string) => ["personal-claude-enrollment", identity] as const;
+type EnrollmentStatusKey = readonly ["personal-claude-enrollment", string];
+
+const statusKey = (identity: string): EnrollmentStatusKey => ["personal-claude-enrollment", identity];
 const POLL_MS = 5000;
+
+// The form unmounts when the person leaves this Settings section, so a ref
+// inside it would forget a write that is still running. The flight lives on
+// the query client, under this enrollment's query key, and goes away with that
+// client. Another query on the same client is a different key.
+type EnrollmentFlight = { promise?: Promise<unknown> };
+
+const enrollmentFlights = new WeakMap<QueryClient, Map<string, EnrollmentFlight>>();
+
+function enrollmentFlightMap(client: QueryClient): Map<string, EnrollmentFlight> {
+  let map = enrollmentFlights.get(client);
+  if (!map) {
+    map = new Map();
+    enrollmentFlights.set(client, map);
+  }
+  return map;
+}
+
+function enrollmentFlight(client: QueryClient, queryKey: EnrollmentStatusKey): EnrollmentFlight | undefined {
+  return enrollmentFlightMap(client).get(JSON.stringify(queryKey));
+}
+
+function claimEnrollmentFlight(
+  client: QueryClient,
+  queryKey: EnrollmentStatusKey,
+  flight: EnrollmentFlight,
+): boolean {
+  const map = enrollmentFlightMap(client);
+  const key = JSON.stringify(queryKey);
+  if (map.has(key)) return false;
+  map.set(key, flight);
+  return true;
+}
+
+function releaseEnrollmentFlight(
+  client: QueryClient,
+  queryKey: EnrollmentStatusKey,
+  flight: EnrollmentFlight,
+) {
+  const map = enrollmentFlightMap(client);
+  const key = JSON.stringify(queryKey);
+  if (map.get(key) === flight) map.delete(key);
+}
 
 const TOKEN_REFUSALS: Record<Exclude<EnrollmentTokenCheck, { ok: true }>["reason"], string> = {
   empty: "Paste the token that `claude setup-token` printed.",
@@ -130,11 +175,30 @@ function ClaudePlanBody() {
   const { dispatch } = useStore();
   const queryClient = useQueryClient();
   const [token, setToken] = useState("");
-  const [busy, setBusy] = useState(false);
+  const session = useOptionalConsoleSession();
+  const identity = session ? identityOf(session) : "none";
+  const key = useMemo(() => statusKey(identity), [identity]);
+  const [busy, setBusy] = useState(() => enrollmentFlight(queryClient, key) !== undefined);
   const [error, setError] = useState<string | null>(null);
   const [confirming, setConfirming] = useState(false);
-  const session = useOptionalConsoleSession();
-  const key = statusKey(session ? identityOf(session) : "none");
+
+  // A remount while the write is still running has to stay busy until that
+  // same promise settles. The instance that started it clears itself.
+  useEffect(() => {
+    const flight = enrollmentFlight(queryClient, key);
+    if (!flight?.promise) {
+      setBusy(false);
+      return;
+    }
+    let live = true;
+    setBusy(true);
+    void flight.promise.finally(() => {
+      if (live) setBusy(false);
+    });
+    return () => {
+      live = false;
+    };
+  }, [queryClient, key]);
 
   // The query holds status only. Polling runs while teardown is owed and stops
   // at zero.
@@ -148,24 +212,39 @@ function ClaudePlanBody() {
 
   const reload = () => queryClient.invalidateQueries({ queryKey: key });
 
-  // Run one write. The token leaves this scope only inside `send`, and the
-  // paste box is emptied whether the request succeeded or failed.
-  async function run(send: () => Promise<PersonalEnrollment>, done: string) {
+  // Run one write. The claim happens before `send`, so a second click in the
+  // same turn, or a click after this form remounts, cannot start another.
+  // The token leaves this scope only inside `send`, and the paste box is
+  // emptied whether the request succeeded or failed.
+  function run(send: () => Promise<PersonalEnrollment>, done: string) {
+    const targetKey = key;
+    const flight: EnrollmentFlight = {};
+    if (!claimEnrollmentFlight(queryClient, targetKey, flight)) return;
     setBusy(true);
     setError(null);
-    try {
-      queryClient.setQueryData(key, await send());
-      dispatch({ type: "toast", message: done });
-    } catch (e) {
-      setError(describeEnrollmentError(e));
-      if (e instanceof EnrollmentApiError && (e.status === 409 || e.status === 404)) void reload();
-    } finally {
-      setToken("");
-      setBusy(false);
-    }
+    flight.promise = (async () => {
+      try {
+        const result = await send();
+        await queryClient.cancelQueries({ queryKey: targetKey });
+        queryClient.setQueryData(targetKey, result);
+        dispatch({ type: "toast", message: done });
+      } catch (e) {
+        setError(describeEnrollmentError(e));
+        if (e instanceof EnrollmentApiError && (e.status === 409 || e.status === 404)) {
+          await queryClient.cancelQueries({ queryKey: targetKey });
+          void queryClient.invalidateQueries({ queryKey: targetKey });
+        }
+      } finally {
+        setToken("");
+        setConfirming(false);
+        releaseEnrollmentFlight(queryClient, targetKey, flight);
+        setBusy(false);
+      }
+    })();
   }
 
   function submit(intent: EnrollmentIntent, done: string) {
+    if (enrollmentFlight(queryClient, key)) return;
     if (!current) return;
     const checked = checkEnrollmentToken(token);
     if (!checked.ok) {
@@ -174,14 +253,14 @@ function ClaudePlanBody() {
       return;
     }
     const version = intent === "enroll" ? null : current.version;
-    void run(() => writePersonalEnrollment(intent, version, checked.token), done);
+    run(() => writePersonalEnrollment(intent, version, checked.token), done);
   }
 
   function disconnect() {
-    setConfirming(false);
+    if (enrollmentFlight(queryClient, key)) return;
     if (!current || current.version === null) return;
     const version = current.version;
-    void run(() => disconnectPersonalEnrollment(version), "Claude plan disconnected");
+    run(() => disconnectPersonalEnrollment(version), "Claude plan disconnected");
   }
 
   if (query.isPending) return <Notice>Loading…</Notice>;
@@ -299,7 +378,7 @@ function ClaudePlanBody() {
             </div>
             <div style={{ display: "flex", gap: 8, justifyContent: "flex-end" }}>
               <Button label="Cancel" testId="claude-plan-disconnect-cancel" onClick={() => setConfirming(false)} />
-              <Button label="Disconnect" variant="danger" testId="claude-plan-disconnect-confirm" onClick={disconnect} />
+              <Button label="Disconnect" variant="danger" testId="claude-plan-disconnect-confirm" disabled={busy} onClick={disconnect} />
             </div>
           </div>
         </Modal>
@@ -308,12 +387,12 @@ function ClaudePlanBody() {
   );
 }
 
-// An operator (login-code) session cannot call the owner API, which accepts only
-// a principal session, so it gets the prompt and no form. Linked accounts (#5719)
-// join this section as further cards below the plan.
+// The owner API accepts only a principal session. A missing session (null
+// outside the sign-in gate) and every other kind get the prompt and no form.
+// Linked accounts join this section as further cards below the plan.
 export function WiredClaudePlan() {
   const session = useOptionalConsoleSession();
-  const principal = session === null || session.kind === "principal";
+  const principal = session?.kind === "principal";
   return (
     <div data-testid="claude-plan-section" style={{ display: "flex", flexDirection: "column", gap: 16 }}>
       {principal ? <><ClaudePlanBody /><LinkedAccounts /></> : <SignInPrompt />}

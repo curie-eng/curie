@@ -85,6 +85,7 @@ from ..workitem_dispatch import (
     parse_work_item_event_id,
 )
 from ..workspace import (
+    ConflictAncestryRefused,
     WorkspaceDependencyUnavailable,
     WorkspacePreparationError,
     WorkspaceSelectionRefused,
@@ -92,6 +93,8 @@ from ..workspace import (
 )
 
 if TYPE_CHECKING:
+    from curie_internal.factory_scope import ChangedPath
+
     from .core import Kernel
 
 from . import (
@@ -497,23 +500,30 @@ async def _attempt_turn(
                 rejection.hard,
             )
         parsed_execute = parse_work_item_event_id(qevent.event_id)
+        # #5690: one idle-route pass before the first defer of an unstarted
+        # execute. Admission, invalid, budget, and retry refusals still defer.
+        unstarted_execute: WorkItemRun | None = None
         if parsed_execute is not None and parsed_execute.kind in {"execute"}:
-            run = self._work_item_runs.get(parsed_execute.request_id)
-            if run is not None and not run.started:
-                release_order()
-                try:
-                    await run.defer(
-                        "admission_unavailable" if rejection is None else "capacity",
-                        capacity=rejection is not None,
-                        start_failure_detail=None,
-                    )
-                except WorkItemConflict as exc:
-                    logger.info(
-                        "work-item admission defer refused for %s: %s",
-                        qevent.event_id,
-                        exc.code,
-                    )
-                raise failures._WorkItemDeferred() from None
+            candidate_run = self._work_item_runs.get(parsed_execute.request_id)
+            if candidate_run is not None and not candidate_run.started:
+                unstarted_execute = candidate_run
+
+        async def defer_unstarted_execute(reason: str, *, capacity: bool) -> None:
+            assert unstarted_execute is not None
+            release_order()
+            try:
+                await unstarted_execute.defer(
+                    reason,
+                    capacity=capacity,
+                    start_failure_detail=None,
+                )
+            except WorkItemConflict as conflict:
+                logger.info(
+                    "work-item admission defer refused for %s: %s",
+                    qevent.event_id,
+                    conflict.code,
+                )
+            raise failures._WorkItemDeferred() from None
 
         async def capacity_refusal() -> failures.TurnOutcome:
             # Started factory continuations wait in the driving loop:
@@ -526,7 +536,15 @@ async def _attempt_turn(
                 return failures.TurnOutcome(terminal_ok=False, classification="sandbox-capacity")
             return await capacity_response()
 
+        async def defer_or_refuse(outcome: str) -> failures.TurnOutcome:
+            self._record_pressure_outcome(outcome)
+            if unstarted_execute is not None:
+                await defer_unstarted_execute("capacity", capacity=True)
+            return await capacity_refusal()
+
         if rejection is None:
+            if unstarted_execute is not None:
+                await defer_unstarted_execute("admission_unavailable", capacity=False)
             if (
                 self._is_approval_resume(qevent.event_id)
                 and self._run_for_event(qevent.event_id) is not None
@@ -542,12 +560,10 @@ async def _attempt_turn(
             raise
 
         if pressure_retried:
-            self._record_pressure_outcome("reclaimed-retry-refused")
-            return await capacity_refusal()
+            return await defer_or_refuse("reclaimed-retry-refused")
 
         if not capacity_rejection_is_valid(rejection):
-            self._record_pressure_outcome("refused-invalid-quota")
-            return await capacity_refusal()
+            return await defer_or_refuse("refused-invalid-quota")
 
         pressure_started = clock.time.monotonic()
         current_remaining = (
@@ -555,8 +571,7 @@ async def _attempt_turn(
         )
         required = constants._PRESSURE_CEILING_S + self._substrate.claim_timeout_seconds
         if current_remaining is None or current_remaining < required:
-            self._record_pressure_outcome("refused-no-budget")
-            return await capacity_refusal()
+            return await defer_or_refuse("refused-no-budget")
 
         reclaimed = await self._reclaim_idle_route(
             thread_key,
@@ -564,13 +579,11 @@ async def _attempt_turn(
             remaining_s=current_remaining,
         )
         if not reclaimed.reclaimed:
-            self._record_pressure_outcome(reclaimed.outcome)
-            return await capacity_refusal()
+            return await defer_or_refuse(reclaimed.outcome)
 
         retry_remaining = current_remaining - (clock.time.monotonic() - pressure_started)
         if retry_remaining <= 0:
-            self._record_pressure_outcome("timeout")
-            return await capacity_refusal()
+            return await defer_or_refuse("timeout")
         logger.info(
             "idle route reclamation freed sandbox capacity; retrying event %s",
             qevent.event_id,
@@ -657,7 +670,11 @@ async def _attempt_turn(
         )
         return failures.TurnOutcome(
             terminal_ok=False,
-            classification="workspace-error",
+            classification=(
+                "conflict-ancestry-refused"
+                if isinstance(exc, ConflictAncestryRefused)
+                else "workspace-error"
+            ),
             workspace_stage_timeout=isinstance(exc, WorkspaceStageTimeout),
             workspace_dependency_unavailable=isinstance(exc, WorkspaceDependencyUnavailable),
             error_message=" ".join(redact_text(str(exc)).split())[
@@ -1017,7 +1034,7 @@ async def _attempt_turn(
                 )
             else:
                 try:
-                    await self._retain_and_validate_publication_snapshot(
+                    changes = await self._retain_and_validate_publication_snapshot(
                         qevent,
                         thread_key,
                         snapshot,
@@ -1028,6 +1045,7 @@ async def _attempt_turn(
                             else snapshot_budget_s - (clock.time.monotonic() - snapshot_started)
                         ),
                     )
+                    outcome.publication_changes = changes
                     outcome.publication_snapshot = snapshot
                     outcome.ui_evidence = await capture_ui_evidence(
                         self._runner,
@@ -1066,7 +1084,7 @@ async def _retain_and_validate_publication_snapshot(
     snapshot: RunnerWorkspaceSnapshot,
     run: WorkItemRun | None,
     remaining_s: float | None,
-) -> None:
+) -> tuple[ChangedPath, ...]:
     """Retain the snapshot as a private candidate, then validate it (#5428).
 
     The capture runs first, and only for the owned, started WorkItem run of
@@ -1139,7 +1157,7 @@ async def _retain_and_validate_publication_snapshot(
             "publication-validation",
             "managed workspace coordinator is unavailable",
         )
-    await asyncio.to_thread(
+    return await asyncio.to_thread(
         validate_snapshot_against_base,
         self._workspace,
         thread_key=thread_key,
@@ -1149,6 +1167,7 @@ async def _retain_and_validate_publication_snapshot(
         git_timeout_seconds=(self._config.publication_git_command_timeout_seconds),
         protected_paths=self._config.publication_protected_paths,
         allow_dependency_additions=self._config.publication_allow_dependency_additions,
+        conflict_workspace=run.conflict_workspace if run is not None else None,
     )
 
 
@@ -1413,6 +1432,22 @@ async def _start_progress_pump(
     )
 
 
+# The factory policy stop (ADR 0299). Its closing frame's structured result
+# reads ``{"outcome": "decision_pending", ...}`` when a person must decide.
+_SCOPE_TOOL_NAME = "mcp__curie__propose_repair_scope"
+
+
+def _stopped_for_decision(frame: SideEffectFlag) -> bool:
+    """Whether ``frame`` closes a policy stop that recorded a decision."""
+
+    return (
+        frame.tool == _SCOPE_TOOL_NAME
+        and frame.failed is False
+        and isinstance(frame.result, dict)
+        and frame.result.get("outcome") == "decision_pending"
+    )
+
+
 async def _apply_frame(
     self: Kernel,
     frame: OutboundEvent,
@@ -1437,6 +1472,12 @@ async def _apply_frame(
             # The closing frame of an ask whose result was not an error. The
             # opening frame carries ``failed`` None and says nothing yet.
             acc.questions_ask_succeeded = True
+        elif _stopped_for_decision(frame):
+            # ADR 0299: a policy stop that recorded a decision ends the turn.
+            # It is its own signal, not a question round, so no request view
+            # (an older API reads no decision as ``questions_posted`` false)
+            # can re-prompt it to publish.
+            acc.decision_pending = True
         # Persist immediately on the first side-effect frame so a crash before
         # done still blocks auto-retry. Unchanged by ADR-0117: this latches on
         # the FIRST frame and the rule reads presence, so a stream carrying one
@@ -1575,6 +1616,7 @@ async def _finish(
             status=acc.status,
             tools_called=frozenset(acc.tools_called),
             questions_ask_succeeded=acc.questions_ask_succeeded,
+            decision_pending=acc.decision_pending,
             assistant_text=acc.rendered(),
             runner_ended=True,
             retry_condition=acc.retry_condition,
@@ -1596,6 +1638,7 @@ async def _finish(
             approval_display=acc.approval_display,
             tools_called=frozenset(acc.tools_called),
             questions_ask_succeeded=acc.questions_ask_succeeded,
+            decision_pending=acc.decision_pending,
             assistant_text=acc.rendered(),
             runner_ended=True,
             retry_condition=acc.retry_condition,

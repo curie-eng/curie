@@ -59,6 +59,18 @@
             "title": "Generation",
             "type": "integer"
           },
+          "input_sha256": {
+            "anyOf": [
+              {
+                "pattern": "^[0-9a-f]{64}$",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Input Sha256"
+          },
           "owner": {
             "minLength": 1,
             "title": "Owner",
@@ -1435,6 +1447,17 @@
             ],
             "title": "Execution Deadline Seconds"
           },
+          "factory_public_slack_channel": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Factory Public Slack Channel"
+          },
           "factory_slack_channel": {
             "anyOf": [
               {
@@ -1750,6 +1773,18 @@
               }
             ],
             "title": "Execution Deadline Seconds"
+          },
+          "factory_public_slack_channel": {
+            "anyOf": [
+              {
+                "pattern": "^[CG][A-Z0-9]{6,}$",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Factory Public Slack Channel"
           },
           "factory_slack_channel": {
             "anyOf": [
@@ -6050,6 +6085,19 @@
         "title": "Capability",
         "type": "object"
       },
+      "ChangeStatus": {
+        "enum": [
+          "added",
+          "modified",
+          "deleted",
+          "renamed_from",
+          "renamed_to",
+          "copied_from",
+          "copied_to",
+          "mode_changed"
+        ],
+        "type": "string"
+      },
       "ChannelAddress": {
         "additionalProperties": false,
         "properties": {
@@ -7590,40 +7638,6 @@
           "size_bytes"
         ],
         "title": "Completion",
-        "type": "object"
-      },
-      "CompletionContractOut": {
-        "description": "How the execution completes: by a pull request (``implementation``), or\nby publishing a retained publication candidate with no model run\n(``publication_recovery``, #5429).\n\n``execution`` is the ADR 0278 binding of an ``implementation`` execution.\nA ``publication_recovery`` answer carries none: that process runs no\nmodel, so it waits for no requester context.",
-        "properties": {
-          "completion_contract": {
-            "enum": [
-              "implementation",
-              "publication_recovery"
-            ],
-            "title": "Completion Contract",
-            "type": "string"
-          },
-          "execution": {
-            "anyOf": [
-              {
-                "$ref": "#/components/schemas/ExecutionBindingOut"
-              },
-              {
-                "type": "null"
-              }
-            ]
-          },
-          "rule_proposal": {
-            "title": "Rule Proposal",
-            "type": "boolean"
-          }
-        },
-        "required": [
-          "completion_contract",
-          "execution",
-          "rule_proposal"
-        ],
-        "title": "CompletionContractOut",
         "type": "object"
       },
       "ConnectorManifests": {
@@ -10208,6 +10222,458 @@
         "title": "ExecutionSample",
         "type": "object"
       },
+      "FactoryAutonomyActorOut": {
+        "properties": {
+          "id": {
+            "title": "Id",
+            "type": "string"
+          },
+          "login": {
+            "title": "Login",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "login"
+        ],
+        "title": "FactoryAutonomyActorOut",
+        "type": "object"
+      },
+      "FactoryAutonomyConflict": {
+        "properties": {
+          "detail": {
+            "$ref": "#/components/schemas/FactoryAutonomyConflictDetail"
+          }
+        },
+        "required": [
+          "detail"
+        ],
+        "title": "FactoryAutonomyConflict",
+        "type": "object"
+      },
+      "FactoryAutonomyConflictDetail": {
+        "properties": {
+          "code": {
+            "const": "policy_version_conflict",
+            "title": "Code",
+            "type": "string"
+          },
+          "current": {
+            "$ref": "#/components/schemas/FactoryAutonomyOut"
+          },
+          "current_version": {
+            "title": "Current Version",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "code",
+          "current_version",
+          "current"
+        ],
+        "title": "FactoryAutonomyConflictDetail",
+        "type": "object"
+      },
+      "FactoryAutonomyDefaultIn": {
+        "additionalProperties": false,
+        "description": "Set the factory default; ``expected_version`` is the version last read.",
+        "properties": {
+          "expected_version": {
+            "maximum": 2147483647.0,
+            "minimum": 0.0,
+            "title": "Expected Version",
+            "type": "integer"
+          },
+          "level": {
+            "maximum": 4.0,
+            "minimum": 0.0,
+            "title": "Level",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "level",
+          "expected_version"
+        ],
+        "title": "FactoryAutonomyDefaultIn",
+        "type": "object"
+      },
+      "FactoryAutonomyDefaultOut": {
+        "properties": {
+          "level": {
+            "maximum": 4.0,
+            "minimum": 0.0,
+            "title": "Level",
+            "type": "integer"
+          },
+          "updated_at": {
+            "anyOf": [
+              {
+                "format": "date-time",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Updated At"
+          },
+          "updated_by": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/FactoryAutonomyActorOut"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "level",
+          "updated_by",
+          "updated_at"
+        ],
+        "title": "FactoryAutonomyDefaultOut",
+        "type": "object"
+      },
+      "FactoryAutonomyEffectiveOut": {
+        "properties": {
+          "level": {
+            "maximum": 4.0,
+            "minimum": 0.0,
+            "title": "Level",
+            "type": "integer"
+          },
+          "source": {
+            "enum": [
+              "default",
+              "override"
+            ],
+            "title": "Source",
+            "type": "string"
+          }
+        },
+        "required": [
+          "level",
+          "source"
+        ],
+        "title": "FactoryAutonomyEffectiveOut",
+        "type": "object"
+      },
+      "FactoryAutonomyEnrollIn": {
+        "additionalProperties": false,
+        "description": "Enroll one CI workflow; it starts at the pilot override.",
+        "properties": {
+          "repository": {
+            "$ref": "#/components/schemas/FactoryAutonomyRepositoryIn"
+          },
+          "workflow_id": {
+            "maximum": 9007199254740991.0,
+            "minimum": 1.0,
+            "title": "Workflow Id",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "repository",
+          "workflow_id"
+        ],
+        "title": "FactoryAutonomyEnrollIn",
+        "type": "object"
+      },
+      "FactoryAutonomyLevelOut": {
+        "properties": {
+          "description": {
+            "title": "Description",
+            "type": "string"
+          },
+          "level": {
+            "maximum": 4.0,
+            "minimum": 0.0,
+            "title": "Level",
+            "type": "integer"
+          },
+          "name": {
+            "title": "Name",
+            "type": "string"
+          }
+        },
+        "required": [
+          "level",
+          "name",
+          "description"
+        ],
+        "title": "FactoryAutonomyLevelOut",
+        "type": "object"
+      },
+      "FactoryAutonomyOut": {
+        "description": "The factory's whole policy: send ``version`` back as ``expected_version``.",
+        "properties": {
+          "always_ask": {
+            "title": "Always Ask",
+            "type": "string"
+          },
+          "default": {
+            "$ref": "#/components/schemas/FactoryAutonomyDefaultOut"
+          },
+          "levels": {
+            "items": {
+              "$ref": "#/components/schemas/FactoryAutonomyLevelOut"
+            },
+            "title": "Levels",
+            "type": "array"
+          },
+          "version": {
+            "title": "Version",
+            "type": "integer"
+          },
+          "workflows": {
+            "items": {
+              "$ref": "#/components/schemas/FactoryAutonomyWorkflowOut"
+            },
+            "title": "Workflows",
+            "type": "array"
+          }
+        },
+        "required": [
+          "version",
+          "default",
+          "workflows",
+          "levels",
+          "always_ask"
+        ],
+        "title": "FactoryAutonomyOut",
+        "type": "object"
+      },
+      "FactoryAutonomyRefusal": {
+        "properties": {
+          "detail": {
+            "$ref": "#/components/schemas/FactoryAutonomyRefusalDetail"
+          }
+        },
+        "required": [
+          "detail"
+        ],
+        "title": "FactoryAutonomyRefusal",
+        "type": "object"
+      },
+      "FactoryAutonomyRefusalDetail": {
+        "properties": {
+          "code": {
+            "enum": [
+              "factory_not_found",
+              "workflow_not_enrolled",
+              "repository_not_bound",
+              "pilot_workflow_already_enrolled"
+            ],
+            "title": "Code",
+            "type": "string"
+          },
+          "message": {
+            "title": "Message",
+            "type": "string"
+          }
+        },
+        "required": [
+          "code",
+          "message"
+        ],
+        "title": "FactoryAutonomyRefusalDetail",
+        "type": "object"
+      },
+      "FactoryAutonomyRepositoryIdentity": {
+        "additionalProperties": false,
+        "description": "A repository by its immutable identity; the path never decides identity.",
+        "properties": {
+          "host": {
+            "maxLength": 512,
+            "minLength": 1,
+            "title": "Host",
+            "type": "string"
+          },
+          "kind": {
+            "maxLength": 512,
+            "minLength": 1,
+            "title": "Kind",
+            "type": "string"
+          },
+          "project_id": {
+            "maxLength": 512,
+            "minLength": 1,
+            "title": "Project Id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "kind",
+          "host",
+          "project_id"
+        ],
+        "title": "FactoryAutonomyRepositoryIdentity",
+        "type": "object"
+      },
+      "FactoryAutonomyRepositoryIn": {
+        "additionalProperties": false,
+        "properties": {
+          "host": {
+            "maxLength": 512,
+            "minLength": 1,
+            "title": "Host",
+            "type": "string"
+          },
+          "kind": {
+            "maxLength": 512,
+            "minLength": 1,
+            "title": "Kind",
+            "type": "string"
+          },
+          "path": {
+            "maxLength": 1024,
+            "minLength": 1,
+            "title": "Path",
+            "type": "string"
+          },
+          "project_id": {
+            "maxLength": 512,
+            "minLength": 1,
+            "title": "Project Id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "kind",
+          "host",
+          "project_id",
+          "path"
+        ],
+        "title": "FactoryAutonomyRepositoryIn",
+        "type": "object"
+      },
+      "FactoryAutonomyRepositoryOut": {
+        "properties": {
+          "host": {
+            "title": "Host",
+            "type": "string"
+          },
+          "kind": {
+            "title": "Kind",
+            "type": "string"
+          },
+          "path": {
+            "title": "Path",
+            "type": "string"
+          },
+          "project_id": {
+            "title": "Project Id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "kind",
+          "host",
+          "project_id",
+          "path"
+        ],
+        "title": "FactoryAutonomyRepositoryOut",
+        "type": "object"
+      },
+      "FactoryAutonomyWorkflowIn": {
+        "additionalProperties": false,
+        "description": "Set one enrolled workflow's override, or ``inherit`` to follow the default.",
+        "properties": {
+          "expected_version": {
+            "maximum": 2147483647.0,
+            "minimum": 0.0,
+            "title": "Expected Version",
+            "type": "integer"
+          },
+          "override": {
+            "anyOf": [
+              {
+                "const": "inherit",
+                "type": "string"
+              },
+              {
+                "maximum": 4.0,
+                "minimum": 0.0,
+                "type": "integer"
+              }
+            ],
+            "title": "Override"
+          },
+          "repository": {
+            "$ref": "#/components/schemas/FactoryAutonomyRepositoryIdentity"
+          },
+          "workflow_id": {
+            "maximum": 9007199254740991.0,
+            "minimum": 1.0,
+            "title": "Workflow Id",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "repository",
+          "workflow_id",
+          "override",
+          "expected_version"
+        ],
+        "title": "FactoryAutonomyWorkflowIn",
+        "type": "object"
+      },
+      "FactoryAutonomyWorkflowOut": {
+        "properties": {
+          "effective": {
+            "$ref": "#/components/schemas/FactoryAutonomyEffectiveOut"
+          },
+          "enrolled_at": {
+            "format": "date-time",
+            "title": "Enrolled At",
+            "type": "string"
+          },
+          "override": {
+            "anyOf": [
+              {
+                "const": "inherit",
+                "type": "string"
+              },
+              {
+                "maximum": 4.0,
+                "minimum": 0.0,
+                "type": "integer"
+              }
+            ],
+            "title": "Override"
+          },
+          "repository": {
+            "$ref": "#/components/schemas/FactoryAutonomyRepositoryOut"
+          },
+          "updated_at": {
+            "format": "date-time",
+            "title": "Updated At",
+            "type": "string"
+          },
+          "updated_by": {
+            "$ref": "#/components/schemas/FactoryAutonomyActorOut"
+          },
+          "workflow_id": {
+            "title": "Workflow Id",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "repository",
+          "workflow_id",
+          "override",
+          "effective",
+          "enrolled_at",
+          "updated_by",
+          "updated_at"
+        ],
+        "title": "FactoryAutonomyWorkflowOut",
+        "type": "object"
+      },
       "FactoryContext": {
         "additionalProperties": false,
         "properties": {
@@ -10255,6 +10721,317 @@
           "adapter"
         ],
         "title": "FactoryContext",
+        "type": "object"
+      },
+      "FactoryDecisionActorOut": {
+        "description": "The code host account that decided: immutable id and the login it had.",
+        "properties": {
+          "id": {
+            "title": "Id",
+            "type": "string"
+          },
+          "login": {
+            "title": "Login",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "login"
+        ],
+        "title": "FactoryDecisionActorOut",
+        "type": "object"
+      },
+      "FactoryDecisionAuthRefusal": {
+        "properties": {
+          "detail": {
+            "title": "Detail",
+            "type": "string"
+          }
+        },
+        "required": [
+          "detail"
+        ],
+        "title": "FactoryDecisionAuthRefusal",
+        "type": "object"
+      },
+      "FactoryDecisionEffectiveOut": {
+        "description": "The workflow's effective level when the offer was made, and where it came from.",
+        "properties": {
+          "level": {
+            "title": "Level",
+            "type": "integer"
+          },
+          "name": {
+            "title": "Name",
+            "type": "string"
+          },
+          "policy_version": {
+            "title": "Policy Version",
+            "type": "integer"
+          },
+          "source": {
+            "enum": [
+              "default",
+              "override"
+            ],
+            "title": "Source",
+            "type": "string"
+          }
+        },
+        "required": [
+          "level",
+          "name",
+          "source",
+          "policy_version"
+        ],
+        "title": "FactoryDecisionEffectiveOut",
+        "type": "object"
+      },
+      "FactoryDecisionIn": {
+        "additionalProperties": false,
+        "description": "One answer to the decision the console showed.\n\n``question_version`` and ``displayed_level`` are what the person saw; a\nrefreshed offer answers ``stale``. ``request_key`` names this submission:\nsending it again returns the recorded result.",
+        "properties": {
+          "choice": {
+            "enum": [
+              "once",
+              "always"
+            ],
+            "title": "Choice",
+            "type": "string"
+          },
+          "decision_id": {
+            "format": "uuid",
+            "title": "Decision Id",
+            "type": "string"
+          },
+          "displayed_level": {
+            "anyOf": [
+              {
+                "maximum": 4.0,
+                "minimum": 0.0,
+                "type": "integer"
+              },
+              {
+                "const": "unknown",
+                "type": "string"
+              }
+            ],
+            "title": "Displayed Level"
+          },
+          "question_version": {
+            "minimum": 1.0,
+            "title": "Question Version",
+            "type": "integer"
+          },
+          "request_key": {
+            "format": "uuid",
+            "title": "Request Key",
+            "type": "string"
+          }
+        },
+        "required": [
+          "decision_id",
+          "question_version",
+          "choice",
+          "displayed_level",
+          "request_key"
+        ],
+        "title": "FactoryDecisionIn",
+        "type": "object"
+      },
+      "FactoryDecisionLevelOut": {
+        "description": "One autonomy level by name, and the decisions it permits.",
+        "properties": {
+          "level": {
+            "title": "Level",
+            "type": "integer"
+          },
+          "name": {
+            "title": "Name",
+            "type": "string"
+          },
+          "permits": {
+            "title": "Permits",
+            "type": "string"
+          }
+        },
+        "required": [
+          "level",
+          "name",
+          "permits"
+        ],
+        "title": "FactoryDecisionLevelOut",
+        "type": "object"
+      },
+      "FactoryDecisionOut": {
+        "description": "An applied answer and the decision as it now stands.",
+        "properties": {
+          "decision": {
+            "$ref": "#/components/schemas/WorkItemDecisionOut"
+          },
+          "result": {
+            "enum": [
+              "allowed_once",
+              "always_allowed"
+            ],
+            "title": "Result",
+            "type": "string"
+          }
+        },
+        "required": [
+          "result",
+          "decision"
+        ],
+        "title": "FactoryDecisionOut",
+        "type": "object"
+      },
+      "FactoryDecisionOutcomeOut": {
+        "properties": {
+          "actor": {
+            "$ref": "#/components/schemas/FactoryDecisionActorOut"
+          },
+          "choice": {
+            "enum": [
+              "once",
+              "always"
+            ],
+            "title": "Choice",
+            "type": "string"
+          },
+          "policy_version": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Policy Version"
+          },
+          "resolved_at": {
+            "format": "date-time",
+            "title": "Resolved At",
+            "type": "string"
+          },
+          "surface": {
+            "enum": [
+              "github",
+              "slack",
+              "console"
+            ],
+            "title": "Surface",
+            "type": "string"
+          }
+        },
+        "required": [
+          "choice",
+          "actor",
+          "surface",
+          "resolved_at",
+          "policy_version"
+        ],
+        "title": "FactoryDecisionOutcomeOut",
+        "type": "object"
+      },
+      "FactoryDecisionRefusal": {
+        "properties": {
+          "detail": {
+            "$ref": "#/components/schemas/FactoryDecisionRefusalDetail"
+          }
+        },
+        "required": [
+          "detail"
+        ],
+        "title": "FactoryDecisionRefusal",
+        "type": "object"
+      },
+      "FactoryDecisionRefusalDetail": {
+        "properties": {
+          "code": {
+            "enum": [
+              "invalid_request",
+              "not_found",
+              "link_required",
+              "link_ambiguous",
+              "not_eligible",
+              "authority_unavailable",
+              "already_decided",
+              "stale",
+              "closed",
+              "choice_not_offered",
+              "unavailable"
+            ],
+            "title": "Code",
+            "type": "string"
+          },
+          "decision": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/WorkItemDecisionOut"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "message": {
+            "title": "Message",
+            "type": "string"
+          }
+        },
+        "required": [
+          "code",
+          "message"
+        ],
+        "title": "FactoryDecisionRefusalDetail",
+        "type": "object"
+      },
+      "FactoryDecisionRepositoryOut": {
+        "properties": {
+          "host": {
+            "title": "Host",
+            "type": "string"
+          },
+          "kind": {
+            "title": "Kind",
+            "type": "string"
+          },
+          "path": {
+            "title": "Path",
+            "type": "string"
+          },
+          "project_id": {
+            "title": "Project Id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "kind",
+          "host",
+          "project_id",
+          "path"
+        ],
+        "title": "FactoryDecisionRepositoryOut",
+        "type": "object"
+      },
+      "FactoryDecisionWorkflowOut": {
+        "description": "The CI workflow whose level \"always allow\" sets.",
+        "properties": {
+          "repository": {
+            "$ref": "#/components/schemas/FactoryDecisionRepositoryOut"
+          },
+          "workflow_id": {
+            "title": "Workflow Id",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "repository",
+          "workflow_id"
+        ],
+        "title": "FactoryDecisionWorkflowOut",
         "type": "object"
       },
       "FactoryFact": {
@@ -10635,9 +11412,38 @@
       },
       "FactorySlackSteerOut": {
         "properties": {
+          "current_decision_reference": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Current Decision Reference"
+          },
+          "decision_reference": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Decision Reference"
+          },
           "outcome": {
             "enum": [
               "admitted",
+              "queued",
+              "applied",
+              "source_changed",
+              "target_mismatch",
+              "guidance_queue_full",
+              "guidance_expired",
+              "invalid_text",
               "not_mapped",
               "receipt_mismatch",
               "sender_unverified",
@@ -10654,7 +11460,13 @@
               "pull_request_branch_mismatch",
               "authority_changed",
               "objective_too_large",
-              "admission_refused"
+              "admission_refused",
+              "decision_applied",
+              "decision_already_decided",
+              "decision_stale",
+              "decision_not_eligible",
+              "decision_unavailable",
+              "decision_not_found"
             ],
             "title": "Outcome",
             "type": "string"
@@ -10713,6 +11525,57 @@
           "outcome"
         ],
         "title": "FactorySlackSteerOut",
+        "type": "object"
+      },
+      "FactorySlackVoiceOut": {
+        "properties": {
+          "disposition": {
+            "anyOf": [
+              {
+                "enum": [
+                  "queued",
+                  "applied"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Disposition"
+          },
+          "outcome": {
+            "enum": [
+              "pending",
+              "draft",
+              "confirmed",
+              "rejected",
+              "refused"
+            ],
+            "title": "Outcome",
+            "type": "string"
+          },
+          "reason": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Reason"
+          },
+          "replayed": {
+            "default": false,
+            "title": "Replayed",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "outcome"
+        ],
+        "title": "FactorySlackVoiceOut",
         "type": "object"
       },
       "FactoryWake": {
@@ -10840,6 +11703,46 @@
           "current"
         ],
         "title": "FileDescriptor",
+        "type": "object"
+      },
+      "Finding": {
+        "additionalProperties": false,
+        "properties": {
+          "next_step": {
+            "maxLength": 160,
+            "minLength": 1,
+            "title": "Next Step",
+            "type": "string"
+          },
+          "owner": {
+            "enum": [
+              "agent",
+              "human",
+              "platform",
+              "unknown"
+            ],
+            "title": "Owner",
+            "type": "string"
+          },
+          "source": {
+            "const": "agent_reported",
+            "title": "Source",
+            "type": "string"
+          },
+          "summary": {
+            "maxLength": 160,
+            "minLength": 1,
+            "title": "Summary",
+            "type": "string"
+          }
+        },
+        "required": [
+          "summary",
+          "owner",
+          "next_step",
+          "source"
+        ],
+        "title": "Finding",
         "type": "object"
       },
       "FinishBody": {
@@ -12896,6 +13799,18 @@
       },
       "MemoryRuleScopeOut": {
         "properties": {
+          "can_decide": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Whether the requesting person could accept, dismiss or remove a rule of this scope right now, by the same check a decision makes. `false`: the check refused with `memory_rules.write_access_required`. `null`: not known (a request that is not a principal's console session, a code host that cannot be reached or verified). The decision routes still check at click time.",
+            "title": "Can Decide"
+          },
           "in_force_count": {
             "title": "In Force Count",
             "type": "integer"
@@ -12922,7 +13837,8 @@
           "scope_kind",
           "scope_key",
           "scope_label",
-          "in_force_count"
+          "in_force_count",
+          "can_decide"
         ],
         "title": "MemoryRuleScopeOut",
         "type": "object"
@@ -14883,6 +15799,21 @@
             ],
             "title": "Title"
           },
+          "validated_changes": {
+            "anyOf": [
+              {
+                "items": {
+                  "$ref": "#/components/schemas/ValidatedPublicationChange"
+                },
+                "maxItems": 4096,
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Validated Changes"
+          },
           "work_item_request_id": {
             "anyOf": [
               {
@@ -15289,6 +16220,18 @@
             ],
             "title": "Pr Url"
           },
+          "publication_mode": {
+            "anyOf": [
+              {
+                "const": "base_conflict_merge",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Publication Mode"
+          },
           "reply_adapter": {
             "anyOf": [
               {
@@ -15563,6 +16506,18 @@
             "pattern": "^[0-9a-f]{40,64}$",
             "title": "Parent Sha",
             "type": "string"
+          },
+          "second_parent_sha": {
+            "anyOf": [
+              {
+                "pattern": "^[0-9a-f]{40,64}$",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Second Parent Sha"
           }
         },
         "required": [
@@ -15584,6 +16539,18 @@
             "pattern": "^[0-9a-f]{40,64}$",
             "title": "Expected Parent",
             "type": "string"
+          },
+          "expected_second_parent": {
+            "anyOf": [
+              {
+                "pattern": "^[0-9a-f]{40,64}$",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Expected Second Parent"
           },
           "revision_id": {
             "format": "uuid",
@@ -18467,6 +19434,75 @@
         "title": "RuleProposalOut",
         "type": "object"
       },
+      "RunHandoff": {
+        "additionalProperties": false,
+        "properties": {
+          "findings": {
+            "items": {
+              "$ref": "#/components/schemas/Finding"
+            },
+            "maxItems": 10,
+            "title": "Findings",
+            "type": "array"
+          },
+          "human_decision": {
+            "anyOf": [
+              {
+                "maxLength": 200,
+                "minLength": 1,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Human Decision"
+          },
+          "later_gate": {
+            "anyOf": [
+              {
+                "maxLength": 200,
+                "minLength": 1,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Later Gate"
+          },
+          "next_action": {
+            "maxLength": 200,
+            "minLength": 1,
+            "title": "Next Action",
+            "type": "string"
+          },
+          "next_owner": {
+            "enum": [
+              "agent",
+              "human",
+              "platform",
+              "unknown"
+            ],
+            "title": "Next Owner",
+            "type": "string"
+          },
+          "verification": {
+            "items": {
+              "$ref": "#/components/schemas/Verification"
+            },
+            "maxItems": 20,
+            "title": "Verification",
+            "type": "array"
+          }
+        },
+        "required": [
+          "next_owner",
+          "next_action"
+        ],
+        "title": "RunHandoff",
+        "type": "object"
+      },
       "RunnerPods": {
         "description": "The runner sandbox pods in a namespace (populates the Logs pod dropdown).",
         "properties": {
@@ -18495,6 +19531,42 @@
             "format": "uuid",
             "title": "Agent Id",
             "type": "string"
+          },
+          "conflict_base_sha": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Conflict Base Sha"
+          },
+          "conflict_head_sha": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Conflict Head Sha"
+          },
+          "conflict_paths": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Conflict Paths"
           },
           "context": {
             "anyOf": [
@@ -18838,6 +19910,179 @@
           "schedules"
         ],
         "title": "ScheduleListOut",
+        "type": "object"
+      },
+      "ScopeDecisionOut": {
+        "description": "The decision a person must answer before the work resumes.\n\n``reference`` is the displayed ``D-<8 hex>v<version>``; both reply forms\nname it and ``required_level``. ``offered`` is ``once`` alone when the\nrequired level is unknown or the scope is never admitted at any level.",
+        "properties": {
+          "effective_level": {
+            "title": "Effective Level",
+            "type": "integer"
+          },
+          "effective_source": {
+            "enum": [
+              "default",
+              "override"
+            ],
+            "title": "Effective Source",
+            "type": "string"
+          },
+          "offered": {
+            "items": {
+              "enum": [
+                "once",
+                "always"
+              ],
+              "type": "string"
+            },
+            "title": "Offered",
+            "type": "array"
+          },
+          "reference": {
+            "title": "Reference",
+            "type": "string"
+          },
+          "required_level": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "const": "unknown",
+                "type": "string"
+              }
+            ],
+            "title": "Required Level"
+          }
+        },
+        "required": [
+          "reference",
+          "required_level",
+          "effective_level",
+          "effective_source",
+          "offered"
+        ],
+        "title": "ScopeDecisionOut",
+        "type": "object"
+      },
+      "ScopeEffectiveOut": {
+        "description": "The workflow's effective autonomy policy the stop read.",
+        "properties": {
+          "level": {
+            "title": "Level",
+            "type": "integer"
+          },
+          "source": {
+            "enum": [
+              "default",
+              "override"
+            ],
+            "title": "Source",
+            "type": "string"
+          },
+          "version": {
+            "title": "Version",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "level",
+          "source",
+          "version"
+        ],
+        "title": "ScopeEffectiveOut",
+        "type": "object"
+      },
+      "ScopeOut": {
+        "description": "``proceed`` (with ``reason`` and ``effective``) or ``decision_pending``\n(with ``decision``); the other fields are omitted.",
+        "properties": {
+          "decision": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ScopeDecisionOut"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "effective": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ScopeEffectiveOut"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "outcome": {
+            "enum": [
+              "proceed",
+              "decision_pending"
+            ],
+            "title": "Outcome",
+            "type": "string"
+          },
+          "reason": {
+            "anyOf": [
+              {
+                "enum": [
+                  "policy",
+                  "allowed_once"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Reason"
+          }
+        },
+        "required": [
+          "outcome"
+        ],
+        "title": "ScopeOut",
+        "type": "object"
+      },
+      "ScopedCompletionContractOut": {
+        "description": "The completion contract answer with the policy stop flag (ADR 0299).\n\n``scope_check`` is true only for a request whose work item an autonomy\npolicy governs; the runner then mounts ``propose_repair_scope`` and must\ncall it with the full diff before any publication. Absent or false\notherwise, and an older runner ignores it.",
+        "properties": {
+          "completion_contract": {
+            "enum": [
+              "implementation",
+              "publication_recovery"
+            ],
+            "title": "Completion Contract",
+            "type": "string"
+          },
+          "execution": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ExecutionBindingOut"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "rule_proposal": {
+            "title": "Rule Proposal",
+            "type": "boolean"
+          },
+          "scope_check": {
+            "default": false,
+            "title": "Scope Check",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "completion_contract",
+          "execution",
+          "rule_proposal"
+        ],
+        "title": "ScopedCompletionContractOut",
         "type": "object"
       },
       "SelectedApproverV1": {
@@ -19216,6 +20461,36 @@
         "title": "SlackReportOut",
         "type": "object"
       },
+      "SlackRootIn": {
+        "additionalProperties": false,
+        "properties": {
+          "channel": {
+            "maxLength": 64,
+            "minLength": 1,
+            "title": "Channel",
+            "type": "string"
+          },
+          "channel_identity": {
+            "maxLength": 256,
+            "minLength": 1,
+            "title": "Channel Identity",
+            "type": "string"
+          },
+          "root_ts": {
+            "maxLength": 64,
+            "minLength": 1,
+            "title": "Root Ts",
+            "type": "string"
+          }
+        },
+        "required": [
+          "channel_identity",
+          "channel",
+          "root_ts"
+        ],
+        "title": "SlackRootIn",
+        "type": "object"
+      },
       "SourceBindingConfig": {
         "additionalProperties": false,
         "description": "How one hook maps a workload identity onto a coding target (#2572).",
@@ -19408,6 +20683,18 @@
             "minimum": 1.0,
             "title": "Generation",
             "type": "integer"
+          },
+          "input_sha256": {
+            "anyOf": [
+              {
+                "pattern": "^[0-9a-f]{64}$",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Input Sha256"
           },
           "owner": {
             "minLength": 1,
@@ -20682,6 +21969,24 @@
         "title": "UsageReport",
         "type": "object"
       },
+      "ValidatedPublicationChange": {
+        "additionalProperties": false,
+        "properties": {
+          "path": {
+            "title": "Path",
+            "type": "string"
+          },
+          "status": {
+            "$ref": "#/components/schemas/ChangeStatus"
+          }
+        },
+        "required": [
+          "path",
+          "status"
+        ],
+        "title": "ValidatedPublicationChange",
+        "type": "object"
+      },
       "ValidationError": {
         "properties": {
           "ctx": {
@@ -20720,6 +22025,58 @@
           "type"
         ],
         "title": "ValidationError",
+        "type": "object"
+      },
+      "Verification": {
+        "additionalProperties": false,
+        "properties": {
+          "acceptance_criteria": {
+            "items": {
+              "pattern": "^AC[1-9][0-9]*$",
+              "type": "string"
+            },
+            "maxItems": 10,
+            "minItems": 1,
+            "title": "Acceptance Criteria",
+            "type": "array",
+            "uniqueItems": true
+          },
+          "check": {
+            "maxLength": 100,
+            "minLength": 1,
+            "title": "Check",
+            "type": "string"
+          },
+          "command": {
+            "maxLength": 240,
+            "minLength": 1,
+            "title": "Command",
+            "type": "string"
+          },
+          "source": {
+            "const": "agent_reported",
+            "title": "Source",
+            "type": "string"
+          },
+          "state": {
+            "enum": [
+              "passed",
+              "failed",
+              "unverified",
+              "not_run"
+            ],
+            "title": "State",
+            "type": "string"
+          }
+        },
+        "required": [
+          "check",
+          "command",
+          "state",
+          "source",
+          "acceptance_criteria"
+        ],
+        "title": "Verification",
         "type": "object"
       },
       "VerificationObservation": {
@@ -21152,6 +22509,197 @@
         "title": "WorkItemCorrectnessOut",
         "type": "object"
       },
+      "WorkItemDecisionOut": {
+        "description": "A work item's outstanding decision, else its latest resolved one.",
+        "properties": {
+          "category": {
+            "title": "Category",
+            "type": "string"
+          },
+          "effective": {
+            "$ref": "#/components/schemas/FactoryDecisionEffectiveOut"
+          },
+          "id": {
+            "format": "uuid",
+            "title": "Id",
+            "type": "string"
+          },
+          "offered": {
+            "items": {
+              "enum": [
+                "once",
+                "always"
+              ],
+              "type": "string"
+            },
+            "title": "Offered",
+            "type": "array"
+          },
+          "outcome": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/FactoryDecisionOutcomeOut"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "proposed": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/FactoryDecisionLevelOut"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "question_version": {
+            "title": "Question Version",
+            "type": "integer"
+          },
+          "reference": {
+            "title": "Reference",
+            "type": "string"
+          },
+          "required_level": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "const": "unknown",
+                "type": "string"
+              }
+            ],
+            "title": "Required Level"
+          },
+          "state": {
+            "enum": [
+              "outstanding",
+              "allowed_once",
+              "always_allowed",
+              "binding_removed"
+            ],
+            "title": "State",
+            "type": "string"
+          },
+          "url": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Url"
+          },
+          "workflow": {
+            "$ref": "#/components/schemas/FactoryDecisionWorkflowOut"
+          }
+        },
+        "required": [
+          "id",
+          "reference",
+          "question_version",
+          "state",
+          "url",
+          "category",
+          "required_level",
+          "offered",
+          "effective",
+          "proposed",
+          "workflow",
+          "outcome"
+        ],
+        "title": "WorkItemDecisionOut",
+        "type": "object"
+      },
+      "WorkItemMaintenanceEventOut": {
+        "properties": {
+          "base_ref": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Base Ref"
+          },
+          "base_sha": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Base Sha"
+          },
+          "head_sha": {
+            "title": "Head Sha",
+            "type": "string"
+          },
+          "id": {
+            "title": "Id",
+            "type": "integer"
+          },
+          "lineage_id": {
+            "format": "uuid",
+            "title": "Lineage Id",
+            "type": "string"
+          },
+          "outcome": {
+            "title": "Outcome",
+            "type": "string"
+          },
+          "reason": {
+            "title": "Reason",
+            "type": "string"
+          },
+          "recorded_at": {
+            "format": "date-time",
+            "title": "Recorded At",
+            "type": "string"
+          },
+          "repair_request_id": {
+            "anyOf": [
+              {
+                "format": "uuid",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Repair Request Id"
+          },
+          "source_request_id": {
+            "format": "uuid",
+            "title": "Source Request Id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "recorded_at",
+          "lineage_id",
+          "source_request_id",
+          "repair_request_id",
+          "reason",
+          "outcome",
+          "head_sha",
+          "base_ref",
+          "base_sha"
+        ],
+        "title": "WorkItemMaintenanceEventOut",
+        "type": "object"
+      },
       "WorkItemOutcomeList": {
         "properties": {
           "items": {
@@ -21240,6 +22788,16 @@
             "title": "Created At",
             "type": "string"
           },
+          "decision": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/WorkItemDecisionOut"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "enrollment_generation": {
             "anyOf": [
               {
@@ -21255,6 +22813,13 @@
             "format": "uuid",
             "title": "Id",
             "type": "string"
+          },
+          "maintenance_history": {
+            "items": {
+              "$ref": "#/components/schemas/WorkItemMaintenanceEventOut"
+            },
+            "title": "Maintenance History",
+            "type": "array"
           },
           "memory_rules": {
             "$ref": "#/components/schemas/MemoryRulesMetadata"
@@ -21282,6 +22847,26 @@
           "objective_truncated": {
             "title": "Objective Truncated",
             "type": "boolean"
+          },
+          "origin": {
+            "enum": [
+              "ci_signal",
+              "selected",
+              "unknown"
+            ],
+            "title": "Origin",
+            "type": "string"
+          },
+          "origin_workflow_id": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Origin Workflow Id"
           },
           "owner_principal_id": {
             "anyOf": [
@@ -21410,6 +22995,8 @@
         "required": [
           "id",
           "agent_id",
+          "origin",
+          "origin_workflow_id",
           "tracker",
           "repository",
           "cancelled_at",
@@ -24986,6 +26573,363 @@
         "summary": "Get Cost",
         "tags": [
           "control"
+        ]
+      }
+    },
+    "/agents/{agent_id}/factory-autonomy": {
+      "get": {
+        "description": "The factory default, every enrolled workflow, and what each level means.",
+        "operationId": "read_factory_autonomy_agents__agent_id__factory_autonomy_get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "agent_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "title": "Agent Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "x-api-key",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "X-Api-Key"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/FactoryAutonomyOut"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/FactoryAutonomyRefusal"
+                }
+              }
+            },
+            "description": "`factory_not_found`"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Read Factory Autonomy",
+        "tags": [
+          "factory-autonomy"
+        ]
+      }
+    },
+    "/agents/{agent_id}/factory-autonomy/default": {
+      "put": {
+        "description": "Set the factory default level, if the policy is still at ``expected_version``.",
+        "operationId": "set_factory_autonomy_default_agents__agent_id__factory_autonomy_default_put",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "agent_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "title": "Agent Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "x-api-key",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "X-Api-Key"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/FactoryAutonomyDefaultIn"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/FactoryAutonomyOut"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/FactoryAutonomyRefusal"
+                }
+              }
+            },
+            "description": "`factory_not_found`"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/FactoryAutonomyConflict"
+                }
+              }
+            },
+            "description": "`policy_version_conflict`"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Set Factory Autonomy Default",
+        "tags": [
+          "factory-autonomy"
+        ]
+      }
+    },
+    "/agents/{agent_id}/factory-autonomy/workflow": {
+      "put": {
+        "description": "Set an enrolled workflow's override, or ``inherit`` to follow the default.",
+        "operationId": "set_factory_autonomy_workflow_agents__agent_id__factory_autonomy_workflow_put",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "agent_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "title": "Agent Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "x-api-key",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "X-Api-Key"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/FactoryAutonomyWorkflowIn"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/FactoryAutonomyOut"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/FactoryAutonomyRefusal"
+                }
+              }
+            },
+            "description": "`factory_not_found` or `workflow_not_enrolled`"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/FactoryAutonomyConflict"
+                }
+              }
+            },
+            "description": "`policy_version_conflict`"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Set Factory Autonomy Workflow",
+        "tags": [
+          "factory-autonomy"
+        ]
+      }
+    },
+    "/agents/{agent_id}/factory-autonomy/workflows": {
+      "post": {
+        "description": "Enroll the factory's one pilot CI workflow at the pilot override (201).\n\nEnrolling the workflow already enrolled changes nothing (200). A\nrepository no binding of this deployment's forges config lists is 422\n``repository_not_bound``; a different workflow while one is enrolled is\n409 ``pilot_workflow_already_enrolled``. Neither refusal writes anything.",
+        "operationId": "enroll_factory_autonomy_workflow_agents__agent_id__factory_autonomy_workflows_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "agent_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "title": "Agent Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "x-api-key",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "X-Api-Key"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/FactoryAutonomyEnrollIn"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/FactoryAutonomyOut"
+                }
+              }
+            },
+            "description": "Already enrolled; nothing changed"
+          },
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/FactoryAutonomyOut"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/FactoryAutonomyRefusal"
+                }
+              }
+            },
+            "description": "`factory_not_found`"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/FactoryAutonomyRefusal"
+                }
+              }
+            },
+            "description": "`pilot_workflow_already_enrolled`"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/components/schemas/HTTPValidationError"
+                    },
+                    {
+                      "$ref": "#/components/schemas/FactoryAutonomyRefusal"
+                    }
+                  ]
+                }
+              }
+            },
+            "description": "Validation error or `repository_not_bound`"
+          }
+        },
+        "summary": "Enroll Factory Autonomy Workflow",
+        "tags": [
+          "factory-autonomy"
         ]
       }
     },
@@ -30298,6 +32242,144 @@
         ]
       }
     },
+    "/agents/{agent_id}/work-items/{work_item_id}/decision": {
+      "post": {
+        "description": "Allow the decision's repair once, or always allow its level on the workflow.\n\n\"once\" covers this work item's proposed repair only. \"always\" sets the\nworkflow's own level to the level the repair needs (offered only when that\nlevel is known); the factory default and other workflows are untouched.",
+        "operationId": "decide_work_item_agents__agent_id__work_items__work_item_id__decision_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "agent_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "title": "Agent Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "work_item_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "title": "Work Item Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "cookie",
+            "name": "__Host-curie_console_session",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "  Host-Curie Console Session"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/FactoryDecisionIn"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/FactoryDecisionOut"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/FactoryDecisionAuthRefusal"
+                }
+              }
+            },
+            "description": "Not an active principal's live console session, or another credential sent"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/components/schemas/FactoryDecisionRefusal"
+                    },
+                    {
+                      "$ref": "#/components/schemas/FactoryDecisionAuthRefusal"
+                    }
+                  ],
+                  "title": "Response 403 Decide Work Item Agents  Agent Id  Work Items  Work Item Id  Decision Post"
+                }
+              }
+            },
+            "description": "`link_required`, `link_ambiguous`, `not_eligible`, or the console session origin rejected"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/FactoryDecisionRefusal"
+                }
+              }
+            },
+            "description": "`not_found`"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/FactoryDecisionRefusal"
+                }
+              }
+            },
+            "description": "`already_decided` (with the recorded outcome), `stale` (with the refreshed decision) or `closed`"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/FactoryDecisionRefusal"
+                }
+              }
+            },
+            "description": "`invalid_request` or `choice_not_offered`"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/FactoryDecisionRefusal"
+                }
+              }
+            },
+            "description": "`authority_unavailable` or `unavailable`"
+          }
+        },
+        "summary": "Decide Work Item",
+        "tags": [
+          "factory-decisions"
+        ]
+      }
+    },
     "/approvals": {
       "get": {
         "description": "List approvals, newest first. The platform key sees every row; an\nadapter principal sees only approvals routed to a binding it serves.",
@@ -31943,6 +34025,67 @@
           }
         },
         "summary": "Check Admission",
+        "tags": [
+          "channels"
+        ]
+      }
+    },
+    "/channels/factory-slack/mapped-root": {
+      "post": {
+        "description": "Check whether a Socket Mode receiver's thread belongs to a factory run.",
+        "operationId": "is_factory_slack_root_channels_factory_slack_mapped_root_post",
+        "parameters": [
+          {
+            "in": "header",
+            "name": "x-api-key",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "X-Api-Key"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SlackRootIn"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "title": "Response Is Factory Slack Root Channels Factory Slack Mapped Root Post",
+                  "type": "boolean"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Is Factory Slack Root",
         "tags": [
           "channels"
         ]
@@ -38977,9 +41120,79 @@
         ]
       }
     },
+    "/v1/internal/factory-slack/publication/{work_item_id}": {
+      "get": {
+        "operationId": "get_public_publication_v1_internal_factory_slack_publication__work_item_id__get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "work_item_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "title": "Work Item Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "X-Curie-Worker-Token",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "X-Curie-Worker-Token"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": {
+                    "anyOf": [
+                      {
+                        "type": "string"
+                      },
+                      {
+                        "type": "integer"
+                      }
+                    ]
+                  },
+                  "title": "Response Get Public Publication V1 Internal Factory Slack Publication  Work Item Id  Get",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Get Public Publication",
+        "tags": [
+          "internal-factory-slack"
+        ]
+      }
+    },
     "/v1/internal/factory-slack/steer": {
       "post": {
-        "description": "Admit a revision of the run's pull request, or name why not.\n\nEvery refusal is final for the delivery and answers 200. A code host that\ncannot answer now is 503, so the worker keeps the delivery pending. A\ndatabase failure is 503 too, raised without its exception chain: the\ndriver's error carries the bound objective, which holds the Slack body.",
+        "description": "Queue authorized guidance for an implementation or its published pull request.\n\nEvery refusal is final for the delivery and answers 200. A code host that\ncannot answer now is 503, so the worker keeps the delivery pending. A\ndatabase failure is 503 too, raised without its exception chain: the\ndriver's error carries the bound objective, which holds the Slack body.",
         "operationId": "steer_factory_run_v1_internal_factory_slack_steer_post",
         "parameters": [
           {
@@ -39032,6 +41245,65 @@
           }
         },
         "summary": "Steer Factory Run",
+        "tags": [
+          "internal-factory-slack"
+        ]
+      }
+    },
+    "/v1/internal/factory-slack/voice": {
+      "post": {
+        "operationId": "voice_factory_run_v1_internal_factory_slack_voice_post",
+        "parameters": [
+          {
+            "in": "header",
+            "name": "X-Curie-Worker-Token",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "X-Curie-Worker-Token"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/FactorySlackSteerIn"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/FactorySlackVoiceOut"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Voice Factory Run",
         "tags": [
           "internal-factory-slack"
         ]
@@ -43696,6 +45968,75 @@
         ]
       }
     },
+    "/v1/work-item-progress/{request_id}/handoff": {
+      "post": {
+        "operationId": "report_work_item_handoff_v1_work_item_progress__request_id__handoff_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "request_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "title": "Request Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "x-api-key",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "X-Api-Key"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RunHandoff"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "title": "Response Report Work Item Handoff V1 Work Item Progress  Request Id  Handoff Post"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Report Work Item Handoff",
+        "tags": [
+          "factory-status"
+        ]
+      }
+    },
     "/v1/work-item-progress/{request_id}/usage": {
       "post": {
         "description": "Record one turn's per-model token usage on the token's request (#3223).\n\nA replayed turn is a no-op that still answers 201, so the runner's retry\nis safe.",
@@ -43915,7 +46256,7 @@
     },
     "/work-items/completion-contract": {
       "post": {
-        "description": "The execution's completion contract.\n\nAn implementation request is answered with its ADR 0278 execution\nbinding. A publication recovery request (#5429) passes the same fences and\nis answered ``publication_recovery`` with no execution binding, so its\nrunner constructs no model session. A capability that does not name its\nWorkItem's issue, a cancelled WorkItem, and a request that can no longer\nrun are 409 ``invalid_context``.",
+        "description": "The execution's completion contract.\n\nAn implementation request is answered with its ADR 0278 execution\nbinding. A publication recovery request (#5429) passes the same fences and\nis answered ``publication_recovery`` with no execution binding, so its\nrunner constructs no model session. A capability that does not name its\nWorkItem's issue, a cancelled WorkItem, and a request that can no longer\nrun are 409 ``invalid_context``. An implementation request whose work\nitem an autonomy policy governs also answers ``scope_check`` true (ADR\n0299): the runner then mounts ``propose_repair_scope``.",
         "operationId": "read_completion_contract_work_items_completion_contract_post",
         "parameters": [
           {
@@ -43940,7 +46281,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/CompletionContractOut"
+                  "$ref": "#/components/schemas/ScopedCompletionContractOut"
                 }
               }
             },
@@ -44045,7 +46386,7 @@
                     "title": "Questions"
                   },
                   "summary": {
-                    "description": "What the investigation found, 1 to 4,000 characters, including a reproduction result when there is one.",
+                    "description": "What the investigation found, 1 to 600 characters, including a reproduction result when there is one.",
                     "title": "Summary"
                   }
                 },
@@ -44158,6 +46499,108 @@
           }
         },
         "summary": "Post Rule Proposal",
+        "tags": [
+          "work-items"
+        ]
+      }
+    },
+    "/work-items/scope": {
+      "post": {
+        "description": "The policy stop for this execution's proposed repair scope (ADR 0299).\n\nThe body is read only after the capability is verified; any body outside\nthe bounds is 409 ``invalid_scope`` echoing nothing. The capability must\nname its WorkItem's issue, the request must be running and its WorkItem\nnot cancelled, checked before and after the provider read. A work item no\nautonomy policy governs is 409 ``not_governed`` and nothing else is read.\nOtherwise the patch is classified at the admitted base commit (the\nmodel's classification can only raise it), the workflow's effective\npolicy is resolved, and `factory_decisions.propose_scope` answers\n``proceed`` (``policy`` or ``allowed_once``) or ``decision_pending`` with\nthe one outstanding decision, which a repeat call returns again. A\nclassifier failure is 503 ``scope_unavailable`` and a policy store\nfailure 503 ``policy_unavailable``; neither writes anything.",
+        "operationId": "post_scope_work_items_scope_post",
+        "parameters": [
+          {
+            "in": "header",
+            "name": "X-Curie-Issue-Read",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "X-Curie-Issue-Read"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "description": "The proposed repair scope.\n\n``patch`` is the full ``git diff`` against the admitted base, at most 1 MiB\nas UTF-8. ``category`` is one lower-case word (letters, digits and\nunderscores, at most 64 characters). ``evidence`` holds 1 to 20 lines of at\nmost 500 characters each. ``required_level`` is the autonomy level the\nmodel believes the change needs, 0 to 4, or ``unknown``.",
+                "properties": {
+                  "category": {
+                    "maxLength": 64,
+                    "minLength": 1,
+                    "title": "Category",
+                    "type": "string"
+                  },
+                  "evidence": {
+                    "items": {
+                      "type": "string"
+                    },
+                    "maxItems": 20,
+                    "minItems": 1,
+                    "title": "Evidence",
+                    "type": "array"
+                  },
+                  "patch": {
+                    "minLength": 1,
+                    "title": "Patch",
+                    "type": "string"
+                  },
+                  "required_level": {
+                    "anyOf": [
+                      {
+                        "type": "integer"
+                      },
+                      {
+                        "const": "unknown",
+                        "type": "string"
+                      }
+                    ],
+                    "title": "Required Level"
+                  }
+                },
+                "required": [
+                  "patch",
+                  "category",
+                  "evidence",
+                  "required_level"
+                ],
+                "title": "ScopeSubmission",
+                "type": "object"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ScopeOut"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Post Scope",
         "tags": [
           "work-items"
         ]

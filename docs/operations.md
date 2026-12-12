@@ -575,8 +575,9 @@ their deployed versions, and their run history. That console URL includes a
 `?api=1` parameter; leave it as-is when you open it, it's just what points
 the console at this release's Curie API. The console opens on a login screen:
 run `curie cluster console login --subject <you>` and paste the code it prints.
-The session cookie is `__Host-` prefixed and `Secure`, so browsers store it only
-over HTTPS or from `http://localhost` / a loopback host. A sealed cluster console
+The session cookie is `__Host-` prefixed and `Secure`, so browsers store it over
+HTTPS. Chrome also accepts it from `http://localhost` for local port forwarding;
+Safari requires HTTPS even on localhost. A sealed cluster console
 reached over plain HTTP from a non-loopback host cannot sign in; reach it through
 `curie cluster access` (loopback `kubectl port-forward` for the Console and Langfuse, for as long as it runs) or a kind `extraPortMappings` entry on localhost, or
 serve it over HTTPS ([#3968](https://github.com/curie-eng/curie/issues/3968)).
@@ -1673,7 +1674,20 @@ Give the App **Checks: Read** and **Commit statuses: Read** (the factory
 preflight names whichever of those two the installation does not grant), and
 **Actions: Read and write**.
 The Actions permission lets the factory rerun failed jobs once before entering
-a repair round and include the failing job's log tail.
+a repair round and include the failing job's log tail. When a scheduled pilot
+is configured, it is also required for scheduled repair: after a repair pull
+request is green, the CI gate dispatches the exact-head nightly on the repair
+branch, and that dispatch needs Actions write. When GitHub refuses the
+dispatch, the request ends at once, without waiting for the CI deadline, as not
+verified with cause `nightly_dispatch_refused`. Its notice says the nightly
+dispatch was refused and names the likely missing **Actions: Read and write**,
+and the Reason line on the pull request comment reads
+`nightly_dispatch_refused`. The refusal is recorded, so the same request never
+dispatches that nightly again. A dispatch whose answer is lost, times out, is
+answered with HTTP 408 or 429, is a 403 that carries a rate limit signal
+(`x-ratelimit-remaining: 0` or `retry-after`), or is a server error is not a
+refusal: the request keeps waiting and ends not verified at the CI deadline,
+with no second dispatch.
 Existing App owners must raise Actions to **Read and write** in the App's
 permissions settings, then have the updated permissions accepted on every
 installation.
@@ -1729,7 +1743,51 @@ uses no repair allowance. The status comment retains the failure and adds the
 watch deadline. Observed completion adds the head and observation time and moves
 the state label from `curie-factory:needs-human` to `curie-factory:pr-open`.
 Expiry says the checks were not verified within 24 hours and keeps the human
-handoff label. Other terminal causes do not start this observation.
+handoff label. Other terminal causes do not start this observation, including
+`nightly_dispatch_refused`, which needs the App permission fixed first.
+
+#### Late CI on an open factory pull request
+
+The optional `factory.maintenanceRepairEnabled` setting (API environment
+`FACTORY_MAINTENANCE_REPAIR_ENABLED`) defaults to false. With it enabled, the
+lineage reconciler can start one same-PR repair when CI turns red on a head
+that previously settled with verified green CI. The window closes 24 hours
+after the first eligible successful request finished. Later revisions and
+restarts preserve both the deadline and the consumed allowance. A repair must
+publish a new head and verify its CI.
+
+WorkItem history retains verified green and allowed no-CI settlements even when
+automatic repair is disabled. Slack reports only maintenance events recorded
+while automatic repair is enabled. Read `maintenance_history` in the
+WorkItem detail for the authorized head, base, reason, refusal or admitted
+successor. During admission, a matching failure on the base or missing
+evidence leaves the allowance available. A human push blocks admission with
+`foreign_head`.
+Restoring the recorded head allows reevaluation if the allowance is available.
+At worker acquisition, Curie settles an admitted successor immediately if
+repair is disabled, the pull request is closed, its identity or base no longer
+matches, or conflict authority fails. A foreign head or unavailable forge
+evidence can clear on a retry of the same successor. If either refusal
+persists 15 minutes after admission, Curie settles the request at the next
+acquire. The request settles as `maintenance_refused` and records the specific
+reason in `maintenance_history`. Admission spent the lineage's allowance,
+and settlement lets the next queued revision proceed. A successful repair
+leaves the pull request open for review.
+
+#### Conflicts after the base branch advances
+
+The same maintenance setting, 24-hour window, and one-repair allowance cover
+a conflict on the existing PR target after a successful request. An active
+request keeps its existing `merge_conflict` handoff. For a completed request,
+`base_conflict` in `maintenance_history` identifies the admitted PR head and
+base tip. The successor resolves the conflict against those commits and runs
+the repository checks for both changes. Approval covers the cumulative patch
+from that base tip. Publication pushes the verified two-parent commit only
+while the branch still holds the admitted PR head. A protected path or
+conflicting intentions require human review. Fresh CI must pass on the
+published merge commit before the repair completes. Enable maintenance repair
+only after the worker upgrade has fully rolled out. An older worker can claim
+and fail a conflict publication.
 
 Per-repository factory settings live under `factory.bindings[].repos[]`. A
 binding joins one tracker (`tracker`) to its repositories, and each `repos`
@@ -1857,6 +1915,107 @@ and the restoration exception in
 When a publication request is refused, the issue's `Could not complete:`
 notice (cause `approval_create_failed`) carries the refusal code and message
 on its `Details:` line.
+
+### Scheduled CI failures
+
+A failing test in a scheduled CI run can start a factory repair with no
+trigger label
+([ADR 0299](adr/0299-factory-autonomy-governs-work-item-decisions.md) decision 2). The API reads
+its sources from `FACTORY_SCHEDULED_SOURCES`, a JSON list. Each source has
+exactly these fields, all required; an unknown field is refused:
+
+1. `repository`: the `owner/name` path, for display.
+2. `repository_id`: GitHub's immutable numeric repository id. The poll pass
+   matches sources by this id, not by the path.
+3. `wrapper_workflow_id`: the id of the scheduled wrapper workflow.
+4. `cron`: the one schedule expression that may admit, exactly as the
+   workflow's `schedule` lists it. Runs fired by any other cron are excluded.
+5. `target_ref`: the branch the wrapper dispatches the child workflow on.
+   The repair starts from that branch and its base labels never move it.
+6. `child_workflow_id`: the id of the child workflow the wrapper dispatches.
+7. `job`: the child job whose test failure is the signal.
+8. `test_step`: the step in that job that runs the tests.
+
+An empty value or `[]` is the default and turns scheduled intake off; the
+poll pass then makes no Actions request. A malformed value, or two sources with
+the same repository id and wrapper workflow, refuses boot, whatever their
+crons: one source settles every run of its wrapper, so a second source on the
+same wrapper would have its runs recorded as `cron_not_selected` by the first.
+`FACTORY_SCHEDULED_PILOT` is a separate JSON object defining the allowed
+`target_ref`, `job` and `test_step`, plus the wrapper's `dispatch_job` and
+`verify_job` names. It is required when sources are configured. Every source
+must match the pilot's ref, job and step or boot is refused; the resolver also
+refuses a source outside that scope when called directly. For the initial
+pilot these values select a Vitest assertion failure in the required UI job
+of the nightly child run on `main`.
+`FACTORY_SCHEDULED_LOOKBACK_S` (default `172800`, two days) bounds discovery:
+each pass reads the wrapper's completed schedule runs created within it, and a
+run still unresolved when it leaves the window is recorded `unresolved`.
+
+Scheduled intake runs only in `poll` intake mode. The repository needs exactly
+one GitHub agent binding; with none or several, the pass logs
+`scheduled_binding_unavailable` and retries the runs on later passes. That
+binding's agent is the factory, and its autonomy policy for the wrapper
+workflow decides next: until the wrapper workflow is enrolled in that factory
+the pass logs `scheduled_workflow_not_enrolled`, and while the workflow's level
+is Off it logs `scheduled_policy_off`. Either way it lists, records and admits
+nothing, so a run is read only once the workflow is enrolled at a level above
+Off. An admitted item records the effective level and policy version. In `personal` model auth mode an admitting run is recorded `refused`
+with reason `personal_owner_required`.
+
+The chart has no key for these settings. Set them on the API through
+`api.extraEnv`:
+
+```yaml
+api:
+  extraEnv:
+    - name: FACTORY_SCHEDULED_PILOT
+      value: >-
+        {"target_ref": "main", "job": "UI (lint + vitest + build + Playwright)",
+        "test_step": "Unit tests (vitest)", "dispatch_job": "Dispatch scheduled kind CI",
+        "verify_job": "Verify scheduled kind CI"}
+    - name: FACTORY_SCHEDULED_SOURCES
+      value: >-
+        [{"repository": "acme/app", "repository_id": 123456789,
+        "wrapper_workflow_id": 1111, "cron": "15 6 * * *", "target_ref": "main",
+        "child_workflow_id": 2222, "job": "UI (lint + vitest + build + Playwright)",
+        "test_step": "Unit tests (vitest)"}]
+    - name: FACTORY_SCHEDULED_LOOKBACK_S
+      value: "172800"
+```
+
+Discovery lists only the wrapper's completed runs whose event is `schedule`,
+created within the lookback. Only those runs get an observation row, each
+recorded once, as `admitted`, `refused` or one of these exclusion reasons. A
+manual dispatch of the wrapper is never listed, so it leaves no row;
+`not_scheduled` is reachable only for a run handed to the resolver directly.
+An admission is built only from the wrapper's first attempt; a rerun is
+`wrapper_rerun`.
+
+1. `not_scheduled`: the run was not started by the schedule (resolver input only, see above).
+2. `wrapper_rerun`: a rerun attempt of the wrapper.
+3. `cron_not_selected`: another cron fired it, or it was not a nightly run.
+4. `wrong_branch`: the wrapper targeted a ref other than `target_ref`.
+5. `no_child`: the dispatch failed, or no child run matching the source
+   could be confirmed.
+6. `job_not_failed`: the configured job did not fail.
+7. `failed_before_tests`: a step before the test step failed.
+8. `no_assertion`: some failure is not a test assertion, or none is.
+9. `too_many_failures`: ten or more failure annotations, which GitHub may
+   have truncated.
+10. `already_fixed`: a newer green run on `target_ref` already passes.
+11. `unresolved`: the evidence is missing or inconsistent, or the run left
+    the lookback before it could be read.
+
+Each recorded run adds one to the counter `curie.factory.scheduled.observations`
+with attributes `outcome` (`admitted`, `refused` or `excluded`) and `reason`.
+
+One failing test is one repair: the admission opens one tracking issue and one
+WorkItem, and a later nightly failing the same test on the same job and target
+adds a receipt to it. Once that repair has ended (its issue closed, its pull
+request merged, or Curie saw the target pass again), a later nightly whose
+wrapper run started after the end opens a new issue and WorkItem. A run that
+started before the end only adds a receipt.
 
 ### Model credit facts
 
@@ -2421,6 +2580,44 @@ comment on a fresh issue is the run's only GitHub response, with the pull
 request URL included when publication succeeds, so a `github` binding needs no
 endpoint or adapter.
 
+### GitHub voice feedback
+
+Local replay verifies one WAV attachment in a public GitHub issue comment and
+in a pull request conversation comment. In both cases the adapter reads the
+current comment and checks its author's write access before fetching the
+file. A changed comment or an ambiguous attachment is refused. Private and
+internal repositories are unsupported. The webhook refuses both with
+`voice_private_repository`.
+Media downloads carry no GitHub credentials.
+
+GitHub.com voice feedback requires a signed `issue_comment` webhook delivery.
+Voice is off by default. Enabling it routes recording attachments and voice
+decisions on factory-owned conversations to the voice adapter. A revision
+requires an open factory pull request. With voice off, comments follow the
+usual issue and pull request feedback rules.
+The author reviews the transcript in the same conversation and replies with
+`confirm <code>`, `edit <code> <replacement>` or `reject <code>`. An edit
+displays a new code. Replacement text containing a carriage return is refused
+with `voice_invalid_text` and the original code remains valid. Only confirmation
+of the displayed version can queue a revision, subject to the plain-feedback
+cap. Immediate refusal codes appear
+only in the webhook response. To retry a transient confirmation failure,
+post a new comment with the same confirmation code.
+
+The signed webhook tests replayed the same WAV in an issue and a pull request
+conversation. A fixture recognizer checked the WAV bytes and returned a fixed
+transcript. In each conversation, the author edited the transcript and
+confirmed the new code. Each confirmation queued one revision on the original
+WorkItem. Repeated confirmations queued no additional revisions.
+
+A separate CPU recognizer run transcribed the retry-label and preserve-timeout
+recordings. Its issue-number fixture failed the identifier check.
+[Model verification results](https://github.com/curie-eng/curie/pull/5938)
+
+Provider ingress still needs a browser-uploaded WAV in each kind of public
+comment and a signed delivery from GitHub. The diff on a live pull request
+remains unverified.
+
 ### Driving the factory end to end
 
 `curie dev factory-e2e preflight` proves the signed intake loop against a real
@@ -2696,10 +2893,14 @@ request, a `state` and an `actionable_cause`. The states:
 - `running`: started, bounded by the agent's execution deadline (default 1800 s).
 - `cancellation_requested`: termination requested (`issue_cancelled`,
   `execution_deadline` or `owner_lost`) and awaiting a runtime observation.
-- `cancelled`: the issue label was removed or the issue was closed. A pull
-  request already opened is kept. A completed run whose own pull request
-  merged stays `published` if the issue is still open or the close was
-  recorded within ten minutes before or after Curie observed the merge.
+- `cancelled`: the issue label was removed or the issue was closed, other
+  than by merging the factory's own pull request. A pull request already
+  opened is kept. A completed run whose pull request merged stays
+  `published` when the issue is still open, or when the issue was closed
+  within ten minutes before or after the time Curie observed the merge.
+  That stamp is when Curie recorded the merge, not when GitHub merged.
+  A close more than ten minutes before or after that observation reads
+  `cancelled`.
 - `expired`: `capacity_wait_expired`, `retry_condition_expired` or
   `execution_deadline`. A capacity wait that expires after a failed start
   still names the previous start failure. A `retry_condition_expired` cause
@@ -2712,8 +2913,8 @@ request, a `state` and an `actionable_cause`. The states:
 - `awaiting_approval`: a publication approval or a tool approval on the same
   conversation is pending.
 - `publishing`: the publication is approved and in flight.
-- `published`: a pull request is open for the work, or the run completed and
-  Curie observed its pull request merge. A merged completion says the work
+- `published`: a pull request is open for the work, or the factory's pull
+  request merged after the run completed. A merged completion says the work
   completed.
 - `completed_unpublished`: the run completed with no publication, or its
   publication was denied, expired or failed.
@@ -2730,6 +2931,8 @@ request that already ran keeps the generation it ran under. The fields name
 identifiers and a generation only, never a credential.
 `curie <tier> work-items --json` carries the same four fields,
 and the human detail view prints one `auth` line.
+
+Each item also reports `memory_rules`, the learned rules pinned when the work item was admitted: `state`, `count`, `rule_numbers`, `sha256` and `format_version`, never the rule text. `curie <tier> work-items --json` (schema `work-items/v2.5`) prints it for the list and for one item, and the Console work item detail lists the pinned rules with their text.
 
 Each item also reports its automatic retry allowance:
 `automatic_retries_used` (owner loss and ordinary failures together) and
@@ -2831,9 +3034,13 @@ Status reports `teardown` with two counts. `pending_runtimes` is the owner's
 older-generation requests whose runtime teardown the worker has not confirmed.
 `pending_custody_cleanup` is the owner's custody entries still being staged or
 retired. A disconnect is complete when both are zero. A WorkItem fenced this
-way does not resume on its own: it continues only through an explicit
-revalidation under the owner's current generation, which starts a fresh
-process once the earlier runtime has been confirmed torn down.
+way keeps its work. Once the owner has an active enrollment and the worker
+has confirmed teardown, the owner can remove and reapply the issue's trigger
+label using their linked GitHub account. If the run has an open pull request,
+the owner can also mention the app in the run's Slack thread. Admission
+revalidates the enrollment and starts a fresh process at its current
+generation. If teardown is still pending, try the same trigger again shortly.
+If the issue has no trigger label yet, apply it once.
 
 Operators turn the feature on with one chart value:
 
@@ -2915,7 +3122,9 @@ a start attempt.
 When a personal run finishes `failed` with `authentication_required` and the
 owner's enrollment is still active at that run's generation, the worker sends
 the owner one Slack direct message for that principal and generation. The
-message names the issue and says the work is kept. It includes one button,
+message names the issue and tells the owner to remove and reapply its
+trigger label or, if the run has an open pull request, mention the app in its
+Slack thread. It includes one button,
 Reconnect your Claude plan, to `<Console origin>/settings/claude-plan`. Set
 the worker environment `CURIE_CONSOLE_ORIGIN` from the chart value
 `console.origin` to that console origin. An empty origin still sends the
@@ -3113,7 +3322,12 @@ The routes:
 1. `GET /agents/{agent_id}/memory/rules` lists the agent's `proposed`,
    `accepted`, `rejected` and `removed` rules, ordered by scope and number,
    with each scope's `in_force_count` (its accepted rules) and
-   `in_force_limit`. It takes the platform key or a console session, like the
+   `in_force_limit`. For a principal's console session each scope also carries
+   `can_decide`, computed by the same check a decision makes: `true`, `false`
+   (`memory_rules.write_access_required`), or `null` when it cannot be known
+   (the platform key, or a code host that cannot be reached or verified). The
+   code host is read once per repository scope, never per rule, and a decision
+   still checks again when it is made. It takes the platform key or a console session, like the
    rest of the memory API. A principal's console session sees only its own
    tenant's agents: another tenant's agent is 404 `memory_rules.not_found`,
    whatever the filter. Filter with `state`, `scope_kind` and `scope_key`;
@@ -3399,17 +3613,54 @@ The worker's progress lane derives what is owed from existing run records on eac
 
 A configured thread's root is one line, `Factory run: <repository> <issue key> <issue title>`, with the issue URL. Every thread then has one progress card as its first reply, edited in place for the WorkItem's whole life. The card always shows the latest implementation run of the WorkItem, so a steering revision or an automatic retry changes the card and never adds a second one. It reads, top to bottom:
 
-1. A header, `Factory run: <state>`, where the state is `starting`, `working`, `needs a person`, `finished` (the run's own pull request is open) or `stopped` (cancelled).
+1. A header, `Factory run: <state>`, where the state is `starting`, `working`, `needs a person`, `finished` (the run's own pull request is open), `waiting on answers` (a questions run whose issue is still open) or `stopped` (cancelled, including a questions run whose factory label was removed).
 2. The issue as a link, then the repository and `Started by <name>`: the Slack sender for a kickoff, the requester's GitHub login for a label.
 3. One line per declared step of the bundle's progress declaration, the same steps the GitHub status comment shows, with a mark for done, in progress, pending, blocked or redo, and the latest progress note for that step. A review loop that ran more than once adds its round.
-4. When finished, `Done.` with the pull request number and title and whether CI passed, failed or is still running, and a `View pull request` button. When it needs a person, the cause sentence and a `View issue` button.
-5. The elapsed time: `Running for <n> min` while live, then `Finished in` or `Stopped after`.
+4. When finished, `Done.` with the pull request number and title and whether CI passed, failed or is still running, and a `View pull request` button. When it needs a person, the cause sentence and a `View issue` button. When it is waiting on answers, it says to reply on the ticket. When a questions run was stopped because the label was removed, it says an answer starts nothing.
+5. The elapsed time: `Running for <n> min` while live, then `Finished in`, `Waiting on answers after`, or `Stopped after`.
 
 The card's message text is the same content without the buttons. A kickoff's card is the dispatcher's placeholder reply under the mention; when there was none, and in a configured thread, the lane posts the card as a reply and edits it from then on. Each pass re-renders the card and edits it only when the render changed, at most once every 30 seconds while the run is live; a final state is edited at once. Edits never notify anyone, so two events also post one short reply each, once per run: `<mention> this run needs you: <cause>` when a run ends failed or expired with no automatic retry admitted, and `<mention> your pull request is ready for review: <url>` when the run's own publication opens or updates the pull request. The mention is the kickoff sender, or in a configured thread the WorkItem owner's (else the requester's) one active Slack identity link in the posting app's workspace; with none the reply mentions no one. A failed run whose automatic retry was admitted with it posts nothing; its card moves on to the retry. A refused trigger label posts once in the channel, outside any thread, with no card, from its intake notice (`factory_slack_refusal_posts`).
 
 Delivery is at least once and ordered per WorkItem: the root first, then the card, then each reply only after every earlier owed one. A rejected send, including one for an identity whose token this worker lacks, stays owed and retries with backoff; only an invalid target fails permanently. A refused card edit is retried on a later pass. A worker that stops mid-send posts that message again after a restart, and a worker restarted after a long outage posts everything owed since; an edit in flight is sent again with the same content.
 
 Upgrading to a release with the card: a thread whose run is live at upgrade time gets its card as its next reply, since it cannot be the first. Threads that ended before the upgrade get no card. The migration records a durable cutoff, so a run live at upgrade time still gets its card after a worker outage. Phase, PR open and run outcome lines left unposted by an older release are never posted and never hold back the card or a reply. The worker no longer reads a phase lines setting.
+
+#### Public run threads
+
+Set `curie cluster factory-progress <agent> --public-slack-channel C0EXAMPLE1`
+or use the same flag on `curie local factory-progress`. Both send
+`PATCH /agents/{agent_id}` with `{"factory_public_slack_channel":"C0EXAMPLE1"}`.
+Record the previous progress channel before switching. Setting the public
+channel clears the previous destination atomically. Inspect with no flag.
+To restore the previous destination, clear public mode with
+`--no-public-slack-channel` and then set `--slack-channel` again.
+
+The posting app must have exactly one binding for the channel and be able
+to read its conversation metadata. Curie checks that the channel is public
+in that workspace when configured and again on delivery. Private, shared or
+unverifiable destinations refuse delivery. The public root and its card show
+run state and high-level steps. A publicly accessible repository can also
+show its pull request and checks for the observed head. The app omits issue
+titles, private links, source messages and steering text. Tracker runs and
+kickoffs in another channel get a separate public thread. A kickoff in the
+public channel keeps its original thread. Retries and revisions reuse it.
+Clearing the destination pauses card, ready and failure updates in public
+threads, including kickoffs that reused their original thread. An already
+accepted steering command can still receive its final acknowledgement at
+its source while the app can verify that binding and its public visibility.
+
+An authorized engineer can mention the app in a mapped thread while
+implementation is waiting or running. Queued guidance expires in 24 hours.
+The thread shows when an execution takes it. After publication, eligible
+guidance requests a revision of the same pull request. Public delivery
+resumes after a rollback followed by an upgrade. During a rolling upgrade
+or after a rollback to an earlier release, a thread started in the public
+channel from a private repository's issue link can receive that pull
+request's URL from an older API and worker pair.
+
+A worker from an earlier release cannot attest which guidance it received.
+A current API defers a guided execution until a current worker takes it or
+its waiting deadline expires.
 
 ### Factory Slack steering
 
@@ -3418,7 +3669,7 @@ A person steers a run by explicitly mentioning the app in that run's Slack threa
 1. `POST /identity/admin/{tenant_id}/code-host-links` with `principal_id`, `code_host_kind` (`github`), `host` (for example `github.com`), the numeric `account_id`, and `created_by_principal_id`. An account already actively linked answers 409 `link_exists`.
 2. `POST /identity/admin/{tenant_id}/links/{link_id}/revoke` ends a link. A revoked link, a disabled principal or a lost write permission refuses a mention that was queued before the change.
 
-A personal WorkItem (one bound to an owner's [personal Claude enrollment](#personal-claude-enrollment)) is steered only by its owner. The mention must resolve to the WorkItem's owner, whose enrollment is active at the generation the WorkItem is bound to; write access to the repository is not enough. Anyone else is refused `admission_refused` with `owner_mismatch`, an owner whose enrollment moved past the WorkItem's generation with `enrollment_generation_mismatch` until the WorkItem is revalidated, a disconnected enrollment with `enrollment_inactive`, and a WorkItem of another tenant with `owner_tenant_mismatch`. An admitted revision runs as the WorkItem's owner at its bound generation. On an installation with `factory.modelAuthMode` set to `personal`, a service WorkItem refuses steering with `personal_owner_required`, as tracker mentions do.
+A personal WorkItem (one bound to an owner's [personal Claude enrollment](#personal-claude-enrollment)) is steered only by its owner. When the owner's enrollment generation has advanced, the owner can mention the app in the run's Slack thread while the pull request is open. Admission revalidates the enrollment and the revision runs at its current generation. If teardown of the earlier runtime is still unconfirmed, the owner sees `runtime_live` and can try the mention again shortly. The owner can also remove and reapply the issue's trigger label via their linked GitHub account, including when the run has no pull request. Steering refuses a different owner with `owner_mismatch`, a disconnected enrollment with `enrollment_inactive`, and a WorkItem of another tenant with `owner_tenant_mismatch`. These reasons appear under `admission_refused`. On an installation with `factory.modelAuthMode` set to `personal`, a service WorkItem refuses steering with `personal_owner_required`, as tracker mentions do.
 
 The dispatcher stores a short-lived receipt for each threaded human app mention it receives over Socket Mode, and for each top-level human mention whose text links an issue, before its dedupe claim, so the worker can verify the sender and the exact message. On a test installation it also stores one for a declared test driver's marked action in that driver's channel, at root or in a thread; that receipt is version 2 and names the declared bot user and bot id, never the event's user. Steering reads only a person's thread receipt and refuses any other; root receipts and version 2 receipts serve kickoff. `CURIE_MENTION_RECEIPT_TTL_SECONDS` (default 604800) sets how long it is kept; a mention whose receipt has expired is refused in a mapped root. Turns selected through the HTTP receiver stay outside native steering and are refused in a mapped root.
 
@@ -5380,3 +5631,68 @@ short-lived user token, and retains only the account link and display login.
 Without both client settings, the linking action is hidden and its routes
 answer 404. GitHub Enterprise Server uses the factory code host web and API
 bases. The callback requires HTTPS on the Console origin.
+
+### Factory voice drafts
+
+The API provides the recognition and draft lifecycle used by factory voice
+adapters. Receiving messages also requires a release with the corresponding
+source adapter installed and configured. For Helm installations, set
+`factory.voiceModelClaim` to the name of a pre-populated PVC in the release
+namespace. This mounts the claim read-only at `/var/run/curie/voice` and enables
+`FACTORY_VOICE_ENABLED=true` for the API. An empty claim name leaves recognition off.
+
+Place `ggml-base.en.bin` in the root of the claim. The Linux API distribution
+uses the CPU build of pywhispercpp. The expected SHA-256 is
+`a03779c86df3323075f5e796cb2ce5029f00ec8869eee3fdfb897afe36c6d002`.
+Obtain the file from the pinned model repository during provisioning and verify
+it before mounting the volume. A missing file or different digest disables
+recognition. For a standalone API, set `FACTORY_VOICE_MODEL_PATH` to the
+mounted file. [Model weights](https://huggingface.co/ggerganov/whisper.cpp/blob/5359861c739e955e79d9a303bcbc70fb988958b1/ggml-base.en.bin)
+
+Budget memory for the API and its recognition child together. A one-CPU run
+of the short synthetic fixtures used 311 MiB peak child RSS. Longer recordings
+can use more. Set the API request and limit for the deployment’s observed API
+usage plus child memory.
+
+A source adapter reopens the original attachment for a pending draft and posts
+the transcript in the original conversation. Reply with `edit <code> <text>`
+to replace the displayed text, `confirm <code>` to submit it, or `reject <code>`
+to close the draft. An edit acknowledges the draft ID. The adapter then delivers
+the edited text with its new code, retrying delivery after an interruption. The
+deadline runs from intake.
+`FACTORY_VOICE_DRAFT_TTL_SECONDS` defaults to 900. Expiry and terminal decisions
+remove detailed source data and the transcript. A small receipt remains for
+deduplication indefinitely. The API checks for expired drafts every minute.
+With voice disabled, the sweep releases its database connection and stops
+as soon as no draft holds source data.
+Before rolling back to an API version without retention support, stop intake
+and let the current API purge outstanding drafts after their deadlines.
+The confirmation response reports whether steering queued the
+guidance or applied it to an execution request.
+
+### Slack voice feedback in a factory run thread
+
+Factory voice feedback is off by default. With the voice service enabled, use
+a threaded app mention for the clip. Invite the app into the source channel.
+Its bot token needs `app_mentions:read` to receive the mention, `users:read`
+to verify its app identity, `files:read` to read the clip, and `chat:write` to
+deliver the draft. Reading the original message also requires the channel's
+history scope (`channels:history` for a public channel or `groups:history`
+for a private channel). Curie checks the sender's linked identity and current
+factory feedback permissions before retrieving any bytes. When Slack omits the
+duration, the gateway still caps the download at the smaller of its file limit
+and 10 MiB. The decoder enforces the five-minute limit before recognition.
+
+When the transcript arrives, mention the same app in the same thread with
+`confirm <code>` to submit the displayed text, `reject <code>` to close the
+draft, or `edit <code> <replacement text>` to request a correction. An edit
+produces a new code. Only the original author can confirm it. A queued
+acknowledgement means the factory has accepted guidance. An applied
+acknowledgement identifies guidance consumed by an execution.
+
+A deployed local Socket Mode replay transcribed a WebM clip and applied one
+confirmed Retry label edit to the same pull request, preserving the timeout.
+The WAV case exercised silence refusal. The AAC case exercised expiration of
+the source receipt without checking its transcript. Live Slack delivery with
+an app mention, the download fields, native clip encoding and workspace
+permissions remain unverified.

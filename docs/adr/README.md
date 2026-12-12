@@ -308,11 +308,18 @@ read verbatim from its `Status:` line. **Do not hand-edit it.** Run
 | 0286 | [One labelled ticket: the factory investigates, asks on the ticket, and resumes on a plain answer](0286-one-labelled-ticket-the-factory-investigates-asks-and-resumes-on-a-plain-answer.md) | Accepted |
 | 0287 | [Learned rules are a memory kind that applies only after a person accepts it](0287-learned-rules-are-a-memory-kind-that-applies-only-after-a-person-accepts-it.md) | Accepted |
 | 0288 | [The runner carries a connector's approval ticket to its gated call](0288-the-runner-carries-a-connector-approval-ticket-to-its-gated-call.md) | Accepted |
+| 0289 | [A factory pull request lineage has one maintenance allowance](0289-a-factory-pr-lineage-has-one-maintenance-allowance.md) | Accepted |
+| 0290 | [Publish a factory conflict repair with two approved parents](0290-publish-conflict-repairs-with-two-approved-parents.md) | Accepted |
+| 0291 | [A public Slack thread for each factory run](0291-a-public-slack-thread-for-each-factory-run.md) | Accepted |
+| 0292 | [A voice draft requires confirmation before it can steer factory work](0292-confirmed-factory-voice-feedback.md) | Accepted |
 | 0293 | [Registered Slack direct messages can carry file shares](0293-registered-slack-direct-messages-can-carry-file-shares.md) | Accepted |
 | 0294 | [Selected Slack receivers can trust app attribution per installation](0294-selected-slack-receivers-can-trust-app-attribution-per-installation.md) | Accepted |
 | 0295 | [Selected Slack app attribution does not require a posting bot user](0295-selected-slack-app-attribution-does-not-require-a-posting-bot-user.md) | Accepted |
 | 0296 | [A halted permission pause answers with the blocked call's own response](0296-a-halted-permission-pause-answers-with-the-blocked-calls-own-response.md) | Accepted |
 | 0297 | [Connectors verify the caller and the human decision](0297-connectors-verify-the-caller-and-the-human-decision.md) | Accepted |
 | 0298 | [The runner loads no Claude settings source](0298-the-runner-loads-no-claude-settings-source.md) | Accepted |
+| 0299 | [Factory autonomy governs work-item decisions](0299-factory-autonomy-governs-work-item-decisions.md) | Accepted |
 | 0300 | [Connectors can verify inbound attachment bytes](0300-connectors-can-verify-inbound-attachment-bytes.md) | Accepted |
+| 0304 | [A factory ask is addressed to a person](0304-a-factory-ask-is-addressed-to-a-person.md) | Accepted |
+| 0305 | [Operator installed HTTP source proof verifiers](0305-operator-installed-http-source-proof-verifiers.md) | Accepted |
 <!-- END GENERATED: adr-index -->

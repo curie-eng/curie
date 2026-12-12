@@ -82,12 +82,13 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from curie_api.workitems import lifecycle
 
-from . import factory_progress
+from . import factory_progress, factory_scheduled_verification
 from .config import Settings
+from .factory_autonomy import ScheduledRunUnavailable
 from .forges.capabilities import Operation, Support, supports
 from .forges.config import CiPolicyConfig, RepositoryBindingConfig
 from .forges.errors import ForgeError
-from .forges.hosts import issue_url
+from .forges.hosts import github_actions_run_id, issue_url
 from .forges.ports import CodeHost
 from .forges.registry import forges_registry
 from .forges.trackers import code_host_for_repository, stored_repository, work_item_policy
@@ -108,6 +109,8 @@ from .forges.types import (
 from .models import (
     ExecutionRequest,
     FactoryBaseTransition,
+    FactoryMaintenanceAdmission,
+    FactoryScheduledItem,
     Publication,
     ThreadPublicationLineage,
     WorkItem,
@@ -121,7 +124,16 @@ CI_CLAIM_SECONDS = 60
 # they may land after the execution deadline. ``ci_fix_unpublished`` is written
 # by the worker and stays bounded by the deadline. ``workitems`` keeps an equal
 # literal set (importing this one there would be circular).
-CI_CAUSES = frozenset({"ci_failed", "ci_timeout", "ci_unverified", "merge_conflict", "pr_closed"})
+CI_CAUSES = frozenset(
+    {
+        "ci_failed",
+        "ci_timeout",
+        "ci_unverified",
+        "merge_conflict",
+        factory_scheduled_verification.NIGHTLY_DISPATCH_REFUSED,
+        "pr_closed",
+    }
+)
 PYTHON_AGGREGATE_WAITING_ON_SHARDS = "required_python_aggregate_waiting_on_shards"
 
 # Reason codes that can never become readable by waiting.
@@ -143,7 +155,14 @@ PERMANENT_UNREADABLE = frozenset(
 )
 # Reason codes that count as pending until the CI deadline.
 TRANSIENT = frozenset(
-    {"timeout", "observation_busy", "github_rate_limited", "github_error", "listing_incomplete"}
+    {
+        "timeout",
+        "observation_busy",
+        "github_rate_limited",
+        "github_error",
+        "listing_incomplete",
+        "nightly_dispatch_checks_unavailable",
+    }
 )
 
 # Which GitHub read each attributed 403 refused (#5222). The notice names the
@@ -216,6 +235,7 @@ class CiView:
     merged: bool | None = None
     closed_unmerged: bool | None = None
     pull_head_sha: str | None = None
+    compared_base_sha: str | None = None
 
     @property
     def runs(self) -> list[NormalizedCheck]:
@@ -273,6 +293,7 @@ async def observe(
                 report.rollup.checks,
                 report.diagnostics,
                 base_failing=report.base.failing_keys if report.base is not None else frozenset(),
+                compared_base_sha=report.base.head_sha if report.base is not None else None,
             )
         else:
             rollup = await code_host.observe_ci(repository, head_sha)
@@ -515,6 +536,22 @@ class Verdict:
     note: str | None = None
 
 
+def terminal_cause(verdict: Verdict) -> str:
+    """The terminal cause a failed CI verdict ends its request with."""
+    refused = factory_scheduled_verification.NIGHTLY_DISPATCH_REFUSED
+    if verdict.kind == "unverified" and verdict.reason == refused:
+        # A refused nightly dispatch is a configuration fault an operator
+        # fixes, not CI that could not be read; it has its own cause.
+        return refused
+    return {
+        "failing": "ci_failed",
+        "timed_out": "ci_timeout",
+        "unverified": "ci_unverified",
+        "merge_conflict": "merge_conflict",
+        "pr_closed": "pr_closed",
+    }[verdict.kind]
+
+
 def continuation_event_id(request_id: uuid.UUID, round_: int) -> str:
     """The runs-stream event id of a CI fix turn (worker contract)."""
 
@@ -630,6 +667,7 @@ def decide(
     fresh_after: datetime | None = None,
     delegated_checks: Sequence[str] = (),
     host_required_checks: Collection[str] | None = None,
+    require_complete_evidence: bool = False,
 ) -> Verdict:
     """The CI verdict for one observation. Pure: time is an argument.
 
@@ -767,18 +805,21 @@ def decide(
             failing_keys.append(status_item.key)
         elif status_item.state is not CheckState.SUCCESS:
             pending.append({"context": status_item.name, "state": status_item.reported_state})
+    failed_verdict = None
     if failing:
         # Fail fast: the whole budget is what remains of the execution deadline.
         required_python_failed = requires_python_ci and any(
             run.state in _FAILING and run.key not in base_failing for run in required_python_runs
         )
-        return Verdict(
+        failed_verdict = Verdict(
             kind="failing",
             failing=failing,
             failing_keys=tuple(failing_keys),
             pending=pending,
             reason="required_python_ci_failed" if required_python_failed else None,
         )
+        if not require_complete_evidence:
+            return failed_verdict
     # These checks are the proof of this change, so a red base means the change
     # is unproven, never green.
     if requires_python_ci and any(
@@ -857,6 +898,9 @@ def decide(
             pending=pending,
             reason="delegated_ci_missing",
         )
+
+    if failed_verdict is not None:
+        return failed_verdict
 
     if not check_runs and not statuses:
         in_grace = now < published_at + timedelta(seconds=CI_GRACE_SECONDS)
@@ -1126,7 +1170,10 @@ class CiFacts:
 
 
 async def load_ci_facts(
-    session: AsyncSession, settlement: lifecycle.PublicationSettlement, *, recovery: bool = False
+    session: AsyncSession,
+    settlement: lifecycle.PublicationSettlement,
+    *,
+    request_status: Literal["running", "failed", "completed"] = "running",
 ) -> CiFacts | None:
     request = await session.get(ExecutionRequest, settlement.request_id)
     work_item = await session.get(WorkItem, settlement.work_item_id)
@@ -1136,7 +1183,7 @@ async def load_ci_facts(
         or request.work_item_id != work_item.id
         or request.version != settlement.request_version
         or work_item.version != settlement.work_item_version
-        or request.status not in (("failed",) if recovery else ("running",))
+        or request.status != request_status
         or request.execution_deadline is None
         or work_item.publication_lineage_id is None
     ):
@@ -1197,7 +1244,7 @@ async def load_ci_facts(
             or base_transition.id != subject.id
             or base_transition.version != subject.version
             or (
-                not recovery
+                request_status == "running"
                 and not await session.scalar(
                     select(lifecycle.ready_base_transition_exists(request.id))
                 )
@@ -1256,6 +1303,9 @@ async def inspect_ci(
     now: datetime,
     *,
     may_observe: Callable[[], bool],
+    require_complete_evidence: bool = False,
+    nightly_run_id: int | None = None,
+    pending_nightly_runs: Callable[[frozenset[int]], Awaitable[frozenset[int]]] | None = None,
 ) -> tuple[Verdict | None, CiView | None, datetime | None, MetadataCiPolicy | None, datetime]:
     """Read current CI policy and evidence without execution or publication effects."""
 
@@ -1342,6 +1392,29 @@ async def inspect_ci(
                 else None
             ),
         )
+        excluded_runs = frozenset() if nightly_run_id is None else frozenset({nightly_run_id})
+        if pending_nightly_runs is not None and view.reason is None:
+            candidates = frozenset(
+                run_id
+                for check in view.checks
+                if check.native and (run_id := github_actions_run_id(check.url)) is not None
+            )
+            if candidates:
+                try:
+                    excluded_runs = await pending_nightly_runs(candidates)
+                except (ScheduledRunUnavailable, ForgeError):
+                    view = replace(view, reason="nightly_dispatch_checks_unavailable")
+        if excluded_runs:
+            # Dispatch jobs belong to the separate nightly verdict and cannot
+            # substitute for PR checks.
+            view = replace(
+                view,
+                checks=tuple(
+                    check
+                    for check in view.checks
+                    if not check.native or github_actions_run_id(check.url) not in excluded_runs
+                ),
+            )
         latest = facts.publications[-1] if facts.publications else None
         metadata_only = (
             subject.kind == "publication"
@@ -1398,6 +1471,7 @@ async def inspect_ci(
                 fresh_after=fresh_after,
                 delegated_checks=delegated_checks,
                 host_required_checks=host_required,
+                require_complete_evidence=require_complete_evidence,
             )
             if subject.kind == "base_transition" and verdict.kind == "no_ci":
                 verdict = Verdict(
@@ -1434,6 +1508,16 @@ async def gate(
 
     async with sessionmaker() as session:
         facts = await load_ci_facts(session, settlement)
+        maintenance = await session.scalar(
+            select(FactoryMaintenanceAdmission).where(
+                FactoryMaintenanceAdmission.repair_request_id == settlement.request_id
+            )
+        )
+        scheduled = await session.scalar(
+            select(FactoryScheduledItem).where(
+                FactoryScheduledItem.work_item_id == settlement.work_item_id
+            )
+        )
         now = await lifecycle.database_now(session)
         # Keep the loaded snapshots; nothing is locked or written here.
         session.expunge_all()
@@ -1480,6 +1564,27 @@ async def gate(
     if due is not None and now < due:
         return "waiting"
     subject = facts.subject
+    nightly_dispatch = (
+        await factory_scheduled_verification.read_recorded_dispatch(
+            valkey, request.id, scheduled.child_workflow_id, subject.head_sha
+        )
+        if scheduled is not None
+        else None
+    )
+
+    async def pending_nightly_runs(candidates: frozenset[int]) -> frozenset[int]:
+        assert scheduled is not None
+        return await factory_scheduled_verification.unconfirmed_run_ids(
+            settings,
+            client,
+            repository,
+            stored_installation(lineage, work_item).get(repository.path),
+            scheduled.child_workflow_id,
+            lineage.branch,
+            subject.head_sha,
+            candidates,
+        )
+
     verdict, view, fresh_after, metadata_ci, now = await inspect_ci(
         sessionmaker,
         valkey,
@@ -1489,15 +1594,56 @@ async def gate(
         facts,
         now,
         may_observe=lambda: may_observe(request.id),
+        nightly_run_id=nightly_dispatch if isinstance(nightly_dispatch, int) else None,
+        pending_nightly_runs=(
+            pending_nightly_runs
+            if nightly_dispatch == factory_scheduled_verification.DISPATCHING
+            else None
+        ),
     )
     if verdict is None:
         return "waiting"
     head_sha = (view.head_sha if view is not None else subject.head_sha) or ""
+    repair: factory_scheduled_verification.RepairVerdict | None = None
+    before_deadline = now < _ci_deadline(facts.published_at, request, settings)
+    if scheduled is not None and verdict.kind in ("no_ci", "timed_out"):
+        verdict = Verdict(kind="unverified", reason="published_ci_unverified")
+    if scheduled is not None and verdict.kind == "green":
+        if (
+            view is not None
+            and view.reason is None
+            and view.pull_head_sha == subject.head_sha
+            and view.head_sha == subject.head_sha
+            and view.closed_unmerged is False
+            and view.merged is False
+            and lineage.pr_number is not None
+        ):
+            repair = await factory_scheduled_verification.observe(
+                valkey,
+                settings,
+                client,
+                scheduled,
+                request_id=request.id,
+                repository=repository,
+                installation_id=stored_installation(lineage, work_item).get(repository.path),
+                pull_number=lineage.pr_number,
+                branch=lineage.branch,
+                head_sha=subject.head_sha,
+                before_deadline=before_deadline,
+            )
+            if repair.pending:
+                next_poll[request.id] = now + timedelta(seconds=CI_POLL_SECONDS)
+                return "waiting"
+            if not repair.verified:
+                verdict = Verdict(kind="unverified", reason=repair.reason)
+        else:
+            verdict = Verdict(kind="unverified", reason="scheduled_repair_head_unverified")
     if verdict.kind == "pending":
         next_poll[request.id] = now + timedelta(seconds=CI_POLL_SECONDS)
         return "waiting"
     if (
         verdict.kind == "failing"
+        and maintenance is None
         and capabilities.rerun
         and view is not None
         and view.reason is None
@@ -1527,7 +1673,31 @@ async def gate(
             )
     next_poll.pop(request.id, None)
     pr_url = lineage.pr_url
-    if verdict.kind == "failing" and round_ < CI_MAX_ROUNDS:
+    positive = (
+        view is not None
+        and view.pull_head_sha == subject.head_sha
+        and view.closed_unmerged is False
+        and any(
+            check.state is CheckState.SUCCESS and check.head_sha == subject.head_sha
+            for check in view.checks
+        )
+    )
+    if maintenance is not None and maintenance.reason == "base_conflict":
+        positive = (
+            positive
+            and view is not None
+            and view.merged is False
+            and bool(facts.publications)
+            and facts.publications[-1].publication_mode == "base_conflict_merge"
+            and facts.publications[-1].expected_merge_sha == subject.head_sha
+        )
+    if (
+        maintenance is not None
+        and verdict.kind in ("green", "no_ci")
+        and (not positive or subject.head_sha == maintenance.head_sha or verdict.kind == "no_ci")
+    ):
+        verdict = Verdict(kind="unverified", reason="repair_head_unverified")
+    if verdict.kind == "failing" and maintenance is None and round_ < CI_MAX_ROUNDS:
         assert view is not None
         if fresh_after is not None:
             assert metadata_ci is not None
@@ -1553,18 +1723,46 @@ async def gate(
             dispatch=dispatch,
             failing_keys=verdict.failing_keys,
         )
+    if (
+        scheduled is not None
+        and lineage.pr_number is not None
+        and view is not None
+        and view.pull_head_sha == subject.head_sha
+        and verdict.kind not in ("merge_conflict", "pr_closed")
+    ):
+        repair = repair or factory_scheduled_verification.RepairVerdict(
+            verdict.reason or "published_ci_unverified"
+        )
+        try:
+            posted = await factory_scheduled_verification.post_verdict(
+                code_host,
+                PullRequestRef(repository, str(lineage.pr_number)),
+                branch=lineage.branch,
+                base_ref=scheduled.target_ref,
+                head_sha=subject.head_sha,
+                verdict=repair,
+            )
+            if not posted and repair.verified:
+                repair = factory_scheduled_verification.RepairVerdict("repair_pull_changed")
+        except ForgeError:
+            # A recorded refusal is final: an unpostable comment never holds it.
+            refused = repair.reason == factory_scheduled_verification.NIGHTLY_DISPATCH_REFUSED
+            if before_deadline and not refused:
+                next_poll[request.id] = now + timedelta(seconds=CI_POLL_SECONDS)
+                return "waiting"
+            if repair.verified:
+                repair = factory_scheduled_verification.RepairVerdict(
+                    "scheduled_verdict_comment_unavailable", repair.verification
+                )
+        if verdict.kind == "green" and not repair.verified:
+            verdict = Verdict(kind="unverified", reason=repair.reason)
+        verdict = replace(verdict, note=repair.summary(subject.head_sha))
     if verdict.kind in ("green", "no_ci"):
         status: Literal["completed", "failed"] = "completed"
         cause, text = "completed", verdict.note
     else:
         status = "failed"
-        cause = {
-            "failing": "ci_failed",
-            "timed_out": "ci_timeout",
-            "unverified": "ci_unverified",
-            "merge_conflict": "merge_conflict",
-            "pr_closed": "pr_closed",
-        }[verdict.kind]
+        cause = terminal_cause(verdict)
         text = tried_summary(facts.publications, verdict, pr_url, baseline_rounds=baseline_rounds)
     async with sessionmaker() as session:
         result = await lifecycle.settle_ci_verdict(
@@ -1577,6 +1775,16 @@ async def gate(
             status=status,
             cause=cause,
             detail=text,
+            verified_ci=(
+                "green"
+                if verdict.kind == "green" and positive
+                else "no_ci"
+                if verdict.kind == "no_ci"
+                and view is not None
+                and view.pull_head_sha == subject.head_sha
+                and view.closed_unmerged is False
+                else None
+            ),
         )
     return "settled" if isinstance(result, lifecycle.WorkItemOutcome) else "waiting"
 

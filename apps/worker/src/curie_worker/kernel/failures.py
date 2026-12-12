@@ -24,6 +24,8 @@ from ..sandbox.types import (
 from ..workitem_dispatch import RetrySafety
 
 if TYPE_CHECKING:
+    from curie_internal.factory_scope import ChangedPath
+
     from ..ui_evidence import UiEvidenceCapture
 
 from . import constants
@@ -215,7 +217,10 @@ def _unpublished_cause(tools_called: frozenset[str]) -> str:
     no work beyond fetching context; otherwise ``no_pull_request``."""
 
     for name in tools_called:
-        if name == constants._APPROVAL_TOOL_NAME or _is_context_tool(name):
+        if name in {
+            constants._APPROVAL_TOOL_NAME,
+            constants._RUN_HANDOFF_TOOL_NAME,
+        } or _is_context_tool(name):
             continue
         return "no_pull_request"
     return "early_stop"
@@ -270,6 +275,7 @@ class TurnOutcome:
     approval_granted_arguments: dict[str, Any] | None = None
     approval_display: str | None = None
     publication_snapshot: RunnerWorkspaceSnapshot | None = None
+    publication_changes: tuple[ChangedPath, ...] | None = None
     publication_snapshot_error: str | None = None
     # The snapshot error is a publication policy refusal, not a fault (#5429):
     # the run finishes ``publication_refused``, which admits no recovery.
@@ -285,6 +291,9 @@ class TurnOutcome:
     tools_called: frozenset[str] = frozenset()
     # An ``ask_questions`` call in this turn completed without failing (#5785).
     questions_ask_succeeded: bool = False
+    # A ``propose_repair_scope`` call in this turn answered ``decision_pending``
+    # (ADR 0299).
+    decision_pending: bool = False
     assistant_text: str = ""
     continued: bool = False
     # The kernel observed this turn end: the runner's final frame was applied,

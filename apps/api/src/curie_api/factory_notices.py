@@ -38,12 +38,13 @@ from typing import Any
 
 import httpx
 from curie_internal.factory_cause import cause_text as cause_text
-from curie_internal.factory_phase_view import PhaseView, phase_view
+from curie_internal.factory_phase_view import WAIT_CI_PHASE, PhaseView, phase_view
 from sqlalchemy import and_, case, exists, func, literal, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from sqlalchemy.orm import aliased
 from starlette.concurrency import run_in_threadpool
 
+from . import factory_decisions
 from .code_host_trust import code_host_verify
 from .config import Settings
 from .factory_comment_text import (
@@ -52,9 +53,14 @@ from .factory_comment_text import (
     redact_factory_comment,
     status_marker,
 )
-from .factory_progress import VERIFICATION_PREFLIGHT_PHASE, pill_for
+from .factory_progress import (
+    VERIFICATION_PREFLIGHT_PHASE,
+    pill_for,
+    read_verification_observations,
+)
 from .factory_questions import (
     ANSWER_RECEIVED_LINE,
+    OUTSTANDING,
     QUESTIONS_ASKED,
     QUESTIONS_LABEL,
     QUESTIONS_UNRECORDED_LINE,
@@ -65,6 +71,15 @@ from .factory_questions import (
 from .factory_questions import answer_started as _answer_started
 from .factory_reply_target import stored_reply_target
 from .factory_retry_policy import condition_text
+from .factory_run_handoff import (
+    RunHandoff,
+    agent_no_change_answer,
+    fallback_summary,
+    format_handoff,
+    safe_tracker_line,
+    successful_summary,
+)
+from .factory_tracker_attention import live_lines
 from .factory_usage import format_usd, request_usage, usage_line
 from .forges.capabilities import Operation, Support
 from .forges.errors import ForgeError, NotFound, Unauthorized
@@ -90,7 +105,10 @@ from .models import (
     ExecutionRequestPhaseReport,
     FactoryBaseTransition,
     FactoryCiObservation,
+    FactoryMaintenanceEvent,
+    FactoryQuestionRound,
     FactoryStatusComment,
+    FactoryWorkItemDecision,
     Publication,
     ThreadPublicationLineage,
     WorkItem,
@@ -377,6 +395,12 @@ _PAUSED_FOR_UPGRADE_LINE = (
 )
 
 
+def public_result_detail(cause: str, *, unchanged: bool, detail: str | None) -> str | None:
+    """Keep an issue's free-form agent final out of its recorded result."""
+
+    return None if cause in _AGENT_MESSAGE_CAUSES or unchanged else detail
+
+
 def desired_label(
     status: str,
     *,
@@ -406,6 +430,7 @@ def result_section(
     *,
     pr_url: str | None,
     feedback_url: str | None = None,
+    commit_sha: str | None = None,
     detail: str | None = None,
     unchanged: bool = False,
     superseded: bool = False,
@@ -415,6 +440,8 @@ def result_section(
     run_cost_usd: Decimal | None = None,
     question_round: int | None = None,
     work_item_cancelled: bool = False,
+    waiting_on_answers: bool = True,
+    decision: DecisionLine | None = None,
 ) -> str:
     """The terminal result lines of a status comment, without any marker.
 
@@ -425,9 +452,14 @@ def result_section(
     a failed or expired request with no successor. ``blocked_on`` is the
     condition a ``retry_condition_expired`` request was still blocked on.
     ``run_cost_usd`` is this request's recorded estimate, not the WorkItem total.
-    ``question_round`` is the round a ``questions_asked`` request posted, and
-    ``work_item_cancelled`` replaces its answer instruction once the WorkItem
-    is cancelled, since an answer then starts nothing.
+    ``question_round`` is the round a ``questions_asked`` request posted.
+    ``work_item_cancelled`` replaces the answer instruction once the WorkItem
+    is cancelled. ``waiting_on_answers`` keeps that instruction only while
+    this request's round is still outstanding. Once the round is answered,
+    the result names the questions and does not ask again. ``decision`` is
+    the factory decision a ``questions_asked`` request asked (ADR 0299): its
+    line names the decision and its reply forms instead of the plain comment
+    answer line, and drops them once the decision is answered.
     """
 
     if successor is not None:
@@ -447,7 +479,14 @@ def result_section(
             if detail is not None and detail.strip():
                 text += _agent_message_block(detail.strip())
         elif feedback_url is not None:
-            text = "The requested revision is pushed to this pull request.\n"
+            sha = commit_sha.strip() if isinstance(commit_sha, str) else ""
+            if sha:
+                text = (
+                    "The requested revision is pushed to this pull request as "
+                    f"{code_span(sha[:7])} ({sha}).\n"
+                )
+            else:
+                text = "The requested revision is pushed to this pull request.\n"
             if detail is not None and detail.strip():
                 text += f"Note: {detail.strip()}\n"
         elif isinstance(pr_url, str) and pr_url.strip():
@@ -457,6 +496,10 @@ def result_section(
                 text += f"Note: {detail.strip()}\n"
         else:
             raise ValueError("a completed issue notice requires its pull request URL")
+    elif cause == QUESTIONS_ASKED and decision is not None:
+        text = decision.result_text(
+            work_item_cancelled=work_item_cancelled, waiting=waiting_on_answers
+        )
     elif cause == QUESTIONS_ASKED:
         # The question ending (#5785): its own outcome, never a failure line.
         of_rounds = (
@@ -467,8 +510,10 @@ def result_section(
                 f"Questions asked{of_rounds}. The factory label was removed, "
                 "so an answer starts nothing.\n"
             )
-        else:
+        elif waiting_on_answers:
             text = f"Questions asked{of_rounds}. Answer in a plain comment on this ticket.\n"
+        else:
+            text = f"Questions asked{of_rounds}.\n"
     elif cause == "issue_cancelled" and superseded:
         text = (
             f"Stopped: the label was added again, so a new run replaced this one.\nCause: {cause}\n"
@@ -551,7 +596,13 @@ def result_section(
         if retries_used > 0:
             text += f"{retries_used} of {AUTOMATIC_RETRY_LIMIT} automatic retries used.\n"
         if cause in _AGENT_MESSAGE_CAUSES and detail is not None and detail.strip():
-            text += _agent_message_block(detail.strip())
+            # The source is retained on the notice row, but the tracker gets
+            # only a bounded, neutralized excerpt. A model's final prose is
+            # never parsed into findings or verification facts.
+            excerpt = detail.strip()
+            if len(excerpt) > 1000:
+                excerpt = excerpt[:997].rstrip() + "..."
+            text += _agent_message_block(excerpt)
         elif cause in _PUBLICATION_REFUSAL_CAUSES and detail is not None and detail.strip():
             # The API refusal can quote caller-supplied paths (#3617): one line,
             # so it cannot add a ``Cause:`` line, and no HTML comment opener.
@@ -705,6 +756,8 @@ def _agent_message_block(message: str) -> str:
     """
 
     message = message.replace("\r\n", "\n").replace("\r", "\n")
+    if len(message) > 1000:
+        message = message[:997].rstrip() + "..."
     message = redact_factory_comment(message)
     message = message.replace("&", "&amp;")
     message = _break_html_comments(message)
@@ -748,13 +801,19 @@ def status_body(
     pill_label: str,
     phase_view: PhaseView | None,
     result: str | None,
+    final: bool,
+    pr_url: str | None,
+    awaiting_answer: bool,
     paused_for_upgrade: bool = False,
     waiting_line: str | None = None,
     base_line: str | None = None,
     progress_line: str | None = None,
+    live_summary: str | None = None,
     lead_line: str | None = None,
+    context_line: str | None = None,
+    answer_text: str | None = None,
 ) -> str:
-    """The whole status comment. A ``result`` makes it the final body.
+    """Render a status comment with a concise first line and preserved details.
 
     Live progress notes stay on the card; a final budget result includes its
     last nonempty note as one inert line. A final result can also include the
@@ -765,11 +824,52 @@ def status_body(
     waiting placeholder; a final body carries none.
     """
 
-    parts: list[str] = []
-    if result is not None:
-        parts.append(result.rstrip("\n"))
+    displayed_result = result
+    visible: list[str] = []
+    if final and pr_url:
+        first_line = f"Curie · ready for review: {pr_url}"
+    elif final:
+        before, separator, recorded = (result or "").partition("\n### Recorded result\n")
+        text = recorded if separator else before
+        sentence = re.split(r"(?<=[.!?])\s+|\n", text.strip(), maxsplit=1)[0]
+        first_line = f"Curie · stopped: {sentence}"
+        if sentence and result and re.search(r"(?m)^Cause: history_capacity$", result):
+            displayed_result = (
+                before + separator + recorded.replace(sentence, "", 1)
+                if separator else before.replace(sentence, "", 1)
+            )
+        if result and re.search(r"(?m)^Cause: budget_exceeded$", result):
+            remedy = re.search(
+                r"To raise (?:the output token limit|the USD cap|it anyway), run "
+                r"`curie cluster budget <agent> --(?:output-tokens <tokens>|limit <usd>)`, "
+                r"then retry\.",
+                displayed_result or "",
+            )
+            if remedy:
+                visible.append(remedy.group())
+                displayed_result = (displayed_result or "").replace(remedy.group(), "", 1)
+    elif awaiting_answer:
+        first_line = "Curie · needs an answer"
+    else:
+        stages = phase_view.stages if phase_view is not None else ()
+        current = next(
+            ((i, stage) for i, stage in enumerate(stages, 1) if stage.state == "current"), None
+        )
+        first_line = (
+            f"Curie · {safe_tracker_line(current[1].label)} ({current[0]} of {len(stages)})"
+            if current else "Curie · starting"
+        )
+    parts: list[str] = [context_line] if context_line else []
+    if result is None and awaiting_answer and not final and answer_text is not None:
+        visible.append(answer_text.rstrip("\n"))
+    if result is not None and awaiting_answer and not final:
+        visible.append(result.rstrip("\n"))
+    elif result is not None:
+        parts.append((displayed_result or "").strip())
     elif lead_line:
         parts.append(lead_line)
+    if result is None and live_summary is not None:
+        parts.append(live_summary)
     if progress_line:
         parts.append(progress_line)
     elif card_url:
@@ -785,10 +885,12 @@ def status_body(
         parts.append(_PAUSED_FOR_UPGRADE_LINE)
     if base_line is not None:
         parts.append(base_line)
+    block = "<details><summary>Details</summary>\n\n" + "\n\n".join(parts) + "\n\n</details>"
+    output = [first_line, *visible, block]
     if result is not None:
-        parts.append(FINAL_MARKER)
-    parts.append(marker_for(request_id))
-    return redact_factory_comment("\n\n".join(parts) + "\n")
+        output.append(FINAL_MARKER)
+    output.append(marker_for(request_id))
+    return redact_factory_comment("\n\n".join(output) + "\n")
 
 
 def lease_available(owner: Any, expires_at: Any) -> Any:
@@ -809,6 +911,156 @@ def completed_proof() -> Any:
         FactoryCiObservation.head_sha == ThreadPublicationLineage.head_sha,
         ThreadPublicationLineage.status == "open",
         WorkItem.cancelled_at.is_(None),
+    )
+
+
+def questions_asked_completion(status: str, terminal_cause: str | None) -> bool:
+    """A run that finished by posting questions, whatever happened to the round."""
+
+    return status == "completed" and terminal_cause == QUESTIONS_ASKED
+
+
+def is_waiting_on_answers(
+    status: str,
+    terminal_cause: str | None,
+    cancelled_at: datetime | None,
+    *,
+    round_outstanding: bool,
+) -> bool:
+    """A questions run whose own round is still outstanding on an open issue."""
+
+    return (
+        questions_asked_completion(status, terminal_cause)
+        and cancelled_at is None
+        and round_outstanding
+    )
+
+
+async def question_round_outstanding(
+    session: AsyncSession, work_item_id: uuid.UUID, request_id: uuid.UUID
+) -> bool:
+    """Whether ``request_id`` is the work item's current outstanding round, or
+    asked a factory decision that still waits for its answer (ADR 0299)."""
+
+    found = (
+        await session.execute(
+            select(
+                FactoryQuestionRound.state,
+                FactoryQuestionRound.asking_request_id,
+            ).where(FactoryQuestionRound.work_item_id == work_item_id)
+        )
+    ).one_or_none()
+    if found is not None:
+        state, asking_request_id = found
+        if state == OUTSTANDING and asking_request_id == request_id:
+            return True
+    return await factory_decisions.outstanding_decision_asked_by(session, request_id)
+
+
+@dataclass(frozen=True)
+class DecisionLine:
+    """The factory decision a request asked (ADR 0299), as its status comment
+    names it. The category and evidence are never rendered here: the
+    tracking issue may be public."""
+
+    reference: str
+    level: str
+    offered_always: bool
+    outstanding: bool
+    choice: str | None
+    binding_removed: bool
+
+    def result_text(self, *, work_item_cancelled: bool, waiting: bool) -> str:
+        reference = self.reference
+        if work_item_cancelled:
+            return (
+                f"Decision {reference} asked. The factory label was removed, "
+                "so an answer starts nothing.\n"
+            )
+        if self.binding_removed:
+            return f"Decision {reference} closed because its repository binding was removed.\n"
+        if self.outstanding and waiting:
+            forms = code_span(f"allow once {reference} level {self.level}")
+            if self.offered_always:
+                forms += " or " + code_span(f"always allow {reference} level {self.level}")
+            return (
+                f"Decision {reference} needed before this run continues. Reply to the "
+                f"decision comment on this ticket, in Slack or in the console with {forms}. "
+                "A plain comment does not answer it.\n"
+            )
+        if self.choice == "always":
+            return f"Decision {reference} answered: always allowed.\n"
+        if self.choice == "once":
+            return f"Decision {reference} answered: allowed once.\n"
+        return f"Decision {reference} asked.\n"
+
+
+async def asked_decision(session: AsyncSession, request_id: uuid.UUID) -> DecisionLine | None:
+    """The decision ``request_id`` asked, as its status line shows it, or None."""
+
+    row = await session.scalar(
+        select(FactoryWorkItemDecision)
+        .where(FactoryWorkItemDecision.asking_request_id == request_id)
+        .execution_options(populate_existing=True)
+    )
+    if row is None:
+        return None
+    return DecisionLine(
+        reference=factory_decisions.reference_for(row.id, row.question_version),
+        level="unknown" if row.required_level is None else str(row.required_level),
+        offered_always=row.offered_always,
+        outstanding=row.state == factory_decisions.OUTSTANDING,
+        choice=row.choice,
+        binding_removed=row.state == factory_decisions.BINDING_REMOVED,
+    )
+
+
+def _questions_comment_due() -> Any:
+    """A finalized questions comment whose waiting pill is no longer true.
+
+    The comment finalizes when it is first posted. An answer updates the
+    round, and cancellation deletes it. Either one is newer than
+    ``finalized_at`` exactly once, so the comment is rewritten once and then
+    left alone.
+    """
+
+    this_round_outstanding = exists().where(
+        FactoryQuestionRound.work_item_id == WorkItem.id,
+        FactoryQuestionRound.asking_request_id == ExecutionRequest.id,
+        FactoryQuestionRound.state == OUTSTANDING,
+    )
+    # A decision this request asked (ADR 0299) waits like a round, and any
+    # change to it (answered, re-offered at a new version) rewrites the
+    # comment once, so its reply instruction never outlives the decision.
+    this_decision_outstanding = exists().where(
+        FactoryWorkItemDecision.asking_request_id == ExecutionRequest.id,
+        FactoryWorkItemDecision.state == factory_decisions.OUTSTANDING,
+    )
+    decision_moved = exists().where(
+        FactoryWorkItemDecision.asking_request_id == ExecutionRequest.id,
+        FactoryWorkItemDecision.updated_at > FactoryStatusComment.finalized_at,
+    )
+    still_waiting = and_(
+        or_(this_round_outstanding, this_decision_outstanding), WorkItem.cancelled_at.is_(None)
+    )
+    # Only while this request is still the row's asker. A later round reuses
+    # the row, and rewriting this comment then would drop its round number.
+    round_moved = exists().where(
+        FactoryQuestionRound.work_item_id == WorkItem.id,
+        FactoryQuestionRound.asking_request_id == ExecutionRequest.id,
+        FactoryQuestionRound.state != OUTSTANDING,
+        FactoryQuestionRound.updated_at > FactoryStatusComment.finalized_at,
+    )
+    round_gone = and_(
+        ~exists().where(FactoryQuestionRound.work_item_id == WorkItem.id),
+        WorkItem.cancelled_at.is_not(None),
+        WorkItem.cancelled_at > FactoryStatusComment.finalized_at,
+    )
+    return and_(
+        ExecutionRequest.status == "completed",
+        ExecutionRequest.terminal_cause == QUESTIONS_ASKED,
+        FactoryStatusComment.finalized_at.is_not(None),
+        or_(and_(~still_waiting, or_(round_moved, round_gone)), decision_moved),
     )
 
 
@@ -1015,7 +1267,11 @@ async def _claim_next(
                     else (FactoryStatusComment.execution_request_id.in_(request_ids),)
                 ),
                 ExecutionRequest.objective.is_not(None),
-                or_(FactoryStatusComment.finalized_at.is_(None), label_due),
+                or_(
+                    FactoryStatusComment.finalized_at.is_(None),
+                    label_due,
+                    _questions_comment_due(),
+                ),
                 lease_available(
                     FactoryStatusComment.sync_owner, FactoryStatusComment.sync_lease_expires_at
                 ),
@@ -1058,6 +1314,31 @@ async def _claim_next(
         # this comment during a rolling upgrade: it renders the unknown cause
         # as a failure and labels a completed request pr-open, which this
         # version never applies to a question ending. Write the body again.
+        row.finalized_at = None
+    round_outstanding = await question_round_outstanding(session, work_item.id, request.id)
+    if (
+        request.status == "completed"
+        and request.terminal_cause == QUESTIONS_ASKED
+        and row.finalized_at is not None
+        and not (round_outstanding and work_item.cancelled_at is None)
+    ):
+        # The stored body still says this request is waiting. The round is
+        # answered or the issue is closed, so write the body again.
+        row.finalized_at = None
+    if (
+        request.status == "completed"
+        and request.terminal_cause == QUESTIONS_ASKED
+        and row.finalized_at is not None
+        and await session.scalar(
+            select(FactoryWorkItemDecision.id).where(
+                FactoryWorkItemDecision.asking_request_id == request.id,
+                FactoryWorkItemDecision.updated_at > row.finalized_at,
+            )
+        )
+        is not None
+    ):
+        # The decision this request asked changed since the body was written
+        # (re-offered at a new version, or answered): write it again.
         row.finalized_at = None
     now = await _clock(session)
     await session.execute(
@@ -1404,6 +1685,114 @@ def _lineage_pr_link(
     return stored_url
 
 
+async def _delivered_line(
+    session: AsyncSession,
+    work_item: WorkItem,
+    request: ExecutionRequest,
+    *,
+    unchanged: bool,
+    target_kind: str,
+    pr_url: str | None,
+) -> str:
+    """The lead sentence naming what a successful run delivered, and where.
+
+    The classification is the lineage's own (#5832 decision 1): a request that
+    owns the lineage's first succeeded publication opened the pull request, a
+    later one pushed a revision to it, and an unchanged continuation pushed
+    nothing. The reply target never decides this; an issue-targeted
+    continuation can carry revisions with no reply target at all.
+    """
+
+    url = pr_url.strip() if isinstance(pr_url, str) and pr_url.strip() else None
+    pr_number = (
+        await session.scalar(
+            select(ThreadPublicationLineage.pr_number).where(
+                ThreadPublicationLineage.id == work_item.publication_lineage_id
+            )
+        )
+        if work_item.publication_lineage_id is not None
+        else None
+    )
+    if url is not None and pr_number is not None:
+        link = f"[{work_item.repository_path}#{pr_number}]({url})"
+    elif url is not None:
+        link = f"[pull request]({url})"
+    else:
+        link = "the pull request"
+    if unchanged:
+        if target_kind == "issue":
+            return f"no change — the existing pull request {link} already covers this request"
+        return "no change — this pull request is unchanged"
+    first = (
+        await session.scalar(
+            select(Publication.execution_request_id)
+            .where(
+                Publication.lineage_id == work_item.publication_lineage_id,
+                Publication.status == "succeeded",
+            )
+            .order_by(Publication.created_at, Publication.id)
+            .limit(1)
+        )
+        if work_item.publication_lineage_id is not None
+        else None
+    )
+    if first == request.id:
+        return f"a new pull request — {link}"
+    return f"a revision pushed to the existing pull request — {link}"
+
+
+async def _recorded_checks_line(
+    session: AsyncSession, request: ExecutionRequest, ci_observation: FactoryCiObservation | None
+) -> str:
+    """The platform's own CI state of a successful run, as the lead shows it.
+
+    A normal success records its CI settlement (`ci_settlement`); the bounded
+    recovery observation covers a run whose checks were still watched after it
+    ended. Neither existing means exactly that: not recorded. Only the
+    request's own work item's settlement counts: an event recorded under
+    another work item — a successor on the same lineage citing this request —
+    is that item's proof, never this comment's.
+    """
+
+    observed = await session.scalar(
+        select(FactoryMaintenanceEvent)
+        .where(
+            FactoryMaintenanceEvent.source_request_id == request.id,
+            FactoryMaintenanceEvent.work_item_id == request.work_item_id,
+            FactoryMaintenanceEvent.reason == "ci_settlement",
+        )
+        .order_by(FactoryMaintenanceEvent.id.desc())
+        .limit(1)
+    )
+    if observed is not None:
+        if observed.outcome == "green":
+            return (
+                f"passed on head {code_span(observed.head_sha[:7])} "
+                "(platform recorded CI settlement)"
+            )
+        return "none on this pull request (platform recorded CI settlement)"
+    if ci_observation is not None:
+        if ci_observation.status == "completed":
+            if ci_observation.observed_at is not None:
+                when = utc_text(ci_observation.observed_at)
+                return (
+                    f"passed on head {code_span(ci_observation.head_sha)}, "
+                    f"observed {when} after the run ended (platform observed CI)"
+                )
+        elif ci_observation.status == "observing":
+            return (
+                f"still being watched until {utc_text(ci_observation.expires_at)} "
+                "(platform observed CI)"
+            )
+        elif ci_observation.status == "expired":
+            return "not verified within 24 hours (platform observed CI)"
+        return (
+            f"not verified: {code_span(ci_observation.reason or 'invalidated')} "
+            "(platform observed CI)"
+        )
+    return "not recorded by the platform"
+
+
 def github_status_mention(settings: Settings, tracker_kind: str) -> str | None:
     """The GitHub tracker's mention, or None for every other tracker kind.
 
@@ -1494,11 +1883,25 @@ async def _render(
                 is None
             )
             usage = await request_usage(session, request.id)
+            commit_sha = None
+            if request.reply_target_url and work_item.publication_lineage_id is not None:
+                commit_sha = await session.scalar(
+                    select(ThreadPublicationLineage.head_sha).where(
+                        ThreadPublicationLineage.id == work_item.publication_lineage_id
+                    )
+                )
             result = result_section(
                 cause,
                 pr_url=pr_url,
                 feedback_url=request.reply_target_url,
-                detail=row.detail,
+                commit_sha=commit_sha,
+                # Issue summaries use only attributed, bounded agent facts.
+                # PR replies retain their bounded, inert final-message quote.
+                detail=(
+                    public_result_detail(cause, unchanged=unchanged, detail=row.detail)
+                    if target.kind == "issue"
+                    else row.detail
+                ),
                 unchanged=unchanged,
                 superseded=cause == "issue_cancelled"
                 and await _superseded(session, work_item, request),
@@ -1512,6 +1915,21 @@ async def _render(
                     else None
                 ),
                 work_item_cancelled=work_item.cancelled_at is not None,
+                decision=(
+                    await asked_decision(session, request.id) if cause == QUESTIONS_ASKED else None
+                ),
+                waiting_on_answers=(
+                    is_waiting_on_answers(
+                        request.status,
+                        cause,
+                        work_item.cancelled_at,
+                        round_outstanding=await question_round_outstanding(
+                            session, work_item.id, request.id
+                        ),
+                    )
+                    if cause == QUESTIONS_ASKED
+                    else True
+                ),
             )
             if cause != QUESTIONS_ASKED and await question_unrecorded(
                 session, work_item.id, request.id
@@ -1555,6 +1973,7 @@ async def _render(
         row.declaration is not None
         or (result is not None and cause == "budget_exceeded")
         or follow_up_running
+        or result is None
     ):
         reports = list(
             await session.scalars(
@@ -1593,8 +2012,20 @@ async def _render(
         report.phase not in _EARLY_FOLLOW_UP_PHASES for report in reports
     ):
         progress_line = _READING_PULL_REQUEST
+    round_outstanding = await question_round_outstanding(session, work_item.id, request.id)
+    waiting_on_answers = is_waiting_on_answers(
+        request.status,
+        cause,
+        work_item.cancelled_at,
+        round_outstanding=round_outstanding,
+    )
     pill_label, _color, _live = pill_for(
-        request.status, publishing, retrying=retrying, answered=answered
+        request.status,
+        publishing,
+        retrying=retrying,
+        answered=answered,
+        waiting_on_answers=waiting_on_answers,
+        questions_asked=questions_asked_completion(request.status, cause),
     )
     pending_count = await session.scalar(
         select(func.count(ExecutionRequest.id)).where(
@@ -1629,6 +2060,110 @@ async def _render(
     card_url = (
         None if progress_line or not base else f"{base}/v1/factory/cards/{row.card_token}.svg"
     )
+    live_summary: str | None = None
+    if result is None:
+        current_view = view or phase_view(
+            {"phases": [], "loops": []}, reports, request.status, cause
+        )
+        latest_live_note = next(
+            (report for report in reversed(reports) if report.note and report.note.strip()),
+            None,
+        )
+        state_line, update_line = live_lines(
+            status=request.status,
+            publishing=publishing,
+            retrying=retrying,
+            view=current_view,
+            note=latest_live_note.note if latest_live_note is not None else None,
+            note_at=latest_live_note.reported_at if latest_live_note is not None else None,
+            wait_at=(
+                next((r.reported_at for r in reversed(reports) if r.phase == WAIT_CI_PHASE), None)
+            ),
+            pr_open=bool(pr_url and pr_state == "open"),
+        )
+        live_summary = (
+            f"**{safe_tracker_line(state_line[:120])}**  \n{safe_tracker_line(update_line[:200])}"
+        )
+    ci_observation = await session.get(FactoryCiObservation, request.id)
+    # A successful run (#5832): the comment opens with what was delivered,
+    # where to inspect it, the recorded publication and CI state, and the
+    # attributed owner and action, before any supporting detail.
+    success = result is not None and request.status == "completed" and cause == "completed"
+    if result is not None:
+        platform_checks: list[tuple[str, str | None, str, str]] = []
+        try:
+            observations = await read_verification_observations(session, request.id)
+        except ValueError:
+            observations = []
+            platform_checks.append(
+                ("Stored preflight evidence", None, "unverified", "platform observed preflight")
+            )
+        for preflight_observation in observations:
+            check = preflight_observation.check or "Declared checks"
+            if preflight_observation.delegated_to:
+                check += f" (delegated to {preflight_observation.delegated_to})"
+            state = {
+                "passed": "passed",
+                "failed": "failed",
+                "unavailable": "unverified",
+                "not_declared": "not run",
+            }[preflight_observation.outcome]
+            platform_checks.append(
+                (check, preflight_observation.command, state, "platform observed preflight")
+            )
+        if ci_observation is not None:
+            ci_state = "passed" if ci_observation.status == "completed" else "unverified"
+            platform_checks.append(("CI after the run", None, ci_state, "platform observed CI"))
+        run_handoff = None
+        if row.run_handoff is not None:
+            try:
+                run_handoff = RunHandoff.model_validate(row.run_handoff)
+            except ValueError:
+                logger.warning("invalid stored run handoff request=%s", request.id)
+        # Only a valid handoff can attribute an answer; without one the lead
+        # names the owner and action unknown and no agent text joins it.
+        agent_answer = (
+            agent_no_change_answer(row.detail)
+            if target.kind == "issue" and unchanged and run_handoff is not None
+            else None
+        )
+        if success:
+            summary = successful_summary(
+                delivered=await _delivered_line(
+                    session,
+                    work_item,
+                    request,
+                    unchanged=unchanged,
+                    target_kind=target.kind,
+                    pr_url=pr_url,
+                ),
+                publication=(
+                    "none recorded for this request"
+                    if unchanged
+                    else "recorded as succeeded by the platform"
+                ),
+                checks=await _recorded_checks_line(session, request, ci_observation),
+                handoff=run_handoff,
+                platform_checks=platform_checks,
+                agent_answer=agent_answer,
+            )
+            result = summary + "\n### Recorded result\n" + result
+        elif run_handoff is not None:
+            summary = format_handoff(
+                run_handoff,
+                no_pull_request=cause == "no_pull_request" and target.kind == "issue",
+                platform_checks=platform_checks,
+            )
+            if agent_answer is not None:
+                summary += f"**Agent-reported answer:** {agent_answer}\n"
+            result = summary + "\n### Recorded result\n" + result
+        else:
+            summary = fallback_summary(
+                platform_checks=platform_checks,
+                agent_detail=row.detail if cause in _AGENT_MESSAGE_CAUSES else None,
+                agent_answer=agent_answer,
+            )
+            result = result.rstrip("\n") + ("\n\n" + summary if summary else "")
     # A follow-up on an existing pull request cannot ask (pull_request_open),
     # so it carries the continuing line instead of the investigating line.
     admitted = aliased(ExecutionRequest)
@@ -1666,42 +2201,61 @@ async def _render(
         answer_started = await _answer_started(session, work_item.id, request.id)
         if request.terminal_at is None and not continuing:
             lead_line = ANSWER_RECEIVED_LINE if answer_started else INVESTIGATING_LINE
+    context_lines = []
+    if answer_started and (continuing or lead_line is None or result is not None):
+        context_lines.append(ANSWER_RECEIVED_LINE)
+    if continuing:
+        context_lines.append(f"Continuing on the existing pull request: {pr_url}")
+    awaiting_answer = round_outstanding and work_item.cancelled_at is None
+    answer_text: str | None = None
+    if awaiting_answer and result is None:
+        pending_decision = await asked_decision(session, request.id)
+        if pending_decision is not None:
+            answer_text = pending_decision.result_text(work_item_cancelled=False, waiting=True)
+        else:
+            answer_text = result_section(
+                QUESTIONS_ASKED,
+                pr_url=None,
+                question_round=await asked_round(session, work_item.id, request.id),
+            )
     body = status_body(
         request_id=row.execution_request_id,
         card_url=card_url,
         pill_label=pill_label,
-        phase_view=None if progress_line else view,
+        phase_view=view,
         result=result,
+        final=result is not None
+        and (cause != QUESTIONS_ASKED or work_item.cancelled_at is not None),
+        pr_url=(
+            pr_url if cause == "completed" and request.status == "completed" and not unchanged
+            else None
+        ),
+        awaiting_answer=awaiting_answer,
         paused_for_upgrade=paused_for_upgrade,
         waiting_line=waiting_line,
         base_line=render_base_line(work_item, transition),
         progress_line=progress_line,
+        live_summary=live_summary,
         lead_line=lead_line,
+        context_line="\n\n".join(context_lines) or None,
+        answer_text=answer_text,
     )
-    if continuing:
-        body = f"Continuing on the existing pull request: {pr_url}\n\n{body}"
-        if answer_started:
-            body = f"{ANSWER_RECEIVED_LINE}\n\n{body}"
-        body = redact_factory_comment(body)
-    elif answer_started and (lead_line is None or result is not None):
-        # A final body carries no lead line.
-        body = redact_factory_comment(f"{ANSWER_RECEIVED_LINE}\n\n{body}")
-    observation = await session.get(FactoryCiObservation, request.id)
-    if observation is not None:
-        until = observation.expires_at.astimezone(UTC).strftime("%Y-%m-%d %H:%M:%S UTC")
-        if observation.status == "observing":
+    if ci_observation is not None and not success:
+        until = ci_observation.expires_at.astimezone(UTC).strftime("%Y-%m-%d %H:%M:%S UTC")
+        if ci_observation.status == "observing":
             line = f"Checks are still being watched until {until}."
-        elif observation.status == "completed" and observation.observed_at is not None:
-            when = observation.observed_at.astimezone(UTC).strftime("%Y-%m-%d %H:%M:%S UTC")
+        elif ci_observation.status == "completed" and ci_observation.observed_at is not None:
+            when = ci_observation.observed_at.astimezone(UTC).strftime("%Y-%m-%d %H:%M:%S UTC")
             line = (
-                f"Checks passed on head {code_span(observation.head_sha)}, "
+                f"Checks passed on head {code_span(ci_observation.head_sha)}, "
                 f"observed at {when} after the run ended."
             )
-        elif observation.status == "expired":
+        elif ci_observation.status == "expired":
             line = "Checks were not verified within 24 hours."
         else:
-            line = f"Checks were not verified: {code_span(observation.reason or 'invalidated')}."
-        body += f"\n\n{line}"
+            line = f"Checks were not verified: {code_span(ci_observation.reason or 'invalidated')}."
+        before, separator, after = body.rpartition("\n\n</details>")
+        body = f"{before}\n\n{line}{separator}{after}"
     mention = github_status_mention(settings, work_item.tracker_kind)
     if mention is not None and target.kind == "issue":
         body = append_github_ask_line(body, mention, "issue")

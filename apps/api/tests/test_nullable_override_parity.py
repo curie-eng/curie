@@ -84,6 +84,7 @@ KNOWN_BODY_MODULES = frozenset(
         "curie_api.routers.identity_connect",
         "curie_api.routers.identity_operator",
         "curie_api.factory_progress",
+        "curie_internal.factory_run_handoff",
         "curie_api.factory_usage",
         "curie_api.schemas.action_executions",
         "curie_api.hook_source_policy_schemas",
@@ -103,6 +104,8 @@ KNOWN_BODY_MODULES = frozenset(
         "curie_api.schemas.control",
         "curie_api.schemas.deployments",
         "curie_api.schemas.evals",
+        "curie_api.schemas.factory_autonomy",
+        "curie_api.schemas.factory_decisions",
         "curie_api.schemas.identity",
         "curie_api.schemas.http_authority",
         "curie_api.schemas.http_identity",
@@ -325,7 +328,9 @@ def test_discovery_reaches_the_known_request_bodies(
     modules -- an unknown module means a real request body the gate below never
     sees, so it fails here rather than shrinking the sweep in silence."""
 
-    assert _collect_request_models(), "no request-body models discovered"
+    assert any(
+        model.__name__ == "ValidatedPublicationChange" for model in _collect_request_models()
+    ), "validated publication changes must be reachable through the request body"
     assert override_pairs
     _, unknown_modules = _walk_request_bodies()
     assert not unknown_modules, (

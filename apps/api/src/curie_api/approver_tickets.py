@@ -68,6 +68,7 @@ from .schemas.approvals import (
 VERSION_CONFLICT = "approval_routes.version_conflict"
 EXPECTED_VERSION_REQUIRED = "approval_routes.expected_version_required"
 REQUIRES_REQUESTER_IDENTITY = "approver_ticket_requires_requester_identity"
+TICKET_REQUIRES_HTTP_IDENTITY = "approver_ticket_requires_http_identity"
 CEILING_INVALID = "approver_ticket_ceiling_invalid"
 STALE_ROLE_POLICY_VERSION = "stale_role_policy_version"
 PAIR_CONFLICT = "approver_ticket_pair_conflict"
@@ -422,10 +423,9 @@ def separation_needs_http_identity(routes: Any) -> bool:
     """Whether a raw map holds a separation choice that needs verified requester identity.
 
     Static exclusion (``exclude_requester`` true on a route without a
-    selector) and any ``exempt_group`` do. A selector route's own exclusion
-    does not: it rides on the registration, whose prerequisite is the
-    requester identity flag (decision 1), and its approvals are created only
-    on the HTTP path. Judged on the whole map, so a kept choice is judged like
+    selector) and any ``exempt_group`` do. A selector's own exclusion is
+    enforced by the HTTP approval creation path.
+    Judged on the whole map, so a kept choice is judged like
     a new one. A ``separation`` that cannot be read counts, failing closed.
     """
 
@@ -520,9 +520,9 @@ async def prepare_selector_write(
     selector route it stores ``exclude_requester: true``, and on any other
     route ``separation`` is stored as written (decision 6). A registration
     identical to the stored one on the same route keeps its pin and is not
-    judged against the current policy version. The receiver prerequisite for
-    static exclusion and exemptions is the caller's (``crud.agents``), judged
-    on the map returned here.
+    judged against the current policy version. The caller (``crud.agents``)
+    verifies receiver prerequisites for static exclusion, exemptions, and
+    ticket authority on an agent with an external source registration.
     """
 
     bindings = {name: ApprovalRouteBinding.model_validate(raw) for name, raw in proposed.items()}

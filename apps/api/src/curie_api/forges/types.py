@@ -81,6 +81,7 @@ class RepositoryRef:
     # Filled by `resolve_repository`; None when the reference was built from
     # stored facts without a read. Never part of identity.
     default_branch: str | None = field(default=None, compare=False)
+    is_public: bool = field(default=False, compare=False)
 
     def __post_init__(self) -> None:
         _require_text(
@@ -113,6 +114,11 @@ class TrackerComment:
     actor: Actor | None
     via_app: bool
     updated_at: datetime | None
+    # When the tracker says the comment was written, and, when it names no
+    # eligible person, the tracker's reason (``actor_bot``, ``actor_own_app``
+    # or ``actor_unverifiable``); trackers that cannot say leave them None.
+    created_at: datetime | None = None
+    actor_refusal: str | None = None
 
 
 class PullRequestState(enum.StrEnum):
@@ -150,6 +156,8 @@ class PullRequest:
     # when the payload carried no usable time. A metadata-only revision records
     # it so CI freshness is judged after the edit.
     updated_at: datetime | None = None
+    # GitHub binds a lineage to the node ID as well as the repository and number.
+    node_id: str | None = field(default=None, compare=False)
 
 
 @dataclass(frozen=True)
@@ -617,10 +625,13 @@ class TicketLabels:
     Admission reads ``labels`` for the ``base:`` and ``repo:`` labels and label
     conflicts, and ``components`` for a binding's component map (ADR 0197
     identity 3). A tracker without components reports none.
+    ``verified_open_issue`` is true only when the same read confirms this is
+    the requested open issue. None means the tracker does not report that fact.
     """
 
     labels: frozenset[str]
     components: frozenset[str] = frozenset()
+    verified_open_issue: bool | None = None
 
 
 @dataclass(frozen=True)

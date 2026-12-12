@@ -16,8 +16,7 @@ import {
 import { WiredAgentMemory } from "./WiredAgentMemory";
 
 // The Memory page (#5800): the learned rules of one repository, with accept,
-// dismiss and remove, beside the Facts panel the Observability Memory tab used
-// to carry. Rules come from GET /agents/{id}/memory/rules; every action sends
+// dismiss and remove, beside the Facts panel. Rules come from GET /agents/{id}/memory/rules; every action sends
 // the rule's current version as `expected_version` and reloads the list. A
 // refusal shows on the rule's own card and never replaces the page.
 
@@ -96,6 +95,12 @@ export function refusalText(
     return "The code host could not be reached. Nothing changed.";
   }
   return error instanceof Error ? error.message : String(error);
+}
+
+// The reason shown beside controls the API says this person cannot use. The
+// decision routes still check at click time and keep their own refusal text.
+export function cannotDecideReason(repository: string): string {
+  return `You cannot merge to ${repository}, so you cannot decide its rules. Link your code host account if you can.`;
 }
 
 function repositoryScopes(rules: readonly MemoryRule[]): RepositoryScope[] {
@@ -244,6 +249,13 @@ function MemoryBody({
 
   const scopes = useMemo(() => repositoryScopes(data?.rules ?? []), [data]);
   const scope = scopes.find((s) => s.key === scopeKey) ?? scopes[0];
+  // Only an explicit `false` disables the controls; `true` and `null` (not known)
+  // leave them live, and the server still checks when one is clicked.
+  const blockedReason =
+    scope &&
+    data?.scopes?.find((s) => s.scope_kind === "repository" && s.scope_key === scope.key)?.can_decide === false
+      ? cannotDecideReason(scope.label)
+      : null;
   const inScope = (data?.rules ?? []).filter(
     (r) => r.scope_kind === "repository" && r.scope_key === scope?.key,
   );
@@ -298,7 +310,7 @@ function MemoryBody({
         title="Memory"
         sub={
           section === "rules" && scope
-            ? `What this factory has learned on ${scope.label}. A rule applies only after someone who can merge here accepts it.`
+            ? `What this coworker has learned on ${scope.label}. A rule applies only after someone who can merge here accepts it.`
             : undefined
         }
         right={
@@ -378,22 +390,25 @@ function MemoryBody({
                   <RuleCard key={rule.id} rule={rule} refusal={refusals[rule.id]?.text}>
                     <div style={{ display: "flex", gap: 18, flexWrap: "wrap", ...meta }}>
                       <span>Scope: this repository</span>
-                      <span>Applies to: every factory run here, for everyone</span>
+                      <span>Applies to: every coworker run here, for everyone</span>
                     </div>
                     <div style={{ display: "flex", alignItems: "center", gap: 8, marginTop: 12 }}>
                       <Button
                         label="Accept"
                         variant="primary"
                         size="sm"
-                        disabled={busy.has(rule.id)}
+                        disabled={busy.has(rule.id) || blockedReason !== null}
+                        title={blockedReason ?? undefined}
                         onClick={() => void act("accept", rule)}
                       />
                       <Button
                         label="Dismiss"
                         size="sm"
-                        disabled={busy.has(rule.id)}
+                        disabled={busy.has(rule.id) || blockedReason !== null}
+                        title={blockedReason ?? undefined}
                         onClick={() => void act("reject", rule)}
                       />
+                      <BlockedReason reason={blockedReason} />
                     </div>
                   </RuleCard>
                 ))}
@@ -411,9 +426,11 @@ function MemoryBody({
                         label="Remove"
                         variant="danger"
                         size="sm"
-                        disabled={busy.has(rule.id)}
+                        disabled={busy.has(rule.id) || blockedReason !== null}
+                        title={blockedReason ?? undefined}
                         onClick={() => void act("remove", rule)}
                       />
+                      <BlockedReason reason={blockedReason} />
                     </div>
                   </RuleCard>
                 ))}
@@ -425,6 +442,14 @@ function MemoryBody({
       )}
     </>
   );
+}
+
+function BlockedReason({ reason }: { reason: string | null }) {
+  return reason ? (
+    <span data-testid="memory-rule-blocked" style={meta}>
+      {reason}
+    </span>
+  ) : null;
 }
 
 function RuleSection({

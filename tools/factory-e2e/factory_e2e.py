@@ -306,6 +306,32 @@ CANDIDATE_SEARCH_DEPTH = 30
 # How often --hold checks that the install is still usable.
 HOLD_TICK_SECONDS = 60
 LOCK_DIR = Path.home() / ".cache" / "curie-factory-e2e"
+MAINTENANCE_CONTROLS = {
+    "active": (),
+    "recovery": (),
+    "late": (
+        "repair",
+        "later-publication",
+        "failed-repair",
+        "no-ci",
+        "foreign-head",
+        "base-red",
+        "cancelled",
+        "closed",
+        "expiry",
+    ),
+    "conflict": (
+        "completed",
+        "active",
+        "human-before-push",
+        "protected",
+        "incompatible",
+        "exhausted",
+        "closed",
+        "recover-push-without-job",
+        "refuse-foreign-merge",
+    ),
+}
 FACTORY_AGENT = "factory-e2e"
 DEFAULT_MODEL = "z-ai/glm-5.3-flash"
 REFERENCE_MODEL_DEFAULT = "anthropic/claude-sonnet-4.5"
@@ -441,6 +467,14 @@ class ScenarioUnavailable(Exception):
 
 class PreflightFailed(Exception):
     """A live step did not produce the expected observation."""
+
+
+class InstallationPermissionMissing(PreflightFailed):
+    """The App installation lacks a permission the run needs; ``missing`` names each."""
+
+    def __init__(self, message: str, missing: Sequence[str]) -> None:
+        super().__init__(message)
+        self.missing = tuple(missing)
 
 
 # --------------------------------------------------------------------------
@@ -643,8 +677,16 @@ _CI_READ_PERMISSIONS = (
 )
 
 
-def missing_ci_read_permissions(installation: Any) -> list[str]:
-    """Labels for Checks and Commit statuses reads the installation lacks."""
+# Scheduled repair dispatches the exact-head nightly, which needs Actions write.
+ACTIONS_WRITE_LABEL = "Actions: Read and write"
+
+
+def missing_ci_read_permissions(installation: Any, *, scheduled_repair: bool = False) -> list[str]:
+    """Labels for the CI permissions the installation lacks.
+
+    Checks and Commit statuses need at least read. With ``scheduled_repair``,
+    Actions must be write, because only write lets the nightly be dispatched.
+    """
 
     granted = installation.get("permissions") if isinstance(installation, dict) else None
     if not isinstance(granted, dict):
@@ -653,6 +695,8 @@ def missing_ci_read_permissions(installation: Any) -> list[str]:
     for key, label in _CI_READ_PERMISSIONS:
         if granted.get(key) not in ("read", "write"):
             missing.append(label)
+    if scheduled_repair and granted.get("actions") != "write":
+        missing.append(ACTIONS_WRITE_LABEL)
     return missing
 
 
@@ -2454,7 +2498,12 @@ class Preflight:
             )
         self.step("candidate images published", tag=tag)
 
-    def check_app(self) -> None:
+    def check_app(self, *, scheduled_repair: bool = False) -> None:
+        """Check the App installation and the actor before any admission.
+
+        ``scheduled_repair`` also requires Actions: Read and write, which the
+        scheduled repair needs to dispatch the exact-head nightly.
+        """
         status, installation = self.as_app(
             "GET", f"/app/installations/{self.config.installation_id}"
         )
@@ -2463,14 +2512,20 @@ class Preflight:
                 f"the App JWT could not read installation {self.config.installation_id} "
                 f"(HTTP {status}); check CURIE_FACTORY_APP_ID and the private key"
             )
-        missing = missing_ci_read_permissions(installation)
+        missing = missing_ci_read_permissions(installation, scheduled_repair=scheduled_repair)
         if missing:
             named = " and ".join(missing)
-            raise PreflightFailed(
+            reads = [label for label in missing if label != ACTIONS_WRITE_LABEL]
+            steps = []
+            if reads:
+                steps.append("set the missing permission to Read")
+            if ACTIONS_WRITE_LABEL in missing:
+                steps.append("set Actions to Read and write")
+            raise InstallationPermissionMissing(
                 f"the GitHub App installation is missing {named}. "
-                "On the GitHub App, open Permissions and events, set the missing "
-                "permission to Read, save, then accept the permission update on "
-                "the installation."
+                f"On the GitHub App, open Permissions and events, {' and '.join(steps)}, "
+                "save, then accept the permission update on the installation.",
+                missing,
             )
         status, body = self.as_actor("GET", f"/repos/{self.config.repo}")
         if status != 200 or not isinstance(body, dict):
@@ -2991,14 +3046,13 @@ class Preflight:
                 ).strip()
             ):
                 self.created_crds.append(match.group(1))
-                # Created here, already carrying the owner label, so no crash
-                # can leave an unmarked CRD; helm skips a CRD that exists.
-                labelled = self.kubectl(
-                    "label", "--local", "-f", str(manifest), OWNER_LABEL, "-o", "yaml"
+                labelled = json.loads(
+                    self.kubectl("label", "--local", "-f", str(manifest), OWNER_LABEL, "-o", "json")
                 )
+                labelled["metadata"].setdefault("annotations", {})[RUN_ANNOTATION] = self.run_id
                 run(
                     ["kubectl", "--context", self.config.kube_context, "create", "-f", "-"],
-                    input_text=labelled,
+                    input_text=json.dumps(labelled),
                 )
         # Helm skips existing CRDs and applies their custom resources at once,
         # so each one must be served before the install starts. A fresh CRD is
@@ -3083,20 +3137,24 @@ class Preflight:
         )
 
     def egress_cidrs(self) -> list[str]:
-        """Model egress for the sandbox: OpenRouter, with a real model. GitHub
-        is forge egress, reached through factory.sandboxEgress (#4397)."""
+        """Model provider egress; GitHub uses factory.sandboxEgress (#4397)."""
 
         return self.model_provider_cidrs()
 
     def model_provider_cidrs(self) -> list[str]:
-        """OpenRouter's current IPv4 addresses with a real model, else none."""
+        """Resolve the model provider's current IPv4 addresses, or none for a fake model."""
 
         if not self.config.model_api_key:
             return []
+        host = (
+            "api.anthropic.com"
+            if self.config.model_api_key.startswith("sk-ant-")
+            else OPENROUTER_HOST
+        )
         try:
-            infos = socket.getaddrinfo(OPENROUTER_HOST, 443, socket.AF_INET, socket.SOCK_STREAM)
+            infos = socket.getaddrinfo(host, 443, socket.AF_INET, socket.SOCK_STREAM)
         except OSError as exc:
-            raise PreflightFailed(f"could not resolve {OPENROUTER_HOST}: {exc}") from None
+            raise PreflightFailed(f"could not resolve {host}: {exc}") from None
         return [f"{address}/32" for address in sorted({str(info[4][0]) for info in infos})]
 
     def port_forward(self) -> None:
@@ -3144,7 +3202,11 @@ class Preflight:
         self.worker_token = base64.b64decode(data["internalWorkerToken"]).decode()
         self.step("api reachable")
 
-    def bind_agent(self, *, github_token: bool = True) -> None:
+    def bind_agent(self, *, github_token: bool = True, bundle: bool = True) -> None:
+        """Bind the factory agent to the fixture repository and, unless
+        ``bundle`` is False, deploy the default bundle onto it. A case that
+        starts no execution needs only the binding."""
+
         status, body = self.api(
             "POST",
             "/agents",
@@ -3171,7 +3233,8 @@ class Preflight:
                 f"setting the agent execution deadline failed (HTTP {status}): {patched}"
             )
         self.step("factory agent execution deadline set", seconds=EXECUTION_BOUND_SECONDS)
-        self.deploy_bundle(github_token=github_token)
+        if bundle:
+            self.deploy_bundle(github_token=github_token)
 
     def _write_kubeconfig(self) -> Path:
         result = subprocess.run(
@@ -3368,6 +3431,14 @@ class Preflight:
             bundle=f"{manifest.get('name')}@{manifest.get('version')}",
             publication_policy="auto",
         )
+        if self.config.model_base_url:
+            reviewer = os.environ.get("CURIE_FACTORY_REVIEWER_MODEL") or "claude-opus-5-5"
+            self._curie(
+                ["cluster", "overrides", FACTORY_AGENT, "--reviewer-model", reviewer, *common],
+                env,
+                secrets,
+            )
+            self.step("factory reviewer model set", reviewer_model=reviewer)
 
     def tunnel(self) -> None:
         if self._tunnel_proc is not None:
@@ -4052,7 +4123,7 @@ class Preflight:
     def model_usage(self) -> float | None:
         """OpenRouter's cumulative USD usage for the model key, or None."""
 
-        if not self.config.model_api_key:
+        if not self.config.model_api_key or not self.config.model_api_key.startswith("sk-or-"):
             return None
         try:
             status, body = http_json(
@@ -6887,6 +6958,11 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         help="live-github-chain: which of the at most two attempts this run is (default 1)",
     )
     scenario.add_argument(
+        "--non-metered",
+        action="store_true",
+        help="live-github-chain: record USD usage as unknown for a non-metered model proxy",
+    )
+    scenario.add_argument(
         "--expect",
         choices=EXPECTATIONS,
         default="any",
@@ -6905,19 +6981,43 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         default=[],
         help="issue-to-pr: a case-insensitive regex the agent's stated reason must match",
     )
+    maintenance = sub.add_parser(
+        "maintenance",
+        help="run PR maintenance against a disposable candidate install",
+        description="Set CURIE_C4_CANDIDATE_CLI to the compiled candidate binary and "
+        "CURIE_C4_CANDIDATE_IMAGES to a pullable image template containing {component}. "
+        "Use --context <context> or CURIE_FACTORY_KUBE_CONTEXT to name a disposable cluster. "
+        "The driver creates and removes a fresh namespace and Helm release.",
+    )
+    maintenance.add_argument("--case", required=True, choices=MAINTENANCE_CONTROLS)
+    maintenance.add_argument("--context", help="explicit throwaway Kubernetes context")
+    maintenance.add_argument(
+        "--control",
+        action="append",
+        help="select a control for late CI or conflict; repeat to select several. "
+        "Omit to run all controls for the case (late CI expiry takes 24h).",
+    )
     scripted = sub.add_parser(
         "scripted",
         help="kind-rung factory scenario with the GitHub stub and a scripted model",
     )
     scripted.add_argument(
         "--scenario",
-        choices=("publication", "facts", "jira-one-ticket", "learned-rules"),
+        choices=(
+            "publication",
+            "facts",
+            "jira-one-ticket",
+            "learned-rules",
+            "slack-steering",
+            "slack-voice",
+        ),
         required=True,
         help=(
             "run issue-to-PR (with the one-ticket flow and the Slack progress card on the "
             "same install), admission facts, the one-ticket flow on a Jira-tracked ticket "
             "(the Jira stub as tracker), or the learned rule chain over three tickets "
-            "(--transcript names the ticket A file; its -b and -c siblings sit beside it)"
+            "(--transcript names the ticket A file; its -b and -c siblings sit beside it), "
+            "or Slack guidance on one pull request through text or a confirmed local voice clip"
         ),
     )
     scripted.add_argument(
@@ -6947,7 +7047,17 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     pairing.add_argument("--revision-file", type=Path, help="the review text")
     scripted.add_argument("--build-images", action="store_true")
     scripted.add_argument("--record", action="store_true")
-    return parser.parse_args(argv)
+    args = parser.parse_args(argv)
+    if args.mode == "maintenance":
+        allowed = MAINTENANCE_CONTROLS[args.case]
+        for control in args.control or ():
+            if control not in allowed:
+                choices = ", ".join(allowed) or "none"
+                maintenance.error(
+                    f"--case {args.case} does not accept {control!r}. Controls: {choices}"
+                )
+        args.control = args.control or list(allowed)
+    return args
 
 
 def _acceptance_module() -> Any:
@@ -7424,6 +7534,13 @@ def main(argv: list[str] | None = None) -> int:
         return int(load_repo_runner().main(["judge", str(args.observation)]))
     if args.mode == "judge-docker":
         return int(load_docker_scenario().main(["judge", str(args.envelope)]))
+    if args.mode == "maintenance":
+        driver_module = _load_by_path("maintenance", Path(__file__).with_name("maintenance.py"))
+        try:
+            return int(driver_module.main(args))
+        except ConfigError as exc:
+            print(f"factory-e2e: {exc}", file=sys.stderr)
+            return EXIT_CONFIG
     if args.mode == "scripted":
         import importlib.util
 
@@ -7458,6 +7575,13 @@ def main(argv: list[str] | None = None) -> int:
                 ):
                     if value is not None:
                         raise ConfigError(f"{flag} applies only to {LIVE_CHAIN_SCENARIO}")
+            if args.non_metered:
+                if args.scenario != LIVE_CHAIN_SCENARIO or args.stop_after is not None:
+                    raise ConfigError(
+                        f"--non-metered applies only to a full {LIVE_CHAIN_SCENARIO} run"
+                    )
+                if not args.model_base_url:
+                    raise ConfigError("--non-metered requires --model-base-url")
             if args.scenario != ONE_TICKET_SCENARIO and args.answer_file is not None:
                 raise ConfigError(f"--answer-file applies only to {ONE_TICKET_SCENARIO}")
             forge = loop_forge(args.scenario, args.forge)
@@ -7547,6 +7671,12 @@ def main(argv: list[str] | None = None) -> int:
             config = load_config(os.environ, context=args.context)
         if args.model_base_url:
             config = dataclasses.replace(config, model_base_url=args.model_base_url)
+        if (
+            args.mode == "run"
+            and args.non_metered
+            and (config.model_api_key or "").startswith("sk-or-")
+        ):
+            raise ConfigError("--non-metered refuses an OpenRouter model key")
         if args.mode == "run" and (
             args.scenario in ("revision", "cancel-running", "evaluation", "quiesce")
             or args.scenario in LOOP_SCENARIOS
@@ -7616,6 +7746,8 @@ def main(argv: list[str] | None = None) -> int:
         preflight.scenario_options.update(
             stop_after=args.stop_after, attempt=args.live_chain_attempt or 1
         )
+        if args.non_metered:
+            preflight.scenario_options["non_metered_proxy"] = True
     if answer_text is not None:
         preflight.scenario_options["answer_text"] = answer_text
 

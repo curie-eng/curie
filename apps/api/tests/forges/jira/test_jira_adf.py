@@ -105,3 +105,62 @@ async def test_jira_adf_an_issue_without_description_or_comments_is_its_title() 
     markdown = await tracker.read_ticket(fake.ref(issue))
 
     assert markdown.rstrip("\n") == "# Lonely ticket"
+
+
+def test_jira_adf_round_trip_keeps_a_successful_run_lead_scannable() -> None:
+    """#5832: the outcome lead's facts survive the Jira delivery, in order."""
+
+    from curie_api.factory_run_handoff import RunHandoff, successful_summary
+    from curie_api.forges.jira_cloud.adf import from_markdown, to_markdown
+
+    handoff = RunHandoff.model_validate(
+        {
+            "next_owner": "human",
+            "next_action": "Review the pull request",
+            "later_gate": "Merge only after the live deployment check",
+            "findings": [
+                {
+                    "summary": "Rollback behavior unconfirmed",
+                    "owner": "human",
+                    "next_step": "Confirm the rollback",
+                    "source": "agent_reported",
+                }
+            ],
+            "verification": [
+                {
+                    "check": "Python tests",
+                    "command": "uv run pytest apps/api/tests/test_factory_status_comment.py",
+                    "state": "unverified",
+                    "source": "agent_reported",
+                    "acceptance_criteria": ["AC1"],
+                }
+            ],
+        }
+    )
+    pr_url = "https://github.com/curie-eng/curie/pull/77"
+    summary = successful_summary(
+        delivered=f"a new pull request — [curie-eng/curie#77]({pr_url})",
+        publication="recorded as succeeded by the platform",
+        checks="not recorded by the platform",
+        handoff=handoff,
+        platform_checks=[("CI after the run", None, "unverified", "platform observed CI")],
+    )
+
+    readback = to_markdown(from_markdown(summary))
+
+    assert f"a new pull request — [curie-eng/curie#77]({pr_url})" in readback
+    assert "- **Publication:** recorded as succeeded by the platform" in readback
+    assert "- **Next owner:** human (agent reported)" in readback
+    assert "- **Next action:** Review the pull request (agent reported)" in readback
+    assert "- **Merge gate:** Merge only after the live deployment check" in readback
+    assert "- **AC1 — Python tests:** unverified (agent reported)" in readback
+    assert "(platform observed CI)" in readback
+    # What was delivered, where to inspect it, and who acts next all precede
+    # the supporting detail, so a Jira reader answers them in one screen.
+    assert (
+        readback.index("- **Delivered:**")
+        < readback.index("- **Next owner:**")
+        < readback.index("### Open findings")
+        < readback.index("### Acceptance-criteria evidence")
+        < readback.index("### Platform-observed checks")
+    )

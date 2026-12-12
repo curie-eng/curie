@@ -797,8 +797,14 @@ print(json.dumps(graph))
         // Connector approval redemptions require the 0200 schema.
         // Hosted connector peer configuration requires the 0201 schema.
         // Source-ticket provenance requires the 0202 schema.
-        assert_eq!(candidate.schema_min, "0202");
-        assert_eq!(candidate.schema_head, "0202");
+        // Reading sealed execution input requires schema revision 0195.
+        // Maintenance refusal settlement requires 0197.
+        // The 0203 merge revision joins both chains.
+        // Factory autonomy policy (ADR 0299) requires 0204.
+        // Scheduled CI intake (ADR 0299) requires 0205.
+        // Closure of decisions after binding removal requires 0208.
+        assert_eq!(candidate.schema_min, "0209");
+        assert_eq!(candidate.schema_head, "0209");
         assert_eq!(
             candidate.schema_head.as_str(),
             catalog().revisions.last().unwrap()
@@ -872,11 +878,24 @@ print(json.dumps(graph))
         assert!(!live_in_window("0185", &current));
         assert!(!live_in_window("0186", &current));
         assert!(!live_in_window("0188", &current));
+        assert!(!live_in_window("0189", &current));
+        assert!(!live_in_window("0196", &current));
+        assert!(!live_in_window("0191", &current));
+        assert!(!live_in_window("0194", &current));
+        assert!(!live_in_window("0195", &current));
+        assert!(!live_in_window("0193", &current));
+        assert!(!live_in_window("0197", &current));
         assert!(!live_in_window("0198", &current));
         assert!(!live_in_window("0199", &current));
         assert!(!live_in_window("0200", &current));
         assert!(!live_in_window("0201", &current));
-        assert!(live_in_window("0202", &current));
+        assert!(!live_in_window("0202", &current));
+        assert!(!live_in_window("0203", &current));
+        assert!(!live_in_window("0204", &current));
+        assert!(!live_in_window("0205", &current));
+        assert!(!live_in_window("0206", &current));
+        assert!(!live_in_window("0208", &current));
+        assert!(live_in_window("0209", &current));
         assert!(!live_in_window("0075", &current));
         assert!(!live_in_window("0076", &current));
         let retained = window_for("0.12.0").expect("published foundation remains catalogued");

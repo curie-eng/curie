@@ -122,6 +122,10 @@
       "value": "curie:deploy-notice",
       "reason": "Deployment notice deterministic identity namespace, not a Valkey key"
     },
+    "apps/api/src/curie_api/factory_confirmed_steering.py:ConfirmedText.steering_id:1": {
+      "value": "f'curie:factory:confirmed-text:{self.draft_id}'",
+      "reason": "UUIDv5 name that gives every confirmation of the same voice draft one steering ID"
+    },
     "apps/api/src/curie_api/factory_notices.py:module:1": {
       "value": "curie:queued",
       "reason": "Accepted legacy factory state label, not a Valkey key"
@@ -137,6 +141,10 @@
     "apps/api/src/curie_api/factory_notices.py:module:4": {
       "value": "curie:needs-human",
       "reason": "Accepted legacy factory state label, not a Valkey key"
+    },
+    "apps/api/src/curie_api/factory_scheduled_verification.py:_dispatch_key:1": {
+      "value": "f'curie:work-item:nightly-dispatch:{request_id}:{workflow_id}:{head_sha}'",
+      "reason": "Nightly dispatch claim and run receipt scoped to the execution request, workflow and exact repair head"
     },
     "apps/api/src/curie_api/hook_wake_signing.py:module:1": {
       "value": "curie:hook-wake:v1",
@@ -300,6 +308,10 @@
     },
     "packages/curie-internal/src/curie_internal/keyspace.py:module:2": {
       "value": "curie:kill-events",
+      "reason": "Canonical shared internal wire key declaration"
+    },
+    "packages/curie-internal/src/curie_internal/keyspace.py:module:20": {
+      "value": "curie:slack-voice-source:",
       "reason": "Canonical shared internal wire key declaration"
     },
     "packages/curie-internal/src/curie_internal/keyspace.py:module:3": {

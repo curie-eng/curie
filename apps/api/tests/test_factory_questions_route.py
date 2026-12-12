@@ -42,10 +42,18 @@ from curie_api.config import get_settings
 from curie_api.forges.capabilities import Operation
 from curie_api.forges.errors import Unavailable
 from curie_api.forges.jira_cloud.comments import BODY_LIMIT
+from curie_api.forges.memory import InMemoryTracker
 from curie_api.forges.types import ReplyTarget
+from curie_api.models import DEFAULT_TENANT_ID, FactorySlackThread
 from curie_api.workitems import lifecycle
+from factory_slack_mention_support import (
+    IDENTITY,
+    mention_cases,
+    seed_identity_graph,
+    seed_principal,
+)
 from forge_fakes import jira as jira_fake
-from forge_fakes.github import forges_env_json
+from forge_fakes.github import INSTALLATION_ID, REPO, REPO_ID, SENDER, forges_env_json
 from forge_fakes.github_comments import (  # noqa: F401  (fixtures)
     _rows,
     admitted,
@@ -65,9 +73,40 @@ ANSWER_LINE = (
 def _frame(round_number: int, summary: str, questions: list[str]) -> str:
     items = "\n".join(f"{n}. {q}" for n, q in enumerate(questions, start=1))
     return (
-        f"### Questions from the factory (round {round_number} of 3)\n\n{summary}\n\n"
-        f"{items}\n\n{ANSWER_LINE}\n"
+        f"### Questions from the factory (round {round_number} of 3)\n\n"
+        f"{summary}\n\n{items}\n\n{ANSWER_LINE}\n"
     )
+
+
+def test_questions_comment_keeps_a_short_summary() -> None:
+    summary = "Steps tried:\n1. run the export and compare the row counts."
+    questions = [
+        "Should the trailing empty row be kept?",
+        "Which delimiter do callers expect?",
+    ]
+    body = factory_questions.compose_body(1, summary, questions)
+    assert "### Questions from the factory (round 1 of 3)" in body
+    assert "Steps tried:" in body
+    assert "1\\. run the export and compare the row counts." in body
+    assert summary not in body
+    assert "1. Should the trailing empty row be kept?" in body
+    assert "2. Which delimiter do callers expect?" in body
+    assert body.rstrip().endswith(ANSWER_LINE)
+
+
+def test_a_posted_question_is_redacted_and_a_fence_cannot_swallow_the_answer() -> None:
+    secret = "ghp_" + "A1b2C3d4E5" * 3 + "F6g7H8"
+    summary = f"Ran it with {secret} and saw:\n```\ntraceback, never closed"
+    questions = [f"Should @someone own this?\nToken {secret}\n```\nnever closed"]
+    body = factory_questions.compose_body(1, summary, questions)
+    assert secret not in body
+    assert "[REDACTED" in body
+    assert "Ran it with" in body
+    assert "traceback, never closed" in body
+    assert "@someone" not in body and "@\u200bsomeone" in body
+    assert not any(line.lstrip().startswith(("```", "~~~")) for line in body.splitlines())
+    assert "\n1. Should @\u200bsomeone own this?\n" in body
+    assert body.rstrip().endswith(ANSWER_LINE)
 
 
 def _ask(job: tr._Run | _JiraCase, summary: Any = SUMMARY, questions: Any = None) -> Any:
@@ -78,12 +117,67 @@ def _ask(job: tr._Run | _JiraCase, summary: Any = SUMMARY, questions: Any = None
     )
 
 
-def _running(admitted: Any, monkeypatch: pytest.MonkeyPatch, number: int) -> tr._Run:
+def _running(
+    admitted: Any, monkeypatch: pytest.MonkeyPatch, number: int, *, requester: str | None = None
+) -> tr._Run:
     """An implementation request, started, on the in-memory tracker."""
 
-    job = tr._admit_run(admitted, monkeypatch, number)
-    tr._begin(job)
-    return job
+    if requester is None:
+        job = tr._admit_run(admitted, monkeypatch, number)
+        tr._begin(job)
+        return job
+
+    client, _github, _sink = admitted
+    (agent,) = _rows("SELECT id FROM curie.agents")
+    item, request = uuid.uuid4(), uuid.uuid4()
+    params = {
+        "item": item,
+        "request": request,
+        "agent": agent["id"],
+        "number": str(number),
+        "repo": REPO,
+        "repo_id": str(REPO_ID),
+        "installation": INSTALLATION_ID,
+        "requester": requester,
+        "conversation": f"acme-question-{number}",
+    }
+    tr._exec(
+        "INSERT INTO curie.work_items (id, agent_id, conversation_id, tracker_kind, "
+        "tracker_host, tracker_scope_id, tracker_issue_id, code_host_kind, code_host_host, "
+        "repository_project_id, repository_path, code_host_installation_id) "
+        "VALUES (:item, :agent, :conversation, 'github', 'github.com', :repo_id, :number, "
+        "'github', 'github.com', :repo_id, :repo, :installation)",
+        params,
+    )
+    tr._exec(
+        "INSERT INTO curie.execution_requests (id, work_item_id, sequence, status, "
+        "wait_deadline, started_at, execution_deadline, execution_attempts, runtime_owner, "
+        "runtime_epoch, runtime_heartbeat_expires_at, objective, requester, reply_kind, "
+        "reply_address, reply_conversation_id) "
+        "VALUES (:request, :item, 1, 'running', now() + interval '5 minutes', now(), "
+        "now() + interval '1 hour', 1, 'fixture-runner', 7, now() + interval '5 minutes', "
+        "'Resolve the ticket', :requester, 'github', :repo, :conversation)",
+        params,
+    )
+    tracker = InMemoryTracker(kind="github", host="github.com", scope_id=str(REPO_ID))
+    issue = tracker.seed_issue(tr.SOURCE_TITLE, tr.SOURCE_BODY, issue_id=str(number))
+    monkeypatch.setattr(completion_contract, "work_item_tracker", lambda *_args: tracker)
+    minted = client.post(
+        tr.MINT_URL,
+        headers=tr.WORKER_HEADERS,
+        json={"execution_request_id": str(request), "publication_recovery": False},
+    )
+    assert minted.status_code == 200, minted.text
+    return tr._Run(
+        client=client,
+        request_id=request,
+        work_item_id=item,
+        tracker=tracker,
+        issue=issue,
+        capability=minted.json()["capability"],
+        context=None,
+        epoch=7,
+    )
 
 
 def _round_row(work_item_id: uuid.UUID) -> dict[str, Any] | None:
@@ -124,7 +218,7 @@ def test_two_questions_post_one_marked_comment_and_record_round_one(
     response = _ask(job)
     assert response.status_code == 200, response.text
     assert response.json() == {"round": 1, "rounds_limit": 3}
-    expected = _frame(1, SUMMARY, QUESTIONS)
+    expected = _tracker_frame(SENDER)
     (body,) = _marked(job)
     assert body.startswith(expected)
     assert "\n1. Should the trailing empty row be kept?\n2. Which delimiter" in body
@@ -139,10 +233,162 @@ def test_two_questions_post_one_marked_comment_and_record_round_one(
     assert job.tracker.ledger.writes == 1
 
 
+
+def _tracker_frame(login: str) -> str:
+    return f"@{login}, Curie needs your answer to continue.\n\n" + _frame(1, SUMMARY, QUESTIONS)
+
+
+def _map_thread(
+    work_item_id: uuid.UUID,
+    kind: str,
+    *,
+    origin: str = "configured",
+    kickoff_user: str | None = None,
+) -> None:
+    table = {
+        "slack_origin": "factory_slack_threads",
+        "slack_public": "factory_slack_public_threads",
+    }[kind]
+    tr._exec(
+        f"INSERT INTO curie.{table} (work_item_id, agent_id, channel_identity, channel, "
+        "first_sequence, origin, requester_slack_user) "
+        "SELECT id, agent_id, :identity, :channel, 1, :origin, :kickoff_user "
+        "FROM curie.work_items WHERE id = :item",
+        {
+            "item": work_item_id,
+            "identity": IDENTITY,
+            "channel": "C0EXAMPLE1" if kind == "slack_origin" else "C0EXAMPLE2",
+            "origin": origin,
+            "kickoff_user": kickoff_user,
+        },
+    )
+
+
+@pytest.mark.parametrize("case", mention_cases())
+def test_slack_mention_vectors(
+    admitted: Any, monkeypatch: pytest.MonkeyPatch, case: dict[str, Any]
+) -> None:
+    job = _running(admitted, monkeypatch, 845, requester=case.get("requester"))
+    work_item_id = job.work_item_id
+    owner = None
+    if case.get("owner"):
+        owner = seed_principal(tr._exec, "owner")
+        work_item_id = uuid.uuid4()
+        tr._exec(
+            "INSERT INTO curie.work_items (id, agent_id, tenant_id, code_host_kind, "
+            "code_host_host, repository_project_id, repository_path, tracker_kind, tracker_host, "
+            "tracker_scope_id, tracker_issue_id, conversation_id, model_auth_mode, "
+            "owner_principal_id, enrollment_generation, code_host_installation_id) "
+            "SELECT :item, agent_id, :tenant, code_host_kind, code_host_host, "
+            "repository_project_id, repository_path, tracker_kind, tracker_host, tracker_scope_id, "
+            "'848', 'acme-owner-mention', 'personal', :owner, 1, code_host_installation_id "
+            "FROM curie.work_items WHERE id = :original",
+            {
+                "item": work_item_id,
+                "tenant": DEFAULT_TENANT_ID,
+                "owner": owner,
+                "original": job.work_item_id,
+            },
+        )
+    seed_identity_graph(tr._exec, work_item_id, case, owner=owner)
+    _map_thread(
+        work_item_id,
+        "slack_origin",
+        origin=case.get("origin", "configured"),
+        kickoff_user=case.get("kickoff_user"),
+    )
+
+    async def resolve(session: Any) -> str | None:
+        thread = await session.get(FactorySlackThread, work_item_id)
+        assert thread is not None
+        return await factory_questions.slack_mention_user(session, thread)
+
+    assert _with_session(job, resolve) == case["expected"]
+
+
+@pytest.mark.parametrize(
+    ("requester", "thread", "linked", "surface"),
+    [
+        (None, None, False, "tracker"),
+        (None, "slack_origin", False, "tracker"),
+        (None, "slack_origin", True, "slack_origin"),
+        (None, "slack_public", True, "slack_public"),
+        ("slack:U0EXAMPLE1", "slack_origin", True, None),
+        ("github:123:invalid_login", None, False, None),
+        ("github:123:", None, False, None),
+    ],
+)
+def test_addressed_question_round(
+    admitted: Any,
+    monkeypatch: pytest.MonkeyPatch,
+    requester: str | None,
+    thread: str | None,
+    linked: bool,
+    surface: str | None,
+) -> None:
+    job = _running(admitted, monkeypatch, 846, requester=requester)
+    if thread is not None:
+        _map_thread(job.work_item_id, thread)
+    if linked:
+        seed_identity_graph(tr._exec, job.work_item_id, {
+            "links": [["requester", "U0EXAMPLE3", False]],
+        })
+    reply = _ask(job)
+    assert reply.status_code == 200, reply.text
+    row = _round_row(job.work_item_id)
+    assert row is not None
+    assert (row["addressed_login"], row["addressed_surface"]) == (
+        SENDER if surface else None, surface
+    )
+    expected = (
+        _tracker_frame(SENDER) if surface == "tracker" else _frame(1, SUMMARY, QUESTIONS)
+    )
+    assert _marked(job)[0].startswith(expected)
+    assert row["body_sha256"] == hashlib.sha256(expected.encode()).hexdigest()
+
+
+@pytest.mark.parametrize("initial_surface", ["tracker", "slack_origin"])
+def test_round_address_survives_mapping_changes(
+    admitted: Any, monkeypatch: pytest.MonkeyPatch, initial_surface: str
+) -> None:
+    job = _running(admitted, monkeypatch, 847)
+    seed_identity_graph(tr._exec, job.work_item_id, {
+        "links": [["requester", "U0EXAMPLE3", False]],
+    })
+    if initial_surface == "slack_origin":
+        _map_thread(job.work_item_id, "slack_origin")
+        _map_thread(job.work_item_id, "slack_public")
+
+    job.tracker.write_faults.lose_next_response(Operation.UPSERT_MARKED)
+    lost = _ask(job)
+    assert (lost.status_code, _code(lost)) == (503, "tracker_unavailable")
+    first = _round_row(job.work_item_id)
+    assert first is not None and first["state"] == "posting"
+    assert (first["addressed_login"], first["addressed_surface"]) == (SENDER, initial_surface)
+    (first_body,) = _marked(job)
+
+    if initial_surface == "slack_origin":
+        tr._exec(
+            "UPDATE curie.identity_links SET revoked_at = now() "
+            "WHERE provider_native_id = 'U0EXAMPLE3'",
+        )
+    else:
+        _map_thread(job.work_item_id, "slack_origin")
+
+    for _ in range(2):
+        reply = _ask(job)
+        assert reply.status_code == 200, reply.text
+        row = _round_row(job.work_item_id)
+        assert row is not None and row["state"] == "outstanding"
+        assert (row["addressed_login"], row["addressed_surface"]) == (SENDER, initial_surface)
+        assert row["body_sha256"] == first["body_sha256"]
+        assert _marked(job) == [first_body]
+
+
 def test_inputs_at_the_bounds_are_posted(admitted: Any, monkeypatch: pytest.MonkeyPatch) -> None:
     job = _running(admitted, monkeypatch, 802)
     questions = ["q" * 1000 for _ in range(9)] + ["first line\nsecond line"]
-    response = _ask(job, summary="s" * 4000, questions=questions)
+    response = _ask(job, summary="s" * 600, questions=questions)
     assert response.status_code == 200, response.text
     (body,) = _marked(job)
     # The continuation line sits at the item's content column, inside item 10.
@@ -168,12 +414,14 @@ def test_model_text_is_redacted_mention_free_and_cannot_hold_the_frame_in_a_fenc
     response = _ask(
         job,
         summary=f"Ran it with {secret} and saw:\n```\ntraceback, never closed",
-        questions=["Should @someone own this?"],
+        questions=[f"Should @someone own this?\nToken {secret}\n```\nnever closed"],
     )
     assert response.status_code == 200, response.text
     (body,) = _marked(job)
     assert secret not in body
     assert "[REDACTED" in body
+    assert "Ran it with" in body
+    assert "traceback, never closed" in body
     assert "@someone" not in body and "@\u200bsomeone" in body
     # No line of the composed comment opens a fence, so the numbered questions
     # and the answer line render as the frame, not as code.
@@ -197,7 +445,7 @@ def test_github_writes_one_comment_through_the_production_resolver(
     # The GitHub fake behind the app's HTTP client keeps each issue's comments.
     written = [c for c in github.issue_comments.get(811, []) if marker in c["body"]]
     assert len(written) == 1
-    assert written[0]["body"].startswith(_frame(1, SUMMARY, QUESTIONS))
+    assert written[0]["body"].startswith(_tracker_frame(SENDER))
     assert written[0]["performed_via_github_app"] is not None
     assert _marked(job) == []
     row = _round_row(job.work_item_id)
@@ -439,10 +687,10 @@ def test_jira_posts_the_largest_ordinary_input_with_the_answer_line_last(
 ) -> None:
     # Liveness: the biggest input inside decision 2's bounds still posts whole.
     prose = "The export writes two rows for three input rows when the last is blank. "
-    summary = (prose * 60)[:4000].strip()
+    summary = (prose * 60)[:600].strip()
     questions = [f"{n}: " + (prose * 15)[: 1000 - 4].strip() + "?" for n in range(10)]
     questions[-1] = questions[-1][:900] + "\nSecond line?"
-    assert len(summary) <= 4000 and all(len(question) <= 1000 for question in questions)
+    assert len(summary) <= 600 and all(len(question) <= 1000 for question in questions)
     response = _ask(jira_case, summary=summary, questions=questions)
     assert response.status_code == 200, response.text
     (comment,) = jira_case.fake.issue(jira_case.issue_id).comments
@@ -454,11 +702,11 @@ def test_refused_input_that_redaction_grows_past_the_bound_writes_nothing(
     admitted: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     # Each ``token=x`` (7 characters) is redacted to a 33 character
-    # placeholder assignment, so input inside decision 2's bounds composes to
-    # about 61,000 characters, past Jira's 30,000 character cut.
-    summary = ("token=x " * 500).strip()
+    # placeholder assignment. The summary stays under 600 characters. The ten
+    # questions alone still compose past Jira's 30,000 character cut.
+    summary = ("token=x " * 70).strip()
     questions = [("token=x " * 125).strip()] * 10
-    assert len(summary) <= 4000 and all(len(question) <= 1000 for question in questions)
+    assert len(summary) <= 600 and all(len(question) <= 1000 for question in questions)
     assert len(factory_questions.compose_body(1, summary, questions)) > BODY_LIMIT
     job = _running(admitted, monkeypatch, 814)
     refused = _ask(job, summary=summary, questions=questions)

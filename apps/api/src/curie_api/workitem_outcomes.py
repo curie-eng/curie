@@ -4,7 +4,7 @@ The single home of outcome semantics: ``derive_outcome`` is the only place an
 outcome ``state`` and ``actionable_cause`` are computed, and the CLI and the
 console render those strings verbatim. The module reads canonical WorkItem,
 ExecutionRequest, publication-lineage, Publication, Approval, factory status
-comment and execution phase report rows; it writes nothing and adds no store.
+comment, execution phase report and maintenance event rows.
 The title and progress strip come from the status comment rows and the phase
 reports through ``curie_internal.factory_phase_view.phase_view``, the same
 derivation the GitHub status card uses (#4102).
@@ -27,6 +27,7 @@ from collections.abc import Iterable, Sequence
 from datetime import UTC, datetime, timedelta
 from typing import Literal, cast
 
+from curie_internal.factory_cause import cause_text
 from curie_internal.factory_phase_view import phase_view
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -35,12 +36,22 @@ from curie_api.forges.errors import ForgeError
 from curie_api.forges.hosts import issue_url as tracker_issue_url
 from curie_api.forges.ports import CodeHost
 from curie_api.forges.types import RepositoryRef, RollupState
+from curie_api.schemas.factory_decisions import (
+    FactoryDecisionActorOut,
+    FactoryDecisionEffectiveOut,
+    FactoryDecisionLevelOut,
+    FactoryDecisionOutcomeOut,
+    FactoryDecisionRepositoryOut,
+    FactoryDecisionWorkflowOut,
+    WorkItemDecisionOut,
+)
 from curie_api.schemas.workitems import (
     ResourceGateOut,
     WorkItemCiObservationOut,
     WorkItemCiOut,
     WorkItemCiState,
     WorkItemCorrectnessOut,
+    WorkItemMaintenanceEventOut,
     WorkItemOutcomeOut,
     WorkItemOutcomeState,
     WorkItemProgressOut,
@@ -52,15 +63,21 @@ from curie_api.schemas.workitems import (
     WorkItemTrackerOut,
 )
 
-from . import memory_rules_admission
+from . import factory_decisions, memory_rules_admission
 from .config import Settings
+from .factory_autonomy import AutonomyLevel
+from .factory_autonomy_levels import LEVELS
 from .factory_notices import start_failed_sentence
 from .factory_retry_policy import RetrySafety, condition_text
 from .models import (
+    Agent,
     Approval,
     ExecutionRequest,
     ExecutionRequestPhaseReport,
+    FactoryAutonomyWorkflow,
     FactoryCiObservation,
+    FactoryMaintenanceEvent,
+    FactoryScheduledItem,
     FactoryStatusComment,
     Publication,
     ThreadPublicationLineage,
@@ -290,16 +307,9 @@ def _cause(
                 + _previous_start_failure(req)
             )
         text = f"failed: {cause}"
-        if cause == "enrollment_fenced":
-            text += (
-                "; the owner replaced or disconnected the personal Claude enrollment, "
-                "so the run was stopped; revalidate the enrollment to resume"
-            )
-        elif cause == "authentication_required":
-            text += (
-                "; the personal Claude grant was missing or refused, reconnect or "
-                "replace the enrollment, then revalidate to resume"
-            )
+        if cause in {"enrollment_fenced", "authentication_required", "maintenance_refused"}:
+            guidance = cause_text(cause)
+            text += f". {guidance[:1].upper()}{guidance[1:]}"
         elif cause == "deadline_halted":
             text += (
                 "; the run hit the delivery budget, raise "
@@ -464,6 +474,8 @@ def derive_outcome(
     return WorkItemOutcomeOut(
         id=item.id,
         agent_id=item.agent_id,
+        origin="selected" if item.trigger_label is not None else "unknown",
+        origin_workflow_id=None,
         tracker=WorkItemTrackerOut(
             kind=item.tracker_kind,
             host=item.tracker_host,
@@ -636,6 +648,33 @@ async def _views(
         return []
     now = (await session.execute(select(func.now()))).scalar_one()
     ids = [item.id for item in items]
+    scheduled: dict[uuid.UUID, tuple[FactoryScheduledItem, set[int]]] = {}
+    for row, enrolled_id in (
+        await session.execute(
+            select(FactoryScheduledItem, FactoryAutonomyWorkflow.workflow_id)
+            .join(WorkItem, WorkItem.id == FactoryScheduledItem.work_item_id)
+            .outerjoin(
+                FactoryAutonomyWorkflow,
+                (FactoryAutonomyWorkflow.agent_id == WorkItem.agent_id)
+                & (FactoryAutonomyWorkflow.repo_kind == WorkItem.code_host_kind)
+                & (FactoryAutonomyWorkflow.repo_host == WorkItem.code_host_host)
+                & (FactoryAutonomyWorkflow.repo_project_id == WorkItem.repository_project_id)
+                & (
+                    FactoryAutonomyWorkflow.workflow_id.in_(
+                        [
+                            FactoryScheduledItem.wrapper_workflow_id,
+                            FactoryScheduledItem.child_workflow_id,
+                        ]
+                    )
+                ),
+            )
+            .where(FactoryScheduledItem.work_item_id.in_(ids))
+        )
+    ).all():
+        assert row.work_item_id is not None
+        entry = scheduled.setdefault(row.work_item_id, (row, set()))
+        if enrolled_id is not None:
+            entry[1].add(enrolled_id)
     requests: dict[uuid.UUID, list[ExecutionRequest]] = defaultdict(list)
     for req in (
         await session.scalars(
@@ -755,6 +794,26 @@ async def _views(
             )
         ).all()
     }
+    maintenance: dict[uuid.UUID, list[WorkItemMaintenanceEventOut]] = defaultdict(list)
+    for event in await session.scalars(
+        select(FactoryMaintenanceEvent)
+        .where(FactoryMaintenanceEvent.work_item_id.in_(ids))
+        .order_by(FactoryMaintenanceEvent.id)
+    ):
+        maintenance[event.work_item_id].append(
+            WorkItemMaintenanceEventOut(
+                id=event.id,
+                recorded_at=event.recorded_at,
+                lineage_id=event.lineage_id,
+                source_request_id=event.source_request_id,
+                repair_request_id=event.repair_request_id,
+                reason=event.reason,
+                outcome=event.outcome,
+                head_sha=event.head_sha,
+                base_ref=event.base_ref,
+                base_sha=event.base_sha,
+            )
+        )
     pinned_rules = await memory_rules_admission.rule_numbers(session, ids)
     views = []
     for item in items:
@@ -787,7 +846,17 @@ async def _views(
             observation=observations.get(current_request.id) if current_request else None,
             memory_rule_numbers=pinned_rules.get(item.id, ()),
         )
+        origin = scheduled.get(item.id)
+        if origin is not None:
+            row, enrolled = origin
+            view.origin = "ci_signal"
+            view.origin_workflow_id = (
+                row.child_workflow_id
+                if row.wrapper_workflow_id not in enrolled and row.child_workflow_id in enrolled
+                else row.wrapper_workflow_id
+            )
         view.title = _title(comments[item.id], sequences)
+        view.maintenance_history = maintenance[item.id]
         comment_row = latest_comment.get(item.id)
         if comment_row is not None:
             req = latest[item.id]
@@ -861,14 +930,86 @@ async def load_outcome(
     *,
     agent_id: uuid.UUID | None,
     settings: Settings,
+    principal_tenant_id: uuid.UUID | None,
 ) -> tuple[WorkItemOutcomeOut, WorkItem, ThreadPublicationLineage | None] | None:
-    """None when missing OR scoped to another agent, so both 404 identically."""
+    """None when missing OR scoped to another agent, so both 404 identically.
+
+    ``principal_tenant_id`` is the tenant of the principal-bound console
+    session reading, None for the platform key or a session bound to no
+    principal. A principal sees the decision (ADR 0299) only on an agent of
+    its own tenant, the rule the decision route applies; every other field is
+    unchanged.
+    """
 
     item = await session.get(WorkItem, work_item_id)
     if item is None or (agent_id is not None and item.agent_id != agent_id):
         return None
     ((view, lineage),) = await _views(session, [item], settings)
+    if principal_tenant_id is not None:
+        agent_tenant = await session.scalar(
+            select(Agent.tenant_id).where(Agent.id == item.agent_id)
+        )
+        if agent_tenant is None or agent_tenant != principal_tenant_id:
+            return view, item, lineage
+    found = await factory_decisions.decision_view(session, item.id)
+    view.decision = None if found is None else decision_out(found, view.tracker.url)
     return view, item, lineage
+
+
+def _level_out(level: AutonomyLevel) -> FactoryDecisionLevelOut:
+    described = LEVELS[level]
+    return FactoryDecisionLevelOut(
+        level=int(level), name=described.name, permits=described.description
+    )
+
+
+def decision_out(view: factory_decisions.DecisionView, issue_url: str) -> WorkItemDecisionOut:
+    """The console's view of one decision: an allowlist that never carries the
+    evidence, the approved paths or the patch digest."""
+
+    required = view.required_level
+    repository = view.workflow.repository
+    outcome = None
+    if view.choice is not None and view.actor is not None and view.resolved_at is not None:
+        assert view.surface is not None
+        outcome = FactoryDecisionOutcomeOut(
+            choice=view.choice,
+            actor=FactoryDecisionActorOut(id=view.actor.id, login=view.actor.login),
+            surface=view.surface,
+            resolved_at=view.resolved_at,
+            policy_version=view.policy_version,
+        )
+    return WorkItemDecisionOut(
+        id=view.id,
+        url=(
+            f"{issue_url}#issuecomment-{view.github_comment_id}"
+            if view.github_comment_state == "posted" and view.github_comment_id
+            else None
+        ),
+        reference=view.reference,
+        question_version=view.question_version,
+        state=view.state,
+        category=view.category,
+        required_level="unknown" if required == "unknown" else int(required),
+        offered=list(view.offered),
+        effective=FactoryDecisionEffectiveOut(
+            level=int(view.effective.level),
+            name=LEVELS[view.effective.level].name,
+            source=view.effective.source,
+            policy_version=view.effective.version,
+        ),
+        proposed=None if required == "unknown" else _level_out(required),
+        workflow=FactoryDecisionWorkflowOut(
+            repository=FactoryDecisionRepositoryOut(
+                kind=repository.kind,
+                host=repository.host,
+                project_id=repository.project_id,
+                path=repository.path,
+            ),
+            workflow_id=view.workflow.workflow_id,
+        ),
+        outcome=outcome,
+    )
 
 
 async def observe_ci(

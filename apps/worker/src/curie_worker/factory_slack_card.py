@@ -24,10 +24,12 @@ from datetime import datetime
 from typing import Final, Literal
 
 from channel_protocol import MESSAGE_VERSION, MessageLink, OutboundMessage
-from curie_internal.factory_cause import cause_text
+from curie_internal.factory_cause import PERSONAL_RESUME_STEPS, cause_text
 from curie_internal.factory_phase_view import WAIT_CI_PHASE, PhaseView, phase_view
 
-CardState = Literal["starting", "working", "needs a person", "finished", "stopped"]
+CardState = Literal[
+    "starting", "working", "needs a person", "finished", "stopped", "waiting on answers"
+]
 
 _TEXT_MAX: Final = 2000
 _NOTE_MAX: Final = 100
@@ -123,12 +125,21 @@ class CardRequest:
     # The card sentence follows the recorded terminal cause, not this flag.
     plan_still_connected: bool = False
     personal: bool = False
+    # The work item was cancelled after a questions run. The card then stops
+    # instead of saying the run is waiting on an answer.
+    work_item_cancelled: bool = False
 
 
 def _view(request: CardRequest) -> PhaseView | None:
     if request.declaration is None:
         return None
     return phase_view(request.declaration, request.reports, request.status, request.terminal_cause)
+
+
+def _completed_state(terminal_cause: str | None, work_item_cancelled: bool) -> CardState:
+    if terminal_cause == "questions_asked":
+        return "stopped" if work_item_cancelled else "waiting on answers"
+    return "finished"
 
 
 def card_state(request: CardRequest, view: PhaseView | None) -> CardState:
@@ -139,7 +150,7 @@ def card_state(request: CardRequest, view: PhaseView | None) -> CardState:
     if request.status in _NEEDS_A_PERSON:
         return "needs a person"
     if request.status == "completed":
-        return "finished"
+        return _completed_state(request.terminal_cause, request.work_item_cancelled)
     published = request.pr_url is not None
     if published and (view is None or view.current == WAIT_CI_PHASE):
         return "finished"
@@ -194,6 +205,9 @@ def _footer(state: CardState, request: CardRequest, now: datetime) -> str:
     if state == "finished":
         end = request.published_at or request.terminal_at or now
         return f"Finished in {_clock((end - request.started_at).total_seconds())}"
+    if state == "waiting on answers":
+        end = request.terminal_at or now
+        return f"Waiting on answers after {_clock((end - request.started_at).total_seconds())}"
     if state in ("stopped", "needs a person"):
         end = request.terminal_at or now
         return f"Stopped after {_clock((end - request.started_at).total_seconds())}"
@@ -265,9 +279,7 @@ def render_card(subject: CardSubject, request: CardRequest, *, now: datetime) ->
         # fence sentence. Service mode keeps the shared cause sentence.
         # The notify reply keeps the shared cause sentence (#5720).
         if request.terminal_cause == "authentication_required" and request.personal:
-            sentence = "Your Claude plan was rejected. Reconnect it on the Claude plan page."
-        elif request.terminal_cause == "enrollment_fenced":
-            sentence = _sentence(cause_text("enrollment_fenced"))
+            sentence = f"Your Claude plan was rejected. {PERSONAL_RESUME_STEPS}"
         else:
             sentence = _sentence(cause_text(str(request.terminal_cause or "")))
         body.extend(["", f":raising_hand: *Needs a person.* {escaped(sentence)}"])
@@ -275,6 +287,19 @@ def render_card(subject: CardSubject, request: CardRequest, *, now: datetime) ->
         if url is not None:
             label = f"View issue {subject.issue_label}"
             links.append(MessageLink(label=label[:_LINK_LABEL_MAX], url=url))
+    elif state == "waiting on answers":
+        body.extend(["", ":question: *Waiting on answers.* Reply on the ticket to continue."])
+        url = _http(subject.issue_url)
+        if url is not None:
+            label = f"View issue {subject.issue_label}"
+            links.append(MessageLink(label=label[:_LINK_LABEL_MAX], url=url))
+    elif state == "stopped" and request.terminal_cause == "questions_asked":
+        body.extend(
+            [
+                "",
+                "Questions were asked. The factory label was removed, so an answer starts nothing.",
+            ]
+        )
     message = OutboundMessage(
         version=MESSAGE_VERSION,
         header=f"Factory run: {state}",
@@ -332,6 +357,56 @@ def card_reports(rows: Sequence[dict[str, object]]) -> tuple[CardReport, ...]:
     return tuple(reports)
 
 
+_PUBLIC_STAGES = {
+    "read_issue": "Reading the issue",
+    "investigate": "Investigating",
+    "pin_criteria": "Planning",
+    "plan_review": "Reviewing the plan",
+    "failing_test": "Testing",
+    "plan": "Planning",
+    "implement": "Implementing",
+    "review_diff": "Reviewing changes",
+    "test": "Testing",
+    "publish": "Publishing",
+    "wait_ci": "Waiting for checks",
+}
+_PUBLIC_STATES: dict[str, CardState] = {
+    "queued": "starting",
+    "waiting": "starting",
+    "running": "working",
+    "failed": "needs a person",
+    "expired": "needs a person",
+    "cancelled": "stopped",
+    "cancellation_requested": "stopped",
+}
+
+
+def render_public_card(
+    run: str,
+    status: str,
+    phase: str | None,
+    publication: str,
+    *,
+    terminal_cause: str | None,
+    work_item_cancelled: bool,
+) -> CardRender:
+    state = (
+        _completed_state(terminal_cause, work_item_cancelled)
+        if status == "completed"
+        else _PUBLIC_STATES.get(status, "working")
+    )
+    outcome = state if state == "needs a person" else f"is {state}"
+    lines = [f"Factory run {run} {outcome}."]
+    if terminal_cause == "maintenance_refused":
+        lines.append(_sentence(cause_text(terminal_cause)))
+    if phase is not None and phase in _PUBLIC_STAGES:
+        lines.append(_PUBLIC_STAGES[phase])
+    if publication:
+        lines.append(publication)
+    message = OutboundMessage(version=MESSAGE_VERSION, text="\n".join(lines))
+    return CardRender(message, state, hashlib.sha256(message.text.encode()).hexdigest())
+
+
 __all__ = [
     "CardRender",
     "CardReport",
@@ -345,5 +420,6 @@ __all__ = [
     "needs_person_text",
     "ready_text",
     "render_card",
+    "render_public_card",
     "starting_text",
 ]

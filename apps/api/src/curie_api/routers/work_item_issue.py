@@ -1,30 +1,46 @@
 """The single issue read authorized by a factory issue read capability (ADR 0187),
-the completion contract route, the question route (#5785) and the rule
-proposal route (#5796, ADR 0287).
+the completion contract route, the question route (#5785), the rule
+proposal route (#5796, ADR 0287) and the policy stop route (ADR 0299).
 
 The same ``wir`` capability authorizes ``/work-items/completion-contract`` (the
 runner asks which contract its execution runs under),
-``/work-items/questions`` (the runner's ``ask_questions`` tool) and
-``/work-items/rule-proposal`` (the runner's ``propose_rule`` tool). Each
+``/work-items/questions`` (the runner's ``ask_questions`` tool),
+``/work-items/rule-proposal`` (the runner's ``propose_rule`` tool) and
+``/work-items/scope`` (the runner's ``propose_repair_scope`` tool). Each
 re-checks that the capability names the durable WorkItem's issue before and
-after any tracker call.
+after any tracker or repository call.
 """
 
+import asyncio
 import json
 import logging
 import math
+import re
 import time
 import uuid
-from typing import Annotated, Final, NoReturn
+from typing import Annotated, Final, Literal, NoReturn
 
+import httpx
 from curie_internal.memory_rules import InvalidRule
 from fastapi import APIRouter, Depends, Header, HTTPException, Request, Response
 from redis.asyncio import Redis
 from redis.exceptions import RedisError
 from sqlalchemy import select
+from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.ext.asyncio import AsyncSession
 
+from curie_api.schemas.factory_scope import (
+    CATEGORY_MAX_CHARS,
+    EVIDENCE_MAX,
+    EVIDENCE_MAX_CHARS,
+    PATCH_MAX_BYTES,
+    ScopedCompletionContractOut,
+    ScopeDecisionOut,
+    ScopeEffectiveOut,
+    ScopeOut,
+    ScopeSubmission,
+)
 from curie_api.schemas.workitems import (
-    CompletionContractOut,
     IssueReadContext,
     IssueReadContextMint,
     IssueReadResult,
@@ -35,16 +51,22 @@ from curie_api.schemas.workitems import (
 )
 
 from .. import completion_contract as runtime
+from .. import factory_autonomy_store as policy_store
+from .. import factory_decisions as decisions_core
 from .. import factory_questions as questions_core
 from .. import memory_rule_lifecycle as rules_core
 from .. import requester_instruction_context
 from ..auth import require_internal_worker_token
-from ..config import get_settings
+from ..config import Settings, get_settings
 from ..deps import SessionDep
+from ..factory_autonomy import AutonomyLevel, ScopeClassification
+from ..factory_scope import BaseFilesAt, BoundaryClassifier, combine
 from ..forges.errors import ForgeError
+from ..forges.hosts import governed_base_files
 from ..forges.registry import forges_registry
 from ..forges.trackers import display_reference, issue_link
 from ..forges.types import TrackerIssueRef
+from ..github_app import GitHubAppError
 from ..issue_read import (
     CAPABILITY_TTL_SECONDS,
     IssueReadAuthority,
@@ -300,12 +322,12 @@ async def _named_pair(session: SessionDep, claims: IssueReadClaims) -> runtime.R
     return pair
 
 
-@router.post("/completion-contract", response_model=CompletionContractOut)
+@router.post("/completion-contract", response_model=ScopedCompletionContractOut)
 async def read_completion_contract(
     response: Response,
     session: SessionDep,
     claims: Annotated[IssueReadClaims, Depends(require_issue_read)],
-) -> CompletionContractOut:
+) -> ScopedCompletionContractOut:
     """The execution's completion contract.
 
     An implementation request is answered with its ADR 0278 execution
@@ -313,7 +335,9 @@ async def read_completion_contract(
     is answered ``publication_recovery`` with no execution binding, so its
     runner constructs no model session. A capability that does not name its
     WorkItem's issue, a cancelled WorkItem, and a request that can no longer
-    run are 409 ``invalid_context``.
+    run are 409 ``invalid_context``. An implementation request whose work
+    item an autonomy policy governs also answers ``scope_check`` true (ADR
+    0299): the runner then mounts ``propose_repair_scope``.
     """
 
     response.headers["Cache-Control"] = "no-store"
@@ -329,7 +353,7 @@ async def read_completion_contract(
         # whose kind cannot change. A CI fix or review turn on the same
         # request mints an ordinary capability and gets the ordinary
         # workflow contract below (ADR 0269 point 5).
-        return CompletionContractOut(
+        return ScopedCompletionContractOut(
             completion_contract=_PUBLICATION_RECOVERY,
             execution=None,
             rule_proposal=False,
@@ -343,11 +367,16 @@ async def read_completion_contract(
     eligible = await rules_core.rule_proposal_eligibility(
         session, request_id=claims.execution_request_id, work_item_id=claims.work_item_id
     )
+    # ADR 0299: the runner mounts ``propose_repair_scope`` only on this flag.
+    governed = await decisions_core.governed_work_items(get_settings()).lookup(
+        session, claims.work_item_id
+    )
     await session.rollback()
-    return CompletionContractOut(
+    return ScopedCompletionContractOut(
         completion_contract="implementation",
         execution=execution,
         rule_proposal=eligible is not None,
+        scope_check=governed is not None,
     )
 
 
@@ -474,6 +503,305 @@ async def post_questions(
     except questions_core.QuestionsRefused as refused:
         raise _question_refused(refused.code) from None
     return QuestionsOut(round=begun.round, rounds_limit=questions_core.ROUND_LIMIT)
+
+
+# The policy stop route (ADR 0299) ----------------------------------------------------
+
+SCOPE_CATEGORY = re.compile(r"[a-z][a-z0-9_]*")
+INVALID_SCOPE: Final = "invalid_scope"
+NOT_GOVERNED: Final = "not_governed"
+WORKFLOW_NOT_ENROLLED: Final = "workflow_not_enrolled"
+SCOPE_UNAVAILABLE: Final = "scope_unavailable"
+POLICY_UNAVAILABLE: Final = "policy_unavailable"
+_SCOPE_REFUSALS = {
+    questions_core.INVALID_CONTEXT: "the execution no longer grants this call",
+    questions_core.NOT_IMPLEMENTATION_CONTRACT: "this execution does not run the "
+    "implementation contract",
+    questions_core.REQUEST_NOT_RUNNING: "this execution is not running",
+    questions_core.WORK_ITEM_CANCELLED: "this work item is cancelled",
+    INVALID_SCOPE: "the proposed scope is outside the tool's bounds",
+    NOT_GOVERNED: "no autonomy policy governs this work item",
+    WORKFLOW_NOT_ENROLLED: "this work item's workflow is not enrolled in its policy",
+}
+# A provider read of the base sources; the classifier makes a handful.
+_SCOPE_CLASSIFY_TIMEOUT_S: Final = 30.0
+# The patch bound with room for every character JSON escaped, plus the rest.
+_SCOPE_BODY_MAX_BYTES: Final = 6 * PATCH_MAX_BYTES + 64 * 1024
+_SCOPE_BODY = {
+    key: value
+    for key, value in ScopeSubmission.model_json_schema(
+        ref_template="#/components/schemas/{model}"
+    ).items()
+    if key != "$defs"
+}
+_SCOPE_KEYS: Final = frozenset({"patch", "category", "evidence", "required_level"})
+
+
+def _scope_refused(code: str) -> HTTPException:
+    return issue_read_error(409, code, _SCOPE_REFUSALS.get(code, "the scope was refused"))
+
+
+def _scope_unavailable(code: str) -> HTTPException:
+    message = (
+        "The autonomy policy could not be read; retry shortly"
+        if code == POLICY_UNAVAILABLE
+        else "The proposed scope could not be classified; retry shortly"
+    )
+    return issue_read_error(503, code, message)
+
+
+def _visible_line(value: object, limit: int) -> bool:
+    return isinstance(value, str) and bool(value.strip()) and len(value) <= limit
+
+
+async def _scope_submission(request: Request) -> tuple[bytes, ScopeClassification]:
+    """The patch bytes and the model's classification, or 409 ``invalid_scope``
+    echoing nothing for any body outside the bounds."""
+
+    try:
+        raw = await read_bounded_body(request, _SCOPE_BODY_MAX_BYTES, subject="scope body")
+        parsed = json.loads(raw, parse_constant=_refuse_json_constant, parse_float=_finite_float)
+    except (HTTPException, ValueError, RecursionError):
+        raise _scope_refused(INVALID_SCOPE) from None
+    if not isinstance(parsed, dict) or set(parsed) != _SCOPE_KEYS:
+        raise _scope_refused(INVALID_SCOPE)
+    patch, category = parsed["patch"], parsed["category"]
+    evidence, level = parsed["evidence"], parsed["required_level"]
+    if not isinstance(patch, str) or not patch.strip():
+        raise _scope_refused(INVALID_SCOPE)
+    try:
+        patch_bytes = patch.encode("utf-8")
+    except UnicodeEncodeError:
+        raise _scope_refused(INVALID_SCOPE) from None
+    if (
+        len(patch_bytes) > PATCH_MAX_BYTES
+        or not isinstance(category, str)
+        or len(category) > CATEGORY_MAX_CHARS
+        or SCOPE_CATEGORY.fullmatch(category) is None
+        or not isinstance(evidence, list)
+        or not 1 <= len(evidence) <= EVIDENCE_MAX
+        or not all(_visible_line(line, EVIDENCE_MAX_CHARS) for line in evidence)
+    ):
+        raise _scope_refused(INVALID_SCOPE)
+    required: AutonomyLevel | Literal["unknown"]
+    if level == "unknown":
+        required = "unknown"
+    elif type(level) is int and 0 <= level <= max(AutonomyLevel):
+        required = AutonomyLevel(level)
+    else:
+        raise _scope_refused(INVALID_SCOPE)
+    model = ScopeClassification(
+        category=category,
+        evidence=tuple(" ".join(line.split()) for line in evidence),
+        required_level=required,
+    )
+    return patch_bytes, model
+
+
+async def _scope_precheck(session: SessionDep, pair: runtime.RuntimePair) -> None:
+    """The questions route's refusals: a cancelled WorkItem, a publication
+    recovery, and a request not running before its deadline."""
+
+    from ..workitems.lifecycle import database_now
+
+    request = pair.request
+    if pair.work_item.cancelled_at is not None:
+        raise runtime.RuntimeRefused(questions_core.WORK_ITEM_CANCELLED)
+    if request.execution_kind == _PUBLICATION_RECOVERY:
+        raise runtime.RuntimeRefused(questions_core.NOT_IMPLEMENTATION_CONTRACT)
+    now = await database_now(session)
+    if (
+        request.status != "running"
+        or request.execution_deadline is None
+        or request.execution_deadline <= now
+    ):
+        raise runtime.RuntimeRefused(questions_core.REQUEST_NOT_RUNNING)
+
+
+def scope_base_files(
+    settings: Settings, client: httpx.AsyncClient, item: decisions_core.GovernedItem
+) -> BaseFilesAt:
+    """The production base reader: the governed repository's contents at the
+    admitted commit, with a token minted only for the recorded installation.
+
+    Tests replace this function; anything other than a GitHub repository with
+    a recorded installation cannot be read and is unavailable.
+    """
+
+    return governed_base_files(
+        settings,
+        client,
+        item.repository,
+        item.installation_id,
+        timeout_s=_SCOPE_CLASSIFY_TIMEOUT_S,
+    )
+
+
+def _scope_answer(result: decisions_core.Proceed | decisions_core.DecisionPending) -> ScopeOut:
+    if isinstance(result, decisions_core.Proceed):
+        effective = result.effective
+        return ScopeOut(
+            outcome="proceed",
+            reason=result.reason,
+            effective=ScopeEffectiveOut(
+                level=int(effective.level), source=effective.source, version=effective.version
+            ),
+        )
+    view = result.view
+    required = view.required_level
+    return ScopeOut(
+        outcome="decision_pending",
+        decision=ScopeDecisionOut(
+            reference=view.reference,
+            required_level="unknown" if required == "unknown" else int(required),
+            effective_level=int(view.effective.level),
+            effective_source=view.effective.source,
+            offered=list(view.offered),
+        ),
+    )
+
+
+@router.post(
+    "/scope",
+    response_model=ScopeOut,
+    response_model_exclude_none=True,
+    openapi_extra={
+        "requestBody": {
+            "required": True,
+            "content": {"application/json": {"schema": _SCOPE_BODY}},
+        }
+    },
+)
+async def post_scope(
+    request: Request,
+    response: Response,
+    session: SessionDep,
+    claims: Annotated[IssueReadClaims, Depends(require_issue_read)],
+) -> ScopeOut:
+    """The policy stop for this execution's proposed repair scope (ADR 0299).
+
+    The body is read only after the capability is verified; any body outside
+    the bounds is 409 ``invalid_scope`` echoing nothing. The capability must
+    name its WorkItem's issue, the request must be running and its WorkItem
+    not cancelled, checked before and after the provider read. A work item no
+    autonomy policy governs is 409 ``not_governed`` and nothing else is read.
+    Otherwise the patch is classified at the admitted base commit (the
+    model's classification can only raise it), the workflow's effective
+    policy is resolved, and `factory_decisions.propose_scope` answers
+    ``proceed`` (``policy`` or ``allowed_once``) or ``decision_pending`` with
+    the one outstanding decision, which a repeat call returns again. A
+    classifier failure is 503 ``scope_unavailable`` and a policy store
+    failure 503 ``policy_unavailable``; neither writes anything.
+    """
+
+    response.headers["Cache-Control"] = "no-store"
+    patch, model = await _scope_submission(request)
+    settings = get_settings()
+    governed = decisions_core.governed_work_items(settings)
+    try:
+        pair = await _named_pair(session, claims)
+        await _scope_precheck(session, pair)
+        item = await governed.lookup(session, pair.work_item.id)
+        await session.rollback()
+    except runtime.RuntimeRefused as refused:
+        raise _scope_refused(refused.code) from None
+    except (SQLAlchemyError, OSError):
+        await session.rollback()
+        raise _scope_unavailable(POLICY_UNAVAILABLE) from None
+    if item is None or item.work_item_id != pair.work_item.id:
+        raise _scope_refused(NOT_GOVERNED)
+    try:
+        async with asyncio.timeout(_SCOPE_CLASSIFY_TIMEOUT_S):
+            classifier = BoundaryClassifier(
+                scope_base_files(settings, request.app.state.http_client, item)
+            )
+            derived = await classifier(item.repository, item.base_sha, patch)
+    except (ForgeError, GitHubAppError, httpx.HTTPError, TimeoutError, OSError):
+        logger.info(
+            "factory scope classification unavailable request=%s", claims.execution_request_id
+        )
+        raise _scope_unavailable(SCOPE_UNAVAILABLE) from None
+    classification = combine(derived, model)
+    try:
+        # Cancellation or the deadline may land during the provider read.
+        pair = await _named_pair(session, claims)
+        await _scope_precheck(session, pair)
+        await session.rollback()
+        effective = await policy_store.PostgresPolicySettings(
+            request.app.state.sessionmaker
+        ).resolve(item.factory, item.workflow)
+    except runtime.RuntimeRefused as refused:
+        raise _scope_refused(refused.code) from None
+    except policy_store.WorkflowNotEnrolled:
+        raise _scope_refused(WORKFLOW_NOT_ENROLLED) from None
+    except (SQLAlchemyError, OSError):
+        await session.rollback()
+        raise _scope_unavailable(POLICY_UNAVAILABLE) from None
+    created: list[uuid.UUID] = []
+
+    async def note_created(_session: AsyncSession, view: decisions_core.DecisionView) -> None:
+        created.append(view.id)
+
+    try:
+        result = await decisions_core.propose_scope(
+            session,
+            request_id=claims.execution_request_id,
+            item=item,
+            classification=classification,
+            effective=effective,
+            patch=patch,
+            base_sha=item.base_sha,
+            on_change=(note_created,),
+        )
+        # Decided under the WorkItem lock the stop took (the settling finish
+        # takes it too): a request that stopped running, or a WorkItem
+        # cancelled since, writes nothing.
+        current = await runtime.load_pair(session, claims.execution_request_id)
+        if current is None or current.work_item.id != pair.work_item.id:
+            raise runtime.RuntimeRefused(runtime.INVALID_CONTEXT)
+        await _scope_precheck(session, current)
+        await session.commit()
+    except runtime.RuntimeRefused as refused:
+        await session.rollback()
+        raise _scope_refused(refused.code) from None
+    except (decisions_core.DecisionNotFound, decisions_core.AskingRequestClosed):
+        await session.rollback()
+        raise _scope_refused(runtime.INVALID_CONTEXT) from None
+    except (SQLAlchemyError, OSError):
+        await session.rollback()
+        raise _scope_unavailable(POLICY_UNAVAILABLE) from None
+    except BaseException:
+        await session.rollback()
+        raise
+    if created:
+        await _publish_decision(request, settings, created[0])
+    answer = _scope_answer(result)
+    logger.info("factory scope request=%s outcome=%s", claims.execution_request_id, answer.outcome)
+    return answer
+
+
+async def _publish_decision(request: Request, settings: Settings, decision_id: uuid.UUID) -> None:
+    """Post the new decision's comment on the tracking issue, after commit.
+
+    Best effort: the repository poll pass delivers any comment still owed, so
+    a failure here is logged by id only and never fails the stop.
+    """
+
+    from .. import factory_decision_github
+
+    try:
+        await factory_decision_github.publish_decision(
+            request.app.state.sessionmaker,
+            settings,
+            request.app.state.http_client,
+            decision_id,
+        )
+    except Exception as exc:  # noqa: BLE001 - delivery is reconciled later
+        logger.info(
+            "factory decision comment left for reconciliation decision=%s reason=%s",
+            decision_id,
+            type(exc).__name__,
+        )
 
 
 # The rule proposal route (#5796, ADR 0287) ---------------------------------------------

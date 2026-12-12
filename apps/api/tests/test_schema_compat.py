@@ -96,7 +96,13 @@ CONTRACT = "0041"
 # Hosted connector registrations (ADR 0297 Run 2a) require the 0199 schema.
 # Hosted connector peer configuration (ADR 0297 Run 6) requires the 0201 schema.
 # Source-ticket provenance (ADR 0297 Run 5) requires the 0202 schema.
-APP_SCHEMA_MIN = "0202"
+# Reading sealed execution input requires schema revision 0195.
+# Maintenance refusal settlement requires 0197.
+# The 0203 merge revision joins both chains.
+# Factory autonomy policy (ADR 0299) requires 0204.
+# Scheduled CI intake (ADR 0299) requires 0205.
+# Addressed factory question rounds require 0209.
+APP_SCHEMA_MIN = "0209"
 REVIEW_SCHEMA_MIN = "0063"
 PREV = "0040"
 
@@ -129,7 +135,7 @@ def test_released_application_declares_a_machine_readable_window() -> None:
     window = load_window()
     assert window.schema_min == APP_SCHEMA_MIN
     assert window.schema_head == HEAD
-    assert HEAD == "0202"
+    assert HEAD == "0209"
     kinds = load_kinds()
     assert kinds[CONTRACT] == KIND_CONTRACT
     # 0103 drops the GitHub identity columns (ADR 0197): a contract below the floor.
@@ -162,6 +168,8 @@ def test_released_application_declares_a_machine_readable_window() -> None:
     assert kinds["0185"] == KIND_EXPAND
     assert kinds["0186"] == KIND_EXPAND
     assert kinds["0188"] == KIND_CONTRACT
+    assert kinds["0189"] == KIND_EXPAND
+    assert kinds["0191"] == KIND_EXPAND
     assert kinds[PREV] == KIND_EXPAND
     assert kinds["0016"] == KIND_IRREVERSIBLE
 
@@ -262,11 +270,25 @@ def test_upgrade_from_either_train_applies_the_missing_sibling_and_preserves_row
             "0185",
             "0186",
             "0188",
+            "0189",
+            "0196",
+            "0191",
+            "0194",
+            "0195",
+            "0193",
+            "0197",
             "0198",
             "0199",
             "0200",
             "0201",
             "0202",
+            "0203",
+            "0204",
+            "0205",
+            "0206",
+            "0207",
+            "0208",
+            "0209",
         } <= pending
         assert not pending & {"0091", "0092", "0093"}
     else:
@@ -338,13 +360,27 @@ def test_upgrade_from_either_train_applies_the_missing_sibling_and_preserves_row
             "0185",
             "0186",
             "0188",
+            "0189",
+            "0196",
+            "0191",
+            "0194",
+            "0195",
+            "0193",
+            "0197",
             "0198",
             "0199",
             "0200",
             "0201",
             "0202",
+            "0203",
+            "0204",
+            "0205",
+            "0206",
+            "0207",
+            "0208",
+            "0209",
         }
-    assert current_revision() == "0202"
+    assert current_revision() == "0209"
     assert sql_rows("SELECT name FROM curie.agents WHERE id=:id", {"id": agent_id}) == [
         ("merge-example",)
     ]
@@ -474,7 +510,13 @@ def test_agent_reads_refuse_the_schema_before_deploy_notification_expand() -> No
     # Hosted connector registrations (ADR 0297 Run 2a) require the 0199 schema.
     # Hosted connector peer configuration (ADR 0297 Run 6) requires the 0201 schema.
     # Source-ticket provenance (ADR 0297 Run 5) requires the 0202 schema.
-    for revision in sorted(known - {"0202"}):
+    # Reading sealed execution input requires schema revision 0195.
+    # Maintenance refusal settlement requires 0197.
+    # The 0203 merge revision joins both chains.
+    # Factory autonomy policy (ADR 0299) requires 0204.
+    # Scheduled CI intake (ADR 0299) requires 0205.
+    # Addressed factory question rounds require 0209.
+    for revision in sorted(known - {"0209"}):
         assert can_serve(revision, window, known) is False
     assert can_serve("0140", window, known) is False
     assert can_serve("0141", window, known) is False
@@ -519,11 +561,24 @@ def test_agent_reads_refuse_the_schema_before_deploy_notification_expand() -> No
     assert can_serve("0185", window, known) is False
     assert can_serve("0186", window, known) is False
     assert can_serve("0188", window, known) is False
+    assert can_serve("0189", window, known) is False
+    assert can_serve("0196", window, known) is False
+    assert can_serve("0191", window, known) is False
+    assert can_serve("0194", window, known) is False
+    assert can_serve("0195", window, known) is False
+    assert can_serve("0193", window, known) is False
+    assert can_serve("0197", window, known) is False
     assert can_serve("0198", window, known) is False
     assert can_serve("0199", window, known) is False
     assert can_serve("0200", window, known) is False
     assert can_serve("0201", window, known) is False
-    assert can_serve("0202", window, known) is True
+    assert can_serve("0202", window, known) is False
+    assert can_serve("0203", window, known) is False
+    assert can_serve("0204", window, known) is False
+    assert can_serve("0205", window, known) is False
+    assert can_serve("0206", window, known) is False
+    assert can_serve("0208", window, known) is False
+    assert can_serve("0209", window, known) is True
 
 
 def test_planner_refuses_irreversible_before_mutation() -> None:

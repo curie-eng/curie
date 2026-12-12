@@ -119,7 +119,11 @@ def test_an_applied_pin_names_its_rule_numbers_and_digest(_factory_publication_c
     assert _learned_lines(body) == [LINE]
     # With no requester line, the learned rules line is last, after the body.
     assert body.splitlines()[-1] == LINE
-    assert body.index(BODY.rstrip()) < body.index(LINE)
+    opening = "<details>\n<summary>1 call I made on my own</summary>\n\n"
+    closing = "</details>\n\n"
+    assert body.count(opening) == body.count(closing) == 1
+    unfolded = body.replace(opening, "", 1).replace(closing, "", 1)
+    assert unfolded.index(BODY.rstrip()) < unfolded.index(LINE)
     # Numbers and digest only: no rule text, no "followed".
     assert CANARY not in body and "Prefer early returns" not in body
     assert "followed" not in LINE

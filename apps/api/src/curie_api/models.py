@@ -28,6 +28,7 @@ from sqlalchemy import (
     Integer,
     LargeBinary,
     Numeric,
+    SmallInteger,
     String,
     Text,
     UniqueConstraint,
@@ -180,6 +181,12 @@ class Agent(Base):
         CheckConstraint(
             AGENT_SELECTOR_REQUIRES_REQUESTER_IDENTITY_CHECK,
             name="agents_approver_ticket_requires_requester_identity_ck",
+        ),
+        CheckConstraint(
+            "factory_public_slack_channel IS NULL OR "
+            "(factory_slack_channel IS NULL AND "
+            "factory_public_slack_channel ~ '^[CG][A-Z0-9]{6,}$')",
+            name="agents_factory_public_slack_channel_ck",
         ),
         CheckConstraint(
             AGENT_SIGNER_REQUIRES_REQUESTER_IDENTITY_CHECK,
@@ -374,6 +381,7 @@ class Agent(Base):
     # checked on write. NULL posts nothing. ``factory_slack_since`` is the
     # database time it was last set, so only runs live from then on are posted;
     # both are cleared together.
+    factory_public_slack_channel: Mapped[str | None] = mapped_column(Text, default=None)
     factory_slack_channel: Mapped[str | None] = mapped_column(Text, default=None)
     factory_slack_since: Mapped[datetime | None] = mapped_column(
         DateTime(timezone=True), default=None
@@ -1570,10 +1578,11 @@ class ExecutionRequest(Base):
         # may also end ``retry_condition_expired`` when it was blocked. Then
         # migration 0184 (#5785): a started completed request may also end
         # ``questions_asked``, a request that posted questions and opened no
-        # pull request.
+        # pull request. Migration 0197 allows an unstarted maintenance refusal.
         CheckConstraint(
             "((status = 'failed' AND started_at IS NULL AND execution_deadline IS NULL "
-            "AND terminal_at IS NOT NULL AND terminal_cause = 'start_failed' "
+            "AND terminal_at IS NOT NULL "
+            "AND terminal_cause IN ('start_failed', 'maintenance_refused') "
             "AND termination_observation IS NULL) "
             "OR (status = 'queued' AND wait_deadline IS NULL AND started_at IS NULL "
             "AND execution_deadline IS NULL AND terminal_at IS NULL "
@@ -1854,6 +1863,9 @@ class ExecutionRequest(Base):
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now(), onupdate=func.now()
     )
+    steering_sealed_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), default=None
+    )
     dispatch_generation: Mapped[int] = mapped_column(default=1, server_default="1")
     published_generation: Mapped[int | None] = mapped_column(default=None)
     dispatch_not_before: Mapped[datetime] = mapped_column(
@@ -1944,6 +1956,9 @@ class ExecutionRequest(Base):
         UUID(as_uuid=True), default=None
     )
     recovery_candidate_sha256: Mapped[str | None] = mapped_column(String(64), default=None)
+    publication_scope_verdict: Mapped[dict[str, Any] | None] = mapped_column(
+        JSONB(none_as_null=True), default=None
+    )
     # The limits actually delivered to this request's attempt, recorded by its
     # start, and the gate an automatic successor of a limit failure waits on
     # (migration 0174, #5427). ``none_as_null`` keeps a Python None SQL NULL,
@@ -1984,6 +1999,135 @@ def new_card_token() -> str:
     """A fresh unguessable card capability: 32 random bytes as lowercase hex."""
 
     return secrets.token_hex(32)
+
+
+class FactoryMaintenanceLineage(Base):
+    """The fixed maintenance window and shared allowance of a factory PR."""
+
+    __tablename__ = "factory_maintenance_lineages"
+    __table_args__ = (
+        CheckConstraint("repairs_used IN (0, 1)", name="factory_maintenance_allowance_ck"),
+        CheckConstraint(
+            "expires_at = origin_completed_at + interval '86400 seconds'",
+            name="factory_maintenance_expiry_ck",
+        ),
+        CheckConstraint(
+            "(latest_green_head_sha IS NULL) = (latest_green_at IS NULL)",
+            name="factory_maintenance_green_ck",
+        ),
+    )
+
+    lineage_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey(f"{SCHEMA}.thread_publication_lineages.id", ondelete="CASCADE"), primary_key=True
+    )
+    work_item_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey(f"{SCHEMA}.work_items.id", ondelete="CASCADE")
+    )
+    origin_request_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey(f"{SCHEMA}.execution_requests.id", ondelete="CASCADE")
+    )
+    origin_head_sha: Mapped[str] = mapped_column(Text)
+    origin_completed_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    repairs_used: Mapped[int] = mapped_column(default=0, server_default="0")
+    final_poll_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    latest_settled_request_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey(f"{SCHEMA}.execution_requests.id", ondelete="CASCADE")
+    )
+    latest_settled_head_sha: Mapped[str] = mapped_column(Text)
+    latest_green_head_sha: Mapped[str | None] = mapped_column(Text)
+    latest_green_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+
+class FactoryMaintenanceAdmission(Base):
+    """Immutable authority for the single maintenance successor on this PR."""
+
+    __tablename__ = "factory_maintenance_admissions"
+    __table_args__ = (
+        UniqueConstraint("lineage_id", name="factory_maintenance_once_per_lineage"),
+        UniqueConstraint("repair_request_id", name="factory_maintenance_repair_request_key"),
+        UniqueConstraint(
+            "code_host_kind",
+            "code_host_host",
+            "repository_project_id",
+            "code_host_pr_id",
+            "lineage_id",
+            "head_sha",
+            "base_sha",
+            "reason",
+            name="factory_maintenance_observation_key",
+        ),
+        CheckConstraint("mode = 'successor'", name="factory_maintenance_mode_ck"),
+        CheckConstraint(
+            "reason IN ('late_ci_red', 'base_conflict')", name="factory_maintenance_reason_ck"
+        ),
+        CheckConstraint(OWNER_TUPLE_CHECK, name="factory_maintenance_owner_ck"),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    code_host_kind: Mapped[str] = mapped_column(Text)
+    code_host_host: Mapped[str] = mapped_column(Text)
+    repository_project_id: Mapped[str] = mapped_column(Text)
+    code_host_pr_id: Mapped[str] = mapped_column(Text)
+    pr_number: Mapped[int] = mapped_column(Integer)
+    lineage_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey(f"{SCHEMA}.factory_maintenance_lineages.lineage_id", ondelete="CASCADE")
+    )
+    work_item_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey(f"{SCHEMA}.work_items.id", ondelete="CASCADE")
+    )
+    source_request_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey(f"{SCHEMA}.execution_requests.id", ondelete="CASCADE")
+    )
+    repair_request_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey(f"{SCHEMA}.execution_requests.id", ondelete="CASCADE")
+    )
+    head_sha: Mapped[str] = mapped_column(Text)
+    base_ref: Mapped[str] = mapped_column(Text)
+    base_sha: Mapped[str] = mapped_column(Text)
+    reason: Mapped[str] = mapped_column(Text)
+    mode: Mapped[str] = mapped_column(Text)
+    conflict_paths: Mapped[list[str] | None] = mapped_column(ARRAY(Text))
+    model_auth_mode: Mapped[str] = mapped_column(Text)
+    tenant_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True))
+    owner_principal_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True))
+    enrollment_generation: Mapped[int | None] = mapped_column(BigInteger)
+    admitted_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+
+
+class FactoryMaintenanceEvent(Base):
+    """Ordered maintenance decisions and CI settlement evidence on a WorkItem."""
+
+    __tablename__ = "factory_maintenance_events"
+    __table_args__ = (
+        Index("factory_maintenance_events_item_idx", "work_item_id", "id"),
+        Index(
+            "factory_maintenance_events_reason_idx", "work_item_id", "lineage_id", "reason", "id"
+        ),
+    )
+
+    id: Mapped[int] = mapped_column(BigInteger, Identity(), primary_key=True)
+    work_item_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey(f"{SCHEMA}.work_items.id", ondelete="CASCADE")
+    )
+    lineage_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey(f"{SCHEMA}.thread_publication_lineages.id", ondelete="CASCADE")
+    )
+    source_request_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey(f"{SCHEMA}.execution_requests.id", ondelete="CASCADE")
+    )
+    repair_request_id: Mapped[uuid.UUID | None] = mapped_column(
+        ForeignKey(f"{SCHEMA}.execution_requests.id", ondelete="CASCADE")
+    )
+    head_sha: Mapped[str] = mapped_column(Text)
+    base_ref: Mapped[str | None] = mapped_column(Text)
+    base_sha: Mapped[str | None] = mapped_column(Text)
+    reason: Mapped[str] = mapped_column(Text)
+    outcome: Mapped[str] = mapped_column(Text)
+    notify_slack: Mapped[bool] = mapped_column(default=True, server_default="true")
+    recorded_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.clock_timestamp()
+    )
 
 
 class FactoryCiObservation(Base):
@@ -2029,6 +2173,252 @@ class FactoryCiObservation(Base):
     next_due_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
     observed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), default=None)
     version: Mapped[int] = mapped_column(default=1, server_default="1")
+
+
+# What a settled scheduled wrapper run came to (ADR 0299 decision 2, #6065):
+# admitted, refused by intake (``reason`` says why), or the resolver's
+# exclusion reason. Migration 0205 pins the list.
+SCHEDULED_OBSERVATION_OUTCOMES = (
+    "admitted",
+    "refused",
+    "not_scheduled",
+    "wrapper_rerun",
+    "cron_not_selected",
+    "wrong_branch",
+    "no_child",
+    "job_not_failed",
+    "failed_before_tests",
+    "no_assertion",
+    "too_many_failures",
+    "already_fixed",
+    "unresolved",
+)
+_SCHEDULED_OUTCOME_LIST = ", ".join(repr(outcome) for outcome in SCHEDULED_OBSERVATION_OUTCOMES)
+
+
+class FactoryScheduledObservation(Base):
+    """One scheduled wrapper run the factory has seen (#6065).
+
+    ``outcome`` is NULL while the run is unsettled (its resolution was pending
+    or unreadable); a pass resolves it again while ``first_seen_at`` is inside
+    the lookback and records ``unresolved`` once it is not. A settled row is
+    never resolved again.
+    """
+
+    __tablename__ = "factory_scheduled_observations"
+    __table_args__ = (
+        UniqueConstraint(
+            "code_host_kind",
+            "code_host_host",
+            "repository_project_id",
+            "wrapper_run_id",
+            name="factory_scheduled_observations_run_key",
+        ),
+        CheckConstraint(
+            f"outcome IS NULL OR outcome IN ({_SCHEDULED_OUTCOME_LIST})",
+            name="factory_scheduled_observations_outcome_ck",
+        ),
+        CheckConstraint(
+            "(outcome IS NULL) = (settled_at IS NULL)",
+            name="factory_scheduled_observations_settled_ck",
+        ),
+        CheckConstraint(
+            "(outcome = 'refused') = (reason IS NOT NULL)",
+            name="factory_scheduled_observations_reason_ck",
+        ),
+        CheckConstraint(
+            "wrapper_run_id > 0 AND wrapper_workflow_id > 0",
+            name="factory_scheduled_observations_ids_ck",
+        ),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), primary_key=True, default=uuid.uuid4
+    )
+    code_host_kind: Mapped[str] = mapped_column(Text)
+    code_host_host: Mapped[str] = mapped_column(Text)
+    repository_project_id: Mapped[str] = mapped_column(Text)
+    wrapper_workflow_id: Mapped[int] = mapped_column(BigInteger)
+    wrapper_run_id: Mapped[int] = mapped_column(BigInteger)
+    cron: Mapped[str] = mapped_column(Text)
+    outcome: Mapped[str | None] = mapped_column(Text, default=None)
+    reason: Mapped[str | None] = mapped_column(Text, default=None)
+    first_seen_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now()
+    )
+    settled_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), default=None)
+
+
+class FactoryScheduledItem(Base):
+    """One generation of a logical scheduled repair: a repository, its
+    ``work_item_key`` and a ``generation`` (#6065).
+
+    Committed with its pre-minted ``request_id``, the agent and binding that
+    serve it, its policy and its first origin before any tracking issue is
+    posted. ``issue_post_started_at`` is committed before each issue POST and
+    ``issue_post_ambiguous_at`` records the last POST whose result is unknown;
+    ``issue_number`` is the one linked issue and ``work_item_id`` the WorkItem
+    admitted with ``request_id``. ``terminal_reason`` ends the item:
+    ``binding_changed`` before dispatch, ``tracker_cancelled`` when the issue
+    it adopted or linked is closed before dispatch, ``issue_refused`` when
+    GitHub definitively refuses the issue POST, ``base_not_allowed`` when the
+    target ref is not an allowed base for the repository's binding,
+    ``personal_owner_required`` when model auth is personal before dispatch, or
+    ``already_fixed`` (before or after dispatch). The
+    origin columns keep the FIRST signal; later signals add receipts.
+
+    ``settled_at`` is when the item stopped being able to repair: its
+    ``terminal_at``, its WorkItem's cancellation, or its pull request's merge.
+    At most one item per key is unsettled. A wrapper run created
+    after the latest generation settled starts the next generation; one
+    created before only adds a receipt to it.
+    """
+
+    __tablename__ = "factory_scheduled_items"
+    __table_args__ = (
+        UniqueConstraint(
+            "code_host_kind",
+            "code_host_host",
+            "repository_project_id",
+            "work_item_key",
+            "generation",
+            name="factory_scheduled_items_key",
+        ),
+        # At most one unsettled generation per logical key.
+        Index(
+            "factory_scheduled_items_unsettled_key",
+            "code_host_kind",
+            "code_host_host",
+            "repository_project_id",
+            "work_item_key",
+            unique=True,
+            postgresql_where=text("settled_at IS NULL"),
+        ),
+        CheckConstraint("generation >= 1", name="factory_scheduled_items_generation_ck"),
+        CheckConstraint(
+            "terminal_reason IS NULL OR settled_at IS NOT NULL",
+            name="factory_scheduled_items_settled_ck",
+        ),
+        UniqueConstraint("request_id", name="factory_scheduled_items_request_key"),
+        UniqueConstraint("work_item_id", name="factory_scheduled_items_work_item_key"),
+        CheckConstraint(
+            "policy_source IN ('default', 'override') AND policy_level BETWEEN 0 AND 4 "
+            "AND policy_version >= 0",
+            name="factory_scheduled_items_policy_ck",
+        ),
+        CheckConstraint(
+            "issue_number IS NULL OR issue_number > 0",
+            name="factory_scheduled_items_issue_ck",
+        ),
+        CheckConstraint(
+            "work_item_id IS NULL OR issue_number IS NOT NULL",
+            name="factory_scheduled_items_order_ck",
+        ),
+        CheckConstraint(
+            "(terminal_reason IS NULL OR terminal_reason IN ('binding_changed', 'already_fixed',"
+            " 'tracker_cancelled', 'issue_refused', 'base_not_allowed',"
+            " 'personal_owner_required'))"
+            " AND (terminal_reason IS NULL) = (terminal_at IS NULL)",
+            name="factory_scheduled_items_terminal_ck",
+        ),
+        CheckConstraint(
+            "length(work_item_key) > 0 AND length(assertion) > 0 AND length(head_sha) > 0"
+            " AND length(failed_head_sha) > 0",
+            name="factory_scheduled_items_text_ck",
+        ),
+        Index(
+            "factory_scheduled_items_incomplete_idx",
+            "code_host_kind",
+            "code_host_host",
+            "repository_project_id",
+            postgresql_where=text("terminal_reason IS NULL"),
+        ),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), primary_key=True, default=uuid.uuid4
+    )
+    code_host_kind: Mapped[str] = mapped_column(Text)
+    code_host_host: Mapped[str] = mapped_column(Text)
+    repository_project_id: Mapped[str] = mapped_column(Text)
+    repository_path: Mapped[str] = mapped_column(Text)
+    work_item_key: Mapped[str] = mapped_column(Text)
+    generation: Mapped[int] = mapped_column(Integer)
+    agent_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey(f"{SCHEMA}.agents.id", ondelete="CASCADE")
+    )
+    binding_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True))
+    request_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True))
+    policy_level: Mapped[int] = mapped_column(Integer)
+    policy_version: Mapped[int] = mapped_column(BigInteger)
+    policy_source: Mapped[str] = mapped_column(Text)
+    wrapper_workflow_id: Mapped[int] = mapped_column(BigInteger)
+    wrapper_run_id: Mapped[int] = mapped_column(BigInteger)
+    wrapper_attempt: Mapped[int] = mapped_column(Integer)
+    cron: Mapped[str] = mapped_column(Text)
+    target_ref: Mapped[str] = mapped_column(Text)
+    child_workflow_id: Mapped[int] = mapped_column(BigInteger)
+    child_run_id: Mapped[int] = mapped_column(BigInteger)
+    child_attempt: Mapped[int] = mapped_column(Integer)
+    job: Mapped[str] = mapped_column(Text)
+    assertion: Mapped[str] = mapped_column(Text)
+    head_sha: Mapped[str] = mapped_column(Text)
+    # GitHub's created time of the newest wrapper run whose failure this item
+    # holds a receipt for, and that failure's child head SHA: together the
+    # freshness evidence (a green run must be newer and at a head ahead of
+    # it). ``head_sha`` keeps the first failure, where the repair starts.
+    failed_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    failed_head_sha: Mapped[str] = mapped_column(Text)
+    # When the freshness check found the target green. The WorkItem is
+    # cancelled in the same transaction; the issue is closed after it and
+    # only then is ``terminal_reason`` ``already_fixed`` recorded.
+    fixed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), default=None)
+    issue_post_started_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), default=None
+    )
+    issue_post_ambiguous_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), default=None
+    )
+    issue_number: Mapped[int | None] = mapped_column(BigInteger, default=None)
+    work_item_id: Mapped[uuid.UUID | None] = mapped_column(
+        ForeignKey(f"{SCHEMA}.work_items.id", ondelete="SET NULL"), default=None
+    )
+    # The learned rule pin the WorkItem recorded at admission (#5798).
+    memory_rules_state: Mapped[str | None] = mapped_column(Text, default=None)
+    memory_rules_sha256: Mapped[str | None] = mapped_column(String(64), default=None)
+    terminal_reason: Mapped[str | None] = mapped_column(Text, default=None)
+    terminal_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), default=None)
+    settled_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), default=None)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now()
+    )
+
+
+class FactoryScheduledSignal(Base):
+    """One receipt: a scheduled wrapper run that reported its item's failure (#6065).
+
+    Keyed by (item, wrapper run), so a repeated poll or a restart adds nothing.
+    """
+
+    __tablename__ = "factory_scheduled_signals"
+
+    item_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey(f"{SCHEMA}.factory_scheduled_items.id", ondelete="CASCADE"),
+        primary_key=True,
+    )
+    wrapper_run_id: Mapped[int] = mapped_column(BigInteger, primary_key=True)
+    wrapper_workflow_id: Mapped[int] = mapped_column(BigInteger)
+    wrapper_attempt: Mapped[int] = mapped_column(Integer)
+    cron: Mapped[str] = mapped_column(Text)
+    child_workflow_id: Mapped[int] = mapped_column(BigInteger)
+    child_run_id: Mapped[int] = mapped_column(BigInteger)
+    child_attempt: Mapped[int] = mapped_column(Integer)
+    job: Mapped[str] = mapped_column(Text)
+    assertion: Mapped[str] = mapped_column(Text)
+    head_sha: Mapped[str] = mapped_column(Text)
+    observed_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now()
+    )
 
 
 class FactoryStatusComment(Base):
@@ -2144,6 +2534,7 @@ class FactoryStatusComment(Base):
     applied_label: Mapped[str | None] = mapped_column(Text, default=None)
     declaration: Mapped[dict[str, Any] | None] = mapped_column(JSONB, default=None)
     activity: Mapped[dict[str, Any] | None] = mapped_column(JSONB, default=None)
+    run_handoff: Mapped[dict[str, Any] | None] = mapped_column(JSONB, default=None)
     refused_at: Mapped[datetime | None] = mapped_column(
         DateTime(timezone=True), default=None
     )
@@ -2276,6 +2667,8 @@ class FactoryQuestionRound(Base):
     asking_request_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True))
     comment_id: Mapped[str | None] = mapped_column(Text, default=None)
     body_sha256: Mapped[str] = mapped_column(Text)
+    addressed_login: Mapped[str | None] = mapped_column(Text, default=None)
+    addressed_surface: Mapped[str | None] = mapped_column(Text, default=None)
     # Set when a round's comment is posted; #5786 reads it as the answer fence.
     answer_after: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), default=None)
     # The newest request an answer created (#5786); the question route never
@@ -2349,6 +2742,190 @@ class FactoryAnswerReceipt(Base):
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now()
     )
+
+
+FACTORY_DECISION_STATES = ("outstanding", "allowed_once", "always_allowed", "binding_removed")
+FACTORY_DECISION_CHOICES = ("once", "always")
+FACTORY_DECISION_SURFACES = ("github", "slack", "console")
+FACTORY_DECISION_GITHUB_STATES = ("pending", "posted")
+FACTORY_DECISION_RECEIPT_OUTCOMES = (
+    "allowed_once",
+    "always_allowed",
+    "superseded",
+    "stale",
+    "choice_not_offered",
+)
+
+
+class FactoryWorkItemDecision(Base):
+    """One decision a factory work item asks a person for (ADR 0299, migration 0206).
+
+    The policy stop writes it when a proposed repair scope is above the
+    workflow's effective autonomy level or unknown. It records what was
+    offered: the category and its evidence, the required level (null for
+    unknown), whether "always allow" was offered, the effective policy and the
+    policy version the offer showed, and the approved scope (the admitted base
+    commit, the sorted changed paths and the digest of the proposed patch;
+    ``paths_known`` is false and the paths empty when the patch could not be
+    parsed). ``question_version`` moves when the offer is refreshed. The
+    outcome columns are set together, once, by the one apply operation. The
+    evidence is never rendered on a public or restricted surface.
+    ``github_attempted_at`` is when its GitHub comment delivery last deferred.
+    """
+
+    __tablename__ = "factory_work_item_decisions"
+    __table_args__ = (
+        CheckConstraint(
+            f"state IN ({_sql_values(FACTORY_DECISION_STATES)})",
+            name="factory_work_item_decisions_state_ck",
+        ),
+        CheckConstraint(
+            "question_version >= 1", name="factory_work_item_decisions_question_version_ck"
+        ),
+        CheckConstraint(
+            "(required_level IS NULL OR required_level BETWEEN 0 AND 4) "
+            "AND effective_level BETWEEN 0 AND 4 "
+            "AND effective_source IN ('default', 'override') "
+            "AND offered_policy_version >= 0 "
+            "AND (NOT offered_always OR required_level IS NOT NULL)",
+            name="factory_work_item_decisions_offer_ck",
+        ),
+        CheckConstraint(
+            "length(btrim(category)) > 0 AND length(btrim(base_sha)) > 0 "
+            "AND length(btrim(repo_kind)) > 0 AND length(btrim(repo_host)) > 0 "
+            "AND length(btrim(repo_project_id)) > 0 AND workflow_id > 0 "
+            "AND jsonb_typeof(evidence) = 'array' "
+            "AND jsonb_typeof(approved_paths) = 'array' "
+            "AND (paths_known OR approved_paths = '[]'::jsonb) "
+            f"AND patch_sha256 ~ {_HEX64}",
+            name="factory_work_item_decisions_scope_ck",
+        ),
+        CheckConstraint(
+            "(state IN ('outstanding', 'binding_removed') AND choice IS NULL AND actor_id IS NULL "
+            "AND actor_login IS NULL AND surface IS NULL AND source_id IS NULL "
+            "AND policy_version IS NULL AND continuation_request_id IS NULL "
+            "AND (resolved_at IS NULL) = (state = 'outstanding')) "
+            "OR (state = 'allowed_once' AND choice = 'once' AND policy_version IS NULL "
+            "AND actor_id IS NOT NULL AND actor_login IS NOT NULL AND surface IS NOT NULL "
+            "AND source_id IS NOT NULL AND continuation_request_id IS NOT NULL "
+            "AND resolved_at IS NOT NULL) "
+            "OR (state = 'always_allowed' AND choice = 'always' AND offered_always "
+            "AND policy_version IS NOT NULL "
+            "AND actor_id IS NOT NULL AND actor_login IS NOT NULL AND surface IS NOT NULL "
+            "AND source_id IS NOT NULL AND continuation_request_id IS NOT NULL "
+            "AND resolved_at IS NOT NULL)",
+            name="factory_work_item_decisions_outcome_ck",
+        ),
+        CheckConstraint(
+            f"surface IS NULL OR surface IN ({_sql_values(FACTORY_DECISION_SURFACES)})",
+            name="factory_work_item_decisions_surface_ck",
+        ),
+        CheckConstraint(
+            f"github_comment_state IN ({_sql_values(FACTORY_DECISION_GITHUB_STATES)}) "
+            "AND (github_comment_state = 'posted') = (github_body_sha256 IS NOT NULL) "
+            "AND (github_comment_state = 'pending' OR github_comment_id IS NOT NULL) "
+            f"AND (github_body_sha256 IS NULL OR github_body_sha256 ~ {_HEX64})",
+            name="factory_work_item_decisions_github_ck",
+        ),
+        UniqueConstraint(
+            "work_item_id",
+            "asking_request_id",
+            name="factory_work_item_decisions_asking_request_key",
+        ),
+        Index(
+            "factory_work_item_decisions_one_outstanding",
+            "work_item_id",
+            unique=True,
+            postgresql_where=text("state = 'outstanding'"),
+        ),
+        Index(
+            "factory_work_item_decisions_repository_idx",
+            "repo_kind",
+            "repo_host",
+            "repo_project_id",
+            "created_at",
+        ),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True)
+    work_item_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey(f"{SCHEMA}.work_items.id", ondelete="CASCADE")
+    )
+    agent_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey(f"{SCHEMA}.agents.id", ondelete="CASCADE")
+    )
+    asking_request_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True))
+    repo_kind: Mapped[str] = mapped_column(Text)
+    repo_host: Mapped[str] = mapped_column(Text)
+    repo_project_id: Mapped[str] = mapped_column(Text)
+    repo_path: Mapped[str] = mapped_column(Text)
+    workflow_id: Mapped[int] = mapped_column(BigInteger)
+    base_sha: Mapped[str] = mapped_column(Text)
+    approved_paths: Mapped[list[str]] = mapped_column(JSONB)
+    paths_known: Mapped[bool] = mapped_column()
+    patch_sha256: Mapped[str] = mapped_column(Text)
+    category: Mapped[str] = mapped_column(Text)
+    evidence: Mapped[list[str]] = mapped_column(JSONB)
+    required_level: Mapped[int | None] = mapped_column(SmallInteger, default=None)
+    offered_always: Mapped[bool] = mapped_column()
+    effective_level: Mapped[int] = mapped_column(SmallInteger)
+    effective_source: Mapped[str] = mapped_column(Text)
+    offered_policy_version: Mapped[int] = mapped_column(Integer)
+    question_version: Mapped[int] = mapped_column(Integer, default=1)
+    state: Mapped[str] = mapped_column(Text, default="outstanding")
+    choice: Mapped[str | None] = mapped_column(Text, default=None)
+    actor_id: Mapped[str | None] = mapped_column(Text, default=None)
+    actor_login: Mapped[str | None] = mapped_column(Text, default=None)
+    surface: Mapped[str | None] = mapped_column(Text, default=None)
+    source_id: Mapped[str | None] = mapped_column(Text, default=None)
+    policy_version: Mapped[int | None] = mapped_column(Integer, default=None)
+    continuation_request_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), default=None
+    )
+    resolved_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), default=None)
+    github_comment_id: Mapped[str | None] = mapped_column(Text, default=None)
+    github_comment_state: Mapped[str] = mapped_column(Text, default="pending")
+    github_body_sha256: Mapped[str | None] = mapped_column(Text, default=None)
+    github_attempted_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), default=None
+    )
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+
+class FactoryWorkItemDecisionReceipt(Base):
+    """One receipt per (decision, surface, source) answer that reached a final result.
+
+    A redelivered reply returns the recorded result and writes nothing.
+    ``question_version`` and ``required_level`` are the decision's current
+    ones when the receipt was written, so a stale answer replays exactly.
+    """
+
+    __tablename__ = "factory_work_item_decision_receipts"
+    __table_args__ = (
+        CheckConstraint(
+            f"outcome IN ({_sql_values(FACTORY_DECISION_RECEIPT_OUTCOMES)})",
+            name="factory_work_item_decision_receipts_outcome_ck",
+        ),
+        CheckConstraint(
+            f"surface IN ({_sql_values(FACTORY_DECISION_SURFACES)}) "
+            "AND length(btrim(source_id)) > 0 AND question_version >= 1 "
+            "AND (required_level IS NULL OR required_level BETWEEN 0 AND 4)",
+            name="factory_work_item_decision_receipts_source_ck",
+        ),
+    )
+
+    decision_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey(f"{SCHEMA}.factory_work_item_decisions.id", ondelete="CASCADE"),
+        primary_key=True,
+    )
+    surface: Mapped[str] = mapped_column(Text, primary_key=True)
+    source_id: Mapped[str] = mapped_column(Text, primary_key=True)
+    outcome: Mapped[str] = mapped_column(Text)
+    question_version: Mapped[int] = mapped_column(Integer)
+    required_level: Mapped[int | None] = mapped_column(SmallInteger, default=None)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
 
 
 class ExecutionRequestPhaseReport(Base):
@@ -2457,7 +3034,14 @@ FACTORY_SLACK_POST_KINDS = (
     "terminal",
     "card",
     "needs_person",
+    "needs_answer",
     "ready",
+    "maintenance",
+    "steering_applied",
+    "steering_refused",
+    # A factory work-item decision offered and resolved (ADR 0299, migration 0206).
+    "decision",
+    "decision_resolved",
 )
 
 
@@ -2505,6 +3089,98 @@ class FactorySlackPost(Base):
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now()
     )
+
+
+class FactorySlackPublicThread(Base):
+    """The bound public destination and its card lease."""
+
+    __tablename__ = "factory_slack_public_threads"
+    __table_args__ = (
+        UniqueConstraint(
+            "channel_identity", "channel", "root_ts", name="factory_slack_public_threads_root_key"
+        ),
+        CheckConstraint(
+            f"origin IN ({', '.join(repr(origin) for origin in FACTORY_SLACK_THREAD_ORIGINS)})",
+            name="factory_slack_public_threads_origin_ck",
+        ),
+    )
+
+    work_item_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey(f"{SCHEMA}.work_items.id", ondelete="CASCADE"),
+        primary_key=True,
+    )
+    agent_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True))
+    channel_identity: Mapped[str] = mapped_column(Text)
+    channel: Mapped[str] = mapped_column(Text)
+    root_ts: Mapped[str | None] = mapped_column(Text, default=None)
+    first_sequence: Mapped[int] = mapped_column()
+    origin: Mapped[str] = mapped_column(Text, default="configured", server_default="configured")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    card_upgrade_cutoff: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=text("'now'::timestamptz")
+    )
+    # The progress card (#5715). A kickoff stores the dispatcher's placeholder
+    # ts as ``card_ts`` at admission; any other thread stores its card post's.
+    card_ts: Mapped[str | None] = mapped_column(Text, default=None)
+    # The digest of the last render Slack acknowledged, and when it was sent.
+    card_digest: Mapped[str | None] = mapped_column(Text, default=None)
+    card_edited_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), default=None)
+    # One worker edits a card at a time: replace edits land last write wins.
+    card_lease_owner: Mapped[str | None] = mapped_column(Text, default=None)
+    card_lease_expires_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), default=None
+    )
+    # The Slack user id that sent a kickoff mention; the notify replies mention it.
+    requester_slack_user: Mapped[str | None] = mapped_column(Text, default=None)
+
+
+FACTORY_SLACK_PUBLIC_POST_KINDS = (*FACTORY_SLACK_POST_KINDS, "steering_queued")
+
+
+class FactorySlackPublicPost(Base):
+    """One message owed to a factory Slack root, delivered at least once (#5414)."""
+
+    __tablename__ = "factory_slack_public_posts"
+    __table_args__ = (
+        CheckConstraint(
+            f"kind IN ({', '.join(repr(kind) for kind in FACTORY_SLACK_PUBLIC_POST_KINDS)})",
+            name="factory_slack_public_posts_kind_ck",
+        ),
+        CheckConstraint("payload = '{}'::jsonb", name="factory_slack_public_posts_payload_ck"),
+        UniqueConstraint(
+            "work_item_id", "post_key", name="factory_slack_public_posts_post_key_key"
+        ),
+        Index(
+            "ix_factory_slack_public_posts_owed",
+            "work_item_id",
+            "sequence",
+            "rank",
+            "ordinal",
+            postgresql_where=text("posted_at IS NULL AND failed_at IS NULL"),
+        ),
+    )
+
+    id: Mapped[int] = mapped_column(BigInteger, Identity(), primary_key=True)
+    work_item_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey(f"{SCHEMA}.factory_slack_public_threads.work_item_id", ondelete="CASCADE"),
+    )
+    post_key: Mapped[str] = mapped_column(Text)
+    kind: Mapped[str] = mapped_column(Text)
+    sequence: Mapped[int] = mapped_column()
+    rank: Mapped[int] = mapped_column()
+    ordinal: Mapped[int] = mapped_column(BigInteger)
+    payload: Mapped[dict[str, Any]] = mapped_column(JSONB)
+    attempts: Mapped[int] = mapped_column(default=0, server_default="0")
+    not_before: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), default=None)
+    lease_owner: Mapped[str | None] = mapped_column(Text, default=None)
+    lease_expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), default=None)
+    posted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), default=None)
+    posted_ref: Mapped[str | None] = mapped_column(Text, default=None)
+    failed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), default=None)
+    last_error: Mapped[str | None] = mapped_column(Text, default=None)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
 
 
 FACTORY_INTAKE_NOTICE_REASONS = (
@@ -2585,6 +3261,40 @@ class FactorySlackRefusalPost(Base):
         UniqueConstraint("notice_id", name="factory_slack_refusal_posts_notice_key"),
         Index(
             "ix_factory_slack_refusal_posts_owed",
+            "created_at",
+            "id",
+            postgresql_where=text("posted_at IS NULL AND failed_at IS NULL"),
+        ),
+    )
+
+    id: Mapped[int] = mapped_column(BigInteger, Identity(), primary_key=True)
+    notice_id: Mapped[int] = mapped_column(
+        BigInteger,
+        ForeignKey(f"{SCHEMA}.factory_intake_notices.id", ondelete="CASCADE"),
+    )
+    channel_identity: Mapped[str] = mapped_column(Text)
+    channel: Mapped[str] = mapped_column(Text)
+    payload: Mapped[dict[str, Any]] = mapped_column(JSONB)
+    attempts: Mapped[int] = mapped_column(default=0, server_default="0")
+    not_before: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), default=None)
+    lease_owner: Mapped[str | None] = mapped_column(Text, default=None)
+    lease_expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), default=None)
+    posted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), default=None)
+    posted_ref: Mapped[str | None] = mapped_column(Text, default=None)
+    failed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), default=None)
+    last_error: Mapped[str | None] = mapped_column(Text, default=None)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+
+class FactorySlackPublicRefusalPost(Base):
+    """A public refusal carries no issue identity or intake text."""
+
+    __tablename__ = "factory_slack_public_refusal_posts"
+    __table_args__ = (
+        CheckConstraint("payload = '{}'::jsonb", name="factory_slack_public_refusals_payload_ck"),
+        UniqueConstraint("notice_id", name="factory_slack_public_refusal_posts_notice_key"),
+        Index(
+            "ix_factory_slack_public_refusal_posts_owed",
             "created_at",
             "id",
             postgresql_where=text("posted_at IS NULL AND failed_at IS NULL"),
@@ -2918,6 +3628,20 @@ class Publication(Base):
             "AND NOT (id = ANY(adoptable_revision_ids))",
             name="publications_adoptable_revision_ids_ck",
         ),
+        CheckConstraint(
+            "publication_mode IS NULL OR (publication_mode = 'base_conflict_merge' "
+            "AND expected_prior_head IS NOT NULL AND base_sha <> expected_prior_head "
+            "AND revision_number IS NOT NULL AND revision_number > 1 "
+            "AND CASE WHEN patch_bytes IS NULL THEN status IN "
+            "('succeeded', 'failed', 'denied', 'expired') ELSE octet_length(patch_bytes) > 0 END)",
+            name="publications_conflict_mode_ck",
+        ),
+        CheckConstraint(
+            "expected_merge_sha IS NULL OR (publication_mode IS NOT DISTINCT FROM "
+            "'base_conflict_merge' AND expected_merge_sha ~ '^[0-9a-f]{40,64}$' "
+            "AND expected_merge_sha <> expected_prior_head AND expected_merge_sha <> base_sha)",
+            name="publications_expected_merge_sha_ck",
+        ),
     )
 
     id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
@@ -2942,6 +3666,8 @@ class Publication(Base):
     )
     revision_number: Mapped[int | None] = mapped_column(default=None)
     expected_prior_head: Mapped[str | None] = mapped_column(default=None)
+    publication_mode: Mapped[str | None] = mapped_column(Text, default=None)
+    expected_merge_sha: Mapped[str | None] = mapped_column(Text, default=None)
     # The earlier failed revisions of this lineage whose pushed commit this
     # publication may adopt instead of pushing its own (migration 0175, #5429).
     # Computed once at creation; non-empty only for a publication recovery
@@ -6088,6 +6814,55 @@ class FactoryFactsRequest(Base):
     answered_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), default=None)
 
 
+class FactoryVoiceDraft(Base):
+    """One recognition and confirmation receipt per original provider message."""
+
+    __tablename__ = "factory_voice_drafts"
+    __table_args__ = (
+        CheckConstraint(
+            "(admission_id IS NOT NULL) = (status = 'confirmed') "
+            "AND (disposition IS NOT NULL) = (admission_id IS NOT NULL) "
+            "AND disposition IN ('queued', 'applied')",
+            name="factory_voice_receipt_ck",
+        ),
+        CheckConstraint(
+            "status IN ('recognizing', 'delivering', 'ready') "
+            "OR (source IS NULL AND transcript IS NULL AND media_sha256 IS NULL)",
+            name="factory_voice_terminal_ck",
+        ),
+        Index("ix_factory_voice_expiry", "expires_at", postgresql_where=text("source IS NOT NULL")),
+        Index(
+            "ix_factory_voice_claim",
+            "surface",
+            "retry_at",
+            "created_at",
+            postgresql_where=text("status IN ('recognizing', 'delivering')"),
+        ),
+        {"schema": SCHEMA},
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True)
+    source_key: Mapped[str] = mapped_column(String(64), unique=True)
+    code_prefix: Mapped[str] = mapped_column(String(12), unique=True)
+    tenant_hash: Mapped[str] = mapped_column(String(64))
+    actor_hash: Mapped[str] = mapped_column(String(64))
+    audience_hash: Mapped[str] = mapped_column(String(64))
+    surface: Mapped[str] = mapped_column(Text)
+    source: Mapped[dict[str, Any] | None] = mapped_column(JSONB(none_as_null=True))
+    media_sha256: Mapped[str | None] = mapped_column(String(64))
+    transcript: Mapped[str | None] = mapped_column(Text)
+    version: Mapped[int] = mapped_column(Integer)
+    status: Mapped[str] = mapped_column(Text)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    lease_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True))
+    lease_until: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    retry_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    admission_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True))
+    disposition: Mapped[str | None] = mapped_column(Text)
+    refusal: Mapped[str | None] = mapped_column(Text)
+
+
 class HostedConnectorRegistration(Base):
     """Immutable UUID identity and operator proof configuration for one hosted connector.
 
@@ -6207,3 +6982,90 @@ class ConnectorApprovalRedemption(Base):
     assertion: Mapped[str | None] = mapped_column(Text, default=None)
     nonce: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), default=None)
     expires_at: Mapped[int | None] = mapped_column(BigInteger, default=None)
+
+
+class FactoryAutonomyPolicy(Base):
+    """One factory's autonomy default and its policy version (ADR 0299).
+
+    ``version`` counts every change to the default, to any workflow override
+    and every enrollment. The who and when describe the default's last change
+    and stay null until a person sets the default itself.
+    """
+
+    __tablename__ = "factory_autonomy_policies"
+    __table_args__ = (
+        CheckConstraint(
+            "default_level BETWEEN 0 AND 4", name="factory_autonomy_policies_default_level_ck"
+        ),
+        CheckConstraint("version >= 1", name="factory_autonomy_policies_version_ck"),
+        CheckConstraint(
+            "(updated_by_id IS NULL) = (updated_by_login IS NULL) "
+            "AND (updated_by_id IS NULL) = (updated_at IS NULL) "
+            "AND (updated_by_id IS NULL OR length(btrim(updated_by_id)) > 0) "
+            "AND (updated_by_login IS NULL OR length(btrim(updated_by_login)) > 0)",
+            name="factory_autonomy_policies_updated_ck",
+        ),
+        {"schema": SCHEMA},
+    )
+
+    agent_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey(
+            f"{SCHEMA}.agents.id",
+            ondelete="CASCADE",
+            name="factory_autonomy_policies_agent_id_fkey",
+        ),
+        primary_key=True,
+    )
+    default_level: Mapped[int] = mapped_column(SmallInteger)
+    version: Mapped[int] = mapped_column(Integer)
+    updated_by_id: Mapped[str | None] = mapped_column(Text, default=None)
+    updated_by_login: Mapped[str | None] = mapped_column(Text, default=None)
+    updated_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), default=None)
+
+
+class FactoryAutonomyWorkflow(Base):
+    """One CI workflow enrolled in a factory's autonomy policy (ADR 0299).
+
+    Identity is the repository's (kind, host, project id) and the workflow id;
+    ``repo_path`` is display only. A null ``override_level`` inherits the
+    factory default.
+    """
+
+    __tablename__ = "factory_autonomy_workflows"
+    __table_args__ = (
+        CheckConstraint("workflow_id > 0", name="factory_autonomy_workflows_workflow_id_ck"),
+        CheckConstraint(
+            "override_level IS NULL OR override_level BETWEEN 0 AND 4",
+            name="factory_autonomy_workflows_override_level_ck",
+        ),
+        CheckConstraint(
+            "length(btrim(repo_kind)) > 0 AND length(btrim(repo_host)) > 0 "
+            "AND length(btrim(repo_project_id)) > 0 AND length(btrim(repo_path)) > 0 "
+            "AND length(btrim(updated_by_id)) > 0 AND length(btrim(updated_by_login)) > 0",
+            name="factory_autonomy_workflows_identity_ck",
+        ),
+        {"schema": SCHEMA},
+    )
+
+    agent_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey(
+            f"{SCHEMA}.factory_autonomy_policies.agent_id",
+            ondelete="CASCADE",
+            name="factory_autonomy_workflows_agent_id_fkey",
+        ),
+        primary_key=True,
+    )
+    repo_kind: Mapped[str] = mapped_column(Text, primary_key=True)
+    repo_host: Mapped[str] = mapped_column(Text, primary_key=True)
+    repo_project_id: Mapped[str] = mapped_column(Text, primary_key=True)
+    workflow_id: Mapped[int] = mapped_column(BigInteger, primary_key=True)
+    repo_path: Mapped[str] = mapped_column(Text)
+    override_level: Mapped[int | None] = mapped_column(SmallInteger, default=None)
+    enrolled_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now()
+    )
+    updated_by_id: Mapped[str] = mapped_column(Text)
+    updated_by_login: Mapped[str] = mapped_column(Text)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())

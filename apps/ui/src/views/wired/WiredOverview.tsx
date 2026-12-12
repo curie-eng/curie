@@ -49,7 +49,7 @@ function DeployedPanel({ name, channel }: { name: string; channel: string }) {
         </div>
         <div style={{ fontSize: 13.5, color: C.text2, lineHeight: 1.5 }}>
           Next: invite your Slack bot to <span style={{ fontFamily: C.mono, color: C.text }}>{channel}</span> and mention
-          it there. Its runs, traces, and cost light up in Observability as soon as it handles a message.
+          it there. Its runs show up under Recent activity as soon as it handles a message.
         </div>
       </div>
     </div>
@@ -140,16 +140,6 @@ function LiveOverview({
         <Card>
           <div style={{ display: "flex", alignItems: "center", marginBottom: 8 }}>
             <div style={{ fontSize: 14, fontWeight: 500 }}>Recent activity</div>
-            <button
-              type="button"
-              onClick={() => {
-                dispatch({ type: "go", nav: "observability" });
-                dispatch({ type: "setObsTab", tab: "traces" });
-              }}
-              style={{ marginLeft: "auto", background: "none", border: "none", color: C.link, fontSize: 12.5, cursor: "pointer" }}
-            >
-              All traces →
-            </button>
           </div>
           {traces.loading ? (
             <Notice>Loading…</Notice>

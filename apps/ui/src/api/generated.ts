@@ -672,6 +672,91 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/agents/{agent_id}/factory-autonomy": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Read Factory Autonomy
+         * @description The factory default, every enrolled workflow, and what each level means.
+         */
+        get: operations["read_factory_autonomy_agents__agent_id__factory_autonomy_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/agents/{agent_id}/factory-autonomy/default": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        /**
+         * Set Factory Autonomy Default
+         * @description Set the factory default level, if the policy is still at ``expected_version``.
+         */
+        put: operations["set_factory_autonomy_default_agents__agent_id__factory_autonomy_default_put"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/agents/{agent_id}/factory-autonomy/workflow": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        /**
+         * Set Factory Autonomy Workflow
+         * @description Set an enrolled workflow's override, or ``inherit`` to follow the default.
+         */
+        put: operations["set_factory_autonomy_workflow_agents__agent_id__factory_autonomy_workflow_put"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/agents/{agent_id}/factory-autonomy/workflows": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Enroll Factory Autonomy Workflow
+         * @description Enroll the factory's one pilot CI workflow at the pilot override (201).
+         *
+         *     Enrolling the workflow already enrolled changes nothing (200). A
+         *     repository no binding of this deployment's forges config lists is 422
+         *     ``repository_not_bound``; a different workflow while one is enrolled is
+         *     409 ``pilot_workflow_already_enrolled``. Neither refusal writes anything.
+         */
+        post: operations["enroll_factory_autonomy_workflow_agents__agent_id__factory_autonomy_workflows_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/agents/{agent_id}/hook-secret": {
         parameters: {
             query?: never;
@@ -1629,6 +1714,30 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/agents/{agent_id}/work-items/{work_item_id}/decision": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Decide Work Item
+         * @description Allow the decision's repair once, or always allow its level on the workflow.
+         *
+         *     "once" covers this work item's proposed repair only. "always" sets the
+         *     workflow's own level to the level the repair needs (offered only when that
+         *     level is known); the factory default and other workflows are untouched.
+         */
+        post: operations["decide_work_item_agents__agent_id__work_items__work_item_id__decision_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/approvals": {
         parameters: {
             query?: never;
@@ -2052,6 +2161,26 @@ export interface paths {
          *     call, unchanged by this ADR.
          */
         post: operations["check_admission_channels_admission_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/channels/factory-slack/mapped-root": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Is Factory Slack Root
+         * @description Check whether a Socket Mode receiver's thread belongs to a factory run.
+         */
+        post: operations["is_factory_slack_root_channels_factory_slack_mapped_root_post"];
         delete?: never;
         options?: never;
         head?: never;
@@ -3927,6 +4056,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/internal/factory-slack/publication/{work_item_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Get Public Publication */
+        get: operations["get_public_publication_v1_internal_factory_slack_publication__work_item_id__get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/internal/factory-slack/steer": {
         parameters: {
             query?: never;
@@ -3938,7 +4084,7 @@ export interface paths {
         put?: never;
         /**
          * Steer Factory Run
-         * @description Admit a revision of the run's pull request, or name why not.
+         * @description Queue authorized guidance for an implementation or its published pull request.
          *
          *     Every refusal is final for the delivery and answers 200. A code host that
          *     cannot answer now is 503, so the worker keeps the delivery pending. A
@@ -3946,6 +4092,23 @@ export interface paths {
          *     driver's error carries the bound objective, which holds the Slack body.
          */
         post: operations["steer_factory_run_v1_internal_factory_slack_steer_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/internal/factory-slack/voice": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Voice Factory Run */
+        post: operations["voice_factory_run_v1_internal_factory_slack_voice_post"];
         delete?: never;
         options?: never;
         head?: never;
@@ -5248,6 +5411,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/work-item-progress/{request_id}/handoff": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Report Work Item Handoff */
+        post: operations["report_work_item_handoff_v1_work_item_progress__request_id__handoff_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/work-item-progress/{request_id}/usage": {
         parameters: {
             query?: never;
@@ -5323,7 +5503,9 @@ export interface paths {
          *     is answered ``publication_recovery`` with no execution binding, so its
          *     runner constructs no model session. A capability that does not name its
          *     WorkItem's issue, a cancelled WorkItem, and a request that can no longer
-         *     run are 409 ``invalid_context``.
+         *     run are 409 ``invalid_context``. An implementation request whose work
+         *     item an autonomy policy governs also answers ``scope_check`` true (ADR
+         *     0299): the runner then mounts ``propose_repair_scope``.
          */
         post: operations["read_completion_contract_work_items_completion_contract_post"];
         delete?: never;
@@ -5406,6 +5588,39 @@ export interface paths {
          *     submitted text.
          */
         post: operations["post_rule_proposal_work_items_rule_proposal_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/work-items/scope": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Post Scope
+         * @description The policy stop for this execution's proposed repair scope (ADR 0299).
+         *
+         *     The body is read only after the capability is verified; any body outside
+         *     the bounds is 409 ``invalid_scope`` echoing nothing. The capability must
+         *     name its WorkItem's issue, the request must be running and its WorkItem
+         *     not cancelled, checked before and after the provider read. A work item no
+         *     autonomy policy governs is 409 ``not_governed`` and nothing else is read.
+         *     Otherwise the patch is classified at the admitted base commit (the
+         *     model's classification can only raise it), the workflow's effective
+         *     policy is resolved, and `factory_decisions.propose_scope` answers
+         *     ``proceed`` (``policy`` or ``allowed_once``) or ``decision_pending`` with
+         *     the one outstanding decision, which a repeat call returns again. A
+         *     classifier failure is 503 ``scope_unavailable`` and a policy store
+         *     failure 503 ``policy_unavailable``; neither writes anything.
+         */
+        post: operations["post_scope_work_items_scope_post"];
         delete?: never;
         options?: never;
         head?: never;
@@ -5566,6 +5781,8 @@ export interface components {
             context: components["schemas"]["FactoryContext"] | null;
             /** Generation */
             generation: number;
+            /** Input Sha256 */
+            input_sha256?: string | null;
             /** Owner */
             owner: string;
             wake: components["schemas"]["FactoryWake"];
@@ -6059,6 +6276,8 @@ export interface components {
             deploy_notifications: boolean;
             /** Execution Deadline Seconds */
             execution_deadline_seconds?: number | null;
+            /** Factory Public Slack Channel */
+            factory_public_slack_channel?: string | null;
             /** Factory Slack Channel */
             factory_slack_channel?: string | null;
             /** Hook Partitions */
@@ -6169,6 +6388,8 @@ export interface components {
             deploy_notifications?: boolean | null;
             /** Execution Deadline Seconds */
             execution_deadline_seconds?: number | null;
+            /** Factory Public Slack Channel */
+            factory_public_slack_channel?: string | null;
             /** Factory Slack Channel */
             factory_slack_channel?: string | null;
             /** Hook Partitions */
@@ -7937,6 +8158,8 @@ export interface components {
             /** Token */
             token: string;
         };
+        /** @enum {string} */
+        ChangeStatus: "added" | "modified" | "deleted" | "renamed_from" | "renamed_to" | "copied_from" | "copied_to" | "mode_changed";
         /** ChannelAddress */
         ChannelAddress: {
             /** Address */
@@ -8548,26 +8771,6 @@ export interface components {
              * @constant
              */
             status?: "complete";
-        };
-        /**
-         * CompletionContractOut
-         * @description How the execution completes: by a pull request (``implementation``), or
-         *     by publishing a retained publication candidate with no model run
-         *     (``publication_recovery``, #5429).
-         *
-         *     ``execution`` is the ADR 0278 binding of an ``implementation`` execution.
-         *     A ``publication_recovery`` answer carries none: that process runs no
-         *     model, so it waits for no requester context.
-         */
-        CompletionContractOut: {
-            /**
-             * Completion Contract
-             * @enum {string}
-             */
-            completion_contract: "implementation" | "publication_recovery";
-            execution: components["schemas"]["ExecutionBindingOut"] | null;
-            /** Rule Proposal */
-            rule_proposal: boolean;
         };
         /**
          * ConnectorManifests
@@ -9715,6 +9918,170 @@ export interface components {
             /** Value */
             value: unknown;
         };
+        /** FactoryAutonomyActorOut */
+        FactoryAutonomyActorOut: {
+            /** Id */
+            id: string;
+            /** Login */
+            login: string;
+        };
+        /** FactoryAutonomyConflict */
+        FactoryAutonomyConflict: {
+            detail: components["schemas"]["FactoryAutonomyConflictDetail"];
+        };
+        /** FactoryAutonomyConflictDetail */
+        FactoryAutonomyConflictDetail: {
+            /**
+             * Code
+             * @constant
+             */
+            code: "policy_version_conflict";
+            current: components["schemas"]["FactoryAutonomyOut"];
+            /** Current Version */
+            current_version: number;
+        };
+        /**
+         * FactoryAutonomyDefaultIn
+         * @description Set the factory default; ``expected_version`` is the version last read.
+         */
+        FactoryAutonomyDefaultIn: {
+            /** Expected Version */
+            expected_version: number;
+            /** Level */
+            level: number;
+        };
+        /** FactoryAutonomyDefaultOut */
+        FactoryAutonomyDefaultOut: {
+            /** Level */
+            level: number;
+            /** Updated At */
+            updated_at: string | null;
+            updated_by: components["schemas"]["FactoryAutonomyActorOut"] | null;
+        };
+        /** FactoryAutonomyEffectiveOut */
+        FactoryAutonomyEffectiveOut: {
+            /** Level */
+            level: number;
+            /**
+             * Source
+             * @enum {string}
+             */
+            source: "default" | "override";
+        };
+        /**
+         * FactoryAutonomyEnrollIn
+         * @description Enroll one CI workflow; it starts at the pilot override.
+         */
+        FactoryAutonomyEnrollIn: {
+            repository: components["schemas"]["FactoryAutonomyRepositoryIn"];
+            /** Workflow Id */
+            workflow_id: number;
+        };
+        /** FactoryAutonomyLevelOut */
+        FactoryAutonomyLevelOut: {
+            /** Description */
+            description: string;
+            /** Level */
+            level: number;
+            /** Name */
+            name: string;
+        };
+        /**
+         * FactoryAutonomyOut
+         * @description The factory's whole policy: send ``version`` back as ``expected_version``.
+         */
+        FactoryAutonomyOut: {
+            /** Always Ask */
+            always_ask: string;
+            default: components["schemas"]["FactoryAutonomyDefaultOut"];
+            /** Levels */
+            levels: components["schemas"]["FactoryAutonomyLevelOut"][];
+            /** Version */
+            version: number;
+            /** Workflows */
+            workflows: components["schemas"]["FactoryAutonomyWorkflowOut"][];
+        };
+        /** FactoryAutonomyRefusal */
+        FactoryAutonomyRefusal: {
+            detail: components["schemas"]["FactoryAutonomyRefusalDetail"];
+        };
+        /** FactoryAutonomyRefusalDetail */
+        FactoryAutonomyRefusalDetail: {
+            /**
+             * Code
+             * @enum {string}
+             */
+            code: "factory_not_found" | "workflow_not_enrolled" | "repository_not_bound" | "pilot_workflow_already_enrolled";
+            /** Message */
+            message: string;
+        };
+        /**
+         * FactoryAutonomyRepositoryIdentity
+         * @description A repository by its immutable identity; the path never decides identity.
+         */
+        FactoryAutonomyRepositoryIdentity: {
+            /** Host */
+            host: string;
+            /** Kind */
+            kind: string;
+            /** Project Id */
+            project_id: string;
+        };
+        /** FactoryAutonomyRepositoryIn */
+        FactoryAutonomyRepositoryIn: {
+            /** Host */
+            host: string;
+            /** Kind */
+            kind: string;
+            /** Path */
+            path: string;
+            /** Project Id */
+            project_id: string;
+        };
+        /** FactoryAutonomyRepositoryOut */
+        FactoryAutonomyRepositoryOut: {
+            /** Host */
+            host: string;
+            /** Kind */
+            kind: string;
+            /** Path */
+            path: string;
+            /** Project Id */
+            project_id: string;
+        };
+        /**
+         * FactoryAutonomyWorkflowIn
+         * @description Set one enrolled workflow's override, or ``inherit`` to follow the default.
+         */
+        FactoryAutonomyWorkflowIn: {
+            /** Expected Version */
+            expected_version: number;
+            /** Override */
+            override: "inherit" | number;
+            repository: components["schemas"]["FactoryAutonomyRepositoryIdentity"];
+            /** Workflow Id */
+            workflow_id: number;
+        };
+        /** FactoryAutonomyWorkflowOut */
+        FactoryAutonomyWorkflowOut: {
+            effective: components["schemas"]["FactoryAutonomyEffectiveOut"];
+            /**
+             * Enrolled At
+             * Format: date-time
+             */
+            enrolled_at: string;
+            /** Override */
+            override: "inherit" | number;
+            repository: components["schemas"]["FactoryAutonomyRepositoryOut"];
+            /**
+             * Updated At
+             * Format: date-time
+             */
+            updated_at: string;
+            updated_by: components["schemas"]["FactoryAutonomyActorOut"];
+            /** Workflow Id */
+            workflow_id: number;
+        };
         /** FactoryContext */
         FactoryContext: {
             /** Adapter */
@@ -9738,6 +10105,147 @@ export interface components {
              * Format: uuid
              */
             tenant_id: string;
+        };
+        /**
+         * FactoryDecisionActorOut
+         * @description The code host account that decided: immutable id and the login it had.
+         */
+        FactoryDecisionActorOut: {
+            /** Id */
+            id: string;
+            /** Login */
+            login: string;
+        };
+        /** FactoryDecisionAuthRefusal */
+        FactoryDecisionAuthRefusal: {
+            /** Detail */
+            detail: string;
+        };
+        /**
+         * FactoryDecisionEffectiveOut
+         * @description The workflow's effective level when the offer was made, and where it came from.
+         */
+        FactoryDecisionEffectiveOut: {
+            /** Level */
+            level: number;
+            /** Name */
+            name: string;
+            /** Policy Version */
+            policy_version: number;
+            /**
+             * Source
+             * @enum {string}
+             */
+            source: "default" | "override";
+        };
+        /**
+         * FactoryDecisionIn
+         * @description One answer to the decision the console showed.
+         *
+         *     ``question_version`` and ``displayed_level`` are what the person saw; a
+         *     refreshed offer answers ``stale``. ``request_key`` names this submission:
+         *     sending it again returns the recorded result.
+         */
+        FactoryDecisionIn: {
+            /**
+             * Choice
+             * @enum {string}
+             */
+            choice: "once" | "always";
+            /**
+             * Decision Id
+             * Format: uuid
+             */
+            decision_id: string;
+            /** Displayed Level */
+            displayed_level: number | "unknown";
+            /** Question Version */
+            question_version: number;
+            /**
+             * Request Key
+             * Format: uuid
+             */
+            request_key: string;
+        };
+        /**
+         * FactoryDecisionLevelOut
+         * @description One autonomy level by name, and the decisions it permits.
+         */
+        FactoryDecisionLevelOut: {
+            /** Level */
+            level: number;
+            /** Name */
+            name: string;
+            /** Permits */
+            permits: string;
+        };
+        /**
+         * FactoryDecisionOut
+         * @description An applied answer and the decision as it now stands.
+         */
+        FactoryDecisionOut: {
+            decision: components["schemas"]["WorkItemDecisionOut"];
+            /**
+             * Result
+             * @enum {string}
+             */
+            result: "allowed_once" | "always_allowed";
+        };
+        /** FactoryDecisionOutcomeOut */
+        FactoryDecisionOutcomeOut: {
+            actor: components["schemas"]["FactoryDecisionActorOut"];
+            /**
+             * Choice
+             * @enum {string}
+             */
+            choice: "once" | "always";
+            /** Policy Version */
+            policy_version: number | null;
+            /**
+             * Resolved At
+             * Format: date-time
+             */
+            resolved_at: string;
+            /**
+             * Surface
+             * @enum {string}
+             */
+            surface: "github" | "slack" | "console";
+        };
+        /** FactoryDecisionRefusal */
+        FactoryDecisionRefusal: {
+            detail: components["schemas"]["FactoryDecisionRefusalDetail"];
+        };
+        /** FactoryDecisionRefusalDetail */
+        FactoryDecisionRefusalDetail: {
+            /**
+             * Code
+             * @enum {string}
+             */
+            code: "invalid_request" | "not_found" | "link_required" | "link_ambiguous" | "not_eligible" | "authority_unavailable" | "already_decided" | "stale" | "closed" | "choice_not_offered" | "unavailable";
+            decision?: components["schemas"]["WorkItemDecisionOut"] | null;
+            /** Message */
+            message: string;
+        };
+        /** FactoryDecisionRepositoryOut */
+        FactoryDecisionRepositoryOut: {
+            /** Host */
+            host: string;
+            /** Kind */
+            kind: string;
+            /** Path */
+            path: string;
+            /** Project Id */
+            project_id: string;
+        };
+        /**
+         * FactoryDecisionWorkflowOut
+         * @description The CI workflow whose level "always allow" sets.
+         */
+        FactoryDecisionWorkflowOut: {
+            repository: components["schemas"]["FactoryDecisionRepositoryOut"];
+            /** Workflow Id */
+            workflow_id: number;
         };
         /** FactoryFact */
         FactoryFact: {
@@ -9893,11 +10401,15 @@ export interface components {
         };
         /** FactorySlackSteerOut */
         FactorySlackSteerOut: {
+            /** Current Decision Reference */
+            current_decision_reference?: string | null;
+            /** Decision Reference */
+            decision_reference?: string | null;
             /**
              * Outcome
              * @enum {string}
              */
-            outcome: "admitted" | "not_mapped" | "receipt_mismatch" | "sender_unverified" | "code_host_identity_missing" | "code_host_identity_ambiguous" | "code_host_identity_unsupported" | "code_host_mismatch" | "repository_mismatch" | "not_authorized" | "work_item_cancelled" | "lineage_closed" | "no_pull_request" | "pull_request_not_open" | "pull_request_branch_mismatch" | "authority_changed" | "objective_too_large" | "admission_refused";
+            outcome: "admitted" | "queued" | "applied" | "source_changed" | "target_mismatch" | "guidance_queue_full" | "guidance_expired" | "invalid_text" | "not_mapped" | "receipt_mismatch" | "sender_unverified" | "code_host_identity_missing" | "code_host_identity_ambiguous" | "code_host_identity_unsupported" | "code_host_mismatch" | "repository_mismatch" | "not_authorized" | "work_item_cancelled" | "lineage_closed" | "no_pull_request" | "pull_request_not_open" | "pull_request_branch_mismatch" | "authority_changed" | "objective_too_large" | "admission_refused" | "decision_applied" | "decision_already_decided" | "decision_stale" | "decision_not_eligible" | "decision_unavailable" | "decision_not_found";
             /** Pull Request Url */
             pull_request_url?: string | null;
             /** Reason */
@@ -9911,6 +10423,23 @@ export interface components {
             request_id?: string | null;
             /** Request Status */
             request_status?: string | null;
+        };
+        /** FactorySlackVoiceOut */
+        FactorySlackVoiceOut: {
+            /** Disposition */
+            disposition?: ("queued" | "applied") | null;
+            /**
+             * Outcome
+             * @enum {string}
+             */
+            outcome: "pending" | "draft" | "confirmed" | "rejected" | "refused";
+            /** Reason */
+            reason?: string | null;
+            /**
+             * Replayed
+             * @default false
+             */
+            replayed?: boolean;
         };
         /** FactoryWake */
         FactoryWake: {
@@ -9946,6 +10475,23 @@ export interface components {
             sha256: string | null;
             /** Size Bytes */
             size_bytes: number | null;
+        };
+        /** Finding */
+        Finding: {
+            /** Next Step */
+            next_step: string;
+            /**
+             * Owner
+             * @enum {string}
+             */
+            owner: "agent" | "human" | "platform" | "unknown";
+            /**
+             * Source
+             * @constant
+             */
+            source: "agent_reported";
+            /** Summary */
+            summary: string;
         };
         /** FinishBody */
         FinishBody: {
@@ -10885,6 +11431,11 @@ export interface components {
         };
         /** MemoryRuleScopeOut */
         MemoryRuleScopeOut: {
+            /**
+             * Can Decide
+             * @description Whether the requesting person could accept, dismiss or remove a rule of this scope right now, by the same check a decision makes. `false`: the check refused with `memory_rules.write_access_required`. `null`: not known (a request that is not a principal's console session, a code host that cannot be reached or verified). The decision routes still check at click time.
+             */
+            can_decide: boolean | null;
             /** In Force Count */
             in_force_count: number;
             /** Scope Key */
@@ -11694,6 +12245,8 @@ export interface components {
             summary: string;
             /** Title */
             title?: string | null;
+            /** Validated Changes */
+            validated_changes?: components["schemas"]["ValidatedPublicationChange"][] | null;
             /** Work Item Request Id */
             work_item_request_id?: string | null;
             /** Work Item Runtime Epoch */
@@ -11839,6 +12392,8 @@ export interface components {
             pr_number: number | null;
             /** Pr Url */
             pr_url: string | null;
+            /** Publication Mode */
+            publication_mode?: "base_conflict_merge" | null;
             /** Reply Adapter */
             reply_adapter: string | null;
             /** Reply Channel */
@@ -11939,6 +12494,8 @@ export interface components {
             commit_sha: string;
             /** Parent Sha */
             parent_sha: string;
+            /** Second Parent Sha */
+            second_parent_sha?: string | null;
         };
         /**
          * PublicationRevisionVerify
@@ -11952,6 +12509,8 @@ export interface components {
             commit_sha: string;
             /** Expected Parent */
             expected_parent: string;
+            /** Expected Second Parent */
+            expected_second_parent?: string | null;
             /**
              * Revision Id
              * Format: uuid
@@ -13377,6 +13936,24 @@ export interface components {
              */
             status: "candidate";
         };
+        /** RunHandoff */
+        RunHandoff: {
+            /** Findings */
+            findings?: components["schemas"]["Finding"][];
+            /** Human Decision */
+            human_decision?: string | null;
+            /** Later Gate */
+            later_gate?: string | null;
+            /** Next Action */
+            next_action: string;
+            /**
+             * Next Owner
+             * @enum {string}
+             */
+            next_owner: "agent" | "human" | "platform" | "unknown";
+            /** Verification */
+            verification?: components["schemas"]["Verification"][];
+        };
         /**
          * RunnerPods
          * @description The runner sandbox pods in a namespace (populates the Logs pod dropdown).
@@ -13394,6 +13971,12 @@ export interface components {
              * Format: uuid
              */
             agent_id: string;
+            /** Conflict Base Sha */
+            conflict_base_sha?: string | null;
+            /** Conflict Head Sha */
+            conflict_head_sha?: string | null;
+            /** Conflict Paths */
+            conflict_paths?: string[] | null;
             context: components["schemas"]["FactoryContext"] | null;
             /** Conversation Id */
             conversation_id: string;
@@ -13495,6 +14078,84 @@ export interface components {
         ScheduleListOut: {
             /** Schedules */
             schedules: components["schemas"]["AgentSchedulesOut"][];
+        };
+        /**
+         * ScopeDecisionOut
+         * @description The decision a person must answer before the work resumes.
+         *
+         *     ``reference`` is the displayed ``D-<8 hex>v<version>``; both reply forms
+         *     name it and ``required_level``. ``offered`` is ``once`` alone when the
+         *     required level is unknown or the scope is never admitted at any level.
+         */
+        ScopeDecisionOut: {
+            /** Effective Level */
+            effective_level: number;
+            /**
+             * Effective Source
+             * @enum {string}
+             */
+            effective_source: "default" | "override";
+            /** Offered */
+            offered: ("once" | "always")[];
+            /** Reference */
+            reference: string;
+            /** Required Level */
+            required_level: number | "unknown";
+        };
+        /**
+         * ScopeEffectiveOut
+         * @description The workflow's effective autonomy policy the stop read.
+         */
+        ScopeEffectiveOut: {
+            /** Level */
+            level: number;
+            /**
+             * Source
+             * @enum {string}
+             */
+            source: "default" | "override";
+            /** Version */
+            version: number;
+        };
+        /**
+         * ScopeOut
+         * @description ``proceed`` (with ``reason`` and ``effective``) or ``decision_pending``
+         *     (with ``decision``); the other fields are omitted.
+         */
+        ScopeOut: {
+            decision?: components["schemas"]["ScopeDecisionOut"] | null;
+            effective?: components["schemas"]["ScopeEffectiveOut"] | null;
+            /**
+             * Outcome
+             * @enum {string}
+             */
+            outcome: "proceed" | "decision_pending";
+            /** Reason */
+            reason?: ("policy" | "allowed_once") | null;
+        };
+        /**
+         * ScopedCompletionContractOut
+         * @description The completion contract answer with the policy stop flag (ADR 0299).
+         *
+         *     ``scope_check`` is true only for a request whose work item an autonomy
+         *     policy governs; the runner then mounts ``propose_repair_scope`` and must
+         *     call it with the full diff before any publication. Absent or false
+         *     otherwise, and an older runner ignores it.
+         */
+        ScopedCompletionContractOut: {
+            /**
+             * Completion Contract
+             * @enum {string}
+             */
+            completion_contract: "implementation" | "publication_recovery";
+            execution: components["schemas"]["ExecutionBindingOut"] | null;
+            /** Rule Proposal */
+            rule_proposal: boolean;
+            /**
+             * Scope Check
+             * @default false
+             */
+            scope_check?: boolean;
         };
         /**
          * SelectedApproverV1
@@ -13651,6 +14312,15 @@ export interface components {
              */
             provider_installation_id: string;
         };
+        /** SlackRootIn */
+        SlackRootIn: {
+            /** Channel */
+            channel: string;
+            /** Channel Identity */
+            channel_identity: string;
+            /** Root Ts */
+            root_ts: string;
+        };
         /**
          * SourceBindingConfig
          * @description How one hook maps a workload identity onto a coding target (#2572).
@@ -13737,6 +14407,8 @@ export interface components {
             delivered_limits: components["schemas"]["DeliveredLimitsIn"];
             /** Generation */
             generation: number;
+            /** Input Sha256 */
+            input_sha256?: string | null;
             /** Owner */
             owner: string;
             /** Sandbox Name */
@@ -14288,6 +14960,12 @@ export interface components {
             /** Turn Id */
             turn_id: string;
         };
+        /** ValidatedPublicationChange */
+        ValidatedPublicationChange: {
+            /** Path */
+            path: string;
+            status: components["schemas"]["ChangeStatus"];
+        };
         /** ValidationError */
         ValidationError: {
             /** Context */
@@ -14300,6 +14978,25 @@ export interface components {
             msg: string;
             /** Error Type */
             type: string;
+        };
+        /** Verification */
+        Verification: {
+            /** Acceptance Criteria */
+            acceptance_criteria: string[];
+            /** Check */
+            check: string;
+            /** Command */
+            command: string;
+            /**
+             * Source
+             * @constant
+             */
+            source: "agent_reported";
+            /**
+             * State
+             * @enum {string}
+             */
+            state: "passed" | "failed" | "unverified" | "not_run";
         };
         /**
          * VerificationObservation
@@ -14453,6 +15150,70 @@ export interface components {
              */
             owner?: "bundle";
         };
+        /**
+         * WorkItemDecisionOut
+         * @description A work item's outstanding decision, else its latest resolved one.
+         */
+        WorkItemDecisionOut: {
+            /** Category */
+            category: string;
+            effective: components["schemas"]["FactoryDecisionEffectiveOut"];
+            /**
+             * Id
+             * Format: uuid
+             */
+            id: string;
+            /** Offered */
+            offered: ("once" | "always")[];
+            outcome: components["schemas"]["FactoryDecisionOutcomeOut"] | null;
+            proposed: components["schemas"]["FactoryDecisionLevelOut"] | null;
+            /** Question Version */
+            question_version: number;
+            /** Reference */
+            reference: string;
+            /** Required Level */
+            required_level: number | "unknown";
+            /**
+             * State
+             * @enum {string}
+             */
+            state: "outstanding" | "allowed_once" | "always_allowed" | "binding_removed";
+            /** Url */
+            url: string | null;
+            workflow: components["schemas"]["FactoryDecisionWorkflowOut"];
+        };
+        /** WorkItemMaintenanceEventOut */
+        WorkItemMaintenanceEventOut: {
+            /** Base Ref */
+            base_ref: string | null;
+            /** Base Sha */
+            base_sha: string | null;
+            /** Head Sha */
+            head_sha: string;
+            /** Id */
+            id: number;
+            /**
+             * Lineage Id
+             * Format: uuid
+             */
+            lineage_id: string;
+            /** Outcome */
+            outcome: string;
+            /** Reason */
+            reason: string;
+            /**
+             * Recorded At
+             * Format: date-time
+             */
+            recorded_at: string;
+            /** Repair Request Id */
+            repair_request_id: string | null;
+            /**
+             * Source Request Id
+             * Format: uuid
+             */
+            source_request_id: string;
+        };
         /** WorkItemOutcomeList */
         WorkItemOutcomeList: {
             /** Items */
@@ -14486,6 +15247,7 @@ export interface components {
              * Format: date-time
              */
             created_at: string;
+            decision?: components["schemas"]["WorkItemDecisionOut"] | null;
             /** Enrollment Generation */
             enrollment_generation?: number | null;
             /**
@@ -14493,6 +15255,8 @@ export interface components {
              * Format: uuid
              */
             id: string;
+            /** Maintenance History */
+            maintenance_history?: components["schemas"]["WorkItemMaintenanceEventOut"][];
             memory_rules: components["schemas"]["MemoryRulesMetadata"];
             /**
              * Model Auth Mode
@@ -14504,6 +15268,13 @@ export interface components {
             objective: string | null;
             /** Objective Truncated */
             objective_truncated: boolean;
+            /**
+             * Origin
+             * @enum {string}
+             */
+            origin: "ci_signal" | "selected" | "unknown";
+            /** Origin Workflow Id */
+            origin_workflow_id: number | null;
             /** Owner Principal Id */
             owner_principal_id?: string | null;
             pr: components["schemas"]["WorkItemPrOut"] | null;
@@ -16201,6 +16972,222 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    read_factory_autonomy_agents__agent_id__factory_autonomy_get: {
+        parameters: {
+            query?: never;
+            header?: {
+                "x-api-key"?: string | null;
+            };
+            path: {
+                agent_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["FactoryAutonomyOut"];
+                };
+            };
+            /** @description `factory_not_found` */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["FactoryAutonomyRefusal"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    set_factory_autonomy_default_agents__agent_id__factory_autonomy_default_put: {
+        parameters: {
+            query?: never;
+            header?: {
+                "x-api-key"?: string | null;
+            };
+            path: {
+                agent_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["FactoryAutonomyDefaultIn"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["FactoryAutonomyOut"];
+                };
+            };
+            /** @description `factory_not_found` */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["FactoryAutonomyRefusal"];
+                };
+            };
+            /** @description `policy_version_conflict` */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["FactoryAutonomyConflict"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    set_factory_autonomy_workflow_agents__agent_id__factory_autonomy_workflow_put: {
+        parameters: {
+            query?: never;
+            header?: {
+                "x-api-key"?: string | null;
+            };
+            path: {
+                agent_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["FactoryAutonomyWorkflowIn"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["FactoryAutonomyOut"];
+                };
+            };
+            /** @description `factory_not_found` or `workflow_not_enrolled` */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["FactoryAutonomyRefusal"];
+                };
+            };
+            /** @description `policy_version_conflict` */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["FactoryAutonomyConflict"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    enroll_factory_autonomy_workflow_agents__agent_id__factory_autonomy_workflows_post: {
+        parameters: {
+            query?: never;
+            header?: {
+                "x-api-key"?: string | null;
+            };
+            path: {
+                agent_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["FactoryAutonomyEnrollIn"];
+            };
+        };
+        responses: {
+            /** @description Already enrolled; nothing changed */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["FactoryAutonomyOut"];
+                };
+            };
+            /** @description Successful Response */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["FactoryAutonomyOut"];
+                };
+            };
+            /** @description `factory_not_found` */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["FactoryAutonomyRefusal"];
+                };
+            };
+            /** @description `pilot_workflow_already_enrolled` */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["FactoryAutonomyRefusal"];
+                };
+            };
+            /** @description Validation error or `repository_not_bound` */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"] | components["schemas"]["FactoryAutonomyRefusal"];
                 };
             };
         };
@@ -18911,6 +19898,89 @@ export interface operations {
             };
         };
     };
+    decide_work_item_agents__agent_id__work_items__work_item_id__decision_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                agent_id: string;
+                work_item_id: string;
+            };
+            cookie?: {
+                "__Host-curie_console_session"?: string | null;
+            };
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["FactoryDecisionIn"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["FactoryDecisionOut"];
+                };
+            };
+            /** @description Not an active principal's live console session, or another credential sent */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["FactoryDecisionAuthRefusal"];
+                };
+            };
+            /** @description `link_required`, `link_ambiguous`, `not_eligible`, or the console session origin rejected */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["FactoryDecisionRefusal"] | components["schemas"]["FactoryDecisionAuthRefusal"];
+                };
+            };
+            /** @description `not_found` */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["FactoryDecisionRefusal"];
+                };
+            };
+            /** @description `already_decided` (with the recorded outcome), `stale` (with the refreshed decision) or `closed` */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["FactoryDecisionRefusal"];
+                };
+            };
+            /** @description `invalid_request` or `choice_not_offered` */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["FactoryDecisionRefusal"];
+                };
+            };
+            /** @description `authority_unavailable` or `unavailable` */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["FactoryDecisionRefusal"];
+                };
+            };
+        };
+    };
     list_approvals_approvals_get: {
         parameters: {
             query?: {
@@ -19814,6 +20884,41 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["AdmissionOut"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    is_factory_slack_root_channels_factory_slack_mapped_root_post: {
+        parameters: {
+            query?: never;
+            header?: {
+                "x-api-key"?: string | null;
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["SlackRootIn"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": boolean;
                 };
             };
             /** @description Validation Error */
@@ -23617,6 +24722,41 @@ export interface operations {
             };
         };
     };
+    get_public_publication_v1_internal_factory_slack_publication__work_item_id__get: {
+        parameters: {
+            query?: never;
+            header?: {
+                "X-Curie-Worker-Token"?: string | null;
+            };
+            path: {
+                work_item_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        [key: string]: string | number;
+                    };
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     steer_factory_run_v1_internal_factory_slack_steer_post: {
         parameters: {
             query?: never;
@@ -23639,6 +24779,41 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["FactorySlackSteerOut"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    voice_factory_run_v1_internal_factory_slack_voice_post: {
+        parameters: {
+            query?: never;
+            header?: {
+                "X-Curie-Worker-Token"?: string | null;
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["FactorySlackSteerIn"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["FactorySlackVoiceOut"];
                 };
             };
             /** @description Validation Error */
@@ -26246,6 +27421,43 @@ export interface operations {
             };
         };
     };
+    report_work_item_handoff_v1_work_item_progress__request_id__handoff_post: {
+        parameters: {
+            query?: never;
+            header?: {
+                "x-api-key"?: string | null;
+            };
+            path: {
+                request_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["RunHandoff"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     report_work_item_usage_v1_work_item_progress__request_id__usage_post: {
         parameters: {
             query?: never;
@@ -26371,7 +27583,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["CompletionContractOut"];
+                    "application/json": components["schemas"]["ScopedCompletionContractOut"];
                 };
             };
             /** @description Validation Error */
@@ -26435,7 +27647,7 @@ export interface operations {
                     questions?: unknown;
                     /**
                      * Summary
-                     * @description What the investigation found, 1 to 4,000 characters, including a reproduction result when there is one.
+                     * @description What the investigation found, 1 to 600 characters, including a reproduction result when there is one.
                      */
                     summary?: unknown;
                 };
@@ -26495,6 +27707,50 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["RuleProposalOut"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    post_scope_work_items_scope_post: {
+        parameters: {
+            query?: never;
+            header?: {
+                "X-Curie-Issue-Read"?: string | null;
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": {
+                    /** Category */
+                    category: string;
+                    /** Evidence */
+                    evidence: string[];
+                    /** Patch */
+                    patch: string;
+                    /** Required Level */
+                    required_level: number | "unknown";
+                };
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ScopeOut"];
                 };
             };
             /** @description Validation Error */

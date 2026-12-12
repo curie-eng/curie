@@ -26,7 +26,7 @@ def test_packaged_schema_metadata_matches_api_authority() -> None:
     api = REPO / "apps/api/src/curie_api"
     window = json.loads((api / "schema_compat.json").read_text())
     kinds = json.loads((api / "revision_kinds.json").read_text())
-    assert window == {"schema_min": "0202", "schema_head": "0202"}
+    assert window == {"schema_min": "0209", "schema_head": "0209"}
     assert metadata["schema_min"] == window["schema_min"]
     assert metadata["schema_head"] == window["schema_head"]
     graph = ScriptDirectory(str(REPO / "apps/api/alembic"))
@@ -89,6 +89,20 @@ def test_packaged_schema_metadata_matches_api_authority() -> None:
     assert revisions["0186"]["kind"] == "expand"
     assert revisions["0188"]["parents"] == ["0186"]
     assert revisions["0188"]["kind"] == "contract"
+    assert revisions["0189"]["parents"] == ["0188"]
+    assert revisions["0189"]["kind"] == "expand"
+    assert revisions["0196"]["parents"] == ["0189"]
+    assert revisions["0196"]["kind"] == "expand"
+    assert revisions["0191"]["parents"] == ["0196"]
+    assert revisions["0191"]["kind"] == "expand"
+    assert revisions["0194"]["parents"] == ["0191"]
+    assert revisions["0194"]["kind"] == "expand"
+    assert revisions["0195"]["parents"] == ["0194"]
+    assert revisions["0193"]["parents"] == ["0195"]
+    assert revisions["0195"]["kind"] == "expand"
+    assert revisions["0193"]["kind"] == "expand"
+    assert revisions["0197"]["parents"] == ["0193"]
+    assert revisions["0197"]["kind"] == "expand"
     for revision in graph.walk_revisions():
         parent = revision.down_revision
         parents = list(parent) if isinstance(parent, (list, tuple)) else [parent] if parent else []

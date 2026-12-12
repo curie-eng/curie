@@ -87,6 +87,7 @@ from curie_internal import sandbox_token
 from curie_internal.connector_endpoints import BINDING_ENV
 from curie_internal.identity_approval import ApprovalGrantExpectationV1
 from curie_internal.identity_authority import (
+    BUILTIN_CHANNEL_KINDS,
     BindingClassificationRequestV1,
     BindingClassificationResponseV1,
     TurnAuthorityScopeV1,
@@ -326,8 +327,8 @@ def _parse_resume_event_id(event_id: str) -> uuid.UUID | None:
 DEFAULT_TENANT_ID = uuid.UUID("00000000-0000-0000-0000-000000000001")
 
 # @spec HTTP-INVOCATION-EXECUTION-17 HTTP-INVOCATION-EXECUTION-22
-# The SQL non-nullness of the tenant's selection only says whether to ask the
-# API: the registered identity decides whether this binding requires HTTP.
+# External bindings also ask the API when the tenant selection is absent:
+# an operator registration can require HTTP identity independently.
 _IDENTITY_BINDING_SQL = """
 SELECT c.id AS binding_id, c.agent_id, c.tenant_id,
        c.generation AS binding_generation, c.kind, c.address, c.endpoint, c.adapter,
@@ -980,13 +981,13 @@ class BindingResolver:
         )
 
     async def _requires_http_identity(self, row: Mapping[str, Any]) -> bool:
-        """Ask the API only for a selected tenant. @spec HTTP-INVOCATION-EXECUTION-22.
+        """Classify external bindings and bindings of selected tenants.
 
-        Without a classifier a selected tenant still requires HTTP identity, as
-        before per-identity application. A classifier failure propagates, so the
-        kernel treats it as unavailable and never as legacy.
+        Without the classifier these bindings require HTTP identity. A
+        classifier failure propagates to the kernel as unavailable.
+        @spec HTTP-INVOCATION-EXECUTION-22/33.
         """
-        if row["http_selected"] is not True:
+        if row["http_selected"] is not True and row["kind"] in BUILTIN_CHANNEL_KINDS:
             return False
         if self._identity_classifier is None:
             return True

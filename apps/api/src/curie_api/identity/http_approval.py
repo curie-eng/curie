@@ -61,6 +61,7 @@ from .http_invocation import (
     binding_requires_http_identity,
     current_http_approval_caller,
     current_slack_scope,
+    registered_external_source,
     resolved_identity,
     revalidate_http_approval_caller,
     source_facts,
@@ -244,6 +245,8 @@ async def _selected(
         session, source.reply_kind, adapter, source.reply_channel,
     )
     for binding in candidates:
+        if registered_external_source(runtime, binding) is not None:
+            return True
         if not await _http_tenant(session, binding.tenant_id):
             continue
         # Without an agent there is no approver role to read: any adopted candidate selects.

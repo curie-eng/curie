@@ -8,9 +8,12 @@ import hmac
 import json
 import sqlite3
 from collections.abc import Awaitable, Callable, Iterator, Mapping
+from contextlib import AbstractAsyncContextManager
 from dataclasses import asdict, dataclass
+from datetime import datetime
 from typing import Any, Literal, Protocol
 from urllib.parse import quote, urlsplit
+from uuid import UUID
 
 import httpx
 from aci_protocol.turn import SLACK_KIND, slack_speaking_identity
@@ -50,6 +53,7 @@ from .reply_errors import (
     IndeterminateReplyDeliveryError,
     InvalidReplyTargetError,
     OversizedAdapterResponseError,
+    PublicChannelUnverifiedError,
     reply_error_response,
 )
 from .reply_route import ReplyRoute
@@ -68,6 +72,16 @@ from .request_replay import (
     request_headers,
 )
 from .slack.files import FileResponse, SlackFileError
+from .slack.voice import (
+    MAX_VOICE_BYTES,
+    VOICE_ERROR_STATUS,
+    SlackVoiceGateway,
+    VoiceClipSource,
+    VoiceDraftPost,
+)
+from .slack.voice import (
+    SlackVoiceReadError as SlackVoiceReadError,
+)
 from .user_email_models import UserEmailLookupError, UserEmailUnknown
 
 MAX_FILE_BYTES = 32 * 1024 * 1024
@@ -85,9 +99,12 @@ _API_OPERATIONS = frozenset(
         "document",
         "replace_cell",
         "account_profile",
+        "public_channel",
+        "read_voice_clip",
+        "post_voice_draft",
     }
 )
-_WORKER_OPERATIONS = frozenset({"identity_of", "fetch", "reply"})
+_WORKER_OPERATIONS = frozenset({"identity_of", "fetch", "reply", "public_reply"})
 # The identity caller is an external HTTP identity provider. It may ask only
 # which email belongs to a Slack user (@spec GATEWAY-USER-EMAIL-1).
 _IDENTITY_OPERATIONS = frozenset({"user_email"})
@@ -203,11 +220,13 @@ class _Parameters(BaseModel):
 
 @dataclass(frozen=True)
 class GatewayProviders:
+    public_channel: Callable[[str, str], Awaitable[bool]] | None = None
     channel: ChannelReader[BindingRoute, ResolvedWindow, ProviderPage, ChannelMessage] | None = None
     canvas: CanvasReader[BindingRoute, CanvasFile, CanvasPage, CanvasDocument] | None = None
     senders: SenderIdentities | None = None
     emails: UserEmailSource | None = None
     profiles: AccountProfiles | None = None
+    voice: SlackVoiceGateway | None = None
 
 
 def gateway_application(
@@ -297,6 +316,9 @@ def gateway_application(
             if len(body) > MAX_ACK_BODY_BYTES:
                 raise OversizedAdapterResponseError("oversized_adapter_response")
             result = DeliveryResult(200, body, isinstance(ack, BestEffortUnreachableAck))
+        except PublicChannelUnverifiedError as refusal:
+            reply_state.release_unwritten(key)
+            return reply_failure(refusal)
         except (TimeoutError, asyncio.CancelledError):
             result = reply_failure(IndeterminateReplyDeliveryError("reply_delivery_indeterminate"))
         except UNREACHABLE_REPLY_ERRORS:
@@ -321,11 +343,15 @@ def gateway_application(
             route = GatewayReplyRoute(
                 endpoint=request.headers.get(PROVIDER_ENDPOINT_HEADER),
                 adapter=request.match_info["identity"],
+                factory_public=request.match_info["operation"] == "public_reply",
             )
         except (ValidationError, ValueError):
             return reply_response(reply_failure(InvalidReplyTargetError("invalid_reply_target")))
         best = request.headers.get(BEST_EFFORT_HEADER) == "true"
-        scope = hashlib.sha256(json.dumps((route.adapter, route.endpoint)).encode()).hexdigest()
+        scope_parts: tuple[str | None, ...] = (route.adapter, route.endpoint)
+        if route.factory_public:
+            scope_parts += ("public_reply",)
+        scope = hashlib.sha256(json.dumps(scope_parts).encode()).hexdigest()
         key = scope + ":" + reply_request_key(body, best)
         try:
             claimed, result = reply_state.claim(key, hashlib.sha256(body).hexdigest())
@@ -343,14 +369,37 @@ def gateway_application(
             )
         return reply_response(await asyncio.shield(active_replies[key]))
 
-    async def receive(request: web.Request) -> web.Response:
+    async def voice(request: web.Request, identity: str, operation: str) -> web.StreamResponse:
+        if ports.voice is None:
+            raise SlackVoiceReadError("unavailable")
+        if operation == "post_voice_draft":
+            draft = VoiceDraftPost.model_validate_json(await request.read())
+            await ports.voice.post(identity, draft)
+            return web.Response(status=204, headers={"Cache-Control": "no-store"})
+        source = VoiceClipSource.model_validate_json(await request.read())
+        if file_capacity.locked():
+            raise SlackVoiceReadError("unavailable")
+        async with file_capacity:
+            clip = await ports.voice.read(identity, source, min(max_file_bytes, MAX_VOICE_BYTES))
+            response = web.StreamResponse(
+                headers={"Content-Type": clip.mime_type, "Cache-Control": "no-store"}
+            )
+            response.content_length = len(clip.data)
+            await response.prepare(request)
+            await response.write(clip.data)
+            await response.write_eof()
+            return response
+
+    async def receive(request: web.Request) -> web.StreamResponse:
         identity = request.match_info["identity"]
         operation = request.match_info["operation"]
-        if operation == "reply":
+        if operation in {"reply", "public_reply"}:
             return await receive_reply(request)
         result: Any
         adapter: TypeAdapter[Any]
         try:
+            if operation in {"read_voice_clip", "post_voice_draft"}:
+                return await voice(request, identity, operation)
             params = _Parameters.model_validate_json(await request.read())
             arguments = params.model_dump(exclude_unset=True)
             # Preserve typed dataclasses when calling the frozen ports.
@@ -375,6 +424,12 @@ def gateway_application(
                 return web.Response(body=membership_body, content_type="application/json")
             if operation == "user_email":
                 return await user_email(identity, params)
+            if operation == "public_channel":
+                if params.model_fields_set != {"channel"} or not params.channel:
+                    raise ValueError
+                if ports.public_channel is None:
+                    raise GatewayUnavailableError("public channel check unavailable")
+                return web.json_response(await ports.public_channel(identity, params.channel))
             if operation == "account_profile":
                 if (
                     params.model_fields_set != {"user_id", "workspace"}
@@ -432,6 +487,8 @@ def gateway_application(
             return web.Response(body=body, content_type="application/json")
         except (ValidationError, ValueError, TypeError):
             raise web.HTTPBadRequest(text="invalid gateway request") from None
+        except SlackVoiceReadError as exc:
+            return web.json_response({"error": exc.reason}, status=VOICE_ERROR_STATUS[exc.reason])
         except ChannelReadRefused as exc:
             # Only the bounded refusal vocabulary crosses the transport.
             return web.json_response(
@@ -544,19 +601,25 @@ class GatewayClient:
         self._senders: dict[str, str] = {}
         self._sender_tasks: dict[str, asyncio.Task[None]] = {}
 
+    def signed_post(
+        self, identity: str, operation: str, body: bytes, *, timeout: float | None = None
+    ) -> AbstractAsyncContextManager[httpx.Response]:
+        url = f"{self.endpoint}/v1/gateway/{quote(identity, safe='')}/{operation}"
+        return self.http.stream(
+            "POST",
+            url,
+            content=body,
+            headers=request_headers(self._token, "POST", url, body),
+            timeout=self.http.timeout if timeout is None else timeout,
+            follow_redirects=False,
+        )
+
     async def call[T](
         self, identity: str, operation: str, params: Mapping[str, Any], result: TypeAdapter[T]
     ) -> T:
-        url = f"{self.endpoint}/v1/gateway/{quote(identity, safe='')}/{operation}"
         body_bytes = _PARAMS_ADAPTER.dump_json(dict(params))
         try:
-            async with self.http.stream(
-                "POST",
-                url,
-                headers=request_headers(self._token, "POST", url, body_bytes),
-                content=body_bytes,
-                follow_redirects=False,
-            ) as response:
+            async with self.signed_post(identity, operation, body_bytes) as response:
                 body = bytearray()
                 async for chunk in response.aiter_bytes():
                     if len(body) + len(chunk) > MAX_RESULT_BYTES:
@@ -583,6 +646,9 @@ class GatewayClient:
         except (httpx.HTTPError, ValidationError):
             raise GatewayUnavailableError("gateway unavailable") from None
 
+    async def verify_public_channel(self, identity: str, channel: str) -> bool:
+        return await self.call(identity, "public_channel", {"channel": channel}, TypeAdapter(bool))
+
     def groups(self, identity: str) -> RemoteGroups:
         return RemoteGroups(self, identity)
 
@@ -608,6 +674,112 @@ class GatewayClient:
         for task in tasks:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
+
+
+async def _check_voice_status(response: httpx.Response, expected: int) -> None:
+    if response.status_code == expected:
+        return
+    if response.status_code in VOICE_ERROR_STATUS.values() and not response.headers.get(
+        "content-encoding"
+    ):
+        body = bytearray()
+        async for chunk in response.aiter_bytes(256):
+            if len(body) + len(chunk) > 256:
+                raise SlackVoiceReadError("unavailable")
+            body.extend(chunk)
+        try:
+            answer = json.loads(body)
+        except (ValueError, RecursionError):
+            raise SlackVoiceReadError("unavailable") from None
+        for reason, status in VOICE_ERROR_STATUS.items():
+            if response.status_code == status and answer == {"error": reason}:
+                raise SlackVoiceReadError(reason)
+    raise SlackVoiceReadError("unavailable")
+
+
+async def read_voice_clip(
+    client: GatewayClient,
+    *,
+    identity: str,
+    team_id: str,
+    app_id: str,
+    channel: str,
+    root_ts: str,
+    message_ts: str,
+    author: str,
+    file_id: str,
+    content_sha256: str,
+) -> tuple[str, bytes]:
+    try:
+        source = VoiceClipSource(
+            team_id=team_id,
+            app_id=app_id,
+            channel=channel,
+            root_ts=root_ts,
+            message_ts=message_ts,
+            author=author,
+            file_id=file_id,
+            content_sha256=content_sha256,
+        )
+        async with client.signed_post(
+            identity, "read_voice_clip", source.model_dump_json().encode(), timeout=65.0
+        ) as response:
+            await _check_voice_status(response, 200)
+            mime = response.headers.get("content-type", "")
+            if not mime.startswith("audio/") or response.headers.get("content-encoding"):
+                raise SlackVoiceReadError("invalid_media")
+            body = bytearray()
+            async for chunk in response.aiter_bytes(64 * 1024):
+                if len(chunk) > MAX_VOICE_BYTES - len(body):
+                    raise SlackVoiceReadError("media_limit")
+                body.extend(chunk)
+            if not body:
+                raise SlackVoiceReadError("invalid_media")
+            return mime, bytes(body)
+    except ValidationError:
+        raise SlackVoiceReadError("source_changed") from None
+    except httpx.HTTPError:
+        raise SlackVoiceReadError("unavailable") from None
+
+
+async def post_voice_draft(
+    client: GatewayClient,
+    *,
+    identity: str,
+    team_id: str,
+    app_id: str,
+    channel: str,
+    root_ts: str,
+    message_ts: str,
+    author: str,
+    file_id: str,
+    content_sha256: str,
+    text: str,
+    delivery_id: UUID,
+    expires_at: datetime | None,
+) -> None:
+    try:
+        draft = VoiceDraftPost(
+            team_id=team_id,
+            app_id=app_id,
+            channel=channel,
+            root_ts=root_ts,
+            message_ts=message_ts,
+            author=author,
+            file_id=file_id,
+            content_sha256=content_sha256,
+            text=text,
+            delivery_id=delivery_id,
+            expires_at=expires_at,
+        )
+        async with client.signed_post(
+            identity, "post_voice_draft", draft.model_dump_json().encode(), timeout=35.0
+        ) as response:
+            await _check_voice_status(response, 204)
+    except ValidationError:
+        raise SlackVoiceReadError("source_changed") from None
+    except httpx.HTTPError:
+        raise SlackVoiceReadError("unavailable") from None
 
 
 class RemoteGroups:

@@ -131,8 +131,8 @@ describe("WiredAgentFactoryProgress", () => {
 
   const SURFACES_CLUSTER = "Copy command: curie cluster surfaces a1 --add slack=C0EXAMPLE1";
   const SURFACES_LOCAL = "Copy command: curie local surfaces a1 --add slack=C0EXAMPLE1";
-  const NAMED_CLUSTER = "Copy command: curie cluster surfaces a1 --add slack=C0EXAMPLE1 --adapter <identity>";
-  const NAMED_LOCAL = "Copy command: curie local surfaces a1 --add slack=C0EXAMPLE1 --adapter <identity>";
+  const NAMED_CLUSTER = "Copy command: curie cluster surfaces a1 --add slack=C0EXAMPLE1 --adapter '<identity>'";
+  const NAMED_LOCAL = "Copy command: curie local surfaces a1 --add slack=C0EXAMPLE1 --adapter '<identity>'";
 
   async function saveUnbound(props: { env?: "prod" | "dev"; channels?: ChannelBinding[] }) {
     const user = userEvent.setup();

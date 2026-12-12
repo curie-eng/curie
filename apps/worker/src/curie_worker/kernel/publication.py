@@ -60,6 +60,16 @@ def _is_publish_provenance(gate_kind: str | None, granted_tool: str | None) -> b
     return (gate_kind, granted_tool) == constants._PUBLISH_PROVENANCE
 
 
+def _read_only_no_change_tools(tools_called: frozenset[str], saw_side_effect: bool) -> bool:
+    """Telemetry must not turn a no-change answer into an unpublished retry."""
+
+    return not saw_side_effect and all(
+        failures._is_context_tool(tool)
+        or tool in {constants._PROGRESS_TOOL_NAME, constants._RUN_HANDOFF_TOOL_NAME}
+        for tool in tools_called
+    )
+
+
 def _publication_approval_summary(snapshot: RunnerWorkspaceSnapshot) -> str:
     """Build approval text from validated facts, labeling requester prose."""
 
@@ -75,12 +85,14 @@ def _publication_approval_summary(snapshot: RunnerWorkspaceSnapshot) -> str:
         requester_body += (
             f" [description truncated; {len(normalized_body)} characters will be published]"
         )
-    return (
+    summary = (
         f"Publish {snapshot.repo_full_name} from {snapshot.base_sha[:12]} with "
         f"{len(snapshot.changed_paths)} changed path(s): {path_list}."
-        f"{workflow_note} Requester-provided title: {requester_title}. "
-        f"Requester-provided description: {requester_body}"
+        f"{workflow_note} Requester-provided title: {requester_title}."
     )
+    if requester_body:
+        summary += f" Requester-provided description: {requester_body}"
+    return summary
 
 
 async def _bind_publication_context(
@@ -138,6 +150,17 @@ async def _bind_publication_context(
         or context.queued_event_id != queued_event_id
     ):
         raise RunnerError("publication context identity was refused")
+    conflict = run.conflict_workspace
+    if conflict is not None:
+        if (
+            context is None
+            or context.expected_head != conflict.head_sha
+            or handle.workspace_materialized_head != conflict.base_sha
+        ):
+            raise RunnerError("publication context no longer matches the conflict workspace")
+        # Metadata comparison snapshots the checkout at the PR head. A conflict
+        # successor can only propose a patch against its admitted base tip.
+        context = None
     if context is not None:
         # The worker may self-dial localhost while the sandbox reaches the
         # API through its bridge network. The API signs the authority, not
@@ -151,18 +174,26 @@ async def _bind_publication_context(
     return event.model_copy(update={"publication_context": context}), remaining_s
 
 
-async def _continuation_refused(self: Kernel, run: WorkItemRun, asked: bool) -> str | None:
+async def _continuation_refused(
+    self: Kernel, run: WorkItemRun, asked: bool, decision_pending: bool
+) -> str | None:
     """Why an unpublished turn must not be re-prompted, else None.
 
-    The request status when it is readable and not running, or
-    ``questions_asked`` when the API recorded this request's question round as
-    posted (ADR 0286 decision 2, #5785). ``asked`` is an ``ask_questions`` call
-    whose result was not an error; when the API cannot confirm its round either
-    way (the read failed, or an older API omits the field) the turn is not
-    re-prompted either, since the round may be posted. A refused or failed ask,
-    or any other unreadable request, is re-prompted, as before.
+    ``decision_pending`` when a ``propose_repair_scope`` call answered
+    ``decision_pending`` (ADR 0299): the runner heard the policy stop itself,
+    so no request view is read and none can turn it into a re-prompt. Else the
+    request status when it is readable and not running, or ``questions_asked``
+    when the API recorded this request's question round as posted (ADR 0286
+    decision 2, #5785) or a factory decision this request asked (ADR 0299).
+    ``asked`` is an ``ask_questions`` call whose result was not an error; when
+    the API cannot confirm its round either way (the read failed, or an older
+    API omits the field) the turn is not re-prompted either, since the round
+    may be posted. A refused or failed ask or scope call, or any other
+    unreadable request, is re-prompted, as before.
     """
 
+    if decision_pending:
+        return "decision_pending"
     if self._work_items is None:
         return None
     try:
@@ -221,6 +252,8 @@ async def _continue_unpublished(
     run = self._work_item_runs.get(parsed.request_id)
     if run is None or run.event_id != qevent.event_id or not run.started or run.finished:
         return outcome
+    if run.conflict_workspace is not None:
+        return outcome
     if (
         not outcome.terminal_ok
         or outcome.steered
@@ -231,10 +264,7 @@ async def _continue_unpublished(
         return outcome
     has_recorded_pr = bool(run.recorded_pr_url and run.recorded_pr_url.strip())
     no_change_prefix = "No changes needed:"
-    read_only = not outcome.saw_side_effect and all(
-        failures._is_context_tool(tool) or tool == constants._PROGRESS_TOOL_NAME
-        for tool in outcome.tools_called
-    )
+    read_only = _read_only_no_change_tools(outcome.tools_called, outcome.saw_side_effect)
     if (
         has_recorded_pr
         and read_only
@@ -248,7 +278,9 @@ async def _continue_unpublished(
     # cancelled request is not re-prompted. ADR 0286 decision 2: neither is a
     # request whose question round the API recorded as posted, since asking
     # ends it. A refused or failed ask posted nothing and still continues.
-    status = await self._continuation_refused(run, outcome.questions_ask_succeeded)
+    status = await self._continuation_refused(
+        run, outcome.questions_ask_succeeded, outcome.decision_pending
+    )
     if status is not None:
         logger.info("work-item continuation skipped for %s: request %s", qevent.event_id, status)
         return outcome
@@ -424,6 +456,7 @@ async def _continue_unpublished(
         second.questions_ask_succeeded = (
             outcome.questions_ask_succeeded or second.questions_ask_succeeded
         )
+        second.decision_pending = outcome.decision_pending or second.decision_pending
         second.saw_side_effect = outcome.saw_side_effect or second.saw_side_effect
         second.continued = True
         if not second.assistant_text.strip():

@@ -1,8 +1,14 @@
 """The worker asks whether a Slack mention steers a factory run (#5414) or starts one (#5380)."""
 
 import logging
+import uuid
+from collections.abc import Callable, Coroutine
+from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
+from fastapi.exceptions import RequestValidationError
+from fastapi.routing import APIRoute
+from redis.exceptions import RedisError
 from sqlalchemy.exc import SQLAlchemyError
 
 from ..auth import require_internal_worker_token
@@ -10,11 +16,14 @@ from ..config import get_settings
 from ..deps import SessionDep
 from ..factory_slack import CodeHostUnavailable, steer
 from ..factory_slack_kickoff import kickoff
+from ..factory_slack_public import public_publication
+from ..factory_slack_voice import SlackVoice, VoiceUnavailable
 from ..schemas.workitems import (
     FactorySlackKickoffIn,
     FactorySlackKickoffOut,
     FactorySlackSteerIn,
     FactorySlackSteerOut,
+    FactorySlackVoiceOut,
 )
 
 internal_router = APIRouter(
@@ -25,11 +34,53 @@ internal_router = APIRouter(
 logger = logging.getLogger(__name__)
 
 
+class _VoiceRoute(APIRoute):
+    def get_route_handler(self) -> Callable[[Request], Coroutine[Any, Any, Response]]:
+        handler = super().get_route_handler()
+
+        async def redacted(request: Request) -> Response:
+            try:
+                return await handler(request)
+            except RequestValidationError:
+                raise HTTPException(
+                    422, {"code": "invalid_source"}, headers={"Cache-Control": "no-store"}
+                ) from None
+
+        return redacted
+
+
+async def voice_factory_run(
+    data: FactorySlackSteerIn, request: Request, response: Response
+) -> FactorySlackVoiceOut:
+    response.headers["Cache-Control"] = "no-store"
+    adapter: SlackVoice | None = request.app.state.factory_slack_voice
+    try:
+        if adapter is None:
+            if get_settings().factory_voice_enabled:
+                raise VoiceUnavailable
+            return FactorySlackVoiceOut(outcome="refused", reason="disabled")
+        return await adapter.handle(data)
+    except (VoiceUnavailable, CodeHostUnavailable, RedisError, SQLAlchemyError, OSError):
+        raise HTTPException(
+            503, {"code": "unavailable"}, headers={"Retry-After": "10", "Cache-Control": "no-store"}
+        ) from None
+
+
+internal_router.add_api_route(
+    "/voice",
+    voice_factory_run,
+    methods=["POST"],
+    response_model=FactorySlackVoiceOut,
+    response_model_exclude_none=True,
+    route_class_override=_VoiceRoute,
+)
+
+
 @internal_router.post("/steer", response_model=FactorySlackSteerOut)
 async def steer_factory_run(
     data: FactorySlackSteerIn, request: Request, response: Response, session: SessionDep
 ) -> FactorySlackSteerOut:
-    """Admit a revision of the run's pull request, or name why not.
+    """Queue authorized guidance for an implementation or its published pull request.
 
     Every refusal is final for the delivery and answers 200. A code host that
     cannot answer now is 503, so the worker keeps the delivery pending. A
@@ -88,3 +139,13 @@ async def kickoff_factory_run(
             {"code": "persistence_unavailable"},
             headers={"Retry-After": "10", "Cache-Control": "no-store"},
         ) from None
+
+
+@internal_router.get("/publication/{work_item_id}")
+async def get_public_publication(
+    work_item_id: uuid.UUID, request: Request, response: Response, session: SessionDep
+) -> dict[str, str | int]:
+    response.headers["Cache-Control"] = "no-store"
+    return await public_publication(
+        session, work_item_id, settings=get_settings(), client=request.app.state.http_client
+    )

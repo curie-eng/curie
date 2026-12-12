@@ -14,19 +14,27 @@ which the same publication and rediscovery paths use for those repositories.
 from __future__ import annotations
 
 from collections.abc import Mapping
+from typing import TYPE_CHECKING
 from urllib.parse import urlsplit
 
 import httpx
 
-from curie_api.config import Settings
+from curie_api.config import ScheduledPilot, Settings
 from curie_api.forges import types
 from curie_api.forges.errors import NotFound, Unavailable
 from curie_api.forges.github.code_host import PATH_ID_PREFIX, GitHubCodeHost
+from curie_api.forges.github.comments import static_token
 from curie_api.forges.github.connection import GitHubCodeHostConnection, GitHubTrackerConnection
+from curie_api.forges.github.transport import Unavailable as TransportUnavailable
 from curie_api.forges.ports import CodeHost
 from curie_api.forges.registry import ForgeRegistry, forges_registry
 from curie_api.forges.types import PullRequest, PullRequestRef, RepositoryRef, TrackerIssueRef
 from curie_api.github_app import GitHubAuth, GitHubCredentials, credentials_for_auth
+
+if TYPE_CHECKING:
+    from curie_api.factory_scope import BaseFilesAt
+    from curie_api.forges.github.scheduled_runs import GitHubScheduledRuns
+    from curie_api.forges.github.tracker import GitHubTracker
 
 
 def code_host_for(
@@ -110,6 +118,67 @@ def factory_tracker(registry: ForgeRegistry) -> GitHubTrackerConnection:
     if connection is None:
         raise Unavailable("tracker_unconfigured")
     return connection
+
+
+def factory_scheduled_tracker(
+    registry: ForgeRegistry,
+    client: httpx.AsyncClient,
+    *,
+    repo: str,
+    repository_id: int,
+    token: str,
+) -> GitHubTracker:
+    """The factory's tracker on one repository, writing with an installation
+    token the caller already minted (scheduled intake)."""
+
+    return factory_tracker(registry).for_repository(
+        client, repo_full_name=repo, repository_id=repository_id, token=static_token(token)
+    )
+
+
+def factory_scheduled_runs(
+    client: httpx.AsyncClient,
+    *,
+    api: str,
+    token: str,
+    repository: RepositoryRef,
+    pilot: ScheduledPilot,
+) -> GitHubScheduledRuns:
+    """The scheduled CI resolver on one repository's GitHub Actions."""
+
+    from curie_api.forges.github.scheduled_runs import GitHubScheduledRuns
+
+    return GitHubScheduledRuns(client, api=api, token=token, repository=repository, pilot=pilot)
+
+
+async def factory_repair_runs(
+    registry: ForgeRegistry,
+    client: httpx.AsyncClient,
+    *,
+    repository: RepositoryRef,
+    installation_id: int,
+    pilot: ScheduledPilot,
+) -> GitHubScheduledRuns:
+    entry = factory_code_host_entry(registry)
+    if repository.kind != types.GITHUB or repository.host != entry.config.host:
+        raise Unavailable("scheduled_repository_unavailable")
+    token = await entry.installation_token(repository, installation_id)
+    return factory_scheduled_runs(
+        client, api=entry.config.api_url, token=token, repository=repository, pilot=pilot
+    )
+
+
+def github_actions_run_id(url: str | None) -> int | None:
+    from curie_api.forges.github.ci import run_id_from_details
+
+    try:
+        return run_id_from_details(urlsplit(url).path) if url else None
+    except ValueError:
+        return None
+
+
+# The GitHub transport failures a factory caller retries on its next pass.
+FACTORY_TRANSPORT_RETRYABLE: tuple[type[BaseException], ...] = (TransportUnavailable,)
 
 
 def factory_repository(
@@ -234,3 +303,30 @@ async def resolve_stored(code_host: CodeHost, repository: RepositoryRef) -> Repo
     if not stored.startswith(PATH_ID_PREFIX) and resolved.project_id != stored:
         raise NotFound("repository_mismatch")
     return resolved
+
+
+def governed_base_files(
+    settings: Settings,
+    client: httpx.AsyncClient,
+    repository: RepositoryRef,
+    installation_id: int | None,
+    *,
+    timeout_s: float,
+) -> BaseFilesAt:
+    """A governed repair's base reader (ADR 0299): the repository's contents
+    at a commit, with a token minted only for the recorded installation.
+
+    Only a GitHub repository with a recorded installation can be read; any
+    other is `Unavailable`.
+    """
+
+    from curie_api.forges.github.base_files import github_base_files_at
+
+    if repository.kind != "github" or installation_id is None:
+        raise Unavailable("base_files")
+    connection = forges_registry(settings).code_host_for(repository.kind, repository.host)
+
+    async def token(target: RepositoryRef) -> str:
+        return await connection.installation_token(target, installation_id, timeout_s=timeout_s)
+
+    return github_base_files_at(client, api_url=connection.config.api_url, installation_token=token)

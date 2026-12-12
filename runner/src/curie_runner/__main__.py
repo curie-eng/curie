@@ -117,6 +117,7 @@ from .harness.claude.propose_rule_tool import (
 )
 from .harness.claude.question_tool import wrap_questions_handler
 from .harness.claude.requester_guard import build_learned_rules_guard, build_subagent_guard
+from .harness.claude.scope_tool import wrap_scope_handler
 from .harness.contribution import HarnessContribution
 from .harness.registry import (
     BUILTIN_HARNESS_CANONICAL_PATHS,
@@ -178,6 +179,7 @@ from .progress import (
     PROGRESS_URL_ENV,
     ProgressActivity,
     build_progress_tool,
+    build_run_handoff_tool,
     factory_progress_requested,
     resolve_progress,
 )
@@ -1485,6 +1487,7 @@ def build_runner(
         def curie_server(
             question_tool: SdkMcpTool[Any] | None = None,
             propose_rule_tool: SdkMcpTool[Any] | None = None,
+            scope_tool: SdkMcpTool[Any] | None = None,
         ) -> McpSdkServerConfig:
             return build_approval_server(
                 approval_gate,
@@ -1496,6 +1499,9 @@ def build_runner(
                     build_progress_tool(progress[1], progress[0], progress_activity)
                     if progress is not None
                     else None
+                ),
+                run_handoff_tool=(
+                    build_run_handoff_tool(progress[0]) if progress is not None else None
                 ),
                 turn_progress_tool=(
                     build_turn_progress_tool(turn_progress) if turn_progress is not None else None
@@ -1533,6 +1539,7 @@ def build_runner(
                     if channel_rule_handler is not None
                     else None
                 ),
+                scope_tool=scope_tool,
             )
 
         platform_servers: dict[str, Any] = {
@@ -1559,9 +1566,13 @@ def build_runner(
             # implementation contract mounts ``ask_questions`` (#5785) on the
             # ``curie`` server, and ``propose_rule`` (ADR 0287, #5796) when the
             # API offered it; the binding never sets it for the fake.
+            # ``propose_repair_scope`` (ADR 0299) mounts only when the API
+            # answered ``scope_check``.
             session_platform_servers = (
                 platform_servers
-                if bound.question_handler is None and bound.rule_handler is None
+                if bound.question_handler is None
+                and bound.rule_handler is None
+                and bound.scope_handler is None
                 else {
                     **platform_servers,
                     APPROVAL_SERVER_NAME: curie_server(
@@ -1573,6 +1584,11 @@ def build_runner(
                         (
                             wrap_propose_rule_handler(bound.rule_handler)
                             if bound.rule_handler is not None
+                            else None
+                        ),
+                        (
+                            wrap_scope_handler(bound.scope_handler)
+                            if bound.scope_handler is not None
                             else None
                         ),
                     ),
@@ -1709,6 +1725,13 @@ def build_runner(
                         if question_halt_gate is not None
                         else None
                     ),
+                    # ADR 0299: a decision a person must make ends the turn
+                    # through the same halt.
+                    on_decision_pending=(
+                        question_halt_gate.halt_for_questions
+                        if question_halt_gate is not None
+                        else None
+                    ),
                 )
             except ContractUnavailable as exc:
                 reason = exc.reason
@@ -1730,6 +1753,8 @@ def build_runner(
                 preflight_block = PUBLICATION_RECOVERY_EXPLANATION
             if reason is None and bound_contract.rule_handler is not None:
                 logger.info("completion contract offers propose_rule")
+            if reason is None and bound_contract.scope_handler is not None:
+                logger.info("completion contract requires propose_repair_scope")
         if preflight_block is not None:
             # Blocked before any model session: the start answers offline with
             # its explanation, and the worker leaves the request's evidence.

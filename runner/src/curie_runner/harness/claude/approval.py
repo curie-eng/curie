@@ -7,6 +7,7 @@ import logging
 from collections.abc import Mapping, Sequence
 from typing import Any
 
+import mcp.types as mcp_types
 from claude_agent_sdk import HookMatcher, SdkMcpTool, create_sdk_mcp_server, tool
 from claude_agent_sdk.types import (
     CanUseTool,
@@ -41,6 +42,8 @@ from ...memory_facts import (
     MemoryRefused,
     MemoryTurn,
 )
+from ...scope_tool import scope_bounds_error, scope_input_issues
+from ...tool_names import SCOPE_TOOL
 
 logger = logging.getLogger(__name__)
 
@@ -130,12 +133,14 @@ def build_approval_server(
     managed_workspace: bool = False,
     include_request_approval: bool = True,
     progress_tool: SdkMcpTool[Any] | None = None,
+    run_handoff_tool: SdkMcpTool[Any] | None = None,
     turn_progress_tool: SdkMcpTool[Any] | None = None,
     memory_tools: Sequence[SdkMcpTool[Any]] = (),
     issue_tool: SdkMcpTool[Any] | None = None,
     attachment_tools: Sequence[SdkMcpTool[Any]] = (),
     question_tool: SdkMcpTool[Any] | None = None,
     propose_rule_tool: SdkMcpTool[Any] | None = None,
+    scope_tool: SdkMcpTool[Any] | None = None,
     publication_ledger: PublicationLedger | None = None,
     policy_approval_ledger: PolicyApprovalLedger | None = None,
 ) -> McpSdkServerConfig:
@@ -176,6 +181,10 @@ def build_approval_server(
     ``propose_rule_tool`` (ADR 0287, #5796) is ``propose_rule``, appended only
     when the API's contract answer offered a rule proposal to a real model.
 
+    ``scope_tool`` (ADR 0299) is ``propose_repair_scope``, appended only when
+    the API's contract answer set ``scope_check`` on an implementation
+    contract.
+
     ``publication_ledger`` is where the ``publish_changes`` body notes that it
     ran in a session with no ``gate``; the session reads the same object.
     """
@@ -212,6 +221,8 @@ def build_approval_server(
     tools.append(publish_changes)
     if progress_tool is not None:
         tools.append(progress_tool)
+        if run_handoff_tool is not None:
+            tools.append(run_handoff_tool)
     elif turn_progress_tool is not None:
         tools.append(turn_progress_tool)
     tools.extend(memory_tools)
@@ -222,12 +233,54 @@ def build_approval_server(
         tools.append(question_tool)
     if propose_rule_tool is not None:
         tools.append(propose_rule_tool)
+    if scope_tool is not None:
+        tools.append(scope_tool)
 
-    return create_sdk_mcp_server(
+    server_config = create_sdk_mcp_server(
         name=APPROVAL_SERVER_NAME,
         version="1.0.0",
         tools=tools,
     )
+    if scope_tool is not None:
+        _wrap_scope_validation_errors(server_config["instance"])
+    return server_config
+
+
+def _wrap_scope_validation_errors(server: Any) -> None:
+    """Replace SDK schema-rejection text on ``propose_repair_scope`` with the
+    tool's plain bounds message so invalid levels never surface only one ``anyOf``
+    branch."""
+
+    get_handler = getattr(server, "get_request_handler", None)
+    add_handler = getattr(server, "add_request_handler", None)
+    if not callable(get_handler) or not callable(add_handler):
+        return
+    entry = get_handler("tools/call")
+    if entry is None:
+        return
+    original = entry.handler
+
+    async def on_call_tool(ctx: Any, params: mcp_types.CallToolRequestParams) -> Any:
+        result = await original(ctx, params)
+        if params.name != SCOPE_TOOL:
+            return result
+        if not (getattr(result, "is_error", False) or getattr(result, "isError", False)):
+            return result
+        content = getattr(result, "content", None) or []
+        text = getattr(content[0], "text", "") if content else ""
+        if not isinstance(text, str) or not text.startswith("Input validation error: "):
+            return result
+        issues = scope_input_issues(params.arguments if params.arguments is not None else {})
+        if not issues:
+            return result
+        return mcp_types.CallToolResult.model_validate(
+            {
+                "content": [{"type": "text", "text": scope_bounds_error(issues)}],
+                "isError": True,
+            }
+        )
+
+    add_handler("tools/call", entry.params_type, on_call_tool)
 
 
 # --- The memory tools (#1461, ADR-0167) ---------------------------------------

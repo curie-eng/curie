@@ -9,7 +9,7 @@ import logging
 import os
 import time
 from collections.abc import AsyncIterator, Sequence
-from contextlib import AsyncExitStack, asynccontextmanager
+from contextlib import AsyncExitStack, asynccontextmanager, suppress
 from functools import partial
 from typing import Any
 
@@ -46,10 +46,13 @@ from .db import (
     create_liveness_engine,
     create_sessionmaker,
     create_source_gate_engine,
+    create_voice_retention_engine,
 )
 from .db_pool_watch import PoolWatch
 from .evalqueue import EvalQueue
 from .expected_principal import ExpectedPrincipalMiddleware
+from .factory_slack_voice import build_slack_voice, stop_pump
+from .factory_voice_retention import purge_expired_drafts
 from .forges.registry import forges_registry
 from .github_app import credentials_for, log_credential_path
 from .github_checks import GitHubStatusReporter
@@ -98,6 +101,8 @@ from .routers import (
     deployments,
     directory,
     evals,
+    factory_autonomy,
+    factory_decisions,
     factory_facts,
     factory_slack,
     factory_status,
@@ -314,7 +319,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         else None
     )
     app.state.lineage_reconciler_task = start_lineage_reconciler(
-        app.state.sessionmaker, settings, http_client
+        app.state.sessionmaker, settings, http_client, valkey
     )
     # ADR 0287 (#5796): runs whatever the reconciler switches say.
     app.state.rule_settlement_task = start_rule_settlement(app.state.sessionmaker, settings)
@@ -435,6 +440,17 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         )
         app.state.protected_admission_reconciler = protected_reconciler
         protected_reconciler.start()
+        from .github_factory_review import github_voice_runtime
+
+        slack_voice = build_slack_voice(settings, app.state.sessionmaker, valkey, http_client)
+        app.state.factory_slack_voice = slack_voice
+        voice_task = asyncio.create_task(slack_voice.pump()) if slack_voice is not None else None
+        voice_purge = asyncio.create_task(
+            purge_expired_drafts(
+                create_voice_retention_engine(), enabled=settings.factory_voice_enabled
+            )
+        )
+        app.state.voice_retention_task = voice_purge
         # Feeds /ready and /health from the main pool's turnover (#5995).
         # Sampling starts last, right before the try, and stops first in its
         # finally: the main engine is disposed inside that finally, before
@@ -442,9 +458,15 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         # late.
         db_pool_watch.start()
         try:
-            yield
+            async with github_voice_runtime(settings, app.state.sessionmaker, http_client) as voice:
+                app.state.github_voice = voice
+                yield
         finally:
             await db_pool_watch.stop()
+            await stop_pump(voice_task)
+            voice_purge.cancel()
+            with suppress(asyncio.CancelledError):
+                await voice_purge
             await protected_reconciler.stop()
             notice_task = app.state.deploy_notice_reconciler_task
             if notice_task is not None:
@@ -973,6 +995,8 @@ def create_app(
     app.include_router(channel_read.router)
     app.include_router(channel_read.internal_router)
     app.include_router(work_items.router)
+    app.include_router(factory_autonomy.router)
+    app.include_router(factory_decisions.router)
     app.include_router(factory_facts.router)
     app.include_router(factory_status.router)
     app.include_router(forge_credential_health.router)

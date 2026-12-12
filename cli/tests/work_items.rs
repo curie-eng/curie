@@ -21,6 +21,7 @@ const UNREACHABLE_API_URL: &str = "http://127.0.0.1:1";
 /// A cause string the CLI cannot have special-cased: it must be rendered
 /// verbatim, never re-derived.
 const CAUSE: &str = "no capacity before the waiting deadline (capacity_wait_expired) zq-verbatim-7";
+const RULES_DIGEST: &str = "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08";
 
 fn bin() -> &'static str {
     env!("CARGO_BIN_EXE_curie")
@@ -92,6 +93,8 @@ fn item(state: &str) -> Value {
     json!({
         "id": ITEM_ID,
         "agent_id": AGENT_ID,
+        "origin": "ci_signal",
+        "origin_workflow_id": 7,
         "tracker": {
             "kind": "github",
             "host": "github.com",
@@ -131,7 +134,14 @@ fn item(state: &str) -> Value {
             "termination_observation": null,
             "capacity_deferrals": 2,
             "last_deferral_reason": "capacity"
-        }]
+        }],
+        "memory_rules": {
+            "state": "selected",
+            "count": 2,
+            "rule_numbers": [1, 4],
+            "sha256": RULES_DIGEST,
+            "format_version": 1
+        }
     })
 }
 
@@ -226,6 +236,8 @@ fn list_json_is_the_stable_envelope_and_validates_against_the_schema() {
     assert_eq!(output.status.code(), Some(0), "{}", describe(&output));
     let value = one_object(&output);
     assert_eq!(value["items"][0]["state"], "expired");
+    assert_eq!(value["items"][0]["origin"], "ci_signal");
+    assert_eq!(value["items"][0]["origin_workflow_id"], 7);
     assert_eq!(value["items"][0]["actionable_cause"], CAUSE);
     assert_eq!(
         value["items"][0]["correctness"],
@@ -241,6 +253,50 @@ fn list_json_is_the_stable_envelope_and_validates_against_the_schema() {
         .expect("GET /work-items was called");
     assert_eq!(request.method, "GET");
     assert_eq!(request.header("x-api-key"), Some(TEST_API_KEY));
+}
+
+/// #5798: the API pins learned rules per work item and the `--json` output
+/// must carry that field exactly as the API sent it, for the list and for one item.
+#[test]
+fn json_carries_the_pinned_memory_rules_for_list_and_detail() {
+    let pinned = json!({
+        "state": "selected",
+        "count": 2,
+        "rule_numbers": [1, 4],
+        "sha256": RULES_DIGEST,
+        "format_version": 1
+    });
+    let unpinned = json!({
+        "state": "absent",
+        "count": 0,
+        "rule_numbers": [],
+        "sha256": null,
+        "format_version": null
+    });
+    let mut bare = detail_item();
+    bare["memory_rules"] = unpinned.clone();
+    let list = list_body(vec![detail_item(), bare.clone()], 200, false);
+    let detail = detail_item().to_string();
+    let server = serve(move |req| match route(&req.path) {
+        "/work-items" => Response::json(200, &list),
+        p if p == format!("/work-items/{ITEM_ID}") => Response::json(200, &detail),
+        _ => Response::json(500, "{}"),
+    });
+
+    let listed = local(&[], &server.base_url, true);
+    assert_eq!(listed.status.code(), Some(0), "{}", describe(&listed));
+    let value = one_object(&listed);
+    assert_eq!(value["items"][0]["memory_rules"], pinned);
+    assert_eq!(value["items"][1]["memory_rules"], unpinned);
+    assert_schema(&value);
+
+    let single = local(&[ITEM_ID], &server.base_url, true);
+    assert_eq!(single.status.code(), Some(0), "{}", describe(&single));
+    let value = one_object(&single);
+    assert_eq!(value["item"]["origin"], "ci_signal");
+    assert_eq!(value["item"]["origin_workflow_id"], 7);
+    assert_eq!(value["item"]["memory_rules"], pinned);
+    assert_schema(&value);
 }
 
 #[test]
@@ -365,7 +421,25 @@ fn truncated_list_is_reported() {
 
 #[test]
 fn detail_shows_ci_state_and_reason() {
-    let detail = detail_item();
+    let mut detail = detail_item();
+    let repair = &mut detail["requests"][0];
+    repair["status"] = json!("failed");
+    repair["terminal_cause"] = json!("maintenance_refused");
+    repair["capacity_deferrals"] = json!(0);
+    repair["last_deferral_reason"] = Value::Null;
+    detail["maintenance_history"] = json!([{
+        "id": 1,
+        "recorded_at": "2026-09-22T10:07:00Z",
+        "lineage_id": "00000000-0000-4000-8000-000000000001",
+        "source_request_id": "00000000-0000-4000-8000-000000000002",
+        "repair_request_id": null,
+        "reason": "late_ci_red",
+        "outcome": "foreign_head",
+        "head_sha": "1123456789abcdef0123456789abcdef01234567",
+        "base_ref": "main",
+        "base_sha": "0123456789abcdef0123456789abcdef01234567"
+    }]);
+    let history = detail["maintenance_history"].clone();
     let observation = detail["ci_observation"].clone();
     let body = detail.to_string();
     let server = serve(move |req| {
@@ -382,6 +456,7 @@ fn detail_shows_ci_state_and_reason() {
     assert!(text.contains("published"), "{text}");
     assert!(text.contains("unavailable"), "{text}");
     assert!(text.contains("github_forbidden"), "{text}");
+    assert!(text.contains("late_ci_red: foreign_head"), "{text}");
     assert!(
         text.contains(&format!(
             "acme-corp/acme-bot#{} https://github.com/acme-corp/acme-bot/issues/2577",
@@ -396,6 +471,11 @@ fn detail_shows_ci_state_and_reason() {
     assert_eq!(value["item"]["id"], ITEM_ID);
     assert_eq!(value["item"]["ci"]["reason"], "github_forbidden");
     assert_eq!(value["item"]["ci_observation"], observation);
+    assert_eq!(value["item"]["maintenance_history"], history);
+    assert_eq!(
+        value["item"]["requests"][0]["terminal_cause"],
+        "maintenance_refused"
+    );
     assert_eq!(
         value["item"]["tracker"]["url"],
         "https://github.com/acme-corp/acme-bot/issues/2577"

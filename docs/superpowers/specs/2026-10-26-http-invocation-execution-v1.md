@@ -414,3 +414,28 @@ Without it, a selected mention or direct message whose submission the API answer
 For a selected delivery whose result is unavailable with `nothing_queued` true and whose placeholder stands, the listener edits that placeholder into criterion 19's unavailable sentence through `chat_update`, in a channel and in a direct message alike, and posts no other notice. The sentence names no person, reason, policy or group, and the channel learns only that access could not be checked now. A repeated native event_id deletes its own placeholder instead, as criterion 27 does for a refusal. When the edit fails, the listener posts criterion 19's unavailable notice exactly as criterion 27 describes, so the sender is still told; a failed post, update or delete is logged by error class only. When no placeholder was obtained, criterion 27's notice is posted unchanged.
 
 Independent tests drive the actual Bolt mention and `message` listeners with recorded Slack doubles and a stand-in API: a 503 `identity_authority_unavailable` edits the placeholder into the unavailable sentence in a channel and in a direct message, with no ephemeral notice, no second message and no delete; a 503 with any other detail, a 500, a 429 and an unreachable API keep criterion 27's behaviour; an ambiguous first attempt followed by that 503 keeps criterion 27's behaviour; and a failed edit falls back to criterion 27's notice. A receiver test proves `nothing_queued` only for that exact first-attempt answer.
+
+## 33. Operator registered external channel sources
+
+<!-- @spec HTTP-INVOCATION-EXECUTION-33 -->
+
+Proposed in [Draft ADR 0305](../../adr/0305-operator-installed-http-source-proof-verifiers.md).
+
+The API selects the verifier through the protected registration for the UUID
+in a verified channel credential. An external source attests the receiver and
+binding generations, exact body digest, delivery ID and represented issuer
+and subject. The core checks them against the registration, credential and
+submission. Built-in channel kinds retain their established verifiers.
+
+Enqueue requires an explicit HTTP invocation role and a fresh external identity
+result naming the attested active human. A matching inactive observation
+deactivates the principal and revokes console sessions before refusing the
+turn. The core applies the live agent role and target binding caller list
+before claiming a delivery. A migrated role with neither an invocation filter
+nor a caller list on the target binding refuses. The existing guarded append
+seals the original identity and payload. The worker's current authority check
+requires the corresponding registration and applies both current policies to
+the same represented identity. A tenant matched registration keeps the API,
+worker and approval classifiers on the HTTP path even if the tenant's HTTP
+identity selection is unset. A removed grant, unavailable authority,
+unsupported approval origin or mismatched registration fails closed.

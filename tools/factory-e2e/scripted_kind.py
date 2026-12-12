@@ -168,6 +168,7 @@ def scripted_values(
     ca_configmap: str,
     runner_image: str,
     slack_api_base_url: str | None = None,
+    image_tag: str | None = None,
 ) -> dict[str, Any]:
     """Candidate chart values using only the disposable external endpoints.
 
@@ -199,6 +200,9 @@ def scripted_values(
         consumer_controller=False,
         local_images=True,
     )
+    if image_tag is not None:
+        for component in ("api", "worker", "ui", "dispatcher"):
+            values[component]["image"]["tag"] = image_tag
     values["api"].update(githubApiUrl=github_api, githubCloneBase=clone_base)
     # The factory reads the stub through its own code host and tracker entries.
     for entry in (*values["factory"]["codeHosts"], *values["factory"]["trackers"]):
@@ -649,12 +653,22 @@ class ScriptedRun:
                 f"curie-{component}:facts-{self.run_id}" for component in ("api", "worker", "ui")
             )
         )
+        self.owned_build_tag: str | None = None
+        self.runner_source = "curie-runner:latest"
+        if args.build_images and args.scenario != "facts":
+            prefix = "publication" if args.scenario == "publication" else "scripted"
+            self.owned_build_tag = f"{prefix}-{self.run_id}"
+            self.runner_source = f"curie-runner:{self.owned_build_tag}"
+            self.image_refs = tuple(
+                f"{image.rsplit(':', 1)[0]}:{self.owned_build_tag}" for image in self.image_refs
+            )
         self.created_images: list[str] = []
         self.facts_runner_images: dict[str, str] = {}
         self.cluster = f"curie-factory-scripted-{self.run_id}"
         self.context = f"kind-{self.cluster}"
         self.registry = f"{self.cluster}-registry"
         self.namespace = "curie"
+        self.release = "curie"
         self.evidence_path = REPO_ROOT / f"target/factory-e2e/scripted-{self.run_id}.json"
         self.evidence: dict[str, Any] = {
             "result": "failed",
@@ -1300,24 +1314,26 @@ class ScriptedRun:
                 components.append(GATEWAY_COMPONENT)
             for component in components:
                 self.check_disk(f"building {component}")
+                tag = self.owned_build_tag or "local"
+                if self.args.scenario == "facts":
+                    tag = f"facts-{self.run_id}"
+                image = f"curie-{component}:{tag}"
                 self.command(
                     "docker",
                     "build",
                     "-f",
                     f"apps/{component}/Dockerfile",
                     "-t",
-                    f"curie-{component}:facts-{self.run_id}"
-                    if self.args.scenario == "facts"
-                    else f"curie-{component}:local",
+                    image,
                     ".",
                     timeout=1800,
                 )
                 if self.args.scenario == "facts":
-                    self.created_images.append(f"curie-{component}:facts-{self.run_id}")
+                    self.created_images.append(image)
                 self.check_disk(f"built {component}")
             if self.args.scenario != "facts":
                 self.check_disk("building runner")
-                self.command(self.curie, "build", "--tag", "curie-runner:latest", timeout=1800)
+                self.command(self.curie, "build", "--tag", self.runner_source, timeout=1800)
                 self.check_disk("built runner")
         for image in self.image_refs:
             try:
@@ -1398,7 +1414,7 @@ class ScriptedRun:
         # run's own registry before the chart names it.
         runner_image = f"{registry_ref}/curie-runner"
         if self.args.scenario != "facts":
-            self.command("docker", "tag", "curie-runner:latest", f"{runner_image}:latest")
+            self.command("docker", "tag", self.runner_source, f"{runner_image}:latest")
             self.command("docker", "push", f"{runner_image}:latest", timeout=900)
         else:
             self.build_facts_runner_images(registry_ref)
@@ -1411,7 +1427,7 @@ class ScriptedRun:
             self.workdir / "github",
             recording,
             host=callback,
-            seed_tree=FIXTURE,
+            seed_tree=self.fixture_tree(),
             issue_file=ISSUE,
         )
         self.stub.start()
@@ -1493,6 +1509,7 @@ class ScriptedRun:
             ca_configmap="github-stub-ca",
             runner_image=runner_image,
             slack_api_base_url=None if self.slack is None else self.slack.base_url,
+            image_tag=self.owned_build_tag,
         )
         if self.jira_stub is not None:
             token_file = self.workdir / "jira-token"
@@ -1559,7 +1576,7 @@ class ScriptedRun:
             "--kube-context",
             self.context,
             "install",
-            "curie",
+            self.release,
             "charts/curie",
             "-n",
             self.namespace,
@@ -1571,13 +1588,13 @@ class ScriptedRun:
             "15m",
             timeout=1000,
         )
-        for deployment in ("curie-api", "curie-worker", "curie-ui"):
+        for component in ("api", "worker", "ui"):
             self.kubectl(
                 "-n",
                 self.namespace,
                 "rollout",
                 "status",
-                f"deployment/{deployment}",
+                f"deployment/{self.release}-{component}",
                 "--timeout=300s",
             )
         if self.args.scenario == "facts":
@@ -1628,7 +1645,7 @@ class ScriptedRun:
         self.stub._put("issue", 3815, issue)
         self.stub._label_event(3815, "factory", "labeled", github.HUMAN)
 
-    def bind_slack(self) -> None:
+    def bind_slack(self, *, public: bool = False) -> None:
         """Bind the factory agent to the Slack channel the recorder stands in for."""
 
         if not self.gateway_enabled():
@@ -1637,14 +1654,15 @@ class ScriptedRun:
             raise ScriptedScenarioError("the Slack recorder did not start")
         self.kubectl(
             "-n", self.namespace, "rollout", "status",
-            "deployment/curie-channel-gateway", "--timeout=300s",
+            f"deployment/{self.release}-channel-gateway", "--timeout=300s",
         )
         agent = self.evidence["agent_id"]
         headers = {"X-API-Key": self.env["CURIE_API_KEY"]}
+        field = "factory_public_slack_channel" if public else "factory_slack_channel"
         for method, path, body in (
             ("POST", f"/agents/{agent}/channels",
              {"kind": "slack", "address": scenario.SLACK_CHANNEL}),
-            ("PATCH", f"/agents/{agent}", {"factory_slack_channel": scenario.SLACK_CHANNEL}),
+            ("PATCH", f"/agents/{agent}", {field: scenario.SLACK_CHANNEL}),
         ):
             status, _ = fe.http_json(
                 method, self.env["CURIE_API_URL"] + path, headers=headers, body=body
@@ -1735,11 +1753,21 @@ class ScriptedRun:
 
         return True
 
+    def fixture_tree(self) -> Path:
+        return FIXTURE
+
     def before_install(self, registry_ref: str) -> None:
         """After the namespace and the app Secret exist, before ``helm install``."""
 
     def extend_install_values(self, values: dict[str, Any]) -> None:
         """Change the chart values in place, after the scenario's own changes."""
+
+        if self.args.scenario == "publication" and self.owned_build_tag:
+            components = ["api", "worker", "ui"]
+            if self.gateway_enabled():
+                components.append(GATEWAY_COMPONENT)
+            for component in components:
+                values[component]["image"]["tag"] = self.owned_build_tag
 
     def before_label(self, github: Any) -> None:
         """After ``deploy``, before issue 3815 gets its label."""
@@ -1821,7 +1849,7 @@ class ScriptedRun:
             "-n",
             self.namespace,
             "get",
-            "deployment/curie-worker",
+            f"deployment/{self.release}-worker",
             "-o",
             'jsonpath={.spec.template.spec.containers[?(@.name=="worker")].env[?(@.name=="CURIE_PUBLICATION_NAMESPACE")].value}',
             timeout=10,
@@ -1842,7 +1870,8 @@ class ScriptedRun:
         )
         return json.loads(
             self.kubectl(
-                "-n", self.namespace, "exec", "deployment/curie-api", "--", "python", "-c", code
+                "-n", self.namespace, "exec", f"deployment/{self.release}-api",
+                "--", "python", "-c", code
             )
         )
 
@@ -1868,10 +1897,9 @@ class ScriptedRun:
             3815, body, author={"id": 6602, "login": "reader", "type": "User"}
         )
         self.wait_facts(str(writer["id"]))
-        self.kubectl("-n", self.namespace, "rollout", "restart", "deployment/curie-api")
-        self.kubectl(
-            "-n", self.namespace, "rollout", "status", "deployment/curie-api", "--timeout=300s"
-        )
+        api = f"deployment/{self.release}-api"
+        self.kubectl("-n", self.namespace, "rollout", "restart", api)
+        self.kubectl("-n", self.namespace, "rollout", "status", api, "--timeout=300s")
         # A fresh request forces a completed post-restart poll, so this is not
         # an instantaneous count of a pre-restart comment.
         changed = body.replace('["uv"]', '["jq"]')
@@ -2007,7 +2035,9 @@ class ScriptedRun:
     def deploy(self, registry_ref: str) -> None:
         assert self.workdir is not None
         secret = json.loads(
-            self.kubectl("-n", self.namespace, "get", "secret", "curie-secrets", "-o", "json")
+            self.kubectl(
+                "-n", self.namespace, "get", "secret", f"{self.release}-secrets", "-o", "json"
+            )
         )
         api_key = base64.b64decode(secret["data"]["apiKey"]).decode()
         self.secrets.append(api_key)
@@ -2035,7 +2065,7 @@ class ScriptedRun:
                 "-n",
                 self.namespace,
                 "port-forward",
-                "svc/curie-api",
+                f"svc/{self.release}-api",
                 ":8000",
                 "--address",
                 "127.0.0.1",
@@ -2075,7 +2105,7 @@ class ScriptedRun:
         self.evidence["agent_id"] = agent["id"]
         bundle = self.workdir / "bundle"
         shutil.copytree(REPO_ROOT / "examples/dark-factory", bundle)
-        layer_bytes = kind_images.runner_layer_budget(self.command, "curie-runner:latest")
+        layer_bytes = kind_images.runner_layer_budget(self.command, self.runner_source)
         self.check_disk("building the runner layer", required_bytes=layer_bytes)
         runner_base = f"{registry_ref}/curie-runner:latest"
         self.command(
@@ -2092,7 +2122,7 @@ class ScriptedRun:
             timeout=900,
         )
         self.check_disk("built runner layer", required_bytes=layer_bytes)
-        common = ["--namespace", self.namespace, "--release", "curie", "--api-url", api_url]
+        common = ["--namespace", self.namespace, "--release", self.release, "--api-url", api_url]
         self.command(
             self.curie,
             "cluster",
@@ -2130,6 +2160,7 @@ class ScriptedRun:
         assert self.install_started is not None
         advanced = False
         next_publication_probe = 0.0
+        observed_nonfinal = 0
         while time.monotonic() < self.deadline:
             if self.record_error is not None:
                 raise ScriptedScenarioError(self.record_error)
@@ -2140,6 +2171,11 @@ class ScriptedRun:
             # The status comment binds both the SQL observations and the
             # fixture clock to this issue's actual execution request.
             comments = [row for row in self.stub._rows("comment") if row["issue_number"] == 3815]
+            for row in comments:
+                if fe._NOTICE_MARKER.search(row["body"]) and fe._NOTICE_FINAL not in row["body"]:
+                    if not row["body"].startswith("Curie · "):
+                        raise ScriptedScenarioError("non-final status does not start with Curie · ")
+                    observed_nonfinal += 1
             request_ids = {
                 str(uuid.UUID(match.group(1)))
                 for row in comments
@@ -2163,6 +2199,9 @@ class ScriptedRun:
                         advanced = True
             final = [row for row in comments if fe._NOTICE_FINAL in row["body"]]
             if final:
+                if not observed_nonfinal:
+                    raise ScriptedScenarioError("no non-final status comment was observed")
+                self.evidence["observed_nonfinal_statuses"] = observed_nonfinal
                 self.evidence["elapsed_seconds"] = time.monotonic() - self.install_started
                 self.evidence["final_comment"] = final[0]
                 self.evidence["final_comment_count"] = len(final)
@@ -2266,7 +2305,7 @@ class ScriptedRun:
             "-n",
             self.namespace,
             "exec",
-            "statefulset/curie-postgres",
+            f"statefulset/{self.release}-postgres",
             "--",
             "psql",
             "-U",
@@ -2342,6 +2381,10 @@ class ScriptedRun:
         self.evidence["decision_count"] = assert_pull_request_decisions(
             self.workdir / "bundle", pull
         )
+        if self.evidence["decision_count"] <= 0 or self.evidence["decision_count"] != 2:
+            raise ScriptedScenarioError("expected two parsed decisions")
+        if "<summary>2 calls I made on my own</summary>" not in pull.get("body", ""):
+            raise ScriptedScenarioError("pull request is missing the two-call summary")
         status, files = self.stub._rest(
             "GET", f"/repos/acme-corp/acme-bot/pulls/{pull['number']}/files", {}, {}
         )
@@ -2353,6 +2396,10 @@ class ScriptedRun:
         if self.evidence["final_comment_count"] != 1 or pull["html_url"] not in final["body"]:
             raise ScriptedScenarioError(
                 "expected one final issue comment naming the pull request URL"
+            )
+        if final["body"].splitlines()[0] != f"Curie · ready for review: {pull['html_url']}":
+            raise ScriptedScenarioError(
+                "final status does not start with the ready-for-review line"
             )
         if self.evidence["elapsed_seconds"] > BOUND_SECONDS:
             raise ScriptedScenarioError("factory scenario exceeded 2400 seconds")
@@ -2532,7 +2579,9 @@ class ScriptedRun:
                 audit = service.unexpected if service is self.model else service.unknown_requests
                 # A model audit entry carries the turn's input text. The Jira
                 # leg uploads its evidence publicly, so it records the count.
-                public = service is self.model and self.jira_enabled()
+                public = service is self.model and (
+                    self.jira_enabled() or self.args.scenario in {"slack-steering", "slack-voice"}
+                )
                 self.evidence[field] = len(audit) if public else audit
                 port = service.port
                 host = service.host
@@ -2643,6 +2692,19 @@ class ScriptedRun:
                 sqlite3.Error,
             ) as exc:
                 errors.append(str(exc))
+        if self.owned_build_tag:
+            try:
+                args = (
+                    "docker", "image", "ls", "--format", "{{.Repository}}:{{.Tag}}",
+                    "--filter", f"reference=curie-*:{self.owned_build_tag}",
+                )
+                tags = set(self.command(*args).split()).intersection(self.image_refs)
+                if tags:
+                    self.command("docker", "image", "rm", *sorted(tags))
+                if set(self.command(*args).split()).intersection(self.image_refs):
+                    errors.append("owned candidate image tags remain after teardown")
+            except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
+                errors.append(str(exc))
         if self.created_images:
             try:
                 self.command("docker", "image", "rm", *self.created_images)
@@ -2714,6 +2776,14 @@ def main(args: argparse.Namespace) -> int:
             from learned_rules_run import LearnedRulesRun
 
             run: ScriptedRun = LearnedRulesRun(args)
+        elif args.scenario == "slack-voice":
+            from slack_voice_run import SlackVoiceRun
+
+            run = SlackVoiceRun(args)
+        elif args.scenario == "slack-steering":
+            from slack_steering_run import SlackSteeringRun
+
+            run = SlackSteeringRun(args)
         else:
             run = ScriptedRun(args)
     except fe.ConfigError as exc:

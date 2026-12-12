@@ -14,10 +14,10 @@ structure and wiring detail in `apps/ui/README.md`.
   mode and no `isWired()` branch** (#542). Every view fetches from `apps/api`;
   a fresh workspace degrades honestly (empty lists, zero metrics).
 - **Not everything is wired yet, but unwired surfaces are honest stubs, never
-  demo data.** Create-agent + Deploy, Agents/Fleet, Runs/Traces, Metrics, Logs,
-  Cost, Memory, Versions, and Evals call the real API (Evals reads
-  `GET /evals/matrix` in `src/views/wired/WiredEvals.tsx`). Usage and the Workspace
-  settings section render a `ComingSoon` placeholder (`src/views/wired/WiredStubs.tsx`). Before
+  demo data.** Create-agent + Deploy, Agents/Fleet, Memory, Versions, Approvals
+  (with Cost and the kill switch), and Evals call the real API (Evals reads `GET /evals/matrix` in
+  `src/views/wired/WiredEvals.tsx`). The Workspace settings section renders a
+  `ComingSoon` placeholder (`src/views/wired/WiredStubs.tsx`). Before
   wiring one of these, check `apps/ui/README.md`'s "Not wired yet" list; when
   the endpoint does not exist yet, keep the honest stub rather than inventing
   data.
@@ -27,12 +27,6 @@ structure and wiring detail in `apps/ui/README.md`.
   prefix. Do not add a cross-origin fetch to `apps/api`; if a new surface
   genuinely needs CORS, that is an `apps/api` change to raise with its
   owner, not a workaround in the UI.
-- **The Metrics tab intentionally diverges from the design canon.** The
-  canon shows a PromQL query bar; the real API is Langfuse aggregates with
-  no Prometheus, so the wired view keeps the card-grid/hero-chart layout but
-  swaps the PromQL bar for an honest `langfuse {...}` descriptor. This is a
-  deliberate, documented divergence (see `apps/ui/README.md`) -- do not "fix"
-  it back toward the canon without checking why it diverged.
 - **The demo-controls bar from the design is deliberately not shipped**, and the
   `?state=N` / `?dev=1` fixture-state switcher was removed with the fixtures
   (#542). Do not reintroduce a demo/state-seeding surface.

@@ -1,0 +1,39 @@
+# Mirrors the `ui` job of the real .github/workflows/ci.yaml: the workflow name,
+# the nightly dispatch input, the job name and the order of the steps the fixture
+# shares with it. Vitest runs the package test script with its default
+# reporters, so on GitHub Actions it writes one failure annotation per failed
+# test, titled "<file> > <test name>". A Vitest failure skips Build and E2E, as
+# it does in the real job. tests/test_proactive_ci.py holds the two together.
+name: CI
+on:
+  workflow_dispatch:
+    inputs:
+      nightly:
+        description: Run the nightly kind jobs
+        required: false
+        type: boolean
+        default: false
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  ui:
+    name: UI (lint + vitest + build + Playwright)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Install dependencies
+        run: npm ci
+      - name: Lint
+        run: npm run lint
+      - name: Unit tests (vitest)
+        run: npm test
+      - name: Build
+        run: npm run build
+      - name: E2E (Playwright, stackless)
+        run: |
+          npm exec -- playwright install --with-deps chromium
+          npm exec -- playwright test

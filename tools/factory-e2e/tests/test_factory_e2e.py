@@ -664,6 +664,61 @@ def test_model_base_url_without_a_key_dials_the_proxy(tmp_path: Path) -> None:
     assert values["worker"]["extraEnv"][0]["name"] == "CURIE_MODEL_BASE_URL"
 
 
+@pytest.mark.parametrize(
+    "proxy,api_key,configured,reviewer",
+    [
+        (True, None, None, "claude-opus-5-5"),
+        (True, None, "claude-sonnet-5-5", "claude-sonnet-5-5"),
+        (True, "key", None, "claude-opus-5-5"),
+        (False, "key", None, None),
+    ],
+)
+def test_proxy_deploy_pins_reviewer(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    proxy: bool,
+    api_key: str | None,
+    configured: str | None,
+    reviewer: str | None,
+) -> None:
+    env = {"CURIE_FACTORY_MODEL_BASE_URL": "http://10.1.2.3:8080"} if proxy else {}
+    if api_key:
+        env["CURIE_FACTORY_MODEL_API_KEY"] = api_key
+    config = _config(tmp_path, **env)
+    p = fe.Preflight(
+        config,
+        repo_root=REPO_ROOT,
+        candidate="a" * 40,
+        namespace="test",
+        evidence_path=tmp_path / "evidence.json",
+        admission_timeout=1,
+    )
+    bundle = tmp_path / "bundle"
+    (bundle / ".claude-plugin").mkdir(parents=True)
+    (bundle / ".claude-plugin" / "plugin.json").write_text('{"name":"test","version":"1"}')
+    p.chart_dir = tmp_path
+    if configured:
+        monkeypatch.setenv("CURIE_FACTORY_REVIEWER_MODEL", configured)
+    else:
+        monkeypatch.delenv("CURIE_FACTORY_REVIEWER_MODEL", raising=False)
+    monkeypatch.setattr(p, "build_runner_layer", lambda _: bundle)
+    monkeypatch.setattr(p, "_write_kubeconfig", lambda: tmp_path / "kubeconfig")
+    monkeypatch.setattr(p, "_curie_config_dir", lambda: tmp_path)
+    calls: list[list[str]] = []
+    monkeypatch.setattr(p, "_curie", lambda args, env, secrets: calls.append(args))
+    try:
+        p.deploy_bundle(github_token=False)
+        overrides = [call for call in calls if call[:2] == ["cluster", "overrides"]]
+        if reviewer:
+            assert len(overrides) == 1
+            assert overrides[0][2:5] == [fe.FACTORY_AGENT, "--reviewer-model", reviewer]
+            assert p.evidence["steps"][-1]["reviewer_model"] == reviewer
+        else:
+            assert overrides == []
+    finally:
+        shutil.rmtree(p.workdir)
+
+
 def test_model_base_url_hostname_is_refused(tmp_path: Path) -> None:
     config = _config(tmp_path, CURIE_FACTORY_MODEL_BASE_URL="http://model.example.com:8080")
     with pytest.raises(fe.ConfigError, match="proxy pod IP"):
@@ -1108,6 +1163,53 @@ def test_chart_renders_the_real_model_from_install_values(tmp_path: Path) -> Non
     assert "CURIE_FAKE_MODEL" not in template
     assert f"- name: CURIE_MODEL\n              value: {json.dumps(config.model)}" in template
 
+
+@pytest.mark.parametrize("key", [None, "sk-ant-oat-example", "unrecognized-key"])
+def test_model_usage_does_not_send_non_openrouter_credentials(
+    key: str | None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    preflight = object.__new__(fe.Preflight)
+    preflight.config = type("Config", (), {"model_api_key": key})()
+
+    def refuse_request(*args: Any, **kwargs: Any) -> Any:
+        pytest.fail("non-OpenRouter credentials must not be sent to OpenRouter")
+
+    monkeypatch.setattr(fe, "http_json", refuse_request)
+    assert preflight.model_usage() is None
+
+
+def test_model_usage_reads_openrouter_usage(monkeypatch: pytest.MonkeyPatch) -> None:
+    preflight = object.__new__(fe.Preflight)
+    preflight.config = type("Config", (), {"model_api_key": "sk-or-example"})()
+    requests: list[tuple[str, str, dict[str, str]]] = []
+
+    def fake_request(method: str, url: str, *, headers: dict[str, str]) -> tuple[int, Any]:
+        requests.append((method, url, headers))
+        return 200, {"data": {"usage": 1.25}}
+
+    monkeypatch.setattr(fe, "http_json", fake_request)
+    assert preflight.model_usage() == 1.25
+    assert requests == [("GET", fe.OPENROUTER_KEY_URL, {"Authorization": "Bearer sk-or-example"})]
+
+
+@pytest.mark.parametrize(
+    ("key", "expected_host"),
+    [("sk-or-example", "openrouter.ai"), ("sk-ant-oat-example", "api.anthropic.com")],
+)
+def test_model_egress_resolves_the_credential_provider(
+    key: str, expected_host: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    preflight = object.__new__(fe.Preflight)
+    preflight.config = type("Config", (), {"model_api_key": key})()
+    hosts: list[str] = []
+
+    def resolve(host: str, *_args: Any) -> list[Any]:
+        hosts.append(host)
+        return [(None, None, None, None, ("192.0.2.4", 443))]
+
+    monkeypatch.setattr(fe.socket, "getaddrinfo", resolve)
+    assert preflight.model_provider_cidrs() == ["192.0.2.4/32"]
+    assert hosts == [expected_host]
 
 def test_usage_record_waits_for_the_counter_and_reports_a_positive_delta() -> None:
     readings = iter([10.0, 10.0, 10.25])
@@ -2507,8 +2609,8 @@ def test_install_creates_the_crds_it_adds_already_labelled_before_helm(
 
     def kubectl(*args: str, check: bool = True) -> str:
         if args[0] == "label":
-            assert args[1:] == ("--local", "-f", str(manifest), fe.OWNER_LABEL, "-o", "yaml")
-            return "labelled-crd-yaml"
+            assert args[1:] == ("--local", "-f", str(manifest), fe.OWNER_LABEL, "-o", "json")
+            return json.dumps({"metadata": {"labels": dict([fe.OWNER_LABEL.split("=", 1)])}})
         if args[0] == "wait":
             # Both waits name the same resource; args[1] tells them apart.
             order.append(f"wait {args[1]} {args[2]}")
@@ -2516,7 +2618,11 @@ def test_install_creates_the_crds_it_adds_already_labelled_before_helm(
 
     def fake_run(argv: list[str], *, check: bool = True, input_text: str | None = None) -> str:
         if "create" in argv:
-            assert input_text == "labelled-crd-yaml"
+            assert input_text is not None
+            assert json.loads(input_text)["metadata"] == {
+                "labels": dict([fe.OWNER_LABEL.split("=", 1)]),
+                "annotations": {fe.RUN_ANNOTATION: preflight.run_id},
+            }
             order.append("create crd")
         if "install" in argv:
             order.append("helm install")
@@ -2567,7 +2673,8 @@ def test_install_waits_for_each_created_crds_accepted_plural_before_the_establis
         if args[0] == "wait":
             waits.append(list(args))
         if args[0] == "label":
-            return "labelled-crd-yaml"
+            assert args[-2:] == ("-o", "json")
+            return json.dumps({"metadata": {"labels": dict([fe.OWNER_LABEL.split("=", 1)])}})
         return ""
 
     def fake_run(argv: list[str], *, check: bool = True, input_text: str | None = None) -> str:
@@ -2579,7 +2686,7 @@ def test_install_waits_for_each_created_crds_accepted_plural_before_the_establis
     monkeypatch.setattr(preflight, "egress_cidrs", lambda: [])
     monkeypatch.setattr(preflight, "kubectl", kubectl)
     monkeypatch.setattr(fe, "run", fake_run)
-    with pytest.raises(fe.PreflightFailed):
+    with pytest.raises(fe.PreflightFailed, match="helm install stopped by the test"):
         preflight.install()
     assert waits == [
         [
@@ -2697,7 +2804,7 @@ def _install_until_helm(
                 raise controller
             return controller
         if args[0] == "label":
-            return "labelled-crd-yaml"
+            return json.dumps({"metadata": {}})
         if "create" in args:
             order.append("create secret")
         return ""
@@ -2881,6 +2988,53 @@ def test_check_app_names_a_missing_ci_permission(
     assert "accept the permission update" in message
 
 
+@pytest.mark.parametrize("actions", ["read", None], ids=["actions_read", "actions_absent"])
+def test_check_app_scheduled_repair_names_missing_actions_write(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, actions: str | None
+) -> None:
+    env = _env(_app_dir(tmp_path))
+    env["CURIE_FACTORY_OPERATOR_LOGIN"] = "operator"
+    preflight = _preflight(tmp_path, env)
+    granted = {"checks": "read", "statuses": "read"}
+    if actions is not None:
+        granted["actions"] = actions
+    monkeypatch.setattr(
+        preflight, "as_app", lambda method, path, body=None: (200, {"permissions": granted})
+    )
+
+    def refuse_actor(method: str, path: str, body: Any = None) -> tuple[int, Any]:
+        raise AssertionError("actor checks run only after CI permissions pass")
+
+    monkeypatch.setattr(preflight, "as_actor", refuse_actor)
+    with pytest.raises(fe.PreflightFailed, match="Actions: Read and write") as raised:
+        preflight.check_app(scheduled_repair=True)
+    message = str(raised.value)
+    assert "Checks: read" not in message
+    assert "Commit statuses: read" not in message
+    assert "set Actions to Read and write" in message
+    assert "accept the permission update" in message
+
+    # Without the flag the same installation passes the CI permission check:
+    # Actions write is required only for scheduled repair.
+    actor_calls: list[str] = []
+
+    def actor(method: str, path: str, body: Any = None) -> tuple[int, Any]:
+        actor_calls.append(path)
+        if path == "/user":
+            return 200, {"login": "factory-actor"}
+        return 200, {"id": 7, "default_branch": "main", "permissions": {"push": True}}
+
+    monkeypatch.setattr(preflight, "as_actor", actor)
+    preflight.check_app()
+    assert actor_calls[:2] == [f"/repos/{preflight.config.repo}", "/user"]
+
+    # With Actions write, the scheduled repair preflight passes too.
+    granted["actions"] = "write"
+    actor_calls.clear()
+    preflight.check_app(scheduled_repair=True)
+    assert actor_calls[:2] == [f"/repos/{preflight.config.repo}", "/user"]
+
+
 def test_only_the_default_model_gets_a_context_window_by_default(tmp_path: Path) -> None:
     config = fe.FactoryConfig(
         kube_context="scratch-cluster",
@@ -2944,6 +3098,9 @@ def _early_stop_comment(message: str) -> str:
         card_url=None,
         pill_label="FAILED",
         phase_view=None,
+        final=True,
+        pr_url=None,
+        awaiting_answer=False,
         result=result_section("early_stop", pr_url=None, detail=message),
     )
 
@@ -3518,3 +3675,16 @@ def test_egress_cidrs_keeps_only_model_egress(
     env["CURIE_FACTORY_MODEL_API_KEY"] = "model-key-value"
     preflight = _preflight(tmp_path, env)
     assert preflight.egress_cidrs() == ["104.18.2.9/32", "104.18.3.9/32"]
+
+
+def test_subscription_model_egress_resolves_anthropic(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def resolve(host: str, port: int, *args: Any) -> list[Any]:
+        assert (host, port) == ("api.anthropic.com", 443)
+        return [(None, None, None, "", ("192.0.2.10", 443))]
+
+    monkeypatch.setattr(fe.socket, "getaddrinfo", resolve)
+    env = _env(_app_dir(tmp_path))
+    env["CURIE_FACTORY_MODEL_API_KEY"] = "sk-ant-oat-example"
+    assert _preflight(tmp_path, env).egress_cidrs() == ["192.0.2.10/32"]
