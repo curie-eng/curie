@@ -2,7 +2,7 @@
 
 Date: 2026-12-11
 
-Status: Draft
+Status: Accepted
 
 Tracked in [#6234](https://github.com/curie-eng/curie/issues/6234).
 
