@@ -226,6 +226,57 @@ async def _more_items(session: Any, agent: uuid.UUID, deployment: uuid.UUID) -> 
     }
 
 
+async def _work_type_items(session: Any, agent: uuid.UUID) -> dict[str, str]:
+    """Add one admitted typed item, one derived-backfill item and one untyped item.
+
+    The typed rows are stamped with the default team's seeded selected-issue
+    work type, so the stamp is the one the enrollment above created. The
+    untyped row carries no team and no work type, like every row seeded before
+    work types existed.
+    """
+
+    from curie_api.coworker_team_store import read_team_for_agent_in
+
+    team = await read_team_for_agent_in(session, agent)
+    if team is None or team.seeded_selected_work_type_id is None:
+        raise RuntimeError("the enrollment did not create the default team")
+    now = datetime.now(UTC)
+    ids = {key: uuid.uuid4() for key in ("typed", "derived", "untyped")}
+    stamps: dict[str, dict[str, Any]] = {
+        "typed": {
+            "team_id": team.id,
+            "work_type_id": team.seeded_selected_work_type_id,
+            "work_type_source": "admitted",
+            "autonomy_level_at_intake": 1,
+        },
+        "derived": {
+            "team_id": team.id,
+            "work_type_id": team.seeded_selected_work_type_id,
+            "work_type_source": "derived_backfill",
+        },
+        "untyped": {},
+    }
+    for issue, key in ((110, "typed"), (111, "derived"), (112, "untyped")):
+        session.add(_work_item(ids[key], agent, str(issue), **stamps[key]))
+    await session.flush()
+    for key in ids:
+        session.add(
+            ExecutionRequest(
+                id=uuid.uuid4(),
+                work_item_id=ids[key],
+                sequence=1,
+                **_ran(now, "failed", "deadline_halted"),
+            )
+        )
+    return {
+        **{f"{key}_work_item_id": str(value) for key, value in ids.items()},
+        "work_type_id": str(team.seeded_selected_work_type_id),
+        "work_type_name": next(
+            w.name for w in team.work_types if w.id == team.seeded_selected_work_type_id
+        ),
+    }
+
+
 async def _facts(agent: uuid.UUID, deployment: uuid.UUID) -> dict[str, str]:
     selected, scheduled, selected_request, scheduled_request, decision = (
         uuid.uuid4() for _ in range(5)
@@ -434,6 +485,7 @@ async def _facts(agent: uuid.UUID, deployment: uuid.UUID) -> dict[str, str]:
             )
             await session.flush()
             terminal = await _more_items(session, agent, deployment)
+            terminal.update(await _work_type_items(session, agent))
             if not await mark_github_posted(
                 session, decision, "77001", "c" * 64, state="outstanding", question_version=1
             ):
