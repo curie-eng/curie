@@ -174,8 +174,16 @@ async def resolve_work_type_policy_in(
     autonomy_override: int | None
 
     if work_type_id is not None:
+        agent_tenant_id = await session.scalar(
+            select(Agent.tenant_id).where(Agent.id == agent_id)
+        )
+        if agent_tenant_id is None:
+            return None
         wt_team_id = await session.scalar(
-            select(CoworkerWorkType.team_id).where(CoworkerWorkType.id == work_type_id)
+            select(CoworkerWorkType.team_id).where(
+                CoworkerWorkType.id == work_type_id,
+                CoworkerWorkType.tenant_id == agent_tenant_id,
+            )
         )
         if wt_team_id is None:
             return None
@@ -197,6 +205,7 @@ async def resolve_work_type_policy_in(
                 .join(CoworkerWorkType, CoworkerWorkType.team_id == CoworkerTeam.id)
                 .where(
                     CoworkerTeam.id == wt_team_id,
+                    CoworkerTeam.tenant_id == agent_tenant_id,
                     CoworkerWorkType.id == work_type_id,
                 )
             )
@@ -273,7 +282,6 @@ async def spans_other_repositories_in(
     target_path = repository.path.strip().lower()
     target_kind = repository.kind.strip().lower()
     target_host = repository.host.strip().lower()
-    target_project_id = repository.project_id.strip()
 
     scope_rows = (
         await session.execute(
@@ -292,8 +300,7 @@ async def spans_other_repositories_in(
             return True
         if host.strip() and host.strip().lower() != target_host:
             return True
-        ext = external_id.strip()
-        if ext.lower() != target_path and ext != target_project_id:
+        if external_id.strip().lower() != target_path:
             return True
 
     channel_rows = (
