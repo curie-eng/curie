@@ -1,16 +1,23 @@
 """Migrations 0213 and 0214: co-worker teams, work types, triggers, and work-item links (ADR 0307).
 
 Real Postgres, driven through Alembic from revision 0212 through 0214, plus
-ORM round-trip checks and the full constraint rejection matrix.
+invalid-index retry recovery, delete-agent lock contention, ORM round-trip
+checks, and the full constraint rejection matrix asserting exact constraint
+names.
 """
 
 from __future__ import annotations
 
 import asyncio
+import threading
+import time
 import uuid
+from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime
 from typing import Any
 
+import asyncpg
 import pytest
 from _migration_support import (
     IsolatedMigrationDb,
@@ -33,7 +40,7 @@ from curie_api.models import (
     CoworkerWorkTypeTrigger,
     WorkItem,
 )
-from sqlalchemy import select
+from sqlalchemy import make_url, select, text
 from sqlalchemy.exc import DBAPIError, IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
 from sqlalchemy.pool import NullPool
@@ -42,6 +49,7 @@ BELOW = "0212"
 REV_DDL = "0213"
 REV_VALIDATE = "0214"
 STAMP = datetime(2026, 12, 13, 12, 0, tzinfo=UTC)
+BOUND_SECONDS = 15.0
 
 NEW_TABLES = (
     "coworker_teams",
@@ -101,47 +109,6 @@ def _scheduled_item_terminal_ck_valid() -> bool:
     return bool(rows[0][0])
 
 
-def _scheduled_item(
-    agent_id: uuid.UUID,
-    *,
-    key: str,
-    terminal_reason: str | None = None,
-    terminal_at: datetime | None = None,
-    settled_at: datetime | None = None,
-) -> uuid.UUID:
-    item_id = uuid.uuid4()
-    sql_rows(
-        "INSERT INTO curie.factory_scheduled_items ("
-        "id, code_host_kind, code_host_host, repository_project_id, repository_path, "
-        "work_item_key, generation, agent_id, binding_id, request_id, "
-        "policy_level, policy_version, policy_source, wrapper_workflow_id, wrapper_run_id, "
-        "wrapper_attempt, cron, target_ref, child_workflow_id, child_run_id, child_attempt, "
-        "job, assertion, head_sha, failed_at, failed_head_sha, "
-        "terminal_reason, terminal_at, settled_at"
-        ") VALUES ("
-        ":id, 'github', 'github.com', '101', 'acme-corp/acme-bot', "
-        ":key, 1, :agent, :binding, :req, "
-        "2, 1, 'default', 7, 100, "
-        "1, '0 * * * *', 'main', 8, 200, 1, "
-        "'test', 'unit', 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', :ts, "
-        "'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', "
-        ":reason, :terminal_at, :settled_at"
-        ")",
-        {
-            "id": item_id,
-            "key": key,
-            "agent": agent_id,
-            "binding": uuid.uuid4(),
-            "req": uuid.uuid4(),
-            "ts": STAMP,
-            "reason": terminal_reason,
-            "terminal_at": terminal_at,
-            "settled_at": settled_at,
-        },
-    )
-    return item_id
-
-
 def _index_validity(index_name: str) -> bool | None:
     rows = sql_rows(
         "SELECT i.indisvalid "
@@ -152,6 +119,38 @@ def _index_validity(index_name: str) -> bool | None:
         {"name": index_name},
     )
     return bool(rows[0][0]) if rows else None
+
+
+def _pg_error_detail(exc: IntegrityError) -> tuple[str | None, str | None]:
+    orig = exc.orig
+    cause = getattr(orig, "__cause__", orig)
+    constraint = getattr(cause, "constraint_name", None)
+    column = getattr(cause, "column_name", None)
+    return (
+        str(constraint) if constraint is not None else None,
+        str(column) if column is not None else None,
+    )
+
+
+def _assert_rejected(
+    action: Callable[[], Any],
+    *,
+    constraint: str | None = None,
+    not_null_column: str | None = None,
+) -> None:
+    with pytest.raises(IntegrityError) as caught:
+        action()
+    actual_constraint, actual_column = _pg_error_detail(caught.value)
+    if constraint is not None:
+        assert actual_constraint == constraint, (
+            f"expected constraint {constraint!r}, got {actual_constraint!r} "
+            f"(column={actual_column!r}): {caught.value}"
+        )
+    if not_null_column is not None:
+        assert actual_column == not_null_column, (
+            f"expected NOT NULL on column {not_null_column!r}, got {actual_column!r} "
+            f"(constraint={actual_constraint!r}): {caught.value}"
+        )
 
 
 def _tenant(label: str | None = None) -> uuid.UUID:
@@ -183,7 +182,7 @@ def _agent(tenant_id: uuid.UUID, name: str | None = None) -> uuid.UUID:
     return agent_id
 
 
-def _team(tenant_id: uuid.UUID, **overrides: Any) -> uuid.UUID:
+def _team(tenant_id: uuid.UUID | None, **overrides: Any) -> uuid.UUID:
     team_id = overrides.pop("id", uuid.uuid4())
     row: dict[str, Any] = {
         "id": team_id,
@@ -276,6 +275,59 @@ def _work_item(
     return uuid.UUID(str(item_id))
 
 
+def _scheduled_item(
+    agent_id: uuid.UUID,
+    *,
+    key: str,
+    work_item_id: uuid.UUID | None = None,
+    issue_number: int | None = None,
+    terminal_reason: str | None = None,
+    terminal_at: datetime | None = None,
+    settled_at: datetime | None = None,
+) -> uuid.UUID:
+    item_id = uuid.uuid4()
+    sql_rows(
+        "INSERT INTO curie.factory_scheduled_items ("
+        "id, code_host_kind, code_host_host, repository_project_id, repository_path, "
+        "work_item_key, generation, agent_id, binding_id, request_id, "
+        "policy_level, policy_version, policy_source, wrapper_workflow_id, wrapper_run_id, "
+        "wrapper_attempt, cron, target_ref, child_workflow_id, child_run_id, child_attempt, "
+        "job, assertion, head_sha, failed_at, failed_head_sha, "
+        "issue_number, work_item_id, terminal_reason, terminal_at, settled_at"
+        ") VALUES ("
+        ":id, 'github', 'github.com', '101', 'acme-corp/acme-bot', "
+        ":key, 1, :agent, :binding, :req, "
+        "2, 1, 'default', 7, 100, "
+        "1, '0 * * * *', 'main', 8, 200, 1, "
+        "'test', 'unit', 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', :ts, "
+        "'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', "
+        ":issue_number, :work_item_id, :reason, :terminal_at, :settled_at"
+        ")",
+        {
+            "id": item_id,
+            "key": key,
+            "agent": agent_id,
+            "binding": uuid.uuid4(),
+            "req": uuid.uuid4(),
+            "ts": STAMP,
+            "issue_number": issue_number,
+            "work_item_id": work_item_id,
+            "reason": terminal_reason,
+            "terminal_at": terminal_at,
+            "settled_at": settled_at,
+        },
+    )
+    return item_id
+
+
+def _asyncpg_dsn() -> str:
+    return (
+        make_url(get_settings().database_url)
+        .set(drivername="postgresql")
+        .render_as_string(hide_password=False)
+    )
+
+
 def test_upgrade_0212_to_0214_validates_constraints_and_downgrades_cleanly(
     isolated_migration_db: IsolatedMigrationDb,
 ) -> None:
@@ -284,9 +336,41 @@ def test_upgrade_0212_to_0214_validates_constraints_and_downgrades_cleanly(
     assert not (column_names("work_items") & NEW_WORK_ITEM_COLUMNS)
 
     tenant_id = _tenant()
-    agent_id = _agent(tenant_id)
+    agent_id = _agent(tenant_id, "acme-survivor")
     pre_existing_null_tenant = _work_item(agent_id, tenant_id=None, issue_num=1)
     pre_existing_tenanted = _work_item(agent_id, tenant_id=tenant_id, issue_num=2)
+    pre_existing_scheduled = _scheduled_item(
+        agent_id,
+        key="legacy-reason-ok",
+        terminal_reason="already_fixed",
+        terminal_at=STAMP,
+        settled_at=STAMP,
+    )
+
+    def assert_originals_intact(*, with_new_columns: bool) -> None:
+        assert sql_rows("SELECT id, name FROM curie.agents WHERE id = :id", {"id": agent_id}) == [
+            (agent_id, "acme-survivor")
+        ]
+        if with_new_columns:
+            assert sql_rows(
+                "SELECT id, tenant_id, team_id, work_type_id, work_type_source, "
+                "autonomy_level_at_intake FROM curie.work_items ORDER BY tracker_issue_id"
+            ) == [
+                (pre_existing_null_tenant, None, None, None, None, None),
+                (pre_existing_tenanted, tenant_id, None, None, None, None),
+            ]
+        else:
+            assert sql_rows(
+                "SELECT id, tenant_id FROM curie.work_items ORDER BY tracker_issue_id"
+            ) == [
+                (pre_existing_null_tenant, None),
+                (pre_existing_tenanted, tenant_id),
+            ]
+        assert sql_rows(
+            "SELECT id, work_item_key, terminal_reason, terminal_at, settled_at "
+            "FROM curie.factory_scheduled_items WHERE id = :id",
+            {"id": pre_existing_scheduled},
+        ) == [(pre_existing_scheduled, "legacy-reason-ok", "already_fixed", STAMP, STAMP)]
 
     cfg = alembic_config()
     command.upgrade(cfg, REV_DDL)
@@ -303,15 +387,7 @@ def test_upgrade_0212_to_0214_validates_constraints_and_downgrades_cleanly(
     assert _work_item_constraint_validity() == {name: True for name in WORK_ITEM_CONSTRAINTS}
     assert _scheduled_item_terminal_ck_valid() is True
     assert _index_validity("ix_work_items_team_work_type") is True
-
-    # Pre-existing rows (including null-tenant legacy rows) survive untouched.
-    assert sql_rows(
-        "SELECT id, tenant_id, team_id, work_type_id, work_type_source, autonomy_level_at_intake "
-        "FROM curie.work_items ORDER BY tracker_issue_id"
-    ) == [
-        (pre_existing_null_tenant, None, None, None, None, None),
-        (pre_existing_tenanted, tenant_id, None, None, None, None),
-    ]
+    assert_originals_intact(with_new_columns=True)
 
     # Downgrade 0214 -> 0213 drops only the concurrent index, and re-upgrade restores it.
     command.downgrade(cfg, REV_DDL)
@@ -322,35 +398,169 @@ def test_upgrade_0212_to_0214_validates_constraints_and_downgrades_cleanly(
     assert _index_validity("ix_work_items_team_work_type") is True
 
     # Full downgrade 0214 -> 0212 succeeds cleanly when no new data is present.
-    _scheduled_item(
-        agent_id,
-        key="legacy-reason-ok",
-        terminal_reason="already_fixed",
-        terminal_at=STAMP,
-        settled_at=STAMP,
-    )
     command.downgrade(cfg, BELOW)
     assert stamped_revision() == BELOW
     assert _existing_new_tables() == set()
     assert not (column_names("work_items") & NEW_WORK_ITEM_COLUMNS)
     assert _index_validity("ix_work_items_team_work_type") is None
     assert _scheduled_item_terminal_ck_valid() is True
+    assert_originals_intact(with_new_columns=False)
     for rejected_at_0212 in ("policy_off", "admission_denied"):
-        with pytest.raises(IntegrityError):
-            _scheduled_item(
+        _assert_rejected(
+            lambda reason=rejected_at_0212: _scheduled_item(
                 agent_id,
-                key=f"rejected-0212-{rejected_at_0212}",
-                terminal_reason=rejected_at_0212,
+                key=f"rejected-0212-{reason}",
+                terminal_reason=reason,
                 terminal_at=STAMP,
                 settled_at=STAMP,
-            )
+            ),
+            constraint="factory_scheduled_items_terminal_ck",
+        )
 
-    # Re-upgrading back to head succeeds.
+    # Re-upgrading back to head succeeds and preserves all original rows.
     command.upgrade(cfg, "head")
     assert stamped_revision() == REV_VALIDATE
     assert _existing_new_tables() == set(NEW_TABLES)
     assert _work_item_constraint_validity() == {name: True for name in WORK_ITEM_CONSTRAINTS}
+    assert _scheduled_item_terminal_ck_valid() is True
     assert _index_validity("ix_work_items_team_work_type") is True
+    assert_originals_intact(with_new_columns=True)
+
+
+def test_0214_recovers_from_invalid_leftover_concurrent_index(
+    isolated_migration_db: IsolatedMigrationDb,
+) -> None:
+    """Retry of 0214 drops an invalid leftover index before rebuilding it."""
+    isolated_migration_db.at(REV_DDL)
+    assert _index_validity("ix_work_items_team_work_type") is None
+
+    dsn = _asyncpg_dsn()
+    in_tx = threading.Event()
+    release = threading.Event()
+
+    def hold_open_work_items_tx() -> None:
+        async def _hold() -> None:
+            conn = await asyncpg.connect(dsn)
+            try:
+                tx = conn.transaction()
+                await tx.start()
+                await conn.fetchval("SELECT count(*) FROM curie.work_items")
+                in_tx.set()
+                await asyncio.to_thread(release.wait, BOUND_SECONDS)
+                await tx.rollback()
+            finally:
+                await conn.close()
+
+        asyncio.run(_hold())
+
+    async def abort_concurrent_index_build() -> None:
+        conn = await asyncpg.connect(dsn)
+        try:
+            await conn.execute("SET statement_timeout = '100ms'")
+            with pytest.raises(asyncpg.QueryCanceledError):
+                await conn.execute(
+                    "CREATE INDEX CONCURRENTLY ix_work_items_team_work_type "
+                    "ON curie.work_items (team_id, work_type_id)"
+                )
+        finally:
+            await conn.close()
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        holder = pool.submit(hold_open_work_items_tx)
+        assert in_tx.wait(timeout=BOUND_SECONDS), "holder never opened work_items tx"
+        try:
+            asyncio.run(abort_concurrent_index_build())
+        finally:
+            release.set()
+        holder.result(timeout=BOUND_SECONDS)
+
+    # Interrupted CONCURRENTLY build leaves an invalid catalog entry at 0213.
+    assert stamped_revision() == REV_DDL
+    assert _index_validity("ix_work_items_team_work_type") is False
+
+    # Running 0214 must drop the invalid index and build a valid one.
+    command.upgrade(alembic_config(), REV_VALIDATE)
+    assert stamped_revision() == REV_VALIDATE
+    assert _index_validity("ix_work_items_team_work_type") is True
+
+
+def test_0213_does_not_deadlock_with_concurrent_agent_delete(
+    isolated_migration_db: IsolatedMigrationDb,
+) -> None:
+    """0213 locks work_items then factory_scheduled_items upfront, matching delete_agent."""
+    isolated_migration_db.at(BELOW)
+    tenant_id = _tenant("acme-lock-tenant")
+    agent_id = _agent(tenant_id, "acme-lock-bot")
+    work_item_id = _work_item(agent_id, tenant_id=tenant_id, issue_num=77)
+    _scheduled_item(
+        agent_id,
+        key="linked-scheduled-row",
+        issue_number=77,
+        work_item_id=work_item_id,
+    )
+
+    locked = threading.Event()
+    proceed = threading.Event()
+    url = get_settings().database_url
+
+    def delete_agent_in_flight() -> None:
+        async def _delete() -> None:
+            engine = create_async_engine(url, poolclass=NullPool)
+            try:
+                async with engine.begin() as conn:
+                    await conn.execute(
+                        text(f"SET LOCAL lock_timeout = '{int(BOUND_SECONDS * 1000)}ms'")
+                    )
+                    await conn.execute(
+                        text("SELECT id FROM curie.agents WHERE id = :agent FOR UPDATE"),
+                        {"agent": agent_id},
+                    )
+                    await conn.execute(
+                        text(
+                            "SELECT id FROM curie.work_items "
+                            "WHERE agent_id = :agent ORDER BY id FOR UPDATE"
+                        ),
+                        {"agent": agent_id},
+                    )
+                    locked.set()
+                    assert await asyncio.to_thread(proceed.wait, BOUND_SECONDS)
+                    # Triggers ON DELETE SET NULL on factory_scheduled_items, then cascades agent.
+                    await conn.execute(
+                        text("DELETE FROM curie.work_items WHERE agent_id = :agent"),
+                        {"agent": agent_id},
+                    )
+                    await conn.execute(
+                        text("DELETE FROM curie.agents WHERE id = :agent"),
+                        {"agent": agent_id},
+                    )
+            finally:
+                await engine.dispose()
+
+        asyncio.run(_delete())
+
+    cfg = alembic_config()
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        deleter = pool.submit(delete_agent_in_flight)
+        assert locked.wait(timeout=BOUND_SECONDS), "delete_agent never acquired work_items lock"
+        migration = pool.submit(command.upgrade, cfg, REV_DDL)
+        deadline = time.monotonic() + BOUND_SECONDS
+        while not sql_rows(
+            "SELECT 1 FROM pg_stat_activity WHERE wait_event_type = 'Lock' "
+            "AND datname = current_database() AND query LIKE '%LOCK TABLE curie.work_items%'"
+        ):
+            if migration.done():
+                proceed.set()
+                migration.result()
+                pytest.fail("0213 finished before contending with delete_agent")
+            assert time.monotonic() < deadline, "0213 never parked on work_items lock"
+            proceed.wait(0.02)
+        proceed.set()
+        deleter.result(timeout=BOUND_SECONDS)
+        migration.result(timeout=BOUND_SECONDS)
+
+    assert stamped_revision() == REV_DDL
+    assert sql_rows("SELECT count(*) FROM curie.agents WHERE id = :id", {"id": agent_id}) == [(0,)]
+    assert sql_rows("SELECT count(*) FROM curie.factory_scheduled_items") == [(0,)]
 
 
 @pytest.mark.parametrize(
@@ -412,6 +622,12 @@ def test_coworker_teams_and_work_types_constraint_rejection_matrix(
     isolated_migration_db: IsolatedMigrationDb,
 ) -> None:
     isolated_migration_db.at(REV_VALIDATE)
+    # Require 0214 state so this matrix cannot pass at 0213 alone.
+    assert stamped_revision() == REV_VALIDATE
+    assert _work_item_constraint_validity() == {name: True for name in WORK_ITEM_CONSTRAINTS}
+    assert _scheduled_item_terminal_ck_valid() is True
+    assert _index_validity("ix_work_items_team_work_type") is True
+
     tenant_a = _tenant("acme-tenant-a")
     tenant_b = _tenant("acme-tenant-b")
     principal_a = _principal(tenant_a, "sub-a")
@@ -423,74 +639,110 @@ def test_coworker_teams_and_work_types_constraint_rejection_matrix(
     team_a2 = _team(tenant_a, slug="a" * 64)
     team_b = _team(tenant_b, slug="acme-team-b")
 
-    # Invalid coworker_teams rows rejected.
-    invalid_team_cases: list[dict[str, Any]] = [
-        {"slug": "-leading"},
-        {"slug": "trailing-"},
-        {"slug": "-"},
-        {"slug": "Upper"},
-        {"slug": "a" * 65},
-        {"slug": ""},
-        {"name": "   "},
-        {"name": "n" * 121},
-        {"description": "d" * 1001},
-        {"memory_scope_key": "   "},
-        {"memory_scope_key": f"team:{team_a1}"},
-        {"slug": "a"},
-        {"default_autonomy_level": -1},
-        {"default_autonomy_level": 5},
-        {"default_question_policy": "q" * 1001},
-        {"legacy_policy_version": -1},
-        {"version": 0},
-        {"policy_version": 0},
-        {"updated_by_id": "principal:1"},
-        {"updated_by_id": " ", "updated_by_login": "owner", "updated_at": STAMP},
+    # Invalid coworker_teams rows rejected by exact constraint.
+    invalid_team_cases: list[tuple[dict[str, Any], str]] = [
+        ({"slug": "-leading"}, "coworker_teams_slug_ck"),
+        ({"slug": "trailing-"}, "coworker_teams_slug_ck"),
+        ({"slug": "-"}, "coworker_teams_slug_ck"),
+        ({"slug": "Upper"}, "coworker_teams_slug_ck"),
+        ({"slug": "a" * 65}, "coworker_teams_slug_ck"),
+        ({"slug": ""}, "coworker_teams_slug_ck"),
+        ({"name": "   "}, "coworker_teams_name_ck"),
+        ({"name": "n" * 121}, "coworker_teams_name_ck"),
+        ({"description": "d" * 1001}, "coworker_teams_description_ck"),
+        ({"memory_scope_key": "   "}, "coworker_teams_memory_scope_key_ck"),
+        ({"memory_scope_key": f"team:{team_a1}"}, "uq_coworker_teams_memory_scope_key"),
+        ({"slug": "a"}, "uq_coworker_teams_tenant_slug"),
+        ({"default_autonomy_level": -1}, "coworker_teams_default_autonomy_level_ck"),
+        ({"default_autonomy_level": 5}, "coworker_teams_default_autonomy_level_ck"),
+        ({"default_question_policy": "q" * 1001}, "coworker_teams_default_question_policy_ck"),
+        ({"legacy_policy_version": -1}, "coworker_teams_legacy_policy_version_ck"),
+        ({"version": 0}, "coworker_teams_version_ck"),
+        ({"policy_version": 0}, "coworker_teams_policy_version_ck"),
+        ({"updated_by_id": "principal:1"}, "coworker_teams_updated_ck"),
+        (
+            {"updated_by_id": " ", "updated_by_login": "owner", "updated_at": STAMP},
+            "coworker_teams_updated_ck",
+        ),
+        (
+            {"seeded_selected_work_type_id": uuid.uuid4()},
+            "coworker_teams_seeded_selected_work_type_fkey",
+        ),
+        (
+            {"seeded_ci_work_type_id": uuid.uuid4()},
+            "coworker_teams_seeded_ci_work_type_fkey",
+        ),
     ]
-    for overrides in invalid_team_cases:
-        with pytest.raises(IntegrityError):
-            _team(tenant_a, **overrides)
+    for overrides, expected_constraint in invalid_team_cases:
+        _assert_rejected(
+            lambda ov=overrides: _team(tenant_a, **ov),
+            constraint=expected_constraint,
+        )
+
+    # Team with missing or non-existent tenant rejected.
+    _assert_rejected(lambda: _team(None), not_null_column="tenant_id")
+    _assert_rejected(lambda: _team(uuid.uuid4()), constraint="coworker_teams_tenant_id_fkey")
 
     # Global memory_scope_key uniqueness holds even across tenants.
-    with pytest.raises(IntegrityError):
-        _team(tenant_b, memory_scope_key=f"team:{team_a1}")
+    _assert_rejected(
+        lambda: _team(tenant_b, memory_scope_key=f"team:{team_a1}"),
+        constraint="uq_coworker_teams_memory_scope_key",
+    )
 
-    # coworker_team_owners: valid owner accepted, cross-tenant owner rejected.
+    # coworker_team_owners: valid owner accepted, cross-tenant owner or team rejected.
     sql_rows(
         "INSERT INTO curie.coworker_team_owners (team_id, tenant_id, principal_id) "
         "VALUES (:team, :tenant, :principal)",
         {"team": team_a1, "tenant": tenant_a, "principal": principal_a},
     )
-    with pytest.raises(IntegrityError):
-        sql_rows(
+    _assert_rejected(
+        lambda: sql_rows(
             "INSERT INTO curie.coworker_team_owners (team_id, tenant_id, principal_id) "
             "VALUES (:team, :tenant, :principal)",
             {"team": team_a1, "tenant": tenant_a, "principal": principal_b},
-        )
-    with pytest.raises(IntegrityError):
-        sql_rows(
+        ),
+        constraint="coworker_team_owners_tenant_principal_fkey",
+    )
+    _assert_rejected(
+        lambda: sql_rows(
             "INSERT INTO curie.coworker_team_owners (team_id, tenant_id, principal_id) "
             "VALUES (:team, :tenant, :principal)",
             {"team": team_a1, "tenant": tenant_b, "principal": principal_b},
-        )
+        ),
+        constraint="coworker_team_owners_tenant_team_fkey",
+    )
 
-    # coworker_team_members: valid member accepted; duplicate agent or cross-tenant rejected.
+    # coworker_team_members: duplicate agent, cross-tenant agent, and cross-tenant team rejected.
     sql_rows(
         "INSERT INTO curie.coworker_team_members (team_id, tenant_id, agent_id) "
         "VALUES (:team, :tenant, :agent)",
         {"team": team_a1, "tenant": tenant_a, "agent": agent_a},
     )
-    with pytest.raises(IntegrityError):
-        sql_rows(
+    _assert_rejected(
+        lambda: sql_rows(
             "INSERT INTO curie.coworker_team_members (team_id, tenant_id, agent_id) "
             "VALUES (:team, :tenant, :agent)",
             {"team": team_a2, "tenant": tenant_a, "agent": agent_a},
-        )
-    with pytest.raises(IntegrityError):
-        sql_rows(
+        ),
+        constraint="uq_coworker_team_members_agent_id",
+    )
+    _assert_rejected(
+        lambda: sql_rows(
             "INSERT INTO curie.coworker_team_members (team_id, tenant_id, agent_id) "
             "VALUES (:team, :tenant, :agent)",
             {"team": team_a1, "tenant": tenant_a, "agent": agent_b},
-        )
+        ),
+        constraint="coworker_team_members_tenant_agent_fkey",
+    )
+    # Member whose agent tenant matches tenant_b while team_a1 belongs to tenant_a.
+    _assert_rejected(
+        lambda: sql_rows(
+            "INSERT INTO curie.coworker_team_members (team_id, tenant_id, agent_id) "
+            "VALUES (:team, :tenant, :agent)",
+            {"team": team_a1, "tenant": tenant_b, "agent": agent_b},
+        ),
+        constraint="coworker_team_members_tenant_team_fkey",
+    )
 
     # coworker_team_scopes: valid scope accepted; invalid kind/blanks/cross-tenant/dupe rejected.
     sql_rows(
@@ -500,75 +752,119 @@ def test_coworker_teams_and_work_types_constraint_rejection_matrix(
         "'acme-corp/acme-bot')",
         {"id": uuid.uuid4(), "tenant": tenant_a, "team": team_a1},
     )
-    for scope_row in (
-        {
-            "tenant": tenant_b,
-            "team": team_a1,
-            "rk": "repository",
-            "pk": "github",
-            "host": "github.com",
-            "ext": "202",
-            "dn": "acme-corp/other",
-        },
-        {
-            "tenant": tenant_a,
-            "team": team_a1,
-            "rk": "channel",
-            "pk": "slack",
-            "host": "",
-            "ext": "C0EXAMPLE1",
-            "dn": "#acme",
-        },
-        {
-            "tenant": tenant_a,
-            "team": team_a1,
-            "rk": "tracker",
-            "pk": " ",
-            "host": "github.com",
-            "ext": "101",
-            "dn": "issues",
-        },
-        {
-            "tenant": tenant_a,
-            "team": team_a1,
-            "rk": "repository",
-            "pk": "github",
-            "host": "github.com",
-            "ext": "101",
-            "dn": "duplicate-identity",
-        },
-    ):
-        with pytest.raises(IntegrityError):
-            sql_rows(
+    scope_cases: list[tuple[dict[str, Any], str]] = [
+        (
+            {
+                "tenant": tenant_b,
+                "team": team_a1,
+                "rk": "repository",
+                "pk": "github",
+                "host": "github.com",
+                "ext": "202",
+                "dn": "acme-corp/other",
+            },
+            "coworker_team_scopes_tenant_team_fkey",
+        ),
+        (
+            {
+                "tenant": tenant_a,
+                "team": team_a1,
+                "rk": "channel",
+                "pk": "slack",
+                "host": "",
+                "ext": "C0EXAMPLE1",
+                "dn": "#acme",
+            },
+            "coworker_team_scopes_resource_kind_ck",
+        ),
+        (
+            {
+                "tenant": tenant_a,
+                "team": team_a1,
+                "rk": "tracker",
+                "pk": " ",
+                "host": "github.com",
+                "ext": "101",
+                "dn": "issues",
+            },
+            "coworker_team_scopes_provider_kind_ck",
+        ),
+        (
+            {
+                "tenant": tenant_a,
+                "team": team_a1,
+                "rk": "tracker",
+                "pk": "github",
+                "host": "github.com",
+                "ext": "   ",
+                "dn": "issues",
+            },
+            "coworker_team_scopes_external_id_ck",
+        ),
+        (
+            {
+                "tenant": tenant_a,
+                "team": team_a1,
+                "rk": "tracker",
+                "pk": "github",
+                "host": "github.com",
+                "ext": "303",
+                "dn": "   ",
+            },
+            "coworker_team_scopes_display_name_ck",
+        ),
+        (
+            {
+                "tenant": tenant_a,
+                "team": team_a1,
+                "rk": "repository",
+                "pk": "github",
+                "host": "github.com",
+                "ext": "101",
+                "dn": "duplicate-identity",
+            },
+            "uq_coworker_team_scopes_identity",
+        ),
+    ]
+    for scope_row, expected_constraint in scope_cases:
+        _assert_rejected(
+            lambda row=scope_row: sql_rows(
                 "INSERT INTO curie.coworker_team_scopes "
                 "(id, tenant_id, team_id, resource_kind, provider_kind, host, "
                 "external_id, display_name) "
                 "VALUES (:id, :tenant, :team, :rk, :pk, :host, :ext, :dn)",
-                {"id": uuid.uuid4(), **scope_row},
-            )
+                {"id": uuid.uuid4(), **row},
+            ),
+            constraint=expected_constraint,
+        )
 
     # coworker_work_types: valid rows accepted; invalid slugs/blanks/bounds/cross-tenant rejected.
     wt_a1 = _work_type(tenant_a, team_a1, slug="selected-issue")
     wt_a2 = _work_type(tenant_a, team_a1, slug="scheduled-ci-repair", autonomy_override=3)
     wt_a_other_team = _work_type(tenant_a, team_a2, slug="selected-issue")
-    for overrides in (
-        {"slug": "-bad"},
-        {"slug": "bad-"},
-        {"slug": "a" * 65},
-        {"slug": "selected-issue"},
-        {"name": " "},
-        {"objective": " "},
-        {"acceptable_result": " "},
-        {"admission_mode": "unknown"},
-        {"admission_rule": " "},
-        {"autonomy_override": -1},
-        {"autonomy_override": 5},
-        {"question_policy": "p" * 1001},
-    ):
-        with pytest.raises(IntegrityError):
-            _work_type(tenant_a, team_a1, **overrides)
-    with pytest.raises(IntegrityError):
-        _work_type(tenant_b, team_a1, slug="wrong-tenant")
+    wt_cases: list[tuple[dict[str, Any], str]] = [
+        ({"slug": "-bad"}, "coworker_work_types_slug_ck"),
+        ({"slug": "bad-"}, "coworker_work_types_slug_ck"),
+        ({"slug": "a" * 65}, "coworker_work_types_slug_ck"),
+        ({"slug": "selected-issue"}, "uq_coworker_work_types_team_slug"),
+        ({"name": " "}, "coworker_work_types_name_ck"),
+        ({"objective": " "}, "coworker_work_types_objective_ck"),
+        ({"acceptable_result": " "}, "coworker_work_types_acceptable_result_ck"),
+        ({"admission_mode": "unknown"}, "coworker_work_types_admission_mode_ck"),
+        ({"admission_rule": " "}, "coworker_work_types_admission_rule_ck"),
+        ({"autonomy_override": -1}, "coworker_work_types_autonomy_override_ck"),
+        ({"autonomy_override": 5}, "coworker_work_types_autonomy_override_ck"),
+        ({"question_policy": "p" * 1001}, "coworker_work_types_question_policy_ck"),
+    ]
+    for overrides, expected_constraint in wt_cases:
+        _assert_rejected(
+            lambda ov=overrides: _work_type(tenant_a, team_a1, **ov),
+            constraint=expected_constraint,
+        )
+    _assert_rejected(
+        lambda: _work_type(tenant_b, team_a1, slug="wrong-tenant"),
+        constraint="coworker_work_types_tenant_team_fkey",
+    )
 
     # coworker_work_type_triggers: CI/non-CI shape, partial unique indexes, disabled allowance.
     ci_kwargs: dict[str, Any] = {
@@ -587,54 +883,73 @@ def test_coworker_teams_and_work_types_constraint_rejection_matrix(
     _trigger(tenant_a, team_a1, wt_a2, trigger_kind="ci_workflow", enabled=False, **ci_kwargs)
     _trigger(tenant_a, team_a1, wt_a2, trigger_kind="label", enabled=False)
 
-    # Invalid trigger shapes and partial unique violations rejected.
-    with pytest.raises(IntegrityError):
-        _trigger(tenant_a, team_a1, wt_a1, trigger_kind="webhook")
-    with pytest.raises(IntegrityError):
-        # Missing repo_kind (NULL) on ci_workflow must fail (guards against 3VL UNKNOWN pass).
-        _trigger(
+    # Invalid trigger shapes and partial unique violations: each input collides with nothing else.
+    _assert_rejected(
+        lambda: _trigger(tenant_a, team_a2, wt_a_other_team, trigger_kind="webhook"),
+        constraint="coworker_work_type_triggers_kind_ck",
+    )
+    # Missing repo_kind (NULL) on ci_workflow must fail shape check (guards against 3VL UNKNOWN).
+    _assert_rejected(
+        lambda: _trigger(
             tenant_a,
-            team_a1,
-            wt_a1,
+            team_a2,
+            wt_a_other_team,
             trigger_kind="ci_workflow",
             repo_host="github.com",
             repo_project_id="101",
             repo_path="acme-corp/acme-bot",
             workflow_id=8,
-        )
-    with pytest.raises(IntegrityError):
-        _trigger(
+        ),
+        constraint="coworker_work_type_triggers_shape_ck",
+    )
+    _assert_rejected(
+        lambda: _trigger(
             tenant_a,
-            team_a1,
-            wt_a1,
+            team_a2,
+            wt_a_other_team,
             trigger_kind="ci_workflow",
             **(ci_kwargs | {"workflow_id": 0}),
-        )
-    with pytest.raises(IntegrityError):
-        _trigger(tenant_a, team_a1, wt_a2, trigger_kind="label", workflow_id=7)
-    with pytest.raises(IntegrityError):
-        # Second enabled ci_workflow on one work type rejected.
-        _trigger(
+        ),
+        constraint="coworker_work_type_triggers_shape_ck",
+    )
+    # Malformed label trigger on clean team_a2 (no existing label trigger) hits shape check only.
+    _assert_rejected(
+        lambda: _trigger(tenant_a, team_a2, wt_a_other_team, trigger_kind="label", workflow_id=7),
+        constraint="coworker_work_type_triggers_shape_ck",
+    )
+    # Cross-team work_type reference on clean team_a2 (no existing manual_api trigger) hits FK only.
+    _assert_rejected(
+        lambda: _trigger(tenant_a, team_a2, wt_a1, trigger_kind="manual_api"),
+        constraint="coworker_work_type_triggers_work_type_fkey",
+    )
+    # Second enabled ci_workflow on wt_a2 hits one-ci-per-work-type index.
+    _assert_rejected(
+        lambda: _trigger(
             tenant_a,
             team_a1,
             wt_a2,
             trigger_kind="ci_workflow",
             **(ci_kwargs | {"workflow_id": 9}),
-        )
-    with pytest.raises(IntegrityError):
-        # Same enabled ci_workflow identity on another work type in the same team rejected.
-        _trigger(tenant_a, team_a1, wt_a1, trigger_kind="ci_workflow", **ci_kwargs)
-    with pytest.raises(IntegrityError):
-        # Duplicate enabled unfiltered kind on same team rejected.
-        _trigger(tenant_a, team_a1, wt_a2, trigger_kind="label")
-    with pytest.raises(IntegrityError):
-        # Cross-team work_type reference rejected.
-        _trigger(tenant_a, team_a1, wt_a_other_team, trigger_kind="manual_api")
+        ),
+        constraint="uq_coworker_triggers_one_ci_per_work_type",
+    )
+    # Same enabled ci_workflow identity on another work type in team_a1 hits team-identity index.
+    _assert_rejected(
+        lambda: _trigger(tenant_a, team_a1, wt_a1, trigger_kind="ci_workflow", **ci_kwargs),
+        constraint="uq_coworker_triggers_ci_team_identity",
+    )
+    # Duplicate enabled unfiltered kind on team_a1 hits unfiltered-team-kind index.
+    _assert_rejected(
+        lambda: _trigger(tenant_a, team_a1, wt_a2, trigger_kind="label"),
+        constraint="uq_coworker_triggers_unfiltered_team_kind",
+    )
 
     # coworker_team_backfill_state singleton check.
     sql_rows("INSERT INTO curie.coworker_team_backfill_state (id) VALUES (1)")
-    with pytest.raises(IntegrityError):
-        sql_rows("INSERT INTO curie.coworker_team_backfill_state (id) VALUES (2)")
+    _assert_rejected(
+        lambda: sql_rows("INSERT INTO curie.coworker_team_backfill_state (id) VALUES (2)"),
+        constraint="coworker_team_backfill_state_singleton_ck",
+    )
 
     # work_items valid writes: tenanted admitted, team-only untyped, and legacy null-tenant.
     referenced_item = _work_item(
@@ -661,23 +976,33 @@ def test_coworker_teams_and_work_types_constraint_rejection_matrix(
         work_type_source="derived_backfill",
     )
 
-    # work_items invalid writes rejected.
-    invalid_work_item_cases: list[tuple[uuid.UUID | None, dict[str, Any]]] = [
-        (tenant_a, {"team_id": team_a1, "work_type_id": wt_a1}),
-        (tenant_a, {"team_id": team_a1, "work_type_source": "admitted"}),
-        (tenant_a, {"work_type_id": wt_a1, "work_type_source": "admitted"}),
+    # work_items invalid writes rejected by exact constraint.
+    invalid_work_item_cases: list[tuple[uuid.UUID | None, dict[str, Any], str]] = [
+        (tenant_a, {"team_id": team_a1, "work_type_id": wt_a1}, "work_items_work_type_pair_ck"),
+        (
+            tenant_a,
+            {"team_id": team_a1, "work_type_source": "admitted"},
+            "work_items_work_type_pair_ck",
+        ),
+        (
+            tenant_a,
+            {"work_type_id": wt_a1, "work_type_source": "admitted"},
+            "work_items_work_type_pair_ck",
+        ),
         (
             tenant_a,
             {"team_id": team_a1, "work_type_id": wt_a1, "work_type_source": "inferred"},
+            "work_items_work_type_source_ck",
         ),
-        (tenant_a, {"autonomy_level_at_intake": -1}),
-        (tenant_a, {"autonomy_level_at_intake": 5}),
+        (tenant_a, {"autonomy_level_at_intake": -1}, "work_items_autonomy_level_at_intake_ck"),
+        (tenant_a, {"autonomy_level_at_intake": 5}, "work_items_autonomy_level_at_intake_ck"),
         (
             tenant_a,
             {"team_id": team_a1, "work_type_id": wt_a_other_team, "work_type_source": "admitted"},
+            "work_items_team_work_type_fkey",
         ),
-        (tenant_a, {"team_id": team_b}),
-        (None, {"team_id": uuid.uuid4()}),
+        (tenant_a, {"team_id": team_b}, "work_items_tenant_team_fkey"),
+        (None, {"team_id": uuid.uuid4()}, "work_items_team_id_fkey"),
         (
             None,
             {
@@ -685,17 +1010,45 @@ def test_coworker_teams_and_work_types_constraint_rejection_matrix(
                 "work_type_id": wt_a_other_team,
                 "work_type_source": "derived_backfill",
             },
+            "work_items_team_work_type_fkey",
         ),
     ]
-    for idx, (wi_tenant, wi_overrides) in enumerate(invalid_work_item_cases, start=100):
-        with pytest.raises(IntegrityError):
-            _work_item(agent_a, tenant_id=wi_tenant, issue_num=idx, **wi_overrides)
+    for idx, (wi_tenant, wi_overrides, expected_constraint) in enumerate(
+        invalid_work_item_cases, start=100
+    ):
+        _assert_rejected(
+            lambda t=wi_tenant, n=idx, ov=wi_overrides: _work_item(
+                agent_a, tenant_id=t, issue_num=n, **ov
+            ),
+            constraint=expected_constraint,
+        )
 
-    # Deleting a referenced work type or team is rejected (ON DELETE RESTRICT).
-    with pytest.raises(IntegrityError):
-        sql_rows("DELETE FROM curie.coworker_work_types WHERE id = :id", {"id": wt_a1})
-    with pytest.raises(IntegrityError):
-        sql_rows("DELETE FROM curie.coworker_teams WHERE id = :id", {"id": team_a1})
+    # Deleting a referenced work type is rejected by work_items_team_work_type_fkey.
+    _assert_rejected(
+        lambda: sql_rows("DELETE FROM curie.coworker_work_types WHERE id = :id", {"id": wt_a1}),
+        constraint="work_items_team_work_type_fkey",
+    )
+
+    # Deleting a team with zero work types, referenced only by a team-only work item, is rejected
+    # directly by the team FK (isolated from work_items_team_work_type_fkey).
+    team_only_null_tenant = _team(tenant_a, slug="team-only-null-tenant")
+    _work_item(agent_a, tenant_id=None, issue_num=200, team_id=team_only_null_tenant)
+    _assert_rejected(
+        lambda: sql_rows(
+            "DELETE FROM curie.coworker_teams WHERE id = :id",
+            {"id": team_only_null_tenant},
+        ),
+        constraint="work_items_team_id_fkey",
+    )
+
+    team_only_tenanted = _team(tenant_a, slug="team-only-tenanted")
+    _work_item(agent_a, tenant_id=tenant_a, issue_num=201, team_id=team_only_tenanted)
+    with pytest.raises(IntegrityError) as team_delete_err:
+        sql_rows("DELETE FROM curie.coworker_teams WHERE id = :id", {"id": team_only_tenanted})
+    assert _pg_error_detail(team_delete_err.value)[0] in {
+        "work_items_team_id_fkey",
+        "work_items_tenant_team_fkey",
+    }
 
     # Seeded work-type pointers SET NULL on delete when unreferenced by work_items.
     sql_rows(
@@ -718,22 +1071,26 @@ def test_coworker_teams_and_work_types_constraint_rejection_matrix(
             terminal_at=STAMP,
             settled_at=STAMP,
         )
-    with pytest.raises(IntegrityError):
-        _scheduled_item(
+    _assert_rejected(
+        lambda: _scheduled_item(
             agent_id=agent_a,
             key="reject-unknown",
             terminal_reason="unknown_reason",
             terminal_at=STAMP,
             settled_at=STAMP,
-        )
-    with pytest.raises(IntegrityError):
-        _scheduled_item(
+        ),
+        constraint="factory_scheduled_items_terminal_ck",
+    )
+    _assert_rejected(
+        lambda: _scheduled_item(
             agent_id=agent_a,
             key="reject-null-parity",
             terminal_reason="policy_off",
             terminal_at=None,
             settled_at=STAMP,
-        )
+        ),
+        constraint="factory_scheduled_items_terminal_ck",
+    )
 
     # Keep referenced_item used and confirm no unintended FK to curie.teams exists.
     assert sql_rows("SELECT id FROM curie.work_items WHERE id = :id", {"id": referenced_item}) == [
