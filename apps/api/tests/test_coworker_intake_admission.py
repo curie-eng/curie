@@ -484,6 +484,70 @@ def test_create_agent_and_move_channel_provision_team_before_intake(
         get_settings.cache_clear()
 
 
+def test_delete_agent_cascades_team_membership_and_clears_stamped_work_items(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    for key, value in factory_env(tmp_path).items():
+        monkeypatch.setenv(key, value)
+    monkeypatch.setenv("GITHUB_REPO_ALLOWLIST", '["acme-corp/*"]')
+    get_settings.cache_clear()
+    fake_installation_tokens(monkeypatch, _Credentials())
+    github_api = GitHubAPI()
+
+    try:
+        with TestClient(create_app()) as client:
+            external = httpx.AsyncClient(transport=httpx.MockTransport(github_api.handle))
+            client.app.state.http_client = external
+            try:
+                created = client.post(
+                    "/agents",
+                    headers=_api_headers(),
+                    json={
+                        "name": f"acme-del-{uuid.uuid4().hex[:8]}",
+                        "repo_full_name": REPO,
+                        "channel": {"kind": "github", "address": REPO},
+                    },
+                )
+                assert created.status_code == 201, created.text
+                agent_id = created.json()["id"]
+
+                listed = client.get(
+                    "/coworker-teams",
+                    headers=_api_headers(),
+                    params={"agent_id": agent_id},
+                )
+                assert listed.status_code == 200, listed.text
+                team_id = listed.json()["items"][0]["id"]
+
+                issue_number = next(_ISSUES)
+                github_api.issue_number = issue_number
+                admitted = _post(
+                    client,
+                    "issues",
+                    _issue_event("labeled", issue_number, label={"name": LABEL}),
+                )
+                assert admitted.status_code == 200, admitted.text
+                assert admitted.json()["status"] == "factory_admitted"
+
+                deleted = client.delete(f"/agents/{agent_id}", headers=_api_headers())
+                assert deleted.status_code == 204, deleted.text
+
+                after = client.get(f"/coworker-teams/{team_id}", headers=_api_headers())
+                assert after.status_code == 200, after.text
+                assert after.json()["members"] == []
+
+                team_deleted = client.delete(
+                    f"/coworker-teams/{team_id}",
+                    headers=_api_headers(),
+                    params={"expected_version": after.json()["version"]},
+                )
+                assert team_deleted.status_code == 204, team_deleted.text
+            finally:
+                client.portal.call(external.aclose)
+    finally:
+        get_settings.cache_clear()
+
+
 def test_lock_agent_bindings_holds_agent_for_key_share() -> None:
     async def body(sessions: async_sessionmaker[AsyncSession]) -> None:
         agent_id = await seed_agent(sessions, channels=[("slack", SLACK_CHANNEL)])

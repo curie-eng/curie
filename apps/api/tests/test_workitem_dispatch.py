@@ -2683,6 +2683,9 @@ async def _delete_owned_tenants(session: AsyncSession) -> int:
     await session.execute(
         text(f"DELETE FROM curie.agent_channels WHERE tenant_id IN ({owned})"), mark
     )
+    await session.execute(
+        text(f"DELETE FROM curie.coworker_teams WHERE tenant_id IN ({owned})"), mark
+    )
     await session.execute(text("DELETE FROM curie.tenants WHERE deployment_id LIKE :mark"), mark)
     await session.commit()
     remaining = await session.execute(

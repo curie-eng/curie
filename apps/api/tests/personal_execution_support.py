@@ -277,6 +277,9 @@ def cleanup_owned() -> int:
             text(f"DELETE FROM curie.principals WHERE tenant_id IN ({owned})"), mark
         )
         await session.execute(
+            text(f"DELETE FROM curie.coworker_teams WHERE tenant_id IN ({owned})"), mark
+        )
+        await session.execute(
             text("DELETE FROM curie.tenants WHERE deployment_id LIKE :mark"), mark
         )
         await session.commit()
