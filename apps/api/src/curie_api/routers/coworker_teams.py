@@ -113,10 +113,6 @@ _UNBOUND: dict[int | str, dict[str, Any]] = {
 }
 
 
-class _TriggerSpecError(ValueError):
-    """A trigger shape the route rejects before the store is called."""
-
-
 _NO_STORE = {"Cache-Control": "no-store"}
 _PLATFORM_KEY_ACTOR = Actor(id="platform-key", login="platform key")
 _ANSWER_SURFACES: list[Literal["github", "slack", "console"]] = [
@@ -135,6 +131,14 @@ def _refusal(
     code: str, message: str, status_code: int = status.HTTP_404_NOT_FOUND
 ) -> HTTPException:
     return HTTPException(status_code, {"code": code, "message": message}, headers=_NO_STORE)
+
+
+def _validation_error(message: str, loc: tuple[str | int, ...]) -> RequestValidationError:
+    """FastAPI's standard 422 validation answer for malformed input shapes."""
+
+    return RequestValidationError(
+        [{"loc": ["body", *loc], "msg": message, "type": "value_error"}], body=None
+    )
 
 
 def _mapped(exc: Exception, *, agent_code: str = "agent_not_found") -> HTTPException:
@@ -204,18 +208,8 @@ def _mapped(exc: Exception, *, agent_code: str = "agent_not_found") -> HTTPExcep
             "No binding of this deployment's forges config lists this repository.",
             status.HTTP_422_UNPROCESSABLE_ENTITY,
         )
-    if isinstance(exc, _TriggerSpecError):
-        return _refusal(
-            "trigger_conflict",
-            str(exc),
-            status.HTTP_422_UNPROCESSABLE_ENTITY,
-        )
     if isinstance(exc, ValueError):
-        return _refusal(
-            "trigger_conflict",
-            "The request could not be applied.",
-            status.HTTP_422_UNPROCESSABLE_ENTITY,
-        )
+        raise _validation_error("The request could not be applied.", ())
     raise exc
 
 
@@ -399,7 +393,9 @@ def _scope_spec(scope: CoworkerTeamScopeIn) -> coworker_team_store.ScopeSpec:
 def _trigger_spec(trigger: CoworkerWorkTypeTriggerIn) -> coworker_team_store.TriggerSpec:
     if trigger.trigger_kind == "ci_workflow":
         if trigger.repository is None or trigger.workflow_id is None:
-            raise _TriggerSpecError("A ci_workflow trigger needs a repository and a workflow_id.")
+            raise _validation_error(
+                "A ci_workflow trigger needs a repository and a workflow_id.", ("triggers",)
+            )
         workflow = BoundWorkflow(
             repository=RepositoryRef(
                 kind=trigger.repository.kind,
@@ -410,7 +406,9 @@ def _trigger_spec(trigger: CoworkerWorkTypeTriggerIn) -> coworker_team_store.Tri
             workflow_id=trigger.workflow_id,
         )
     elif trigger.repository is not None or trigger.workflow_id is not None:
-        raise _TriggerSpecError("Only a ci_workflow trigger carries a repository and workflow_id.")
+        raise _validation_error(
+            "Only a ci_workflow trigger carries a repository and workflow_id.", ("triggers",)
+        )
     else:
         workflow = None
     return coworker_team_store.TriggerSpec(
@@ -418,7 +416,40 @@ def _trigger_spec(trigger: CoworkerWorkTypeTriggerIn) -> coworker_team_store.Tri
     )
 
 
+async def _reject_slug_change(
+    session: AsyncSession,
+    team_id: uuid.UUID,
+    work_type_id: uuid.UUID,
+    slug: str,
+    tenant_id: uuid.UUID | None,
+) -> None:
+    """Refuse a slug change before the store write, under the team lock.
+
+    Locks the team FOR UPDATE first, then reads it back under that lock, so
+    no read-then-lock upgrade happens in this write path. A team or work
+    type outside the caller tenant falls through to the store, which
+    answers the coded 404.
+    """
+
+    if not await coworker_team_store.lock_team_in(session, team_id):
+        return
+    try:
+        current = await coworker_team_store.read_team_in(session, team_id, tenant_id=tenant_id)
+    except coworker_team_store.TeamNotFound:
+        return
+    existing = next((w for w in current.work_types if w.id == work_type_id), None)
+    if existing is not None and existing.slug != slug:
+        raise _validation_error("Work type slugs cannot change.", ("slug",))
+
+
 def _work_type_spec(body: CoworkerWorkTypeIn) -> coworker_team_store.WorkTypeSpec:
+    enabled_ci = sum(
+        1 for trigger in body.triggers if trigger.trigger_kind == "ci_workflow" and trigger.enabled
+    )
+    if enabled_ci > 1:
+        raise _validation_error(
+            "A work type carries at most one enabled ci_workflow trigger.", ("triggers",)
+        )
     return coworker_team_store.WorkTypeSpec(
         slug=body.slug,
         name=body.name,
@@ -659,6 +690,7 @@ async def upsert_coworker_work_type(
     try:
         spec = _work_type_spec(body)
         async with _sessions(request).begin() as session:
+            await _reject_slug_change(session, team_id, work_type_id, body.slug, tenant_id)
             outcome = await coworker_team_store.upsert_work_type_in(
                 session,
                 team_id,

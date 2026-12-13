@@ -219,12 +219,7 @@ def test_list_by_unknown_agent_is_team_not_found(monkeypatch: pytest.MonkeyPatch
     assert response.json()["detail"]["code"] == "coworker_team_not_found"
 
 
-async def test_create_platform_tenant_from_first_member(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    # Direct handler call: the strict input schema rejects JSON string UUIDs
-    # in body lists (flagged for the contract owner), so HTTP-level coverage
-    # of this path waits on that fix. The tenant logic itself is proved here.
+def test_create_platform_tenant_from_first_member(monkeypatch: pytest.MonkeyPatch) -> None:
     calls: dict[str, Any] = {}
 
     async def fake_create(session: Any, data: Any, actor: Any) -> Any:
@@ -233,27 +228,32 @@ async def test_create_platform_tenant_from_first_member(
         return make_team_readback(id=TEAM_ID, tenant_id=data.tenant_id)
 
     monkeypatch.setattr(coworker_team_store, "create_team_in", fake_create)
-    from curie_api.routers.coworker_teams import create_coworker_team
-    from curie_api.schemas.coworker_teams import CoworkerTeamCreateIn
-    from fastapi import FastAPI
-    from starlette.requests import Request
-    from starlette.responses import Response
-
-    app = FastAPI()
-    app.state.sessionmaker = FakeSessions(FakeSession(tenant_id=OTHER_TENANT_ID))
-    app.state.forges = SimpleNamespace(config=SimpleNamespace())
-    request = Request(scope={"type": "http", "app": app, "headers": []})
-    body = CoworkerTeamCreateIn(slug="team-one", name="Team one", member_agent_ids=[AGENT_ID])
-    result = await create_coworker_team(
-        body,
-        request,
-        Response(),
+    client = _app(
         AdministrativeActor(kind="platform_key", subject=None, tenant_id=None),
-        None,
+        FakeSession(tenant_id=OTHER_TENANT_ID),
     )
+    response = client.post(
+        "/coworker-teams",
+        json={"slug": "team-one", "name": "Team one", "member_agent_ids": [str(AGENT_ID)]},
+    )
+    assert response.status_code == 201, response.text
     assert calls["data"].tenant_id == OTHER_TENANT_ID
+    assert calls["data"].member_agent_ids == (AGENT_ID,)
     assert calls["actor"].id == "platform-key"
-    assert result.tenant_id == OTHER_TENANT_ID
+    assert response.headers["cache-control"] == "no-store"
+
+
+def test_create_with_non_uuid_member_string_is_422(monkeypatch: pytest.MonkeyPatch) -> None:
+    async def fake_create(session: Any, data: Any, actor: Any) -> Any:
+        raise AssertionError("store must not be called")
+
+    monkeypatch.setattr(coworker_team_store, "create_team_in", fake_create)
+    response = _platform().post(
+        "/coworker-teams",
+        json={"slug": "team-one", "name": "Team one", "member_agent_ids": ["not-a-uuid"]},
+    )
+    assert response.status_code == 422
+    assert response.headers["cache-control"] == "no-store"
 
 
 def test_create_platform_tenant_defaults_without_members(
@@ -439,8 +439,10 @@ def test_upsert_refusals(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(coworker_team_store, "upsert_work_type_in", fake_plain)
     plain = _platform().post(f"/coworker-teams/{TEAM_ID}/work-types", json=body)
     assert plain.status_code == 422
-    assert plain.json()["detail"]["code"] == "trigger_conflict"
-    assert plain.json()["detail"]["message"] == "The request could not be applied."
+    detail = plain.json()["detail"]
+    assert isinstance(detail, list)
+    assert detail[0]["msg"] == "The request could not be applied."
+    assert plain.headers["cache-control"] == "no-store"
 
 
 def test_label_trigger_with_repository_is_422_without_store_call(
@@ -475,6 +477,7 @@ def test_label_trigger_with_repository_is_422_without_store_call(
     }
     response = _platform().post(f"/coworker-teams/{TEAM_ID}/work-types", json=body)
     assert response.status_code == 422
+    assert isinstance(response.json()["detail"], list)
     assert called is False
 
 
@@ -827,3 +830,78 @@ def test_unauthenticated_and_scoped_credentials_are_refused(stack: Stack) -> Non
         response = stack.client.get(f"/coworker-teams/{seeded.id}", headers=headers)
         assert response.status_code == 401, response.text
         assert response.headers["cache-control"] == "no-store"
+
+
+def test_two_enabled_ci_triggers_rejected_before_store(monkeypatch: pytest.MonkeyPatch) -> None:
+    called = False
+
+    async def fake_upsert(*args: Any, **kwargs: Any) -> Any:
+        nonlocal called
+        called = True
+        return coworker_team_store.TeamWritten(team=_rich_readback(), changed=True)
+
+    monkeypatch.setattr(coworker_team_store, "upsert_work_type_in", fake_upsert)
+    repository = {
+        "kind": "github",
+        "host": "github.com",
+        "project_id": "123",
+        "path": "acme-corp/acme-bot",
+    }
+    body = {
+        "expected_version": 3,
+        "slug": "scheduled-ci-repair",
+        "name": "Scheduled CI repair",
+        "objective": "Repair nightly CI",
+        "acceptable_result": "CI green",
+        "admission_rule": "Enrolled workflow only",
+        "triggers": [
+            {"trigger_kind": "ci_workflow", "repository": repository, "workflow_id": 7},
+            {"trigger_kind": "ci_workflow", "repository": repository, "workflow_id": 8},
+        ],
+    }
+    response = _platform().post(f"/coworker-teams/{TEAM_ID}/work-types", json=body)
+    assert response.status_code == 422, response.text
+    detail = response.json()["detail"]
+    assert isinstance(detail, list)
+    assert detail[0]["loc"] == ["body", "triggers"]
+    assert called is False
+
+
+def test_slug_change_rejected_before_store(monkeypatch: pytest.MonkeyPatch) -> None:
+    calls: dict[str, Any] = {}
+
+    async def fake_lock(session: Any, team_id: Any, *, share: bool = False) -> bool:
+        calls["locked"] = team_id
+        return True
+
+    async def fake_read(session: Any, team_id: Any, *, tenant_id: Any = None) -> Any:
+        return _rich_readback()
+
+    async def fake_upsert(*args: Any, **kwargs: Any) -> Any:
+        calls["upserted"] = True
+        return coworker_team_store.TeamWritten(team=_rich_readback(), changed=True)
+
+    monkeypatch.setattr(coworker_team_store, "lock_team_in", fake_lock)
+    monkeypatch.setattr(coworker_team_store, "read_team_in", fake_read)
+    monkeypatch.setattr(coworker_team_store, "upsert_work_type_in", fake_upsert)
+    body = {
+        "expected_version": 3,
+        "slug": "renamed-work-type",
+        "name": "Scheduled CI repair",
+        "objective": "Repair nightly CI",
+        "acceptable_result": "CI green",
+        "admission_rule": "Enrolled workflow only",
+        "triggers": [{"trigger_kind": "label"}],
+    }
+    response = _platform().put(f"/coworker-teams/{TEAM_ID}/work-types/{WORK_TYPE_ID}", json=body)
+    assert response.status_code == 422, response.text
+    detail = response.json()["detail"]
+    assert isinstance(detail, list)
+    assert detail[0]["loc"] == ["body", "slug"]
+    assert calls.get("locked") == TEAM_ID
+    assert "upserted" not in calls
+
+    allowed = dict(body, slug="scheduled-ci-repair")
+    ok = _platform().put(f"/coworker-teams/{TEAM_ID}/work-types/{WORK_TYPE_ID}", json=allowed)
+    assert ok.status_code == 200, ok.text
+    assert calls.get("upserted") is True
