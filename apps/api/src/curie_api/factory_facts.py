@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import uuid
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
@@ -40,8 +41,12 @@ async def facts_binding(
     settings: Settings,
     repository: str,
     label: str,
+    *,
+    tenant_id: uuid.UUID | None = None,
 ) -> tuple[BindingFact, AgentChannel | None]:
-    grouped = await bound_labels(session, forges_registry(settings), "github", repository)
+    grouped = await bound_labels(
+        session, forges_registry(settings), "github", repository, tenant_id=tenant_id
+    )
     state = "unbound" if not grouped else "label_not_served"
     matches = grouped.get(label, [])
     if len(matches) > 1:
@@ -63,9 +68,12 @@ async def read_facts(
     request: RequestIdentity | None = None,
     route: LabelRoute | None = None,
     now: datetime | None = None,
+    tenant_id: uuid.UUID | None = None,
 ) -> FactoryFacts:
     now = now or datetime.now(UTC)
-    binding_fact, binding = await facts_binding(session, settings, repository, query.trigger_label)
+    binding_fact, binding = await facts_binding(
+        session, settings, repository, query.trigger_label, tenant_id=tenant_id
+    )
     identity: dict[str, Any] = {
         "binding": None,
         "agent": None,

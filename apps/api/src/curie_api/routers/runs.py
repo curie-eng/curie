@@ -10,7 +10,7 @@ from fastapi import APIRouter, Depends, HTTPException, status
 from curie_api.schemas.evals import EvalCaseOut
 from curie_api.schemas.observability import TraceTree
 
-from ..auth import require_api_key
+from ..auth import CallerTenantDep, require_api_key, require_non_principal_administrator
 from ..deps import LangfuseDep
 from ..evalcase import trace_to_eval_case
 from ..langfuse import (
@@ -58,7 +58,7 @@ async def _trace_observations(lf: LangfuseDep, trace_id: str) -> list[dict[str, 
         raise HTTPException(status.HTTP_502_BAD_GATEWAY, "trace exceeds read limit") from exc
 
 
-@router.get("/traces")
+@router.get("/traces", dependencies=[Depends(require_non_principal_administrator)])
 async def list_traces(
     lf: LangfuseDep, limit: int = 20, agent_id: str | None = None
 ) -> list[dict[str, object]]:
@@ -93,11 +93,15 @@ async def _load_trace_and_observations(
 
 
 @router.get("/traces/{trace_id}", response_model=TraceTree)
-async def get_trace(trace_id: str, lf: LangfuseDep) -> TraceTree:
+async def get_trace(
+    trace_id: str, lf: LangfuseDep, tenant_id: CallerTenantDep
+) -> TraceTree:
     if not _TRACE_ID_RE.match(trace_id):
         raise HTTPException(
             status.HTTP_400_BAD_REQUEST, "invalid trace id"
         )
+    if tenant_id is not None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, _TRACE_NOT_READY)
     trace, observations = await _load_trace_and_observations(lf, trace_id)
     return TraceTree(
         trace=trace,
@@ -108,7 +112,9 @@ async def get_trace(trace_id: str, lf: LangfuseDep) -> TraceTree:
 
 
 @router.post("/traces/{trace_id}/eval-case", response_model=EvalCaseOut)
-async def promote_trace_to_eval_case(trace_id: str, lf: LangfuseDep) -> EvalCaseOut:
+async def promote_trace_to_eval_case(
+    trace_id: str, lf: LangfuseDep, tenant_id: CallerTenantDep
+) -> EvalCaseOut:
     """Promote a real trace into an anonymized, runnable eval case (#259).
 
     Reads the trace + its observations, extracts the conversation input/output,
@@ -118,5 +124,7 @@ async def promote_trace_to_eval_case(trace_id: str, lf: LangfuseDep) -> EvalCase
     """
     if not _TRACE_ID_RE.match(trace_id):
         raise HTTPException(status.HTTP_400_BAD_REQUEST, "invalid trace id")
+    if tenant_id is not None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, _TRACE_NOT_READY)
     trace, observations = await _load_trace_and_observations(lf, trace_id)
     return trace_to_eval_case(trace_id, trace, observations)

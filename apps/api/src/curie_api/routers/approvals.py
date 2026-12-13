@@ -55,6 +55,7 @@ from ..approval_auth import (
     APPROVAL_PRINCIPAL_HEADER,
     ApprovalPrincipalDep,
     AuthenticatedApprovalPrincipal,
+    PlatformOrAdapter,
     platform_key_or_adapter,
     require_adapter_principal,
 )
@@ -65,7 +66,7 @@ from ..approval_teams import (
     team_restriction,
 )
 from ..approvers import ApproverSetSelector, IdpTeamApprovers, card_on_requesting_surface
-from ..auth import require_api_key, require_platform_key
+from ..auth import CallerTenantDep, require_administrator, require_api_key, require_platform_key
 from ..authorizer import AuthzDecision, authorize_approval
 from ..config import get_settings
 from ..connector_decisions import requested_proof
@@ -444,8 +445,8 @@ async def _refuse_rejected_reraise(
 @router.get("", response_model=list[ApprovalOut])
 async def list_approvals(
     session: SessionDep,
-    adapter: Annotated[
-        adapter_principal.AdapterClaims | None,
+    caller: Annotated[
+        PlatformOrAdapter,
         Depends(platform_key_or_adapter(adapter_principal.SCOPE_APPROVALS_READ)),
     ],
     status_filter: str | None = None,
@@ -456,6 +457,8 @@ async def list_approvals(
     """List approvals, newest first. The platform key sees every row; an
     adapter principal sees only approvals routed to a binding it serves."""
 
+    # A principal console session sees only its own tenant's approvals.
+    adapter = caller.adapter
     approvals = await crud_approvals.list_approvals(
         session,
         status=status_filter,
@@ -463,6 +466,7 @@ async def list_approvals(
         conversation_id=conversation_id,
         limit=min(max(limit, 1), 200),
         served_by=adapter.bindings if adapter is not None else None,
+        tenant_id=caller.tenant_id,
     )
     if adapter is not None:
         # ADR-0154: an adapter's approval read is recorded with its subject.
@@ -477,10 +481,12 @@ async def list_approvals(
 @router.get(
     "/{approval_id}",
     response_model=ApprovalOut,
-    dependencies=[Depends(require_api_key)],
+    dependencies=[Depends(require_administrator)],
 )
-async def get_approval(approval_id: uuid.UUID, session: SessionDep) -> ApprovalOut:
-    approval = await crud_approvals.get_approval(session, approval_id)
+async def get_approval(
+    approval_id: uuid.UUID, session: SessionDep, tenant_id: CallerTenantDep
+) -> ApprovalOut:
+    approval = await crud_approvals.get_approval(session, approval_id, tenant_id=tenant_id)
     if approval is None:
         raise _approval_not_found()
     return ApprovalOut.model_validate(approval)
@@ -489,13 +495,15 @@ async def get_approval(approval_id: uuid.UUID, session: SessionDep) -> ApprovalO
 @router.get(
     "/{approval_id}/audit",
     response_model=list[ApprovalAuditOut],
-    dependencies=[Depends(require_api_key)],
+    dependencies=[Depends(require_administrator)],
 )
-async def get_approval_audit(approval_id: uuid.UUID, session: SessionDep) -> list[ApprovalAuditOut]:
+async def get_approval_audit(
+    approval_id: uuid.UUID, session: SessionDep, tenant_id: CallerTenantDep
+) -> list[ApprovalAuditOut]:
     """The approval's audit trail (#247), oldest first: every resolution
     attempt with the authorizer snapshot that counted or refused it."""
 
-    approval = await crud_approvals.get_approval(session, approval_id)
+    approval = await crud_approvals.get_approval(session, approval_id, tenant_id=tenant_id)
     if approval is None:
         raise _approval_not_found()
     entries = await crud_approvals.list_approval_audit(session, approval_id)

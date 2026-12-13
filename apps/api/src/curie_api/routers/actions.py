@@ -64,7 +64,12 @@ from ..approval_auth import (
 from ..approval_selection import canonical_route
 from ..approval_teams import approval_team_decision, team_restriction
 from ..approvers import ApproverSet, ApproverSetSelector, IdpTeamApprovers
-from ..auth import CONSOLE_SESSION_COOKIE, require_api_key, verify_internal_worker_token
+from ..auth import (
+    CONSOLE_SESSION_COOKIE,
+    CallerTenantDep,
+    require_administrator,
+    verify_internal_worker_token,
+)
 from ..authorizer import authorize_approval
 from ..config import get_settings
 from ..deps import ApproverSetSelectorDep, SessionDep, StoreDep, get_store
@@ -85,7 +90,9 @@ from ..team_authorization import TeamDecision
 
 logger = logging.getLogger(__name__)
 
-router = APIRouter(prefix="/actions", tags=["actions"], dependencies=[Depends(require_api_key)])
+router = APIRouter(
+    prefix="/actions", tags=["actions"], dependencies=[Depends(require_administrator)]
+)
 
 
 def _out(action: AgentAction, *, undoable: bool) -> ActionOut:
@@ -134,6 +141,7 @@ async def record_action(
 async def list_actions(
     session: SessionDep,
     store: StoreDep,
+    tenant_id: CallerTenantDep,
     conversation_id: str | None = None,
     agent_id: uuid.UUID | None = None,
     limit: int = 50,
@@ -145,13 +153,16 @@ async def list_actions(
         conversation_id=conversation_id,
         agent_id=agent_id,
         limit=min(max(limit, 1), 200),
+        tenant_id=tenant_id,
     )
     return await _outs(session, store, actions)
 
 
 @router.get("/{action_id}", response_model=ActionOut)
-async def get_action(action_id: uuid.UUID, session: SessionDep, store: StoreDep) -> ActionOut:
-    action = await crud_actions.get_action(session, action_id)
+async def get_action(
+    action_id: uuid.UUID, session: SessionDep, store: StoreDep, tenant_id: CallerTenantDep
+) -> ActionOut:
+    action = await crud_actions.get_action(session, action_id, tenant_id=tenant_id)
     if action is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "action not found")
     return (await _outs(session, store, [action]))[0]
@@ -230,14 +241,16 @@ async def complete_action(
 
 
 @router.get("/{action_id}/audit", response_model=list[ActionAuditOut])
-async def get_action_audit(action_id: uuid.UUID, session: SessionDep) -> list[ActionAuditOut]:
+async def get_action_audit(
+    action_id: uuid.UUID, session: SessionDep, tenant_id: CallerTenantDep
+) -> list[ActionAuditOut]:
     """The action's audit trail, oldest first.
 
     A refused undo leaves no trace anywhere else -- the world did not change and
     the record did not move -- so this is the only place the reason survives.
     """
 
-    action = await crud_actions.get_action(session, action_id)
+    action = await crud_actions.get_action(session, action_id, tenant_id=tenant_id)
     if action is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "action not found")
     entries = await crud_actions.list_action_audit(session, action_id)

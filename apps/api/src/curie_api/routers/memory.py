@@ -32,14 +32,14 @@ from curie_api.schemas.state import (
 )
 
 from .. import state_mutation
-from ..auth import require_api_key
+from ..auth import CallerTenantDep, require_administrator
 from ..config import get_settings
 from ..deps import SessionDep
 from ..memory_guidance import DEFAULT_MEMORY_GUIDANCE
 from ..models import WorkflowStateEntry
 
 router = APIRouter(
-    prefix="/agents", tags=["memory"], dependencies=[Depends(require_api_key)]
+    prefix="/agents", tags=["memory"], dependencies=[Depends(require_administrator)]
 )
 
 # The runner writes memory here (mirrors runner/curie_runner/memory.py: a
@@ -54,8 +54,10 @@ MEMORY_GUIDANCE_KEY = "guidance"
 OPERATOR_MEMORY_SOURCE = "operator"
 
 
-async def _require_agent(session: SessionDep, agent_id: uuid.UUID) -> None:
-    if await crud_agents.get_agent(session, agent_id) is None:
+async def _require_agent(
+    session: SessionDep, agent_id: uuid.UUID, *, tenant_id: uuid.UUID | None = None
+) -> None:
+    if await crud_agents.get_agent(session, agent_id, tenant_id=tenant_id) is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "agent not found")
 
 
@@ -144,9 +146,11 @@ def _trace_url(trace_id: str) -> str:
 
 
 @router.get("/{agent_id}/memory", response_model=list[MemoryEntryOut])
-async def list_memory(agent_id: uuid.UUID, session: SessionDep) -> list[MemoryEntryOut]:
+async def list_memory(
+    agent_id: uuid.UUID, session: SessionDep, tenant_id: CallerTenantDep
+) -> list[MemoryEntryOut]:
     """List an agent's learned memory entries, oldest first, with provenance."""
-    await _require_agent(session, agent_id)
+    await _require_agent(session, agent_id, tenant_id=tenant_id)
     entry = await _get_log_entry(session, agent_id)
     if entry is None:
         return []
@@ -242,10 +246,10 @@ def _guidance_out(entry: WorkflowStateEntry | None) -> MemoryGuidanceOut:
 # ``guidance`` segment is never parsed as an int index (a 422).
 @router.get("/{agent_id}/memory/guidance", response_model=MemoryGuidanceOut)
 async def get_memory_guidance(
-    agent_id: uuid.UUID, session: SessionDep
+    agent_id: uuid.UUID, session: SessionDep, tenant_id: CallerTenantDep
 ) -> MemoryGuidanceOut:
     """The agent's effective memory guidance and its source (#1461)."""
-    await _require_agent(session, agent_id)
+    await _require_agent(session, agent_id, tenant_id=tenant_id)
     return _guidance_out(await _get_guidance_entry(session, agent_id))
 
 
@@ -309,7 +313,7 @@ async def delete_memory_guidance(agent_id: uuid.UUID, session: SessionDep) -> Re
     "/{agent_id}/memory/{index}/provenance", response_model=MemoryTraceBackOut
 )
 async def memory_trace_back(
-    agent_id: uuid.UUID, index: int, session: SessionDep
+    agent_id: uuid.UUID, index: int, session: SessionDep, tenant_id: CallerTenantDep
 ) -> MemoryTraceBackOut:
     """Resolve one entry's learned-from trace-back (#266).
 
@@ -317,7 +321,7 @@ async def memory_trace_back(
     with a Langfuse deep link. Reuses the provenance the runner recorded at
     ``remember`` time -- it does not re-derive or invent provenance.
     """
-    await _require_agent(session, agent_id)
+    await _require_agent(session, agent_id, tenant_id=tenant_id)
     records = _records_of(await _get_log_entry(session, agent_id))
     if index < 0 or index >= len(records):
         raise HTTPException(status.HTTP_404_NOT_FOUND, "memory entry not found")

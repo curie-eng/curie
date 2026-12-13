@@ -148,17 +148,34 @@ async def list_active_deployment_versions(
 
 
 async def list_deployments(
-    session: AsyncSession, agent_id: uuid.UUID | None = None
+    session: AsyncSession,
+    agent_id: uuid.UUID | None = None,
+    *,
+    tenant_id: uuid.UUID | None = None,
 ) -> list[Deployment]:
     stmt = select(Deployment).order_by(Deployment.deployed_at)
+    if tenant_id is not None:
+        stmt = stmt.where(Deployment.tenant_id == tenant_id)
     if agent_id is not None:
         stmt = stmt.where(Deployment.agent_id == agent_id)
     result = await session.scalars(stmt)
     return list(result)
 
 
-async def get_deployment(session: AsyncSession, deployment_id: uuid.UUID) -> Deployment | None:
-    return await session.get(Deployment, deployment_id)
+async def get_deployment(
+    session: AsyncSession,
+    deployment_id: uuid.UUID,
+    *,
+    tenant_id: uuid.UUID | None = None,
+) -> Deployment | None:
+    if tenant_id is None:
+        return await session.get(Deployment, deployment_id)
+    deployment: Deployment | None = await session.scalar(
+        select(Deployment).where(
+            Deployment.id == deployment_id, Deployment.tenant_id == tenant_id
+        )
+    )
+    return deployment
 
 
 async def end_deployment(session: AsyncSession, deployment: Deployment) -> None:
