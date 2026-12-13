@@ -26,6 +26,7 @@ import pytest
 from aci_protocol import ApprovalRequest
 from curie_api import approval_principal, factory_ci, factory_decisions, workitem_outcomes
 from curie_api.config import get_settings
+from curie_api.coworker_policy import AdmissionSignal
 from curie_api.crud import approvals as crud_approvals
 from curie_api.crud import lineages as crud_lineages
 from curie_api.crud import publication_queries as crud_publication_queries
@@ -278,6 +279,7 @@ def _facts(
         "request_id": uuid.uuid4(),
         "base": ResolvedBase(branch="main", source="default", commit=BASE_SHA),
         "trigger_label": None,
+        "admission_signal": AdmissionSignal("manual_api"),
     }
     values.update(overrides)
     return SimpleNamespace(**values)
