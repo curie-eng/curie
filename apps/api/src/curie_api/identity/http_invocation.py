@@ -1071,6 +1071,7 @@ def source_permission(
     capture: SourceCapture, binding: AgentChannel, facts: ValidatedFacts, independent_human: bool,
     original: codec.InvocationContextV1 | OriginalAssociation | None = None,
     *, role_name: Role = "invocation", answer_version: int | None = None,
+    binding_admission: bool = True,
     represented: codec.ContextCanonicalV1 | None = None,
     expected_identity: codec.ContextCanonicalV1 | None = None,
 ) -> None:
@@ -1080,7 +1081,7 @@ def source_permission(
         _deny()
     if role_name == "approver" and answer_version not in (1, 2):
         _unavailable()
-    if not admission.admit(
+    if (role_name != "approver" or binding_admission) and not admission.admit(
         binding, [capture.sender.native_id],
         approver=role_name == "approver" and answer_version == 2,
     ).allowed:

@@ -900,10 +900,17 @@ class _Composition:
         for subject, current, binding in captures:
             observed = source_facts(subject.response_bytes, subject.lookup, subject.credential)
             await _check_principal(session, subject, observed, self.applications[subject.role])
+            cross_channel_dm_approver = (
+                subject.role == "approver"
+                and self.dm is not None
+                and self.row.selection_mode == "dynamic"
+                and binding.kind != subject.source.sender.provider
+            )
             source_permission(
                 current, binding, observed, subject.independent_human(),
                 self.associations.get(subject.role), role_name=subject.role,
                 answer_version=self.row.answer_policy_version,
+                binding_admission=not cross_channel_dm_approver,
             )
             current_facts[subject.role] = observed
         await self._judge_selection(session, current_facts)
