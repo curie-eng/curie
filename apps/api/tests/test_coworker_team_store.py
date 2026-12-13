@@ -420,6 +420,74 @@ def test_ensure_default_team_seeds_work_types_scopes_and_is_idempotent(clean_db:
             with pytest.raises(AgentNotFound):
                 await ensure_default_team_in(session, uuid.uuid4())
 
+        # ci_workflow with actor=None raises ValueError and leaves the transaction usable.
+        ci_agent = await seed_agent(sessions, name="acme-ci-actor-check")
+        async with sessions.begin() as session:
+            await _lock_agent_key_share(session, ci_agent)
+            with pytest.raises(ValueError, match="actor"):
+                await ensure_default_team_in(
+                    session, ci_agent, DefaultTeamSeed(ci_workflow=PILOT, actor=None)
+                )
+            assert await team_id_for_agent_in(session, ci_agent) is None
+            created_after = await ensure_default_team_in(
+                session, ci_agent, DefaultTeamSeed(ci_workflow=PILOT, actor=ADA)
+            )
+            assert created_after.created is True
+            rb = await read_team_in(session, created_after.team_id)
+            ci_wt = next(wt for wt in rb.work_types if wt.slug == SCHEDULED_CI_REPAIR_SLUG)
+            assert ci_wt.updated_by == ADA
+
+    _run(body)
+
+
+def test_lock_team_for_agent_retry_drops_stale_lock_without_deadlocking_list_teams(
+    clean_db: None,
+) -> None:
+    async def body(sessions: async_sessionmaker[AsyncSession]) -> None:
+        agent_id = await seed_agent(sessions, name="acme-move-deadlock")
+        t1 = await seed_team(sessions, slug="dl-team-1")
+        t2 = await seed_team(sessions, slug="dl-team-2")
+        team_a, team_b = (t1, t2) if t1.id < t2.id else (t2, t1)
+        async with sessions.begin() as session:
+            session.add(
+                CoworkerTeamMember(
+                    team_id=team_b.id, tenant_id=DEFAULT_TENANT_ID, agent_id=agent_id
+                )
+            )
+
+        async def writer_lock() -> uuid.UUID | None:
+            async with sessions.begin() as s:
+                return await lock_team_for_agent_in(s, agent_id, share=False)
+
+        async def list_reader() -> tuple[uuid.UUID, ...]:
+            async with sessions.begin() as s:
+                teams = await list_teams_in(s, tenant_id=DEFAULT_TENANT_ID)
+                return tuple(t.id for t in teams)
+
+        # Mover holds team_b FOR UPDATE. Writer reads team_b and queues FIRST on team_b.
+        # List reader locks team_a FOR SHARE first (ascending id order) and queues behind
+        # mover + writer on team_b. When mover moves agent to team_a and commits, writer
+        # must roll back its stale team_b lock before requesting team_a, or it deadlocks
+        # with list_reader holding team_a and waiting on team_b.
+        async with sessions.begin() as mover:
+            assert await lock_team_in(mover, team_b.id, share=False) is True
+            writer_task = asyncio.create_task(writer_lock())
+            await _wait_for_lock_waiters(sessions, [writer_task], 1)
+            list_task = asyncio.create_task(list_reader())
+            await _wait_for_lock_waiters(sessions, [writer_task, list_task], 2)
+            await mover.execute(
+                delete(CoworkerTeamMember).where(CoworkerTeamMember.agent_id == agent_id)
+            )
+            mover.add(
+                CoworkerTeamMember(
+                    team_id=team_a.id, tenant_id=DEFAULT_TENANT_ID, agent_id=agent_id
+                )
+            )
+
+        locked_team, listed_ids = await asyncio.gather(writer_task, list_task)
+        assert locked_team == team_a.id
+        assert set(listed_ids) == {team_a.id, team_b.id}
+
     _run(body)
 
 
@@ -427,31 +495,29 @@ def test_concurrent_ensure_default_team_has_one_winner_and_no_orphan_team(clean_
     async def body(sessions: async_sessionmaker[AsyncSession]) -> None:
         agent_id = await seed_agent(sessions, name="acme-racer")
 
-        async def racer() -> EnsuredTeam:
+        async def loser_racer() -> EnsuredTeam:
             async with sessions.begin() as session:
                 await _lock_agent_key_share(session, agent_id)
                 return await ensure_default_team_in(session, agent_id)
 
-        # Hold Agent FOR UPDATE so both racers block before entering ensure_default_team_in,
-        # then release both simultaneously.
-        async with sessions() as blocker:
-            await blocker.execute(
-                text("SELECT 1 FROM curie.agents WHERE id = :id FOR UPDATE"),
-                {"id": agent_id},
-            )
-            tasks = [asyncio.create_task(racer()), asyncio.create_task(racer())]
-            await _wait_for_lock_waiters(sessions, tasks, 2)
-            await blocker.rollback()
+        # Hold winner uncommitted after inserting the member row so loser observes no
+        # membership, inserts its speculative team row inside its savepoint, and blocks
+        # as a lock waiter on uq_coworker_team_members_agent_id.
+        async with sessions.begin() as winner_session:
+            await _lock_agent_key_share(winner_session, agent_id)
+            first = await ensure_default_team_in(winner_session, agent_id)
+            assert first.created is True
+            loser_task = asyncio.create_task(loser_racer())
+            await _wait_for_lock_waiters(sessions, [loser_task], 1)
 
-        results = list(await asyncio.gather(*tasks))
-        assert sorted(r.created for r in results) == [False, True]
-        assert results[0].team_id == results[1].team_id
+        second = await loser_task
+        assert second == EnsuredTeam(team_id=first.team_id, created=False)
 
         # Loser's savepoint rolled back its orphan team row: exactly one team exists.
         async with sessions() as session:
             count = await session.scalar(text("SELECT count(*) FROM curie.coworker_teams"))
             assert count == 1
-            assert await team_id_for_agent_in(session, agent_id) == results[0].team_id
+            assert await team_id_for_agent_in(session, agent_id) == first.team_id
 
     _run(body)
 

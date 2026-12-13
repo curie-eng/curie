@@ -762,18 +762,18 @@ async def lock_team_in(session: AsyncSession, team_id: uuid.UUID, *, share: bool
 async def lock_team_for_agent_in(
     session: AsyncSession, agent_id: uuid.UUID, *, share: bool = False
 ) -> uuid.UUID | None:
-    seen: set[uuid.UUID] = set()
     while True:
         team_id = await team_id_for_agent_in(session, agent_id)
         if team_id is None:
             return None
-        if team_id in seen:
-            return team_id
-        locked = await lock_team_in(session, team_id, share=share)
-        seen.add(team_id)
-        current = await team_id_for_agent_in(session, agent_id)
-        if locked and current == team_id:
-            return team_id
+        # Lock inside a savepoint so a membership-mismatch retry drops the stale team lock
+        # before locking the new team, avoiding deadlocks against id-ordered readers.
+        async with session.begin_nested() as savepoint:
+            locked = await lock_team_in(session, team_id, share=share)
+            current = await team_id_for_agent_in(session, agent_id)
+            if locked and current == team_id:
+                return team_id
+            await savepoint.rollback()
         if current is None:
             return None
 
@@ -1605,6 +1605,8 @@ async def ensure_default_team_in(
         )
     if seed.ci_workflow is not None:
         _validate_workflow(seed.ci_workflow)
+        if seed.actor is None:
+            raise ValueError("ci_workflow requires an actor")
     ci_override_int = None if seed.ci_override is None else int(_level(seed.ci_override))
     if seed.actor is not None:
         _validate_actor(seed.actor)
