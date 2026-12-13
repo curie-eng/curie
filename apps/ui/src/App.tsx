@@ -27,8 +27,8 @@ const WiredFactory = lazy(() =>
 const WiredWork = lazy(() =>
   import("./views/wired/WiredWork").then((m) => ({ default: m.WiredWork })),
 );
-const ComingSoon = lazy(() =>
-  import("./views/wired/WiredStubs").then((m) => ({ default: m.ComingSoon })),
+const WiredTeamSetup = lazy(() =>
+  import("./views/wired/WiredTeamSetup").then((m) => ({ default: m.WiredTeamSetup })),
 );
 const WiredConnections = lazy(() =>
   import("./views/wired/WiredStubs").then((m) => ({ default: m.WiredConnections })),
@@ -62,12 +62,7 @@ function Main() {
     case "work":
       return <WiredWork />;
     case "team":
-      return (
-        <ComingSoon
-          title="Team setup is coming"
-          body="Team setup will let you choose which co-workers belong to a team and what each team is allowed to work on. Nothing is configurable here yet."
-        />
-      );
+      return <WiredTeamSetup />;
     case "memory":
       return <WiredMemoryPage />;
     case "evals":
