@@ -1821,3 +1821,71 @@ def test_upgrade_phase1_lock_timeout_fails_redacted_and_recovers_on_retry(
         "WHERE m.agent_id = :id",
         {"id": agent_id},
     ) == [(2, 3)]
+
+
+def test_upgrade_phase1_handles_121_char_agent_name_and_clean_retry(
+    isolated_migration_db: IsolatedMigrationDb,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    for name in schema_compat._PAUSE_ENV:
+        monkeypatch.delenv(name, raising=False)
+
+    isolated_migration_db.at(HEAD)
+    command.downgrade(alembic_config(), "0212")
+
+    long_name = "acme-" + ("a" * 116)
+    assert len(long_name) == 121
+    agent_id = uuid.uuid4()
+    _exec(
+        "INSERT INTO curie.agents (id, name) VALUES (:id, :name)",
+        {"id": agent_id, "name": long_name},
+    )
+    _exec(
+        "INSERT INTO curie.agent_channels (id, agent_id, kind, address) "
+        "VALUES (:cid, :id, 'github', 'acme-corp/acme-long-name')",
+        {"cid": uuid.uuid4(), "id": agent_id},
+    )
+    _exec(
+        "INSERT INTO curie.factory_autonomy_policies (agent_id, default_level, version) "
+        "VALUES (:id, 2, 1)",
+        {"id": agent_id},
+    )
+
+    assert schema_compat.main(["upgrade"]) == 0
+    assert current_revision() == HEAD
+    out = capsys.readouterr()
+    assert json.loads(out.out.strip().splitlines()[-1])["outcome"] == "applied"
+    assert sql_rows(
+        "SELECT phase1_completed_at IS NOT NULL FROM curie.coworker_team_backfill_state"
+    ) == [(True,)]
+    rows = sql_rows(
+        "SELECT t.name, t.seeded_selected_work_type_id IS NOT NULL, "
+        "t.seeded_ci_work_type_id IS NOT NULL "
+        "FROM curie.coworker_teams t "
+        "JOIN curie.coworker_team_members m ON m.team_id = t.id "
+        "WHERE m.agent_id = :id",
+        {"id": agent_id},
+    )
+    assert len(rows) == 1
+    team_name, has_selected, has_ci = rows[0]
+    assert isinstance(team_name, str)
+    assert 1 <= len(team_name) <= 120
+    assert team_name == long_name[:120]
+    assert has_selected is True
+    assert has_ci is True
+
+    # Retry at head is a clean idempotent no-op, including after a cleared marker.
+    assert schema_compat.main(["upgrade"]) == 0
+    out = capsys.readouterr()
+    assert json.loads(out.out.strip().splitlines()[-1])["outcome"] == "already_at_head"
+    assert sql_rows("SELECT count(*) FROM curie.coworker_teams") == [(1,)]
+
+    _exec("DELETE FROM curie.coworker_team_backfill_state")
+    assert schema_compat.main(["upgrade"]) == 0
+    out = capsys.readouterr()
+    assert json.loads(out.out.strip().splitlines()[-1])["outcome"] == "already_at_head"
+    assert sql_rows("SELECT count(*) FROM curie.coworker_teams") == [(1,)]
+    assert sql_rows(
+        "SELECT phase1_completed_at IS NOT NULL FROM curie.coworker_team_backfill_state"
+    ) == [(True,)]
