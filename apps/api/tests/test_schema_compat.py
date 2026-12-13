@@ -1563,6 +1563,21 @@ def test_upgrade_runs_phase1_on_applied_and_already_at_head_and_skips_on_refused
 
     isolated_migration_db.at(HEAD)
     command.downgrade(alembic_config(), "0212")
+    agent_id = uuid.uuid4()
+    _exec(
+        "INSERT INTO curie.agents (id, name) VALUES (:id, 'acme-upgrade-phase1')",
+        {"id": agent_id},
+    )
+    _exec(
+        "INSERT INTO curie.agent_channels (id, agent_id, kind, address) "
+        "VALUES (:cid, :id, 'github', 'acme-corp/acme-upgrade')",
+        {"cid": uuid.uuid4(), "id": agent_id},
+    )
+    _exec(
+        "INSERT INTO curie.factory_autonomy_policies (agent_id, default_level, version) "
+        "VALUES (:id, 3, 4)",
+        {"id": agent_id},
+    )
     calls: list[str] = []
     real_phase1 = coworker_backfill.backfill_agents_phase1
 
@@ -1580,6 +1595,14 @@ def test_upgrade_runs_phase1_on_applied_and_already_at_head_and_skips_on_refused
     assert sql_rows(
         "SELECT phase1_completed_at IS NOT NULL FROM curie.coworker_team_backfill_state"
     ) == [(True,)]
+    assert sql_rows(
+        "SELECT t.default_autonomy_level, t.policy_version, t.legacy_policy_version, "
+        "t.seeded_selected_work_type_id IS NOT NULL, t.seeded_ci_work_type_id IS NOT NULL "
+        "FROM curie.coworker_teams t "
+        "JOIN curie.coworker_team_members m ON m.team_id = t.id "
+        "WHERE m.agent_id = :id",
+        {"id": agent_id},
+    ) == [(3, 4, 4, True, True)]
 
     # Simulate a crash between DDL and Phase 1: DB is already_at_head with no marker.
     _exec("DELETE FROM curie.coworker_team_backfill_state")

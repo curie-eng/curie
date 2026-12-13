@@ -1,11 +1,10 @@
-"""One-shot Phase 1 co-worker team backfill tests (ADR 0307)."""
+"""One-shot Phase 1 co-worker team backfill tests against real Postgres (ADR 0307)."""
 
 from __future__ import annotations
 
 import asyncio
-import re
 import uuid
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Iterator
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime
 
@@ -19,29 +18,25 @@ from curie_api.coworker_team_store import (
     SELECTED_ISSUE_SLUG,
     DefaultTeamSeed,
     EnsuredTeam,
-    scope_for_binding,
 )
-from curie_api.factory_autonomy import INITIAL_FACTORY_LEVEL, AutonomyLevel, BoundWorkflow
+from curie_api.factory_autonomy import AutonomyLevel, BoundWorkflow
 from curie_api.forges.types import Actor, RepositoryRef
 from curie_api.models import (
     DEFAULT_TENANT_ID,
     Agent,
-    AgentChannel,
     CoworkerTeam,
     CoworkerTeamBackfillState,
     CoworkerTeamMember,
-    CoworkerTeamScope,
-    CoworkerWorkType,
-    CoworkerWorkTypeTrigger,
     FactoryAutonomyPolicy,
     FactoryAutonomyWorkflow,
     Tenant,
     WorkItem,
 )
-from sqlalchemy import delete, func, select, update
-from sqlalchemy.dialects.postgresql import insert
+from sqlalchemy import delete, select, text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 from sqlalchemy.pool import NullPool
+
+_DEFAULT_SEED = DefaultTeamSeed()
 
 
 @asynccontextmanager
@@ -55,166 +50,22 @@ async def _sessions() -> AsyncIterator[async_sessionmaker[AsyncSession]]:
 
 async def _reset_backfill_state(sessions: async_sessionmaker[AsyncSession]) -> None:
     async with sessions.begin() as session:
-        await session.execute(delete(CoworkerTeamBackfillState))
-
-
-def _seeded_slug(agent_name: str, team_id: uuid.UUID) -> str:
-    slugified = re.sub(r"[^a-z0-9]+", "-", agent_name.lower()).strip("-")
-    slugified = slugified[:48].rstrip("-")
-    if slugified:
-        return f"{slugified}-{team_id.hex[:8]}"
-    return f"team-{team_id.hex[:8]}"
-
-
-_DEFAULT_SEED = DefaultTeamSeed()
-
-
-async def _fake_ensure_default_team_in(
-    session: AsyncSession,
-    agent_id: uuid.UUID,
-    seed: DefaultTeamSeed = _DEFAULT_SEED,
-) -> EnsuredTeam:
-    """Contract-faithful store fake matching coworker_team_store.ensure_default_team_in."""
-    agent = await session.get(Agent, agent_id)
-    if agent is None:
-        raise coworker_team_store.AgentNotFound(str(agent_id))
-    existing = await session.scalar(
-        select(CoworkerTeamMember.team_id).where(CoworkerTeamMember.agent_id == agent_id)
-    )
-    if existing is not None:
-        return EnsuredTeam(team_id=existing, created=False)
-
-    team_id = uuid.uuid4()
-    updated_at = func.now() if seed.actor is not None else None
-    async with session.begin_nested() as savepoint:
-        session.add(
-            CoworkerTeam(
-                id=team_id,
-                tenant_id=agent.tenant_id,
-                slug=_seeded_slug(agent.name, team_id),
-                name=agent.name,
-                description="",
-                memory_scope_key=f"team:{team_id}",
-                default_autonomy_level=int(seed.default_level),
-                default_question_policy="",
-                legacy_policy_version=seed.legacy_policy_version,
-                version=1,
-                policy_version=seed.policy_version,
-                updated_by_id=seed.actor.id if seed.actor is not None else None,
-                updated_by_login=seed.actor.login if seed.actor is not None else None,
-                updated_at=updated_at,
-            )
-        )
-        await session.flush()
-        inserted = await session.scalar(
-            insert(CoworkerTeamMember)
-            .values(team_id=team_id, tenant_id=agent.tenant_id, agent_id=agent_id)
-            .on_conflict_do_nothing(index_elements=[CoworkerTeamMember.agent_id])
-            .returning(CoworkerTeamMember.team_id)
-        )
-        if inserted is None:
-            await savepoint.rollback()
-            winner = await session.scalar(
-                select(CoworkerTeamMember.team_id).where(CoworkerTeamMember.agent_id == agent_id)
-            )
-            assert winner is not None
-            return EnsuredTeam(team_id=winner, created=False)
-
-    selected_id = uuid.uuid4()
-    ci_id = uuid.uuid4()
-    session.add(
-        CoworkerWorkType(
-            id=selected_id,
-            team_id=team_id,
-            tenant_id=agent.tenant_id,
-            slug=SELECTED_ISSUE_SLUG,
-            name="Selected issue",
-            objective="Handle selected issues",
-            acceptable_result="Verified change ready for review",
-            admission_mode="allow",
-            admission_rule="Admit matching signals",
-            autonomy_override=None,
-            question_policy=None,
-            updated_by_id=seed.actor.id if seed.actor is not None else None,
-            updated_by_login=seed.actor.login if seed.actor is not None else None,
-            updated_at=updated_at,
-        )
-    )
-    session.add(
-        CoworkerWorkType(
-            id=ci_id,
-            team_id=team_id,
-            tenant_id=agent.tenant_id,
-            slug=SCHEDULED_CI_REPAIR_SLUG,
-            name="Scheduled CI repair",
-            objective="Repair failing scheduled CI",
-            acceptable_result="Green CI run on a verified branch",
-            admission_mode="allow",
-            admission_rule="Admit enrolled CI workflow signals",
-            autonomy_override=(None if seed.ci_override is None else int(seed.ci_override)),
-            question_policy=None,
-            updated_by_id=seed.actor.id if seed.actor is not None else None,
-            updated_by_login=seed.actor.login if seed.actor is not None else None,
-            updated_at=updated_at,
-        )
-    )
-    await session.flush()
-
-    for kind in ("label", "slack_kickoff", "manual_api"):
-        session.add(
-            CoworkerWorkTypeTrigger(
-                id=uuid.uuid4(),
-                tenant_id=agent.tenant_id,
-                team_id=team_id,
-                work_type_id=selected_id,
-                trigger_kind=kind,
-                enabled=True,
-            )
-        )
-    if seed.ci_workflow is not None:
-        wf = seed.ci_workflow
-        session.add(
-            CoworkerWorkTypeTrigger(
-                id=uuid.uuid4(),
-                tenant_id=agent.tenant_id,
-                team_id=team_id,
-                work_type_id=ci_id,
-                trigger_kind="ci_workflow",
-                repo_kind=wf.repository.kind,
-                repo_host=wf.repository.host,
-                repo_project_id=wf.repository.project_id,
-                repo_path=wf.repository.path,
-                workflow_id=wf.workflow_id,
-                enabled=True,
-            )
-        )
-    await session.execute(
-        update(CoworkerTeam)
-        .where(CoworkerTeam.id == team_id)
-        .values(seeded_selected_work_type_id=selected_id, seeded_ci_work_type_id=ci_id)
-    )
-    channels = (
         await session.execute(
-            select(AgentChannel.kind, AgentChannel.address).where(AgentChannel.agent_id == agent_id)
+            text("TRUNCATE curie.coworker_teams, curie.coworker_team_backfill_state CASCADE")
         )
-    ).all()
-    for kind, address in channels:
-        scope = scope_for_binding(kind, address)
-        if scope is not None:
-            session.add(
-                CoworkerTeamScope(
-                    id=uuid.uuid4(),
-                    tenant_id=agent.tenant_id,
-                    team_id=team_id,
-                    resource_kind=scope.resource_kind,
-                    provider_kind=scope.provider_kind,
-                    host=scope.host,
-                    external_id=scope.external_id,
-                    display_name=scope.display_name,
-                )
-            )
-    await session.flush()
-    return EnsuredTeam(team_id=team_id, created=True)
+
+
+@pytest.fixture
+def phase1_db(clean_db: None) -> Iterator[None]:
+    async def truncate() -> None:
+        async with _sessions() as sessions:
+            await _reset_backfill_state(sessions)
+
+    asyncio.run(truncate())
+    try:
+        yield
+    finally:
+        asyncio.run(truncate())
 
 
 async def _seed_tenant(sessions: async_sessionmaker[AsyncSession]) -> uuid.UUID:
@@ -250,20 +101,8 @@ async def _seed_work_item(
 
 
 def test_phase1_selects_factory_agents_carries_legacy_policy_and_is_one_shot(
-    clean_db: None, monkeypatch: pytest.MonkeyPatch
+    phase1_db: None,
 ) -> None:
-    observed_calls: list[tuple[uuid.UUID, DefaultTeamSeed]] = []
-
-    async def recording_ensure(
-        session: AsyncSession,
-        agent_id: uuid.UUID,
-        seed: DefaultTeamSeed = _DEFAULT_SEED,
-    ) -> EnsuredTeam:
-        observed_calls.append((agent_id, seed))
-        return await _fake_ensure_default_team_in(session, agent_id, seed)
-
-    monkeypatch.setattr(coworker_team_store, "ensure_default_team_in", recording_ensure)
-
     async def run() -> None:
         async with _sessions() as sessions:
             await _reset_backfill_state(sessions)
@@ -308,7 +147,7 @@ def test_phase1_selects_factory_agents_carries_legacy_policy_and_is_one_shot(
                 name="acme-already-assigned",
                 channels=(("github", "acme-corp/acme-existing"),),
             )
-            await seed_team(sessions, agent_ids=(already_assigned_agent,))
+            existing_team = await seed_team(sessions, agent_ids=(already_assigned_agent,))
 
             now = datetime.now(UTC)
             async with sessions.begin() as session:
@@ -360,26 +199,53 @@ def test_phase1_selects_factory_agents_carries_legacy_policy_and_is_one_shot(
                 )
 
             result = await backfill_agents_phase1(sessions)
-            expected_selected = sorted(
-                [
-                    legacy_agent,
-                    wf_only_actor_agent,
-                    github_agent,
-                    jira_agent,
-                    gitlab_agent,
-                    work_item_only_agent,
-                    tenant_b_agent,
-                ]
-            )
             assert result == Phase1Result(ran=True, teams_created=7, work_types_created=14)
-            assert [agent_id for agent_id, _ in observed_calls] == expected_selected
 
-            seeds_by_agent = dict(observed_calls)
-            assert seeds_by_agent[legacy_agent] == DefaultTeamSeed(
-                default_level=AutonomyLevel.TRUSTED,
-                policy_version=5,
-                legacy_policy_version=5,
-                ci_workflow=BoundWorkflow(
+            async with sessions() as session:
+                state = await session.get(CoworkerTeamBackfillState, 1)
+                assert state is not None and state.phase1_completed_at is not None
+
+                assert (
+                    await coworker_team_store.read_team_for_agent_in(session, chat_only_agent)
+                    is None
+                )
+                assigned_readback = await coworker_team_store.read_team_for_agent_in(
+                    session, already_assigned_agent
+                )
+                assert assigned_readback is not None and assigned_readback.id == existing_team.id
+
+                legacy_rb = await coworker_team_store.read_team_for_agent_in(session, legacy_agent)
+                assert legacy_rb is not None
+                assert legacy_rb.policy_version == 5
+                assert legacy_rb.version == 1
+                assert legacy_rb.default_autonomy_level == AutonomyLevel.TRUSTED
+                assert legacy_rb.updated_by == Actor(id="principal:alice", login="alice")
+                assert legacy_rb.seeded_selected_work_type_id is not None
+                assert legacy_rb.seeded_ci_work_type_id is not None
+                assert [
+                    (s.resource_kind, s.provider_kind, s.host, s.external_id)
+                    for s in legacy_rb.scopes
+                ] == [("repository", "github", "", "acme-corp/acme-bot")]
+                legacy_row = await session.get(CoworkerTeam, legacy_rb.id)
+                assert legacy_row is not None and legacy_row.legacy_policy_version == 5
+
+                wt_by_slug = {wt.slug: wt for wt in legacy_rb.work_types}
+                assert set(wt_by_slug) == {SELECTED_ISSUE_SLUG, SCHEDULED_CI_REPAIR_SLUG}
+                selected_triggers = {
+                    t.trigger_kind for t in wt_by_slug[SELECTED_ISSUE_SLUG].triggers if t.enabled
+                }
+                assert selected_triggers == {
+                    "label",
+                    "slack_kickoff",
+                    "manual_api",
+                }
+                ci_wt = wt_by_slug[SCHEDULED_CI_REPAIR_SLUG]
+                assert ci_wt.autonomy_override == AutonomyLevel.AUTONOMOUS
+                assert ci_wt.updated_by == Actor(id="principal:alice", login="alice")
+                assert len(ci_wt.triggers) == 1
+                assert ci_wt.triggers[0].trigger_kind == "ci_workflow"
+                assert ci_wt.triggers[0].enabled is True
+                assert ci_wt.triggers[0].workflow == BoundWorkflow(
                     repository=RepositoryRef(
                         kind="github",
                         host="github.com",
@@ -387,15 +253,21 @@ def test_phase1_selects_factory_agents_carries_legacy_policy_and_is_one_shot(
                         path="acme-corp/acme-bot",
                     ),
                     workflow_id=42,
-                ),
-                ci_override=AutonomyLevel.AUTONOMOUS,
-                actor=Actor(id="principal:alice", login="alice"),
-            )
-            assert seeds_by_agent[wf_only_actor_agent] == DefaultTeamSeed(
-                default_level=AutonomyLevel.GUIDED,
-                policy_version=2,
-                legacy_policy_version=2,
-                ci_workflow=BoundWorkflow(
+                )
+
+                wf_only_rb = await coworker_team_store.read_team_for_agent_in(
+                    session, wf_only_actor_agent
+                )
+                assert wf_only_rb is not None
+                assert wf_only_rb.policy_version == 2
+                assert wf_only_rb.default_autonomy_level == AutonomyLevel.GUIDED
+                wf_only_row = await session.get(CoworkerTeam, wf_only_rb.id)
+                assert wf_only_row is not None and wf_only_row.legacy_policy_version == 2
+                wf_only_ci = {wt.slug: wt for wt in wf_only_rb.work_types}[SCHEDULED_CI_REPAIR_SLUG]
+                assert wf_only_ci.autonomy_override is None
+                assert wf_only_ci.updated_by == Actor(id="principal:bob", login="bob")
+                assert len(wf_only_ci.triggers) == 1
+                assert wf_only_ci.triggers[0].workflow == BoundWorkflow(
                     repository=RepositoryRef(
                         kind="github",
                         host="github.com",
@@ -403,50 +275,27 @@ def test_phase1_selects_factory_agents_carries_legacy_policy_and_is_one_shot(
                         path="acme-corp/acme-ci",
                     ),
                     workflow_id=77,
-                ),
-                ci_override=None,
-                actor=Actor(id="principal:bob", login="bob"),
-            )
-            for plain_agent in (
-                github_agent,
-                jira_agent,
-                gitlab_agent,
-                work_item_only_agent,
-                tenant_b_agent,
-            ):
-                assert seeds_by_agent[plain_agent] == DefaultTeamSeed(
-                    default_level=INITIAL_FACTORY_LEVEL,
-                    policy_version=1,
-                    legacy_policy_version=0,
-                    ci_workflow=None,
-                    ci_override=None,
-                    actor=None,
                 )
 
-            async with sessions() as session:
-                state = await session.get(CoworkerTeamBackfillState, 1)
-                assert state is not None and state.phase1_completed_at is not None
-
-                chat_member = await session.scalar(
-                    select(CoworkerTeamMember.team_id).where(
-                        CoworkerTeamMember.agent_id == chat_only_agent
-                    )
-                )
-                assert chat_member is None
-
-                legacy_team_id = await session.scalar(
-                    select(CoworkerTeamMember.team_id).where(
-                        CoworkerTeamMember.agent_id == legacy_agent
-                    )
-                )
-                assert legacy_team_id is not None
-                legacy_team = await session.get(CoworkerTeam, legacy_team_id)
-                assert legacy_team is not None
-                assert legacy_team.policy_version == 5
-                assert legacy_team.legacy_policy_version == 5
-                assert legacy_team.default_autonomy_level == int(AutonomyLevel.TRUSTED)
-                assert legacy_team.seeded_selected_work_type_id is not None
-                assert legacy_team.seeded_ci_work_type_id is not None
+                for plain_agent, expected_scopes in (
+                    (github_agent, [("repository", "github", "", "acme-corp/acme-web")]),
+                    (jira_agent, [("tracker", "jira", "", "ACME")]),
+                    (gitlab_agent, [("repository", "gitlab", "", "acme-corp/acme-gl")]),
+                    (work_item_only_agent, []),
+                    (tenant_b_agent, [("repository", "github", "", "acme-corp/acme-b")]),
+                ):
+                    rb = await coworker_team_store.read_team_for_agent_in(session, plain_agent)
+                    assert rb is not None
+                    assert rb.policy_version == 1
+                    assert rb.default_autonomy_level == AutonomyLevel.GUIDED
+                    assert rb.updated_by is None
+                    assert rb.seeded_selected_work_type_id is not None
+                    assert rb.seeded_ci_work_type_id is not None
+                    assert [
+                        (s.resource_kind, s.provider_kind, s.host, s.external_id) for s in rb.scopes
+                    ] == expected_scopes
+                    row = await session.get(CoworkerTeam, rb.id)
+                    assert row is not None and row.legacy_policy_version == 0
 
             # Operator removes an agent from its team and a new factory agent appears.
             async with sessions.begin() as session:
@@ -459,26 +308,53 @@ def test_phase1_selects_factory_agents_carries_legacy_policy_and_is_one_shot(
                 channels=(("github", "acme-corp/acme-late"),),
             )
 
-            observed_calls.clear()
             again = await backfill_agents_phase1(sessions)
             assert again == Phase1Result(ran=False, teams_created=0, work_types_created=0)
-            assert observed_calls == []
 
             async with sessions() as session:
                 for unassigned in (github_agent, late_agent, chat_only_agent):
-                    member = await session.scalar(
-                        select(CoworkerTeamMember.team_id).where(
-                            CoworkerTeamMember.agent_id == unassigned
-                        )
+                    assert (
+                        await coworker_team_store.read_team_for_agent_in(session, unassigned)
+                        is None
                     )
-                    assert member is None
+
+    asyncio.run(run())
+
+
+def test_phase1_processes_agents_in_ascending_id_order(
+    phase1_db: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    real_ensure = coworker_team_store.ensure_default_team_in
+    observed: list[uuid.UUID] = []
+
+    async def spy_ensure(
+        session: AsyncSession,
+        agent_id: uuid.UUID,
+        seed: DefaultTeamSeed = _DEFAULT_SEED,
+    ) -> EnsuredTeam:
+        observed.append(agent_id)
+        return await real_ensure(session, agent_id, seed)
+
+    monkeypatch.setattr(coworker_team_store, "ensure_default_team_in", spy_ensure)
+
+    async def run() -> None:
+        async with _sessions() as sessions:
+            await _reset_backfill_state(sessions)
+            agents = [
+                await seed_agent(sessions, channels=(("github", f"acme-corp/acme-ord-{idx}"),))
+                for idx in range(4)
+            ]
+            result = await backfill_agents_phase1(sessions)
+            assert result == Phase1Result(ran=True, teams_created=4, work_types_created=8)
+            assert observed == sorted(agents)
 
     asyncio.run(run())
 
 
 def test_phase1_rolls_back_atomically_on_failure_and_recovers_on_retry(
-    clean_db: None, monkeypatch: pytest.MonkeyPatch
+    phase1_db: None, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    real_ensure = coworker_team_store.ensure_default_team_in
     calls = 0
 
     async def fail_on_second(
@@ -490,7 +366,7 @@ def test_phase1_rolls_back_atomically_on_failure_and_recovers_on_retry(
         calls += 1
         if calls == 2:
             raise RuntimeError("injected store failure")
-        return await _fake_ensure_default_team_in(session, agent_id, seed)
+        return await real_ensure(session, agent_id, seed)
 
     monkeypatch.setattr(coworker_team_store, "ensure_default_team_in", fail_on_second)
 
@@ -515,9 +391,7 @@ def test_phase1_rolls_back_atomically_on_failure_and_recovers_on_retry(
                 ).all()
                 assert members == []
 
-            monkeypatch.setattr(
-                coworker_team_store, "ensure_default_team_in", _fake_ensure_default_team_in
-            )
+            monkeypatch.setattr(coworker_team_store, "ensure_default_team_in", real_ensure)
             recovered = await backfill_agents_phase1(sessions)
             assert recovered == Phase1Result(ran=True, teams_created=2, work_types_created=4)
 
@@ -528,29 +402,26 @@ def test_phase1_rolls_back_atomically_on_failure_and_recovers_on_retry(
     asyncio.run(run())
 
 
-def test_phase1_handles_concurrent_run_and_existing_winner_without_double_counting(
-    clean_db: None, monkeypatch: pytest.MonkeyPatch
+def test_phase1_handles_concurrent_run_and_real_membership_race(
+    phase1_db: None, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    real_ensure = coworker_team_store.ensure_default_team_in
     entered = asyncio.Event()
     release = asyncio.Event()
-    first_call = True
+    first_agent_holder: list[uuid.UUID] = []
 
-    async def racing_ensure(
+    async def pause_before_first(
         session: AsyncSession,
         agent_id: uuid.UUID,
         seed: DefaultTeamSeed = _DEFAULT_SEED,
     ) -> EnsuredTeam:
-        nonlocal first_call
-        if first_call:
-            first_call = False
+        if not first_agent_holder:
+            first_agent_holder.append(agent_id)
             entered.set()
             await release.wait()
-            # Simulate a concurrent writer having won membership before this call.
-            team_id = await _fake_ensure_default_team_in(session, agent_id, seed)
-            return EnsuredTeam(team_id=team_id.team_id, created=False)
-        return await _fake_ensure_default_team_in(session, agent_id, seed)
+        return await real_ensure(session, agent_id, seed)
 
-    monkeypatch.setattr(coworker_team_store, "ensure_default_team_in", racing_ensure)
+    monkeypatch.setattr(coworker_team_store, "ensure_default_team_in", pause_before_first)
 
     async def run() -> None:
         async with _sessions() as sessions:
@@ -559,7 +430,29 @@ def test_phase1_handles_concurrent_run_and_existing_winner_without_double_counti
             await seed_agent(sessions, channels=(("github", "acme-corp/acme-race-2"),))
 
             first_task = asyncio.create_task(backfill_agents_phase1(sessions))
-            await entered.wait()
+            entered_task = asyncio.create_task(entered.wait())
+            try:
+                await asyncio.wait(
+                    (first_task, entered_task), return_when=asyncio.FIRST_COMPLETED
+                )
+            finally:
+                entered_task.cancel()
+            if first_task.done():
+                first_task.result()
+                pytest.fail("backfill_agents_phase1 finished before calling ensure_default_team_in")
+
+            # A concurrent writer commits a team for the first agent while Phase 1 is open,
+            # and a second Phase 1 invocation blocks on coworker_team_backfill_state FOR UPDATE.
+            raced_agent = first_agent_holder[0]
+            async with sessions.begin() as concurrent_session:
+                await concurrent_session.scalar(
+                    select(Agent.id)
+                    .where(Agent.id == raced_agent)
+                    .with_for_update(read=True, key_share=True)
+                )
+                winner = await real_ensure(concurrent_session, raced_agent)
+                assert winner.created is True
+
             second_task = asyncio.create_task(backfill_agents_phase1(sessions))
             release.set()
 
@@ -570,7 +463,7 @@ def test_phase1_handles_concurrent_run_and_existing_winner_without_double_counti
     asyncio.run(run())
 
 
-def test_phase1_empty_database_marks_completed(clean_db: None) -> None:
+def test_phase1_empty_database_marks_completed(phase1_db: None) -> None:
     async def run() -> None:
         async with _sessions() as sessions:
             await _reset_backfill_state(sessions)
