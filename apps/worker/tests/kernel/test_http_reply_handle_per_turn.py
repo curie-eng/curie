@@ -11,14 +11,20 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
+import pytest
 from aci_protocol import Final, SessionStatus
 from curie_channel_gateway.mail.adapter import MailAdapter
 from curie_channel_gateway.mail.config import MailAdapterConfig
 from curie_channel_gateway.mail.egress import make_server
+from curie_channel_gateway.reply_errors import RejectedAdapterResponseError
 from curie_worker.approvals import ApprovalRequest, CreatedApproval, SettledApproval
 from curie_worker.config import WorkerConfig
 from curie_worker.kernel import routing
+from curie_worker.publication_loop import PublicationReconciler
+from curie_worker.publication_store import PostgresPublicationStore
 from curie_worker.reply_sink import build_reply_sink
+from sqlalchemy.ext.asyncio import create_async_engine
+from sqlalchemy.pool import NullPool
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 sys.path.insert(0, str(Path(__file__).resolve().parents[4] / "apps" / "mail-adapter" / "tests"))
@@ -37,6 +43,12 @@ from _support import (
 )
 from queue_fixtures import qevent  # noqa: E402
 
+from .test_publication_card_target import (  # noqa: E402
+    _seed,
+    _StoredPublication,
+    _unseed,
+    migrated_database_url,  # noqa: F401
+)
 from .test_reply_wire import StubBinding, _resolved  # noqa: E402
 
 ADAPTER = "acme-mail"
@@ -179,8 +191,13 @@ def test_two_deliveries_on_one_http_conversation_keep_separate_reply_handles(
                     assert mail.replies_to("msg-2")[0].startswith("Reply two")
                     assert len(h.runner.event_bodies) == 2
                     assert h.runner.opened == ["ev-1", "ev-2"]
+                    assert h.runner.event_bodies[0]["ts"] == CONVERSATION
+                    assert h.runner.event_bodies[1]["ts"] == CONVERSATION
+                    assert h.runner.event_bodies[0]["text"] == "ev-1"
+                    assert h.runner.event_bodies[1]["text"] == "ev-2"
                     assert len(h.fake_k8s.claims) == 1
                     assert len(h.fake_k8s.sandboxes) == 1
+                    assert len(h.fake_k8s.claim_envs) == 1
                     assert next(iter(h.fake_k8s.claims))
                     t1 = routing._thread_key_for(ev1)
                     assert isinstance(t1, str) and t1 and t1 == routing._thread_key_for(ev2)
@@ -297,6 +314,68 @@ def test_two_deliveries_keep_separate_reply_handles_across_approval_pause_and_re
                     assert isinstance(t1, str) and t1
                     assert t1 == routing._thread_key_for(resumed) == routing._thread_key_for(ev2)
             finally:
+                await sink.aclose()
+
+    asyncio.run(go())
+
+
+def test_publication_approval_card_outbox_carries_email_reply_handle(
+    make_harness: Any, migrated_database_url: str, tmp_path: Path,  # noqa: F811
+) -> None:
+    """Outbox publication approval card carries A's reply_ref and never falls back to B."""
+
+    async def go() -> None:
+        with _mail_egress(tmp_path) as (mail, adapter, endpoint):
+            _admit_mail(mail, adapter, "msg-a", "Publish A")
+            _admit_mail(mail, adapter, "msg-b", "Unrelated B")
+            # A's handle is gone while B's is the only live ref on the conversation.
+            adapter.state.finish_reply(CONVERSATION, "msg-a")
+            assert adapter.state.live_reply_refs(CONVERSATION) == ["msg-b"]
+
+            sink = build_reply_sink(WorkerConfig(adapter_credentials={ADAPTER: SECRET}))
+            engine = create_async_engine(migrated_database_url, poolclass=NullPool)
+            seeded = await _seed(
+                engine,
+                _StoredPublication(
+                    conversation_id=CONVERSATION,
+                    workspace_conversation_id=CONVERSATION,
+                    dedupe_key=f"pub-{uuid.uuid4().hex}",
+                    author=ALLOWED_SENDER,
+                    summary="Publish A's changes?",
+                    repo_full_name="acme-corp/acme-bot",
+                    base_sha="a" * 40,
+                    reply_kind="email",
+                    reply_channel=INBOX,
+                    reply_placeholder="msg-a",
+                    reply_endpoint=endpoint,
+                    reply_adapter=ADAPTER,
+                    reply_identity=None,
+                    route="publication",
+                    card_channel=INBOX,
+                ),
+            )
+            try:
+                async with make_harness(sink=sink) as h:
+                    inert = object()
+                    reconciler = PublicationReconciler(
+                        store=PostgresPublicationStore(
+                            engine, schema="curie", lease_owner="card-target-worker"
+                        ),
+                        credentials=inert,  # type: ignore[arg-type]
+                        cluster=inert,  # type: ignore[arg-type]
+                        code_host=inert,  # type: ignore[arg-type]
+                        replies=sink,
+                        lineage=inert,  # type: ignore[arg-type]
+                        job_settings=inert,  # type: ignore[arg-type]
+                        card_store=h.card_store,
+                        transcript=inert,  # type: ignore[arg-type]
+                    )
+                    with pytest.raises(RejectedAdapterResponseError):
+                        await reconciler.deliver_pending_card()
+                    assert mail.replies_to("msg-b") == []
+            finally:
+                await _unseed(engine, seeded)
+                await engine.dispose()
                 await sink.aclose()
 
     asyncio.run(go())
