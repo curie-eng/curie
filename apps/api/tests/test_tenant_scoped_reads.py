@@ -1566,8 +1566,6 @@ def test_held_foreign_hook_source_gate_returns_404_not_503(
     """When tenant A's real PostgreSQL source gate is held, tenant B receives the exact
     same 404 as an unknown agent on every gated read route rather than 503."""
 
-    monkeypatch.setattr(hook_source_admin, "GATE_WAIT_SECONDS", 0.1)
-
     with _two_tenant_stack(tmp_path, monkeypatch) as (
         client,
         owner_a,
@@ -1578,8 +1576,9 @@ def test_held_foreign_hook_source_gate_returns_404_not_503(
     ):
         agent_a = _seed_agent(owner_a.tenant_id, "acme-gate-a")
 
-        # Bound unbounded gate.hold calls in this test to 0.1s so a held-lock probe fails
-        # fast with 503 instead of blocking forever if the pre-check is absent.
+        # Bound gate acquisition only while the advisory lock is held so held-lock
+        # probes fail fast with 503 instead of blocking, while the unlocked 200 check
+        # below runs with the normal production timeout.
         gate = client.app.state.source_gate  # type: ignore[attr-defined]
         real_hold = gate.hold
 
@@ -1589,8 +1588,6 @@ def test_held_foreign_hook_source_gate_returns_404_not_503(
         ) -> AsyncIterator[Any]:
             async with real_hold(aid, wait_seconds=min(wait_seconds or 0.1, 0.1)) as ctx:
                 yield ctx
-
-        monkeypatch.setattr(gate, "hold", bounded_hold)
 
         # Acquire the real PostgreSQL advisory lock for agent_a on an independent session.
         lock_key = f"hook-source:{agent_a}"
@@ -1606,21 +1603,25 @@ def test_held_foreign_hook_source_gate_returns_404_not_503(
             )
             lock_loop.run_until_complete(lock_conn.commit())
 
-            # Falsifiable control: the real held gate DOES make platform key fail with 503.
-            held_platform = client.get(f"/agents/{agent_a}/hook-secret", headers=platform)
-            assert held_platform.status_code == 503, held_platform.text
+            with monkeypatch.context() as held_mp:
+                held_mp.setattr(hook_source_admin, "GATE_WAIT_SECONDS", 0.1)
+                held_mp.setattr(gate, "hold", bounded_hold)
 
-            # Tenant B must get the exact same 404 as an unknown agent on all 4 gated routes.
-            for suffix in (
-                "/hook-secret",
-                "/hooks/nightly/source-policy",
-                "/hooks/nightly/source-policy/secret",
-                "/hooks/wake-hook/wake-secret",
-            ):
-                _assert_same_404(
-                    client.get(f"/agents/{agent_a}{suffix}", headers=owner_b.headers()),
-                    client.get(f"/agents/{UNKNOWN_ID}{suffix}", headers=owner_b.headers()),
-                )
+                # Falsifiable control: the real held gate DOES make platform key fail with 503.
+                held_platform = client.get(f"/agents/{agent_a}/hook-secret", headers=platform)
+                assert held_platform.status_code == 503, held_platform.text
+
+                # Tenant B must get the exact same 404 as an unknown agent on all 4 gated routes.
+                for suffix in (
+                    "/hook-secret",
+                    "/hooks/nightly/source-policy",
+                    "/hooks/nightly/source-policy/secret",
+                    "/hooks/wake-hook/wake-secret",
+                ):
+                    _assert_same_404(
+                        client.get(f"/agents/{agent_a}{suffix}", headers=owner_b.headers()),
+                        client.get(f"/agents/{UNKNOWN_ID}{suffix}", headers=owner_b.headers()),
+                    )
         finally:
             lock_loop.run_until_complete(
                 lock_conn.execute(
@@ -1633,7 +1634,7 @@ def test_held_foreign_hook_source_gate_returns_404_not_503(
             lock_loop.run_until_complete(lock_engine.dispose())
             lock_loop.close()
 
-        # Once unlocked, platform key succeeds again.
+        # Once unlocked, platform key succeeds again under normal production gate timing.
         assert client.get(f"/agents/{agent_a}/hook-secret", headers=platform).status_code == 200
 
 
