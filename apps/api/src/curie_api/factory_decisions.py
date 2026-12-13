@@ -21,8 +21,8 @@ decides their authority (`decision_authority`) before it, since provider reads
 never happen under a lock. In one transaction it runs the surface's
 ``revalidate`` fence, then takes the agent row ``FOR KEY SHARE``, rechecks the
 governed item through the port, locks the WorkItem, then the decision row
-``FOR UPDATE``, and only then (for "always allow") the policy row through
-`compare_and_set_in`. Exactly once comes from three things together: the
+``FOR UPDATE``, and only then (for "always allow") the co-worker team policy
+through `set_work_type_autonomy_in`. Exactly once comes from three things together: the
 deterministic continuation request id, the receipt per (decision, surface,
 source) and the decision row lock. A replayed answer returns its recorded
 result and writes nothing.
@@ -49,6 +49,7 @@ from sqlalchemy import cast as sql_cast
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+from . import coworker_policy, coworker_team_store
 from .config import Settings, get_settings
 from .factory_autonomy import (
     AllowedOnce,
@@ -65,10 +66,8 @@ from .factory_autonomy import (
     PolicyConflict,
     PolicySource,
     ScopeClassification,
-    WorkflowSetting,
 )
 from .factory_autonomy_levels import LEVELS
-from .factory_autonomy_store import compare_and_set_in
 from .factory_scope import UnparseablePatch, admits, changed_paths
 from .forges.authority import may_start_with
 from .forges.errors import ForgeError
@@ -81,8 +80,6 @@ from .github_app import GitHubAppError
 from .models import (
     Agent,
     AgentChannel,
-    FactoryAutonomyPolicy,
-    FactoryAutonomyWorkflow,
     FactoryScheduledItem,
     FactoryWorkItemDecision,
     FactoryWorkItemDecisionReceipt,
@@ -978,7 +975,8 @@ async def propose_scope(
         return Proceed(reason="policy", effective=effective)
     if not await _lock_agent(session, item.factory):
         raise DecisionNotFound(f"agent {item.factory}")
-    if await _lock_work_item(session, item.work_item_id) is None:
+    work_item = await _lock_work_item(session, item.work_item_id)
+    if work_item is None:
         raise DecisionNotFound(f"work item {item.work_item_id}")
     if not await _asking_request_open(session, request_id):
         raise AskingRequestClosed(f"request {request_id}")
@@ -991,6 +989,22 @@ async def propose_scope(
     required = classification.required_level
     workflow = item.workflow
     repository = workflow.repository
+    offered_always = required != "unknown" and admits(required, classification)
+    if offered_always:
+        policy = await coworker_policy.resolve_work_type_policy_in(
+            session,
+            agent_id=item.factory,
+            work_type_id=work_item.work_type_id,
+            workflow=workflow,
+            lock="share",
+        )
+        if policy is None or (
+            policy.has_other_enabled_trigger
+            and await coworker_policy.spans_other_repositories_in(
+                session, policy.team_id, item.repository
+            )
+        ):
+            offered_always = False
     decision_id = uuid.uuid4()
     inserted = await session.scalar(
         insert(FactoryWorkItemDecision)
@@ -1011,7 +1025,7 @@ async def propose_scope(
             category=classification.category,
             evidence=list(classification.evidence),
             required_level=None if required == "unknown" else int(required),
-            offered_always=required != "unknown" and admits(required, classification),
+            offered_always=offered_always,
             effective_level=int(effective.level),
             effective_source=effective.source,
             offered_policy_version=effective.version,
@@ -1177,8 +1191,8 @@ async def apply_decision(
     5. "always" whose workflow left the policy: ``choice_not_offered``. "always"
        when the policy version moved since the offer: the offer is refreshed
        (question version bumped, current effective policy stored) and
-       ``DecisionStale`` answered; no policy write. Else the workflow's
-       override is set to the required level through `compare_and_set_in`.
+       ``DecisionStale`` answered; no policy write. Else the work type's
+       override is set to the required level through `set_work_type_autonomy_in`.
     6. The decision is resolved and its continuation request created.
 
     Rules 2 to 6 write a receipt; ``on_change`` runs after a decision row
@@ -1254,22 +1268,29 @@ async def _apply(
     policy_version: int | None = None
     if decision.choice == "always":
         assert isinstance(required, AutonomyLevel)
-        current = await _locked_effective(session, row)
-        if current is None:
+        policy = await _locked_effective(session, row, work_item)
+        if policy is None or (
+            policy.has_other_enabled_trigger
+            and await coworker_policy.spans_other_repositories_in(
+                session, policy.team_id, _view(row).workflow.repository
+            )
+        ):
             _record(session, decision, row, "choice_not_offered")
             refusal = DecisionRefused(reason="choice_not_offered")
             return ApplyOutcome(result=refusal, view=_view(row))
+        current = policy.effective
         if current.version != row.offered_policy_version:
             return await _refresh(session, decision, row, current, on_change)
-        changed = await compare_and_set_in(
+        changed = await coworker_team_store.set_work_type_autonomy_in(
             session,
-            row.agent_id,
-            WorkflowSetting(workflow=_view(row).workflow, override=required),
+            policy.team_id,
+            policy.work_type_id,
+            required,
             current.version,
             decision.actor,
         )
         if isinstance(changed, PolicyConflict):
-            # Unreachable: the policy row is locked by this transaction.
+            # Unreachable: the team row is locked by this transaction.
             raise RuntimeError(f"policy moved under its lock: {changed}")
         policy_version = changed.version
 
@@ -1303,38 +1324,19 @@ async def _apply(
 
 
 async def _locked_effective(
-    session: AsyncSession, row: FactoryWorkItemDecision
-) -> EffectivePolicy | None:
-    """The workflow's effective policy under the policy row lock; None when the
-    workflow is no longer enrolled. The caller holds the agent row."""
+    session: AsyncSession,
+    row: FactoryWorkItemDecision,
+    work_item: WorkItem,
+) -> coworker_policy.WorkTypePolicy | None:
+    """The governing work type's policy under the team lock; None when gone.
+    The caller holds the agent, WorkItem and decision rows."""
 
-    policy = (
-        await session.execute(
-            select(FactoryAutonomyPolicy.version, FactoryAutonomyPolicy.default_level)
-            .where(FactoryAutonomyPolicy.agent_id == row.agent_id)
-            .with_for_update()
-        )
-    ).one_or_none()
-    if policy is None:
-        return None
-    override = (
-        await session.execute(
-            select(FactoryAutonomyWorkflow.override_level).where(
-                FactoryAutonomyWorkflow.agent_id == row.agent_id,
-                FactoryAutonomyWorkflow.repo_kind == row.repo_kind,
-                FactoryAutonomyWorkflow.repo_host == row.repo_host,
-                FactoryAutonomyWorkflow.repo_project_id == row.repo_project_id,
-                FactoryAutonomyWorkflow.workflow_id == row.workflow_id,
-            )
-        )
-    ).one_or_none()
-    if override is None:
-        return None
-    level = override.override_level
-    return EffectivePolicy(
-        level=AutonomyLevel(policy.default_level if level is None else level),
-        version=policy.version,
-        source="default" if level is None else "override",
+    return await coworker_policy.resolve_work_type_policy_in(
+        session,
+        agent_id=row.agent_id,
+        work_type_id=work_item.work_type_id,
+        workflow=_view(row).workflow,
+        lock="update",
     )
 
 

@@ -14,19 +14,19 @@ from sqlalchemy import exists, select
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from . import completion_contract, factory_decisions
+from . import completion_contract, coworker_policy, factory_decisions
 from .config import Settings
 from .crud.errors import PublicationLineageConflict
-from .factory_autonomy import AutonomyLevel, ScopeClassification
-from .factory_autonomy_store import PostgresPolicySettings, WorkflowNotEnrolled
+from .factory_autonomy import AutonomyLevel, BoundWorkflow, ScopeClassification
+from .factory_autonomy_store import WorkflowNotEnrolled
 from .factory_scope import UnparseablePatch, admits, changed_paths, combine, from_scope
 from .forges import hosts
 from .forges.errors import ForgeError
+from .forges.types import RepositoryRef
 from .github_app import GitHubAppError
 from .models import (
     Agent,
     ExecutionRequest,
-    FactoryAutonomyPolicy,
     FactoryScheduledItem,
     FactoryWorkItemDecision,
     Publication,
@@ -207,13 +207,15 @@ async def require_scope_verdict(
     """Fence every scheduled item, including a resume with no active request."""
 
     scheduled = (
-        select(FactoryScheduledItem.id)
+        select(FactoryScheduledItem, WorkItem)
         .join(WorkItem, WorkItem.id == FactoryScheduledItem.work_item_id)
         .where(WorkItem.agent_id == agent_id, WorkItem.conversation_id.in_(conversations))
+        .order_by(FactoryScheduledItem.created_at.desc(), FactoryScheduledItem.id.desc())
     )
     if request is not None:
         scheduled = scheduled.where(WorkItem.id == request.work_item_id)
-    if not await session.scalar(select(exists(scheduled))):
+    row = (await session.execute(scheduled.limit(1))).first()
+    if row is None:
         return
     if request is None or not isinstance(verdict := request.publication_scope_verdict, dict):
         raise _refusal()
@@ -225,12 +227,29 @@ async def require_scope_verdict(
     ):
         raise _refusal()
     if verdict["reason"] == "policy":
-        version = await session.scalar(
-            select(FactoryAutonomyPolicy.version)
-            .where(FactoryAutonomyPolicy.agent_id == agent_id)
-            .with_for_update(read=True)
+        scheduled_item, work_item = row
+        workflow = BoundWorkflow(
+            repository=RepositoryRef(
+                kind=scheduled_item.code_host_kind,
+                host=scheduled_item.code_host_host,
+                project_id=scheduled_item.repository_project_id,
+                path=scheduled_item.repository_path,
+            ),
+            workflow_id=scheduled_item.wrapper_workflow_id,
         )
-        if version is None or version != verdict.get("policy_version"):
+        policy = await coworker_policy.resolve_work_type_policy_in(
+            session,
+            agent_id=agent_id,
+            work_type_id=work_item.work_type_id,
+            workflow=workflow,
+            lock="share",
+        )
+        verdict_version = verdict.get("policy_version")
+        if (
+            policy is None
+            or type(verdict_version) is not int
+            or policy.effective.version != verdict_version
+        ):
             raise _refusal()
 
 
@@ -343,9 +362,18 @@ async def record_scope_verdict(
             if prior is not None and prior.outstanding:
                 return
             lineage = await _revision_lineage(session, pair.work_item, data.base_sha)
-            effective = await PostgresPolicySettings(sessions).resolve_in(
-                session, item.factory, item.workflow
+            policy = await coworker_policy.resolve_work_type_policy_in(
+                session,
+                agent_id=item.factory,
+                work_type_id=pair.work_item.work_type_id,
+                workflow=item.workflow,
+                lock="share",
             )
+            if policy is None:
+                raise WorkflowNotEnrolled(
+                    f"{item.workflow!r} is not enrolled in factory {item.factory}"
+                )
+            effective = policy.effective
             if lineage is None:
                 if data.base_sha != item.base_sha:
                     raise _refusal()
