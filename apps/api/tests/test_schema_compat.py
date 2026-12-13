@@ -1725,3 +1725,167 @@ def test_upgrade_phase1_failure_redacts_output_exits_one_and_recovers_on_retry(
         if with_pause:
             valkey.delete(auth_key)
             get_settings.cache_clear()
+
+
+@pytest.mark.parametrize("locked_table", ["agent", "policy"])
+def test_upgrade_phase1_lock_timeout_fails_redacted_and_recovers_on_retry(
+    isolated_migration_db: IsolatedMigrationDb,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    locked_table: str,
+) -> None:
+    assert schema_compat.PHASE1_BACKFILL_LOCK_TIMEOUT_MS == 15_000
+    for name in schema_compat._PAUSE_ENV:
+        monkeypatch.delenv(name, raising=False)
+
+    isolated_migration_db.at(HEAD)
+    agent_id = uuid.uuid4()
+    _exec(
+        "INSERT INTO curie.agents (id, name) VALUES (:id, 'acme-lock-timeout')",
+        {"id": agent_id},
+    )
+    _exec(
+        "INSERT INTO curie.agent_channels (id, agent_id, kind, address) "
+        "VALUES (:cid, :id, 'github', 'acme-corp/acme-lock-timeout')",
+        {"cid": uuid.uuid4(), "id": agent_id},
+    )
+    _exec(
+        "INSERT INTO curie.factory_autonomy_policies (agent_id, default_level, version) "
+        "VALUES (:id, 2, 3)",
+        {"id": agent_id},
+    )
+
+    monkeypatch.setattr(schema_compat, "PHASE1_BACKFILL_LOCK_TIMEOUT_MS", 200)
+    lock_sql = (
+        "SELECT 1 FROM curie.agents WHERE id = :id FOR UPDATE"
+        if locked_table == "agent"
+        else "SELECT 1 FROM curie.factory_autonomy_policies WHERE agent_id = :id FOR UPDATE"
+    )
+    lock_acquired = threading.Event()
+    release_lock = threading.Event()
+    holder_errors: list[BaseException] = []
+    database_url = get_settings().database_url
+
+    def hold_row_lock() -> None:
+        async def run() -> None:
+            engine = create_async_engine(database_url, pool_size=1, max_overflow=0)
+            try:
+                async with engine.begin() as conn:
+                    await conn.execute(text(lock_sql), {"id": agent_id})
+                    lock_acquired.set()
+                    await asyncio.to_thread(release_lock.wait, 15.0)
+            finally:
+                await engine.dispose()
+
+        try:
+            asyncio.run(run())
+        except BaseException as exc:  # noqa: BLE001
+            holder_errors.append(exc)
+            lock_acquired.set()
+
+    holder = threading.Thread(target=hold_row_lock, daemon=True)
+    holder.start()
+    try:
+        assert lock_acquired.wait(timeout=10.0)
+        assert holder_errors == []
+
+        started = time.monotonic()
+        exit_code = schema_compat.main(["upgrade"])
+        elapsed = time.monotonic() - started
+        assert exit_code == 1
+        assert elapsed < 5.0
+        captured = capsys.readouterr()
+        assert json.loads(captured.out.strip().splitlines()[-1])["outcome"] == "already_at_head"
+        err_lines = [line for line in captured.err.splitlines() if "Phase 1" in line]
+        assert len(err_lines) == 1
+        assert "DBAPIError" in err_lines[0]
+        assert "lock timeout" not in (captured.out + captured.err).lower()
+        assert "postgresql" not in captured.out + captured.err
+        assert sql_rows("SELECT count(*) FROM curie.coworker_teams") == [(0,)]
+        assert sql_rows(
+            "SELECT phase1_completed_at IS NOT NULL FROM curie.coworker_team_backfill_state"
+        ) in ([], [(False,)])
+    finally:
+        release_lock.set()
+        holder.join(timeout=10.0)
+    assert holder_errors == []
+
+    assert schema_compat.main(["upgrade"]) == 0
+    assert sql_rows(
+        "SELECT phase1_completed_at IS NOT NULL FROM curie.coworker_team_backfill_state"
+    ) == [(True,)]
+    assert sql_rows(
+        "SELECT t.default_autonomy_level, t.policy_version "
+        "FROM curie.coworker_teams t "
+        "JOIN curie.coworker_team_members m ON m.team_id = t.id "
+        "WHERE m.agent_id = :id",
+        {"id": agent_id},
+    ) == [(2, 3)]
+
+
+def test_upgrade_phase1_handles_121_char_agent_name_and_clean_retry(
+    isolated_migration_db: IsolatedMigrationDb,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    for name in schema_compat._PAUSE_ENV:
+        monkeypatch.delenv(name, raising=False)
+
+    isolated_migration_db.at(HEAD)
+    command.downgrade(alembic_config(), "0212")
+
+    long_name = "acme-" + ("a" * 116)
+    assert len(long_name) == 121
+    agent_id = uuid.uuid4()
+    _exec(
+        "INSERT INTO curie.agents (id, name) VALUES (:id, :name)",
+        {"id": agent_id, "name": long_name},
+    )
+    _exec(
+        "INSERT INTO curie.agent_channels (id, agent_id, kind, address) "
+        "VALUES (:cid, :id, 'github', 'acme-corp/acme-long-name')",
+        {"cid": uuid.uuid4(), "id": agent_id},
+    )
+    _exec(
+        "INSERT INTO curie.factory_autonomy_policies (agent_id, default_level, version) "
+        "VALUES (:id, 2, 1)",
+        {"id": agent_id},
+    )
+
+    assert schema_compat.main(["upgrade"]) == 0
+    assert current_revision() == HEAD
+    out = capsys.readouterr()
+    assert json.loads(out.out.strip().splitlines()[-1])["outcome"] == "applied"
+    assert sql_rows(
+        "SELECT phase1_completed_at IS NOT NULL FROM curie.coworker_team_backfill_state"
+    ) == [(True,)]
+    rows = sql_rows(
+        "SELECT t.name, t.seeded_selected_work_type_id IS NOT NULL, "
+        "t.seeded_ci_work_type_id IS NOT NULL "
+        "FROM curie.coworker_teams t "
+        "JOIN curie.coworker_team_members m ON m.team_id = t.id "
+        "WHERE m.agent_id = :id",
+        {"id": agent_id},
+    )
+    assert len(rows) == 1
+    team_name, has_selected, has_ci = rows[0]
+    assert isinstance(team_name, str)
+    assert 1 <= len(team_name) <= 120
+    assert team_name == long_name[:120]
+    assert has_selected is True
+    assert has_ci is True
+
+    # Retry at head is a clean idempotent no-op, including after a cleared marker.
+    assert schema_compat.main(["upgrade"]) == 0
+    out = capsys.readouterr()
+    assert json.loads(out.out.strip().splitlines()[-1])["outcome"] == "already_at_head"
+    assert sql_rows("SELECT count(*) FROM curie.coworker_teams") == [(1,)]
+
+    _exec("DELETE FROM curie.coworker_team_backfill_state")
+    assert schema_compat.main(["upgrade"]) == 0
+    out = capsys.readouterr()
+    assert json.loads(out.out.strip().splitlines()[-1])["outcome"] == "already_at_head"
+    assert sql_rows("SELECT count(*) FROM curie.coworker_teams") == [(1,)]
+    assert sql_rows(
+        "SELECT phase1_completed_at IS NOT NULL FROM curie.coworker_team_backfill_state"
+    ) == [(True,)]

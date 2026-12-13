@@ -40,7 +40,7 @@ from curie_upgrade_pause import PAUSE_LEASE_S, marker_keys, renew_pause
 from redis.asyncio import Redis
 from redis.asyncio.retry import Retry
 from redis.backoff import NoBackoff
-from sqlalchemy import text
+from sqlalchemy import event, text
 from sqlalchemy.ext.asyncio import AsyncEngine, async_sessionmaker, create_async_engine
 
 from . import coworker_backfill
@@ -59,6 +59,7 @@ _KINDS_RESOURCE = "revision_kinds.json"
 POSTGRES_ATTEMPTS = 60
 POSTGRES_RETRY_S = 2
 POSTGRES_CONNECT_TIMEOUT_S = 2
+PHASE1_BACKFILL_LOCK_TIMEOUT_MS = 15_000
 PAUSE_RENEW_INTERVAL_S = 100
 _PAUSE_ENV = (
     "VALKEY_HOST",
@@ -505,7 +506,22 @@ def _report_upgrade(decision: CompatDecision) -> int:
 async def _run_coworker_backfill_phase1() -> bool:
     engine: AsyncEngine | None = None
     try:
-        engine = create_async_engine(get_settings().database_url, pool_size=1, max_overflow=0)
+        lock_timeout_ms = max(1, int(PHASE1_BACKFILL_LOCK_TIMEOUT_MS))
+        engine = create_async_engine(
+            get_settings().database_url,
+            pool_size=1,
+            max_overflow=0,
+            connect_args={"timeout": POSTGRES_CONNECT_TIMEOUT_S},
+        )
+
+        def _set_lock_timeout(dbapi_connection: Any, _connection_record: Any) -> None:
+            dbapi_connection.run_async(
+                lambda connection: connection.execute(
+                    f"SET lock_timeout = '{lock_timeout_ms}ms'"
+                )
+            )
+
+        event.listen(engine.sync_engine, "connect", _set_lock_timeout)
         sessions = async_sessionmaker(engine, expire_on_commit=False)
         await coworker_backfill.backfill_agents_phase1(sessions)
         return True
