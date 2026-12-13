@@ -853,28 +853,37 @@ async def create_team_in(session: AsyncSession, data: TeamCreate, actor: Actor) 
     owner_ids = sorted(set(data.owner_principal_ids))
 
     if member_ids:
-        agent_rows = (
-            await session.execute(
-                select(Agent.id, Agent.tenant_id)
-                .where(Agent.id.in_(member_ids))
-                .order_by(Agent.id)
-                .with_for_update(read=True, key_share=True)
+        found_agent_ids = set(
+            (
+                await session.execute(
+                    select(Agent.id)
+                    .where(Agent.tenant_id == data.tenant_id, Agent.id.in_(member_ids))
+                    .order_by(Agent.id)
+                    .with_for_update(read=True, key_share=True)
+                )
             )
-        ).all()
-        found_agents = {row.id: row.tenant_id for row in agent_rows}
+            .scalars()
+            .all()
+        )
         for agent_id in member_ids:
-            if found_agents.get(agent_id) != data.tenant_id:
+            if agent_id not in found_agent_ids:
                 raise AgentNotFound(str(agent_id))
 
     if owner_ids:
-        principal_rows = (
-            await session.execute(
-                select(Principal.id, Principal.tenant_id).where(Principal.id.in_(owner_ids))
+        found_principal_ids = set(
+            (
+                await session.execute(
+                    select(Principal.id).where(
+                        Principal.tenant_id == data.tenant_id,
+                        Principal.id.in_(owner_ids),
+                    )
+                )
             )
-        ).all()
-        found_principals = {row.id: row.tenant_id for row in principal_rows}
+            .scalars()
+            .all()
+        )
         for principal_id in owner_ids:
-            if found_principals.get(principal_id) != data.tenant_id:
+            if principal_id not in found_principal_ids:
                 raise PrincipalNotFound(str(principal_id))
 
     team_id = uuid.uuid4()
@@ -982,25 +991,36 @@ async def patch_team_in(
         else sorted(set(patch.member_agent_ids))
     )
 
-    # Global lock order: lock requested agents FOR KEY SHARE ascending before team FOR UPDATE.
-    found_agents: dict[uuid.UUID, uuid.UUID] = {}
-    if requested_members:
-        agent_rows = (
-            await session.execute(
-                select(Agent.id, Agent.tenant_id)
-                .where(Agent.id.in_(requested_members))
-                .order_by(Agent.id)
-                .with_for_update(read=True, key_share=True)
-            )
-        ).all()
-        found_agents = {row.id: row.tenant_id for row in agent_rows}
-
-    team_stmt = select(CoworkerTeam).where(CoworkerTeam.id == team_id)
+    # Resolve the team's tenant without locking the team so we filter agent locks to the
+    # team's tenant while preserving global lock order (agents FOR KEY SHARE before team).
+    team_tenant_stmt = select(CoworkerTeam.tenant_id).where(CoworkerTeam.id == team_id)
     if tenant_id is not None:
-        team_stmt = team_stmt.where(CoworkerTeam.tenant_id == tenant_id)
+        team_tenant_stmt = team_tenant_stmt.where(CoworkerTeam.tenant_id == tenant_id)
+    team_tenant_id = await session.scalar(team_tenant_stmt)
+    if team_tenant_id is None:
+        raise TeamNotFound(str(team_id))
+
+    found_agent_ids: set[uuid.UUID] = set()
+    if requested_members:
+        found_agent_ids = set(
+            (
+                await session.execute(
+                    select(Agent.id)
+                    .where(Agent.tenant_id == team_tenant_id, Agent.id.in_(requested_members))
+                    .order_by(Agent.id)
+                    .with_for_update(read=True, key_share=True)
+                )
+            )
+            .scalars()
+            .all()
+        )
+
     team = (
         await session.execute(
-            team_stmt.with_for_update().execution_options(populate_existing=True)
+            select(CoworkerTeam)
+            .where(CoworkerTeam.id == team_id, CoworkerTeam.tenant_id == team_tenant_id)
+            .with_for_update()
+            .execution_options(populate_existing=True)
         )
     ).scalar_one_or_none()
     if team is None:
@@ -1011,18 +1031,24 @@ async def patch_team_in(
 
     if requested_members is not None:
         for agent_id in requested_members:
-            if found_agents.get(agent_id) != team.tenant_id:
+            if agent_id not in found_agent_ids:
                 raise AgentNotFound(str(agent_id))
 
     if requested_owners is not None and requested_owners:
-        principal_rows = (
-            await session.execute(
-                select(Principal.id, Principal.tenant_id).where(Principal.id.in_(requested_owners))
+        found_principal_ids = set(
+            (
+                await session.execute(
+                    select(Principal.id).where(
+                        Principal.tenant_id == team.tenant_id,
+                        Principal.id.in_(requested_owners),
+                    )
+                )
             )
-        ).all()
-        found_principals = {row.id: row.tenant_id for row in principal_rows}
+            .scalars()
+            .all()
+        )
         for principal_id in requested_owners:
-            if found_principals.get(principal_id) != team.tenant_id:
+            if principal_id not in found_principal_ids:
                 raise PrincipalNotFound(str(principal_id))
 
     scalar_updates: dict[str, Any] = {}

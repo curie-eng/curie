@@ -984,6 +984,71 @@ def test_patch_team_version_bumps_noop_concurrent_cas_and_deadlock_free_member_c
             assert assigned_exc.value.agent_id == agent_other
             assert (await read_team_in(session, team_id)).version == 3
 
+        # Foreign-tenant member ids are refused as AgentNotFound without locking or waiting on
+        # foreign agent rows, and wrong-tenant team patches refuse without locking any agent.
+        foreign_agent = await seed_agent(sessions, tenant_id=tenant_b, name="acme-foreign-member")
+        async with sessions.begin() as holder:
+            locked = await holder.scalar(
+                select(Agent.id).where(Agent.id == foreign_agent).with_for_update()
+            )
+            assert locked == foreign_agent
+            async with sessions.begin() as caller:
+                with pytest.raises(AgentNotFound):
+                    await asyncio.wait_for(
+                        patch_team_in(
+                            caller,
+                            team_id,
+                            TeamPatch(member_agent_ids=(foreign_agent,)),
+                            3,
+                            ADA,
+                            tenant_id=DEFAULT_TENANT_ID,
+                        ),
+                        timeout=5.0,
+                    )
+                with pytest.raises(TeamNotFound):
+                    await asyncio.wait_for(
+                        patch_team_in(
+                            caller,
+                            team_id,
+                            TeamPatch(member_agent_ids=(foreign_agent,)),
+                            3,
+                            ADA,
+                            tenant_id=tenant_b,
+                        ),
+                        timeout=5.0,
+                    )
+                with pytest.raises(AgentNotFound):
+                    await asyncio.wait_for(
+                        create_team_in(
+                            caller,
+                            TeamCreate(
+                                tenant_id=DEFAULT_TENANT_ID,
+                                slug="foreign-member-create",
+                                name="Foreign Member Create",
+                                member_agent_ids=(foreign_agent,),
+                            ),
+                            ADA,
+                        ),
+                        timeout=5.0,
+                    )
+        async with sessions.begin() as caller:
+            with pytest.raises(AgentNotFound):
+                await patch_team_in(
+                    caller,
+                    team_id,
+                    TeamPatch(member_agent_ids=(foreign_agent,)),
+                    3,
+                    ADA,
+                    tenant_id=DEFAULT_TENANT_ID,
+                )
+            async with sessions.begin() as probe:
+                nowait_id = await probe.scalar(
+                    select(Agent.id)
+                    .where(Agent.id == foreign_agent)
+                    .with_for_update(nowait=True)
+                )
+                assert nowait_id == foreign_agent
+
         # Concurrent CAS race at expected_version = 3: one writes version 4, one conflicts with 4.
         async def cas_writer(name: str, actor: Actor) -> TeamWritten | TeamConflict:
             async with sessions.begin() as s:
