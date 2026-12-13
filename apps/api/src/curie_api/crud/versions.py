@@ -11,13 +11,14 @@ from ..models import Agent, AgentVersion
 
 
 async def get_version(
-    session: AsyncSession, version_id: uuid.UUID, *, tenant_id: uuid.UUID | None = None
+    session: AsyncSession, version_id: uuid.UUID, *, tenant_id: uuid.UUID | None
 ) -> AgentVersion | None:
-    if tenant_id is None:
+    tid = tenant_id
+    if tid is None:
         return await session.get(AgentVersion, version_id)
     version: AgentVersion | None = await session.scalar(
         select(AgentVersion).where(
-            AgentVersion.id == version_id, AgentVersion.tenant_id == tenant_id
+            AgentVersion.id == version_id, AgentVersion.tenant_id == tid
         )
     )
     return version

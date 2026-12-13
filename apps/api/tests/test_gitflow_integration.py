@@ -576,7 +576,7 @@ def test_success_notice_reloads_opt_in_and_binding_after_push_started(
         valkey = Redis.from_url(settings.valkey_dsn(), decode_responses=True)
         try:
             async with maker() as stale, maker() as writer:
-                agent = await crud_agents.get_agent(stale, uuid.UUID(agent_id))
+                agent = await crud_agents.get_agent(stale, uuid.UUID(agent_id), tenant_id=None)
                 assert agent is not None
                 assert agent.deploy_notifications is False
                 assert [binding.address for binding in agent.channels] == ["C000000G01"]
@@ -2645,7 +2645,7 @@ def test_commit_poller_retries_after_routing_topology_is_repaired(
             assert "deploy.unknown_agent" in caplog.text
 
             async with maker() as session:
-                assert await crud_deployments.list_deployments(session) == []
+                assert await crud_deployments.list_deployments(session, tenant_id=None) == []
                 repaired = await crud_agents.create_agent(
                     session,
                     AgentCreate(
@@ -2654,6 +2654,7 @@ def test_commit_poller_retries_after_routing_topology_is_repaired(
                         repo_full_name=REPO,
                         deploy_notifications=True,
                     ),
+                    tenant_id=None,
                 )
 
             second = await poller.poll_once()

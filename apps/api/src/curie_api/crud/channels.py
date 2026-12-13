@@ -155,6 +155,7 @@ async def refuse_label_overlap(
     trigger_label: str | None,
     *,
     exclude_binding_id: uuid.UUID | None = None,
+    tenant_id: uuid.UUID | None,
 ) -> None:
     """Refuse a tracker surface that overlaps another on its location (#4361
     decision 5, as amended by #4397 decision 10).
@@ -174,6 +175,7 @@ async def refuse_label_overlap(
     itself. Every other kind passes untouched. Raises `LabelOverlap`.
     """
 
+    caller_tid = tenant_id
     if kind not in TRACKER_SURFACE_KINDS:
         return
     await lock_pair(session, kind, address)
@@ -198,6 +200,12 @@ async def refuse_label_overlap(
     for row, name in rows:
         if effective_trigger_label(row, registry) == wanted:
             label = f"trigger label {wanted!r}" if wanted is not None else "no trigger label"
+            if caller_tid is not None and row.tenant_id != caller_tid:
+                raise LabelOverlap(
+                    f"another agent already serves {kind}:{address} with "
+                    f"{label}; two surfaces on one location need different trigger labels. "
+                    "Pick another --label"
+                )
             raise LabelOverlap(
                 f"agent {name!r} ({row.agent_id}) already serves {kind}:{address} with "
                 f"{label}; two surfaces on one location need different trigger labels. "
@@ -321,6 +329,7 @@ async def bindings_for_route(
     *,
     agent_id: uuid.UUID | None = None,
     for_update: bool = False,
+    tenant_id: uuid.UUID | None,
 ) -> list[AgentChannel]:
     """Every binding row the route `(kind, adapter, address)` selects.
 
@@ -328,7 +337,10 @@ async def bindings_for_route(
     without choosing among them: an omitted non-Slack adapter may select several.
     """
 
+    tid = tenant_id
     stmt = select(AgentChannel).where(AgentChannel.kind == kind, AgentChannel.address == address)
+    if tid is not None:
+        stmt = stmt.where(AgentChannel.tenant_id == tid)
     wanted = route_identity(kind, adapter)
     if wanted is not None:
         stmt = stmt.where(AgentChannel.adapter == wanted)
@@ -348,6 +360,7 @@ async def binding_for_route(
     *,
     agent_id: uuid.UUID | None = None,
     for_update: bool = False,
+    tenant_id: uuid.UUID | None,
 ) -> AgentChannel | None:
     """The single binding row the route `(kind, adapter, address)` names, or None.
 
@@ -367,7 +380,13 @@ async def binding_for_route(
     """
 
     matches = await bindings_for_route(
-        session, kind, adapter, address, agent_id=agent_id, for_update=for_update,
+        session,
+        kind,
+        adapter,
+        address,
+        agent_id=agent_id,
+        for_update=for_update,
+        tenant_id=tenant_id,
     )
     if len(matches) > 1:
         raise AmbiguousRoute(

@@ -67,6 +67,7 @@ class AuthenticatedApprovalPrincipal:
     adapter_bindings: frozenset[uuid.UUID] = frozenset()
     principal_id: uuid.UUID | None = None
     slack: SlackEvidence | None = None
+    tenant_id: uuid.UUID | None = None
 
 
 def _unauthorized(detail: str = "missing or invalid approval principal") -> HTTPException:
@@ -97,7 +98,7 @@ async def authenticate_console_session(
             return None
         return AuthenticatedApprovalPrincipal(
             subject=str(principal.id), kind="console", actor_channel=None,
-            principal_id=principal.id,
+            principal_id=principal.id, tenant_id=principal.tenant_id,
         )
     if row.subject is None or not row.subject.strip():
         return None

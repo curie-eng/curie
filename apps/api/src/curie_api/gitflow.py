@@ -588,7 +588,7 @@ async def process_push(
     # several on purpose: a dev bot and a prod bot are the same bundle on two
     # channels. Which one THIS push deploys to comes from the bundle's
     # deploy.yaml, so the bundle has to be fetched before the agent is known.
-    repo_agents = await crud_agents.get_agents_by_repo(session, full_name)
+    repo_agents = await crud_agents.get_agents_by_repo(session, full_name, tenant_id=None)
     # The second clause is unreachable in practice (the lookup's predicate is
     # `Agent.repo_full_name == full_name` with a non-None argument); it exists
     # solely to narrow `str | None` to `str` for the origin derivation below.
@@ -763,7 +763,7 @@ async def process_push(
 
     named = target_agent_name(targets, environment)
     named_elsewhere = (
-        await crud_agents.get_agent_by_name(session, named)
+        await crud_agents.get_agent_by_name(session, named, tenant_id=None)
         if named and not any(a.name == named for a in repo_agents)
         else None
     )

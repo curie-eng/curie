@@ -256,7 +256,7 @@ async def _selected(
 
     # Every candidate, so an ambiguous route cannot hide an adopted one.
     candidates = await channels_crud.bindings_for_route(
-        session, source.reply_kind, adapter, source.reply_channel,
+        session, source.reply_kind, adapter, source.reply_channel, tenant_id=None,
     )
     for binding in candidates:
         if registered_external_source(runtime, binding) is not None:

@@ -190,7 +190,7 @@ def _read_named_triggers(data: bytes) -> tuple[list[Any], dict[str, TriggerDecla
 
 
 async def resolve_agent(
-    session: AsyncSession, raw: str, *, tenant_id: uuid.UUID | None = None
+    session: AsyncSession, raw: str, *, tenant_id: uuid.UUID | None
 ) -> Any:
     parsed: uuid.UUID | None
     try:
@@ -213,13 +213,14 @@ async def _in_force(
     session: AsyncSession,
     agent_id: uuid.UUID | None,
     *,
-    tenant_id: uuid.UUID | None = None,
+    tenant_id: uuid.UUID | None,
 ) -> list[dict[str, Any]]:
+    tid = tenant_id
     clauses: list[str] = []
     params: dict[str, Any] = {}
-    if tenant_id is not None:
+    if tid is not None:
         clauses.append("a.tenant_id = :tenant_id")
-        params["tenant_id"] = tenant_id
+        params["tenant_id"] = tid
     if agent_id is not None:
         clauses.append("a.id = :agent_id")
         params["agent_id"] = agent_id
@@ -339,7 +340,12 @@ async def list_schedules(
 
 
 async def _named_hook(
-    session: AsyncSession, store: ObjectStore, raw_agent: str, name: str
+    session: AsyncSession,
+    store: ObjectStore,
+    raw_agent: str,
+    name: str,
+    *,
+    tenant_id: uuid.UUID | None,
 ) -> tuple[Any, bool]:
     """The agent and whether ``name`` is a wake rather than a cron hook.
 
@@ -347,8 +353,8 @@ async def _named_hook(
     declaration (ADR 0274) qualifies; an unreadable wake declaration set is the
     same 503 as an unreadable bundle, never a silent 404.
     """
-    agent = await resolve_agent(session, raw_agent)
-    rows = await _in_force(session, agent.id)
+    agent = await resolve_agent(session, raw_agent, tenant_id=tenant_id)
+    rows = await _in_force(session, agent.id, tenant_id=tenant_id)
     if not rows or rows[0]["bundle_ref"] is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "schedule not found")
     try:
@@ -366,9 +372,15 @@ async def _named_hook(
 
 
 async def _change_pause(
-    session: AsyncSession, store: ObjectStore, raw_agent: str, name: str, *, pause: bool
+    session: AsyncSession,
+    store: ObjectStore,
+    raw_agent: str,
+    name: str,
+    *,
+    pause: bool,
+    tenant_id: uuid.UUID | None,
 ) -> ScheduleControlOut:
-    agent, wake = await _named_hook(session, store, raw_agent, name)
+    agent, wake = await _named_hook(session, store, raw_agent, name, tenant_id=tenant_id)
     params = {"agent_id": agent.id, "name": name}
     await session.execute(text(_LOCK_SQL), {"agent_id": str(agent.id), "name": name})
     if pause:
@@ -382,17 +394,25 @@ async def _change_pause(
 
 @router.post("/{agent}/{name}/pause", response_model=ScheduleControlOut)
 async def pause_schedule(
-    agent: str, name: str, session: SessionDep, store: StoreDep
+    agent: str,
+    name: str,
+    session: SessionDep,
+    store: StoreDep,
+    tenant_id: CallerTenantDep,
 ) -> ScheduleControlOut:
     """Pause a named cron or webhook wake hook without changing its in force bundle."""
 
-    return await _change_pause(session, store, agent, name, pause=True)
+    return await _change_pause(session, store, agent, name, pause=True, tenant_id=tenant_id)
 
 
 @router.post("/{agent}/{name}/resume", response_model=ScheduleControlOut)
 async def resume_schedule(
-    agent: str, name: str, session: SessionDep, store: StoreDep
+    agent: str,
+    name: str,
+    session: SessionDep,
+    store: StoreDep,
+    tenant_id: CallerTenantDep,
 ) -> ScheduleControlOut:
     """Resume a named hook: a cron hook gets one bounded catch up, a wake none."""
 
-    return await _change_pause(session, store, agent, name, pause=False)
+    return await _change_pause(session, store, agent, name, pause=False, tenant_id=tenant_id)

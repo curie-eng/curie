@@ -339,6 +339,7 @@ def test_crud_create_paths_keep_children_in_the_agents_tenant(migrated: None) ->
                         name=f"{MARK}{uuid.uuid4().hex[:8]}",
                         channel=ChannelBindingWrite(kind="slack", address=_slack_channel_id()),
                     ),
+                    tenant_id=None,
                 )
                 agent_ids.append(agent.id)
                 version = await crud_versions.create_version_row(

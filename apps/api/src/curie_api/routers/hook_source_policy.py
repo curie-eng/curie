@@ -167,7 +167,11 @@ async def get_source_policy(
     responses=_REFERENCE_REFUSALS,
 )
 async def put_source_policy(
-    agent_id: AgentPath, hook: HookPath, body: HookSourcePolicyWrite, request: Request
+    agent_id: AgentPath,
+    hook: HookPath,
+    body: HookSourcePolicyWrite,
+    request: Request,
+    tenant_id: CallerTenantDep,
 ) -> JSONResponse:
     """Target mandatory read-only protected delivery under the deployment's runtime.
 
@@ -189,7 +193,12 @@ async def put_source_policy(
         policy = await _mutate(
             request,
             lambda coordinator: coordinator.mutate(
-                agent_id, hook, body.expected_generation, body.operation_id, target
+                agent_id,
+                hook,
+                body.expected_generation,
+                body.operation_id,
+                target,
+                tenant_id=tenant_id,
             ),
             (body.runtime_id, body.qualification_id, body.bundle_digest),
         )
@@ -208,6 +217,7 @@ async def delete_source_policy(
     hook: HookPath,
     cas: Annotated[HookSourcePolicyMutation, Query()],
     request: Request,
+    tenant_id: CallerTenantDep,
 ) -> JSONResponse:
     """Commit and publish the ordinary tombstone.
 
@@ -220,7 +230,7 @@ async def delete_source_policy(
         policy = await _mutate(
             request,
             lambda coordinator: coordinator.remove(
-                agent_id, hook, cas.expected_generation, cas.operation_id
+                agent_id, hook, cas.expected_generation, cas.operation_id, tenant_id=tenant_id
             ),
         )
     except SourceAdminError as error:
@@ -234,7 +244,11 @@ async def delete_source_policy(
     responses=_REFERENCE_REFUSALS,
 )
 async def rotate_source_policy(
-    agent_id: AgentPath, hook: HookPath, body: HookSourcePolicyMutation, request: Request
+    agent_id: AgentPath,
+    hook: HookPath,
+    body: HookSourcePolicyMutation,
+    request: Request,
+    tenant_id: CallerTenantDep,
 ) -> JSONResponse:
     """Allocate and publish a fresh generation for the current protected target.
 
@@ -245,7 +259,7 @@ async def rotate_source_policy(
         policy = await _mutate(
             request,
             lambda coordinator: coordinator.rotate(
-                agent_id, hook, body.expected_generation, body.operation_id
+                agent_id, hook, body.expected_generation, body.operation_id, tenant_id=tenant_id
             ),
         )
     except SourceAdminError as error:

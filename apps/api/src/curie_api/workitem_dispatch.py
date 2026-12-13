@@ -475,7 +475,7 @@ async def _admission_refusal(session: AsyncSession, facts: Any) -> DispatchConfl
     # pair are ambiguous, which admission refuses rather than picking one.
     try:
         binding = await crud_channels.binding_for_route(
-            session, facts.kind, None, facts.address, agent_id=facts.agent_id
+            session, facts.kind, None, facts.address, agent_id=facts.agent_id, tenant_id=None
         )
     except crud_channels.AmbiguousRoute:
         logger.warning("work item admission for agent %s is ambiguous", facts.agent_id)
@@ -1022,6 +1022,7 @@ async def _factory_context(
             adapter,
             request.reply_address,
             agent_id=work_item.agent_id,
+            tenant_id=None,
         )
     except crud_channels.AmbiguousRoute:
         return "factory_binding_ambiguous"
@@ -2895,6 +2896,7 @@ async def load_execute_wake(
                 adapter,
                 request.reply_address,
                 agent_id=work_item.agent_id,
+                tenant_id=None,
             )
         except crud_channels.AmbiguousRoute:
             logger.warning("execute wake for request %s names an ambiguous route", request.id)

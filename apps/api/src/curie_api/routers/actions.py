@@ -68,6 +68,7 @@ from ..auth import (
     CONSOLE_SESSION_COOKIE,
     CallerTenantDep,
     require_administrator,
+    require_non_principal_administrator,
     verify_internal_worker_token,
 )
 from ..authorizer import authorize_approval
@@ -113,7 +114,12 @@ async def _outs(
     return [_out(action, undoable=action.id in undoable) for action in actions]
 
 
-@router.post("", response_model=ActionOut, status_code=status.HTTP_201_CREATED)
+@router.post(
+    "",
+    response_model=ActionOut,
+    status_code=status.HTTP_201_CREATED,
+    dependencies=[Depends(require_non_principal_administrator)],
+)
 async def record_action(
     data: ActionRecord, session: SessionDep, store: StoreDep, response: Response
 ) -> ActionOut:
@@ -190,12 +196,17 @@ def _platform_executed(action: AgentAction) -> bool:
     return action.authority_kind is not None or action.dedupe_key.startswith(_EXECUTED_CALL_PREFIX)
 
 
-@router.post("/{action_id}/complete", response_model=ActionOut)
+@router.post(
+    "/{action_id}/complete",
+    response_model=ActionOut,
+    dependencies=[Depends(require_non_principal_administrator)],
+)
 async def complete_action(
     action_id: uuid.UUID,
     data: ActionComplete,
     session: SessionDep,
     store: StoreDep,
+    tenant_id: CallerTenantDep,
     x_curie_worker_token: Annotated[str | None, Header(alias="X-Curie-Worker-Token")] = None,
 ) -> ActionOut:
     """Record what the tool answered.
@@ -219,7 +230,7 @@ async def complete_action(
             "connector attribution requires the internal worker token",
             headers={"Cache-Control": "no-store"},
         )
-    action = await crud_actions.get_action(session, action_id)
+    action = await crud_actions.get_action(session, action_id, tenant_id=tenant_id)
     if action is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "action not found")
     if _platform_executed(action) and not verify_internal_worker_token(x_curie_worker_token):
@@ -610,7 +621,7 @@ async def require_undo_principal(
     # Authentication answers first: a missing action is reported only to an
     # authenticated caller, so action identifiers are no oracle (and a chat
     # credential for a missing action, bound to nothing, never authenticates).
-    action = await crud_actions.get_action(session, action_id)
+    action = await crud_actions.get_action(session, action_id, tenant_id=None)
     gate_id = action.gate_approval_id if action is not None else None
     principal = await authenticate_principal(
         approval_id=gate_id,
@@ -622,6 +633,11 @@ async def require_undo_principal(
         x_curie_approval_actor=x_curie_approval_actor,
     )
     if action is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "action not found")
+    if (
+        principal.tenant_id is not None
+        and await crud_actions.get_action(session, action_id, tenant_id=principal.tenant_id) is None
+    ):
         raise HTTPException(status.HTTP_404_NOT_FOUND, "action not found")
     if principal.kind == "adapter":
         approval = await session.get(Approval, gate_id) if gate_id is not None else None
@@ -714,7 +730,7 @@ async def undo_action(
     write (ACTION-EXECUTOR-15).
     """
 
-    action = await crud_actions.get_action(session, action_id)
+    action = await crud_actions.get_action(session, action_id, tenant_id=principal.tenant_id)
     if action is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "action not found")
 
