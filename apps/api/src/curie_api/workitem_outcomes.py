@@ -67,7 +67,12 @@ from . import factory_decisions, memory_rules_admission
 from .config import Settings
 from .factory_autonomy import AutonomyLevel
 from .factory_autonomy_levels import LEVELS
-from .factory_notices import start_failed_sentence
+from .factory_notices import (
+    is_waiting_on_answers,
+    outstanding_question_rounds,
+    questions_asked_completion,
+    start_failed_sentence,
+)
 from .factory_retry_policy import RetrySafety, condition_text
 from .models import (
     Agent,
@@ -384,6 +389,7 @@ def derive_outcome(
     issue_url: str,
     observation: FactoryCiObservation | None = None,
     memory_rule_numbers: Sequence[int] = (),
+    question_round_outstanding: bool = False,
 ) -> WorkItemOutcomeOut:
     """Derive one operator view. Pure: no I/O. ``ci`` is left null.
 
@@ -471,6 +477,17 @@ def derive_outcome(
         if lineage is not None and lineage.pr_number is not None
         else None
     )
+    latest_req = ordered[-1] if ordered else None
+    waiting_on_people = (
+        latest_req is not None
+        and state not in {"cancelled", "failed", "expired"}
+        and is_waiting_on_answers(
+            latest_req.status,
+            latest_req.terminal_cause,
+            item.cancelled_at,
+            round_outstanding=question_round_outstanding,
+        )
+    )
     return WorkItemOutcomeOut(
         id=item.id,
         agent_id=item.agent_id,
@@ -546,6 +563,7 @@ def derive_outcome(
         memory_rules=memory_rules_admission.metadata(item, memory_rule_numbers),
         automatic_retries_used=item.automatic_retries_used,
         automatic_retry_limit=AUTOMATIC_RETRY_LIMIT,
+        waiting_on_people=waiting_on_people,
     )
 
 
@@ -815,6 +833,14 @@ async def _views(
             )
         )
     pinned_rules = await memory_rules_admission.rule_numbers(session, ids)
+    question_candidates = [
+        (item.id, latest[item.id].id)
+        for item in items
+        if item.cancelled_at is None
+        and item.id in latest
+        and questions_asked_completion(latest[item.id].status, latest[item.id].terminal_cause)
+    ]
+    outstanding_rounds = await outstanding_question_rounds(session, question_candidates)
     views = []
     for item in items:
         item_requests = requests.get(item.id, [])
@@ -845,6 +871,7 @@ async def _views(
             issue_url=tracker_issue_url(settings, item.tracker_issue, item.repository),
             observation=observations.get(current_request.id) if current_request else None,
             memory_rule_numbers=pinned_rules.get(item.id, ()),
+            question_round_outstanding=item.id in outstanding_rounds,
         )
         origin = scheduled.get(item.id)
         if origin is not None:
