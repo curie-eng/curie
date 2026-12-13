@@ -1547,3 +1547,158 @@ def test_deleted_issue_migration_refuses_an_unrecognized_state_shape(
     with pytest.raises(RuntimeError, match="state shape"):
         command.upgrade(alembic_config(), "0147")
     assert current_revision() == "0145"
+
+
+def test_upgrade_runs_phase1_on_applied_and_already_at_head_and_skips_on_refused(
+    isolated_migration_db: IsolatedMigrationDb,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    from curie_api import coworker_backfill
+    from curie_api.coworker_backfill import Phase1Result
+
+    for name in schema_compat._PAUSE_ENV:
+        monkeypatch.delenv(name, raising=False)
+
+    isolated_migration_db.at(HEAD)
+    command.downgrade(alembic_config(), "0212")
+    calls: list[str] = []
+    real_phase1 = coworker_backfill.backfill_agents_phase1
+
+    async def observe_phase1(sessions: Any) -> Phase1Result:
+        calls.append("called")
+        return await real_phase1(sessions)
+
+    monkeypatch.setattr(coworker_backfill, "backfill_agents_phase1", observe_phase1)
+
+    assert schema_compat.main(["upgrade"]) == 0
+    assert current_revision() == HEAD
+    assert len(calls) == 1
+    out = capsys.readouterr()
+    assert json.loads(out.out.strip().splitlines()[-1])["outcome"] == "applied"
+    assert sql_rows(
+        "SELECT phase1_completed_at IS NOT NULL FROM curie.coworker_team_backfill_state"
+    ) == [(True,)]
+
+    # Simulate a crash between DDL and Phase 1: DB is already_at_head with no marker.
+    _exec("DELETE FROM curie.coworker_team_backfill_state")
+    assert schema_compat.main(["upgrade"]) == 0
+    assert len(calls) == 2
+    out = capsys.readouterr()
+    assert json.loads(out.out.strip().splitlines()[-1])["outcome"] == "already_at_head"
+    assert sql_rows(
+        "SELECT phase1_completed_at IS NOT NULL FROM curie.coworker_team_backfill_state"
+    ) == [(True,)]
+
+    # Refused upgrade must not invoke Phase 1.
+    calls.clear()
+    _pause_probe(isolated_migration_db, tmp_path, monkeypatch, kind=KIND_CONTRACT)
+    assert schema_compat.main(["upgrade"]) == 2
+    assert calls == []
+
+
+def test_upgrade_with_pause_runs_phase1_on_applied_and_already_at_head_and_skips_on_refused(
+    isolated_migration_db: IsolatedMigrationDb,
+    pause_config: dict[str, str],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    valkey: Redis,
+) -> None:
+    from curie_api import coworker_backfill
+    from curie_api.coworker_backfill import Phase1Result
+
+    key = pause_config["authoritative"]
+    valkey.set(key, '{"revision":17}', px=30_000)
+
+    calls: list[str] = []
+    real_phase1 = coworker_backfill.backfill_agents_phase1
+
+    async def observe_phase1(sessions: Any) -> Phase1Result:
+        calls.append("called")
+        return await real_phase1(sessions)
+
+    monkeypatch.setattr(coworker_backfill, "backfill_agents_phase1", observe_phase1)
+
+    isolated_migration_db.at(HEAD)
+    command.downgrade(alembic_config(), "0212")
+    assert schema_compat.main(["upgrade"]) == 0
+    assert current_revision() == HEAD
+    assert len(calls) == 1
+    assert sql_rows(
+        "SELECT phase1_completed_at IS NOT NULL FROM curie.coworker_team_backfill_state"
+    ) == [(True,)]
+
+    _exec("DELETE FROM curie.coworker_team_backfill_state")
+    assert schema_compat.main(["upgrade"]) == 0
+    assert len(calls) == 2
+    assert sql_rows(
+        "SELECT phase1_completed_at IS NOT NULL FROM curie.coworker_team_backfill_state"
+    ) == [(True,)]
+
+    calls.clear()
+    _pause_probe(isolated_migration_db, tmp_path, monkeypatch, kind=KIND_CONTRACT)
+    assert schema_compat.main(["upgrade"]) == 2
+    assert calls == []
+
+
+@pytest.mark.parametrize("with_pause", [False, True])
+def test_upgrade_phase1_failure_redacts_output_exits_one_and_recovers_on_retry(
+    isolated_migration_db: IsolatedMigrationDb,
+    monkeypatch: pytest.MonkeyPatch,
+    valkey: Redis,
+    capsys: pytest.CaptureFixture[str],
+    with_pause: bool,
+) -> None:
+    from curie_api import coworker_backfill
+    from curie_api.coworker_backfill import Phase1Result
+
+    isolated_migration_db.at(HEAD)
+    prefix = f"test:phase1-fail:{uuid.uuid4().hex}"
+    auth_key = f"{prefix}:upgrade:quiesce:acme-test"
+    if with_pause:
+        monkeypatch.delenv("VALKEY_URL", raising=False)
+        for name, value in {
+            "VALKEY_HOST": VALKEY_HOST,
+            "VALKEY_PORT": str(VALKEY_PORT),
+            "VALKEY_PASSWORD": VALKEY_PW,
+            "VALKEY_TLS": "false",
+            "CURIE_INSTALLATION_ID": "acme-test",
+            "CURIE_UPGRADE_REVISION": "17",
+            "CURIE_UPGRADE_LEGACY_QUIESCE": "false",
+            "KEY_PREFIX": prefix,
+        }.items():
+            monkeypatch.setenv(name, value)
+        monkeypatch.setattr(schema_compat, "PAUSE_LEASE_S", _PAUSE_TEST_LEASE_S)
+        monkeypatch.setattr(schema_compat, "PAUSE_RENEW_INTERVAL_S", _PAUSE_TEST_INTERVAL_S)
+        get_settings.cache_clear()
+        valkey.set(auth_key, '{"revision":17}', px=30_000)
+    else:
+        for name in schema_compat._PAUSE_ENV:
+            monkeypatch.delenv(name, raising=False)
+
+    real_phase1 = coworker_backfill.backfill_agents_phase1
+
+    async def failing_phase1(_sessions: Any) -> Phase1Result:
+        raise RuntimeError("postgresql+asyncpg://curie:EXAMPLE_NOT_A_SECRET@db/curie")
+
+    try:
+        monkeypatch.setattr(coworker_backfill, "backfill_agents_phase1", failing_phase1)
+        assert schema_compat.main(["upgrade"]) == 1
+        captured = capsys.readouterr()
+        assert json.loads(captured.out.strip().splitlines()[-1])["outcome"] == "already_at_head"
+        err_lines = [line for line in captured.err.splitlines() if "Phase 1" in line]
+        assert len(err_lines) == 1
+        assert "RuntimeError" in err_lines[0]
+        assert "EXAMPLE_NOT_A_SECRET" not in captured.out + captured.err
+        assert "postgresql" not in captured.out + captured.err
+
+        monkeypatch.setattr(coworker_backfill, "backfill_agents_phase1", real_phase1)
+        assert schema_compat.main(["upgrade"]) == 0
+        assert sql_rows(
+            "SELECT phase1_completed_at IS NOT NULL FROM curie.coworker_team_backfill_state"
+        ) == [(True,)]
+    finally:
+        if with_pause:
+            valkey.delete(auth_key)
+            get_settings.cache_clear()
