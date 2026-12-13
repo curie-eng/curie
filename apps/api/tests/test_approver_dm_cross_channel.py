@@ -1,10 +1,14 @@
 """Cross-channel approver-DM answers from an email-admitted origin binding.
 
-An approval created from an email-admitted channel binding whose allow list
-admits requesters by email, and routed to a Slack approver's registered DM
-(ADR 0272), must judge the answering Slack actor by the approval's own
-canonical selection, DM registration, approver role, and separation policy
-rather than the originating email binding's email allow list.
+An approval created from an email-admitted channel binding whose allow lists
+admit requesters and approvers by email, and routed to a Slack approver's
+registered DM (ADR 0272), keeps ADR 0306 binding admission intact: under answer
+policy version 2, the Slack approver's verified identity-provider email is
+resolved server-side and matched against the originating binding's
+``allowed_approvers`` at answer time and on every resume check, failing closed
+when no verified email resolves, when it is not listed, or when
+``allowed_approvers`` is empty. Pending version 1 rows retain the live caller
+intersection unchanged.
 
 Every request goes through the real ingress, creation, card-registration,
 resolve, approved-resume publication, turn-authority, and approval-grant
@@ -22,6 +26,7 @@ from typing import Any
 
 import pytest
 import redis
+from _migration_support import sql_rows
 from aci_protocol import QueuedTurn
 from approval_answer_support import (
     EQUALITY,
@@ -105,6 +110,7 @@ from apps.api.tests.test_http_email_approvals import email_answer
 EMAIL_SENDER = email_receivers.SENDER
 OTHER_EMAIL = email_receivers.OTHER_SENDER
 APPROVER_EMAIL = "approver-a@example.com"
+UNTRUSTED_DOMAIN_EMAIL = "approver-a@other.example.com"
 CONTINUE = ("continue", "current_authority")
 REFUSE = ("refuse", "caller_not_allowed")
 
@@ -191,6 +197,14 @@ def _set_email_list(case: SimpleNamespace, name: str, ids: list[str] | None) -> 
     assert response.status_code == 200, response.text
 
 
+def _seed_empty_allowed_approvers(case: SimpleNamespace) -> None:
+    """Seed an empty ``allowed_approvers`` list directly (write API refuses ``[]``)."""
+    sql_rows(
+        "UPDATE curie.agent_channels SET allowed_approvers = '[]'::jsonb WHERE id = :id",
+        {"id": uuid.UUID(case.email["binding"])},
+    )
+
+
 @pytest.fixture
 def cross_channel_case(
     clean_db: None,
@@ -198,7 +212,7 @@ def cross_channel_case(
     runs_stream: str,
     synthetic_provider: SimpleNamespace,
 ) -> Iterator[SimpleNamespace]:
-    """Email-origin binding with requester email allow lists + Slack approver_dm route."""
+    """Email-origin binding with requester and approver email lists + Slack approver_dm route."""
     provider = synthetic_provider
     provider.roster.update(default_roster())
     provider.roster[EMAIL_SENDER] = requester()
@@ -211,10 +225,9 @@ def cross_channel_case(
         async with factory() as session, session.begin():
             binding = await session.get(AgentChannel, uuid.UUID(email["binding"]))
             assert binding is not None
-            # Models an upgraded or restricted email binding whose caller and
-            # copied approver allow lists hold requester emails.
+            # Requester is admitted by email; approver is listed only in allowed_approvers.
             binding.allowed_callers = [EMAIL_SENDER]
-            binding.allowed_approvers = [EMAIL_SENDER]
+            binding.allowed_approvers = [APPROVER_EMAIL]
 
     run(restrict_email_binding)
     identity_client = HttpIdentityClient(tls_context=provider.tls)
@@ -331,7 +344,7 @@ def _downgrade_to_version_1(case: SimpleNamespace, row: dict[str, Any]) -> dict[
 def test_cross_channel_email_origin_dm_approver_succeeds_and_resumes(
     cross_channel_case: SimpleNamespace,
 ) -> None:
-    """Selected Slack DM approver approves an email-origin request despite email allow lists."""
+    """Verified email match admits v2 DM approver through resume; v1 stays refused."""
     case = cross_channel_case
     configured_dm(case)
 
@@ -344,7 +357,8 @@ def test_cross_channel_email_origin_dm_approver_succeeds_and_resumes(
     assert denied_invoke.status_code == 403, denied_invoke.text
     assert denied_invoke.json() == {"detail": "caller_not_allowed"}
 
-    # Version 2 approval on an email binding with allowed_callers and copied allowed_approvers.
+    # Version 2 approval on a restricted email binding whose allowed_approvers lists
+    # the selected Slack approver's verified email succeeds and resumes.
     row = _create_email_dm_approval(case)
     assert row["answer_policy_version"] == 2
     response = dm_answer(case, row["id"], NATIVE_A, channel=DM_CHANNEL)
@@ -366,13 +380,102 @@ def test_cross_channel_email_origin_dm_approver_succeeds_and_resumes(
     assert turn_check(case, entry, row["id"]) == CONTINUE
     assert grant_check(case, entry, row["id"]) == CONTINUE
 
-    # Pending version 1 approval across upgrade also succeeds for the selected DM approver.
+    # Revoking the approver's email from allowed_approvers after approval refuses resume.
+    _set_email_list(case, "approvers", [EMAIL_SENDER])
+    assert turn_check(case, entry, row["id"]) == REFUSE
+    assert grant_check(case, entry, row["id"]) == REFUSE
+    assert republish(case, row["id"]) == "caller_not_allowed"
+
+    _seed_empty_allowed_approvers(case)
+    assert turn_check(case, entry, row["id"]) == REFUSE
+    assert grant_check(case, entry, row["id"]) == REFUSE
+    assert republish(case, row["id"]) == "caller_not_allowed"
+
+    # Revoking the verified email in the identity provider after approval also refuses resume.
+    _set_email_list(case, "approvers", [APPROVER_EMAIL])
+    saved_email = copy.deepcopy(case.provider.roster[APPROVER_EMAIL])
+    try:
+        case.provider.roster[APPROVER_EMAIL] = dict(UNRESOLVED)
+        assert turn_check(case, entry, row["id"]) == REFUSE
+        assert grant_check(case, entry, row["id"]) == REFUSE
+        assert republish(case, row["id"]) == "caller_not_allowed"
+    finally:
+        case.provider.roster[APPROVER_EMAIL] = saved_email
+
+    assert turn_check(case, entry, row["id"]) == CONTINUE
+    assert grant_check(case, entry, row["id"]) == CONTINUE
+
+    # Pending version 1 approval keeps the live caller intersection unchanged and refuses.
+    _set_email_list(case, "callers", [EMAIL_SENDER, APPROVER_EMAIL])
     v1_row = _downgrade_to_version_1(case, _create_email_dm_approval(case))
     v1_response = dm_answer(case, v1_row["id"], NATIVE_A, channel=DM_CHANNEL)
-    assert v1_response.status_code == 200, v1_response.text
-    v1_entry = published(case, v1_row["id"])
-    assert turn_check(case, v1_entry, v1_row["id"]) == CONTINUE
-    assert grant_check(case, v1_entry, v1_row["id"]) == CONTINUE
+    assert v1_response.status_code == 403, v1_response.text
+    assert v1_response.json() == {"detail": "caller_not_allowed"}
+    no_effect(case, v1_row["id"], card_channel=DM_CHANNEL)
+
+
+def test_cross_channel_dm_refuses_when_allowed_approvers_excludes_email_empty_or_unverified(
+    cross_channel_case: SimpleNamespace,
+) -> None:
+    """Gate fails closed when allowed_approvers excludes the email, is empty, or is unverified."""
+    case = cross_channel_case
+    configured_dm(case)
+    row = _create_email_dm_approval(case)
+
+    # 1. allowed_approvers excludes the selected approver's email.
+    _set_email_list(case, "approvers", [EMAIL_SENDER])
+    excluded = dm_answer(case, row["id"], NATIVE_A, channel=DM_CHANNEL)
+    assert excluded.status_code == 403, excluded.text
+    assert excluded.json() == {"detail": "caller_not_allowed"}
+    no_effect(case, row["id"], card_channel=DM_CHANNEL)
+
+    # 2. allowed_approvers is empty (seeded in storage).
+    _seed_empty_allowed_approvers(case)
+    empty = dm_answer(case, row["id"], NATIVE_A, channel=DM_CHANNEL)
+    assert empty.status_code == 403, empty.text
+    assert empty.json() == {"detail": "caller_not_allowed"}
+    no_effect(case, row["id"], card_channel=DM_CHANNEL)
+
+    # 3. allowed_approvers lists an email outside the receiver's trusted domains.
+    _set_email_list(case, "approvers", [UNTRUSTED_DOMAIN_EMAIL])
+    untrusted = dm_answer(case, row["id"], NATIVE_A, channel=DM_CHANNEL)
+    assert untrusted.status_code == 403, untrusted.text
+    assert untrusted.json() == {"detail": "caller_not_allowed"}
+    no_effect(case, row["id"], card_channel=DM_CHANNEL)
+
+    # 4. allowed_approvers lists the approver's email, but no verified email resolves for them.
+    _set_email_list(case, "approvers", [APPROVER_EMAIL])
+    saved_email = copy.deepcopy(case.provider.roster[APPROVER_EMAIL])
+    try:
+        case.provider.roster[APPROVER_EMAIL] = dict(UNRESOLVED)
+        unresolved = dm_answer(case, row["id"], NATIVE_A, channel=DM_CHANNEL)
+        assert unresolved.status_code == 403, unresolved.text
+        assert unresolved.json() == {"detail": "caller_not_allowed"}
+        no_effect(case, row["id"], card_channel=DM_CHANNEL)
+
+        # 5. The listed email resolves to a different canonical person.
+        case.provider.roster[APPROVER_EMAIL] = person(APPROVER_B, groups=(membership.GROUP,))
+        wrong_person = dm_answer(case, row["id"], NATIVE_A, channel=DM_CHANNEL)
+        assert wrong_person.status_code == 403, wrong_person.text
+        assert wrong_person.json() == {"detail": "caller_not_allowed"}
+        no_effect(case, row["id"], card_channel=DM_CHANNEL)
+    finally:
+        case.provider.roster[APPROVER_EMAIL] = saved_email
+
+    # Liveness: once the verified email resolves to the selected approver and is listed, approve.
+    ok = dm_answer(case, row["id"], NATIVE_A, channel=DM_CHANNEL)
+    assert ok.status_code == 200, ok.text
+    entry = published(case, row["id"])
+    assert turn_check(case, entry, row["id"]) == CONTINUE
+    assert grant_check(case, entry, row["id"]) == CONTINUE
+
+    # Open allowed_approvers (null) adds no binding restriction under ADR 0306.
+    _set_email_list(case, "approvers", None)
+    open_row = _create_email_dm_approval(case)
+    open_ok = dm_answer(case, open_row["id"], NATIVE_A, channel=DM_CHANNEL)
+    assert open_ok.status_code == 200, open_ok.text
+    open_entry = published(case, open_row["id"])
+    assert turn_check(case, open_entry, open_row["id"]) == CONTINUE
 
 
 def test_cross_channel_dm_refuses_non_selected_user_and_wrong_channel_or_thread(
@@ -410,6 +513,7 @@ def test_cross_channel_dm_refuses_requester_self_approval(
 ) -> None:
     """Canonical separation excludes the requester even across email and Slack accounts."""
     case = cross_channel_case
+    _set_email_list(case, "approvers", [EMAIL_SENDER, APPROVER_EMAIL])
     configured_dm(case)
     row = _create_email_dm_approval(
         case, approver_subject=REQUESTER, approver_native=NATIVE_ALIAS,
@@ -443,10 +547,10 @@ def test_cross_channel_dm_refuses_unselected_admitted_actor_and_unresolved_ident
     row = _create_email_dm_approval(case)
 
     # Actor resolves to a different person who holds the approver role and is
-    # also admitted as a requester on the email binding, yet was not selected.
+    # admitted on both allowed_callers and allowed_approvers, yet was not selected.
     case.provider.roster[OTHER_EMAIL] = person(APPROVER_B, groups=(membership.GROUP,))
     _set_email_list(case, "callers", [EMAIL_SENDER, OTHER_EMAIL])
-    _set_email_list(case, "approvers", [EMAIL_SENDER, OTHER_EMAIL])
+    _set_email_list(case, "approvers", [EMAIL_SENDER, OTHER_EMAIL, APPROVER_EMAIL])
     saved_a = copy.deepcopy(case.provider.roster[NATIVE_A])
     try:
         case.provider.roster[NATIVE_A] = person(APPROVER_B, groups=(membership.GROUP,))
@@ -459,11 +563,17 @@ def test_cross_channel_dm_refuses_unselected_admitted_actor_and_unresolved_ident
         )
         no_effect(case, row["id"], card_channel=DM_CHANNEL)
 
-        # Unresolvable identity fails closed even with a raw surface-account grant.
+        # Unresolvable identity fails closed on a restricted binding and on an open one.
         case.provider.roster[NATIVE_A] = dict(UNRESOLVED)
         unresolved = dm_answer(case, row["id"], NATIVE_A, channel=DM_CHANNEL)
         assert unresolved.status_code == 403, unresolved.text
         assert unresolved.json() == {"detail": "caller_not_allowed"}
+        no_effect(case, row["id"], card_channel=DM_CHANNEL)
+
+        _set_email_list(case, "approvers", None)
+        unresolved_open = dm_answer(case, row["id"], NATIVE_A, channel=DM_CHANNEL)
+        assert unresolved_open.status_code == 403, unresolved_open.text
+        assert unresolved_open.json() == {"detail": "caller_not_allowed"}
         assert (
             actions(row["id"], "denied")[-1]["evidence"]["code"]
             == "selection_actor_not_canonical"
@@ -473,6 +583,7 @@ def test_cross_channel_dm_refuses_unselected_admitted_actor_and_unresolved_ident
         case.provider.roster[NATIVE_A] = saved_a
 
     # Unresolvable identity without any raw surface-account entry also fails closed.
+    _set_email_list(case, "approvers", [APPROVER_EMAIL])
     set_approver_role(case.scope, CEILING_FILTER)
     case.provider.roster[NATIVE_A] = dict(UNRESOLVED)
     try:
@@ -525,6 +636,8 @@ def test_cross_channel_dm_resume_reverification_refuses_when_selection_changes(
 ) -> None:
     """Resume checks refuse when ceiling, selector key, or canonical identity changes."""
     case = cross_channel_case
+    case.provider.roster[OTHER_EMAIL] = person(APPROVER_B, groups=(membership.GROUP,))
+    _set_email_list(case, "approvers", [APPROVER_EMAIL, OTHER_EMAIL])
     set_approver_role(case.scope, {
         "entries": [*CEILING_FILTER["entries"], surface_entry(case.scope, NATIVE_A)],
     })
