@@ -520,7 +520,9 @@ def test_allow_once_from_a_linked_writer_resumes_the_run_once_and_a_redelivery_r
 def test_always_allow_sets_only_this_workflows_override(world: World) -> None:
     view, ref = world.view, world.view.reference
     (before,) = _rows(
-        "SELECT version, default_level FROM curie.factory_autonomy_policies WHERE agent_id = :id",
+        "SELECT t.policy_version AS version, t.default_autonomy_level AS default_level "
+        "FROM curie.coworker_teams t "
+        "JOIN curie.coworker_team_members m ON m.team_id = t.id WHERE m.agent_id = :id",
         {"id": world.factory},
     )
 
@@ -531,13 +533,17 @@ def test_always_allow_sets_only_this_workflows_override(world: World) -> None:
     assert row["state"] == "always_allowed"
     assert row["policy_version"] == before["version"] + 1
     (workflow,) = _rows(
-        "SELECT workflow_id, override_level FROM curie.factory_autonomy_workflows "
-        "WHERE agent_id = :id",
+        "SELECT tr.workflow_id, wt.autonomy_override AS override_level "
+        "FROM curie.coworker_work_types wt "
+        "JOIN curie.coworker_work_type_triggers tr ON tr.work_type_id = wt.id "
+        "JOIN curie.coworker_team_members m ON m.team_id = wt.team_id "
+        "WHERE m.agent_id = :id AND tr.trigger_kind = 'ci_workflow' AND tr.enabled",
         {"id": world.factory},
     )
     assert (workflow["workflow_id"], workflow["override_level"]) == (WORKFLOW_ID, 4)
     (after,) = _rows(
-        "SELECT default_level FROM curie.factory_autonomy_policies WHERE agent_id = :id",
+        "SELECT t.default_autonomy_level AS default_level FROM curie.coworker_teams t "
+        "JOIN curie.coworker_team_members m ON m.team_id = t.id WHERE m.agent_id = :id",
         {"id": world.factory},
     )
     assert after["default_level"] == before["default_level"]

@@ -725,8 +725,9 @@ def test_publication_refuses_missing_or_stale_scope_verdict(
     payload.pop("validated_changes")
     if mismatch != "missing":
         (policy,) = _factory_rows(
-            "SELECT p.version FROM curie.factory_autonomy_policies p "
-            "JOIN curie.work_items w ON w.agent_id=p.agent_id WHERE w.id=:item",
+            "SELECT t.policy_version AS version FROM curie.coworker_teams t "
+            "JOIN curie.coworker_team_members m ON m.team_id = t.id "
+            "JOIN curie.work_items w ON w.agent_id = m.agent_id WHERE w.id = :item",
             {"item": item_id},
         )
         receipt = {

@@ -59,7 +59,11 @@ LEVELS = list(AutonomyLevel)
 
 
 AGENT_ROW = "SELECT 1 FROM curie.agents WHERE id = :id FOR UPDATE"
-POLICY_ROW = "SELECT 1 FROM curie.factory_autonomy_policies WHERE agent_id = :id FOR SHARE"
+POLICY_ROW = (
+    "SELECT 1 FROM curie.coworker_teams t "
+    "JOIN curie.coworker_team_members m ON m.team_id = t.id "
+    "WHERE m.agent_id = :id FOR SHARE OF t"
+)
 
 
 class _CallerFailed(Exception):
@@ -74,6 +78,10 @@ def _run(body: Body) -> None:
         engine = create_async_engine(get_settings().database_url)
         try:
             sessions = async_sessionmaker(engine, expire_on_commit=False)
+            async with sessions.begin() as session:
+                await session.execute(
+                    text("TRUNCATE curie.coworker_teams, curie.principals CASCADE")
+                )
             await body(sessions, PostgresPolicySettings(sessions))
         finally:
             await engine.dispose()
@@ -92,25 +100,44 @@ async def _agent(sessions: async_sessionmaker[AsyncSession]) -> uuid.UUID:
 
 
 async def _rows(sessions: async_sessionmaker[AsyncSession], agent_id: uuid.UUID) -> Any:
-    """Every stored column of the factory's policy and workflow rows."""
+    """Every stored column of the factory's team and work-type policy rows."""
 
     async with sessions() as session:
-        policy = (
-            await session.execute(
-                text("SELECT * FROM curie.factory_autonomy_policies WHERE agent_id = :id"),
-                {"id": agent_id},
-            )
-        ).all()
-        workflows = (
+        legacy_policies = await session.scalar(
+            text("SELECT count(*) FROM curie.factory_autonomy_policies WHERE agent_id = :id"),
+            {"id": agent_id},
+        )
+        legacy_workflows = await session.scalar(
+            text("SELECT count(*) FROM curie.factory_autonomy_workflows WHERE agent_id = :id"),
+            {"id": agent_id},
+        )
+        assert (legacy_policies, legacy_workflows) == (0, 0)
+        teams = (
             await session.execute(
                 text(
-                    "SELECT * FROM curie.factory_autonomy_workflows WHERE agent_id = :id "
-                    "ORDER BY workflow_id"
+                    "SELECT t.* FROM curie.coworker_teams t "
+                    "JOIN curie.coworker_team_members m ON m.team_id = t.id "
+                    "WHERE m.agent_id = :id ORDER BY t.id"
                 ),
                 {"id": agent_id},
             )
         ).all()
-    return [tuple(row) for row in policy], [tuple(row) for row in workflows]
+        work_types = (
+            await session.execute(
+                text(
+                    "SELECT wt.id, wt.slug, wt.autonomy_override, wt.updated_by_id, "
+                    "wt.updated_by_login, wt.updated_at, tr.trigger_kind, tr.repo_kind, "
+                    "tr.repo_host, tr.repo_project_id, tr.repo_path, tr.workflow_id, tr.enabled "
+                    "FROM curie.coworker_work_types wt "
+                    "JOIN curie.coworker_team_members m ON m.team_id = wt.team_id "
+                    "LEFT JOIN curie.coworker_work_type_triggers tr ON tr.work_type_id = wt.id "
+                    "WHERE m.agent_id = :id "
+                    "ORDER BY wt.slug, tr.trigger_kind, tr.workflow_id"
+                ),
+                {"id": agent_id},
+            )
+        ).all()
+    return [tuple(row) for row in teams], [tuple(row) for row in work_types]
 
 
 async def _contend[T](
@@ -178,8 +205,9 @@ def test_enrollment_seeds_the_pilot_override_once_and_never_reseeds(clean_db: No
             level=PILOT_CI_OVERRIDE, version=1, source="override"
         )
         policy = await store.read_policy(agent_id)
-        # Enrolling chose no default, so the default still has no author.
-        assert policy.default.updated_by is None
+        # Enrolling keeps the initial default level while stamping team attribution.
+        assert policy.default.level == INITIAL_FACTORY_LEVEL
+        assert policy.default.updated_by == ADA
         (workflow,) = policy.workflows
         assert (workflow.override, workflow.updated_by, workflow.workflow) == (
             PILOT_CI_OVERRIDE,
@@ -443,6 +471,7 @@ def test_an_unknown_factory_is_refused_everywhere(clean_db: None) -> None:
         with pytest.raises(FactoryNotFound):
             await store.enroll_workflow(unknown, PILOT, ADA, FORGES)
         async with sessions() as session:
+            assert await session.scalar(text("SELECT count(*) FROM curie.coworker_teams")) == 0
             assert (
                 await session.scalar(text("SELECT count(*) FROM curie.factory_autonomy_policies"))
                 == 0
@@ -547,8 +576,9 @@ def test_the_in_transaction_change_rolls_back_with_its_callers_transaction(
                 assert (
                     await session.scalar(
                         text(
-                            "SELECT version FROM curie.factory_autonomy_policies "
-                            "WHERE agent_id = :id"
+                            "SELECT t.policy_version FROM curie.coworker_teams t "
+                            "JOIN curie.coworker_team_members m ON m.team_id = t.id "
+                            "WHERE m.agent_id = :id"
                         ),
                         {"id": agent_id},
                     )
