@@ -2324,6 +2324,12 @@ def test_list_and_detail_show_stamped_team_and_work_type(
         item.work_type_id = work_type_id
         item.work_type_source = "admitted"
         item.autonomy_level_at_intake = 3
+        plain_item = await session.get(WorkItem, plain.work_item_id)
+        assert plain_item is not None
+        plain_item.team_id = None
+        plain_item.work_type_id = None
+        plain_item.work_type_source = None
+        plain_item.autonomy_level_at_intake = None
         await session.commit()
 
     with_session(stamp)
