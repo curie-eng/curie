@@ -32,8 +32,9 @@ import aiohttp
 from aci_protocol import Event, Final, Interrupt, OutboundEvent, parse_ndjson_line
 from aiohttp.helpers import sentinel
 from curie_internal.turn_correlation import TURN_USAGE_FRAME
-from curie_telemetry import inject_trace_context, operation_span, record_metric
+from curie_telemetry import operation_span, record_metric
 from opentelemetry.trace import SpanKind, StatusCode
+from opentelemetry.trace.propagation.tracecontext import TraceContextTextMapPropagator
 from pydantic import ValidationError
 
 # The interrupt RPC is a control-plane POST, not a streaming turn (#742, a
@@ -663,7 +664,7 @@ class RunnerClient:
             attributes=attributes,
         ) as span:
             headers = dict(_auth_headers(token) or {})
-            inject_trace_context(headers)
+            TraceContextTextMapPropagator().inject(headers)
             try:
                 result, outcome = await request(headers or None)
             except Exception as exc:  # noqa: BLE001 - existing broad catch retained

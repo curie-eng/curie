@@ -440,13 +440,25 @@ def _hosted_http_client(
     headers: dict[str, str] | None = None,
     timeout: httpx2.Timeout | None = None,
     auth: httpx2.Auth | None = None,
+    *,
+    trace_requests: bool = False,
 ) -> httpx2.AsyncClient:
+    async def stamp_trace(request: httpx2.Request) -> None:
+        from opentelemetry.trace.propagation.tracecontext import TraceContextTextMapPropagator
+
+        request.headers.pop("traceparent", None)
+        request.headers.pop("tracestate", None)
+        carrier: dict[str, str] = {}
+        TraceContextTextMapPropagator().inject(carrier)
+        request.headers.update(carrier)
+
     return httpx2.AsyncClient(
         headers=headers,
         auth=auth,
         verify=_hosted_ssl_context(),
         trust_env=False,
         timeout=timeout or httpx2.Timeout(MCP_DEFAULT_TIMEOUT, read=MCP_DEFAULT_SSE_READ_TIMEOUT),
+        event_hooks={"request": [stamp_trace]} if trace_requests else None,
     )
 
 
@@ -467,6 +479,7 @@ async def server_streams(
     *,
     plugin_dir: Path | None,
     inherited_env: Mapping[str, str],
+    relay: bool = False,
 ) -> AsyncIterator[tuple[Any, Any]]:
     """Open one stdio, SSE, or streamable-HTTP MCP transport.
 
@@ -511,7 +524,15 @@ async def server_streams(
         else None
     )
     hosted = any(name.lower() == "x-curie-caller" for name in (headers or {}))
-    client_factory = _hosted_http_client if hosted else create_mcp_http_client
+    if hosted and not relay:
+        headers = {
+            k: v for k, v in (headers or {}).items()
+            if k.lower() not in {"traceparent", "tracestate"}
+        }
+    client_factory = (
+        functools.partial(_hosted_http_client, trace_requests=not relay)
+        if hosted else create_mcp_http_client
+    )
     if config.get("type") == "sse":
         async with sse_client(
             expanded_url, headers=headers, httpx_client_factory=client_factory

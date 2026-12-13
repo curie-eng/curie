@@ -56,7 +56,7 @@ from claude_agent_sdk import (
 )
 from curie_internal.provider_scope import ProviderScope
 from curie_telemetry import agent_metric_label, record_metric
-from opentelemetry.context import Context
+from opentelemetry.context import Context, get_current
 from plugin_format import PLATFORM_PUBLISH_TOOL_NAME
 from plugin_format.approval_policy import connector_tool_prefix
 
@@ -1676,6 +1676,8 @@ class SessionRunner:
                     approval_decision=self._approval_decision,
                     parent=parent,
                 ) as gen:
+                    if self._turn_correlation is not None:
+                        self._turn_correlation.trace_context = get_current()
                     logger.info("turn start session=%s user=%s", self._session_id, event.user)
                     try:
                         if admission_required:

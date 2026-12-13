@@ -58,7 +58,9 @@ from aci_protocol import (
 from aiohttp import web
 from aiohttp.typedefs import Handler, Middleware
 from curie_internal.turn_correlation import TURN_USAGE_FRAME
-from curie_telemetry import TRACEPARENT_STREAM_FIELD, extract_trace_context
+from curie_telemetry import TRACEPARENT_STREAM_FIELD
+from opentelemetry.context import Context
+from opentelemetry.trace.propagation.tracecontext import TraceContextTextMapPropagator
 from pydantic import ValidationError
 
 from . import ui_evidence
@@ -599,7 +601,10 @@ async def _event(request: web.Request) -> web.StreamResponse:
     traceparent = request.headers.get(TRACEPARENT_STREAM_FIELD)
     if traceparent is not None:
         carrier[TRACEPARENT_STREAM_FIELD] = traceparent
-    parent = extract_trace_context(carrier)
+    tracestate = request.headers.get("tracestate")
+    if tracestate is not None:
+        carrier["tracestate"] = tracestate
+    parent = TraceContextTextMapPropagator().extract(carrier, context=Context())
     # The turn's deliberate progress capability (ADR 0130): two runner control
     # headers, like the admission one above, and never ACI fields.
     progress = ProgressCapability.from_headers(request.headers)

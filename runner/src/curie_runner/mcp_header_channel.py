@@ -58,6 +58,8 @@ from mcp.types import (
     JSONRPCResponse,
     jsonrpc_message_adapter,
 )
+from opentelemetry.context import Context
+from opentelemetry.trace.propagation.tracecontext import TraceContextTextMapPropagator
 
 from .connectors import _GRANT_ENV, GRANT_HEADER
 from .mcp_stdio import UnsafeStdioConfiguration, sanitize_mcp_servers
@@ -244,6 +246,13 @@ class HostedHeaderRelay:
         self.name = name
         self._turn = turn
         self._entry = copy.deepcopy(dict(entry))
+        entry_headers = self._entry.get("headers")
+        if isinstance(entry_headers, dict):
+            self._entry["headers"] = {
+                key: value
+                for key, value in entry_headers.items()
+                if not isinstance(key, str) or key.lower() not in {"traceparent", "tracestate"}
+            }
         wanted = {header.lower() for header in protected_headers}
         values: set[str] = set()
         headers = self._entry.get("headers")
@@ -489,7 +498,9 @@ class _RelaySession:
     async def _serve_upstream(self, upstream: _Upstream) -> None:
         try:
             with upstream.scope:
-                async with server_streams(self._entry, plugin_dir=None, inherited_env={}) as (
+                async with server_streams(
+                    self._entry, plugin_dir=None, inherited_env={}, relay=True
+                ) as (
                     read_stream,
                     write_stream,
                 ):
@@ -565,6 +576,8 @@ class _RelaySession:
         # client sends it. Initialize does not yet have a version.
         headers: dict[str, str] = {}
         turn = self._turn
+        context = getattr(turn, "trace_context", None) if turn is not None else None
+        TraceContextTextMapPropagator().inject(headers, context=context or Context())
         turn_id = getattr(turn, "turn_id", None) if turn is not None else None
         if isinstance(turn_id, str) and turn_id:
             headers[TURN_ID_HEADER] = turn_id
