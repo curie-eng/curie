@@ -96,9 +96,9 @@ test("an issue the stub admits appears on Factory Overview and Work items", asyn
 
   await page.getByRole("navigation").getByText("Coworker", { exact: true }).click();
   await expect(page.getByRole("heading", { name: "Coworker", exact: true })).toBeVisible();
-  // Overview groups the admitted item; the repository path and issue number name it.
+  // Overview places the admitted item on a card; the repository path and issue number name it.
   const ref = `${REPOSITORY}#${ISSUE}`;
-  await expect(page.getByTestId("factory-line").filter({ hasText: ref })).toBeVisible({ timeout: 30_000 });
+  await expect(page.getByTestId("factory-card").filter({ hasText: ref })).toBeVisible({ timeout: 30_000 });
 
   await page.getByRole("button", { name: "Work items", exact: true }).click();
   await expect(page.getByTestId("work-item-row").filter({ hasText: ref })).toBeVisible();
