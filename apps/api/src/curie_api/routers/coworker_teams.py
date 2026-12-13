@@ -209,7 +209,7 @@ def _mapped(exc: Exception, *, agent_code: str = "agent_not_found") -> HTTPExcep
             status.HTTP_422_UNPROCESSABLE_ENTITY,
         )
     if isinstance(exc, ValueError):
-        raise _validation_error("The request could not be applied.", ())
+        raise _validation_error(str(exc) or "The request could not be applied.", ())
     raise exc
 
 
@@ -414,32 +414,6 @@ def _trigger_spec(trigger: CoworkerWorkTypeTriggerIn) -> coworker_team_store.Tri
     return coworker_team_store.TriggerSpec(
         trigger_kind=trigger.trigger_kind, workflow=workflow, enabled=trigger.enabled
     )
-
-
-async def _reject_slug_change(
-    session: AsyncSession,
-    team_id: uuid.UUID,
-    work_type_id: uuid.UUID,
-    slug: str,
-    tenant_id: uuid.UUID | None,
-) -> None:
-    """Refuse a slug change before the store write, under the team lock.
-
-    Locks the team FOR UPDATE first, then reads it back under that lock, so
-    no read-then-lock upgrade happens in this write path. A team or work
-    type outside the caller tenant falls through to the store, which
-    answers the coded 404.
-    """
-
-    if not await coworker_team_store.lock_team_in(session, team_id):
-        return
-    try:
-        current = await coworker_team_store.read_team_in(session, team_id, tenant_id=tenant_id)
-    except coworker_team_store.TeamNotFound:
-        return
-    existing = next((w for w in current.work_types if w.id == work_type_id), None)
-    if existing is not None and existing.slug != slug:
-        raise _validation_error("Work type slugs cannot change.", ("slug",))
 
 
 def _work_type_spec(body: CoworkerWorkTypeIn) -> coworker_team_store.WorkTypeSpec:
@@ -690,7 +664,6 @@ async def upsert_coworker_work_type(
     try:
         spec = _work_type_spec(body)
         async with _sessions(request).begin() as session:
-            await _reject_slug_change(session, team_id, work_type_id, body.slug, tenant_id)
             outcome = await coworker_team_store.upsert_work_type_in(
                 session,
                 team_id,

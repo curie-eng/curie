@@ -510,33 +510,159 @@ def test_principal_writes_to_foreign_team_are_404(stack: Stack) -> None:
     foreign_tenant = enrollment.seed_tenant()
     foreign_team = _seed(lambda sessions: seed_team(sessions, tenant_id=foreign_tenant))
     headers = stack.owner.headers()
-    responses = (
-        stack.client.patch(
-            f"/coworker-teams/{foreign_team.id}",
-            headers=headers,
-            json={"expected_version": 1, "name": "Nope"},
-        ),
-        stack.client.delete(
-            f"/coworker-teams/{foreign_team.id}?expected_version=1", headers=headers
-        ),
-        stack.client.post(
-            f"/coworker-teams/{foreign_team.id}/work-types",
-            headers=headers,
-            json=_work_type_body(),
-        ),
-        stack.client.put(
+    unknown_team = uuid.uuid4()
+
+    def calls(team_id: uuid.UUID) -> list[tuple[int, Any]]:
+        responses = (
+            stack.client.get(f"/coworker-teams/{team_id}", headers=headers),
+            stack.client.patch(
+                f"/coworker-teams/{team_id}",
+                headers=headers,
+                json={"expected_version": 1, "name": "Nope"},
+            ),
+            stack.client.delete(f"/coworker-teams/{team_id}?expected_version=1", headers=headers),
+            stack.client.post(
+                f"/coworker-teams/{team_id}/work-types",
+                headers=headers,
+                json=_work_type_body(),
+            ),
+            stack.client.put(
+                f"/coworker-teams/{team_id}/work-types/{uuid.uuid4()}",
+                headers=headers,
+                json=_work_type_body(),
+            ),
+            stack.client.delete(
+                f"/coworker-teams/{team_id}/work-types/{uuid.uuid4()}?expected_version=1",
+                headers=headers,
+            ),
+        )
+        return [(response.status_code, response.json()) for response in responses]
+
+    foreign_answers = calls(foreign_team.id)
+    unknown_answers = calls(unknown_team)
+    for status_code, body in foreign_answers:
+        assert status_code == 404
+        assert body["detail"]["code"] == "coworker_team_not_found"
+    assert foreign_answers == unknown_answers
+
+
+def test_put_on_locked_foreign_team_returns_404_promptly(stack: Stack) -> None:
+    """A foreign team's row lock must not block (or oracle) a tenant-A PUT."""
+    import asyncio
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+
+    from sqlalchemy import text
+
+    foreign_tenant = enrollment.seed_tenant()
+    foreign_team = _seed(lambda sessions: seed_team(sessions, tenant_id=foreign_tenant))
+    locked = threading.Event()
+    holder: dict[str, Any] = {}
+
+    def hold_lock() -> None:
+        async def go() -> None:
+            from sqlalchemy.ext.asyncio import create_async_engine
+
+            engine = create_async_engine(get_settings().database_url)
+            try:
+                async with engine.connect() as conn:
+                    async with conn.begin():
+                        await conn.execute(
+                            text("SELECT id FROM curie.coworker_teams WHERE id = :id FOR UPDATE"),
+                            {"id": foreign_team.id},
+                        )
+                        loop = asyncio.get_running_loop()
+                        released = asyncio.Event()
+                        holder["loop"] = loop
+                        holder["released"] = released
+                        locked.set()
+                        await released.wait()
+            finally:
+                await engine.dispose()
+
+        asyncio.run(go())
+
+    thread = threading.Thread(target=hold_lock, daemon=True)
+    thread.start()
+    assert locked.wait(timeout=30)
+    pool = ThreadPoolExecutor(max_workers=1)
+    try:
+        future = pool.submit(
+            stack.client.put,
             f"/coworker-teams/{foreign_team.id}/work-types/{uuid.uuid4()}",
-            headers=headers,
+            headers=stack.owner.headers(),
             json=_work_type_body(),
-        ),
-        stack.client.delete(
-            f"/coworker-teams/{foreign_team.id}/work-types/{uuid.uuid4()}?expected_version=1",
-            headers=headers,
-        ),
-    )
-    for response in responses:
+        )
+        response = future.result(timeout=20)
         assert response.status_code == 404, response.text
         assert response.json()["detail"]["code"] == "coworker_team_not_found"
+    finally:
+        holder["loop"].call_soon_threadsafe(holder["released"].set)
+        thread.join(timeout=30)
+        pool.shutdown(wait=True)
+
+
+def test_work_type_from_another_team_and_foreign_patch_entries(stack: Stack) -> None:
+    own_team = _seed(lambda sessions: seed_team(sessions, tenant_id=stack.tenant_id, slug="team-a"))
+    other_team = _seed(
+        lambda sessions: seed_team(sessions, tenant_id=stack.tenant_id, slug="team-b")
+    )
+    foreign_work_type = _seed(lambda sessions: seed_work_type(sessions, other_team, slug="bug-fix"))
+    headers = stack.owner.headers()
+
+    put = stack.client.put(
+        f"/coworker-teams/{own_team.id}/work-types/{foreign_work_type}",
+        headers=headers,
+        json=_work_type_body(expected_version=_version(stack, own_team.id, headers)),
+    )
+    assert put.status_code == 404
+    assert put.json()["detail"]["code"] == "work_type_not_found"
+
+    delete = stack.client.delete(
+        f"/coworker-teams/{own_team.id}/work-types/{foreign_work_type}",
+        headers=headers,
+        params={"expected_version": _version(stack, own_team.id, headers)},
+    )
+    assert delete.status_code == 404
+    assert delete.json()["detail"]["code"] == "work_type_not_found"
+
+    foreign_tenant = enrollment.seed_tenant()
+    foreign_agent = _seed(lambda sessions: seed_agent(sessions, tenant_id=foreign_tenant))
+    foreign_patch = stack.client.patch(
+        f"/coworker-teams/{own_team.id}",
+        headers=headers,
+        json={
+            "expected_version": _version(stack, own_team.id, headers),
+            "member_agent_ids": [str(foreign_agent)],
+        },
+    )
+    assert foreign_patch.status_code == 404
+    assert foreign_patch.json()["detail"]["code"] == "agent_not_found"
+
+    unknown_patch = stack.client.patch(
+        f"/coworker-teams/{own_team.id}",
+        headers=headers,
+        json={
+            "expected_version": _version(stack, own_team.id, headers),
+            "member_agent_ids": [str(uuid.uuid4())],
+        },
+    )
+    assert (foreign_patch.status_code, foreign_patch.json()) == (
+        unknown_patch.status_code,
+        unknown_patch.json(),
+    )
+
+    foreign_owner = _seed(lambda sessions: seed_principal(sessions, tenant_id=foreign_tenant))
+    owner_patch = stack.client.patch(
+        f"/coworker-teams/{own_team.id}",
+        headers=headers,
+        json={
+            "expected_version": _version(stack, own_team.id, headers),
+            "owner_principal_ids": [str(foreign_owner)],
+        },
+    )
+    assert owner_patch.status_code == 404
+    assert owner_patch.json()["detail"]["code"] == "principal_not_found"
 
 
 # --- work types -------------------------------------------------------------------------
@@ -611,7 +737,8 @@ def test_create_update_and_delete_work_type(stack: Stack) -> None:
     assert renamed.status_code == 422
     detail = renamed.json()["detail"]
     assert isinstance(detail, list)
-    assert detail[0]["loc"] == ["body", "slug"]
+    assert detail[0]["loc"] == ["body"]
+    assert detail[0]["msg"] == "work type slug is immutable"
 
     unknown = stack.client.put(
         f"/coworker-teams/{team.id}/work-types/{uuid.uuid4()}",
