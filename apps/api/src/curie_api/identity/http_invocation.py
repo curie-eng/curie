@@ -52,7 +52,12 @@ from curie_api.identity.http_credential_registry import (
     ProviderCredentialRegistry,
     ResolvedProviderCredential,
 )
-from curie_api.identity.http_transport import HttpIdentityClient, HttpIdentityObservation
+from curie_api.identity.http_transport import (
+    ADMISSION_UNAVAILABLE_DETAIL,
+    AdmissionUnavailable,
+    HttpIdentityClient,
+    HttpIdentityObservation,
+)
 from curie_api.identity.slack import (
     SLACK_ENTERPRISE_KIND,
     SLACK_WORKSPACE_KIND,
@@ -1309,6 +1314,9 @@ async def current_source_authority(
                     target=credential.target, bearer=credential.bearer, request=lookup,
                     limits=credential.limits, deadline=deadline,
                 )
+                if isinstance(observation, AdmissionUnavailable):
+                    # Capacity, not an identity denial. Raised before enqueue.
+                    raise HTTPException(503, ADMISSION_UNAVAILABLE_DETAIL)
                 if not isinstance(observation, HttpIdentityObservation):
                     # Continue before _unavailable(); that helper's HTTPException is re-raised.
                     if (

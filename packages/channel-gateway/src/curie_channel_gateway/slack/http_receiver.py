@@ -125,6 +125,10 @@ class ReceiverSubmission(_Frozen):
 
     ``nothing_queued`` marks an unavailable answer that proves no turn was
     queued for this attempt. @spec HTTP-INVOCATION-EXECUTION-32.
+
+    ``notice`` is set only for a capacity refusal. It is a status, not copy:
+    ``admission_unavailable`` means the lookup slot bound was exceeded and
+    nothing was queued. A real identity denial leaves it unset.
     """
 
     status: Literal["accepted", "pending", "refused", "unavailable"]
@@ -132,6 +136,7 @@ class ReceiverSubmission(_Frozen):
     duplicate: bool = False
     reply_ref: str | None = None
     nothing_queued: bool = False
+    notice: Literal["admission_unavailable"] | None = None
 
 
 # A Slack message timestamp, the only reply slot. @spec HTTP-INVOCATION-EXECUTION-27.
@@ -220,6 +225,10 @@ _UNAVAILABLE = ReceiverSubmission(status="unavailable", stream_id=None)
 # the guarded enqueue.
 _NOTHING_QUEUED = ReceiverSubmission(status="unavailable", stream_id=None, nothing_queued=True)
 _NOTHING_QUEUED_DETAIL = "identity_authority_unavailable"
+_ADMISSION_UNAVAILABLE_DETAIL = "identity_admission_unavailable"
+_ADMISSION_UNAVAILABLE = ReceiverSubmission(
+    status="unavailable", stream_id=None, nothing_queued=True, notice="admission_unavailable",
+)
 _AMBIGUOUS = (
     httpx.ReadTimeout, httpx.ReadError, httpx.WriteTimeout, httpx.WriteError,
     httpx.RemoteProtocolError,
@@ -293,11 +302,10 @@ async def _receipt(response: httpx.Response) -> ReceiverSubmission:
         )
         if response.status_code == 503:
             # @spec HTTP-INVOCATION-EXECUTION-32.
-            return (
-                _NOTHING_QUEUED
-                if type(value) is dict and value.get("detail") == _NOTHING_QUEUED_DETAIL
-                else _UNAVAILABLE
-            )
+            detail = value.get("detail") if type(value) is dict else None
+            if detail == _ADMISSION_UNAVAILABLE_DETAIL:
+                return _ADMISSION_UNAVAILABLE
+            return _NOTHING_QUEUED if detail == _NOTHING_QUEUED_DETAIL else _UNAVAILABLE
         receipt = _TurnAccepted.model_validate(value)
         if response.status_code == 202:
             return (
@@ -336,6 +344,9 @@ _REFUSAL_WORDING = {
     ),
     (503, "authority_unavailable"): (
         "Couldn't confirm your permission right now. Try again in a moment."
+    ),
+    (503, "identity_admission_unavailable"): (
+        "The system is busy right now, so nothing was queued. Please try again."
     ),
 }
 

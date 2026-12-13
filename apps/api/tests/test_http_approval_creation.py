@@ -9,6 +9,7 @@ import copy
 import hashlib
 import importlib
 import json
+import threading
 import uuid
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -273,9 +274,14 @@ def test_creation_discards_authority_captured_before_a_policy_change(
 
         run(write)
 
+    # Creation can overlap two lookups now that the provider loop stays free.
+    # Only the first callback may write the policy.
+    once = threading.Lock()
+
     def revoke() -> None:
-        if not committed:
-            write_policy("SyntheticOtherGroup")
+        if not once.acquire(blocking=False):
+            return
+        write_policy("SyntheticOtherGroup")
 
     case.provider.during_lookup = revoke
     try:
