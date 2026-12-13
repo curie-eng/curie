@@ -270,8 +270,6 @@ async def _set_default(
     if team_id is None:
         if expected_version != 0:
             return PolicyConflict(current_version=0)
-        if level == INITIAL_FACTORY_LEVEL:
-            return PolicyUpdated(version=0)
         ensured = await coworker_team_store.ensure_default_team_in(
             session,
             factory,

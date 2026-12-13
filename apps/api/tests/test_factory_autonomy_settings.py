@@ -420,16 +420,18 @@ def test_an_unchanged_value_keeps_the_version_and_the_recorded_actor(clean_db: N
         sessions: async_sessionmaker[AsyncSession], store: PostgresPolicySettings
     ) -> None:
         agent_id = await _agent(sessions)
-        unchanged = FactoryDefault(level=INITIAL_FACTORY_LEVEL)
-        assert await store.compare_and_set(agent_id, unchanged, 0, ADA) == PolicyUpdated(0)
-        assert await _rows(sessions, agent_id) == ([], [])
+        initial = FactoryDefault(level=INITIAL_FACTORY_LEVEL)
+        assert await store.compare_and_set(agent_id, initial, 0, ADA) == PolicyUpdated(1)
+        provisioned = await _rows(sessions, agent_id)
+        assert await store.compare_and_set(agent_id, initial, 1, GRACE) == PolicyUpdated(1)
+        assert await _rows(sessions, agent_id) == provisioned
         await store.enroll_workflow(agent_id, PILOT, ADA, FORGES)
         trusted = FactoryDefault(level=AutonomyLevel.TRUSTED)
-        assert await store.compare_and_set(agent_id, trusted, 1, ADA) == PolicyUpdated(2)
+        assert await store.compare_and_set(agent_id, trusted, 2, ADA) == PolicyUpdated(3)
         before = await _rows(sessions, agent_id)
-        assert await store.compare_and_set(agent_id, trusted, 2, GRACE) == PolicyUpdated(2)
+        assert await store.compare_and_set(agent_id, trusted, 3, GRACE) == PolicyUpdated(3)
         same = WorkflowSetting(workflow=PILOT, override=PILOT_CI_OVERRIDE)
-        assert await store.compare_and_set(agent_id, same, 2, GRACE) == PolicyUpdated(2)
+        assert await store.compare_and_set(agent_id, same, 3, GRACE) == PolicyUpdated(3)
         assert await _rows(sessions, agent_id) == before
         policy = await store.read_policy(agent_id)
         assert policy.default.updated_by == ADA
@@ -633,11 +635,8 @@ def test_the_in_transaction_readback_is_the_version_its_change_answered(
         # after a concurrent first write commits before its readback.
         unwritten = await _agent(sessions)
         async with sessions.begin() as session:
-            unchanged = FactoryDefault(level=INITIAL_FACTORY_LEVEL)
-            assert await compare_and_set_in(session, unwritten, unchanged, 0, ADA) == (
-                PolicyUpdated(0)
-            )
             off = FactoryDefault(level=AutonomyLevel.OFF)
+            assert await compare_and_set_in(session, unwritten, off, 5, ADA) == PolicyConflict(0)
             assert await store.compare_and_set(unwritten, off, 0, GRACE) == PolicyUpdated(1)
             initial = await readback_at_in(session, unwritten, 0)
             assert (initial.version, initial.default.level, initial.workflows) == (

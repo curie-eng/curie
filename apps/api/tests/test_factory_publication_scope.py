@@ -725,9 +725,13 @@ def test_publication_refuses_missing_or_stale_scope_verdict(
     payload.pop("validated_changes")
     if mismatch != "missing":
         (policy,) = _factory_rows(
-            "SELECT t.policy_version AS version FROM curie.coworker_teams t "
+            "SELECT t.id AS team_id, t.policy_version AS version, wt.id AS work_type_id "
+            "FROM curie.coworker_teams t "
             "JOIN curie.coworker_team_members m ON m.team_id = t.id "
-            "JOIN curie.work_items w ON w.agent_id = m.agent_id WHERE w.id = :item",
+            "JOIN curie.coworker_work_types wt ON wt.team_id = t.id "
+            "JOIN curie.coworker_work_type_triggers tr ON tr.work_type_id = wt.id "
+            "JOIN curie.work_items w ON w.agent_id = m.agent_id "
+            "WHERE w.id = :item AND tr.trigger_kind = 'ci_workflow' AND tr.enabled",
             {"item": item_id},
         )
         receipt = {
@@ -738,6 +742,8 @@ def test_publication_refuses_missing_or_stale_scope_verdict(
             "runtime_epoch": payload["work_item_runtime_epoch"] + (mismatch == "runtime"),
             "reason": "policy",
             "policy_version": policy["version"],
+            "team_id": str(policy["team_id"]),
+            "work_type_id": str(policy["work_type_id"]),
         }
 
         async def seed_receipt() -> None:
