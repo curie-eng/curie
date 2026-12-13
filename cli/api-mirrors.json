@@ -89,6 +89,10 @@
         {
           "field": "automatic_retry_limit",
           "why": "cli/src/commands/work.rs renders state, cause and publication. The automatic retry limit (ADR 0269) is exposed by the API and is outside the versioned work-items/v2.5 JSON projection."
+        },
+        {
+          "field": "waiting_on_people",
+          "why": "The console Work view reads waiting_on_people; cli/src/commands/work.rs renders state, cause and publication only, and its --json output is unchanged."
         }
       ]
     },
