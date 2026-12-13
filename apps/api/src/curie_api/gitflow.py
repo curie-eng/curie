@@ -847,6 +847,7 @@ async def process_push(
                 version_label=after[:12],
                 created_by=GIT_FLOW_CREATED_BY,
                 commit_sha=after,
+                tenant_id=None,
             )
         # The declared/bound approval-route join on the ATTACHMENT (#2436), run
         # on every delivery that builds a bundle and BEFORE that bundle is

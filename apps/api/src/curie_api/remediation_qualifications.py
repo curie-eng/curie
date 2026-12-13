@@ -521,7 +521,14 @@ async def record_qualification(
         agent_stmt = agent_stmt.where(Agent.tenant_id == tid)
     if await session.scalar(agent_stmt) is None:
         raise QualificationRefused(UNKNOWN_ACTION, "that policy generation declares no such action")
-    existing = await session.get(RemediationQualification, qualification_id)
+    existing_stmt = select(RemediationQualification).where(
+        RemediationQualification.id == qualification_id
+    )
+    if tid is not None:
+        existing_stmt = existing_stmt.join(
+            Agent, RemediationQualification.agent_id == Agent.id
+        ).where(Agent.tenant_id == tid)
+    existing = await session.scalar(existing_stmt)
     if existing is not None:
         if _same_request(existing, agent_id, hook, action, generation, evidence, worst_case):
             return existing
@@ -564,12 +571,17 @@ async def record_qualification(
         .returning(RemediationQualification.id)
     )
     await session.commit()
-    record = await session.scalar(
+    record_stmt = (
         select(RemediationQualification)
         .where(RemediationQualification.id == qualification_id)
         .execution_options(populate_existing=True)
     )
-    if record is None:  # pragma: no cover - the agent was deleted meanwhile
+    if tid is not None:
+        record_stmt = record_stmt.join(
+            Agent, RemediationQualification.agent_id == Agent.id
+        ).where(Agent.tenant_id == tid)
+    record = await session.scalar(record_stmt)
+    if record is None:
         raise QualificationRefused(NOT_FOUND, "the agent is gone", status_code=404)
     if written is None and not _same_request(
         record, agent_id, hook, action, generation, evidence, worst_case

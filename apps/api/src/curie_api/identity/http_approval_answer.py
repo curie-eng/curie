@@ -1244,10 +1244,16 @@ async def _listed_resume(
             if person is None:
                 _refuse(403, "identity_policy")
             principal = AuthenticatedApprovalPrincipal(
-                str(person.id), "console", None, principal_id=person.id,
+                str(person.id),
+                "console",
+                None,
+                principal_id=person.id,
+                tenant_id=person.tenant_id,
             )
         else:
-            principal = AuthenticatedApprovalPrincipal(actor.subject, "operator", None)
+            principal = AuthenticatedApprovalPrincipal(
+                actor.subject, "operator", None, tenant_id=None
+            )
         if await _listed_actor(session, row, saved, principal) != actor:
             _refuse(403, "identity_policy")
         stable, validity = caller.publication_window()

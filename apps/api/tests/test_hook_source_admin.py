@@ -228,7 +228,7 @@ def test_read_reports_the_route_dto_with_locked_counter(
         """@spec PROTECTED-HOOK-SOURCE-3/10."""
         async with service(module) as (admin, gate, work):
             evaluation = Evaluation(gate, work, answer)
-            result = await admin.read_policy(str(admin_agent), HOOK, evaluation)
+            result = await admin.read_policy(str(admin_agent), HOOK, evaluation, tenant_id=None)
             assert isinstance(result, HookSourcePolicyOut)
             assert result.agent_id == str(admin_agent) and result.hook == HOOK
             assert result.legacy_generation == "7"
@@ -276,7 +276,7 @@ def test_secret_refusals_are_the_route_answers(admin_agent: uuid.UUID, kind: str
         """@spec PROTECTED-HOOK-SOURCE-3/6."""
         async with service(module) as (admin, _gate, _work):
             with pytest.raises(module.SourceAdminError) as caught:
-                await admin.refuse_secret(str(admin_agent), HOOK)
+                await admin.refuse_secret(str(admin_agent), HOOK, tenant_id=None)
             assert_error(caught.value, 503 if kind == "protected" else 409)
             if kind == "protected":
                 assert caught.value.code in (
@@ -308,7 +308,7 @@ def test_malformed_mutation_is_422_before_any_change(admin_agent: uuid.UUID, cas
         """@spec PROTECTED-HOOK-SOURCE-3/10."""
         async with coordinator() as mutations:
             with pytest.raises(admin_module().SourceAdminError) as caught:
-                await mutations.mutate(*args)
+                await mutations.mutate(*args, tenant_id=None)
             assert_error(caught.value, 422)
 
     asyncio.run(asyncio.wait_for(scenario(), 10))
@@ -349,7 +349,9 @@ def test_cas_and_operation_history_refuse_without_allocating(
         """@spec PROTECTED-HOOK-SOURCE-3/10."""
         async with coordinator() as mutations:
             with pytest.raises(module.SourceAdminError) as caught:
-                await mutations.mutate(str(admin_agent), HOOK, expected, operation, target)
+                await mutations.mutate(
+                    str(admin_agent), HOOK, expected, operation, target, tenant_id=None
+                )
             error = caught.value
             if case == "current_retry":
                 # The retried operation committed: its 503 names that generation, never a key.
@@ -381,8 +383,8 @@ def test_unknown_or_corrupt_authoritative_state_refuses(admin_agent: uuid.UUID, 
         """@spec PROTECTED-HOOK-SOURCE-3/5/10."""
         async with service(module) as (admin, _gate, _work):
             for call in (
-                admin.read_policy(agent, HOOK, _never),
-                admin.refuse_secret(agent, HOOK),
+                admin.read_policy(agent, HOOK, _never, tenant_id=None),
+                admin.refuse_secret(agent, HOOK, tenant_id=None),
             ):
                 with pytest.raises(module.SourceAdminError) as caught:
                     await call
@@ -411,7 +413,7 @@ def test_read_uses_current_agent_counter_without_rewriting_policy(admin_agent: u
         """@spec PROTECTED-HOOK-SOURCE-3/5/6."""
         async with service(module) as (admin, _gate, _work):
             evaluation = Evaluation(_gate, _work, ("active", None))
-            result = await admin.read_policy(str(admin_agent), HOOK, evaluation)
+            result = await admin.read_policy(str(admin_agent), HOOK, evaluation, tenant_id=None)
             assert result.legacy_generation == "7"
             assert len(evaluation.calls) == 1
             assert (result.activation, result.refusal_reason) == ("active", None)
@@ -434,7 +436,11 @@ def test_rotate_requires_existing_protected_policy(admin_agent: uuid.UUID, exist
         async with coordinator() as mutations:
             with pytest.raises(module.SourceAdminError) as caught:
                 await mutations.rotate(
-                    str(admin_agent), HOOK, "9" if existing else "0", str(uuid.uuid4())
+                    str(admin_agent),
+                    HOOK,
+                    "9" if existing else "0",
+                    str(uuid.uuid4()),
+                    tenant_id=None,
                 )
             assert_error(caught.value, 409)
             assert caught.value.code == "source_rotation_conflict"
@@ -453,7 +459,9 @@ def test_admin_waits_on_gate_without_checking_out_work_connection(admin_agent: u
             observer = create_async_engine(get_settings().database_url)
             try:
                 async with SourceGate(gate).hold(admin_agent):
-                    task = asyncio.create_task(admin.read_policy(str(admin_agent), HOOK, _never))
+                    task = asyncio.create_task(
+                        admin.read_policy(str(admin_agent), HOOK, _never, tenant_id=None)
+                    )
                     try:
                         async with asyncio.timeout(5):
                             while True:
@@ -524,7 +532,9 @@ def test_exhaustion_refuses_fresh_allocation_but_not_current_replay(
         """@spec PROTECTED-HOOK-SOURCE-3/5/10."""
         async with coordinator() as mutations:
             with pytest.raises(module.SourceAdminError) as caught:
-                await mutations.mutate(str(admin_agent), HOOK, "0", operation, target)
+                await mutations.mutate(
+                    str(admin_agent), HOOK, "0", operation, target, tenant_id=None
+                )
             if case == "replay_exhausted":
                 assert caught.value.status_code == 503
                 assert caught.value.committed_generation == str(2**63 - 1)
@@ -558,7 +568,9 @@ def test_mutation_captures_target_before_waiting_on_gate(
         try:
             async with SourceGate(gate).hold(admin_agent):
                 task = asyncio.create_task(
-                    mutations.mutate(str(admin_agent), HOOK, "0", str(uuid.uuid4()), target)
+                    mutations.mutate(
+                        str(admin_agent), HOOK, "0", str(uuid.uuid4()), target, tenant_id=None
+                    )
                 )
                 async with asyncio.timeout(5):
                     while True:

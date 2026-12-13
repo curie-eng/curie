@@ -107,6 +107,7 @@ async def _approving_principal(
         kind=cast(AuthenticatedPrincipalKind, entry.principal_kind),
         actor_channel=entry.actor_channel,
         adapter=entry.principal_subject,
+        tenant_id=None,
     )
 
 

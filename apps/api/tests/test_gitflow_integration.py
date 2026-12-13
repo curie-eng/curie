@@ -197,6 +197,7 @@ def _insert_partial_version(agent_id: str, sha: str) -> None:
                 version_label=sha[:12],
                 created_by="git-flow",
                 commit_sha=sha,
+                tenant_id=None,
             )
         await engine.dispose()
 

@@ -1215,7 +1215,14 @@ async def create_version(
 ) -> VersionOut:
     if await crud_agents.get_agent(session, agent_id, tenant_id=tenant_id) is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "agent not found")
-    version = await crud_versions.create_version(session, agent_id, data)
+    try:
+        version = await crud_versions.create_version(
+            session, agent_id, data, tenant_id=tenant_id
+        )
+    except crud_versions.BundleRefForbidden as exc:
+        raise HTTPException(status.HTTP_403_FORBIDDEN, str(exc)) from None
+    except LookupError as exc:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, str(exc)) from None
     return VersionOut.model_validate(version)
 
 

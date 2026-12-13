@@ -37,6 +37,10 @@ async def attach_bundle(
     return version
 
 
+class BundleRefForbidden(Exception):
+    """Raised when a principal-scoped caller supplies ``bundle_ref`` directly."""
+
+
 async def create_version_row(
     session: AsyncSession,
     agent_id: uuid.UUID,
@@ -44,7 +48,19 @@ async def create_version_row(
     created_by: str,
     commit_sha: str | None = None,
     bundle_ref: str | None = None,
+    *,
+    tenant_id: uuid.UUID | None,
 ) -> AgentVersion:
+    if tenant_id is not None:
+        if bundle_ref is not None:
+            raise BundleRefForbidden(
+                "principal sessions cannot attach bundle_ref directly; upload a bundle instead"
+            )
+        owned = await session.scalar(
+            select(Agent.id).where(Agent.id == agent_id, Agent.tenant_id == tenant_id)
+        )
+        if owned is None:
+            raise LookupError("agent not found")
     version = AgentVersion(
         agent_id=agent_id,
         # The agent's tenant, read inside the INSERT so there is no
@@ -62,7 +78,11 @@ async def create_version_row(
 
 
 async def create_version(
-    session: AsyncSession, agent_id: uuid.UUID, data: VersionCreate
+    session: AsyncSession,
+    agent_id: uuid.UUID,
+    data: VersionCreate,
+    *,
+    tenant_id: uuid.UUID | None,
 ) -> AgentVersion:
     return await create_version_row(
         session,
@@ -71,6 +91,7 @@ async def create_version(
         created_by=data.created_by,
         commit_sha=data.commit_sha,
         bundle_ref=data.bundle_ref,
+        tenant_id=tenant_id,
     )
 
 
