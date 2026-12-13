@@ -262,6 +262,34 @@ describe("Scope tab", () => {
     expect(screen.getByTestId("team-scope-save")).toBeDisabled();
   });
 
+  it("handles the API's real 409 body: the actual client parses it into the current team", async () => {
+    const user = userEvent.setup();
+    serve([team()]);
+    const real = await vi.importActual<typeof import("../../api/client")>("../../api/client");
+    vi.mocked(patchCoworkerTeam).mockImplementation(real.patchCoworkerTeam);
+    const body = {
+      detail: {
+        code: "team_version_conflict",
+        current_version: 3,
+        current: team({ version: 3, description: "Written by someone else" }),
+      },
+    };
+    const fetchSpy = vi
+      .spyOn(globalThis, "fetch")
+      .mockResolvedValue(new Response(JSON.stringify(body), { status: 409, headers: { "Content-Type": "application/json" } }));
+    renderPage();
+    await screen.findByTestId("team-scope");
+    await user.type(screen.getByTestId("team-name"), "!");
+    await user.click(screen.getByTestId("team-scope-save"));
+
+    expect(await screen.findByTestId("team-conflict-banner")).toBeInTheDocument();
+    expect(screen.getByTestId("team-description")).toHaveValue("Written by someone else");
+    expect(screen.getByTestId("team-name")).toHaveValue("Alpha");
+    const [url, init] = fetchSpy.mock.calls[0];
+    expect(String(url)).toContain("/coworker-teams/team-1");
+    expect(JSON.parse(String((init as RequestInit).body))).toEqual({ name: "Alpha!", expected_version: 1 });
+  });
+
   it("shows a coded refusal inline without touching the form", async () => {
     const user = userEvent.setup();
     serve([team()]);
