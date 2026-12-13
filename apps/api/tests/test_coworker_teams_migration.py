@@ -377,9 +377,9 @@ def test_upgrade_0212_to_0214_validates_constraints_and_downgrades_cleanly(
     assert stamped_revision() == REV_DDL
     assert _existing_new_tables() == set(NEW_TABLES)
     assert NEW_WORK_ITEM_COLUMNS <= column_names("work_items")
-    # 0213 must add all six work_items constraints and widened terminal_ck NOT VALID.
+    # 0213 adds six work_items constraints NOT VALID and leaves factory_scheduled_items untouched.
     assert _work_item_constraint_validity() == {name: False for name in WORK_ITEM_CONSTRAINTS}
-    assert _scheduled_item_terminal_ck_valid() is False
+    assert _scheduled_item_terminal_ck_valid() is True
     assert _index_validity("ix_work_items_team_work_type") is None
 
     command.upgrade(cfg, REV_VALIDATE)
@@ -389,12 +389,25 @@ def test_upgrade_0212_to_0214_validates_constraints_and_downgrades_cleanly(
     assert _index_validity("ix_work_items_team_work_type") is True
     assert_originals_intact(with_new_columns=True)
 
-    # Downgrade 0214 -> 0213 drops only the concurrent index, and re-upgrade restores it.
+    # Downgrade 0214 -> 0213 drops the concurrent index and restores the six-value terminal check.
     command.downgrade(cfg, REV_DDL)
     assert stamped_revision() == REV_DDL
     assert _index_validity("ix_work_items_team_work_type") is None
+    assert _scheduled_item_terminal_ck_valid() is True
+    for rejected_at_0213 in ("policy_off", "admission_denied"):
+        _assert_rejected(
+            lambda reason=rejected_at_0213: _scheduled_item(
+                agent_id,
+                key=f"rejected-0213-{reason}",
+                terminal_reason=reason,
+                terminal_at=STAMP,
+                settled_at=STAMP,
+            ),
+            constraint="factory_scheduled_items_terminal_ck",
+        )
     command.upgrade(cfg, REV_VALIDATE)
     assert stamped_revision() == REV_VALIDATE
+    assert _scheduled_item_terminal_ck_valid() is True
     assert _index_validity("ix_work_items_team_work_type") is True
 
     # Full downgrade 0214 -> 0212 succeeds cleanly when no new data is present.
@@ -487,7 +500,7 @@ def test_0214_recovers_from_invalid_leftover_concurrent_index(
 def test_0213_does_not_deadlock_with_concurrent_agent_delete(
     isolated_migration_db: IsolatedMigrationDb,
 ) -> None:
-    """0213 locks work_items then factory_scheduled_items upfront, matching delete_agent."""
+    """0213 locks only work_items upfront so concurrent delete_agent never deadlocks."""
     isolated_migration_db.at(BELOW)
     tenant_id = _tenant("acme-lock-tenant")
     agent_id = _agent(tenant_id, "acme-lock-bot")
@@ -501,6 +514,7 @@ def test_0213_does_not_deadlock_with_concurrent_agent_delete(
 
     locked = threading.Event()
     proceed = threading.Event()
+    deleter_pid: list[int] = []
     url = get_settings().database_url
 
     def delete_agent_in_flight() -> None:
@@ -508,6 +522,8 @@ def test_0213_does_not_deadlock_with_concurrent_agent_delete(
             engine = create_async_engine(url, poolclass=NullPool)
             try:
                 async with engine.begin() as conn:
+                    pid = (await conn.execute(text("SELECT pg_backend_pid()"))).scalar_one()
+                    deleter_pid.append(int(pid))
                     await conn.execute(
                         text(f"SET LOCAL lock_timeout = '{int(BOUND_SECONDS * 1000)}ms'")
                     )
@@ -545,8 +561,14 @@ def test_0213_does_not_deadlock_with_concurrent_agent_delete(
         migration = pool.submit(command.upgrade, cfg, REV_DDL)
         deadline = time.monotonic() + BOUND_SECONDS
         while not sql_rows(
-            "SELECT 1 FROM pg_stat_activity WHERE wait_event_type = 'Lock' "
-            "AND datname = current_database() AND query LIKE '%LOCK TABLE curie.work_items%'"
+            "SELECT 1 FROM pg_locks l "
+            "JOIN pg_stat_activity a ON a.pid = l.pid "
+            "WHERE l.relation = 'curie.work_items'::regclass "
+            "AND NOT l.granted "
+            "AND a.wait_event_type = 'Lock' "
+            "AND a.datname = current_database() "
+            "AND a.pid <> :deleter_pid",
+            {"deleter_pid": deleter_pid[0]},
         ):
             if migration.done():
                 proceed.set()
@@ -563,15 +585,151 @@ def test_0213_does_not_deadlock_with_concurrent_agent_delete(
     assert sql_rows("SELECT count(*) FROM curie.factory_scheduled_items") == [(0,)]
 
 
+def test_0213_does_not_deadlock_with_concurrent_scheduled_settlement(
+    isolated_migration_db: IsolatedMigrationDb,
+) -> None:
+    """0213 never locks factory_scheduled_items, so settlement writers never deadlock."""
+    isolated_migration_db.at(BELOW)
+    tenant_id = _tenant("acme-settle-tenant")
+    agent_id = _agent(tenant_id, "acme-settle-bot")
+    work_item_id = _work_item(agent_id, tenant_id=tenant_id, issue_num=78)
+    sched_id = _scheduled_item(
+        agent_id,
+        key="settlement-race-row",
+        issue_number=78,
+        work_item_id=work_item_id,
+    )
+
+    dsn = _asyncpg_dsn()
+    t0_ready = threading.Event()
+    release_t0 = threading.Event()
+    t0_pid: list[int] = []
+    t1_pid: list[int] = []
+
+    def hold_work_items_reader() -> None:
+        async def _read() -> None:
+            conn = await asyncpg.connect(dsn)
+            try:
+                tx = conn.transaction()
+                await tx.start()
+                pid = await conn.fetchval("SELECT pg_backend_pid()")
+                t0_pid.append(int(pid))
+                await conn.fetchval("SELECT count(*) FROM curie.work_items")
+                t0_ready.set()
+                assert await asyncio.to_thread(release_t0.wait, BOUND_SECONDS)
+                await tx.commit()
+            finally:
+                await conn.close()
+
+        asyncio.run(_read())
+
+    def run_settlement_update() -> None:
+        async def _update() -> None:
+            conn = await asyncpg.connect(dsn)
+            try:
+                tx = conn.transaction()
+                await tx.start()
+                pid = await conn.fetchval("SELECT pg_backend_pid()")
+                t1_pid.append(int(pid))
+                await conn.execute(f"SET LOCAL lock_timeout = '{int(BOUND_SECONDS * 1000)}ms'")
+                # Acquires RowExclusive on factory_scheduled_items, then AccessShare on work_items
+                # (matching factory_scheduled_intake._record_settlements).
+                await conn.execute(
+                    "UPDATE curie.factory_scheduled_items s "
+                    "SET settled_at = $1 "
+                    "WHERE s.id = $2 "
+                    "AND EXISTS (SELECT 1 FROM curie.work_items w WHERE w.id = s.work_item_id)",
+                    STAMP,
+                    sched_id,
+                )
+                await tx.commit()
+            finally:
+                await conn.close()
+
+        asyncio.run(_update())
+
+    cfg = alembic_config()
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        reader = pool.submit(hold_work_items_reader)
+        assert t0_ready.wait(timeout=BOUND_SECONDS), "T0 never opened work_items read tx"
+        migration = pool.submit(command.upgrade, cfg, REV_DDL)
+        deadline = time.monotonic() + BOUND_SECONDS
+        while not sql_rows(
+            "SELECT 1 FROM pg_locks l "
+            "JOIN pg_stat_activity a ON a.pid = l.pid "
+            "WHERE l.relation = 'curie.work_items'::regclass "
+            "AND NOT l.granted "
+            "AND a.wait_event_type = 'Lock' "
+            "AND a.datname = current_database() "
+            "AND a.pid <> :t0_pid",
+            {"t0_pid": t0_pid[0]},
+        ):
+            if migration.done():
+                release_t0.set()
+                migration.result()
+                pytest.fail("0213 finished before queuing behind T0")
+            assert time.monotonic() < deadline, "0213 never queued on work_items"
+            release_t0.wait(0.02)
+
+        settler = pool.submit(run_settlement_update)
+        deadline = time.monotonic() + BOUND_SECONDS
+        while not (
+            t1_pid
+            and sql_rows(
+                "SELECT 1 FROM pg_locks l "
+                "JOIN pg_stat_activity a ON a.pid = l.pid "
+                "WHERE l.relation = 'curie.work_items'::regclass "
+                "AND NOT l.granted "
+                "AND a.wait_event_type = 'Lock' "
+                "AND a.pid = :t1_pid",
+                {"t1_pid": t1_pid[0]},
+            )
+        ):
+            if settler.done():
+                release_t0.set()
+                settler.result()
+                pytest.fail("settlement update bypassed 0213 queue on work_items")
+            assert time.monotonic() < deadline, "settlement update never queued on work_items"
+            release_t0.wait(0.02)
+
+        release_t0.set()
+        reader.result(timeout=BOUND_SECONDS)
+        migration.result(timeout=BOUND_SECONDS)
+        settler.result(timeout=BOUND_SECONDS)
+
+    assert stamped_revision() == REV_DDL
+    assert sql_rows(
+        "SELECT settled_at FROM curie.factory_scheduled_items WHERE id = :id",
+        {"id": sched_id},
+    ) == [(STAMP,)]
+
+
+@pytest.mark.parametrize("reason", ["policy_off", "admission_denied"])
+def test_downgrade_0214_refuses_new_scheduled_terminal_reasons_without_dropping_index(
+    isolated_migration_db: IsolatedMigrationDb,
+    reason: str,
+) -> None:
+    isolated_migration_db.at(REV_VALIDATE)
+    tenant_id = _tenant()
+    agent_id = _agent(tenant_id)
+    _scheduled_item(
+        agent_id,
+        key=f"refuse-0214-{reason}",
+        terminal_reason=reason,
+        terminal_at=STAMP,
+        settled_at=STAMP,
+    )
+
+    with pytest.raises(DBAPIError, match="coworker_teams_data_present"):
+        command.downgrade(alembic_config(), REV_DDL)
+    assert stamped_revision() == REV_VALIDATE
+    assert _scheduled_item_terminal_ck_valid() is True
+    assert _index_validity("ix_work_items_team_work_type") is True
+
+
 @pytest.mark.parametrize(
     "case",
-    [
-        "team_row",
-        "backfill_state_row",
-        "stamped_work_item",
-        "scheduled_policy_off",
-        "scheduled_admission_denied",
-    ],
+    ["team_row", "backfill_state_row", "stamped_work_item"],
 )
 def test_downgrade_0213_refuses_non_empty_tables_or_stamped_work_items(
     isolated_migration_db: IsolatedMigrationDb,
@@ -588,22 +746,6 @@ def test_downgrade_0213_refuses_non_empty_tables_or_stamped_work_items(
             "INSERT INTO curie.coworker_team_backfill_state (id, phase1_completed_at) "
             "VALUES (1, :ts)",
             {"ts": STAMP},
-        )
-    elif case == "scheduled_policy_off":
-        _scheduled_item(
-            agent_id,
-            key="refuse-policy-off",
-            terminal_reason="policy_off",
-            terminal_at=STAMP,
-            settled_at=STAMP,
-        )
-    elif case == "scheduled_admission_denied":
-        _scheduled_item(
-            agent_id,
-            key="refuse-admission-denied",
-            terminal_reason="admission_denied",
-            terminal_at=STAMP,
-            settled_at=STAMP,
         )
     else:
         _work_item(agent_id, tenant_id=tenant_id, issue_num=9, autonomy_level_at_intake=2)
