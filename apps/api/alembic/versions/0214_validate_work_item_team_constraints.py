@@ -28,10 +28,17 @@ WORK_ITEM_CONSTRAINTS = (
 )
 
 
+SCHEDULED_ITEM_CONSTRAINTS = ("factory_scheduled_items_terminal_ck",)
+
+
 def upgrade() -> None:
     with op.get_context().autocommit_block():
         op.execute("SET lock_timeout = '15000ms'")
         try:
+            for constraint in SCHEDULED_ITEM_CONSTRAINTS:
+                op.execute(
+                    f"ALTER TABLE curie.factory_scheduled_items VALIDATE CONSTRAINT {constraint}"
+                )
             for constraint in WORK_ITEM_CONSTRAINTS:
                 op.execute(f"ALTER TABLE curie.work_items VALIDATE CONSTRAINT {constraint}")
             op.execute(

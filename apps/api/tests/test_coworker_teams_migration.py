@@ -88,6 +88,60 @@ def _work_item_constraint_validity() -> dict[str, bool]:
     return {str(row["conname"]): bool(row["convalidated"]) for row in rows}
 
 
+def _scheduled_item_terminal_ck_valid() -> bool:
+    rows = sql_rows(
+        "SELECT c.convalidated "
+        "FROM pg_constraint c "
+        "JOIN pg_class t ON t.oid = c.conrelid "
+        "JOIN pg_namespace n ON n.oid = t.relnamespace "
+        "WHERE n.nspname = 'curie' AND t.relname = 'factory_scheduled_items' "
+        "AND c.conname = 'factory_scheduled_items_terminal_ck'"
+    )
+    assert len(rows) == 1
+    return bool(rows[0][0])
+
+
+def _scheduled_item(
+    agent_id: uuid.UUID,
+    *,
+    key: str,
+    terminal_reason: str | None = None,
+    terminal_at: datetime | None = None,
+    settled_at: datetime | None = None,
+) -> uuid.UUID:
+    item_id = uuid.uuid4()
+    sql_rows(
+        "INSERT INTO curie.factory_scheduled_items ("
+        "id, code_host_kind, code_host_host, repository_project_id, repository_path, "
+        "work_item_key, generation, agent_id, binding_id, request_id, "
+        "policy_level, policy_version, policy_source, wrapper_workflow_id, wrapper_run_id, "
+        "wrapper_attempt, cron, target_ref, child_workflow_id, child_run_id, child_attempt, "
+        "job, assertion, head_sha, failed_at, failed_head_sha, "
+        "terminal_reason, terminal_at, settled_at"
+        ") VALUES ("
+        ":id, 'github', 'github.com', '101', 'acme-corp/acme-bot', "
+        ":key, 1, :agent, :binding, :req, "
+        "2, 1, 'default', 7, 100, "
+        "1, '0 * * * *', 'main', 8, 200, 1, "
+        "'test', 'unit', 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', :ts, "
+        "'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', "
+        ":reason, :terminal_at, :settled_at"
+        ")",
+        {
+            "id": item_id,
+            "key": key,
+            "agent": agent_id,
+            "binding": uuid.uuid4(),
+            "req": uuid.uuid4(),
+            "ts": STAMP,
+            "reason": terminal_reason,
+            "terminal_at": terminal_at,
+            "settled_at": settled_at,
+        },
+    )
+    return item_id
+
+
 def _index_validity(index_name: str) -> bool | None:
     rows = sql_rows(
         "SELECT i.indisvalid "
@@ -239,13 +293,15 @@ def test_upgrade_0212_to_0214_validates_constraints_and_downgrades_cleanly(
     assert stamped_revision() == REV_DDL
     assert _existing_new_tables() == set(NEW_TABLES)
     assert NEW_WORK_ITEM_COLUMNS <= column_names("work_items")
-    # 0213 must add all six work_items constraints NOT VALID without building the index.
+    # 0213 must add all six work_items constraints and widened terminal_ck NOT VALID.
     assert _work_item_constraint_validity() == {name: False for name in WORK_ITEM_CONSTRAINTS}
+    assert _scheduled_item_terminal_ck_valid() is False
     assert _index_validity("ix_work_items_team_work_type") is None
 
     command.upgrade(cfg, REV_VALIDATE)
     assert stamped_revision() == REV_VALIDATE
     assert _work_item_constraint_validity() == {name: True for name in WORK_ITEM_CONSTRAINTS}
+    assert _scheduled_item_terminal_ck_valid() is True
     assert _index_validity("ix_work_items_team_work_type") is True
 
     # Pre-existing rows (including null-tenant legacy rows) survive untouched.
@@ -266,11 +322,28 @@ def test_upgrade_0212_to_0214_validates_constraints_and_downgrades_cleanly(
     assert _index_validity("ix_work_items_team_work_type") is True
 
     # Full downgrade 0214 -> 0212 succeeds cleanly when no new data is present.
+    _scheduled_item(
+        agent_id,
+        key="legacy-reason-ok",
+        terminal_reason="already_fixed",
+        terminal_at=STAMP,
+        settled_at=STAMP,
+    )
     command.downgrade(cfg, BELOW)
     assert stamped_revision() == BELOW
     assert _existing_new_tables() == set()
     assert not (column_names("work_items") & NEW_WORK_ITEM_COLUMNS)
     assert _index_validity("ix_work_items_team_work_type") is None
+    assert _scheduled_item_terminal_ck_valid() is True
+    for rejected_at_0212 in ("policy_off", "admission_denied"):
+        with pytest.raises(IntegrityError):
+            _scheduled_item(
+                agent_id,
+                key=f"rejected-0212-{rejected_at_0212}",
+                terminal_reason=rejected_at_0212,
+                terminal_at=STAMP,
+                settled_at=STAMP,
+            )
 
     # Re-upgrading back to head succeeds.
     command.upgrade(cfg, "head")
@@ -280,7 +353,16 @@ def test_upgrade_0212_to_0214_validates_constraints_and_downgrades_cleanly(
     assert _index_validity("ix_work_items_team_work_type") is True
 
 
-@pytest.mark.parametrize("case", ["team_row", "backfill_state_row", "stamped_work_item"])
+@pytest.mark.parametrize(
+    "case",
+    [
+        "team_row",
+        "backfill_state_row",
+        "stamped_work_item",
+        "scheduled_policy_off",
+        "scheduled_admission_denied",
+    ],
+)
 def test_downgrade_0213_refuses_non_empty_tables_or_stamped_work_items(
     isolated_migration_db: IsolatedMigrationDb,
     case: str,
@@ -296,6 +378,22 @@ def test_downgrade_0213_refuses_non_empty_tables_or_stamped_work_items(
             "INSERT INTO curie.coworker_team_backfill_state (id, phase1_completed_at) "
             "VALUES (1, :ts)",
             {"ts": STAMP},
+        )
+    elif case == "scheduled_policy_off":
+        _scheduled_item(
+            agent_id,
+            key="refuse-policy-off",
+            terminal_reason="policy_off",
+            terminal_at=STAMP,
+            settled_at=STAMP,
+        )
+    elif case == "scheduled_admission_denied":
+        _scheduled_item(
+            agent_id,
+            key="refuse-admission-denied",
+            terminal_reason="admission_denied",
+            terminal_at=STAMP,
+            settled_at=STAMP,
         )
     else:
         _work_item(agent_id, tenant_id=tenant_id, issue_num=9, autonomy_level_at_intake=2)
@@ -609,6 +707,33 @@ def test_coworker_teams_and_work_types_constraint_rejection_matrix(
         "SELECT seeded_ci_work_type_id FROM curie.coworker_teams WHERE id = :team",
         {"team": team_a1},
     ) == [(None,)]
+
+    # factory_scheduled_items_terminal_ck accepts policy_off and admission_denied, enforces parity,
+    # and rejects unknown reasons.
+    for new_reason in ("policy_off", "admission_denied"):
+        _scheduled_item(
+            agent_id=agent_a,
+            key=f"accept-{new_reason}",
+            terminal_reason=new_reason,
+            terminal_at=STAMP,
+            settled_at=STAMP,
+        )
+    with pytest.raises(IntegrityError):
+        _scheduled_item(
+            agent_id=agent_a,
+            key="reject-unknown",
+            terminal_reason="unknown_reason",
+            terminal_at=STAMP,
+            settled_at=STAMP,
+        )
+    with pytest.raises(IntegrityError):
+        _scheduled_item(
+            agent_id=agent_a,
+            key="reject-null-parity",
+            terminal_reason="policy_off",
+            terminal_at=None,
+            settled_at=STAMP,
+        )
 
     # Keep referenced_item used and confirm no unintended FK to curie.teams exists.
     assert sql_rows("SELECT id FROM curie.work_items WHERE id = :id", {"id": referenced_item}) == [

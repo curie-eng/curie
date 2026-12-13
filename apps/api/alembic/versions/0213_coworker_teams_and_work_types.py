@@ -244,6 +244,18 @@ def upgrade() -> None:
         )
     """)
     op.execute("""
+        ALTER TABLE curie.factory_scheduled_items
+            DROP CONSTRAINT factory_scheduled_items_terminal_ck,
+            ADD CONSTRAINT factory_scheduled_items_terminal_ck CHECK (
+                (terminal_reason IS NULL OR terminal_reason IN (
+                    'binding_changed', 'already_fixed', 'tracker_cancelled', 'issue_refused',
+                    'base_not_allowed', 'personal_owner_required',
+                    'policy_off', 'admission_denied'
+                ))
+                AND (terminal_reason IS NULL) = (terminal_at IS NULL)
+            ) NOT VALID
+    """)
+    op.execute("""
         ALTER TABLE curie.work_items
             ADD COLUMN team_id uuid,
             ADD COLUMN work_type_id uuid,
@@ -287,7 +299,8 @@ def upgrade() -> None:
 def downgrade() -> None:
     op.execute("SET LOCAL lock_timeout = '15000ms'")
     op.execute(
-        "LOCK TABLE curie.work_items, "
+        "LOCK TABLE curie.factory_scheduled_items, "
+        "curie.work_items, "
         "curie.coworker_teams, "
         "curie.coworker_team_owners, "
         "curie.coworker_team_members, "
@@ -308,6 +321,10 @@ def downgrade() -> None:
                OR EXISTS (SELECT 1 FROM curie.coworker_work_type_triggers)
                OR EXISTS (SELECT 1 FROM curie.coworker_team_backfill_state)
                OR EXISTS (
+                   SELECT 1 FROM curie.factory_scheduled_items
+                   WHERE terminal_reason IN ('policy_off', 'admission_denied')
+               )
+               OR EXISTS (
                    SELECT 1 FROM curie.work_items
                    WHERE team_id IS NOT NULL
                       OR work_type_id IS NOT NULL
@@ -317,6 +334,17 @@ def downgrade() -> None:
                 RAISE EXCEPTION 'coworker_teams_data_present';
             END IF;
         END $$
+    """)
+    op.execute("""
+        ALTER TABLE curie.factory_scheduled_items
+            DROP CONSTRAINT IF EXISTS factory_scheduled_items_terminal_ck,
+            ADD CONSTRAINT factory_scheduled_items_terminal_ck CHECK (
+                (terminal_reason IS NULL OR terminal_reason IN (
+                    'binding_changed', 'already_fixed', 'tracker_cancelled', 'issue_refused',
+                    'base_not_allowed', 'personal_owner_required'
+                ))
+                AND (terminal_reason IS NULL) = (terminal_at IS NULL)
+            )
     """)
     op.execute("""
         ALTER TABLE curie.work_items
