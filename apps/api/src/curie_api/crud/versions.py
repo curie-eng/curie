@@ -10,8 +10,17 @@ from curie_api.schemas.versions import VersionCreate
 from ..models import Agent, AgentVersion
 
 
-async def get_version(session: AsyncSession, version_id: uuid.UUID) -> AgentVersion | None:
-    return await session.get(AgentVersion, version_id)
+async def get_version(
+    session: AsyncSession, version_id: uuid.UUID, *, tenant_id: uuid.UUID | None = None
+) -> AgentVersion | None:
+    if tenant_id is None:
+        return await session.get(AgentVersion, version_id)
+    version: AgentVersion | None = await session.scalar(
+        select(AgentVersion).where(
+            AgentVersion.id == version_id, AgentVersion.tenant_id == tenant_id
+        )
+    )
+    return version
 
 
 async def attach_bundle(

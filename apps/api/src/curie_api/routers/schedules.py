@@ -38,7 +38,7 @@ from curie_api.schemas.schedules import (
 )
 
 from .. import bundles
-from ..auth import require_api_key
+from ..auth import CallerTenantDep, require_administrator
 from ..config import get_settings
 from ..db import SCHEMA
 from ..deps import SessionDep, StoreDep
@@ -56,7 +56,7 @@ _OUTCOMES: dict[str, ScheduleOutcome] = {
 router = APIRouter(
     prefix="/schedules",
     tags=["schedules"],
-    dependencies=[Depends(require_api_key)],
+    dependencies=[Depends(require_administrator)],
 )
 
 _UNREADABLE = "stored bundle could not be read"
@@ -189,24 +189,42 @@ def _read_named_triggers(data: bytes) -> tuple[list[Any], dict[str, TriggerDecla
     return (declared if isinstance(declared, list) else []), wakes
 
 
-async def resolve_agent(session: AsyncSession, raw: str) -> Any:
+async def resolve_agent(
+    session: AsyncSession, raw: str, *, tenant_id: uuid.UUID | None = None
+) -> Any:
     parsed: uuid.UUID | None
     try:
         parsed = uuid.UUID(raw)
     except ValueError:
         parsed = None
-    agent = await crud_agents.get_agent(session, parsed) if parsed is not None else None
+    agent = (
+        await crud_agents.get_agent(session, parsed, tenant_id=tenant_id)
+        if parsed is not None
+        else None
+    )
     if agent is None:
-        agent = await crud_agents.get_agent_by_name(session, raw)
+        agent = await crud_agents.get_agent_by_name(session, raw, tenant_id=tenant_id)
     if agent is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "agent not found")
     return agent
 
 
-async def _in_force(session: AsyncSession, agent_id: uuid.UUID | None) -> list[dict[str, Any]]:
-    where = "" if agent_id is None else "WHERE a.id = :agent_id"
+async def _in_force(
+    session: AsyncSession,
+    agent_id: uuid.UUID | None,
+    *,
+    tenant_id: uuid.UUID | None = None,
+) -> list[dict[str, Any]]:
+    clauses: list[str] = []
+    params: dict[str, Any] = {}
+    if tenant_id is not None:
+        clauses.append("a.tenant_id = :tenant_id")
+        params["tenant_id"] = tenant_id
+    if agent_id is not None:
+        clauses.append("a.id = :agent_id")
+        params["agent_id"] = agent_id
+    where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
     statement = text(_IN_FORCE_SQL.format(schema=SCHEMA, where=where))
-    params: dict[str, Any] = {} if agent_id is None else {"agent_id": agent_id}
     rows = (await session.execute(statement, params)).mappings().all()
     return [dict(row) for row in rows]
 
@@ -283,12 +301,17 @@ async def _hooks_for(
 async def list_schedules(
     session: SessionDep,
     store: StoreDep,
+    tenant_id: CallerTenantDep,
     agent: str | None = None,
 ) -> ScheduleListOut:
     """Cron hooks on each in-force deployment, with separate latest run histories."""
 
-    selected = None if agent is None else await resolve_agent(session, agent)
-    rows = await _in_force(session, None if selected is None else selected.id)
+    selected = (
+        None if agent is None else await resolve_agent(session, agent, tenant_id=tenant_id)
+    )
+    rows = await _in_force(
+        session, None if selected is None else selected.id, tenant_id=tenant_id
+    )
     if selected is not None and not rows:
         return ScheduleListOut(
             schedules=[
