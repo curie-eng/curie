@@ -382,6 +382,18 @@ async def binding_for_route(
     return matches[0] if matches else None
 
 
+async def ensure_tracker_binding_team_in(
+    session: AsyncSession, agent_id: uuid.UUID, kind: str, address: str
+) -> None:
+    """Provision a default co-worker team or append scope when gaining a tracker binding."""
+
+    if kind not in TRACKER_SURFACE_KINDS:
+        return
+    ensured = await coworker_team_store.ensure_default_team_in(session, agent_id)
+    if not ensured.created:
+        await coworker_team_store.add_binding_scope_in(session, agent_id, kind, address)
+
+
 async def update_channel_binding(
     session: AsyncSession, binding: AgentChannel, channel: ChannelBindingPatch
 ) -> AgentChannel:
@@ -436,6 +448,7 @@ async def update_channel_binding(
         binding.endpoint = None
     binding.generation += 1
     await session.flush()
+    await ensure_tracker_binding_team_in(session, binding.agent_id, binding.kind, binding.address)
     return binding
 
 
@@ -462,12 +475,7 @@ async def add_channel_binding(
     )
     session.add(binding)
     await session.flush()
-    if channel.kind in TRACKER_SURFACE_KINDS:
-        ensured = await coworker_team_store.ensure_default_team_in(session, agent_id)
-        if not ensured.created:
-            await coworker_team_store.add_binding_scope_in(
-                session, agent_id, channel.kind, channel.address
-            )
+    await ensure_tracker_binding_team_in(session, agent_id, channel.kind, channel.address)
     return binding
 
 

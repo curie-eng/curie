@@ -364,6 +364,126 @@ def test_adding_tracker_binding_provisions_default_team_and_appends_scopes(
         get_settings.cache_clear()
 
 
+def test_create_agent_and_move_channel_provision_team_before_intake(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    for key, value in factory_env(tmp_path).items():
+        monkeypatch.setenv(key, value)
+    monkeypatch.setenv("GITHUB_REPO_ALLOWLIST", '["acme-corp/*"]')
+    get_settings.cache_clear()
+
+    try:
+        with TestClient(create_app()) as client:
+            # Creating an agent with a github binding provisions its team before any intake.
+            created = client.post(
+                "/agents",
+                headers=_api_headers(),
+                json={
+                    "name": f"acme-init-gh-{uuid.uuid4().hex[:8]}",
+                    "repo_full_name": REPO,
+                    "channel": {"kind": "github", "address": REPO},
+                },
+            )
+            assert created.status_code == 201, created.text
+            gh_agent_id = created.json()["id"]
+
+            listed = client.get(
+                "/coworker-teams",
+                headers=_api_headers(),
+                params={"agent_id": gh_agent_id},
+            )
+            assert listed.status_code == 200, listed.text
+            teams = listed.json()["items"]
+            assert len(teams) == 1
+            team = teams[0]
+            assert team["version"] == 1
+            assert team["policy_version"] == 1
+            assert team["default_autonomy_level"] == int(AutonomyLevel.GUIDED)
+            assert {wt["slug"] for wt in team["work_types"]} == {
+                coworker_team_store.SELECTED_ISSUE_SLUG,
+                coworker_team_store.SCHEDULED_CI_REPAIR_SLUG,
+            }
+            assert {
+                (s["resource_kind"], s["provider_kind"], s["host"], s["external_id"])
+                for s in team["scopes"]
+            } == {("repository", "github", "", REPO)}
+
+            # Moving the github binding appends the new repository scope and bumps version only.
+            moved_repo = client.patch(
+                f"/agents/{gh_agent_id}/channels",
+                headers=_api_headers(),
+                params={"kind": "github", "address": REPO},
+                json={"kind": "github", "address": OTHER_REPO},
+            )
+            assert moved_repo.status_code == 200, moved_repo.text
+
+            after_move = client.get(
+                "/coworker-teams",
+                headers=_api_headers(),
+                params={"agent_id": gh_agent_id},
+            )
+            assert after_move.status_code == 200, after_move.text
+            moved_teams = after_move.json()["items"]
+            assert len(moved_teams) == 1
+            assert moved_teams[0]["id"] == team["id"]
+            assert moved_teams[0]["version"] == 2
+            assert moved_teams[0]["policy_version"] == 1
+            assert {
+                (s["resource_kind"], s["provider_kind"], s["host"], s["external_id"])
+                for s in moved_teams[0]["scopes"]
+            } == {
+                ("repository", "github", "", REPO),
+                ("repository", "github", "", OTHER_REPO),
+            }
+
+            # Chat-only agent starts without a team; moving to github provisions one immediately.
+            chat = client.post(
+                "/agents",
+                headers=_api_headers(),
+                json={
+                    "name": f"acme-move-gh-{uuid.uuid4().hex[:8]}",
+                    "repo_full_name": "acme-corp/acme-moved",
+                    "channel": {"kind": "slack", "address": SLACK_CHANNEL},
+                },
+            )
+            assert chat.status_code == 201, chat.text
+            chat_agent_id = chat.json()["id"]
+
+            before_move = client.get(
+                "/coworker-teams",
+                headers=_api_headers(),
+                params={"agent_id": chat_agent_id},
+            )
+            assert before_move.status_code == 200, before_move.text
+            assert before_move.json()["items"] == []
+
+            moved_to_gh = client.patch(
+                f"/agents/{chat_agent_id}/channels",
+                headers=_api_headers(),
+                params={"kind": "slack", "address": SLACK_CHANNEL},
+                json={"kind": "github", "address": "acme-corp/acme-moved"},
+            )
+            assert moved_to_gh.status_code == 200, moved_to_gh.text
+
+            provisioned = client.get(
+                "/coworker-teams",
+                headers=_api_headers(),
+                params={"agent_id": chat_agent_id},
+            )
+            assert provisioned.status_code == 200, provisioned.text
+            prov_teams = provisioned.json()["items"]
+            assert len(prov_teams) == 1
+            assert prov_teams[0]["version"] == 1
+            assert prov_teams[0]["policy_version"] == 1
+            assert prov_teams[0]["default_autonomy_level"] == int(AutonomyLevel.GUIDED)
+            assert {
+                (s["resource_kind"], s["provider_kind"], s["host"], s["external_id"])
+                for s in prov_teams[0]["scopes"]
+            } == {("repository", "github", "", "acme-corp/acme-moved")}
+    finally:
+        get_settings.cache_clear()
+
+
 def test_lock_agent_bindings_holds_agent_for_key_share() -> None:
     async def body(sessions: async_sessionmaker[AsyncSession]) -> None:
         agent_id = await seed_agent(sessions, channels=[("slack", SLACK_CHANNEL)])
@@ -702,7 +822,6 @@ def test_github_label_admission_refusal_creates_no_work_item_or_notice(
                 agent_id = uuid.UUID(created.json()["id"])
 
                 async def configure(sessions: async_sessionmaker[AsyncSession]) -> None:
-                    await seed_default_team(sessions, agent_id)
                     await _set_selected_policy(sessions, agent_id, **policy_kwargs)
 
                 _run(configure)
@@ -927,6 +1046,20 @@ def test_tracker_label_intake_admits_guided_and_refuses_off_and_deny(
                 poll()
             assert _run(_counts) == (1, 1, 0)
             assert any("admission_denied" in record.getMessage() for record in caplog.records)
+
+            # Disabling only label (keeping slack_kickoff and manual_api enabled) refuses.
+            _run(
+                lambda s: _set_selected_policy(
+                    s, agent_id, admission_mode="allow", disable_trigger="label"
+                )
+            )
+            caplog.clear()
+            unmatched_issue = jira.seed_issue(summary="Refuse when label trigger disabled")
+            jira.add_label(unmatched_issue.id, jira_fake.LABEL, by=starter)
+            with caplog.at_level(logging.INFO, logger="curie_api.factory_tracker_intake"):
+                poll()
+            assert _run(_counts) == (1, 1, 0)
+            assert any("trigger_unmatched" in record.getMessage() for record in caplog.records)
     finally:
         get_settings.cache_clear()
 
@@ -1122,6 +1255,30 @@ def test_slack_kickoff_admits_guided_and_refuses_off_and_deny(
                 assert _run(_counts) == (1, 1, 0)
                 assert any(
                     "reason=admission_denied" in record.getMessage() for record in caplog.records
+                )
+
+                # Disabling only slack_kickoff (keeping label and manual_api enabled) refuses.
+                _run(
+                    lambda s: _set_selected_policy(
+                        s,
+                        agent_id,
+                        admission_mode="allow",
+                        disable_trigger="slack_kickoff",
+                    )
+                )
+                caplog.clear()
+                with caplog.at_level(logging.INFO, logger="curie_api.factory_slack_kickoff"):
+                    refused_unmatched = client.post(
+                        "/v1/internal/factory-slack/kickoff",
+                        headers=WORKER_HEADERS,
+                        json=_kickoff_payload(next(_ISSUES)),
+                    )
+                assert refused_unmatched.status_code == 200, refused_unmatched.text
+                assert refused_unmatched.json()["outcome"] == "admission_refused"
+                assert refused_unmatched.json()["reason"] == "trigger_unmatched"
+                assert _run(_counts) == (1, 1, 0)
+                assert any(
+                    "reason=trigger_unmatched" in record.getMessage() for record in caplog.records
                 )
 
                 async def slack_thread_count(sessions: async_sessionmaker[AsyncSession]) -> int:

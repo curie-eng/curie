@@ -38,6 +38,7 @@ from ..models import (
     WorkspaceRecoveryGroup,
 )
 from ..publication_policy import PublicationPolicyConflict
+from . import channels as crud_channels
 
 # ADR 0272 decision 1 route-write refusal codes. @spec APPROVER-DM-1.
 APPROVER_DM_STATIC_ROUTE = "approver_dm_static_route"
@@ -114,6 +115,10 @@ async def create_agent(session: AsyncSession, data: AgentCreate) -> Agent:
         publication_branch_prefix=data.publication_branch_prefix,
     )
     session.add(agent)
+    await session.flush()
+    await crud_channels.ensure_tracker_binding_team_in(
+        session, agent.id, data.channel.kind, data.channel.address
+    )
     return await refresh_with_channels(session, agent)
 
 
