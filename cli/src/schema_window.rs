@@ -804,8 +804,9 @@ print(json.dumps(graph))
         // Scheduled CI intake (ADR 0299) requires 0205.
         // Closure of decisions after binding removal requires 0208.
         // Reply wire 1.5 opt-in reads require 0210.
-        assert_eq!(candidate.schema_min, "0210");
-        assert_eq!(candidate.schema_head, "0210");
+        // HTTP answer policy versioning requires 0211.
+        assert_eq!(candidate.schema_min, "0211");
+        assert_eq!(candidate.schema_head, "0211");
         assert_eq!(
             candidate.schema_head.as_str(),
             catalog().revisions.last().unwrap()
@@ -897,7 +898,8 @@ print(json.dumps(graph))
         assert!(!live_in_window("0206", &current));
         assert!(!live_in_window("0208", &current));
         assert!(!live_in_window("0209", &current));
-        assert!(live_in_window("0210", &current));
+        assert!(!live_in_window("0210", &current));
+        assert!(live_in_window("0211", &current));
         assert!(!live_in_window("0075", &current));
         assert!(!live_in_window("0076", &current));
         let retained = window_for("0.12.0").expect("published foundation remains catalogued");

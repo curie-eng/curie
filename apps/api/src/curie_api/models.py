@@ -534,6 +534,7 @@ class AgentChannel(Base):
     # `agent_channels_allowed_callers_ck` states it at the database).
     # `none_as_null` is load-bearing: without it a Python None is stored as the
     # JSON value `null`, which is not SQL NULL and fails that CHECK.
+    allowed_approvers: Mapped[list[str] | None] = mapped_column(JSONB(none_as_null=True))
     allowed_callers: Mapped[list[str] | None] = mapped_column(
         JSONB(none_as_null=True), default=None
     )
@@ -671,6 +672,8 @@ class Approval(Base):
     """
 
     __tablename__ = "approvals"
+    answer_policy_version: Mapped[int] = mapped_column(SmallInteger, server_default="1")
+    note_admitted: Mapped[bool] = mapped_column(server_default=text("false"))
     __table_args__ = (
         Index(
             "ix_approvals_next_remind_at",

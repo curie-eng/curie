@@ -70,7 +70,12 @@ from curie_api.schemas.http_identity import LookupRequestV1, NamespaceV1, Sender
 from curie_api.slack_approvers import SlackUserGroupMembers, approval_token_identity
 
 from .delivery_validity import identity_delivery_window
-from .http_approval import approval_record_digest, connector_requester, verified_capsule
+from .http_approval import (
+    approval_record_digest,
+    connector_requester,
+    require_answer_policy,
+    verified_capsule,
+)
 from .http_credential_registry import ResolvedProviderCredential
 from .http_invocation import (
     AnyReceiverRegistration,
@@ -524,6 +529,63 @@ async def _recapture(
     )
 
 
+async def _note_observation(
+    state: Any, runtime: HttpInvocationRuntime, actor: _Actor,
+) -> _Subject | None:
+    """Optional invocation evidence never lends authority to the answer."""
+    try:
+        async with state.sessionmaker() as session, session.begin():
+            await identity_fence.lock_identity_reader(session)
+            subject = await _prepare(
+                session, runtime, "invocation", actor.registration, actor.source,
+            )
+        credential = subject.credential
+        observation = await state.http_identity_client.lookup(
+            target=credential.target, bearer=credential.bearer, request=subject.lookup,
+            limits=credential.limits,
+        )
+        if isinstance(observation, HttpIdentityObservation):
+            return _Subject(
+                subject.role, subject.registration, subject.source, subject.capture,
+                credential, subject.lookup, observation.response_bytes,
+            )
+    except Exception:  # noqa: BLE001 - optional note fails closed.
+        return None
+    return None
+
+
+async def resume_note_observation(
+    state: Any, runtime: HttpInvocationRuntime, row: Approval, saved: wire.ApprovalContextV1,
+) -> _Subject | None:
+    if not row.note_admitted or not row.resolution_note or saved.actor_scope is None:
+        return None
+    try:
+        async with state.sessionmaker() as session:
+            dm = await approver_dm.card(session, row)
+            actor, _ = _preserved_actor(runtime, row, saved, dm)
+        return await _note_observation(state, runtime, actor)
+    except Exception:  # noqa: BLE001 - missing actor evidence suppresses only the note.
+        return None
+
+
+async def admit_note(
+    session: AsyncSession, subject: _Subject | None, canonical: codec.ContextCanonicalV1 | None,
+) -> bool:
+    if subject is None:
+        return False
+    try:
+        current, binding = await _recapture(session, subject, writer=False)
+        if current.fingerprint != subject.capture.fingerprint:
+            return False
+        facts = source_facts(subject.response_bytes, subject.lookup, subject.credential)
+        if resolved_identity(facts) != canonical:
+            return False
+        source_permission(current, binding, facts, subject.independent_human())
+    except HTTPException:
+        return False
+    return True
+
+
 async def _check_principal(
     session: AsyncSession, subject: _Subject, facts: ValidatedFacts,
     application: principal_authority.PrincipalApplication,
@@ -815,6 +877,8 @@ class _Composition:
         its own permission, with the configuration version read in this same
         session. @spec REQUEST-APPROVAL-5/6.
         """
+        if self.row.answer_policy_version == 2:
+            await require_answer_policy(session)
         current_facts: dict[str, ValidatedFacts] = {}
         state = self.request.app.state
         captures: list[tuple[_Subject, SourceCapture, Any]] = []
@@ -839,6 +903,7 @@ class _Composition:
             source_permission(
                 current, binding, observed, subject.independent_human(),
                 self.associations.get(subject.role), role_name=subject.role,
+                answer_version=self.row.answer_policy_version,
             )
             current_facts[subject.role] = observed
         await self._judge_selection(session, current_facts)
@@ -1337,6 +1402,9 @@ async def _decide(
     approval_id, snapshot, saved = composition.approval_id, composition.snapshot, composition.saved
     await composition.observe_and_apply()
     await composition.recheck()
+    note = None
+    if composition.row.answer_policy_version == 2 and answer.note:
+        note = await _note_observation(composition.request.app.state, runtime, actor_scope)
     actor = composition.subjects[1]
 
     # Phase 5: the one mutation; no external call here.
@@ -1393,6 +1461,9 @@ async def _decide(
             locked.next_remind_at = None
             locked.resolved_by = principal.subject
             locked.resolution_note = answer.note
+            locked.note_admitted = await admit_note(
+                writer, note, resolved_identity(current_facts["approver"]),
+            )
             locked.resolved_at = datetime.now(UTC).replace(tzinfo=None)
             if sealed_actor is not None:
                 locked.proof_approver = sealed_actor.model_dump(mode="json")

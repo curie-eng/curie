@@ -1230,6 +1230,7 @@ def test_patch_omitting_repo_full_name_leaves_the_binding_intact(
             "address": "C0EXAMPLE4",
             "adapter": "default",
             "allowed_callers": None,
+            "allowed_approvers": None,
             "trigger_label": None,
         }
     ], "the channel write must still take effect"

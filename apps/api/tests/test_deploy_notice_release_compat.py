@@ -92,7 +92,7 @@ def test_candidate_does_not_rewrite_released_windows() -> None:
     # Factory autonomy policy (ADR 0299) requires 0204.
     # Scheduled CI intake (ADR 0299) requires 0205.
     # Addressed factory question rounds require 0209.
-    candidate = {"schema_min": "0210", "schema_head": "0210"}
+    candidate = {"schema_min": "0211", "schema_head": "0211"}
     assert catalog["windows"]["0.12.0"] == released
     assert catalog["windows"]["0.12.0-rc.1"] == released
     assert catalog["windows"]["0.12.1"] == stable
@@ -188,6 +188,7 @@ def test_candidate_does_not_rewrite_released_windows() -> None:
         "0208",
         "0209",
         "0210",
+        "0211",
     ]
     assert "0074" not in catalog["revisions"]
     prior_windows = json.loads(

@@ -81,6 +81,7 @@ def test_full_round_trip(
             "address": "C0EXAMPLE1",
             "adapter": "default",
             "allowed_callers": None,
+            "allowed_approvers": None,
             "trigger_label": None,
         }
     ]
@@ -320,6 +321,7 @@ def test_update_channel_binding_moves_the_channel(
             "address": "C0EXAMPLE2",
             "adapter": "default",
             "allowed_callers": None,
+            "allowed_approvers": None,
             "trigger_label": None,
         }
     ]
@@ -332,6 +334,7 @@ def test_update_channel_binding_moves_the_channel(
             "address": "C0EXAMPLE2",
             "adapter": "default",
             "allowed_callers": None,
+            "allowed_approvers": None,
             "trigger_label": None,
         }
     ]
@@ -364,6 +367,7 @@ def test_add_channel_binding_appends_and_leaves_the_first_alone(
             "address": "C0EXAMPLE0",
             "adapter": "default",
             "allowed_callers": None,
+            "allowed_approvers": None,
             "trigger_label": None,
         },
         {
@@ -371,6 +375,7 @@ def test_add_channel_binding_appends_and_leaves_the_first_alone(
             "address": "C0EXAMPLE1",
             "adapter": "default",
             "allowed_callers": None,
+            "allowed_approvers": None,
             "trigger_label": None,
         },
     ]
@@ -412,6 +417,7 @@ def test_delete_channel_binding_removes_only_the_named_row(
             "address": "C0EXAMPLE3",
             "adapter": "default",
             "allowed_callers": None,
+            "allowed_approvers": None,
             "trigger_label": None,
         }
     ]
@@ -449,6 +455,7 @@ def test_patch_agent_omitted_field_is_noop(
             "address": "C0EXAMPLE5",
             "adapter": "default",
             "allowed_callers": None,
+            "allowed_approvers": None,
             "trigger_label": None,
         }
     ]
@@ -511,6 +518,7 @@ def test_binding_writes_reject_a_non_id_channel(
             "address": "C0EXAMPLE6",
             "adapter": "default",
             "allowed_callers": None,
+            "allowed_approvers": None,
             "trigger_label": None,
         }
     ]

@@ -356,6 +356,7 @@ _HTTP_OPERATIONS = [
     "/agents/{agent_id}/behavior-packs",
     "/agents/{agent_id}/budget",
     "/agents/{agent_id}/channels",
+    "/agents/{agent_id}/channels/approvers",
     "/agents/{agent_id}/channels/callers",
     "/agents/{agent_id}/connectors",
     "/agents/{agent_id}/connectors/{connector}",

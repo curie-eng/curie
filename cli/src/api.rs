@@ -282,6 +282,9 @@ pub struct ChannelBinding {
     pub adapter: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub allowed_callers: Option<Vec<String>>,
+    /// Additional binding restriction on version 2 HTTP answers (ADR 0306).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allowed_approvers: Option<Vec<String>>,
     /// The label that starts factory work through a tracker surface (#4361).
     /// `None` serves the configured tracker label, and is what a platform that
     /// predates the field reads as.
@@ -7608,6 +7611,7 @@ mod tests {
             address: address.to_string(),
             adapter: Some(adapter.to_string()),
             allowed_callers: None,
+            allowed_approvers: None,
             trigger_label: None,
         };
         let channels = [
@@ -8030,6 +8034,7 @@ mod tests {
             address: "C0EXAMPLE1".into(),
             adapter: adapter.map(str::to_string),
             allowed_callers: None,
+            allowed_approvers: None,
             trigger_label: None,
         };
         assert_eq!(binding("slack", Some("default")).named_adapter(), None);

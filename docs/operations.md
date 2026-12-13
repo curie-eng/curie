@@ -857,6 +857,11 @@ fail-forward design.
 
 ### `curie cluster rollback`
 
+Before downgrading to a release that predates [ADR 0306](adr/0306-http-approvers-need-no-invocation-access.md),
+resolve or cancel pending version 2 HTTP approvals. Older readers cannot verify
+their seals and refuse answers until those requests expire. A schema downgrade
+also drops the separate approver restrictions and their audit history.
+
 ```bash
 curie cluster rollback
 ```

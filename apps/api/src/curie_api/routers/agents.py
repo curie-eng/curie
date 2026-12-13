@@ -1,13 +1,14 @@
 """Agents and their versions."""
 
 import functools
+import json
 import re
 import tempfile
 import uuid
 from collections.abc import AsyncIterator, Callable, Coroutine
 from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import Any, NoReturn
+from typing import Annotated, Any, NoReturn
 
 from aci_protocol.turn import route_identity
 from curie_channel_gateway.read_transport import GatewayError
@@ -27,7 +28,7 @@ from plugin_format import connector_lock, connector_render
 from plugin_format.connector_render import AmbiguousObjectName, ConnectorProof
 from plugin_format.deploy_targets import connectors_for_agent, restrict_connectors
 from pydantic import BaseModel
-from sqlalchemy import select
+from sqlalchemy import select, text
 from sqlalchemy.exc import DBAPIError, IntegrityError, SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 from starlette.concurrency import run_in_threadpool
@@ -42,6 +43,8 @@ from curie_api.forges.surfaces import TRACKER_SURFACE_KINDS, SurfaceUnconfigured
 from curie_api.schemas.action_executions import DIGEST_PATTERN
 from curie_api.schemas.agents import AgentCreate, AgentOut, AgentUpdate, enforce_behavior_packs_size
 from curie_api.schemas.channels import (
+    BUILTIN_CLUSTER_MESSAGE_ADAPTER,
+    ChannelApproversWrite,
     ChannelBindingPatch,
     ChannelBindingWrite,
     ChannelCallersWrite,
@@ -61,7 +64,7 @@ from curie_api.schemas.versions import BundleFile, BundleFiles, VersionCreate, V
 from .. import approver_tickets, bundles, deploy, hook_signing
 from ..action_forward import RESTORE_TOOL
 from ..approver_dm import dm_route
-from ..auth import require_api_key
+from ..auth import AdministrativeActor, require_administrator, require_api_key
 from ..config import Settings, get_settings
 from ..connector_decisions import approval_proof_tools
 from ..connector_proofs import (
@@ -933,6 +936,8 @@ async def move_agent_channel(
                 status.HTTP_409_CONFLICT,
                 f"generation mismatch: expected {expected_generation}, stored {binding.generation}",
             )
+        if binding.allowed_approvers is not None and data.kind != binding.kind:
+            raise HTTPException(409, "Clear the approver restriction before changing channel kind.")
         if binding.allowed_callers is not None and data.kind != binding.kind:
             # ADR 0175: the list's entries were checked against THIS kind's id
             # shape (a Slack user id is not an email address), so carrying it
@@ -983,6 +988,90 @@ async def move_agent_channel(
             # identical owner recheck, inside the same still-live transaction.
             await _raise_binding_conflict(exc, session, agent_id, data)
         return AgentOut.model_validate(await crud_agents.refresh_with_channels(session, agent))
+
+
+@router.put("/{agent_id}/channels/approvers", response_model=AgentOut)
+async def set_agent_channel_approvers(
+    agent_id: uuid.UUID, kind: str, address: str, data: ChannelApproversWrite,
+    actor: Annotated[AdministrativeActor, Depends(require_administrator)],
+    session: SessionDep, adapter: str | None = None,
+) -> AgentOut:
+    """Change only the additional binding restriction for HTTP version 2 answers."""
+    async with _deadlock_as_conflict():
+        agent = await _agent_or_404(session, agent_id)
+        bindings = await crud_channels.lock_agent_bindings(session, agent_id)
+        binding = _binding_for(bindings, kind, address, adapter)
+        try:
+            stored = validate_allowed_callers(binding.kind, data.allowed_approvers)
+        except ValueError as exc:
+            message = str(exc).replace("allowed_callers", "allowed_approvers")
+            raise RequestValidationError([{
+                "type": "value_error", "loc": ("body", "allowed_approvers"),
+                "msg": f"Value error, {message}", "input": data.allowed_approvers,
+            }]) from exc
+        await session.execute(
+            text("""
+                INSERT INTO curie.approver_policy_history
+                    (binding_id, action, previous, restriction, actor_kind, actor_subject)
+                VALUES (:binding, 'edit', CAST(:previous AS jsonb), CAST(:stored AS jsonb),
+                        :kind, :subject)
+            """),
+            {
+                "binding": binding.id, "kind": actor.kind, "subject": actor.subject,
+                "previous": None if binding.allowed_approvers is None else
+                json.dumps(binding.allowed_approvers),
+                "stored": None if stored is None else json.dumps(stored),
+            },
+        )
+        binding.allowed_approvers = stored
+        await session.flush()
+        return AgentOut.model_validate(await crud_agents.refresh_with_channels(session, agent))
+
+
+@router.get("/{agent_id}/channels/approvers")
+async def agent_channel_approvers(agent_id: uuid.UUID, session: SessionDep) -> dict[str, Any]:
+    """Report upgrade copies and effective restrictions by binding."""
+    agent = await _agent_or_404(session, agent_id)
+    version = await session.scalar(text("SELECT version FROM curie.http_answer_policy"))
+    if version != 2:
+        raise HTTPException(503, "HTTP answer migration incomplete")
+    fixed_slack = any(
+        (route.get("resolution") or {}).get("kind") == "slack"
+        for route in (agent.approval_routes or {}).values()
+    )
+    reports = await session.execute(text("""
+        SELECT b.id, b.kind, b.address, b.adapter, b.allowed_approvers,
+               h.restriction AS copied_restriction,
+               (SELECT count(*) FROM curie.approvals a
+                WHERE a.agent_id = b.agent_id AND a.status = 'pending'
+                  AND a.identity_context IS NOT NULL AND a.answer_policy_version = 1
+                  AND a.reply_kind = b.kind AND a.reply_channel = b.address
+                  AND CASE WHEN b.kind = 'slack' THEN
+                      coalesce(CASE WHEN a.reply_adapter = :relay THEN a.reply_identity
+                                    ELSE a.reply_adapter END, 'default')
+                          = coalesce(b.adapter, 'default')
+                      ELSE a.reply_adapter IS NOT DISTINCT FROM b.adapter
+                  END) AS pending_version_1
+        FROM curie.agent_channels b LEFT JOIN curie.approver_policy_history h
+          ON h.binding_id = b.id AND h.action = 'migration'
+        WHERE b.agent_id = :agent ORDER BY b.id
+    """), {"agent": agent_id, "relay": BUILTIN_CLUSTER_MESSAGE_ADAPTER})
+    bindings = []
+    for row in reports.mappings():
+        warning = None
+        if fixed_slack and row["kind"] == "email" and row["allowed_approvers"] is not None:
+            warning = (
+                "A fixed Slack card cannot be answered with this email restriction. "
+                "Correct the card destination. Clearing the restriction widens access."
+            )
+        bindings.append({**row, "warning": warning})
+    return {
+        "answer_policy_version": version, "bindings": bindings,
+        "guidance": (
+            "Caller edits affect invocation independently. Clearing a copied restriction "
+            "widens version 2 answer eligibility. Version 1 still requires live caller access."
+        ),
+    }
 
 
 @router.put("/{agent_id}/channels/callers", response_model=AgentOut)
