@@ -63,8 +63,11 @@ test("Work opens from the sidebar with every lane filled, survives a reload and 
 
   // Each seeded item sits in the lane for its state, and the card count matches what the API returns.
   for (const [key, lane] of Object.entries(LANE_BY_KEY)) {
+    // The API's background pass moves a freshly seeded queued request to waiting within seconds; both belong to Queued.
     const state = SEEDED_STATE_BY_KEY[key as keyof typeof SEEDED_STATE_BY_KEY];
-    const card = page.getByTestId(`work-lane-${lane}`).locator(`[data-testid="work-card"][data-state="${state}"]`);
+    const states = lane === "queued" ? ["queued", "waiting"] : [state];
+    const match = states.map((st) => `[data-testid="work-card"][data-state="${st}"]`).join(", ");
+    const card = page.getByTestId(`work-lane-${lane}`).locator(match);
     await expect(card.first(), `${key} card in ${lane}`).toBeVisible();
     expect(seeded[`${key}_work_item_id` as keyof typeof seeded], `${key} was seeded`).toBeTruthy();
   }
