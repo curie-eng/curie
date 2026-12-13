@@ -227,10 +227,12 @@ class PostgresPublicationStore:
                 address=str(row["reply_channel"]),
                 conversation_id=str(row["conversation_id"]),
                 # The cluster-message relay addresses its session bucket by the
-                # stored ref; every other route posts a fresh card message.
+                # stored ref, and email deliveries keep their per-delivery
+                # reply handle; Slack posts a fresh card message.
                 reply_ref=(
                     row["reply_placeholder"]
                     if row["reply_adapter"] == CLUSTER_MESSAGE_ADAPTER
+                    or row["reply_kind"] == "email"
                     else None
                 ),
             )
