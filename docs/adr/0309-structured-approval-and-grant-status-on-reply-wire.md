@@ -22,7 +22,7 @@ Introduce opt-in reply wire `"1.6"` (`APPROVAL_STATUS_REPLY_WIRE_VERSION`) with 
 
 ### 1. Opt-in via `agent_channels.reply_wire_version`
 
-1. Add Alembic migration `0212_channel_reply_wire_1_6.py` (revising `0211`) to drop and recreate `agent_channels_reply_wire_version_ck` allowing `NULL`, `'1.5'`, or `'1.6'`.
+1. Add one new expand-only Alembic revision at the head of the chain when `#6277` is implemented to drop and recreate `agent_channels_reply_wire_version_ck` allowing `NULL`, `'1.5'`, or `'1.6'`.
 2. Widen `ChannelBindingWrite.reply_wire_version` in `apps/api/src/curie_api/schemas/channels.py` to `Literal["1.5", "1.6"] | None = None`, and regenerate `apps/api/openapi.json` and `apps/ui/src/api/generated.ts`.
 3. Adapters that keep `reply_wire_version` as `NULL` or `"1.5"` never receive `"1.6"` payloads or `approval_status` fields. Because `channel_protocol` models use `extra="forbid"`, omitting absent fields preserves strict backward compatibility for `1.0` through `1.5` adapters.
 
