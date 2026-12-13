@@ -54,6 +54,9 @@ _DEFAULT_INTERRUPT_TIMEOUT_S = 5.0
 _MIN_REQUEST_TIMEOUT_S = 0.05
 _POST_FINAL_CLEANUP_TIMEOUT_S = 1.0
 _POST_FINAL_DISCARD_CHUNK_BYTES = 64 * 1024
+# The post-final usage line is one small JSON object. A longer line is not that
+# frame, so the discard path never retains more than this of an unfinished line.
+_USAGE_LINE_CAP_BYTES = 8 * 1024
 _TURN_EPOCH_HEADER = "X-Curie-Turn-Epoch"
 _CAPACITY_ADMISSION_HEADER = "X-Curie-Capacity-Admission"
 _FINAL_ANSWER_HEADER = "X-Curie-Final-Answer"
@@ -446,25 +449,53 @@ class TurnStream:
         fixed-size chunks and given its own short bound rather than the normal
         600-second stream timeout. Once a valid Final was observed, cleanup is
         best-effort and cannot turn that successful result into a retry.
+        The usage line is copied only while it stays within
+        ``_USAGE_LINE_CAP_BYTES``. Anything longer is dropped a chunk at a time
+        so a large tail cannot be aggregated into one string.
         """
         if not self._saw_final or self._response.content.at_eof():
             return
         pending = ""
+        skipping = False
         try:
             async with asyncio.timeout(_POST_FINAL_CLEANUP_TIMEOUT_S):
                 while not self._response.content.at_eof():
                     chunk = await self._response.content.read(_POST_FINAL_DISCARD_CHUNK_BYTES)
                     if not chunk:
                         break
-                    pending += chunk.decode("utf-8", errors="replace")
-                    while "\n" in pending:
-                        line, pending = pending.split("\n", 1)
-                        self._take_usage_line(line)
+                    if self.channel_usage is not None:
+                        continue
+                    text = chunk.decode("utf-8", errors="replace")
+                    while text and self.channel_usage is None:
+                        if skipping:
+                            newline = text.find("\n")
+                            if newline < 0:
+                                text = ""
+                                break
+                            skipping = False
+                            text = text[newline + 1 :]
+                            continue
+                        newline = text.find("\n")
+                        if newline < 0:
+                            if len(pending) + len(text) > _USAGE_LINE_CAP_BYTES:
+                                pending = ""
+                                skipping = True
+                                text = ""
+                            else:
+                                pending += text
+                                text = ""
+                            break
+                        line = pending + text[:newline]
+                        text = text[newline + 1 :]
+                        pending = ""
+                        if len(line) <= _USAGE_LINE_CAP_BYTES:
+                            self._take_usage_line(line)
+            if pending and not skipping and self.channel_usage is None:
+                self._take_usage_line(pending)
         except TimeoutError:
             return
         except Exception:  # noqa: BLE001 - post-Final cleanup is best-effort
             return
-        self._take_usage_line(pending)
 
     def _take_usage_line(self, line: str) -> None:
         """Keep the one non-ACI usage line the runner writes after the final."""
