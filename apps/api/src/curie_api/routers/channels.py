@@ -925,10 +925,17 @@ async def _enqueue_turn(
                     assert turn.reply_handle is not None
                     # @spec HTTP-INVOCATION-EXECUTION-27: a nonempty slot is the
                     # placeholder the worker edits; an empty one replies fresh.
+                    # Non-Slack HTTP deliveries (e.g. email) keep their own
+                    # per-delivery reply_ref on reply_handle.placeholder while
+                    # leaving reply_slot empty in the identity seal.
                     reply_handle = turn.reply_handle
-                    if row.kind in {"slack", "email"}:
+                    if row.kind == "slack":
                         reply_handle = reply_handle.model_copy(
                             update={"placeholder": reply_slot or None},
+                        )
+                    elif row.kind == "email":
+                        reply_handle = reply_handle.model_copy(
+                            update={"placeholder": body.reply_ref or None},
                         )
                     turn = turn.model_copy(update={
                         "author_principal": http_invocation.principal_ref,

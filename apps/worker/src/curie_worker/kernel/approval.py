@@ -641,7 +641,10 @@ async def _place_the_resumed_reply(
                 "reading the reply placement failed for approval %s: %s", approval_id, exc
             )
             below = False
-        if below:
+        if below and self._sink.edits_in_place(
+            handle.kind,
+            TargetRoute(endpoint=handle.endpoint, adapter=handle.adapter),
+        ):
             return qevent.model_copy(
                 update={"reply_handle": handle.model_copy(update={"placeholder": wait_reply_ref})}
             )
@@ -1409,7 +1412,15 @@ async def _pause_for_approval(
         # is the cluster-message relay (#2883): it has no card message to
         # mint and addresses the caller's session bucket by the turn's ref,
         # exactly as the publication card outbox does (#2757).
-        card_reply_ref = self._target_for(qevent).reply_ref if card_rides_the_turn else None
+        edits_card_channel = self._sink.edits_in_place(
+            card_kind,
+            TargetRoute(endpoint=card_endpoint, adapter=card_adapter),
+        )
+        card_reply_ref = (
+            self._target_for(qevent).reply_ref
+            if (card_rides_the_turn or (in_requesting_channel and not edits_card_channel))
+            else None
+        )
         card_ack = await self._sink.emit(
             ReplyPost(
                 version=REPLY_WIRE_VERSION,
@@ -1473,7 +1484,15 @@ async def _pause_for_approval(
         # card ref because settling consumes that ref, and a redelivered
         # resume must choose the same place. A lost memory only means the
         # answer edits the notice, as it did before.
-        if card_in_thread and card_ts and self._card_store is not None:
+        if (
+            card_in_thread
+            and card_ts
+            and self._sink.edits_in_place(
+                card_kind,
+                TargetRoute(endpoint=card_endpoint, adapter=card_adapter),
+            )
+            and self._card_store is not None
+        ):
             try:
                 await self._card_store.remember_reply_below_card(str(created.id))
             except Exception as exc:  # noqa: BLE001 - best-effort memory

@@ -1020,6 +1020,7 @@ class MailAdapter:
         approval_id: str,
         text: str,
         *,
+        reply_ref: str | None = None,
         requester: str = "",
         approvers: Sequence[str] = (),
     ) -> tuple[int, str | None]:
@@ -1047,16 +1048,17 @@ class MailAdapter:
             carry an answer, so nothing invites one.
         """
         if not self.credentials.adapter_principal:
-            return self.record_text(conversation_id, None, text, append=True), None
-        refs = self.state.live_reply_refs(conversation_id)
-        if len(refs) != 1:
-            logger.info(
-                "approval card deferred: correlation=%s has %d live reply refs",
-                _correlation(conversation_id),
-                len(refs),
-            )
-            return 503, None
-        reply_ref = refs[0]
+            return self.record_text(conversation_id, reply_ref, text, append=True), None
+        if not reply_ref:
+            refs = self.state.live_reply_refs(conversation_id)
+            if len(refs) != 1:
+                logger.info(
+                    "approval card deferred: correlation=%s has %d live reply refs",
+                    _correlation(conversation_id),
+                    len(refs),
+                )
+                return 503, None
+            reply_ref = refs[0]
         listed = _listed_addresses(approvers)
         requester = _bare_address(requester)
         reference = self.state.issue_approval_ref(

@@ -55,7 +55,7 @@ from curie_worker.approval_cards import ApprovalCardStore
 from curie_worker.config import WorkerConfig
 from curie_worker.kernel.core import Kernel
 from curie_worker.markers import Markers
-from curie_worker.reply_sink import TargetRoute
+from curie_worker.reply_sink import CLUSTER_MESSAGE_ADAPTER, TargetRoute
 from curie_worker.run import _substrate_config
 from curie_worker.runner_client import RunnerClient
 from curie_worker.sandbox import (
@@ -361,6 +361,11 @@ class FakeSink:
 
         del kind, route
         return self.reply_wire_version == "1.5"
+
+    def edits_in_place(self, kind: str, route: TargetRoute) -> bool:
+        """Slack edits in place; HTTP and relay adapters buffer per delivery."""
+
+        return kind == "slack" and route.adapter != CLUSTER_MESSAGE_ADAPTER
 
     async def emit(
         self,

@@ -144,7 +144,11 @@ curl -X POST "$CURIE_API_URL/channels/turns" \
 - **`conversation_id`** is the thread key the platform keeps one live session
   per (an email thread id, a ticket id).
 - **`reply_ref`** is opaque and adapter-minted. The platform never parses it and
-  hands it back on every reply event. Email uses the upstream message id.
+  hands it back on every reply event for that delivery's turn, including across
+  an approval pause and resume. Each delivery gets its own `reply_ref` (reply
+  handle), so multiple deliveries on the same `conversation_id` keep separate
+  reply handles while sharing the conversation's session history. Email uses the
+  upstream message id.
 - **`attachments`** is optional and defaults to `[]`. Each entry is a file
   reference, never the bytes: a required `id` and `name`, plus optional
   `mime_type` and `size_bytes`. The `id` is yours and opaque. A reference with
@@ -214,7 +218,11 @@ There are four events, each carrying a `version` (see
 
 `conversation_id` is null for a message belonging to no conversation (a
 policy-routed approval card), and `reply_ref` is null when the channel has no
-addressable handle yet.
+addressable handle yet. When a turn carries an inbound `reply_ref`, every reply
+event for that turn (including `reply.post` for an in-thread approval card and
+the resumed `reply.update` and `turn.completed`) carries that delivery's own
+`reply_ref`, even when another delivery on the same `conversation_id` is
+admitted before the first turn finishes.
 
 In the order of a typical turn:
 
