@@ -14,10 +14,19 @@ from datetime import UTC, datetime
 from types import SimpleNamespace
 from typing import Any
 
+import personal_enrollment_support as enrollment
+import personal_execution_support as pe
 import pytest
-from coworker_team_support import make_team_readback
+from coworker_team_support import (
+    SeededTeam,
+    make_team_readback,
+    seed_agent,
+    seed_default_team,
+    seed_team,
+)
 from curie_api import coworker_team_store
-from curie_api.auth import AdministrativeActor, require_administrator
+from curie_api.auth import CONSOLE_SESSION_COOKIE, AdministrativeActor, require_administrator
+from curie_api.config import get_settings
 from curie_api.factory_autonomy import AutonomyLevel, BoundWorkflow, EffectivePolicy
 from curie_api.forges.types import RepositoryRef
 from curie_api.models import DEFAULT_TENANT_ID
@@ -625,3 +634,195 @@ def test_framework_answers_carry_no_store(monkeypatch: pytest.MonkeyPatch) -> No
     unauthenticated = TestClient(app, raise_server_exceptions=False).get("/coworker-teams")
     assert unauthenticated.status_code == 401
     assert unauthenticated.headers["cache-control"] == "no-store"
+
+
+# --- black-box reads against the real store (after the store sync) --------------------
+
+
+# --- black-box reads against the real store ---------------------------------------------
+# The fake-store tests above stay until the store's write half lands; the tests
+# below seed real rows and read them back through the real app and store.
+
+from collections.abc import Awaitable, Callable, Iterator  # noqa: E402
+from dataclasses import dataclass  # noqa: E402
+from pathlib import Path  # noqa: E402
+
+from curie_internal.sandbox_token import mint  # noqa: E402
+from forge_fakes.github import (  # noqa: E402
+    REPO,
+    REPO_ID,
+    forges_document,
+    forges_env_json,
+    github_repository_binding,
+)
+from personal_enrollment_support import ORIGIN, FakeCustodyStore, Owner  # noqa: E402
+from sqlalchemy.ext.asyncio import async_sessionmaker  # noqa: E402
+
+CI_WORKFLOW = BoundWorkflow(
+    repository=RepositoryRef(kind="github", host="github.com", project_id=str(REPO_ID), path=REPO),
+    workflow_id=7,
+)
+
+
+@dataclass
+class Stack:
+    client: TestClient
+    tenant_id: uuid.UUID
+    owner: Owner
+    platform: dict[str, str]
+
+
+def _truncate_coworker_tables() -> None:
+    pe.rows(
+        "TRUNCATE curie.coworker_team_owners, curie.coworker_team_members, "
+        "curie.coworker_team_scopes, curie.coworker_work_type_triggers, "
+        "curie.coworker_work_types, curie.coworker_teams CASCADE"
+    )
+
+
+@pytest.fixture
+def stack(clean_db: None, tmp_path: Path) -> Iterator[Stack]:
+    pe.cleanup_owned()
+    document = forges_document(bindings=[github_repository_binding(repo=REPO, repo_id=REPO_ID)])
+    forges = forges_env_json(document, tmp_path)
+    with (
+        enrollment.identity_provider() as idp,
+        enrollment.environment({"CURIE_FORGES": forges}),
+        enrollment.enrollment_app(FakeCustodyStore()) as client,
+    ):
+        tenant_id = enrollment.seed_tenant()
+        _truncate_coworker_tables()
+        yield Stack(
+            client=client,
+            tenant_id=tenant_id,
+            owner=enrollment.seed_owner(tenant_id, issuer=idp.issuer),
+            platform={"X-API-Key": get_settings().api_key},
+        )
+    assert pe.cleanup_owned() == 0
+
+
+def _seed[T](make: Callable[[async_sessionmaker], Awaitable[T]]) -> T:
+    async def go(session: Any) -> T:
+        maker = async_sessionmaker(session.bind, expire_on_commit=False)
+        return await make(maker)
+
+    return pe.with_session(go)
+
+
+def _seeded_default_team(stack: Stack) -> tuple[uuid.UUID, SeededTeam]:
+    agent_id = _seed(lambda sessions: seed_agent(sessions, tenant_id=stack.tenant_id))
+    team = _seed(lambda sessions: seed_default_team(sessions, agent_id, ci_workflow=CI_WORKFLOW))
+    return agent_id, team
+
+
+def _login_code_session(stack: Stack) -> dict[str, str]:
+    minted = stack.client.post(
+        "/console/login-codes", json={"subject": "U0EXAMPLE1"}, headers=stack.platform
+    )
+    assert minted.status_code == 201, minted.text
+    exchanged = stack.client.post("/console/session", json={"code": minted.json()["code"]})
+    assert exchanged.status_code == 200, exchanged.text
+    token = stack.client.cookies.get(CONSOLE_SESSION_COOKIE)
+    assert isinstance(token, str) and token
+    stack.client.cookies.clear()
+    return {"Cookie": f"{CONSOLE_SESSION_COOKIE}={token}", "Origin": ORIGIN}
+
+
+def test_platform_reads_seeded_team_with_work_types_and_triggers(stack: Stack) -> None:
+    agent_id, seeded = _seeded_default_team(stack)
+    response = stack.client.get(f"/coworker-teams/{seeded.id}", headers=stack.platform)
+    assert response.status_code == 200, response.text
+    assert response.headers["cache-control"] == "no-store"
+    body = response.json()
+    assert body["tenant_id"] == str(stack.tenant_id)
+    assert body["version"] == 1
+    assert body["policy_version"] == 1
+    assert [member["agent_id"] for member in body["members"]] == [str(agent_id)]
+    assert body["members"][0]["agent_name"]
+    assert body["members"][0]["assigned_at"]
+    assert [wt["slug"] for wt in body["work_types"]] == [
+        "scheduled-ci-repair",
+        "selected-issue",
+    ]
+    by_slug = {wt["slug"]: wt for wt in body["work_types"]}
+    ci_triggers = by_slug["scheduled-ci-repair"]["triggers"]
+    assert ci_triggers[0]["trigger_kind"] == "ci_workflow"
+    assert ci_triggers[0]["repository"] == {
+        "kind": "github",
+        "host": "github.com",
+        "project_id": str(REPO_ID),
+        "path": REPO,
+    }
+    assert ci_triggers[0]["workflow_id"] == 7
+    assert {t["trigger_kind"] for t in by_slug["selected-issue"]["triggers"]} == {
+        "label",
+        "slack_kickoff",
+        "manual_api",
+    }
+    assert [level["level"] for level in body["levels"]] == [0, 1, 2, 3, 4]
+    assert body["always_ask"]
+    assert body["answer_surfaces"] == ["github", "slack", "console"]
+
+
+def test_list_by_agent_and_unknown_agent(stack: Stack) -> None:
+    agent_id, seeded = _seeded_default_team(stack)
+    listed = stack.client.get(f"/coworker-teams?agent_id={agent_id}", headers=stack.platform)
+    assert listed.status_code == 200, listed.text
+    assert [item["id"] for item in listed.json()["items"]] == [str(seeded.id)]
+
+    unknown = stack.client.get(f"/coworker-teams?agent_id={uuid.uuid4()}", headers=stack.platform)
+    assert unknown.status_code == 404
+    assert unknown.json()["detail"]["code"] == "coworker_team_not_found"
+
+
+def test_unknown_team_is_coded_404(stack: Stack) -> None:
+    response = stack.client.get(f"/coworker-teams/{uuid.uuid4()}", headers=stack.platform)
+    assert response.status_code == 404
+    assert response.json()["detail"]["code"] == "coworker_team_not_found"
+    assert response.headers["cache-control"] == "no-store"
+
+
+def test_principal_reads_own_tenant_only(stack: Stack) -> None:
+    own_agent, own_team = _seeded_default_team(stack)
+    foreign_tenant = enrollment.seed_tenant()
+    foreign_agent = _seed(lambda sessions: seed_agent(sessions, tenant_id=foreign_tenant))
+    foreign_team = _seed(
+        lambda sessions: seed_team(sessions, tenant_id=foreign_tenant, agent_ids=[foreign_agent])
+    )
+    headers = stack.owner.headers()
+
+    own = stack.client.get(f"/coworker-teams/{own_team.id}", headers=headers)
+    assert own.status_code == 200, own.text
+
+    foreign = stack.client.get(f"/coworker-teams/{foreign_team.id}", headers=headers)
+    assert foreign.status_code == 404
+    assert foreign.json()["detail"]["code"] == "coworker_team_not_found"
+
+    listed = stack.client.get("/coworker-teams", headers=headers)
+    assert listed.status_code == 200, listed.text
+    assert [item["id"] for item in listed.json()["items"]] == [str(own_team.id)]
+
+    by_foreign_agent = stack.client.get(
+        f"/coworker-teams?agent_id={foreign_agent}", headers=headers
+    )
+    assert by_foreign_agent.status_code == 404
+    assert by_foreign_agent.json()["detail"]["code"] == "coworker_team_not_found"
+
+
+def test_login_code_session_sees_all_tenants(stack: Stack) -> None:
+    _agent_id, own_team = _seeded_default_team(stack)
+    foreign_tenant = enrollment.seed_tenant()
+    foreign_team = _seed(lambda sessions: seed_team(sessions, tenant_id=foreign_tenant))
+    headers = _login_code_session(stack)
+    for team_id in (own_team.id, foreign_team.id):
+        response = stack.client.get(f"/coworker-teams/{team_id}", headers=headers)
+        assert response.status_code == 200, response.text
+
+
+def test_unauthenticated_and_scoped_credentials_are_refused(stack: Stack) -> None:
+    _agent_id, seeded = _seeded_default_team(stack)
+    scoped = mint(get_settings().api_key, agent=str(_agent_id), scope="state", exp=4102444800)
+    for headers in ({}, {"X-API-Key": scoped}, {"X-API-Key": "wrong-key"}):
+        response = stack.client.get(f"/coworker-teams/{seeded.id}", headers=headers)
+        assert response.status_code == 401, response.text
+        assert response.headers["cache-control"] == "no-store"
