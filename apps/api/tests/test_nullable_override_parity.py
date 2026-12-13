@@ -73,8 +73,9 @@ BLANKS = ("", "   ")
 # silence -- and `wire.EvalJob` already carries a `model: str | None`. Discovery
 # asserts nothing routed sits outside this set, so the next body declared in a
 # new module forces a decision here instead of vanishing from the gate.
-# `curie_api.routers.channels` and `curie_api.routers.github_reviews` keep their
-# request models in their router files (deliberate file seams). The GitHub review
+# `curie_api.routers.channels`, `curie_api.routers.github_reviews`, and
+# `curie_api.routers.channel_turns` keep their request models in their router
+# files (deliberate file seams). The GitHub review
 # bodies also nest `aci_protocol.turn.QueuedTurn`, so that module belongs in the
 # recursive sweep too. Registering each module is the decision this alarm asks
 # for -- it WIDENS the sweep onto those bodies rather than exempting them.
@@ -136,6 +137,7 @@ KNOWN_BODY_MODULES = frozenset(
         "curie_internal.identity_approval",
         "curie_internal.identity_authority",
         "curie_api.routers.channels",
+        "curie_api.routers.channel_turns",
         "curie_api.routers.github_reviews",
         "curie_api.routers.work_items",
     }

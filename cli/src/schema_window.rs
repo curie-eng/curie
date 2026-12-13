@@ -805,8 +805,10 @@ print(json.dumps(graph))
         // Closure of decisions after binding removal requires 0208.
         // Reply wire 1.5 opt-in reads require 0210.
         // HTTP answer policy versioning requires 0211.
-        assert_eq!(candidate.schema_min, "0211");
-        assert_eq!(candidate.schema_head, "0211");
+        // Channel turn records require 0212.
+        // Co-worker teams and work types (ADR 0307) require 0213 and 0214.
+        assert_eq!(candidate.schema_min, "0214");
+        assert_eq!(candidate.schema_head, "0214");
         assert_eq!(
             candidate.schema_head.as_str(),
             catalog().revisions.last().unwrap()
@@ -899,7 +901,10 @@ print(json.dumps(graph))
         assert!(!live_in_window("0208", &current));
         assert!(!live_in_window("0209", &current));
         assert!(!live_in_window("0210", &current));
-        assert!(live_in_window("0211", &current));
+        assert!(!live_in_window("0211", &current));
+        assert!(!live_in_window("0212", &current));
+        assert!(!live_in_window("0213", &current));
+        assert!(live_in_window("0214", &current));
         assert!(!live_in_window("0075", &current));
         assert!(!live_in_window("0076", &current));
         let retained = window_for("0.12.0").expect("published foundation remains catalogued");

@@ -43,6 +43,7 @@ from typing import Any
 import anyio
 import httpx2
 from curie_internal.connector_endpoints import CA_FILE_ENV
+from curie_internal.turn_correlation import TURN_ID_HEADER
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.sse import sse_client
 from mcp.client.stdio import stdio_client
@@ -449,6 +450,17 @@ def _hosted_http_client(
     )
 
 
+def stamp_turn_id(config: Mapping[str, Any], turn_id: str | None) -> Mapping[str, Any]:
+    """Copy one connector config with the open turn's id on its headers."""
+
+    if not turn_id:
+        return config
+    headers = config.get("headers")
+    merged = dict(headers) if isinstance(headers, Mapping) else {}
+    merged[TURN_ID_HEADER] = turn_id
+    return {**config, "headers": merged}
+
+
 @asynccontextmanager
 async def server_streams(
     config: Mapping[str, Any],
@@ -805,6 +817,7 @@ async def reprobe_connector_failures(
     failures: tuple[ConnectorCapabilityFailure, ...],
     derived_servers: Mapping[str, Mapping[str, Any]],
     inherited_env: Mapping[str, str] | None = None,
+    turn_id: str | None = None,
 ) -> tuple[ConnectorCapabilityFailure, ...]:
     """Re-dial the connectors a boot probe could not reach; return what still fails.
 
@@ -837,6 +850,7 @@ async def reprobe_connector_failures(
         if not isinstance(config, Mapping):
             still_failing.append(failure)
             return
+        config = stamp_turn_id(config, turn_id)
         try:
             await _probe_server(
                 config,

@@ -2157,6 +2157,58 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/channel-turns": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Open Channel Turn */
+        post: operations["open_channel_turn_channel_turns_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/channel-turns/{turn_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Get Channel Turn */
+        get: operations["get_channel_turn_channel_turns__turn_id__get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        /** Patch Channel Turn */
+        patch: operations["patch_channel_turn_channel_turns__turn_id__patch"];
+        trace?: never;
+    };
+    "/channel-turns/{turn_id}/usage": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Record Channel Turn Usage */
+        post: operations["record_channel_turn_usage_channel_turns__turn_id__usage_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/channels/admission": {
         parameters: {
             query?: never;
@@ -2560,6 +2612,95 @@ export interface paths {
         put?: never;
         post?: never;
         delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/coworker-teams": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** List Coworker Teams */
+        get: operations["list_coworker_teams_coworker_teams_get"];
+        put?: never;
+        /** Create Coworker Team */
+        post: operations["create_coworker_team_coworker_teams_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/coworker-teams/backfill": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Backfill Coworker Teams */
+        post: operations["backfill_coworker_teams_coworker_teams_backfill_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/coworker-teams/{team_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Get Coworker Team */
+        get: operations["get_coworker_team_coworker_teams__team_id__get"];
+        put?: never;
+        post?: never;
+        /** Delete Coworker Team */
+        delete: operations["delete_coworker_team_coworker_teams__team_id__delete"];
+        options?: never;
+        head?: never;
+        /** Patch Coworker Team */
+        patch: operations["patch_coworker_team_coworker_teams__team_id__patch"];
+        trace?: never;
+    };
+    "/coworker-teams/{team_id}/work-types": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Create Coworker Work Type */
+        post: operations["create_coworker_work_type_coworker_teams__team_id__work_types_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/coworker-teams/{team_id}/work-types/{work_type_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        /** Upsert Coworker Work Type */
+        put: operations["upsert_coworker_work_type_coworker_teams__team_id__work_types__work_type_id__put"];
+        post?: never;
+        /** Delete Coworker Work Type */
+        delete: operations["delete_coworker_work_type_coworker_teams__team_id__work_types__work_type_id__delete"];
         options?: never;
         head?: never;
         patch?: never;
@@ -6153,6 +6294,8 @@ export interface components {
             kind: string;
             slack?: components["schemas"]["SlackEvidence"] | null;
         };
+        /** @enum {string} */
+        AdmissionMode: "allow" | "deny";
         /**
          * AdmissionOut
          * @description The admission answer.
@@ -8662,6 +8805,100 @@ export interface components {
              */
             ttl_s?: number;
         };
+        /** ChannelTurnOpen */
+        ChannelTurnOpen: {
+            /**
+             * Agent Id
+             * Format: uuid
+             */
+            agent_id: string;
+            /** Event Id */
+            event_id: string;
+            /** Id */
+            id?: string | null;
+            /** Model Id */
+            model_id?: string | null;
+            /** Surface */
+            surface: string;
+        };
+        /** ChannelTurnOut */
+        ChannelTurnOut: {
+            /**
+             * Agent Id
+             * Format: uuid
+             */
+            agent_id: string;
+            /** Cache Write Tokens */
+            cache_write_tokens: number;
+            /** Cached Input Tokens */
+            cached_input_tokens: number;
+            /** Ended At */
+            ended_at: string | null;
+            /**
+             * Id
+             * Format: uuid
+             */
+            id: string;
+            /** Input Tokens */
+            input_tokens: number;
+            /** Model Id */
+            model_id: string | null;
+            /** Outcome */
+            outcome: string | null;
+            /** Output Tokens */
+            output_tokens: number;
+            /** Replied At */
+            replied_at: string | null;
+            /** Segments */
+            segments: {
+                [key: string]: unknown;
+            }[];
+            /**
+             * Started At
+             * Format: date-time
+             */
+            started_at: string;
+            /** Surface */
+            surface: string;
+        };
+        /** ChannelTurnPatch */
+        ChannelTurnPatch: {
+            /** Agent Id */
+            agent_id?: string | null;
+            /** Ended At */
+            ended_at?: string | null;
+            /** Event Id */
+            event_id?: string | null;
+            /** Outcome */
+            outcome: string;
+            /** Replied At */
+            replied_at?: string | null;
+            /** Surface */
+            surface?: string | null;
+        };
+        /** ChannelTurnUsage */
+        ChannelTurnUsage: {
+            /** Agent Id */
+            agent_id?: string | null;
+            /** Cache Write Tokens */
+            cache_write_tokens: number;
+            /** Cached Input Tokens */
+            cached_input_tokens: number;
+            /** Event Id */
+            event_id?: string | null;
+            /** Input Tokens */
+            input_tokens: number;
+            /** Model Id */
+            model_id?: string | null;
+            /** Models */
+            models?: components["schemas"]["UsageModel"][];
+            /** Output Tokens */
+            output_tokens: number;
+            /** Segment Id */
+            segment_id: string;
+            /** Surface */
+            surface?: string | null;
+        };
         /**
          * ClusterMessageReplyAck
          * @description Acknowledgement for one idempotently stored relay event.
@@ -9045,6 +9282,307 @@ export interface components {
             start: string;
             /** Total Usd */
             total_usd: number;
+        };
+        /** CoworkerTeamBackfillIn */
+        CoworkerTeamBackfillIn: {
+            /**
+             * Batch Size
+             * @default 500
+             */
+            batch_size?: number;
+        };
+        /** CoworkerTeamBackfillOut */
+        CoworkerTeamBackfillOut: {
+            /** Legacy Policies Reconciled */
+            legacy_policies_reconciled: number;
+            /** Remaining */
+            remaining: number;
+            /** Skipped Deleted Work Type */
+            skipped_deleted_work_type: number;
+            /** Skipped No Team */
+            skipped_no_team: number;
+            /** Teams Created */
+            teams_created: number;
+            /** Work Items Untyped */
+            work_items_untyped: number;
+            /** Work Items Updated */
+            work_items_updated: number;
+            /** Work Types Created */
+            work_types_created: number;
+        };
+        /** CoworkerTeamConflict */
+        CoworkerTeamConflict: {
+            detail: components["schemas"]["CoworkerTeamConflictDetail"];
+        };
+        /** CoworkerTeamConflictDetail */
+        CoworkerTeamConflictDetail: {
+            /**
+             * Code
+             * @constant
+             */
+            code: "team_version_conflict";
+            current: components["schemas"]["CoworkerTeamOut"];
+            /** Current Version */
+            current_version: number;
+        };
+        /** CoworkerTeamCreateIn */
+        CoworkerTeamCreateIn: {
+            /**
+             * Default Autonomy Level
+             * @default 2
+             */
+            default_autonomy_level?: number;
+            /**
+             * Default Question Policy
+             * @default
+             */
+            default_question_policy?: string;
+            /**
+             * Description
+             * @default
+             */
+            description?: string;
+            /** Member Agent Ids */
+            member_agent_ids?: string[];
+            /** Name */
+            name: string;
+            /** Owner Principal Ids */
+            owner_principal_ids?: string[];
+            /** Scopes */
+            scopes?: components["schemas"]["CoworkerTeamScopeIn"][];
+            /** Slug */
+            slug: string;
+        };
+        /** CoworkerTeamListOut */
+        CoworkerTeamListOut: {
+            /** Items */
+            items: components["schemas"]["CoworkerTeamOut"][];
+        };
+        /** CoworkerTeamMemberOut */
+        CoworkerTeamMemberOut: {
+            /**
+             * Agent Id
+             * Format: uuid
+             */
+            agent_id: string;
+            /** Agent Name */
+            agent_name: string;
+            /**
+             * Assigned At
+             * Format: date-time
+             */
+            assigned_at: string;
+        };
+        /** CoworkerTeamOut */
+        CoworkerTeamOut: {
+            /** Always Ask */
+            always_ask: string;
+            /** Answer Surfaces */
+            answer_surfaces: ("github" | "slack" | "console")[];
+            /**
+             * Created At
+             * Format: date-time
+             */
+            created_at: string;
+            /** Default Autonomy Level */
+            default_autonomy_level: number;
+            /** Default Question Policy */
+            default_question_policy: string;
+            /** Description */
+            description: string;
+            /**
+             * Id
+             * Format: uuid
+             */
+            id: string;
+            /** Levels */
+            levels: components["schemas"]["FactoryAutonomyLevelOut"][];
+            /** Members */
+            members: components["schemas"]["CoworkerTeamMemberOut"][];
+            /** Memory Scope Key */
+            memory_scope_key: string;
+            /** Name */
+            name: string;
+            /** Owners */
+            owners: components["schemas"]["CoworkerTeamOwnerOut"][];
+            /** Policy Version */
+            policy_version: number;
+            /** Scopes */
+            scopes: components["schemas"]["CoworkerTeamScopeOut"][];
+            /** Slug */
+            slug: string;
+            /**
+             * Tenant Id
+             * Format: uuid
+             */
+            tenant_id: string;
+            /** Updated At */
+            updated_at: string | null;
+            updated_by: components["schemas"]["FactoryAutonomyActorOut"] | null;
+            /** Version */
+            version: number;
+            /** Work Types */
+            work_types: components["schemas"]["CoworkerWorkTypeOut"][];
+        };
+        /** CoworkerTeamOwnerOut */
+        CoworkerTeamOwnerOut: {
+            /** Display Name */
+            display_name: string | null;
+            /** Email */
+            email: string | null;
+            /**
+             * Principal Id
+             * Format: uuid
+             */
+            principal_id: string;
+        };
+        /** CoworkerTeamPatchIn */
+        CoworkerTeamPatchIn: {
+            /** Default Autonomy Level */
+            default_autonomy_level?: number | null;
+            /** Default Question Policy */
+            default_question_policy?: string | null;
+            /** Description */
+            description?: string | null;
+            /** Expected Version */
+            expected_version: number;
+            /** Member Agent Ids */
+            member_agent_ids?: string[] | null;
+            /** Name */
+            name?: string | null;
+            /** Owner Principal Ids */
+            owner_principal_ids?: string[] | null;
+            /** Scopes */
+            scopes?: components["schemas"]["CoworkerTeamScopeIn"][] | null;
+        };
+        /** CoworkerTeamRefusal */
+        CoworkerTeamRefusal: {
+            detail: components["schemas"]["CoworkerTeamRefusalDetail"];
+        };
+        /** CoworkerTeamRefusalDetail */
+        CoworkerTeamRefusalDetail: {
+            /**
+             * Code
+             * @enum {string}
+             */
+            code: "coworker_team_not_found" | "work_type_not_found" | "agent_not_found" | "principal_not_found" | "team_slug_exists" | "work_type_slug_exists" | "agent_already_assigned" | "trigger_conflict" | "work_type_in_use" | "team_in_use" | "team_has_members" | "repository_not_bound";
+            /** Message */
+            message: string;
+        };
+        /** CoworkerTeamScopeIn */
+        CoworkerTeamScopeIn: {
+            /** Display Name */
+            display_name: string;
+            /** External Id */
+            external_id: string;
+            /**
+             * Host
+             * @default
+             */
+            host?: string;
+            /** Provider Kind */
+            provider_kind: string;
+            resource_kind: components["schemas"]["ScopeKind"];
+        };
+        /** CoworkerTeamScopeOut */
+        CoworkerTeamScopeOut: {
+            /** Display Name */
+            display_name: string;
+            /** External Id */
+            external_id: string;
+            /** Host */
+            host: string;
+            /**
+             * Id
+             * Format: uuid
+             */
+            id: string;
+            /** Provider Kind */
+            provider_kind: string;
+            resource_kind: components["schemas"]["ScopeKind"];
+        };
+        /** CoworkerWorkTypeIn */
+        CoworkerWorkTypeIn: {
+            /** Acceptable Result */
+            acceptable_result: string;
+            /** @default allow */
+            admission_mode?: components["schemas"]["AdmissionMode"];
+            /** Admission Rule */
+            admission_rule: string;
+            /**
+             * Autonomy Override
+             * @default inherit
+             */
+            autonomy_override?: "inherit" | number;
+            /** Expected Version */
+            expected_version: number;
+            /** Name */
+            name: string;
+            /** Objective */
+            objective: string;
+            /** Question Policy */
+            question_policy?: string | null;
+            /** Slug */
+            slug: string;
+            /** Triggers */
+            triggers?: components["schemas"]["CoworkerWorkTypeTriggerIn"][];
+        };
+        /** CoworkerWorkTypeOut */
+        CoworkerWorkTypeOut: {
+            /** Acceptable Result */
+            acceptable_result: string;
+            admission_mode: components["schemas"]["AdmissionMode"];
+            /** Admission Rule */
+            admission_rule: string;
+            /** Autonomy Override */
+            autonomy_override: "inherit" | number;
+            effective_autonomy: components["schemas"]["FactoryAutonomyEffectiveOut"];
+            /** Effective Question Policy */
+            effective_question_policy: string;
+            /**
+             * Id
+             * Format: uuid
+             */
+            id: string;
+            /** Name */
+            name: string;
+            /** Objective */
+            objective: string;
+            /** Question Policy */
+            question_policy: string | null;
+            /** Slug */
+            slug: string;
+            /** Triggers */
+            triggers: components["schemas"]["CoworkerWorkTypeTriggerOut"][];
+            /** Updated At */
+            updated_at: string | null;
+            updated_by: components["schemas"]["FactoryAutonomyActorOut"] | null;
+        };
+        /** CoworkerWorkTypeTriggerIn */
+        CoworkerWorkTypeTriggerIn: {
+            /**
+             * Enabled
+             * @default true
+             */
+            enabled?: boolean;
+            repository?: components["schemas"]["FactoryAutonomyRepositoryIn"] | null;
+            trigger_kind: components["schemas"]["TriggerKind"];
+            /** Workflow Id */
+            workflow_id?: number | null;
+        };
+        /** CoworkerWorkTypeTriggerOut */
+        CoworkerWorkTypeTriggerOut: {
+            /** Enabled */
+            enabled: boolean;
+            /**
+             * Id
+             * Format: uuid
+             */
+            id: string;
+            repository: components["schemas"]["FactoryAutonomyRepositoryOut"] | null;
+            trigger_kind: components["schemas"]["TriggerKind"];
+            /** Workflow Id */
+            workflow_id: number | null;
         };
         /** CredentialFact */
         CredentialFact: {
@@ -14155,6 +14693,8 @@ export interface components {
             /** Version */
             version: number;
         };
+        /** @enum {string} */
+        ScopeKind: "repository" | "tracker" | "connection";
         /**
          * ScopeOut
          * @description ``proceed`` (with ``reason`` and ``effective``) or ``decision_pending``
@@ -14766,6 +15306,8 @@ export interface components {
             /** Transfer Id */
             transfer_id: string;
         };
+        /** @enum {string} */
+        TriggerKind: "label" | "ci_workflow" | "slack_kickoff" | "manual_api";
         /**
          * TurnAccepted
          * @description The ingress receipt. `duplicate` says whether THIS request enqueued.
@@ -14994,6 +15536,19 @@ export interface components {
             status: string;
             /** Stored */
             stored: number[];
+        };
+        /** UsageModel */
+        UsageModel: {
+            /** Cache Write Tokens */
+            cache_write_tokens: number;
+            /** Cached Input Tokens */
+            cached_input_tokens: number;
+            /** Input Tokens */
+            input_tokens: number;
+            /** Model */
+            model: string;
+            /** Output Tokens */
+            output_tokens: number;
         };
         /** UsageReport */
         UsageReport: {
@@ -15280,6 +15835,8 @@ export interface components {
             automatic_retries_used: number;
             /** Automatic Retry Limit */
             automatic_retry_limit: number;
+            /** Autonomy Level At Intake */
+            autonomy_level_at_intake?: number | null;
             /** Cancelled At */
             cancelled_at: string | null;
             ci: components["schemas"]["WorkItemCiOut"] | null;
@@ -15336,6 +15893,8 @@ export interface components {
              * @enum {string}
              */
             state: "queued" | "waiting" | "running" | "cancellation_requested" | "cancelled" | "expired" | "failed" | "awaiting_approval" | "publishing" | "published" | "completed_unpublished";
+            /** Team Id */
+            team_id?: string | null;
             /** Tenant Id */
             tenant_id?: string | null;
             /** Title */
@@ -15348,6 +15907,7 @@ export interface components {
             updated_at: string;
             /** Waiting On People */
             waiting_on_people: boolean;
+            work_type?: components["schemas"]["WorkItemWorkTypeOut"] | null;
         };
         /** WorkItemPrOut */
         WorkItemPrOut: {
@@ -15703,6 +16263,26 @@ export interface components {
              * @default 0
              */
             tokens?: number;
+        };
+        /**
+         * WorkItemWorkTypeOut
+         * @description The co-worker work type stamped on the WorkItem at admission (ADR 0307).
+         */
+        WorkItemWorkTypeOut: {
+            /**
+             * Id
+             * Format: uuid
+             */
+            id: string;
+            /** Name */
+            name: string;
+            /** Slug */
+            slug: string;
+            /**
+             * Source
+             * @enum {string}
+             */
+            source: "admitted" | "derived_backfill";
         };
         /** WorkloadExchangeRequest */
         WorkloadExchangeRequest: {
@@ -20984,6 +21564,146 @@ export interface operations {
             };
         };
     };
+    open_channel_turn_channel_turns_post: {
+        parameters: {
+            query?: never;
+            header?: {
+                "X-Curie-Worker-Token"?: string | null;
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ChannelTurnOpen"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_channel_turn_channel_turns__turn_id__get: {
+        parameters: {
+            query?: never;
+            header?: {
+                "x-api-key"?: string | null;
+            };
+            path: {
+                turn_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ChannelTurnOut"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    patch_channel_turn_channel_turns__turn_id__patch: {
+        parameters: {
+            query?: never;
+            header?: {
+                "X-Curie-Worker-Token"?: string | null;
+            };
+            path: {
+                turn_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ChannelTurnPatch"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ChannelTurnOut"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    record_channel_turn_usage_channel_turns__turn_id__usage_post: {
+        parameters: {
+            query?: never;
+            header?: {
+                "X-Curie-Worker-Token"?: string | null;
+            };
+            path: {
+                turn_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ChannelTurnUsage"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     check_admission_channels_admission_post: {
         parameters: {
             query?: never;
@@ -21585,6 +22305,449 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["ConsoleSignInMethodsOut"];
+                };
+            };
+        };
+    };
+    list_coworker_teams_coworker_teams_get: {
+        parameters: {
+            query?: {
+                agent_id?: string | null;
+            };
+            header?: {
+                "x-api-key"?: string | null;
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CoworkerTeamListOut"];
+                };
+            };
+            /** @description Not found for this credential */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CoworkerTeamRefusal"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    create_coworker_team_coworker_teams_post: {
+        parameters: {
+            query?: never;
+            header?: {
+                "x-api-key"?: string | null;
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["CoworkerTeamCreateIn"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CoworkerTeamOut"];
+                };
+            };
+            /** @description Not found for this credential */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CoworkerTeamRefusal"];
+                };
+            };
+            /** @description Refused; nothing was written */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CoworkerTeamRefusal"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    backfill_coworker_teams_coworker_teams_backfill_post: {
+        parameters: {
+            query?: never;
+            header?: {
+                "x-api-key"?: string | null;
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["CoworkerTeamBackfillIn"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CoworkerTeamBackfillOut"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_coworker_team_coworker_teams__team_id__get: {
+        parameters: {
+            query?: never;
+            header?: {
+                "x-api-key"?: string | null;
+            };
+            path: {
+                team_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CoworkerTeamOut"];
+                };
+            };
+            /** @description Not found for this credential */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CoworkerTeamRefusal"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    delete_coworker_team_coworker_teams__team_id__delete: {
+        parameters: {
+            query: {
+                expected_version: number;
+            };
+            header?: {
+                "x-api-key"?: string | null;
+            };
+            path: {
+                team_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Not found for this credential */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CoworkerTeamRefusal"];
+                };
+            };
+            /** @description `team_version_conflict` or a coded refusal */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CoworkerTeamConflict"] | components["schemas"]["CoworkerTeamRefusal"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    patch_coworker_team_coworker_teams__team_id__patch: {
+        parameters: {
+            query?: never;
+            header?: {
+                "x-api-key"?: string | null;
+            };
+            path: {
+                team_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["CoworkerTeamPatchIn"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CoworkerTeamOut"];
+                };
+            };
+            /** @description Not found for this credential */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CoworkerTeamRefusal"];
+                };
+            };
+            /** @description `team_version_conflict` or a coded refusal */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CoworkerTeamConflict"] | components["schemas"]["CoworkerTeamRefusal"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    create_coworker_work_type_coworker_teams__team_id__work_types_post: {
+        parameters: {
+            query?: never;
+            header?: {
+                "x-api-key"?: string | null;
+            };
+            path: {
+                team_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["CoworkerWorkTypeIn"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CoworkerTeamOut"];
+                };
+            };
+            /** @description Not found for this credential */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CoworkerTeamRefusal"];
+                };
+            };
+            /** @description `team_version_conflict` or a coded refusal */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CoworkerTeamConflict"] | components["schemas"]["CoworkerTeamRefusal"];
+                };
+            };
+            /** @description Validation error or `repository_not_bound` */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"] | components["schemas"]["CoworkerTeamRefusal"];
+                };
+            };
+        };
+    };
+    upsert_coworker_work_type_coworker_teams__team_id__work_types__work_type_id__put: {
+        parameters: {
+            query?: never;
+            header?: {
+                "x-api-key"?: string | null;
+            };
+            path: {
+                team_id: string;
+                work_type_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["CoworkerWorkTypeIn"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CoworkerTeamOut"];
+                };
+            };
+            /** @description Not found for this credential */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CoworkerTeamRefusal"];
+                };
+            };
+            /** @description `team_version_conflict` or a coded refusal */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CoworkerTeamConflict"] | components["schemas"]["CoworkerTeamRefusal"];
+                };
+            };
+            /** @description Validation error or `repository_not_bound` */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"] | components["schemas"]["CoworkerTeamRefusal"];
+                };
+            };
+        };
+    };
+    delete_coworker_work_type_coworker_teams__team_id__work_types__work_type_id__delete: {
+        parameters: {
+            query: {
+                expected_version: number;
+            };
+            header?: {
+                "x-api-key"?: string | null;
+            };
+            path: {
+                team_id: string;
+                work_type_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CoworkerTeamOut"];
+                };
+            };
+            /** @description Not found for this credential */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CoworkerTeamRefusal"];
+                };
+            };
+            /** @description `team_version_conflict` or a coded refusal */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CoworkerTeamConflict"] | components["schemas"]["CoworkerTeamRefusal"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
                 };
             };
         };

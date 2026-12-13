@@ -41,6 +41,7 @@ from curie_api.workitems.lifecycle import (
 
 from . import factory_steering_execution, factory_steering_ledger
 from .config import Settings, get_settings
+from .coworker_policy import AdmissionSignal
 from .factory_conflict_authority import (
     ConflictAuthorityMismatch,
     ConflictPublicationSettled,
@@ -152,6 +153,8 @@ RefusalCode = Literal[
     OwnerRefusalCode,
 ]
 
+type AdmissionRefusalCode = Literal["policy_off", "admission_denied", "trigger_unmatched"]
+
 DispatchResult = WorkItemOutcome | WorkItemConflict
 
 
@@ -193,11 +196,12 @@ class Admission:
     model_auth_mode: ModelAuthMode = "service"
     owner: OwnerContext | None = None
     requester_principal_id: uuid.UUID | None = None
+    admission_signal: AdmissionSignal | None = None
 
 
 @dataclass(frozen=True)
 class DispatchConflict:
-    code: RefusalCode
+    code: RefusalCode | AdmissionRefusalCode
     work_item_id: uuid.UUID | None = None
     request_id: uuid.UUID | None = None
     status: str | None = None

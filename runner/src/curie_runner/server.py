@@ -57,6 +57,7 @@ from aci_protocol import (
 )
 from aiohttp import web
 from aiohttp.typedefs import Handler, Middleware
+from curie_internal.turn_correlation import TURN_USAGE_FRAME
 from curie_telemetry import TRACEPARENT_STREAM_FIELD, extract_trace_context
 from pydantic import ValidationError
 
@@ -607,10 +608,15 @@ async def _event(request: web.Request) -> web.StreamResponse:
             frame, parent=parent, turn_epoch=turn_epoch,
             admission_required=admission_header == "wait",
             progress=progress,
+            turn_correlation=request.headers,
         )
     ) as stream:
         async for line in stream:
             await response.write(line.encode("utf-8"))
+        usage = runner.take_channel_usage()
+        if usage:
+            payload = {"type": TURN_USAGE_FRAME, **usage}
+            await response.write((json.dumps(payload, separators=(",", ":")) + "\n").encode())
     await response.write_eof()
     return response
 

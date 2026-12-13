@@ -9,21 +9,23 @@ import uuid
 from fastapi import APIRouter, Depends, HTTPException
 
 from .. import publication_candidates as ledger
-from ..auth import require_api_key
+from ..auth import CallerTenantDep, require_administrator
 from ..deps import SessionDep
 from ..schemas import publication_candidates as wire
 
 router = APIRouter(
     prefix="/work-items/{work_item_id}/publication-candidates",
     tags=["publication-candidates"],
-    dependencies=[Depends(require_api_key)],
+    dependencies=[Depends(require_administrator)],
 )
 
 
 @router.get("", response_model=wire.CandidatePublicList)
-async def list_candidates(work_item_id: uuid.UUID, session: SessionDep) -> wire.CandidatePublicList:
+async def list_candidates(
+    work_item_id: uuid.UUID, session: SessionDep, tenant_id: CallerTenantDep
+) -> wire.CandidatePublicList:
     try:
-        result = await ledger.list_metadata(session, work_item_id)
+        result = await ledger.list_metadata(session, work_item_id, tenant_id=tenant_id)
     except ledger.CandidateRefusal as refusal:
         await session.rollback()
         raise HTTPException(refusal.status, {"code": refusal.code}) from None

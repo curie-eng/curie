@@ -89,6 +89,7 @@ from .routers import (
     bundles,
     channel_identities,
     channel_read,
+    channel_turns,
     channels,
     cluster_message_replies,
     coding_instructions,
@@ -97,6 +98,8 @@ from .routers import (
     connector_proofs,
     console,
     control,
+    coworker_team_backfill,
+    coworker_teams,
     deploy_targets,
     deployments,
     directory,
@@ -1000,11 +1003,14 @@ def create_app(
     app.include_router(channel_read.internal_router)
     app.include_router(work_items.router)
     app.include_router(factory_autonomy.router)
+    app.include_router(coworker_teams.router)
+    app.include_router(coworker_team_backfill.router)
     app.include_router(factory_decisions.router)
     app.include_router(factory_facts.router)
     app.include_router(factory_status.router)
     app.include_router(forge_credential_health.router)
     app.include_router(turn_progress.router)
+    app.include_router(channel_turns.router)
     app.include_router(work_item_outcomes.router)
     app.include_router(cluster_message_replies.router)
     app.include_router(cluster_message_replies.internal_router)

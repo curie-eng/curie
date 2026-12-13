@@ -75,7 +75,6 @@ from .factory_notices import (
 )
 from .factory_retry_policy import RetrySafety, condition_text
 from .models import (
-    Agent,
     Approval,
     ExecutionRequest,
     ExecutionRequestPhaseReport,
@@ -939,10 +938,19 @@ async def load_outcomes(
     agent_id: uuid.UUID | None,
     limit: int,
     settings: Settings,
+    tenant_id: uuid.UUID | None = None,
 ) -> tuple[list[WorkItemOutcomeOut], bool]:
-    """Newest-updated first; fetches ``limit + 1`` to report truncation."""
+    """Newest-updated first; fetches ``limit + 1`` to report truncation.
+
+    When ``tenant_id`` is set (a principal-bound console session), rows are
+    filtered in SQL by ``WorkItem.tenant_id == tenant_id`` before any limit or
+    projection runs, excluding both other tenants' items and legacy rows whose
+    ``tenant_id`` is NULL.
+    """
 
     query = select(WorkItem).order_by(WorkItem.updated_at.desc(), WorkItem.id)
+    if tenant_id is not None:
+        query = query.where(WorkItem.tenant_id == tenant_id)
     if agent_id is not None:
         query = query.where(WorkItem.agent_id == agent_id)
     items = list((await session.scalars(query.limit(limit + 1))).all())
@@ -957,29 +965,30 @@ async def load_outcome(
     *,
     agent_id: uuid.UUID | None,
     settings: Settings,
-    principal_tenant_id: uuid.UUID | None,
+    tenant_id: uuid.UUID | None = None,
+    include_decision: bool = True,
 ) -> tuple[WorkItemOutcomeOut, WorkItem, ThreadPublicationLineage | None] | None:
-    """None when missing OR scoped to another agent, so both 404 identically.
+    """None when missing, scoped to another agent, or outside ``tenant_id``, so
+    all three 404 identically without loading or projecting any related rows.
 
-    ``principal_tenant_id`` is the tenant of the principal-bound console
-    session reading, None for the platform key or a session bound to no
-    principal. A principal sees the decision (ADR 0299) only on an agent of
-    its own tenant, the rule the decision route applies; every other field is
-    unchanged.
+    ``tenant_id`` is the tenant of a principal-bound console session, or None
+    for the platform key and login-code console sessions. Filtering in SQL on
+    ``WorkItem.tenant_id == tenant_id`` excludes both foreign-tenant rows and
+    legacy ``tenant_id IS NULL`` rows before ``_views`` or decision reads run.
     """
 
-    item = await session.get(WorkItem, work_item_id)
-    if item is None or (agent_id is not None and item.agent_id != agent_id):
+    query = select(WorkItem).where(WorkItem.id == work_item_id)
+    if tenant_id is not None:
+        query = query.where(WorkItem.tenant_id == tenant_id)
+    if agent_id is not None:
+        query = query.where(WorkItem.agent_id == agent_id)
+    item = await session.scalar(query)
+    if item is None:
         return None
     ((view, lineage),) = await _views(session, [item], settings)
-    if principal_tenant_id is not None:
-        agent_tenant = await session.scalar(
-            select(Agent.tenant_id).where(Agent.id == item.agent_id)
-        )
-        if agent_tenant is None or agent_tenant != principal_tenant_id:
-            return view, item, lineage
-    found = await factory_decisions.decision_view(session, item.id)
-    view.decision = None if found is None else decision_out(found, view.tracker.url)
+    if include_decision:
+        found = await factory_decisions.decision_view(session, item.id)
+        view.decision = None if found is None else decision_out(found, view.tracker.url)
     return view, item, lineage
 
 

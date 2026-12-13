@@ -7,6 +7,11 @@ Status: Accepted
 **Amended by [ADR-0304](0304-a-factory-ask-is-addressed-to-a-person.md)** in
 Decision clause 3, for addressing a work-item decision.
 
+**Amended by [ADR-0307](0307-coworker-teams-and-work-types.md)** in
+Decision clauses 1, 2, and 3, so co-worker teams and work types are the sole
+authority for autonomy policy, admission, publication scope verification, and
+always-allow updates.
+
 The maintainer explicitly approved this decision as written on 2026-12-03 and
 authorized publishing it as Accepted before any implementation, under
 [ADR 0085](0085-acceptance-not-implementation-authorizes-an-adr.md) as amended
