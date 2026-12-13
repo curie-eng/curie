@@ -564,6 +564,11 @@ pub(crate) enum LocalAction {
         #[command(subcommand)]
         verb: RemediationQualificationCommand<LocalObservabilityConn>,
     },
+    /// Co-worker teams administration (`POST /coworker-teams/backfill`, ADR 0307).
+    CoworkerTeams {
+        #[command(subcommand)]
+        verb: CoworkerTeamsCommand<LocalObservabilityConn>,
+    },
     /// The human-in-the-loop plane: list and resolve pending approval records,
     /// and view or set the tools whose calls require approval. Which channel an
     /// approval posts to, and who may resolve it, come from the agent's approval
