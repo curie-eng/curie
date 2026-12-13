@@ -32,8 +32,9 @@ from typing import Any
 
 import httpx
 import pytest
-from curie_api import factory_scheduled_intake
+from curie_api import coworker_policy, factory_scheduled_intake
 from curie_api.config import get_settings, parse_scheduled_sources
+from curie_api.coworker_policy import AdmissionGranted, AdmissionRefused, AdmissionSignal
 from curie_api.factory_autonomy import (
     AutonomyLevel,
     BoundWorkflow,
@@ -377,6 +378,40 @@ def scheduled(
     runs, policy = FakeRuns(), FakePolicy()
     monkeypatch.setattr(factory_scheduled_intake, "policy_settings", lambda _settings: policy)
     monkeypatch.setattr(factory_scheduled_intake, "scheduled_runs", lambda *_a, **_k: runs)
+
+    async def fake_resolve_admission(
+        sessions: async_sessionmaker[Any], agent_id: uuid.UUID, signal: AdmissionSignal
+    ) -> AdmissionGranted | AdmissionRefused:
+        from curie_api.factory_autonomy_store import WorkflowNotEnrolled
+
+        store = factory_scheduled_intake.policy_settings(sessions)
+        if store is None or signal.workflow is None:
+            return AdmissionRefused("trigger_unmatched")
+        if store is policy:
+            return AdmissionGranted(
+                team_id=uuid.UUID(int=0),
+                work_type_id=uuid.UUID(int=0),
+                work_type_slug="scheduled-ci-repair",
+                level=AutonomyLevel.TRUSTED,
+                source="override",
+                policy_version=7,
+            )
+        try:
+            effective = await store.resolve(agent_id, signal.workflow)
+        except WorkflowNotEnrolled:
+            return AdmissionRefused("trigger_unmatched")
+        if effective.level == AutonomyLevel.OFF:
+            return AdmissionRefused("policy_off")
+        return AdmissionGranted(
+            team_id=uuid.UUID(int=0),
+            work_type_id=uuid.UUID(int=0),
+            work_type_slug="scheduled-ci-repair",
+            level=effective.level,
+            source=effective.source,
+            policy_version=effective.version,
+        )
+
+    monkeypatch.setattr(coworker_policy, "resolve_admission", fake_resolve_admission)
     _configure(monkeypatch, tmp_path)
     yield Scheduled(client, github, hub, runs, policy)
 
