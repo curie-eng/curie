@@ -88,6 +88,7 @@ async def create_agent(session: AsyncSession, data: AgentCreate) -> Agent:
                 adapter=data.channel.adapter,
                 # A tracker surface's label is set when it is bound (#4361).
                 trigger_label=data.channel.trigger_label,
+                reply_wire_version=data.channel.reply_wire_version,
             )
         ],
         repo_full_name=data.repo_full_name,

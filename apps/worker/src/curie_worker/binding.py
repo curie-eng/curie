@@ -371,7 +371,8 @@ SELECT a.id AS agent_id,
        c.kind AS kind,
        c.address AS address,
        c.endpoint AS endpoint,
-       c.adapter AS adapter
+       c.adapter AS adapter,
+       c.reply_wire_version AS reply_wire_version
 FROM {schema}.agents a
 JOIN {schema}.agent_channels c ON c.agent_id = a.id
 JOIN {schema}.deployments d ON d.agent_id = a.id AND d.status = 'active'
@@ -445,7 +446,8 @@ SELECT a.id AS agent_id,
        c.kind AS kind,
        c.address AS address,
        c.endpoint AS endpoint,
-       c.adapter AS adapter
+       c.adapter AS adapter,
+       c.reply_wire_version AS reply_wire_version
 FROM {schema}.agents a
 JOIN {schema}.agent_channels c ON c.agent_id = a.id
 WHERE c.kind = :kind AND c.address = :address
@@ -592,6 +594,9 @@ class ResolvedDeployment(BaseModel):
     # any other kind sets both or neither (`agent_channels_route_ck`).
     endpoint: str | None = None
     adapter: str | None = None
+    # NULL keeps pause notices on the previous reply wire. "1.5" includes
+    # pending_approval_id. Read from agent_channels.reply_wire_version.
+    reply_wire_version: str | None = None
     # Whether this agent's bindings share one general-state namespace, or each
     # get their own (#1525 follow-up). Read fresh per resolve, so flipping it
     # takes effect on the very next turn -- there is no cached copy anywhere

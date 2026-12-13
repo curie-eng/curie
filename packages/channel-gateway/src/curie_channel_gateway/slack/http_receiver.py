@@ -164,6 +164,10 @@ class _TurnAccepted(_Frozen):
     duplicate: bool
     # Absent when the API names no slot; present, it must be a valid slot.
     reply_ref: Annotated[str, BeforeValidator(_slot)] | None = None
+    # HTTP identity echo on the receipt. Display only; the receiver does not use it.
+    tenant_id: str | None = None
+    subject: str | None = None
+    principal_id: str | None = None
 
     @model_validator(mode="before")
     @classmethod

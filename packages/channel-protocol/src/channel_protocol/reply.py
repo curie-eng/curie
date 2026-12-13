@@ -58,9 +58,14 @@ ADR-0227):
 - **1.4** (``PLAIN_REPLY_WIRE_VERSION``) is an opt-in text-only update or post
   with ``text_mode: "plain"``; adapters display its text without markup.
 
+- **1.5** (``PENDING_APPROVAL_REPLY_WIRE_VERSION``) is a text update that may
+  carry ``pending_approval_id``. A plain notice on this wire still uses
+  ``text_mode: "plain"``. The field is correlation only.
+
 The version is ``"1.1"`` when the body carries ``delivery_id`` without
 ``text_mode``, ``"1.2"`` for verbatim updates, ``"1.3"`` for a replace
-edit or a private post, and ``"1.4"`` for plain-text updates or posts.
+edit or a private post, ``"1.4"`` for plain-text updates or posts, and
+``"1.5"`` for a text update that names a pending approval.
 A body carrying ``progress`` carries
 ``delivery_id``, except 1.3 and 1.4 bodies, which are refused for their own
 shapes before that rule. ``turn.status`` and ``turn.completed`` have no 1.1 field and are
@@ -103,12 +108,13 @@ from pydantic_core import PydanticCustomError
 from .models import OutboundMessage
 from .progress import ProgressCard, ProgressMilestone
 
-ReplyWireVersion = Literal["1.0", "1.1", "1.2", "1.3", "1.4"]
+ReplyWireVersion = Literal["1.0", "1.1", "1.2", "1.3", "1.4", "1.5"]
 REPLY_WIRE_VERSION: Literal["1.0"] = "1.0"
 PROGRESS_REPLY_WIRE_VERSION: Literal["1.1"] = "1.1"
 VERBATIM_REPLY_WIRE_VERSION: Literal["1.2"] = "1.2"
 SCOPED_REPLY_WIRE_VERSION: Literal["1.3"] = "1.3"
 PLAIN_REPLY_WIRE_VERSION: Literal["1.4"] = "1.4"
+PENDING_APPROVAL_REPLY_WIRE_VERSION: Literal["1.5"] = "1.5"
 _STRICT = ConfigDict(extra="forbid")
 
 DeliveryId = Annotated[
@@ -121,7 +127,8 @@ DeliveryId = Annotated[
 # than sent as null: a 1.0-built adapter's closed models refuse an unknown key
 # even when its value is null.
 _OPTIONAL_WIRE_FIELDS = (
-    "delivery_id", "progress", "text_mode", "message_mode", "audience_user", "plain_notice"
+    "delivery_id", "progress", "text_mode", "message_mode", "audience_user", "plain_notice",
+    "pending_approval_id",
 )
 _DELIVERY_ID_DESCRIPTION = (
     "Reply wire 1.1. The platform-minted idempotency key of this one post or edit; "
@@ -209,6 +216,32 @@ class _DeliveredEvent(_ReplyEventBase):
         # progress rules and over the 1.2 text_mode rule, which run later.
         if self.version == PLAIN_REPLY_WIRE_VERSION:
             self._require_plain_shape()
+            return self
+        if self.version == PENDING_APPROVAL_REPLY_WIRE_VERSION:
+            # 1.5 is a 1.0 text update, or a 1.4 plain text update, that may
+            # name a pending approval. Both shapes refuse every other wire's fields.
+            if getattr(self, "text_mode", None) == "plain":
+                self._require_plain_shape()
+            elif getattr(self, "text_mode", None) is not None or not getattr(self, "text", None):
+                raise PydanticCustomError(
+                    "reply_wire_version",
+                    "reply wire 1.5 is a text update: nonempty text, "
+                    "with text_mode plain or omitted",
+                )
+            delivery_id, progress = self._progress_wire()
+            if (
+                delivery_id is not None
+                or progress is not None
+                or getattr(self, "message", None) is not None
+                or getattr(self, "settled", None) is not None
+                or getattr(self, "nav", None) is not None
+                or getattr(self, "message_mode", None) is not None
+            ):
+                raise PydanticCustomError(
+                    "reply_wire_version",
+                    "reply wire 1.5 carries pending_approval_id on a text update, "
+                    "not delivery_id, progress, message, settled, nav or message_mode",
+                )
             return self
         if self.version == SCOPED_REPLY_WIRE_VERSION:
             self._require_scoped_shape()
@@ -300,6 +333,16 @@ class ReplyUpdate(_DeliveredEvent):
         description="Reply wire 1.2 verbatim or 1.4 plain-text rendering.",
     )
     plain_notice: PlainNotice | None = None
+    # The approval the requester's pause notice is waiting on. Omitted otherwise.
+    # Adapters bind to it without parsing the notice text. It does not grant authority.
+    pending_approval_id: str | None = Field(
+        default=None,
+        description=(
+            "Set on the requester's paused reply.update, including when the card "
+            "is delivered by approver direct message. Display and correlation for "
+            "the adapter that received the notice."
+        ),
+    )
     message_mode: Literal["replace"] | None = Field(
         default=None,
         description=(
@@ -371,7 +414,9 @@ class ReplyUpdate(_DeliveredEvent):
 
     @model_validator(mode="after")
     def _verbatim_is_text_only(self) -> Self:
-        if self.plain_notice is not None and self.version != PLAIN_REPLY_WIRE_VERSION:
+        if self.plain_notice is not None and self.version not in (
+            PLAIN_REPLY_WIRE_VERSION, PENDING_APPROVAL_REPLY_WIRE_VERSION,
+        ):
             raise PydanticCustomError("reply_wire_version", "plain notice requires reply wire 1.4")
         if self.version == VERBATIM_REPLY_WIRE_VERSION:
             if self.text_mode != "verbatim":
@@ -391,7 +436,11 @@ class ReplyUpdate(_DeliveredEvent):
                     "a verbatim update needs nonempty text and no message, settled, "
                     "nav or progress",
                 )
-        elif self.text_mode is not None and self.version != PLAIN_REPLY_WIRE_VERSION:
+        elif self.text_mode == "verbatim" or (
+            self.text_mode == "plain"
+            and self.version
+            not in (PLAIN_REPLY_WIRE_VERSION, PENDING_APPROVAL_REPLY_WIRE_VERSION)
+        ):
             raise PydanticCustomError(
                 "reply_wire_version", "text_mode verbatim requires reply wire 1.2"
             )

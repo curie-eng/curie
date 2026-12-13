@@ -15,6 +15,7 @@ from channel_protocol import (
     scoped_conversation_id,
 )
 from channel_protocol.reply import (
+    PENDING_APPROVAL_REPLY_WIRE_VERSION,
     PLAIN_REPLY_WIRE_VERSION,
     REPLY_WIRE_VERSION,
     NavAffordance,
@@ -22,6 +23,7 @@ from channel_protocol.reply import (
     ReplyAck,
     ReplyTarget,
     ReplyUpdate,
+    ReplyWireVersion,
     TurnCompleted,
 )
 
@@ -290,6 +292,7 @@ async def _reply_for(
     terminal: bool = True,
     plain_text: bool = False,
     plain_notice: PlainNotice | None = None,
+    pending_approval_id: str | None = None,
 ) -> ReplyAck:
     """Deliver platform-authored text for this turn, adopting any minted ref.
 
@@ -327,6 +330,7 @@ async def _reply_for(
         best_effort_unreachable=best_effort_unreachable,
         plain_text=plain_text,
         plain_notice=plain_notice,
+        pending_approval_id=pending_approval_id,
     )
     self._adopt_ref(qevent, ack)
     return ack
@@ -495,6 +499,19 @@ async def _drop_sibling_turn(
     await self._complete(qevent, route, "dropped", telemetry_outcome="interrupted", lease=lease)
 
 
+def _accepts_pending_approval_id(self: Kernel, kind: str, route: TargetRoute) -> bool:
+    """Whether this route's adapter declared support for the pause approval id.
+
+    A sink without the declaration is a previous-release adapter. Its closed
+    reply model rejects an unknown field, so the id stays off the body.
+    """
+
+    check = getattr(self._sink, "accepts_pending_approval_id", None)
+    if check is None:
+        return False
+    return bool(check(kind, route))
+
+
 async def _reply(
     self: Kernel,
     target: ReplyTarget,
@@ -504,16 +521,31 @@ async def _reply(
     best_effort_unreachable: bool = False,
     plain_text: bool = False,
     plain_notice: PlainNotice | None = None,
+    pending_approval_id: str | None = None,
 ) -> ReplyAck:
     """One ``reply.update`` carrying platform-authored text."""
+    # Adapters on wire 1.4 and earlier use closed models. Omit the id unless
+    # this route's sink declares that its adapter accepts the field.
+    if pending_approval_id is not None and not _accepts_pending_approval_id(
+        self, target.kind, route,
+    ):
+        pending_approval_id = None
+    version: ReplyWireVersion
+    if pending_approval_id is not None:
+        version = PENDING_APPROVAL_REPLY_WIRE_VERSION
+    elif plain_text:
+        version = PLAIN_REPLY_WIRE_VERSION
+    else:
+        version = REPLY_WIRE_VERSION
     return await self._sink.emit(
         ReplyUpdate(
-            version=PLAIN_REPLY_WIRE_VERSION if plain_text else REPLY_WIRE_VERSION,
+            version=version,
             event="reply.update",
             target=target,
             text=text,
             text_mode="plain" if plain_text else None,
             plain_notice=plain_notice,
+            pending_approval_id=pending_approval_id,
         ),
         route=route,
         best_effort_unreachable=best_effort_unreachable,

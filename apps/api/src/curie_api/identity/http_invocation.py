@@ -1117,6 +1117,38 @@ class CurrentHttpInvocation:
         """
         return resolved_identity(self.verified_facts())
 
+    def receipt_correlation(self) -> tuple[str, str | None, str | None]:
+        """Tenant, subject and principal for the enqueue receipt. Not authority.
+
+        The registration tenant is always present. The subject is present only
+        when the directory outcome is resolved. The principal id is present
+        only when a principal row was applied. Valid only while this boundary
+        is open.
+        """
+        identity = self.verified_identity()
+        principal = self.principal_ref
+        return (
+            str(self._registration.tenant_id),
+            None if identity is None else identity.subject,
+            None if principal is None else principal.principal_id,
+        )
+
+    def sealed_receipt_identity(self, capsule: str) -> dict[str, str]:
+        """Display fields from the capsule sealed with the original turn.
+
+        A duplicate retry must not substitute a fresh lookup. An unreadable
+        capsule yields nothing, so the receipt omits the echo.
+        """
+        opened = codec.open_invocation_context(capsule, self._runtime._context_keys)
+        if not isinstance(opened, codec.InvocationContextV1):
+            return {}
+        fields = {"tenant_id": str(opened.scope.tenant_id)}
+        if opened.outcome == "resolved" and opened.canonical is not None:
+            fields["subject"] = opened.canonical.subject
+        if opened.principal is not None:
+            fields["principal_id"] = opened.principal.principal_id
+        return fields
+
     def require_original_requester(self) -> None:
         """The original requester, freshly resolved, active and unchanged, or a refusal.
 

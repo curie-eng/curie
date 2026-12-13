@@ -800,6 +800,37 @@ def test_duplicate_receipt_slot_is_decoded_strictly(
     rig.closed()
 
 
+def test_http_identity_receipt_fields_do_not_make_the_turn_unavailable() -> None:
+    """An HTTP-identity receipt is still an accepted turn.
+
+    The three echo keys are display only. An explicit null reply_ref is still
+    not an absent slot.
+    """
+    module = api()
+    identity = {
+        "tenant_id": "00000000-0000-4000-8000-000000000001",
+        "subject": "SyntheticSubject",
+        "principal_id": "00000000-0000-4000-8000-000000000002",
+    }
+
+    async def handler(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json=receipt(**identity))
+
+    rig = HttpRig(handler)
+    result = rig.submit(rig.runtime(module))
+    assert result.status == "accepted" and result.duplicate is False
+    assert result.stream_id == "1700000000000-0"
+    rig.closed()
+
+    async def null_slot(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json=receipt(duplicate=True, reply_ref=None, **identity))
+
+    refused = HttpRig(null_slot)
+    rejected = refused.submit(refused.runtime(module))
+    assert rejected.status == "unavailable" and rejected.reply_ref is None
+    refused.closed()
+
+
 def test_pending_receipt_never_carries_a_slot() -> None:
     """@spec HTTP-INVOCATION-EXECUTION-27: only a permanent receipt names the accepted slot."""
     module = api()

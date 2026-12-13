@@ -328,10 +328,14 @@ def test_signed_email_sender_queues_one_context_in_its_domain_namespace(
             # The same message resubmitted is a duplicate, not a second turn.
             again = _post(client, token, body, proof)
             assert again.status_code == 200, again.text
+            fresh = accepted.json()
             assert again.json() == {
-                "event_id": accepted.json()["event_id"],
-                "stream_id": accepted.json()["stream_id"],
+                "event_id": fresh["event_id"],
+                "stream_id": fresh["stream_id"],
                 "duplicate": True,
+                "tenant_id": fresh["tenant_id"],
+                "subject": fresh["subject"],
+                "principal_id": fresh["principal_id"],
             }
             assert valkey.xrange(runs_stream) == entries
 

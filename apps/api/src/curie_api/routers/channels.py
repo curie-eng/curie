@@ -277,6 +277,12 @@ class TurnAccepted(BaseModel):
     # turn's receipt retains. Serialized only when set, so a caller that submits no
     # slot keeps reading the three-field receipt.
     reply_ref: str | None = None
+    # Display and correlation for the adapter that just admitted the turn.
+    # Set only from an open HTTP identity invocation, and omitted otherwise.
+    # Never authority: resolve and resume keep ignoring a caller-supplied principal.
+    tenant_id: str | None = None
+    subject: str | None = None
+    principal_id: str | None = None
 
 
 # --- shared helpers -----------------------------------------------------------
@@ -610,8 +616,56 @@ def _mint_turn(row: AgentChannel, body: TurnIn, event_id: str) -> QueuedTurn:
     )
 
 
+def _identity_echo(http_invocation: CurrentHttpInvocation | None) -> dict[str, str]:
+    """Receipt fields from an open HTTP identity invocation, or nothing.
+
+    Display and correlation only. ``subject`` is included only when the
+    directory outcome is resolved, and ``principal_id`` only when a principal
+    row was applied.
+    """
+
+    if http_invocation is None:
+        return {}
+    tenant_id, subject, principal_id = http_invocation.receipt_correlation()
+    fields = {"tenant_id": tenant_id}
+    if subject is not None:
+        fields["subject"] = subject
+    if principal_id is not None:
+        fields["principal_id"] = principal_id
+    return fields
+
+
+async def _stored_identity_echo(
+    client: Any,
+    stream: str,
+    current: str,
+    http_invocation: CurrentHttpInvocation | None,
+) -> dict[str, str]:
+    """The identity sealed on the original turn, or nothing if it cannot be read.
+
+    A pending claim has not sealed a turn yet. A readable stream entry is the
+    original capsule, never the retry's fresh lookup.
+    """
+
+    if http_invocation is None or current.startswith("pending:"):
+        return {}
+    rows = await client.xrange(stream, min=current, max=current, count=1)
+    if not rows:
+        return {}
+    fields = {text(name): value for name, value in (rows[0][1] or {}).items()}
+    capsule = fields.get("curie_identity_context_v1")
+    if capsule is None:
+        return {}
+    return http_invocation.sealed_receipt_identity(text(capsule))
+
+
 def _duplicate(
-    event_id: str, current: str, response: Response, *, reply_ref: str = ""
+    event_id: str,
+    current: str,
+    response: Response,
+    *,
+    reply_ref: str = "",
+    identity: dict[str, str] | None = None,
 ) -> TurnAccepted:
     """Answer a delivery someone else owns, from what the claim key holds.
 
@@ -621,12 +675,11 @@ def _duplicate(
     (@spec HTTP-INVOCATION-EXECUTION-27).
     """
 
+    fields = dict(identity or {})
     stream_id = duplicate_stream_id(current, response)
     if stream_id is not None and reply_ref:
-        return TurnAccepted(
-            event_id=event_id, stream_id=stream_id, duplicate=True, reply_ref=reply_ref
-        )
-    return TurnAccepted(event_id=event_id, stream_id=stream_id, duplicate=True)
+        fields["reply_ref"] = reply_ref
+    return TurnAccepted(event_id=event_id, stream_id=stream_id, duplicate=True, **fields)
 
 
 @router.post("/turns/admission", status_code=204, response_class=Response)
@@ -784,6 +837,7 @@ async def _enqueue_turn(
 ) -> TurnAccepted:
     """Use the existing delivery owner inside the caller's live boundary."""
     settings = get_settings()
+    fresh_identity = _identity_echo(http_invocation)
     # One hash of the `delivery_id`, shared by the two names derived from it.
     digest = sha16(body.delivery_id)
     event_id = _event_id(row.id, digest)
@@ -945,7 +999,9 @@ async def _enqueue_turn(
                         current,
                         row.kind,
                     )
-                    return TurnAccepted(event_id=event_id, stream_id=current, duplicate=False)
+                    return TurnAccepted(
+                        event_id=event_id, stream_id=current, duplicate=False, **fresh_identity
+                    )
                 # Branch (c): our lease was re-claimed while we were slow. The other
                 # claimant owns the delivery; we do not enqueue on top of it.
                 slot = ""
@@ -955,7 +1011,10 @@ async def _enqueue_turn(
                         client, key=key, receipt_key=f"{key}:identity",
                         intent_digest=http_invocation.intent_digest,
                     )
-                return _duplicate(event_id, current, response, reply_ref=slot)
+                stored = await _stored_identity_echo(
+                    client, settings.runs_stream, current, http_invocation,
+                )
+                return _duplicate(event_id, current, response, reply_ref=slot, identity=stored)
             except BaseException:
                 await settle_failed_delivery(
                     client,
@@ -977,7 +1036,11 @@ async def _enqueue_turn(
         else:
             held = await client.get(key)
         if held is not None:
-            return _duplicate(event_id, text(held), response, reply_ref=slot)
+            held_text = text(held)
+            stored = await _stored_identity_echo(
+                client, settings.runs_stream, held_text, http_invocation,
+            )
+            return _duplicate(event_id, held_text, response, reply_ref=slot, identity=stored)
 
     response.status_code = status.HTTP_202_ACCEPTED
     return TurnAccepted(event_id=event_id, stream_id=None, duplicate=True)
