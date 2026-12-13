@@ -1,146 +1,1060 @@
-"""Tests for co-worker teams backfill route, reconciliation, and Phase 2 (ADR 0307)."""
+"""Real-Postgres tests for co-worker teams backfill, reconciliation, and route (ADR 0307)."""
 
 from __future__ import annotations
 
+import asyncio
+import os
 import uuid
+from collections.abc import AsyncIterator, Iterator
+from contextlib import asynccontextmanager, contextmanager
+from datetime import UTC, datetime
 from typing import Any
 
 import pytest
-from curie_api import coworker_backfill
-from curie_api.auth import AdministrativeActor, caller_tenant_id, require_administrator
+from coworker_team_support import seed_agent
+from curie_api import coworker_backfill, coworker_team_store
+from curie_api.auth import CONSOLE_SESSION_COOKIE
 from curie_api.config import get_settings
-from curie_api.coworker_backfill import BackfillBatch
+from curie_api.coworker_backfill import Phase1Result
+from curie_api.coworker_team_store import SCHEDULED_CI_REPAIR_SLUG
+from curie_api.crud import console as crud_console
+from curie_api.factory_autonomy import AutonomyLevel, PolicyUpdated
+from curie_api.forges.types import Actor
+from curie_api.models import (
+    DEFAULT_TENANT_ID,
+    CoworkerTeam,
+    CoworkerTeamBackfillState,
+    CoworkerTeamMember,
+    CoworkerWorkType,
+    CoworkerWorkTypeTrigger,
+    FactoryAutonomyPolicy,
+    FactoryAutonomyWorkflow,
+    FactoryScheduledItem,
+    FactorySlackThread,
+    Principal,
+    Tenant,
+    WorkItem,
+)
 from curie_api.routers import coworker_team_backfill
 from curie_internal.sandbox_token import mint
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
+from sqlalchemy import delete, insert, select, text
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
+from sqlalchemy.pool import NullPool
+
+TEST_ORIGIN = "https://testserver"
+TEST_ISSUER = "https://idp.example.com"
 
 
-def _unit_app(*, tenant_id: uuid.UUID | None, override_auth: bool = True) -> FastAPI:
-    app = FastAPI()
-    app.state.sessionmaker = object()
-    app.include_router(coworker_team_backfill.router)
-    if override_auth:
-        app.dependency_overrides[require_administrator] = lambda: AdministrativeActor(
-            kind="platform_key", subject=None
+@asynccontextmanager
+async def _sessions() -> AsyncIterator[async_sessionmaker[AsyncSession]]:
+    engine = create_async_engine(get_settings().database_url, poolclass=NullPool)
+    try:
+        yield async_sessionmaker(engine, expire_on_commit=False)
+    finally:
+        await engine.dispose()
+
+
+async def _reset_backfill_tables(sessions: async_sessionmaker[AsyncSession]) -> None:
+    async with sessions.begin() as session:
+        await session.execute(
+            text(
+                "TRUNCATE curie.coworker_team_backfill_state, curie.coworker_teams, "
+                "curie.factory_autonomy_policies, curie.factory_autonomy_workflows, "
+                "curie.factory_scheduled_items, curie.factory_slack_threads, "
+                "curie.work_items, curie.console_sessions, curie.principals, "
+                "curie.agents CASCADE"
+            )
         )
-        app.dependency_overrides[caller_tenant_id] = lambda: tenant_id
+        await session.execute(delete(Tenant).where(Tenant.id != DEFAULT_TENANT_ID))
+
+
+@contextmanager
+def _oidc_env(issuer: str = TEST_ISSUER) -> Iterator[None]:
+    overrides = {
+        "CURIE_OIDC_ISSUER": issuer,
+        "CURIE_OIDC_AUDIENCE": "curie-example-console",
+        "CURIE_OIDC_JWKS_URL": f"{issuer}/.well-known/jwks.json",
+        "CURIE_OIDC_REDIRECT_URI": f"{TEST_ORIGIN}/console/auth/callback",
+    }
+    previous = {key: os.environ.get(key) for key in overrides}
+    os.environ.update(overrides)
+    get_settings.cache_clear()
+    try:
+        yield
+    finally:
+        for key, value in previous.items():
+            if value is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = value
+        get_settings.cache_clear()
+
+
+def _real_backfill_app(sessions: async_sessionmaker[AsyncSession]) -> FastAPI:
+    app = FastAPI()
+    app.state.sessionmaker = sessions
+    app.include_router(coworker_team_backfill.router)
     return app
 
 
-def test_backfill_route_forwards_tenant_and_batch_size_and_sets_no_store(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    calls: list[tuple[Any, uuid.UUID | None, int]] = []
-
-    async def _fake_batch(
-        sessions: Any, *, tenant_id: uuid.UUID | None, batch_size: int
-    ) -> BackfillBatch:
-        calls.append((sessions, tenant_id, batch_size))
-        return BackfillBatch(
-            teams_created=1,
-            work_types_created=2,
-            legacy_policies_reconciled=1,
-            work_items_updated=10,
-            work_items_untyped=3,
-            skipped_no_team=4,
-            skipped_deleted_work_type=5,
-            remaining=7,
+async def _seed_tenant_with_principal_session(
+    sessions: async_sessionmaker[AsyncSession],
+    *,
+    issuer: str = TEST_ISSUER,
+) -> tuple[uuid.UUID, str]:
+    tenant_id = uuid.uuid4()
+    principal_id = uuid.uuid4()
+    async with sessions.begin() as session:
+        session.add(Tenant(id=tenant_id, deployment_id=f"acme-{tenant_id.hex[:8]}"))
+        await session.flush()
+        principal = Principal(
+            id=principal_id,
+            tenant_id=tenant_id,
+            idp_issuer=issuer,
+            idp_subject=f"sub-{principal_id.hex[:8]}",
+            type="human",
+            status="active",
+            email=f"admin-{principal_id.hex[:6]}@example.com",
+            display_name="Acme Admin",
         )
+        session.add(principal)
+        await session.flush()
+    async with sessions() as session:
+        loaded = await session.get(Principal, principal_id)
+        assert loaded is not None
+        token, _ = await crud_console.create_principal_console_session(session, loaded)
+    return tenant_id, token
 
-    monkeypatch.setattr(coworker_backfill, "backfill_work_items_batch", _fake_batch)
 
-    tenant_a = uuid.uuid4()
-    app_all = _unit_app(tenant_id=None)
-    client_all = TestClient(app_all)
-    resp_all = client_all.post("/coworker-teams/backfill", json={})
-    assert resp_all.status_code == 200, resp_all.text
-    assert resp_all.headers.get("cache-control") == "no-store"
-    assert resp_all.json() == {
-        "teams_created": 1,
-        "work_types_created": 2,
-        "legacy_policies_reconciled": 1,
-        "work_items_updated": 10,
-        "work_items_untyped": 3,
-        "skipped_no_team": 4,
-        "skipped_deleted_work_type": 5,
-        "remaining": 7,
+def _work_item_row(
+    *,
+    agent_id: uuid.UUID,
+    tenant_id: uuid.UUID | None,
+    issue_num: int,
+    trigger_label: str | None = None,
+    team_id: uuid.UUID | None = None,
+    work_type_id: uuid.UUID | None = None,
+    work_type_source: str | None = None,
+    autonomy_level_at_intake: int | None = None,
+) -> dict[str, Any]:
+    item_id = uuid.uuid4()
+    return {
+        "id": item_id,
+        "tenant_id": tenant_id,
+        "tracker_kind": "github",
+        "tracker_host": "github.com",
+        "tracker_scope_id": "101",
+        "tracker_issue_id": str(issue_num),
+        "code_host_kind": "github",
+        "code_host_host": "github.com",
+        "repository_project_id": "101",
+        "code_host_installation_id": 202,
+        "agent_id": agent_id,
+        "repository_path": "acme-corp/acme-bot",
+        "conversation_id": f"acme-conv-{item_id.hex[:12]}",
+        "trigger_label": trigger_label,
+        "team_id": team_id,
+        "work_type_id": work_type_id,
+        "work_type_source": work_type_source,
+        "autonomy_level_at_intake": autonomy_level_at_intake,
     }
 
-    app_tenant = _unit_app(tenant_id=tenant_a)
-    client_tenant = TestClient(app_tenant)
-    resp_tenant = client_tenant.post("/coworker-teams/backfill", json={"batch_size": 250})
-    assert resp_tenant.status_code == 200, resp_tenant.text
-    assert resp_tenant.headers.get("cache-control") == "no-store"
-    assert calls == [
-        (app_all.state.sessionmaker, None, 500),
-        (app_tenant.state.sessionmaker, tenant_a, 250),
-    ]
+
+def _scheduled_item_row(
+    *,
+    agent_id: uuid.UUID,
+    work_item_id: uuid.UUID,
+    issue_num: int,
+    workflow_id: int = 42,
+) -> dict[str, Any]:
+    now = datetime.now(UTC)
+    return {
+        "id": uuid.uuid4(),
+        "code_host_kind": "github",
+        "code_host_host": "github.com",
+        "repository_project_id": "101",
+        "repository_path": "acme-corp/acme-bot",
+        "work_item_key": f"acme-test-{issue_num}",
+        "generation": 1,
+        "agent_id": agent_id,
+        "binding_id": uuid.uuid4(),
+        "request_id": uuid.uuid4(),
+        "policy_level": 2,
+        "policy_version": 1,
+        "policy_source": "default",
+        "wrapper_workflow_id": workflow_id,
+        "wrapper_run_id": 10_000 + issue_num,
+        "wrapper_attempt": 1,
+        "cron": "0 3 * * *",
+        "target_ref": "main",
+        "child_workflow_id": workflow_id + 1,
+        "child_run_id": 20_000 + issue_num,
+        "child_attempt": 1,
+        "job": "ci-test",
+        "assertion": "test_example passes",
+        "head_sha": "a" * 40,
+        "failed_at": now,
+        "failed_head_sha": "a" * 40,
+        "issue_number": issue_num,
+        "work_item_id": work_item_id,
+    }
 
 
-@pytest.mark.parametrize(
-    "payload",
-    [
-        {"batch_size": 0},
-        {"batch_size": -1},
-        {"batch_size": 2001},
-        {"batch_size": "250"},
-        {"batch_size": 100, "extra_key": True},
-    ],
-)
-def test_backfill_route_rejects_invalid_body(
-    monkeypatch: pytest.MonkeyPatch, payload: dict[str, Any]
-) -> None:
-    called = False
-
-    async def _should_not_run(*_args: Any, **_kwargs: Any) -> BackfillBatch:
-        nonlocal called
-        called = True
-        raise AssertionError("batch runner must not run on invalid payload")
-
-    monkeypatch.setattr(coworker_backfill, "backfill_work_items_batch", _should_not_run)
-
-    client = TestClient(_unit_app(tenant_id=None))
-    resp = client.post("/coworker-teams/backfill", json=payload)
-    assert resp.status_code == 422, resp.text
-    assert not called
+def _slack_thread_row(
+    *,
+    agent_id: uuid.UUID,
+    work_item_id: uuid.UUID,
+    issue_num: int,
+    origin: str,
+) -> dict[str, Any]:
+    return {
+        "work_item_id": work_item_id,
+        "agent_id": agent_id,
+        "channel_identity": "T0EXAMPLE1",
+        "channel": "C0EXAMPLE1",
+        "root_ts": f"1700000{issue_num:05d}.000100",
+        "first_sequence": 1,
+        "origin": origin,
+    }
 
 
-def test_backfill_route_rejects_unauthenticated_and_scoped_tokens(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    called = False
+def test_backfill_end_to_end_real_postgres(clean_db: None) -> None:
+    """Full ADR 0307 black-box proof across Phase 1, reconciliation, tenant scoping, and Phase 2."""
+    with _oidc_env():
+        engine = create_async_engine(get_settings().database_url, poolclass=NullPool)
+        sessions = async_sessionmaker(engine, expire_on_commit=False)
+        try:
 
-    async def _should_not_run(*_args: Any, **_kwargs: Any) -> BackfillBatch:
-        nonlocal called
-        called = True
-        raise AssertionError("batch runner must not run without admin auth")
+            async def setup() -> dict[str, Any]:
+                await _reset_backfill_tables(sessions)
+                tenant_a, principal_a_token = await _seed_tenant_with_principal_session(sessions)
+                tenant_b, _ = await _seed_tenant_with_principal_session(sessions)
 
-    monkeypatch.setattr(coworker_backfill, "backfill_work_items_batch", _should_not_run)
+                agent_a1 = await seed_agent(
+                    sessions,
+                    tenant_id=tenant_a,
+                    name="acme-factory-a1",
+                    channels=(("github", "acme-corp/acme-bot"),),
+                )
+                agent_a2 = await seed_agent(
+                    sessions,
+                    tenant_id=tenant_a,
+                    name="acme-factory-a2",
+                    channels=(
+                        ("github", "acme-corp/acme-service"),
+                        ("slack", "C0EXAMPLE1"),
+                    ),
+                )
+                agent_b1 = await seed_agent(
+                    sessions,
+                    tenant_id=tenant_b,
+                    name="acme-factory-b1",
+                    channels=(("github", "acme-corp/acme-other"),),
+                )
+                agent_chat = await seed_agent(
+                    sessions,
+                    tenant_id=tenant_a,
+                    name="acme-chat-only",
+                    channels=(("slack", "C0EXAMPLE2"),),
+                )
 
-    app = _unit_app(tenant_id=None, override_auth=False)
-    client = TestClient(app)
+                now = datetime.now(UTC)
+                async with sessions.begin() as session:
+                    session.add(
+                        FactoryAutonomyPolicy(
+                            agent_id=agent_a1,
+                            default_level=int(AutonomyLevel.TRUSTED),
+                            version=5,
+                            updated_by_id="U0ADMIN1",
+                            updated_by_login="alice",
+                            updated_at=now,
+                        )
+                    )
+                    await session.flush()
+                    session.add(
+                        FactoryAutonomyWorkflow(
+                            agent_id=agent_a1,
+                            repo_kind="github",
+                            repo_host="github.com",
+                            repo_project_id="101",
+                            workflow_id=42,
+                            repo_path="acme-corp/acme-bot",
+                            override_level=int(AutonomyLevel.AUTONOMOUS),
+                            updated_by_id="U0ADMIN1",
+                            updated_by_login="alice",
+                            updated_at=now,
+                        )
+                    )
 
-    unauth = client.post("/coworker-teams/backfill", json={})
-    assert unauth.status_code == 401, unauth.text
+                    work_items: list[dict[str, Any]] = []
+                    scheduled_items: list[dict[str, Any]] = []
+                    slack_threads: list[dict[str, Any]] = []
+                    issue_num = 1
 
-    bad_key = client.post(
-        "/coworker-teams/backfill",
-        json={},
-        headers={"X-API-Key": "wrong-key"},
-    )
-    assert bad_key.status_code == 401, bad_key.text
+                    a1_scheduled_ids: list[uuid.UUID] = []
+                    a1_label_ids: list[uuid.UUID] = []
+                    a1_kickoff_ids: list[uuid.UUID] = []
+                    a1_unknown_ids: list[uuid.UUID] = []
 
-    scoped_token = mint(
-        get_settings().api_key,
-        agent=str(uuid.uuid4()),
-        scope="state",
-        exp=4102444800,
-    )
-    scoped = client.post(
-        "/coworker-teams/backfill",
-        json={},
-        headers={"X-API-Key": scoped_token},
-    )
-    assert scoped.status_code == 401, scoped.text
-    assert not called
+                    # 200 scheduled CI items for agent_a1
+                    for _ in range(200):
+                        item = _work_item_row(
+                            agent_id=agent_a1, tenant_id=tenant_a, issue_num=issue_num
+                        )
+                        work_items.append(item)
+                        scheduled_items.append(
+                            _scheduled_item_row(
+                                agent_id=agent_a1, work_item_id=item["id"], issue_num=issue_num
+                            )
+                        )
+                        a1_scheduled_ids.append(item["id"])
+                        issue_num += 1
+
+                    # 200 trigger-label items for agent_a1
+                    for _ in range(200):
+                        item = _work_item_row(
+                            agent_id=agent_a1,
+                            tenant_id=tenant_a,
+                            issue_num=issue_num,
+                            trigger_label="curie:go",
+                        )
+                        work_items.append(item)
+                        a1_label_ids.append(item["id"])
+                        issue_num += 1
+
+                    # 100 Slack kickoff items for agent_a1 (trigger_label = NULL)
+                    for _ in range(100):
+                        item = _work_item_row(
+                            agent_id=agent_a1, tenant_id=tenant_a, issue_num=issue_num
+                        )
+                        work_items.append(item)
+                        slack_threads.append(
+                            _slack_thread_row(
+                                agent_id=agent_a1,
+                                work_item_id=item["id"],
+                                issue_num=issue_num,
+                                origin="kickoff",
+                            )
+                        )
+                        a1_kickoff_ids.append(item["id"])
+                        issue_num += 1
+
+                    # 99 unknown-origin items for agent_a1
+                    for _ in range(99):
+                        item = _work_item_row(
+                            agent_id=agent_a1, tenant_id=tenant_a, issue_num=issue_num
+                        )
+                        work_items.append(item)
+                        a1_unknown_ids.append(item["id"])
+                        issue_num += 1
+
+                    # 1 null-tenant legacy row belonging to agent_a1
+                    null_tenant_item = _work_item_row(
+                        agent_id=agent_a1,
+                        tenant_id=None,
+                        issue_num=issue_num,
+                        trigger_label="curie:legacy",
+                    )
+                    work_items.append(null_tenant_item)
+                    issue_num += 1
+
+                    # 300 items for agent_a2 (will be unassigned before Phase 2)
+                    a2_item_ids: list[uuid.UUID] = []
+                    for i in range(300):
+                        item = _work_item_row(
+                            agent_id=agent_a2,
+                            tenant_id=tenant_a,
+                            issue_num=issue_num,
+                            trigger_label="curie:go" if i < 150 else None,
+                        )
+                        work_items.append(item)
+                        if 150 <= i < 250:
+                            slack_threads.append(
+                                _slack_thread_row(
+                                    agent_id=agent_a2,
+                                    work_item_id=item["id"],
+                                    issue_num=issue_num,
+                                    origin="kickoff",
+                                )
+                            )
+                        a2_item_ids.append(item["id"])
+                        issue_num += 1
+
+                    # 300 items for tenant B agent_b1 (150 scheduled CI + 150 label)
+                    b1_scheduled_ids: list[uuid.UUID] = []
+                    b1_label_ids: list[uuid.UUID] = []
+                    for _ in range(150):
+                        item = _work_item_row(
+                            agent_id=agent_b1, tenant_id=tenant_b, issue_num=issue_num
+                        )
+                        work_items.append(item)
+                        scheduled_items.append(
+                            _scheduled_item_row(
+                                agent_id=agent_b1, work_item_id=item["id"], issue_num=issue_num
+                            )
+                        )
+                        b1_scheduled_ids.append(item["id"])
+                        issue_num += 1
+                    for _ in range(150):
+                        item = _work_item_row(
+                            agent_id=agent_b1,
+                            tenant_id=tenant_b,
+                            issue_num=issue_num,
+                            trigger_label="curie:go",
+                        )
+                        work_items.append(item)
+                        b1_label_ids.append(item["id"])
+                        issue_num += 1
+
+                    assert len(work_items) == 1200
+                    await session.execute(insert(WorkItem).values(work_items))
+                    await session.execute(insert(FactoryScheduledItem).values(scheduled_items))
+                    await session.execute(insert(FactorySlackThread).values(slack_threads))
+
+                # 1. Run Phase 1 via real coworker_team_store.ensure_default_team_in.
+                phase1 = await coworker_backfill.backfill_agents_phase1(sessions)
+                assert phase1 == Phase1Result(ran=True, teams_created=3, work_types_created=6)
+
+                async with sessions() as session:
+                    team_a1 = await coworker_team_store.read_team_for_agent_in(session, agent_a1)
+                    team_a2 = await coworker_team_store.read_team_for_agent_in(session, agent_a2)
+                    team_b1 = await coworker_team_store.read_team_for_agent_in(session, agent_b1)
+                    team_chat = await coworker_team_store.read_team_for_agent_in(
+                        session, agent_chat
+                    )
+                    assert team_a1 is not None
+                    assert team_a2 is not None
+                    assert team_b1 is not None
+                    assert team_chat is None
+
+                    assert team_a1.default_autonomy_level == AutonomyLevel.TRUSTED
+                    assert team_a1.policy_version == 5
+                    assert team_a1.seeded_selected_work_type_id is not None
+                    assert team_a1.seeded_ci_work_type_id is not None
+                    ci_wt = next(
+                        wt for wt in team_a1.work_types if wt.slug == SCHEDULED_CI_REPAIR_SLUG
+                    )
+                    assert ci_wt.autonomy_override == AutonomyLevel.AUTONOMOUS
+                    assert len(ci_wt.triggers) == 1
+                    assert ci_wt.triggers[0].trigger_kind == "ci_workflow"
+                    assert ci_wt.triggers[0].workflow is not None
+                    assert ci_wt.triggers[0].workflow.workflow_id == 42
+
+                    assert team_a2.default_autonomy_level == AutonomyLevel.GUIDED
+                    assert team_a2.policy_version == 1
+                    assert team_a2.seeded_selected_work_type_id is not None
+                    assert team_a2.seeded_ci_work_type_id is not None
+
+                # Unassign agent_a2 and re-run Phase 1: must NOT re-create a team.
+                async with sessions.begin() as session:
+                    await session.execute(
+                        delete(CoworkerTeamMember).where(CoworkerTeamMember.agent_id == agent_a2)
+                    )
+                phase1_repeat = await coworker_backfill.backfill_agents_phase1(sessions)
+                assert phase1_repeat == Phase1Result(
+                    ran=False, teams_created=0, work_types_created=0
+                )
+                async with sessions() as session:
+                    assert (
+                        await coworker_team_store.team_id_for_agent_in(session, agent_a2) is None
+                    )
+
+                # 2. Simulate an N-1 legacy write on agent_a1 (version=6, level=4, override=3),
+                #    AND a conflicting new-pod write + N-1 legacy write on agent_b1.
+                later = datetime.now(UTC)
+                async with sessions.begin() as session:
+                    legacy_a1 = await session.get(FactoryAutonomyPolicy, agent_a1)
+                    assert legacy_a1 is not None
+                    legacy_a1.default_level = int(AutonomyLevel.AUTONOMOUS)
+                    legacy_a1.version = 6
+                    legacy_a1.updated_by_id = "U0OLD1"
+                    legacy_a1.updated_by_login = "bob"
+                    legacy_a1.updated_at = later
+                    wf_a1 = (
+                        await session.execute(
+                            select(FactoryAutonomyWorkflow).where(
+                                FactoryAutonomyWorkflow.agent_id == agent_a1
+                            )
+                        )
+                    ).scalar_one()
+                    wf_a1.override_level = int(AutonomyLevel.TRUSTED)
+                    wf_a1.updated_by_id = "U0OLD1"
+                    wf_a1.updated_by_login = "bob"
+                    wf_a1.updated_at = later
+
+                    # New-pod write on team_b1 bumps policy_version 1 -> 2, level -> TRUSTED.
+                    updated = await coworker_team_store.set_default_autonomy_in(
+                        session,
+                        team_b1.id,
+                        AutonomyLevel.TRUSTED,
+                        1,
+                        Actor(id="U0NEW1", login="carol"),
+                    )
+                    assert isinstance(updated, PolicyUpdated)
+                    assert updated.version == 2
+                    # Concurrent N-1 old-pod write on agent_b1 writes version=2, level=SUPERVISED.
+                    session.add(
+                        FactoryAutonomyPolicy(
+                            agent_id=agent_b1,
+                            default_level=int(AutonomyLevel.SUPERVISED),
+                            version=2,
+                            updated_by_id="U0OLD2",
+                            updated_by_login="dave",
+                            updated_at=later,
+                        )
+                    )
+
+                # 3. Delete agent_a1's seeded_ci_work_type_id before Phase 2 so its 200
+                #    scheduled CI items are reported in skipped_deleted_work_type.
+                async with sessions.begin() as session:
+                    await session.execute(
+                        delete(CoworkerWorkType).where(
+                            CoworkerWorkType.id == team_a1.seeded_ci_work_type_id
+                        )
+                    )
+
+                return {
+                    "principal_a_token": principal_a_token,
+                    "agent_a1": agent_a1,
+                    "agent_a2": agent_a2,
+                    "agent_b1": agent_b1,
+                    "team_a1_id": team_a1.id,
+                    "team_a1_selected_wt_id": team_a1.seeded_selected_work_type_id,
+                    "team_b1_id": team_b1.id,
+                    "team_b1_selected_wt_id": team_b1.seeded_selected_work_type_id,
+                    "team_b1_ci_wt_id": team_b1.seeded_ci_work_type_id,
+                    "a1_scheduled_ids": a1_scheduled_ids,
+                    "a1_label_ids": a1_label_ids,
+                    "a1_kickoff_ids": a1_kickoff_ids,
+                    "a1_unknown_ids": a1_unknown_ids,
+                    "null_tenant_item_id": null_tenant_item["id"],
+                    "a2_item_ids": a2_item_ids,
+                    "b1_scheduled_ids": b1_scheduled_ids,
+                    "b1_label_ids": b1_label_ids,
+                }
+
+            ctx = asyncio.run(setup())
+            app = _real_backfill_app(sessions)
+            client = TestClient(app, base_url=TEST_ORIGIN)
+            principal_a_headers = {
+                "Cookie": f"{CONSOLE_SESSION_COOKIE}={ctx['principal_a_token']}",
+                "Origin": TEST_ORIGIN,
+            }
+
+            # Loop POST /coworker-teams/backfill as Tenant A's principal with batch_size=250.
+            tenant_a_batches: list[dict[str, Any]] = []
+            while True:
+                resp = client.post(
+                    "/coworker-teams/backfill",
+                    json={"batch_size": 250},
+                    headers=principal_a_headers,
+                )
+                assert resp.status_code == 200, resp.text
+                assert resp.headers.get("cache-control") == "no-store"
+                body = resp.json()
+                tenant_a_batches.append(body)
+                if body["remaining"] == 0:
+                    break
+                assert len(tenant_a_batches) < 10
+
+            # 600 eligible items for agent_a1 -> 3 batches (250 + 250 + 100).
+            assert [b["remaining"] for b in tenant_a_batches] == [350, 100, 0]
+            assert [b["legacy_policies_reconciled"] for b in tenant_a_batches] == [2, 0, 0]
+            assert [b["teams_created"] for b in tenant_a_batches] == [0, 0, 0]
+            assert sum(b["work_items_updated"] for b in tenant_a_batches) == 301
+            assert sum(b["work_items_untyped"] for b in tenant_a_batches) == 99
+            assert tenant_a_batches[-1]["skipped_no_team"] == 300
+            assert tenant_a_batches[-1]["skipped_deleted_work_type"] == 200
+
+            # Idempotent re-run as Tenant A returns remaining=0 and mutates nothing.
+            repeat_resp = client.post(
+                "/coworker-teams/backfill",
+                json={"batch_size": 250},
+                headers=principal_a_headers,
+            )
+            assert repeat_resp.status_code == 200, repeat_resp.text
+            assert repeat_resp.json() == {
+                "teams_created": 0,
+                "work_types_created": 0,
+                "legacy_policies_reconciled": 0,
+                "work_items_updated": 0,
+                "work_items_untyped": 0,
+                "skipped_no_team": 300,
+                "skipped_deleted_work_type": 200,
+                "remaining": 0,
+            }
+
+            async def verify_after_tenant_a() -> None:
+                async with sessions() as session:
+                    state = await session.get(CoworkerTeamBackfillState, 1)
+                    assert state is not None
+                    assert state.phase1_completed_at is not None
+                    assert state.legacy_reconciled_at is not None
+
+                    # Second reconciliation call is a no-op returning None.
+                    assert (
+                        await coworker_backfill.reconcile_legacy_policy_writes_in(session)
+                        is None
+                    )
+
+                    # agent_a1 received the N-1 legacy write (level 4, version 6).
+                    row_a1 = await session.get(CoworkerTeam, ctx["team_a1_id"])
+                    assert row_a1 is not None
+                    assert row_a1.default_autonomy_level == int(AutonomyLevel.AUTONOMOUS)
+                    assert row_a1.policy_version == 6
+                    assert row_a1.legacy_policy_version == 6
+                    assert row_a1.updated_by_login == "bob"
+
+                    # agent_b1 preserved its new-pod write and bumped policy_version=max+1.
+                    row_b1 = await session.get(CoworkerTeam, ctx["team_b1_id"])
+                    assert row_b1 is not None
+                    assert row_b1.default_autonomy_level == int(AutonomyLevel.TRUSTED)
+                    assert row_b1.policy_version == 3
+                    assert row_b1.legacy_policy_version == 2
+                    assert row_b1.updated_by_login == "carol"
+
+                    # Null-tenant legacy row of agent_a1 was backfilled under Tenant A principal.
+                    legacy_item = await session.get(WorkItem, ctx["null_tenant_item_id"])
+                    assert legacy_item is not None
+                    assert legacy_item.tenant_id is None
+                    assert legacy_item.team_id == ctx["team_a1_id"]
+                    assert legacy_item.work_type_id == ctx["team_a1_selected_wt_id"]
+                    assert legacy_item.work_type_source == "derived_backfill"
+                    assert legacy_item.autonomy_level_at_intake is None
+
+                    # Slack kickoff rows typed as selected-issue (derived_backfill).
+                    kickoff_rows = (
+                        await session.execute(
+                            select(
+                                WorkItem.team_id,
+                                WorkItem.work_type_id,
+                                WorkItem.work_type_source,
+                                WorkItem.autonomy_level_at_intake,
+                            ).where(WorkItem.id.in_(ctx["a1_kickoff_ids"]))
+                        )
+                    ).all()
+                    assert len(kickoff_rows) == 100
+                    assert all(
+                        row
+                        == (
+                            ctx["team_a1_id"],
+                            ctx["team_a1_selected_wt_id"],
+                            "derived_backfill",
+                            None,
+                        )
+                        for row in kickoff_rows
+                    )
+
+                    # Unknown-origin rows got team_id only, untyped.
+                    unknown_rows = (
+                        await session.execute(
+                            select(
+                                WorkItem.team_id,
+                                WorkItem.work_type_id,
+                                WorkItem.work_type_source,
+                                WorkItem.autonomy_level_at_intake,
+                            ).where(WorkItem.id.in_(ctx["a1_unknown_ids"]))
+                        )
+                    ).all()
+                    assert len(unknown_rows) == 99
+                    assert all(row == (ctx["team_a1_id"], None, None, None) for row in unknown_rows)
+
+                    # Deleted-work-type scheduled rows got team_id stamped, work_type_id NULL.
+                    deleted_rows = (
+                        await session.execute(
+                            select(
+                                WorkItem.team_id,
+                                WorkItem.work_type_id,
+                                WorkItem.work_type_source,
+                            ).where(WorkItem.id.in_(ctx["a1_scheduled_ids"]))
+                        )
+                    ).all()
+                    assert len(deleted_rows) == 200
+                    assert all(row == (ctx["team_a1_id"], None, None) for row in deleted_rows)
+
+                    # Unassigned agent_a2 items untouched.
+                    a2_rows = (
+                        await session.execute(
+                            select(WorkItem.team_id, WorkItem.work_type_id).where(
+                                WorkItem.id.in_(ctx["a2_item_ids"])
+                            )
+                        )
+                    ).all()
+                    assert len(a2_rows) == 300
+                    assert all(row == (None, None) for row in a2_rows)
+
+                    # Tenant B items completely untouched by Tenant A principal call.
+                    b1_rows = (
+                        await session.execute(
+                            select(WorkItem.team_id, WorkItem.work_type_id).where(
+                                WorkItem.id.in_(ctx["b1_scheduled_ids"] + ctx["b1_label_ids"])
+                            )
+                        )
+                    ).all()
+                    assert len(b1_rows) == 300
+                    assert all(row == (None, None) for row in b1_rows)
+
+            asyncio.run(verify_after_tenant_a())
+
+            # Now run platform-key backfill (all tenants): processes Tenant B's 300 items.
+            platform_headers = {"X-API-Key": get_settings().api_key}
+            platform_batches: list[dict[str, Any]] = []
+            while True:
+                resp = client.post(
+                    "/coworker-teams/backfill",
+                    json={"batch_size": 250},
+                    headers=platform_headers,
+                )
+                assert resp.status_code == 200, resp.text
+                assert resp.headers.get("cache-control") == "no-store"
+                body = resp.json()
+                platform_batches.append(body)
+                if body["remaining"] == 0:
+                    break
+                assert len(platform_batches) < 10
+
+            assert [b["remaining"] for b in platform_batches] == [50, 0]
+            assert sum(b["work_items_updated"] for b in platform_batches) == 300
+            assert sum(b["work_items_untyped"] for b in platform_batches) == 0
+            assert platform_batches[-1]["skipped_no_team"] == 300
+            assert platform_batches[-1]["skipped_deleted_work_type"] == 200
+
+            async def verify_tenant_b() -> None:
+                async with sessions() as session:
+                    b1_sched = (
+                        await session.execute(
+                            select(
+                                WorkItem.team_id,
+                                WorkItem.work_type_id,
+                                WorkItem.work_type_source,
+                                WorkItem.autonomy_level_at_intake,
+                            ).where(WorkItem.id.in_(ctx["b1_scheduled_ids"]))
+                        )
+                    ).all()
+                    assert len(b1_sched) == 150
+                    assert all(
+                        row
+                        == (
+                            ctx["team_b1_id"],
+                            ctx["team_b1_ci_wt_id"],
+                            "derived_backfill",
+                            None,
+                        )
+                        for row in b1_sched
+                    )
+                    b1_lbl = (
+                        await session.execute(
+                            select(
+                                WorkItem.team_id,
+                                WorkItem.work_type_id,
+                                WorkItem.work_type_source,
+                                WorkItem.autonomy_level_at_intake,
+                            ).where(WorkItem.id.in_(ctx["b1_label_ids"]))
+                        )
+                    ).all()
+                    assert len(b1_lbl) == 150
+                    assert all(
+                        row
+                        == (
+                            ctx["team_b1_id"],
+                            ctx["team_b1_selected_wt_id"],
+                            "derived_backfill",
+                            None,
+                        )
+                        for row in b1_lbl
+                    )
+
+            asyncio.run(verify_tenant_b())
+            asyncio.run(_reset_backfill_tables(sessions))
+        finally:
+            asyncio.run(engine.dispose())
+
+
+def test_backfill_precedence_reconciliation_edges_and_route_guards(clean_db: None) -> None:
+    """Verify trigger precedence, workflow reconciliation, immutability, and route guards."""
+    with _oidc_env():
+        engine = create_async_engine(get_settings().database_url, poolclass=NullPool)
+        sessions = async_sessionmaker(engine, expire_on_commit=False)
+        try:
+
+            async def setup() -> dict[str, Any]:
+                await _reset_backfill_tables(sessions)
+                tenant_id, token = await _seed_tenant_with_principal_session(sessions)
+                agent_id = await seed_agent(
+                    sessions,
+                    tenant_id=tenant_id,
+                    name="acme-edge-agent",
+                    channels=(("github", "acme-corp/acme-bot"),),
+                )
+                other_agent = await seed_agent(
+                    sessions,
+                    tenant_id=tenant_id,
+                    name="acme-other-team-agent",
+                    channels=(("github", "acme-corp/acme-other"),),
+                )
+
+                # Phase 1 creates teams with legacy_policy_version=0, policy_version=1.
+                p1 = await coworker_backfill.backfill_agents_phase1(sessions)
+                assert p1 == Phase1Result(ran=True, teams_created=2, work_types_created=4)
+
+                async with sessions() as session:
+                    team = await coworker_team_store.read_team_for_agent_in(session, agent_id)
+                    other_team = await coworker_team_store.read_team_for_agent_in(
+                        session, other_agent
+                    )
+                    assert team is not None and other_team is not None
+                    assert team.seeded_ci_work_type_id is not None
+                    assert team.seeded_selected_work_type_id is not None
+
+                # Simulate an old-pod first legacy policy write (version=1, level=4) + workflow
+                # after Phase 1 seeded legacy_policy_version=0, policy_version=1.
+                now = datetime.now(UTC)
+                async with sessions.begin() as session:
+                    session.add(
+                        FactoryAutonomyPolicy(
+                            agent_id=agent_id,
+                            default_level=int(AutonomyLevel.AUTONOMOUS),
+                            version=1,
+                            updated_by_id="U0OLD3",
+                            updated_by_login="erin",
+                            updated_at=now,
+                        )
+                    )
+                    await session.flush()
+                    session.add(
+                        FactoryAutonomyWorkflow(
+                            agent_id=agent_id,
+                            repo_kind="github",
+                            repo_host="github.com",
+                            repo_project_id="101",
+                            workflow_id=77,
+                            repo_path="acme-corp/acme-bot",
+                            override_level=int(AutonomyLevel.SUPERVISED),
+                            updated_by_id="U0OLD3",
+                            updated_by_login="erin",
+                            updated_at=now,
+                        )
+                    )
+
+                    # 1. Both scheduled item AND trigger_label: scheduled CI must win.
+                    both_item = _work_item_row(
+                        agent_id=agent_id,
+                        tenant_id=tenant_id,
+                        issue_num=1,
+                        trigger_label="curie:go",
+                    )
+                    # 2. Slack thread with origin='configured' (not kickoff) + no label: untyped.
+                    configured_slack_item = _work_item_row(
+                        agent_id=agent_id, tenant_id=tenant_id, issue_num=2
+                    )
+                    # 3. Already admitted row must remain untouched with autonomy_level_at_intake.
+                    admitted_item = _work_item_row(
+                        agent_id=agent_id,
+                        tenant_id=tenant_id,
+                        issue_num=3,
+                        trigger_label="curie:go",
+                        team_id=team.id,
+                        work_type_id=team.seeded_selected_work_type_id,
+                        work_type_source="admitted",
+                        autonomy_level_at_intake=3,
+                    )
+                    # 4. Pre-stamped team_id matching agent's team, work_type_id NULL: gets typed.
+                    prestamped_same_team = _work_item_row(
+                        agent_id=agent_id,
+                        tenant_id=tenant_id,
+                        issue_num=4,
+                        trigger_label="curie:go",
+                        team_id=team.id,
+                    )
+                    # 5. Pre-stamped team_id of another team: never mutated or left in remaining.
+                    prestamped_other_team = _work_item_row(
+                        agent_id=agent_id,
+                        tenant_id=tenant_id,
+                        issue_num=5,
+                        trigger_label="curie:go",
+                        team_id=other_team.id,
+                    )
+                    await session.execute(
+                        insert(WorkItem).values(
+                            [
+                                both_item,
+                                configured_slack_item,
+                                admitted_item,
+                                prestamped_same_team,
+                                prestamped_other_team,
+                            ]
+                        )
+                    )
+                    await session.execute(
+                        insert(FactoryScheduledItem).values(
+                            [
+                                _scheduled_item_row(
+                                    agent_id=agent_id,
+                                    work_item_id=both_item["id"],
+                                    issue_num=1,
+                                    workflow_id=77,
+                                )
+                            ]
+                        )
+                    )
+                    await session.execute(
+                        insert(FactorySlackThread).values(
+                            [
+                                _slack_thread_row(
+                                    agent_id=agent_id,
+                                    work_item_id=configured_slack_item["id"],
+                                    issue_num=2,
+                                    origin="configured",
+                                )
+                            ]
+                        )
+                    )
+
+                return {
+                    "token": token,
+                    "team_id": team.id,
+                    "other_team_id": other_team.id,
+                    "ci_wt_id": team.seeded_ci_work_type_id,
+                    "selected_wt_id": team.seeded_selected_work_type_id,
+                    "both_id": both_item["id"],
+                    "configured_slack_id": configured_slack_item["id"],
+                    "admitted_id": admitted_item["id"],
+                    "prestamped_same_id": prestamped_same_team["id"],
+                    "prestamped_other_id": prestamped_other_team["id"],
+                }
+
+            ctx = asyncio.run(setup())
+            app = _real_backfill_app(sessions)
+            client = TestClient(app, base_url=TEST_ORIGIN)
+            platform_headers = {"X-API-Key": get_settings().api_key}
+
+            # Auth guards reject unauthenticated, wrong key, scoped token, and bad origin.
+            assert client.post("/coworker-teams/backfill", json={}).status_code == 401
+            assert (
+                client.post(
+                    "/coworker-teams/backfill",
+                    json={},
+                    headers={"X-API-Key": "wrong-key"},
+                ).status_code
+                == 401
+            )
+            scoped_token = mint(
+                get_settings().api_key,
+                agent=str(uuid.uuid4()),
+                scope="state",
+                exp=4102444800,
+            )
+            assert (
+                client.post(
+                    "/coworker-teams/backfill",
+                    json={},
+                    headers={"X-API-Key": scoped_token},
+                ).status_code
+                == 401
+            )
+            assert (
+                client.post(
+                    "/coworker-teams/backfill",
+                    json={},
+                    headers={
+                        "Cookie": f"{CONSOLE_SESSION_COOKIE}={ctx['token']}",
+                        "Origin": "https://evil.example.com",
+                    },
+                ).status_code
+                == 403
+            )
+
+            # Invalid payloads rejected with 422 before running backfill.
+            for bad_payload in (
+                {"batch_size": 0},
+                {"batch_size": -1},
+                {"batch_size": 2001},
+                {"batch_size": "250"},
+                {"batch_size": 100, "extra_key": True},
+            ):
+                bad_resp = client.post(
+                    "/coworker-teams/backfill", json=bad_payload, headers=platform_headers
+                )
+                assert bad_resp.status_code == 422, bad_resp.text
+
+            # Single valid call reconciles baseline=0 -> version=1 legacy write and backfills rows.
+            resp = client.post("/coworker-teams/backfill", json={}, headers=platform_headers)
+            assert resp.status_code == 200, resp.text
+            assert resp.headers.get("cache-control") == "no-store"
+            assert resp.json() == {
+                "teams_created": 0,
+                "work_types_created": 0,
+                "legacy_policies_reconciled": 1,
+                "work_items_updated": 2,
+                "work_items_untyped": 1,
+                "skipped_no_team": 0,
+                "skipped_deleted_work_type": 0,
+                "remaining": 0,
+            }
+
+            async def verify() -> None:
+                async with sessions() as session:
+                    team = await session.get(CoworkerTeam, ctx["team_id"])
+                    assert team is not None
+                    assert team.default_autonomy_level == int(AutonomyLevel.AUTONOMOUS)
+                    assert team.policy_version == 2
+                    assert team.legacy_policy_version == 1
+
+                    ci_wt = await session.get(CoworkerWorkType, ctx["ci_wt_id"])
+                    assert ci_wt is not None
+                    assert ci_wt.autonomy_override == int(AutonomyLevel.SUPERVISED)
+                    triggers = (
+                        await session.execute(
+                            select(CoworkerWorkTypeTrigger).where(
+                                CoworkerWorkTypeTrigger.work_type_id == ctx["ci_wt_id"],
+                                CoworkerWorkTypeTrigger.trigger_kind == "ci_workflow",
+                                CoworkerWorkTypeTrigger.enabled.is_(True),
+                            )
+                        )
+                    ).scalars().all()
+                    assert len(triggers) == 1
+                    assert triggers[0].workflow_id == 77
+
+                    both = await session.get(WorkItem, ctx["both_id"])
+                    assert both is not None
+                    assert both.team_id == ctx["team_id"]
+                    assert both.work_type_id == ctx["ci_wt_id"]
+                    assert both.work_type_source == "derived_backfill"
+
+                    configured = await session.get(WorkItem, ctx["configured_slack_id"])
+                    assert configured is not None
+                    assert configured.team_id == ctx["team_id"]
+                    assert configured.work_type_id is None
+                    assert configured.work_type_source is None
+
+                    admitted = await session.get(WorkItem, ctx["admitted_id"])
+                    assert admitted is not None
+                    assert admitted.work_type_source == "admitted"
+                    assert admitted.autonomy_level_at_intake == 3
+
+                    same = await session.get(WorkItem, ctx["prestamped_same_id"])
+                    assert same is not None
+                    assert same.work_type_id == ctx["selected_wt_id"]
+                    assert same.work_type_source == "derived_backfill"
+
+                    other = await session.get(WorkItem, ctx["prestamped_other_id"])
+                    assert other is not None
+                    assert other.team_id == ctx["other_team_id"]
+                    assert other.work_type_id is None
+
+                    # Invalid batch_size rejected at the library boundary too.
+                    with pytest.raises(ValueError, match="batch_size"):
+                        await coworker_backfill.backfill_work_items_batch(
+                            sessions, tenant_id=None, batch_size=0
+                        )
+                    with pytest.raises(ValueError, match="batch_size"):
+                        await coworker_backfill.backfill_work_items_batch(
+                            sessions, tenant_id=None, batch_size=True
+                        )
+
+            asyncio.run(verify())
+            asyncio.run(_reset_backfill_tables(sessions))
+        finally:
+            asyncio.run(engine.dispose())

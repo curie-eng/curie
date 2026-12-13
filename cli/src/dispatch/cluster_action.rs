@@ -2110,6 +2110,7 @@ pub(super) async fn run(action: ClusterAction, context: Option<String>) -> Resul
                     commands::coworker_teams_backfill(commands::CoworkerTeamsBackfillOpts {
                         api_url,
                         api_key,
+                        tier: "cluster",
                         batch_size,
                         dry_run,
                     })

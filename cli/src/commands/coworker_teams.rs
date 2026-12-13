@@ -16,6 +16,7 @@ pub const MAX_BACKFILL_BATCH_SIZE: u32 = 2000;
 pub struct CoworkerTeamsBackfillOpts {
     pub api_url: String,
     pub api_key: String,
+    pub tier: &'static str,
     pub batch_size: u32,
     pub dry_run: bool,
 }
@@ -119,7 +120,11 @@ pub async fn coworker_teams_backfill(
         }));
     }
 
-    let client = ApiClient::new(&opts.api_url, &opts.api_key)?;
+    let client = if opts.tier == "cluster" {
+        ApiClient::with_resolved_key(&opts.api_url, &opts.api_key)?
+    } else {
+        ApiClient::new(&opts.api_url, &opts.api_key)?
+    };
     let request = CoworkerTeamBackfillIn {
         batch_size: Some(opts.batch_size),
     };

@@ -576,6 +576,7 @@ pub(super) async fn run(action: LocalAction) -> Result<()> {
                 commands::coworker_teams_backfill(commands::CoworkerTeamsBackfillOpts {
                     api_url: conn.api_url,
                     api_key: conn.api_key,
+                    tier: "local",
                     batch_size,
                     dry_run,
                 })
