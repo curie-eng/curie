@@ -19,6 +19,7 @@ const SHARED_NAV = new Set<string>([
   "agents",
   "work-items",
   "factory",
+  "work",
   "memory",
   "evals",
   "observability",
