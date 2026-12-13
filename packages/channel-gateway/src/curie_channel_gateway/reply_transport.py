@@ -177,6 +177,16 @@ class HttpReplyAdapter:
         if session is not None and not session.closed:
             await session.close()
 
+    def accepts_pending_approval_id(self, kind: str, route: ReplyRoute) -> bool:
+        """True when this binding declared reply wire 1.5.
+
+        A missing declaration is a legacy binding. Its closed model must not
+        see pending_approval_id.
+        """
+
+        del kind
+        return getattr(route, "reply_wire_version", None) == "1.5"
+
     def credentials_for(self, route: ReplyRoute) -> tuple[str, str]:
         """The (endpoint, secret) pair, or raise having sent nothing."""
         if not route.endpoint:

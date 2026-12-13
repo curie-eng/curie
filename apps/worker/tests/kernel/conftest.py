@@ -288,7 +288,10 @@ class FakeSink:
     ``events`` is the neutral log for tests that assert on the wire itself.
     """
 
-    def __init__(self) -> None:
+    def __init__(self, *, reply_wire_version: str = "1.5") -> None:
+        # 1.5 declares that this adapter models pending_approval_id. 1.4 is the
+        # previous closed reply wire and must not receive the field.
+        self.reply_wire_version = reply_wire_version
         # The neutral log: (event, route, best_effort_unreachable) per emit, in
         # emission order. This is the source of truth; everything below is a
         # projection of it.
@@ -352,6 +355,12 @@ class FakeSink:
         self.dead_endpoints: set[str] = set()
         # Reply deliveries that were swallowed best-effort (channel, ts, text).
         self.swallowed: list[tuple[str, str, str]] = []
+
+    def accepts_pending_approval_id(self, kind: str, route: TargetRoute) -> bool:
+        """Test doubles declare 1.5 unless a case pins the previous wire."""
+
+        del kind, route
+        return self.reply_wire_version == "1.5"
 
     async def emit(
         self,

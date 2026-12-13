@@ -36,12 +36,14 @@ from aci_protocol import QueuedTurn
 from curie_api import agent_role_policy, approval_principal
 from curie_api.config import get_settings
 from curie_api.db import SCHEMA
+from curie_api.delivery import sha16
 from curie_api.identity.http_transport import HttpIdentityClient
 from curie_api.identity.slack import SlackEvidence
 from curie_api.main import create_app
 from curie_api.resumequeue import resume_event_id
 from curie_internal import identity_approval as wire
 from curie_internal import identity_context as codec
+from curie_internal.keyspace import CHANNEL_KEY_PREFIX
 from fastapi.testclient import TestClient
 from principal_adoption_support import ISSUER, VECTORS
 from role_policy_support import change, run
@@ -640,3 +642,140 @@ def test_the_grant_check_stays_v1_for_an_opted_in_agent(stores: SimpleNamespace)
         response = grants.post_grant(case.client, body)
         grants.assert_grant(response, body, decision="continue", reason="current_authority")
         assert "requester" not in response.text
+
+
+def _open_context(scope: dict[str, Any], capsule: bytes | str) -> codec.InvocationContextV1:
+    ring = codec.build_identity_keyring(
+        "context", (("synthetic-context", 1, scope["context_key"]),),
+    )
+    context = codec.open_invocation_context(capsule, ring)
+    assert isinstance(context, codec.InvocationContextV1)
+    return context
+
+
+def test_http_identity_receipts_echo_the_admitted_identity(stores: SimpleNamespace) -> None:
+    """Fresh, duplicate and in-flight receipts carry the admitted identity.
+
+    The admission route stays an empty 204. The receipt has no issuer and no
+    approval id.
+    """
+    provider, valkey = stores.provider, stores.valkey
+    scope = membership._scope(provider.url)
+    identity_client = HttpIdentityClient(tls_context=provider.tls)
+    try:
+        with TestClient(create_app(
+            http_identity_runtime=membership._runtime(membership._runtime_api(), scope),
+            http_identity_client=identity_client,
+        )) as client:
+            credential = membership._credential(client, scope)
+            body, proof = membership._submission(scope)
+            headers = {
+                "X-API-Key": credential,
+                "X-Curie-Receiver-Proof": proof,
+                "Content-Type": "application/json",
+            }
+            admission = client.post("/channels/turns/admission", content=body, headers=headers)
+            assert admission.status_code == 204, admission.text
+            assert admission.content == b""
+            accepted = membership._post(client, credential, body, proof)
+            assert accepted.status_code == 200, accepted.text
+            receipt = accepted.json()
+            entries = valkey.xrange(stores.stream)
+            assert len(entries) == 1
+            context = _open_context(scope, entries[0][1][CONTEXT_FIELD])
+            assert context.canonical is not None and context.principal is not None
+            assert receipt["tenant_id"] == context.scope.tenant_id == scope["tenant"]
+            assert receipt["subject"] == context.canonical.subject
+            assert receipt["principal_id"] == context.principal.principal_id
+            assert "issuer" not in receipt and "approval_id" not in receipt
+            duplicate = membership._post(client, credential, body, proof)
+            assert duplicate.status_code == 200, duplicate.text
+            again = duplicate.json()
+            assert again["duplicate"] is True and again["stream_id"] == receipt["stream_id"]
+            assert again["tenant_id"] == receipt["tenant_id"]
+            assert again["subject"] == receipt["subject"]
+            assert again["principal_id"] == receipt["principal_id"]
+            pending_body, pending_proof = membership._submission(scope)
+            parsed = json.loads(pending_body)
+            claim = (
+                f"{CHANNEL_KEY_PREFIX}:delivery:{scope['binding']}:"
+                f"{sha16(parsed['delivery_id'])}"
+            )
+            valkey.set(claim, "pending:" + "d" * 32, ex=60)
+            waiting = membership._post(client, credential, pending_body, pending_proof)
+            assert waiting.status_code == 202, waiting.text
+            inflight = waiting.json()
+            assert inflight["stream_id"] is None and inflight["duplicate"] is True
+            assert "tenant_id" not in inflight
+            assert "subject" not in inflight
+            assert "principal_id" not in inflight
+            assert "reply_ref" not in inflight
+        assert identity_client.close_status().state == "closed"
+    finally:
+        keys = membership._keys(valkey, scope["binding"])
+        if keys:
+            valkey.delete(*keys)
+
+
+def test_a_duplicate_receipt_keeps_the_sealed_identity_when_the_directory_changes(
+    stores: SimpleNamespace,
+) -> None:
+    """A retry whose directory now names someone else still echoes the sealed turn."""
+    provider, valkey = stores.provider, stores.valkey
+    scope = membership._scope(provider.url)
+    identity_client = HttpIdentityClient(tls_context=provider.tls)
+    try:
+        with TestClient(create_app(
+            http_identity_runtime=membership._runtime(membership._runtime_api(), scope),
+            http_identity_client=identity_client,
+        )) as client:
+            credential = membership._credential(client, scope)
+            body, proof = membership._submission(scope)
+            accepted = membership._post(client, credential, body, proof)
+            assert accepted.status_code == 200, accepted.text
+            receipt = accepted.json()
+            provider.subjects[membership.SENDER] = "SyntheticRemappedSubject"
+            duplicate = membership._post(client, credential, body, proof)
+            assert duplicate.status_code == 200, duplicate.text
+            again = duplicate.json()
+            assert again["duplicate"] is True
+            assert again["tenant_id"] == receipt["tenant_id"]
+            assert again["subject"] == receipt["subject"]
+            assert again["principal_id"] == receipt["principal_id"]
+            assert again["subject"] != "SyntheticRemappedSubject"
+        assert identity_client.close_status().state == "closed"
+    finally:
+        keys = membership._keys(valkey, scope["binding"])
+        if keys:
+            valkey.delete(*keys)
+
+
+def test_an_unresolved_lookup_receipt_omits_principal_id(stores: SimpleNamespace) -> None:
+    """An unresolved lookup still names the tenant and invents no principal."""
+    stores.provider.outcomes[membership.SENDER] = "unresolved"
+    provider, valkey = stores.provider, stores.valkey
+    scope = membership._scope(provider.url)
+    admit_raw_sender(scope)
+    identity_client = HttpIdentityClient(tls_context=provider.tls)
+    try:
+        with TestClient(create_app(
+            http_identity_runtime=membership._runtime(membership._runtime_api(), scope),
+            http_identity_client=identity_client,
+        )) as client:
+            credential = membership._credential(client, scope)
+            accepted = membership._post(client, credential, *membership._submission(scope))
+            assert accepted.status_code == 200, accepted.text
+            receipt = accepted.json()
+            assert receipt["tenant_id"] == scope["tenant"]
+            assert receipt["duplicate"] is False and receipt["stream_id"]
+            assert "subject" not in receipt and "principal_id" not in receipt
+            entries = valkey.xrange(stores.stream)
+            assert len(entries) == 1
+            context = _open_context(scope, entries[0][1][CONTEXT_FIELD])
+            assert context.outcome == "unresolved"
+            assert context.canonical is None and context.principal is None
+        assert identity_client.close_status().state == "closed"
+    finally:
+        keys = membership._keys(valkey, scope["binding"])
+        if keys:
+            valkey.delete(*keys)

@@ -66,7 +66,12 @@ from .http_invocation import (
     revalidate_http_approval_caller,
     source_facts,
 )
-from .http_transport import HttpIdentityClient, HttpIdentityObservation
+from .http_transport import (
+    ADMISSION_UNAVAILABLE_DETAIL,
+    AdmissionUnavailable,
+    HttpIdentityClient,
+    HttpIdentityObservation,
+)
 
 _RECORD_FIELDS = (
     "id",
@@ -968,6 +973,8 @@ async def _lookup_recipient(request: Request, capture: _DmCapture) -> _DmRecipie
         target=credential.target, bearer=credential.bearer, request=lookup,
         limits=credential.limits,
     )
+    if isinstance(observation, AdmissionUnavailable):
+        _refuse(503, ADMISSION_UNAVAILABLE_DETAIL)
     if not isinstance(observation, HttpIdentityObservation):
         _refuse(503, "authority_unavailable")
     recipient = _DmRecipient(lookup, observation.response_bytes, authority)
@@ -1492,6 +1499,8 @@ async def create_http_approval(
             _refuse(422, "invalid_approval_context")
         if error.status_code == 403:
             _refuse(403, "caller_not_allowed")
+        if error.status_code == 503 and error.detail == ADMISSION_UNAVAILABLE_DETAIL:
+            raise
         if error.status_code == 503:
             _refuse(503, "authority_unavailable")
         raise

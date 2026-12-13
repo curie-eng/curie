@@ -871,7 +871,11 @@ def create_app(
         """@spec HTTP-INVOCATION-EXECUTION-15."""
         client = http_identity_client
         if http_identity_runtime is not None and client is None:
-            client = HttpIdentityClient()
+            client = HttpIdentityClient(
+                admission_wait_seconds=float(
+                    get_settings().http_identity_admission_wait_seconds
+                ),
+            )
         app.state.http_identity_runtime = http_identity_runtime
         app.state.http_identity_client = client
         async with AsyncExitStack() as resources:
@@ -1056,7 +1060,10 @@ def create_configured_app() -> FastAPI:
         return create_app(http_identity_runtime=runtime)
     return create_app(
         http_identity_runtime=runtime,
-        http_identity_client=HttpIdentityClient(tls_context=tls),
+        http_identity_client=HttpIdentityClient(
+            tls_context=tls,
+            admission_wait_seconds=float(settings.http_identity_admission_wait_seconds),
+        ),
     )
 
 

@@ -9,6 +9,7 @@ synthetic TLS directory, PostgreSQL and Valkey; synthetic inputs only.
 from __future__ import annotations
 
 import ssl
+import threading
 from types import SimpleNamespace
 
 import redis
@@ -100,11 +101,15 @@ def test_approved_resume_and_grant_distinguish_current_role_route_and_provider(
                      decision="continue", reason="current_authority")
 
     committed = []
+    # A resume check looks up twice. The provider loop stays free, so both
+    # callbacks can overlap. Only the first may migrate the role.
+    once = threading.Lock()
 
     def revoke_during_lookup() -> None:
-        if not committed:
-            approver_role(case, group="SyntheticApproverOnlyGroup")
-            committed.append(case.scope["role_version"])
+        if not once.acquire(blocking=False):
+            return
+        approver_role(case, group="SyntheticApproverOnlyGroup")
+        committed.append(case.scope["role_version"])
 
     case.provider.during_lookup = revoke_during_lookup
     try:

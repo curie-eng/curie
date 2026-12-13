@@ -452,6 +452,7 @@ async def add_channel_binding(
         endpoint=channel.endpoint,
         adapter=channel.adapter,
         trigger_label=channel.trigger_label,
+        reply_wire_version=channel.reply_wire_version,
     )
     session.add(binding)
     await session.flush()
