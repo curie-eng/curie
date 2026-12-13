@@ -16,6 +16,7 @@ from ..factory_facts_schema import FactoryFacts, FactsRequest
 from ..forges.errors import ForgeError
 from ..forges.hosts import resolve_factory_repository
 from ..forges.registry import forges_registry
+from ..forges.surfaces import bound_labels
 from ..github_app import GitHubAppError, GitHubInstallationRefused
 from ..github_review_events import FeedbackIgnored, FeedbackUnavailable
 from ..repo_full_name import InvalidRepoFullName, normalize_repo_full_name
@@ -73,7 +74,17 @@ async def _get_factory_facts(
         raise HTTPException(422, {"code": "invalid_facts_request"}) from None
     try:
         registry = forges_registry(settings)
+        if tenant_id is not None and not await bound_labels(
+            session, registry, "github", repository, tenant_id=tenant_id
+        ):
+            raise HTTPException(
+                404,
+                {"code": "not_found"},
+                headers={"Cache-Control": "no-store"},
+            )
         repo = await resolve_factory_repository(registry, request.app.state.http_client, repository)
+    except HTTPException:
+        raise
     except (
         ForgeError,
         GitHubAppError,

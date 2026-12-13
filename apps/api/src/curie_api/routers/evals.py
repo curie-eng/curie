@@ -16,7 +16,7 @@ from curie_api.schemas.evals import (
     EvalTriggerResult,
 )
 
-from ..auth import require_api_key
+from ..auth import require_api_key, require_non_principal_administrator
 from ..config import get_settings
 from ..deps import EvalQueueDep, GitHubReporterDep, LangfuseDep, SessionDep
 from ..evalqueue import now_iso
@@ -139,7 +139,11 @@ async def trigger_eval(
     )
 
 
-@router.get("/matrix", response_model=EvalMatrix)
+@router.get(
+    "/matrix",
+    response_model=EvalMatrix,
+    dependencies=[Depends(require_non_principal_administrator)],
+)
 async def eval_matrix(
     lf: LangfuseDep,
     suite: str,

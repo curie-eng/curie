@@ -13,12 +13,13 @@ artificial sleeps. Placeholder identifiers only.
 
 from __future__ import annotations
 
+import asyncio
 import io
 import json
 import uuid
 import zipfile
-from collections.abc import Iterator
-from contextlib import contextmanager
+from collections.abc import AsyncIterator, Iterator
+from contextlib import asynccontextmanager, contextmanager
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -27,10 +28,11 @@ import httpx
 import personal_enrollment_support as enrollment
 import personal_execution_support as pe
 import pytest
-from curie_api import workitem_outcomes
+import redis
+from curie_api import hook_source_admin, workitem_outcomes
 from curie_api.auth import CONSOLE_SESSION_COOKIE
 from curie_api.config import get_settings
-from curie_api.deps import get_langfuse
+from curie_api.deps import get_langfuse, get_pod_lister, get_pod_log_reader
 from curie_api.github_app import _RESOLVERS
 from curie_api.models import (
     ActionStatus,
@@ -54,6 +56,8 @@ from curie_api.models import (
     WorkspaceRecoveryCheckpoint,
     WorkspaceRecoveryGroup,
 )
+from curie_internal.keyspace import THREAD_RESET_RESULT_PREFIX
+from curie_test_support.valkey import connect_or_skip
 from fastapi.testclient import TestClient
 from forge_fakes.github import (
     INSTALLATION_ID,
@@ -65,7 +69,8 @@ from forge_fakes.github import (
     forges_env_json,
 )
 from personal_enrollment_support import FakeCustodyStore, Owner
-from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy import text
+from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
 
 API_KEY_HEADER = "X-API-Key"
 UNKNOWN_ID = uuid.UUID("00000000-0000-4000-8000-000000000000")
@@ -910,10 +915,10 @@ def test_control_memory_and_schedules_are_tenant_scoped(
                 )
                 assert dep.status_code == 201, dep.text
 
-            # Control routes
+            # Control routes (thread reset status is tested separately since principal sessions
+            # are refused outright across thread keys).
             for suffix in (
                 "/kill",
-                "/threads/thread-1/reset",
                 "/budget",
                 "/behavior-packs",
                 "/cost",
@@ -1252,17 +1257,459 @@ def test_hooks_remediation_and_factory_facts_are_tenant_scoped(
             == 200
         )
 
-        # Factory facts: tenant B must see unbound (not tenant A's binding/agent).
+        # Factory facts: tenant B gets 404 matching an absent repo, never resolving tenant A's repo.
         facts_url = f"/factory/facts?repository={REPO}&trigger_label=curie-auto"
+        absent_url = "/factory/facts?repository=acme-corp/absent-repo&trigger_label=curie-auto"
         facts_a = client.get(facts_url, headers=owner_a.headers())
         assert facts_a.status_code == 200, facts_a.text
         assert facts_a.json()["binding"]["state"] == "bound"
 
-        facts_b = client.get(facts_url, headers=owner_b.headers())
-        assert facts_b.status_code == 200, facts_b.text
-        assert facts_b.json()["binding"]["state"] == "unbound"
-        assert facts_b.json()["binding"]["reason"] == "unbound"
+        _assert_same_404(
+            client.get(facts_url, headers=owner_b.headers()),
+            client.get(absent_url, headers=owner_b.headers()),
+        )
 
         facts_admin = client.get(facts_url, headers=platform)
         assert facts_admin.status_code == 200, facts_admin.text
         assert facts_admin.json()["binding"]["state"] == "bound"
+
+
+def test_shared_backend_reads_refuse_principal_sessions(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Shared-backend routes (/langfuse/*, /observability/*, /evals/matrix) refuse
+    principal sessions without touching Langfuse or K8s; detail routes return the
+    exact same refusal as an unknown resource, and platform/login-code admins stay open."""
+
+    class _FakeSharedLangfuse:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        async def list_traces(self, *args: Any, **kwargs: Any) -> list[dict[str, Any]]:
+            self.calls += 1
+            return [{"id": "trace-tenant-a", "name": "curie-run:agent-a", "input": "secret-a"}]
+
+        async def get_trace(self, trace_id: str) -> dict[str, Any]:
+            self.calls += 1
+            return {
+                "id": trace_id,
+                "name": "curie-run:agent-a",
+                "input": "tenant A prompt",
+                "output": "tenant A answer",
+            }
+
+        async def get_observations(self, trace_id: str) -> list[dict[str, Any]]:
+            self.calls += 1
+            return [
+                {
+                    "id": "obs-1",
+                    "traceId": trace_id,
+                    "type": "GENERATION",
+                    "name": "turn",
+                    "input": [{"role": "user", "content": "tenant A prompt"}],
+                    "output": "tenant A answer",
+                }
+            ]
+
+        async def query_metrics(self, *args: Any, **kwargs: Any) -> list[dict[str, Any]]:
+            self.calls += 1
+            return []
+
+        async def list_traces_by_tags(self, *args: Any, **kwargs: Any) -> list[dict[str, Any]]:
+            self.calls += 1
+            return []
+
+    class _FakePodLister:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def list_runner_pods(self, namespace: str, selector: str) -> list[str]:
+            self.calls += 1
+            return ["runner-pod-a"]
+
+        def is_runner_pod(self, namespace: str, selector: str, pod: str) -> bool:
+            self.calls += 1
+            return pod == "runner-pod-a"
+
+    class _FakePodLogReader:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def read(
+            self,
+            namespace: str,
+            pod: str,
+            container: str | None,
+            tail_lines: int | None,
+            previous: bool,
+        ) -> str:
+            self.calls += 1
+            return "tenant A runner log line\n"
+
+    fake_lf = _FakeSharedLangfuse()
+    fake_lister = _FakePodLister()
+    fake_reader = _FakePodLogReader()
+
+    with _two_tenant_stack(tmp_path, monkeypatch) as (
+        client,
+        owner_a,
+        owner_b,
+        platform,
+        login_code,
+        _github,
+    ):
+        client.app.dependency_overrides[get_langfuse] = lambda: fake_lf  # type: ignore[attr-defined]
+        client.app.dependency_overrides[get_pod_lister] = lambda: fake_lister  # type: ignore[attr-defined]
+        client.app.dependency_overrides[get_pod_log_reader] = lambda: fake_reader  # type: ignore[attr-defined]
+        try:
+            agent_a = _seed_agent(owner_a.tenant_id, "acme-obs-a")
+            ns = get_settings().runner_namespace
+
+            # List / aggregate routes refuse principal sessions outright (403) before backend calls.
+            for path in (
+                "/langfuse/traces",
+                f"/langfuse/traces?agent_id={agent_a}",
+                f"/observability/metrics/summary?agent=agent-{agent_a}",
+                f"/observability/metrics/series?metric=runs&agent=agent-{agent_a}",
+                "/observability/runners",
+                "/evals/matrix?suite=smoke",
+            ):
+                resp = client.get(path, headers=owner_b.headers())
+                assert resp.status_code == 403, (path, resp.text)
+
+            # Detail routes return the exact unknown-resource refusal with zero backend calls.
+            _assert_same_404(
+                client.get("/langfuse/traces/trace-tenant-a", headers=owner_b.headers()),
+                client.get("/langfuse/traces/trace-unknown", headers=owner_b.headers()),
+            )
+            _assert_same_404(
+                client.post("/langfuse/traces/trace-tenant-a/eval-case", headers=owner_b.headers()),
+                client.post("/langfuse/traces/trace-unknown/eval-case", headers=owner_b.headers()),
+            )
+
+            pod_foreign = client.get(
+                f"/observability/runners/{ns}/runner-pod-a/logs", headers=owner_b.headers()
+            )
+            pod_unknown = client.get(
+                f"/observability/runners/{ns}/runner-pod-unknown/logs", headers=platform
+            )
+            assert pod_foreign.status_code == 403, pod_foreign.text
+            assert pod_unknown.status_code == 403, pod_unknown.text
+            assert pod_foreign.json() == {
+                "detail": f"'runner-pod-a' is not a runner pod in namespace {ns!r}"
+            }
+
+            # Neither Langfuse nor K8s reader was contacted by any principal request above
+            # (only platform's pod_unknown check touched fake_lister once).
+            assert fake_lf.calls == 0
+            assert fake_lister.calls == 1
+            assert fake_reader.calls == 0
+
+            # Liveness: platform key and login-code admin sessions retain access to every route.
+            for admin in (platform, login_code):
+                for path in (
+                    "/langfuse/traces",
+                    f"/langfuse/traces?agent_id={agent_a}",
+                    "/langfuse/traces/trace-tenant-a",
+                    f"/observability/metrics/summary?agent=agent-{agent_a}",
+                    f"/observability/metrics/series?metric=runs&agent=agent-{agent_a}",
+                    "/observability/runners",
+                    f"/observability/runners/{ns}/runner-pod-a/logs",
+                    "/evals/matrix?suite=smoke",
+                ):
+                    ok = client.get(path, headers=admin)
+                    assert ok.status_code == 200, (path, ok.text)
+                promoted = client.post("/langfuse/traces/trace-tenant-a/eval-case", headers=admin)
+                assert promoted.status_code == 200, promoted.text
+        finally:
+            client.app.dependency_overrides.clear()  # type: ignore[attr-defined]
+
+
+def test_thread_reset_status_refuses_principal_sessions_across_thread_keys(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Holding tenant B's own agent constant and varying thread_key across tenant A's
+    pending and drained resets never leaks requested=True or route_existed."""
+
+    with _two_tenant_stack(tmp_path, monkeypatch) as (
+        client,
+        owner_a,
+        owner_b,
+        platform,
+        login_code,
+        _github,
+    ):
+        agent_a = _seed_agent(owner_a.tenant_id, "acme-rst-a")
+        agent_b = _seed_agent(owner_b.tenant_id, "acme-rst-b")
+        pending_key = f"thread-pending-{uuid.uuid4().hex[:8]}"
+        released_key = f"thread-released-{uuid.uuid4().hex[:8]}"
+        unknown_key = f"thread-unknown-{uuid.uuid4().hex[:8]}"
+
+        # Queue a pending reset for tenant A's thread and record a drained outcome in real Valkey.
+        queued = client.post(
+            f"/agents/{agent_a}/threads/{pending_key}/reset", headers=platform
+        )
+        assert queued.status_code == 200, queued.text
+        valkey: redis.Redis = connect_or_skip(decode_responses=True)
+        try:
+            valkey.set(f"{THREAD_RESET_RESULT_PREFIX}{released_key}", "released", ex=120)
+
+            # Hold agent_b constant and vary thread_key across pending, drained, and unknown keys.
+            resp_pending = client.get(
+                f"/agents/{agent_b}/threads/{pending_key}/reset", headers=owner_b.headers()
+            )
+            resp_released = client.get(
+                f"/agents/{agent_b}/threads/{released_key}/reset", headers=owner_b.headers()
+            )
+            resp_unknown = client.get(
+                f"/agents/{agent_b}/threads/{unknown_key}/reset", headers=owner_b.headers()
+            )
+            for resp in (resp_pending, resp_released, resp_unknown):
+                assert resp.status_code == 403, resp.text
+            assert resp_pending.json() == resp_released.json() == resp_unknown.json()
+
+            # Platform key and login-code sessions still read the real Valkey state.
+            for admin in (platform, login_code):
+                st_pending = client.get(
+                    f"/agents/{agent_a}/threads/{pending_key}/reset", headers=admin
+                )
+                assert st_pending.status_code == 200, st_pending.text
+                assert st_pending.json()["requested"] is True
+
+                st_released = client.get(
+                    f"/agents/{agent_a}/threads/{released_key}/reset", headers=admin
+                )
+                assert st_released.status_code == 200, st_released.text
+                assert st_released.json() == {"requested": False, "route_existed": True}
+        finally:
+            valkey.delete(f"{THREAD_RESET_RESULT_PREFIX}{released_key}")
+            valkey.close()
+
+
+def test_factory_facts_authorizes_repository_before_forge_resolution(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """For principal sessions, GET /factory/facts authorizes repository binding before
+    contacting the forge so a foreign private repository and an absent repository return
+    the exact same 404 and neither contacts the forge."""
+
+    with _two_tenant_stack(tmp_path, monkeypatch) as (
+        client,
+        owner_a,
+        owner_b,
+        platform,
+        _login_code,
+        github,
+    ):
+        agent_a = _seed_agent(owner_a.tenant_id, "acme-ff-a")
+        ch = client.post(
+            f"/agents/{agent_a}/channels",
+            json={"kind": "github", "address": REPO, "trigger_label": "curie-auto"},
+            headers=platform,
+        )
+        assert ch.status_code == 201, ch.text
+
+        forge_calls: list[str] = []
+
+        def counting_handle(request: httpx.Request) -> httpx.Response:
+            forge_calls.append(str(request.url))
+            return github.handle(request)
+
+        orig_http = client.app.state.http_client  # type: ignore[attr-defined]
+        counted_http = httpx.AsyncClient(transport=httpx.MockTransport(counting_handle))
+        client.app.state.http_client = counted_http  # type: ignore[attr-defined]
+        try:
+            foreign_resp = client.get(
+                f"/factory/facts?repository={REPO}&trigger_label=curie-auto",
+                headers=owner_b.headers(),
+            )
+            absent_resp = client.get(
+                "/factory/facts?repository=acme-corp/no-such-repo&trigger_label=curie-auto",
+                headers=owner_b.headers(),
+            )
+            _assert_same_404(foreign_resp, absent_resp)
+            assert foreign_resp.headers.get("cache-control") == "no-store"
+            assert forge_calls == []
+
+            # Tenant A owns the binding: contacts the forge and gets 200 with repository_id.
+            own_resp = client.get(
+                f"/factory/facts?repository={REPO}&trigger_label=curie-auto",
+                headers=owner_a.headers(),
+            )
+            assert own_resp.status_code == 200, own_resp.text
+            assert own_resp.json()["binding"]["state"] == "bound"
+            assert own_resp.json()["subject"]["repository_id"] == str(REPO_ID)
+            assert len(forge_calls) >= 1
+
+            # Platform key still gets 200 for existing repo and 503 for absent repo.
+            assert (
+                client.get(
+                    f"/factory/facts?repository={REPO}&trigger_label=curie-auto", headers=platform
+                ).status_code
+                == 200
+            )
+            assert (
+                client.get(
+                    "/factory/facts?repository=acme-corp/no-such-repo&trigger_label=curie-auto",
+                    headers=platform,
+                ).status_code
+                == 503
+            )
+        finally:
+            client.app.state.http_client = orig_http  # type: ignore[attr-defined]
+            pe.with_session(lambda _s: counted_http.aclose())
+
+
+def test_held_foreign_hook_source_gate_returns_404_not_503(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """When tenant A's real PostgreSQL source gate is held, tenant B receives the exact
+    same 404 as an unknown agent on every gated read route rather than 503."""
+
+    monkeypatch.setattr(hook_source_admin, "GATE_WAIT_SECONDS", 0.1)
+
+    with _two_tenant_stack(tmp_path, monkeypatch) as (
+        client,
+        owner_a,
+        owner_b,
+        platform,
+        _login_code,
+        _github,
+    ):
+        agent_a = _seed_agent(owner_a.tenant_id, "acme-gate-a")
+
+        # Bound unbounded gate.hold calls in this test to 0.1s so a held-lock probe fails
+        # fast with 503 instead of blocking forever if the pre-check is absent.
+        gate = client.app.state.source_gate  # type: ignore[attr-defined]
+        real_hold = gate.hold
+
+        @asynccontextmanager
+        async def bounded_hold(
+            aid: uuid.UUID, *, wait_seconds: float | None = None
+        ) -> AsyncIterator[Any]:
+            async with real_hold(aid, wait_seconds=min(wait_seconds or 0.1, 0.1)) as ctx:
+                yield ctx
+
+        monkeypatch.setattr(gate, "hold", bounded_hold)
+
+        # Acquire the real PostgreSQL advisory lock for agent_a on an independent session.
+        lock_key = f"hook-source:{agent_a}"
+        lock_engine = create_async_engine(get_settings().database_url)
+        lock_loop = asyncio.new_event_loop()
+        lock_conn = lock_loop.run_until_complete(lock_engine.connect())
+        try:
+            lock_loop.run_until_complete(
+                lock_conn.execute(
+                    text("SELECT pg_advisory_lock(hashtextextended(:lock_key, 0))"),
+                    {"lock_key": lock_key},
+                )
+            )
+            lock_loop.run_until_complete(lock_conn.commit())
+
+            # Falsifiable control: the real held gate DOES make platform key fail with 503.
+            held_platform = client.get(f"/agents/{agent_a}/hook-secret", headers=platform)
+            assert held_platform.status_code == 503, held_platform.text
+
+            # Tenant B must get the exact same 404 as an unknown agent on all 4 gated routes.
+            for suffix in (
+                "/hook-secret",
+                "/hooks/nightly/source-policy",
+                "/hooks/nightly/source-policy/secret",
+                "/hooks/wake-hook/wake-secret",
+            ):
+                _assert_same_404(
+                    client.get(f"/agents/{agent_a}{suffix}", headers=owner_b.headers()),
+                    client.get(f"/agents/{UNKNOWN_ID}{suffix}", headers=owner_b.headers()),
+                )
+        finally:
+            lock_loop.run_until_complete(
+                lock_conn.execute(
+                    text("SELECT pg_advisory_unlock(hashtextextended(:lock_key, 0))"),
+                    {"lock_key": lock_key},
+                )
+            )
+            lock_loop.run_until_complete(lock_conn.commit())
+            lock_loop.run_until_complete(lock_conn.close())
+            lock_loop.run_until_complete(lock_engine.dispose())
+            lock_loop.close()
+
+        # Once unlocked, platform key succeeds again.
+        assert client.get(f"/agents/{agent_a}/hook-secret", headers=platform).status_code == 200
+
+
+def test_git_flow_routing_check_is_tenant_scoped(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """POST /git-flow/routing-check scopes repository agents and named-elsewhere lookups
+    to the caller's tenant for principal sessions."""
+
+    with _two_tenant_stack(tmp_path, monkeypatch) as (
+        client,
+        owner_a,
+        owner_b,
+        platform,
+        login_code,
+        _github,
+    ):
+        repo_a = "acme-corp/tenant-a-repo"
+        repo_b = "acme-corp/tenant-b-repo"
+        for tid, name, repo in (
+            (owner_a.tenant_id, "acme-gf-a1", repo_a),
+            (owner_a.tenant_id, "acme-gf-a2", repo_a),
+            (owner_b.tenant_id, "acme-gf-b1", repo_b),
+        ):
+            pe.rows(
+                "INSERT INTO curie.agents (id, tenant_id, name, repo_full_name) "
+                "VALUES (:id, :tenant, :name, :repo)",
+                {"id": uuid.uuid4(), "tenant": tid, "name": name, "repo": repo},
+            )
+
+        # Tenant B checking tenant A's repo sees zero agents (neither count nor names leak).
+        foreign = client.post(
+            "/git-flow/routing-check",
+            json={"repo_full_name": repo_a},
+            headers=owner_b.headers(),
+        )
+        assert foreign.status_code == 200, foreign.text
+        assert foreign.json() == {
+            "repo_full_name": repo_a,
+            "agent_count": 0,
+            "agents": [],
+            "resolvable": True,
+            "unresolvable": [],
+        }
+
+        # Tenant B referencing tenant A's agent name in deploy.yaml gets agent_not_found
+        # rather than leaking tenant A's repository via agent_other_repo.
+        deploy_yaml = "targets:\n  dev:\n    agent: acme-gf-a1\n"
+        cross_name = client.post(
+            "/git-flow/routing-check",
+            json={"repo_full_name": repo_b, "content": deploy_yaml},
+            headers=owner_b.headers(),
+        )
+        assert cross_name.status_code == 200, cross_name.text
+        body = cross_name.json()
+        assert body["agents"] == ["acme-gf-b1"]
+        assert body["resolvable"] is False
+        assert all(p["code"] != "agent_other_repo" for p in body["unresolvable"])
+        assert all(repo_a not in p["message"] for p in body["unresolvable"])
+
+        # Tenant A sees its own two agents on repo_a.
+        own = client.post(
+            "/git-flow/routing-check",
+            json={"repo_full_name": repo_a},
+            headers=owner_a.headers(),
+        )
+        assert own.status_code == 200, own.text
+        assert own.json()["agent_count"] == 2
+        assert own.json()["agents"] == ["acme-gf-a1", "acme-gf-a2"]
+
+        # Platform key and login-code admin sessions retain cross-tenant visibility.
+        for admin in (platform, login_code):
+            admin_resp = client.post(
+                "/git-flow/routing-check",
+                json={"repo_full_name": repo_a},
+                headers=admin,
+            )
+            assert admin_resp.status_code == 200, admin_resp.text
+            assert admin_resp.json()["agents"] == ["acme-gf-a1", "acme-gf-a2"]

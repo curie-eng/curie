@@ -14,7 +14,7 @@ from curie_api.schemas.agents import BehaviorPacksConfig, enforce_behavior_packs
 from curie_api.schemas.control import BudgetConfig, CostReport, KillState, ThreadResetState
 
 from .. import metrics as metrics_service
-from ..auth import CallerTenantDep, require_administrator
+from ..auth import CallerTenantDep, require_administrator, require_non_principal_administrator
 from ..config import get_settings
 from ..deps import KillSwitchDep, LangfuseDep, SessionDep, ThreadResetRequestsDep
 from ..models import Agent
@@ -90,7 +90,11 @@ async def reset_thread(
     return ThreadResetState(requested=True)
 
 
-@router.get("/threads/{thread_key}/reset", response_model=ThreadResetState)
+@router.get(
+    "/threads/{thread_key}/reset",
+    response_model=ThreadResetState,
+    dependencies=[Depends(require_non_principal_administrator)],
+)
 async def get_thread_reset_state(
     agent_id: uuid.UUID,
     thread_key: str,

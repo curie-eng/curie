@@ -760,7 +760,12 @@ async def update_agent_deploy_notifications(
     return agent
 
 
-async def get_agents_by_repo(session: AsyncSession, repo_full_name: str) -> list[Agent]:
+async def get_agents_by_repo(
+    session: AsyncSession,
+    repo_full_name: str,
+    *,
+    tenant_id: uuid.UUID | None = None,
+) -> list[Agent]:
     """Every agent built from this repository (ADR-0091).
 
     One repository legitimately binds several agents -- a dev bot and a prod
@@ -769,9 +774,10 @@ async def get_agents_by_repo(session: AsyncSession, repo_full_name: str) -> list
     the same one every time rather than whatever the planner returned.
     """
 
-    result = await session.scalars(
-        select(Agent).where(Agent.repo_full_name == repo_full_name).order_by(Agent.name)
-    )
+    stmt = select(Agent).where(Agent.repo_full_name == repo_full_name)
+    if tenant_id is not None:
+        stmt = stmt.where(Agent.tenant_id == tenant_id)
+    result = await session.scalars(stmt.order_by(Agent.name))
     return list(result)
 
 

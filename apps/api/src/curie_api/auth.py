@@ -175,6 +175,18 @@ def caller_tenant_id(
 CallerTenantDep = Annotated[uuid.UUID | None, Depends(caller_tenant_id)]
 
 
+def require_non_principal_administrator(
+    tenant_id: CallerTenantDep,
+) -> None:
+    """Refuse principal-bound console sessions on installation-wide shared-backend routes."""
+
+    if tenant_id is not None:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="principal sessions are not permitted on this route",
+        )
+
+
 async def require_platform_key(
     x_api_key: Annotated[str | None, Header()] = None,
 ) -> None:

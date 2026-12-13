@@ -348,6 +348,13 @@ async def _gated_agent(
 
     try:
         await session.rollback()
+        if tenant_id is not None:
+            visible = await session.scalar(
+                select(Agent.id).where(Agent.id == agent_id, Agent.tenant_id == tenant_id)
+            )
+            await session.rollback()
+            if visible is None:
+                raise _Refusal(status.HTTP_404_NOT_FOUND, _NOT_DECLARED)
         gate = getattr(request.app.state, "source_gate", None)
         if not isinstance(gate, SourceGate):
             raise SourceSnapshotUnavailable("source_gate_unavailable")

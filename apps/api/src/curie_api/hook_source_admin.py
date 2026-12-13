@@ -102,6 +102,15 @@ class SourceAdminService:
         """@spec PROTECTED-HOOK-SOURCE-2/3/10."""
         agent = _identity(agent_id, hook)
         try:
+            if tenant_id is not None:
+                async with self._work_engine.connect() as pre_conn:
+                    await pre_conn.execution_options(isolation_level="READ COMMITTED")
+                    row_tenant = await pre_conn.scalar(
+                        text("SELECT tenant_id FROM curie.agents WHERE id=:agent"),
+                        {"agent": agent},
+                    )
+                    if row_tenant != tenant_id:
+                        raise SourceAgentNotFound("source_agent_not_found")
             async with self._gate.hold(agent, wait_seconds=GATE_WAIT_SECONDS) as context:
                 async with self._work_engine.connect() as connection:
                     await connection.execution_options(isolation_level="READ COMMITTED")
