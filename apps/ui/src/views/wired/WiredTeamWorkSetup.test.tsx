@@ -324,10 +324,38 @@ describe("WiredTeamWorkSetup", () => {
     expect(screen.queryByTestId("team-work-add-ci")).not.toBeInTheDocument();
     expect(screen.getAllByTestId("team-work-ci")).toHaveLength(1);
     await fillValid(user);
-    expect(screen.getByTestId("team-work-editor-problem")).toHaveTextContent("workflow id must be a positive whole number");
+    expect(screen.getByTestId("team-work-editor-problem")).toHaveTextContent("workflow id must be a whole number from 1 to");
     expect(screen.getByTestId("team-work-save")).toBeDisabled();
     await user.click(screen.getByTestId("team-work-remove-ci"));
     expect(screen.getByTestId("team-work-add-ci")).toBeInTheDocument();
+  });
+
+  it("refuses a CI workflow id the API cannot hold and bounds each field at the API's length", async () => {
+    const user = userEvent.setup();
+    renderTab(team({ work_types: [] }));
+    await user.click(screen.getByTestId("team-work-add"));
+    await user.click(screen.getByTestId("team-work-add-ci"));
+    await fillValid(user);
+    expect(screen.getByTestId("team-work-name")).toHaveAttribute("maxlength", "120");
+    expect(screen.getByTestId("team-work-ci-kind")).toHaveAttribute("maxlength", "512");
+    expect(screen.getByTestId("team-work-ci-host")).toHaveAttribute("maxlength", "512");
+    expect(screen.getByTestId("team-work-ci-projectId")).toHaveAttribute("maxlength", "512");
+    expect(screen.getByTestId("team-work-ci-path")).toHaveAttribute("maxlength", "1024");
+    await user.type(screen.getByTestId("team-work-ci-host"), "github.com");
+    await user.type(screen.getByTestId("team-work-ci-path"), "acme/widgets");
+    await user.type(screen.getByTestId("team-work-ci-projectId"), "R_kgDOexample");
+    const workflow = screen.getByTestId("team-work-ci-workflowId");
+    // 2^53 and 2^53 + 1 are past the API's bound and past what a JS number holds exactly.
+    for (const id of ["9007199254740992", "9007199254740993"]) {
+      await user.clear(workflow);
+      await user.type(workflow, id);
+      expect(screen.getByTestId("team-work-editor-problem")).toHaveTextContent("whole number from 1 to 9007199254740991");
+      expect(screen.getByTestId("team-work-save")).toBeDisabled();
+    }
+    await user.clear(workflow);
+    await user.type(workflow, "9007199254740991");
+    expect(screen.queryByTestId("team-work-editor-problem")).not.toBeInTheDocument();
+    expect(screen.getByTestId("team-work-save")).toBeEnabled();
   });
 
   it("hands a stale write to onConflict and does not show its own banner", async () => {

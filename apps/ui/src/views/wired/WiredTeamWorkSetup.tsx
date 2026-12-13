@@ -37,7 +37,12 @@ const FILTERLESS: ReadonlyArray<{ kind: Exclude<TriggerKind, "ci_workflow">; lab
 type FilterlessKind = (typeof FILTERLESS)[number]["kind"];
 
 const SLUG_PATTERN = /^[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?$/;
+// The API's bounds (schemas/coworker_teams.py and schemas/factory_autonomy.py).
 const MAX_TEXT = 1000;
+const MAX_NAME = 120;
+const MAX_IDENTITY = 512;
+const MAX_PATH = 1024;
+const MAX_WORKFLOW_ID = 9_007_199_254_740_991;
 
 const FIELD_STYLE = {
   background: C.input,
@@ -176,7 +181,10 @@ function draftOf(workType: CoworkerWorkType): Draft {
 }
 
 function ciProblem(ci: CiDraft): string | null {
-  if (!/^[1-9][0-9]*$/.test(ci.workflowId.trim())) return "The CI workflow id must be a positive whole number.";
+  const workflowId = ci.workflowId.trim();
+  if (!/^[1-9][0-9]*$/.test(workflowId) || Number(workflowId) > MAX_WORKFLOW_ID) {
+    return `The CI workflow id must be a whole number from 1 to ${MAX_WORKFLOW_ID}.`;
+  }
   if (ci.kind.trim() === "" || ci.host.trim() === "" || ci.path.trim() === "" || ci.projectId.trim() === "") {
     return "The CI workflow needs a repository kind, host, path and project id.";
   }
@@ -238,6 +246,7 @@ function TextField({
   disabled,
   multiline,
   mono,
+  maxLength = MAX_TEXT,
 }: {
   label: string;
   value: string;
@@ -246,6 +255,7 @@ function TextField({
   disabled?: boolean;
   multiline?: boolean;
   mono?: boolean;
+  maxLength?: number;
 }) {
   const id = useId();
   const common = {
@@ -253,7 +263,7 @@ function TextField({
     "data-testid": testId,
     value,
     disabled,
-    maxLength: MAX_TEXT,
+    maxLength,
     style: { ...FIELD_STYLE, fontFamily: mono ? C.mono : "inherit", width: "100%", boxSizing: "border-box" as const },
   };
   return (
@@ -402,7 +412,14 @@ function Editor({
       <div style={{ fontWeight: 600, fontSize: 13.5, color: C.text2 }}>
         {creating ? "New work type" : `Edit ${workType.name}`}
       </div>
-      <TextField label="name" value={draft.name} onChange={(name) => set({ name })} testId="team-work-name" disabled={busy} />
+      <TextField
+        label="name"
+        value={draft.name}
+        onChange={(name) => set({ name })}
+        testId="team-work-name"
+        disabled={busy}
+        maxLength={MAX_NAME}
+      />
       <TextField
         label={creating ? "slug (cannot change later)" : "slug (fixed)"}
         value={draft.slug}
@@ -534,13 +551,14 @@ function CiFields({
   onChange: (ci: CiDraft) => void;
   onRemove: () => void;
 }) {
-  const field = (label: string, key: keyof Omit<CiDraft, "enabled">) => (
+  const field = (label: string, key: keyof Omit<CiDraft, "enabled">, maxLength: number) => (
     <TextField
       label={label}
       value={ci[key]}
       onChange={(v) => onChange({ ...ci, [key]: v })}
       testId={`team-work-ci-${key}`}
       disabled={busy}
+      maxLength={maxLength}
       mono
     />
   );
@@ -557,11 +575,11 @@ function CiFields({
         <span>CI workflow</span>
         <span style={META_STYLE}>One per work type; a signal from this workflow</span>
       </label>
-      {field("repository kind", "kind")}
-      {field("repository host", "host")}
-      {field("repository path", "path")}
-      {field("repository project id", "projectId")}
-      {field("workflow id", "workflowId")}
+      {field("repository kind", "kind", MAX_IDENTITY)}
+      {field("repository host", "host", MAX_IDENTITY)}
+      {field("repository path", "path", MAX_PATH)}
+      {field("repository project id", "projectId", MAX_IDENTITY)}
+      {field("workflow id", "workflowId", 16)}
       <div>
         <Button label="Remove CI workflow trigger" variant="ghost" size="sm" testId="team-work-remove-ci" disabled={busy} onClick={onRemove} />
       </div>
