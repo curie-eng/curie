@@ -15,6 +15,7 @@ from typing import Any
 
 import pytest
 from curie_api.config import get_settings
+from curie_api.coworker_team_store import RepositoryNotBound
 from curie_api.factory_autonomy import (
     INITIAL_FACTORY_LEVEL,
     PILOT_CI_OVERRIDE,
@@ -31,7 +32,6 @@ from curie_api.factory_autonomy_store import (
     FactoryNotFound,
     PilotWorkflowAlreadyEnrolled,
     PostgresPolicySettings,
-    RepositoryNotBound,
     WorkflowNotEnrolled,
     compare_and_set_in,
     enroll_workflow_in,

@@ -930,6 +930,10 @@ async def create_or_get_work_item(
     trigger_label: str | None,
     owner: OwnerTuple | None = None,
     requester_principal_id: uuid.UUID | None = None,
+    team_id: uuid.UUID | None = None,
+    work_type_id: uuid.UUID | None = None,
+    work_type_source: Literal["admitted", "derived_backfill"] | None = None,
+    autonomy_level_at_intake: int | None = None,
 ) -> WorkItemResult:
     """Insert the WorkItem, or return the existing one for the same issue.
 
@@ -989,6 +993,10 @@ async def create_or_get_work_item(
             base_source=None if base is None else base.source,
             base_commit=None if base is None else base.commit,
             trigger_label=trigger_label,
+            team_id=team_id,
+            work_type_id=work_type_id,
+            work_type_source=work_type_source,
+            autonomy_level_at_intake=autonomy_level_at_intake,
             version=1,
             next_sequence=1,
         )

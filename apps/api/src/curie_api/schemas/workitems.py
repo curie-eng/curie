@@ -386,6 +386,15 @@ class WorkItemMaintenanceEventOut(BaseModel):
     base_sha: str | None
 
 
+class WorkItemWorkTypeOut(BaseModel):
+    """The co-worker work type stamped on the WorkItem at admission (ADR 0307)."""
+
+    id: uuid.UUID
+    slug: str
+    name: str
+    source: Literal["admitted", "derived_backfill"]
+
+
 class WorkItemOutcomeOut(BaseModel):
     id: uuid.UUID
     agent_id: uuid.UUID
@@ -431,6 +440,9 @@ class WorkItemOutcomeOut(BaseModel):
     # one (ADR 0299). Null on the list route and when it never asked one.
     decision: WorkItemDecisionOut | None = None
     waiting_on_people: bool
+    team_id: uuid.UUID | None = None
+    work_type: WorkItemWorkTypeOut | None = None
+    autonomy_level_at_intake: int | None = None
 
 
 class WorkItemOutcomeList(BaseModel):

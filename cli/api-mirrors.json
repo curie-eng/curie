@@ -93,6 +93,18 @@
         {
           "field": "waiting_on_people",
           "why": "The console Work view reads waiting_on_people; cli/src/commands/work.rs renders state, cause and publication only, and its --json output is unchanged."
+        },
+        {
+          "field": "team_id",
+          "why": "The console Work view reads the co-worker team stamp (ADR 0307); cli/src/commands/work.rs renders state, cause and publication only, and its --json output is unchanged."
+        },
+        {
+          "field": "work_type",
+          "why": "The console Work view reads the stamped work type (ADR 0307); cli/src/commands/work.rs renders state, cause and publication only, and its --json output is unchanged."
+        },
+        {
+          "field": "autonomy_level_at_intake",
+          "why": "The console Work view reads the autonomy level stamped at intake (ADR 0307); cli/src/commands/work.rs renders state, cause and publication only, and its --json output is unchanged."
         }
       ]
     },

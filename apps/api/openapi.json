@@ -1047,6 +1047,13 @@
         "title": "AdmissionIn",
         "type": "object"
       },
+      "AdmissionMode": {
+        "enum": [
+          "allow",
+          "deny"
+        ],
+        "type": "string"
+      },
       "AdmissionOut": {
         "description": "The admission answer.\n\n`restricted` says whether the route carries a list at all, so the\ndispatcher can cache an unrestricted route as open to every caller and ask\nagain only when that entry expires.",
         "properties": {
@@ -8494,6 +8501,917 @@
           "points"
         ],
         "title": "CostReport",
+        "type": "object"
+      },
+      "CoworkerTeamBackfillIn": {
+        "additionalProperties": false,
+        "properties": {
+          "batch_size": {
+            "default": 500,
+            "maximum": 2000.0,
+            "minimum": 1.0,
+            "title": "Batch Size",
+            "type": "integer"
+          }
+        },
+        "title": "CoworkerTeamBackfillIn",
+        "type": "object"
+      },
+      "CoworkerTeamBackfillOut": {
+        "properties": {
+          "legacy_policies_reconciled": {
+            "title": "Legacy Policies Reconciled",
+            "type": "integer"
+          },
+          "remaining": {
+            "title": "Remaining",
+            "type": "integer"
+          },
+          "skipped_deleted_work_type": {
+            "title": "Skipped Deleted Work Type",
+            "type": "integer"
+          },
+          "skipped_no_team": {
+            "title": "Skipped No Team",
+            "type": "integer"
+          },
+          "teams_created": {
+            "title": "Teams Created",
+            "type": "integer"
+          },
+          "work_items_untyped": {
+            "title": "Work Items Untyped",
+            "type": "integer"
+          },
+          "work_items_updated": {
+            "title": "Work Items Updated",
+            "type": "integer"
+          },
+          "work_types_created": {
+            "title": "Work Types Created",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "teams_created",
+          "work_types_created",
+          "legacy_policies_reconciled",
+          "work_items_updated",
+          "work_items_untyped",
+          "skipped_no_team",
+          "skipped_deleted_work_type",
+          "remaining"
+        ],
+        "title": "CoworkerTeamBackfillOut",
+        "type": "object"
+      },
+      "CoworkerTeamConflict": {
+        "properties": {
+          "detail": {
+            "$ref": "#/components/schemas/CoworkerTeamConflictDetail"
+          }
+        },
+        "required": [
+          "detail"
+        ],
+        "title": "CoworkerTeamConflict",
+        "type": "object"
+      },
+      "CoworkerTeamConflictDetail": {
+        "properties": {
+          "code": {
+            "const": "team_version_conflict",
+            "title": "Code",
+            "type": "string"
+          },
+          "current": {
+            "$ref": "#/components/schemas/CoworkerTeamOut"
+          },
+          "current_version": {
+            "title": "Current Version",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "code",
+          "current_version",
+          "current"
+        ],
+        "title": "CoworkerTeamConflictDetail",
+        "type": "object"
+      },
+      "CoworkerTeamCreateIn": {
+        "additionalProperties": false,
+        "properties": {
+          "default_autonomy_level": {
+            "default": 2,
+            "maximum": 4.0,
+            "minimum": 0.0,
+            "title": "Default Autonomy Level",
+            "type": "integer"
+          },
+          "default_question_policy": {
+            "default": "",
+            "maxLength": 1000,
+            "title": "Default Question Policy",
+            "type": "string"
+          },
+          "description": {
+            "default": "",
+            "maxLength": 1000,
+            "title": "Description",
+            "type": "string"
+          },
+          "member_agent_ids": {
+            "items": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "title": "Member Agent Ids",
+            "type": "array"
+          },
+          "name": {
+            "maxLength": 120,
+            "minLength": 1,
+            "title": "Name",
+            "type": "string"
+          },
+          "owner_principal_ids": {
+            "items": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "title": "Owner Principal Ids",
+            "type": "array"
+          },
+          "scopes": {
+            "items": {
+              "$ref": "#/components/schemas/CoworkerTeamScopeIn"
+            },
+            "title": "Scopes",
+            "type": "array"
+          },
+          "slug": {
+            "maxLength": 64,
+            "minLength": 1,
+            "pattern": "^[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?$",
+            "title": "Slug",
+            "type": "string"
+          }
+        },
+        "required": [
+          "slug",
+          "name"
+        ],
+        "title": "CoworkerTeamCreateIn",
+        "type": "object"
+      },
+      "CoworkerTeamListOut": {
+        "properties": {
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/CoworkerTeamOut"
+            },
+            "title": "Items",
+            "type": "array"
+          }
+        },
+        "required": [
+          "items"
+        ],
+        "title": "CoworkerTeamListOut",
+        "type": "object"
+      },
+      "CoworkerTeamMemberOut": {
+        "properties": {
+          "agent_id": {
+            "format": "uuid",
+            "title": "Agent Id",
+            "type": "string"
+          },
+          "agent_name": {
+            "title": "Agent Name",
+            "type": "string"
+          },
+          "assigned_at": {
+            "format": "date-time",
+            "title": "Assigned At",
+            "type": "string"
+          }
+        },
+        "required": [
+          "agent_id",
+          "agent_name",
+          "assigned_at"
+        ],
+        "title": "CoworkerTeamMemberOut",
+        "type": "object"
+      },
+      "CoworkerTeamOut": {
+        "properties": {
+          "always_ask": {
+            "title": "Always Ask",
+            "type": "string"
+          },
+          "answer_surfaces": {
+            "items": {
+              "enum": [
+                "github",
+                "slack",
+                "console"
+              ],
+              "type": "string"
+            },
+            "title": "Answer Surfaces",
+            "type": "array"
+          },
+          "created_at": {
+            "format": "date-time",
+            "title": "Created At",
+            "type": "string"
+          },
+          "default_autonomy_level": {
+            "maximum": 4.0,
+            "minimum": 0.0,
+            "title": "Default Autonomy Level",
+            "type": "integer"
+          },
+          "default_question_policy": {
+            "title": "Default Question Policy",
+            "type": "string"
+          },
+          "description": {
+            "title": "Description",
+            "type": "string"
+          },
+          "id": {
+            "format": "uuid",
+            "title": "Id",
+            "type": "string"
+          },
+          "levels": {
+            "items": {
+              "$ref": "#/components/schemas/FactoryAutonomyLevelOut"
+            },
+            "title": "Levels",
+            "type": "array"
+          },
+          "members": {
+            "items": {
+              "$ref": "#/components/schemas/CoworkerTeamMemberOut"
+            },
+            "title": "Members",
+            "type": "array"
+          },
+          "memory_scope_key": {
+            "title": "Memory Scope Key",
+            "type": "string"
+          },
+          "name": {
+            "title": "Name",
+            "type": "string"
+          },
+          "owners": {
+            "items": {
+              "$ref": "#/components/schemas/CoworkerTeamOwnerOut"
+            },
+            "title": "Owners",
+            "type": "array"
+          },
+          "policy_version": {
+            "title": "Policy Version",
+            "type": "integer"
+          },
+          "scopes": {
+            "items": {
+              "$ref": "#/components/schemas/CoworkerTeamScopeOut"
+            },
+            "title": "Scopes",
+            "type": "array"
+          },
+          "slug": {
+            "title": "Slug",
+            "type": "string"
+          },
+          "tenant_id": {
+            "format": "uuid",
+            "title": "Tenant Id",
+            "type": "string"
+          },
+          "updated_at": {
+            "anyOf": [
+              {
+                "format": "date-time",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Updated At"
+          },
+          "updated_by": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/FactoryAutonomyActorOut"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "version": {
+            "title": "Version",
+            "type": "integer"
+          },
+          "work_types": {
+            "items": {
+              "$ref": "#/components/schemas/CoworkerWorkTypeOut"
+            },
+            "title": "Work Types",
+            "type": "array"
+          }
+        },
+        "required": [
+          "id",
+          "tenant_id",
+          "slug",
+          "name",
+          "description",
+          "owners",
+          "scopes",
+          "members",
+          "memory_scope_key",
+          "default_autonomy_level",
+          "default_question_policy",
+          "work_types",
+          "levels",
+          "always_ask",
+          "answer_surfaces",
+          "version",
+          "policy_version",
+          "created_at",
+          "updated_by",
+          "updated_at"
+        ],
+        "title": "CoworkerTeamOut",
+        "type": "object"
+      },
+      "CoworkerTeamOwnerOut": {
+        "properties": {
+          "display_name": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Display Name"
+          },
+          "email": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Email"
+          },
+          "principal_id": {
+            "format": "uuid",
+            "title": "Principal Id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "principal_id",
+          "display_name",
+          "email"
+        ],
+        "title": "CoworkerTeamOwnerOut",
+        "type": "object"
+      },
+      "CoworkerTeamPatchIn": {
+        "additionalProperties": false,
+        "properties": {
+          "default_autonomy_level": {
+            "anyOf": [
+              {
+                "maximum": 4.0,
+                "minimum": 0.0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Default Autonomy Level"
+          },
+          "default_question_policy": {
+            "anyOf": [
+              {
+                "maxLength": 1000,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Default Question Policy"
+          },
+          "description": {
+            "anyOf": [
+              {
+                "maxLength": 1000,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Description"
+          },
+          "expected_version": {
+            "maximum": 2147483647.0,
+            "minimum": 1.0,
+            "title": "Expected Version",
+            "type": "integer"
+          },
+          "member_agent_ids": {
+            "anyOf": [
+              {
+                "items": {
+                  "format": "uuid",
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Member Agent Ids"
+          },
+          "name": {
+            "anyOf": [
+              {
+                "maxLength": 120,
+                "minLength": 1,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Name"
+          },
+          "owner_principal_ids": {
+            "anyOf": [
+              {
+                "items": {
+                  "format": "uuid",
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Owner Principal Ids"
+          },
+          "scopes": {
+            "anyOf": [
+              {
+                "items": {
+                  "$ref": "#/components/schemas/CoworkerTeamScopeIn"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Scopes"
+          }
+        },
+        "required": [
+          "expected_version"
+        ],
+        "title": "CoworkerTeamPatchIn",
+        "type": "object"
+      },
+      "CoworkerTeamRefusal": {
+        "properties": {
+          "detail": {
+            "$ref": "#/components/schemas/CoworkerTeamRefusalDetail"
+          }
+        },
+        "required": [
+          "detail"
+        ],
+        "title": "CoworkerTeamRefusal",
+        "type": "object"
+      },
+      "CoworkerTeamRefusalDetail": {
+        "properties": {
+          "code": {
+            "enum": [
+              "coworker_team_not_found",
+              "work_type_not_found",
+              "agent_not_found",
+              "principal_not_found",
+              "team_slug_exists",
+              "work_type_slug_exists",
+              "agent_already_assigned",
+              "trigger_conflict",
+              "work_type_in_use",
+              "team_in_use",
+              "team_has_members",
+              "repository_not_bound"
+            ],
+            "title": "Code",
+            "type": "string"
+          },
+          "message": {
+            "title": "Message",
+            "type": "string"
+          }
+        },
+        "required": [
+          "code",
+          "message"
+        ],
+        "title": "CoworkerTeamRefusalDetail",
+        "type": "object"
+      },
+      "CoworkerTeamScopeIn": {
+        "additionalProperties": false,
+        "properties": {
+          "display_name": {
+            "maxLength": 512,
+            "minLength": 1,
+            "title": "Display Name",
+            "type": "string"
+          },
+          "external_id": {
+            "maxLength": 512,
+            "minLength": 1,
+            "title": "External Id",
+            "type": "string"
+          },
+          "host": {
+            "default": "",
+            "title": "Host",
+            "type": "string"
+          },
+          "provider_kind": {
+            "maxLength": 512,
+            "minLength": 1,
+            "title": "Provider Kind",
+            "type": "string"
+          },
+          "resource_kind": {
+            "$ref": "#/components/schemas/ScopeKind"
+          }
+        },
+        "required": [
+          "resource_kind",
+          "provider_kind",
+          "external_id",
+          "display_name"
+        ],
+        "title": "CoworkerTeamScopeIn",
+        "type": "object"
+      },
+      "CoworkerTeamScopeOut": {
+        "properties": {
+          "display_name": {
+            "title": "Display Name",
+            "type": "string"
+          },
+          "external_id": {
+            "title": "External Id",
+            "type": "string"
+          },
+          "host": {
+            "title": "Host",
+            "type": "string"
+          },
+          "id": {
+            "format": "uuid",
+            "title": "Id",
+            "type": "string"
+          },
+          "provider_kind": {
+            "title": "Provider Kind",
+            "type": "string"
+          },
+          "resource_kind": {
+            "$ref": "#/components/schemas/ScopeKind"
+          }
+        },
+        "required": [
+          "id",
+          "resource_kind",
+          "provider_kind",
+          "host",
+          "external_id",
+          "display_name"
+        ],
+        "title": "CoworkerTeamScopeOut",
+        "type": "object"
+      },
+      "CoworkerWorkTypeIn": {
+        "additionalProperties": false,
+        "properties": {
+          "acceptable_result": {
+            "maxLength": 1000,
+            "minLength": 1,
+            "title": "Acceptable Result",
+            "type": "string"
+          },
+          "admission_mode": {
+            "$ref": "#/components/schemas/AdmissionMode",
+            "default": "allow"
+          },
+          "admission_rule": {
+            "maxLength": 1000,
+            "minLength": 1,
+            "title": "Admission Rule",
+            "type": "string"
+          },
+          "autonomy_override": {
+            "anyOf": [
+              {
+                "const": "inherit",
+                "type": "string"
+              },
+              {
+                "maximum": 4.0,
+                "minimum": 0.0,
+                "type": "integer"
+              }
+            ],
+            "default": "inherit",
+            "title": "Autonomy Override"
+          },
+          "expected_version": {
+            "maximum": 2147483647.0,
+            "minimum": 1.0,
+            "title": "Expected Version",
+            "type": "integer"
+          },
+          "name": {
+            "maxLength": 120,
+            "minLength": 1,
+            "title": "Name",
+            "type": "string"
+          },
+          "objective": {
+            "maxLength": 1000,
+            "minLength": 1,
+            "title": "Objective",
+            "type": "string"
+          },
+          "question_policy": {
+            "anyOf": [
+              {
+                "maxLength": 1000,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Question Policy"
+          },
+          "slug": {
+            "maxLength": 64,
+            "minLength": 1,
+            "pattern": "^[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?$",
+            "title": "Slug",
+            "type": "string"
+          },
+          "triggers": {
+            "items": {
+              "$ref": "#/components/schemas/CoworkerWorkTypeTriggerIn"
+            },
+            "title": "Triggers",
+            "type": "array"
+          }
+        },
+        "required": [
+          "expected_version",
+          "slug",
+          "name",
+          "objective",
+          "acceptable_result",
+          "admission_rule"
+        ],
+        "title": "CoworkerWorkTypeIn",
+        "type": "object"
+      },
+      "CoworkerWorkTypeOut": {
+        "properties": {
+          "acceptable_result": {
+            "title": "Acceptable Result",
+            "type": "string"
+          },
+          "admission_mode": {
+            "$ref": "#/components/schemas/AdmissionMode"
+          },
+          "admission_rule": {
+            "title": "Admission Rule",
+            "type": "string"
+          },
+          "autonomy_override": {
+            "anyOf": [
+              {
+                "const": "inherit",
+                "type": "string"
+              },
+              {
+                "maximum": 4.0,
+                "minimum": 0.0,
+                "type": "integer"
+              }
+            ],
+            "title": "Autonomy Override"
+          },
+          "effective_autonomy": {
+            "$ref": "#/components/schemas/FactoryAutonomyEffectiveOut"
+          },
+          "effective_question_policy": {
+            "title": "Effective Question Policy",
+            "type": "string"
+          },
+          "id": {
+            "format": "uuid",
+            "title": "Id",
+            "type": "string"
+          },
+          "name": {
+            "title": "Name",
+            "type": "string"
+          },
+          "objective": {
+            "title": "Objective",
+            "type": "string"
+          },
+          "question_policy": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Question Policy"
+          },
+          "slug": {
+            "title": "Slug",
+            "type": "string"
+          },
+          "triggers": {
+            "items": {
+              "$ref": "#/components/schemas/CoworkerWorkTypeTriggerOut"
+            },
+            "title": "Triggers",
+            "type": "array"
+          },
+          "updated_at": {
+            "anyOf": [
+              {
+                "format": "date-time",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Updated At"
+          },
+          "updated_by": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/FactoryAutonomyActorOut"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "id",
+          "slug",
+          "name",
+          "objective",
+          "acceptable_result",
+          "triggers",
+          "admission_mode",
+          "admission_rule",
+          "autonomy_override",
+          "effective_autonomy",
+          "question_policy",
+          "effective_question_policy",
+          "updated_by",
+          "updated_at"
+        ],
+        "title": "CoworkerWorkTypeOut",
+        "type": "object"
+      },
+      "CoworkerWorkTypeTriggerIn": {
+        "additionalProperties": false,
+        "properties": {
+          "enabled": {
+            "default": true,
+            "title": "Enabled",
+            "type": "boolean"
+          },
+          "repository": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/FactoryAutonomyRepositoryIn"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "trigger_kind": {
+            "$ref": "#/components/schemas/TriggerKind"
+          },
+          "workflow_id": {
+            "anyOf": [
+              {
+                "maximum": 9007199254740991.0,
+                "minimum": 1.0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Workflow Id"
+          }
+        },
+        "required": [
+          "trigger_kind"
+        ],
+        "title": "CoworkerWorkTypeTriggerIn",
+        "type": "object"
+      },
+      "CoworkerWorkTypeTriggerOut": {
+        "properties": {
+          "enabled": {
+            "title": "Enabled",
+            "type": "boolean"
+          },
+          "id": {
+            "format": "uuid",
+            "title": "Id",
+            "type": "string"
+          },
+          "repository": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/FactoryAutonomyRepositoryOut"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "trigger_kind": {
+            "$ref": "#/components/schemas/TriggerKind"
+          },
+          "workflow_id": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Workflow Id"
+          }
+        },
+        "required": [
+          "id",
+          "trigger_kind",
+          "repository",
+          "workflow_id",
+          "enabled"
+        ],
+        "title": "CoworkerWorkTypeTriggerOut",
         "type": "object"
       },
       "CredentialFact": {
@@ -20389,6 +21307,14 @@
         "title": "ScopeEffectiveOut",
         "type": "object"
       },
+      "ScopeKind": {
+        "enum": [
+          "repository",
+          "tracker",
+          "connection"
+        ],
+        "type": "string"
+      },
       "ScopeOut": {
         "description": "``proceed`` (with ``reason`` and ``effective``) or ``decision_pending``\n(with ``decision``); the other fields are omitted.",
         "properties": {
@@ -21871,6 +22797,15 @@
         "title": "Transfer",
         "type": "object"
       },
+      "TriggerKind": {
+        "enum": [
+          "label",
+          "ci_workflow",
+          "slack_kickoff",
+          "manual_api"
+        ],
+        "type": "string"
+      },
       "TurnAccepted": {
         "description": "The ingress receipt. `duplicate` says whether THIS request enqueued.\n\n`stream_id` is None only while another request holds the claim and has not\nenqueued yet (the 202 case): there is no id to hand back yet, and the\nadapter's retry loop already knows what \"come back\" means.",
         "properties": {
@@ -23214,6 +24149,17 @@
             "title": "Automatic Retry Limit",
             "type": "integer"
           },
+          "autonomy_level_at_intake": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Autonomy Level At Intake"
+          },
           "cancelled_at": {
             "anyOf": [
               {
@@ -23429,6 +24375,18 @@
             "title": "State",
             "type": "string"
           },
+          "team_id": {
+            "anyOf": [
+              {
+                "format": "uuid",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Team Id"
+          },
           "tenant_id": {
             "anyOf": [
               {
@@ -23463,6 +24421,16 @@
           "waiting_on_people": {
             "title": "Waiting On People",
             "type": "boolean"
+          },
+          "work_type": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/WorkItemWorkTypeOut"
+              },
+              {
+                "type": "null"
+              }
+            ]
           }
         },
         "required": [
@@ -24373,6 +25341,40 @@
           }
         },
         "title": "WorkItemUsageRole",
+        "type": "object"
+      },
+      "WorkItemWorkTypeOut": {
+        "description": "The co-worker work type stamped on the WorkItem at admission (ADR 0307).",
+        "properties": {
+          "id": {
+            "format": "uuid",
+            "title": "Id",
+            "type": "string"
+          },
+          "name": {
+            "title": "Name",
+            "type": "string"
+          },
+          "slug": {
+            "title": "Slug",
+            "type": "string"
+          },
+          "source": {
+            "enum": [
+              "admitted",
+              "derived_backfill"
+            ],
+            "title": "Source",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "slug",
+          "name",
+          "source"
+        ],
+        "title": "WorkItemWorkTypeOut",
         "type": "object"
       },
       "WorkloadExchangeRequest": {
@@ -35888,6 +36890,793 @@
         "summary": "Sign In Methods",
         "tags": [
           "console"
+        ]
+      }
+    },
+    "/coworker-teams": {
+      "get": {
+        "operationId": "list_coworker_teams_coworker_teams_get",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "agent_id",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "format": "uuid",
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Agent Id"
+            }
+          },
+          {
+            "in": "header",
+            "name": "x-api-key",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "X-Api-Key"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CoworkerTeamListOut"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CoworkerTeamRefusal"
+                }
+              }
+            },
+            "description": "Not found for this credential"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "List Coworker Teams",
+        "tags": [
+          "coworker-teams"
+        ]
+      },
+      "post": {
+        "operationId": "create_coworker_team_coworker_teams_post",
+        "parameters": [
+          {
+            "in": "header",
+            "name": "x-api-key",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "X-Api-Key"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CoworkerTeamCreateIn"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CoworkerTeamOut"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CoworkerTeamRefusal"
+                }
+              }
+            },
+            "description": "Not found for this credential"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CoworkerTeamRefusal"
+                }
+              }
+            },
+            "description": "Refused; nothing was written"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Create Coworker Team",
+        "tags": [
+          "coworker-teams"
+        ]
+      }
+    },
+    "/coworker-teams/backfill": {
+      "post": {
+        "operationId": "backfill_coworker_teams_coworker_teams_backfill_post",
+        "parameters": [
+          {
+            "in": "header",
+            "name": "x-api-key",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "X-Api-Key"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CoworkerTeamBackfillIn"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CoworkerTeamBackfillOut"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Backfill Coworker Teams",
+        "tags": [
+          "coworker-teams"
+        ]
+      }
+    },
+    "/coworker-teams/{team_id}": {
+      "delete": {
+        "operationId": "delete_coworker_team_coworker_teams__team_id__delete",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "team_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "title": "Team Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "expected_version",
+            "required": true,
+            "schema": {
+              "minimum": 1,
+              "title": "Expected Version",
+              "type": "integer"
+            }
+          },
+          {
+            "in": "header",
+            "name": "x-api-key",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "X-Api-Key"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Successful Response"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CoworkerTeamRefusal"
+                }
+              }
+            },
+            "description": "Not found for this credential"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/components/schemas/CoworkerTeamConflict"
+                    },
+                    {
+                      "$ref": "#/components/schemas/CoworkerTeamRefusal"
+                    }
+                  ],
+                  "title": "Response 409 Delete Coworker Team Coworker Teams  Team Id  Delete"
+                }
+              }
+            },
+            "description": "`team_version_conflict` or a coded refusal"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Delete Coworker Team",
+        "tags": [
+          "coworker-teams"
+        ]
+      },
+      "get": {
+        "operationId": "get_coworker_team_coworker_teams__team_id__get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "team_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "title": "Team Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "x-api-key",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "X-Api-Key"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CoworkerTeamOut"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CoworkerTeamRefusal"
+                }
+              }
+            },
+            "description": "Not found for this credential"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Get Coworker Team",
+        "tags": [
+          "coworker-teams"
+        ]
+      },
+      "patch": {
+        "operationId": "patch_coworker_team_coworker_teams__team_id__patch",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "team_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "title": "Team Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "x-api-key",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "X-Api-Key"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CoworkerTeamPatchIn"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CoworkerTeamOut"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CoworkerTeamRefusal"
+                }
+              }
+            },
+            "description": "Not found for this credential"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/components/schemas/CoworkerTeamConflict"
+                    },
+                    {
+                      "$ref": "#/components/schemas/CoworkerTeamRefusal"
+                    }
+                  ],
+                  "title": "Response 409 Patch Coworker Team Coworker Teams  Team Id  Patch"
+                }
+              }
+            },
+            "description": "`team_version_conflict` or a coded refusal"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Patch Coworker Team",
+        "tags": [
+          "coworker-teams"
+        ]
+      }
+    },
+    "/coworker-teams/{team_id}/work-types": {
+      "post": {
+        "operationId": "create_coworker_work_type_coworker_teams__team_id__work_types_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "team_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "title": "Team Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "x-api-key",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "X-Api-Key"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CoworkerWorkTypeIn"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CoworkerTeamOut"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CoworkerTeamRefusal"
+                }
+              }
+            },
+            "description": "Not found for this credential"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/components/schemas/CoworkerTeamConflict"
+                    },
+                    {
+                      "$ref": "#/components/schemas/CoworkerTeamRefusal"
+                    }
+                  ],
+                  "title": "Response 409 Create Coworker Work Type Coworker Teams  Team Id  Work Types Post"
+                }
+              }
+            },
+            "description": "`team_version_conflict` or a coded refusal"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/components/schemas/HTTPValidationError"
+                    },
+                    {
+                      "$ref": "#/components/schemas/CoworkerTeamRefusal"
+                    }
+                  ]
+                }
+              }
+            },
+            "description": "Validation error or `repository_not_bound`"
+          }
+        },
+        "summary": "Create Coworker Work Type",
+        "tags": [
+          "coworker-teams"
+        ]
+      }
+    },
+    "/coworker-teams/{team_id}/work-types/{work_type_id}": {
+      "delete": {
+        "operationId": "delete_coworker_work_type_coworker_teams__team_id__work_types__work_type_id__delete",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "team_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "title": "Team Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "work_type_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "title": "Work Type Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "expected_version",
+            "required": true,
+            "schema": {
+              "minimum": 1,
+              "title": "Expected Version",
+              "type": "integer"
+            }
+          },
+          {
+            "in": "header",
+            "name": "x-api-key",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "X-Api-Key"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CoworkerTeamOut"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CoworkerTeamRefusal"
+                }
+              }
+            },
+            "description": "Not found for this credential"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/components/schemas/CoworkerTeamConflict"
+                    },
+                    {
+                      "$ref": "#/components/schemas/CoworkerTeamRefusal"
+                    }
+                  ],
+                  "title": "Response 409 Delete Coworker Work Type Coworker Teams  Team Id  Work Types  Work Type Id  Delete"
+                }
+              }
+            },
+            "description": "`team_version_conflict` or a coded refusal"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Delete Coworker Work Type",
+        "tags": [
+          "coworker-teams"
+        ]
+      },
+      "put": {
+        "operationId": "upsert_coworker_work_type_coworker_teams__team_id__work_types__work_type_id__put",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "team_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "title": "Team Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "work_type_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "title": "Work Type Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "x-api-key",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "X-Api-Key"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CoworkerWorkTypeIn"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CoworkerTeamOut"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CoworkerTeamRefusal"
+                }
+              }
+            },
+            "description": "Not found for this credential"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/components/schemas/CoworkerTeamConflict"
+                    },
+                    {
+                      "$ref": "#/components/schemas/CoworkerTeamRefusal"
+                    }
+                  ],
+                  "title": "Response 409 Upsert Coworker Work Type Coworker Teams  Team Id  Work Types  Work Type Id  Put"
+                }
+              }
+            },
+            "description": "`team_version_conflict` or a coded refusal"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/components/schemas/HTTPValidationError"
+                    },
+                    {
+                      "$ref": "#/components/schemas/CoworkerTeamRefusal"
+                    }
+                  ]
+                }
+              }
+            },
+            "description": "Validation error or `repository_not_bound`"
+          }
+        },
+        "summary": "Upsert Coworker Work Type",
+        "tags": [
+          "coworker-teams"
         ]
       }
     },

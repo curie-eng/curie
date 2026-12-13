@@ -49,6 +49,7 @@ from sqlalchemy import Row, func, select, update
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+from . import coworker_team_store
 from .factory_autonomy import (
     INITIAL_FACTORY_LEVEL,
     PILOT_CI_OVERRIDE,
@@ -76,10 +77,6 @@ class FactoryNotFound(LookupError):
 
 class WorkflowNotEnrolled(LookupError):
     """The workflow was never enrolled in this factory's policy."""
-
-
-class RepositoryNotBound(ValueError):
-    """No binding of this deployment's forges config lists the repository."""
 
 
 class PilotWorkflowAlreadyEnrolled(ValueError):
@@ -229,25 +226,6 @@ async def _bump(session: AsyncSession, factory: uuid.UUID, **values: Any) -> int
     )
     assert version is not None  # the caller holds the row FOR UPDATE
     return int(version)
-
-
-def repository_bound(forges: ForgesConfig, repository: RepositoryRef) -> bool:
-    """Whether a binding of this deployment's forges config lists ``repository``.
-
-    Matched by immutable identity only: the code host's kind and host, and the
-    project id. The path never decides.
-    """
-
-    for binding in forges.bindings:
-        for repo in binding.repos:
-            host = forges.code_host(repo.code_host)
-            if (host.kind, host.host, repo.project_id) == (
-                repository.kind,
-                repository.host,
-                repository.project_id,
-            ):
-                return True
-    return False
 
 
 async def compare_and_set_in(
@@ -449,8 +427,8 @@ async def enroll_workflow_in(
     _require_identity(workflow)
     if not workflow.repository.path.strip():
         raise ValueError("repository path must not be blank")
-    if not repository_bound(forges, workflow.repository):
-        raise RepositoryNotBound(repr(workflow.repository))
+    if not coworker_team_store.repository_bound(forges, workflow.repository):
+        raise coworker_team_store.RepositoryNotBound(repr(workflow.repository))
     await _lock_factory(session, factory)
     policy = await _policy_for_update(session, factory)
     created_policy = policy is None and await _insert_policy(
