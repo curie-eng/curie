@@ -206,9 +206,7 @@ def _project_team(factory: uuid.UUID, team: coworker_team_store.TeamReadback) ->
             WorkflowReadback(
                 workflow=workflow,
                 override=(
-                    INHERIT
-                    if work_type.autonomy_override is None
-                    else work_type.autonomy_override
+                    INHERIT if work_type.autonomy_override is None else work_type.autonomy_override
                 ),
                 effective=work_type.effective,
                 enrolled_at=trigger.created_at,
