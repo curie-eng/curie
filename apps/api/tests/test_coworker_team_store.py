@@ -11,30 +11,48 @@ from typing import Any
 import pytest
 from coworker_team_support import seed_agent, seed_principal, seed_team, seed_work_type
 from curie_api.config import get_settings
+from curie_api.coworker_policy import AdmissionGranted, AdmissionSignal, resolve_admission_in
 from curie_api.coworker_team_store import (
     SCHEDULED_CI_REPAIR_SLUG,
     SELECTED_ISSUE_SLUG,
+    AgentAlreadyAssigned,
     AgentNotFound,
     DefaultTeamSeed,
     EnsuredTeam,
+    PrincipalNotFound,
     RepositoryNotBound,
     ScopeSpec,
+    TeamConflict,
+    TeamCreate,
+    TeamHasMembers,
+    TeamInUse,
     TeamNotFound,
+    TeamPatch,
+    TeamSlugExists,
+    TeamWritten,
     TriggerConflict,
     TriggerSpec,
+    WorkTypeInUse,
     WorkTypeNotFound,
+    WorkTypeSlugExists,
+    WorkTypeSpec,
     add_binding_scope_in,
+    create_team_in,
+    delete_team_in,
+    delete_work_type_in,
     enroll_ci_workflow_in,
     ensure_default_team_in,
     list_teams_in,
     lock_team_for_agent_in,
     lock_team_in,
+    patch_team_in,
     read_team_for_agent_in,
     read_team_in,
     scope_for_binding,
     set_default_autonomy_in,
     set_work_type_autonomy_in,
     team_id_for_agent_in,
+    upsert_work_type_in,
 )
 from curie_api.factory_autonomy import (
     INITIAL_FACTORY_LEVEL,
@@ -55,6 +73,7 @@ from curie_api.models import (
     CoworkerTeamScope,
     CoworkerWorkTypeTrigger,
     Tenant,
+    WorkItem,
 )
 from forge_fakes.github import REPO, REPO_ID, forges_document, github_repository_binding
 from sqlalchemy import delete, select, text
@@ -645,5 +664,603 @@ def test_enroll_ci_workflow_targets_seeded_then_slug_then_creates_and_handles_co
             assert len(enrolled_slug.team.work_types) == 1
             assert enrolled_slug.team.work_types[0].id == existing_wt
             assert enrolled_slug.team.work_types[0].triggers[0].workflow == PILOT
+
+    _run(body)
+
+
+def _work_item_row(
+    *,
+    tenant_id: uuid.UUID,
+    agent_id: uuid.UUID,
+    team_id: uuid.UUID,
+    work_type_id: uuid.UUID | None,
+    issue_num: int,
+) -> WorkItem:
+    return WorkItem(
+        tenant_id=tenant_id,
+        tracker_kind="github",
+        tracker_host="github.com",
+        tracker_scope_id=str(REPO_ID),
+        tracker_issue_id=str(issue_num),
+        code_host_kind="github",
+        code_host_host="github.com",
+        repository_project_id=str(REPO_ID),
+        code_host_installation_id=202,
+        agent_id=agent_id,
+        repository_path=REPO,
+        conversation_id=f"conv-store-{issue_num}",
+        team_id=team_id,
+        work_type_id=work_type_id,
+        work_type_source="admitted" if work_type_id is not None else None,
+        autonomy_level_at_intake=2 if work_type_id is not None else None,
+    )
+
+
+def test_create_team_in_validates_tenant_slug_uniqueness_and_agent_assignment(
+    clean_db: None,
+) -> None:
+    async def body(sessions: async_sessionmaker[AsyncSession]) -> None:
+        tenant_b = await _seed_tenant(sessions)
+        owner_a = await seed_principal(sessions)
+        owner_b = await seed_principal(sessions, tenant_id=tenant_b)
+        agent_a1 = await seed_agent(sessions, name="acme-a1")
+        agent_a2 = await seed_agent(sessions, name="acme-a2")
+        agent_b = await seed_agent(sessions, tenant_id=tenant_b, name="acme-b1")
+        scope = ScopeSpec(
+            resource_kind="repository",
+            provider_kind="github",
+            host="github.com",
+            external_id=str(REPO_ID),
+            display_name=REPO,
+        )
+
+        async with sessions.begin() as session:
+            created = await create_team_in(
+                session,
+                TeamCreate(
+                    tenant_id=DEFAULT_TENANT_ID,
+                    slug="delivery-team",
+                    name="Delivery Team",
+                    description="Owns core delivery",
+                    owner_principal_ids=(owner_a,),
+                    scopes=(scope,),
+                    member_agent_ids=(agent_a1,),
+                    default_autonomy_level=AutonomyLevel.TRUSTED,
+                    default_question_policy="Ask on schema changes.",
+                ),
+                ADA,
+            )
+            assert created.slug == "delivery-team"
+            assert created.memory_scope_key == f"team:{created.id}"
+            assert (created.version, created.policy_version) == (1, 1)
+            assert created.default_autonomy_level == AutonomyLevel.TRUSTED
+            assert created.updated_by == ADA
+            assert [o.principal_id for o in created.owners] == [owner_a]
+            assert [m.agent_id for m in created.members] == [agent_a1]
+            assert len(created.scopes) == 1
+
+            # Refusals roll back their savepoint without corrupting the outer transaction.
+            with pytest.raises(TeamSlugExists):
+                await create_team_in(
+                    session,
+                    TeamCreate(tenant_id=DEFAULT_TENANT_ID, slug="delivery-team", name="Dup"),
+                    ADA,
+                )
+            with pytest.raises(AgentAlreadyAssigned) as exc_info:
+                await create_team_in(
+                    session,
+                    TeamCreate(
+                        tenant_id=DEFAULT_TENANT_ID,
+                        slug="second-team",
+                        name="Second Team",
+                        member_agent_ids=(agent_a2, agent_a1),
+                    ),
+                    ADA,
+                )
+            assert exc_info.value.agent_id == agent_a1
+            with pytest.raises(AgentNotFound):
+                await create_team_in(
+                    session,
+                    TeamCreate(
+                        tenant_id=DEFAULT_TENANT_ID,
+                        slug="cross-agent",
+                        name="Cross Agent",
+                        member_agent_ids=(agent_b,),
+                    ),
+                    ADA,
+                )
+            with pytest.raises(PrincipalNotFound):
+                await create_team_in(
+                    session,
+                    TeamCreate(
+                        tenant_id=DEFAULT_TENANT_ID,
+                        slug="cross-owner",
+                        name="Cross Owner",
+                        owner_principal_ids=(owner_b,),
+                    ),
+                    ADA,
+                )
+            with pytest.raises(ValueError):
+                await create_team_in(
+                    session,
+                    TeamCreate(tenant_id=DEFAULT_TENANT_ID, slug="-bad", name="Bad"),
+                    ADA,
+                )
+
+            # Outer transaction is still healthy after every refusal.
+            still = await read_team_in(session, created.id)
+            assert still.slug == "delivery-team"
+
+    _run(body)
+
+
+def test_patch_team_version_bumps_noop_concurrent_cas_and_deadlock_free_member_claims(
+    clean_db: None,
+) -> None:
+    async def body(sessions: async_sessionmaker[AsyncSession]) -> None:
+        tenant_b = await _seed_tenant(sessions)
+        owner_1 = await seed_principal(sessions)
+        owner_2 = await seed_principal(sessions)
+        agent_1 = await seed_agent(sessions, name="acme-m1")
+        agent_2 = await seed_agent(sessions, name="acme-m2")
+        agent_other = await seed_agent(sessions, name="acme-other")
+        await seed_team(sessions, slug="blocker-team", agent_ids=[agent_other])
+        scope_1 = ScopeSpec("repository", "github", "", REPO, REPO)
+        scope_1_renamed = ScopeSpec("repository", "github", "", REPO, "Acme Core")
+
+        async with sessions.begin() as session:
+            created = await create_team_in(
+                session,
+                TeamCreate(
+                    tenant_id=DEFAULT_TENANT_ID,
+                    slug="patch-team",
+                    name="Patch Team",
+                    owner_principal_ids=(owner_1,),
+                    scopes=(scope_1,),
+                    member_agent_ids=(agent_1,),
+                ),
+                ADA,
+            )
+            team_id = created.id
+            orig_scope_id = created.scopes[0].id
+            orig_assigned_at = created.members[0].assigned_at
+
+            # Equal-value patch is a no-op: bumps neither version nor policy_version.
+            noop = await patch_team_in(
+                session,
+                team_id,
+                TeamPatch(
+                    name="Patch Team",
+                    description="",
+                    owner_principal_ids=(owner_1,),
+                    scopes=(scope_1,),
+                    member_agent_ids=(agent_1,),
+                    default_autonomy_level=INITIAL_FACTORY_LEVEL,
+                    default_question_policy="",
+                ),
+                1,
+                GRACE,
+            )
+            assert isinstance(noop, TeamWritten) and noop.changed is False
+            assert (noop.team.version, noop.team.policy_version, noop.team.updated_by) == (
+                1,
+                1,
+                ADA,
+            )
+
+            # Non-policy patch (name, scope display_name, question policy, owners) bumps version
+            # only and keeps scope id and policy_version unchanged.
+            non_policy = await patch_team_in(
+                session,
+                team_id,
+                TeamPatch(
+                    name="Renamed Team",
+                    owner_principal_ids=(owner_1, owner_2),
+                    scopes=(scope_1_renamed,),
+                    default_question_policy="Ask on public API changes.",
+                ),
+                1,
+                GRACE,
+                tenant_id=DEFAULT_TENANT_ID,
+            )
+            assert isinstance(non_policy, TeamWritten) and non_policy.changed is True
+            assert (non_policy.team.version, non_policy.team.policy_version) == (2, 1)
+            assert non_policy.team.scopes[0].id == orig_scope_id
+            assert non_policy.team.scopes[0].display_name == "Acme Core"
+            assert non_policy.team.members[0].assigned_at == orig_assigned_at
+            assert non_policy.team.updated_by == GRACE
+
+            # Autonomy change bumps both version and policy_version.
+            policy_edit = await patch_team_in(
+                session,
+                team_id,
+                TeamPatch(default_autonomy_level=AutonomyLevel.AUTONOMOUS),
+                2,
+                ADA,
+            )
+            assert isinstance(policy_edit, TeamWritten) and policy_edit.changed is True
+            assert (policy_edit.team.version, policy_edit.team.policy_version) == (3, 2)
+
+            # Stale expected_version returns TeamConflict carrying the fresh readback.
+            stale = await patch_team_in(session, team_id, TeamPatch(name="Stale"), 2, GRACE)
+            assert isinstance(stale, TeamConflict)
+            assert (stale.current.version, stale.current.name) == (3, "Renamed Team")
+
+            # Tenant mismatch raises TeamNotFound; already-assigned member raises cleanly.
+            with pytest.raises(TeamNotFound):
+                await patch_team_in(
+                    session, team_id, TeamPatch(name="Wrong Tenant"), 3, ADA, tenant_id=tenant_b
+                )
+            with pytest.raises(AgentAlreadyAssigned) as assigned_exc:
+                await patch_team_in(
+                    session, team_id, TeamPatch(member_agent_ids=(agent_1, agent_other)), 3, ADA
+                )
+            assert assigned_exc.value.agent_id == agent_other
+            assert (await read_team_in(session, team_id)).version == 3
+
+        # Concurrent CAS race at expected_version = 3: one writes version 4, one conflicts with 4.
+        async def cas_writer(name: str, actor: Actor) -> TeamWritten | TeamConflict:
+            async with sessions.begin() as s:
+                return await patch_team_in(s, team_id, TeamPatch(name=name), 3, actor)
+
+        async with sessions() as blocker:
+            await blocker.execute(
+                text("SELECT 1 FROM curie.coworker_teams WHERE id = :id FOR SHARE"),
+                {"id": team_id},
+            )
+            tasks = [
+                asyncio.create_task(cas_writer("Winner A", ADA)),
+                asyncio.create_task(cas_writer("Winner B", GRACE)),
+            ]
+            await _wait_for_lock_waiters(sessions, tasks, 2)
+            await blocker.rollback()
+
+        outcomes = list(await asyncio.gather(*tasks))
+        written_results = [o for o in outcomes if isinstance(o, TeamWritten)]
+        conflict_results = [o for o in outcomes if isinstance(o, TeamConflict)]
+        assert len(written_results) == 1 and len(conflict_results) == 1
+        assert written_results[0].team.version == 4
+        assert conflict_results[0].current.version == 4
+        assert conflict_results[0].current.name == written_results[0].team.name
+
+        # Two teams racing to claim the same pair of unassigned agents in opposite input order
+        # must serialize without deadlocking (members inserted in ascending agent_id order).
+        team_left = await seed_team(sessions, slug="left-claim")
+        team_right = await seed_team(sessions, slug="right-claim")
+        claim_a = await seed_agent(sessions, name="acme-claim-a")
+        claim_b = await seed_agent(sessions, name="acme-claim-b")
+
+        async def claim(
+            target_team: uuid.UUID, ids: tuple[uuid.UUID, ...]
+        ) -> TeamWritten | TeamConflict | uuid.UUID:
+            try:
+                async with sessions.begin() as s:
+                    return await patch_team_in(
+                        s, target_team, TeamPatch(member_agent_ids=ids), 1, ADA
+                    )
+            except AgentAlreadyAssigned as exc:
+                return exc.agent_id
+
+        async with sessions() as blocker:
+            await blocker.execute(
+                text("SELECT 1 FROM curie.agents WHERE id = :id FOR UPDATE"),
+                {"id": min(claim_a, claim_b)},
+            )
+            claim_tasks = [
+                asyncio.create_task(claim(team_left.id, (claim_a, claim_b))),
+                asyncio.create_task(claim(team_right.id, (claim_b, claim_a))),
+            ]
+            await _wait_for_lock_waiters(sessions, claim_tasks, 2)
+            await blocker.rollback()
+
+        claim_outcomes = list(await asyncio.gather(*claim_tasks))
+        winners = [o for o in claim_outcomes if isinstance(o, TeamWritten)]
+        losers = [o for o in claim_outcomes if isinstance(o, uuid.UUID)]
+        assert len(winners) == 1 and len(losers) == 1
+        assert losers[0] == min(claim_a, claim_b)
+        assert {m.agent_id for m in winners[0].team.members} == {claim_a, claim_b}
+        assert agent_2 is not None
+
+    _run(body)
+
+
+def test_upsert_and_delete_work_type_preserve_trigger_ids_and_policy_versions(
+    clean_db: None,
+) -> None:
+    async def body(sessions: async_sessionmaker[AsyncSession]) -> None:
+        team = await seed_team(sessions, slug="wt-team")
+        label_spec = WorkTypeSpec(
+            slug="bug-triage",
+            name="Bug triage",
+            objective="Triage incoming bugs.",
+            acceptable_result="Confirmed reproduction and PR.",
+            admission_rule="Admit labelled issues.",
+            triggers=(TriggerSpec(trigger_kind="label", enabled=True),),
+            admission_mode="allow",
+            autonomy_override=None,
+            question_policy=None,
+        )
+
+        async with sessions.begin() as session:
+            # Create without override or ci_workflow bumps version only.
+            created = await upsert_work_type_in(
+                session, team.id, None, label_spec, 1, ADA, FORGES
+            )
+            assert isinstance(created, TeamWritten) and created.changed is True
+            assert (created.team.version, created.team.policy_version) == (2, 1)
+            wt_id = created.team.work_types[0].id
+            label_trigger_id = created.team.work_types[0].triggers[0].id
+
+            # Duplicate slug and conflicting unfiltered trigger on a second work type are refused.
+            with pytest.raises(WorkTypeSlugExists):
+                await upsert_work_type_in(session, team.id, None, label_spec, 2, ADA, FORGES)
+            with pytest.raises(TriggerConflict):
+                await upsert_work_type_in(
+                    session,
+                    team.id,
+                    None,
+                    WorkTypeSpec(
+                        slug="other-bugs",
+                        name="Other bugs",
+                        objective="Dup label.",
+                        acceptable_result="None.",
+                        admission_rule="Label.",
+                        triggers=(TriggerSpec(trigger_kind="label", enabled=True),),
+                    ),
+                    2,
+                    ADA,
+                    FORGES,
+                )
+            with pytest.raises(RepositoryNotBound):
+                await upsert_work_type_in(
+                    session,
+                    team.id,
+                    None,
+                    WorkTypeSpec(
+                        slug="unbound-ci",
+                        name="Unbound",
+                        objective="Fix.",
+                        acceptable_result="PR.",
+                        admission_rule="CI.",
+                        triggers=(TriggerSpec(trigger_kind="ci_workflow", workflow=UNBOUND),),
+                    ),
+                    2,
+                    ADA,
+                    FORGES,
+                )
+            with pytest.raises(ValueError):
+                await upsert_work_type_in(
+                    session,
+                    team.id,
+                    None,
+                    WorkTypeSpec(
+                        slug="two-ci",
+                        name="Two CI",
+                        objective="Fix.",
+                        acceptable_result="PR.",
+                        admission_rule="CI.",
+                        triggers=(
+                            TriggerSpec(trigger_kind="ci_workflow", workflow=PILOT, enabled=True),
+                            TriggerSpec(
+                                trigger_kind="ci_workflow", workflow=OTHER_WORKFLOW, enabled=True
+                            ),
+                        ),
+                    ),
+                    2,
+                    ADA,
+                    FORGES,
+                )
+
+            # Equal-value update is a no-op keeping version, policy_version and updated_by.
+            noop = await upsert_work_type_in(
+                session, team.id, wt_id, label_spec, 2, GRACE, FORGES
+            )
+            assert isinstance(noop, TeamWritten) and noop.changed is False
+            assert (noop.team.version, noop.team.policy_version) == (2, 1)
+            assert noop.team.work_types[0].updated_by == ADA
+
+            # Slug rename on update raises ValueError; unknown work_type_id raises WorkTypeNotFound.
+            with pytest.raises(ValueError):
+                await upsert_work_type_in(
+                    session,
+                    team.id,
+                    wt_id,
+                    WorkTypeSpec(
+                        slug="renamed-slug",
+                        name=label_spec.name,
+                        objective=label_spec.objective,
+                        acceptable_result=label_spec.acceptable_result,
+                        admission_rule=label_spec.admission_rule,
+                    ),
+                    2,
+                    GRACE,
+                    FORGES,
+                )
+            with pytest.raises(WorkTypeNotFound):
+                await upsert_work_type_in(
+                    session, team.id, uuid.uuid4(), label_spec, 2, GRACE, FORGES
+                )
+
+            # Toggling label enabled preserves trigger row id and bumps version only.
+            toggled = await upsert_work_type_in(
+                session,
+                team.id,
+                wt_id,
+                WorkTypeSpec(
+                    slug="bug-triage",
+                    name="Bug triage",
+                    objective="Triage incoming bugs.",
+                    acceptable_result="Confirmed reproduction and PR.",
+                    admission_rule="Admit labelled issues.",
+                    triggers=(TriggerSpec(trigger_kind="label", enabled=False),),
+                ),
+                2,
+                GRACE,
+                FORGES,
+            )
+            assert isinstance(toggled, TeamWritten) and toggled.changed is True
+            assert (toggled.team.version, toggled.team.policy_version) == (3, 1)
+            assert toggled.team.work_types[0].triggers[0].id == label_trigger_id
+            assert toggled.team.work_types[0].triggers[0].enabled is False
+
+            # Adding ci_workflow triggers (one enabled, one disabled) bumps both counters.
+            with_ci = await upsert_work_type_in(
+                session,
+                team.id,
+                wt_id,
+                WorkTypeSpec(
+                    slug="bug-triage",
+                    name="Bug triage",
+                    objective="Triage incoming bugs.",
+                    acceptable_result="Confirmed reproduction and PR.",
+                    admission_rule="Admit labelled issues.",
+                    triggers=(
+                        TriggerSpec(trigger_kind="ci_workflow", workflow=PILOT, enabled=True),
+                        TriggerSpec(
+                            trigger_kind="ci_workflow", workflow=OTHER_WORKFLOW, enabled=False
+                        ),
+                    ),
+                ),
+                3,
+                ADA,
+                FORGES,
+            )
+            assert isinstance(with_ci, TeamWritten) and with_ci.changed is True
+            assert (with_ci.team.version, with_ci.team.policy_version) == (4, 2)
+            ids_by_wf = {
+                t.workflow.workflow_id: t.id
+                for t in with_ci.team.work_types[0].triggers
+                if t.workflow is not None
+            }
+
+            # Swapping which ci_workflow is enabled in one PUT succeeds and keeps both trigger ids.
+            swapped = await upsert_work_type_in(
+                session,
+                team.id,
+                wt_id,
+                WorkTypeSpec(
+                    slug="bug-triage",
+                    name="Bug triage",
+                    objective="Triage incoming bugs.",
+                    acceptable_result="Confirmed reproduction and PR.",
+                    admission_rule="Admit labelled issues.",
+                    triggers=(
+                        TriggerSpec(trigger_kind="ci_workflow", workflow=PILOT, enabled=False),
+                        TriggerSpec(
+                            trigger_kind="ci_workflow", workflow=OTHER_WORKFLOW, enabled=True
+                        ),
+                    ),
+                ),
+                4,
+                GRACE,
+                FORGES,
+            )
+            assert isinstance(swapped, TeamWritten) and swapped.changed is True
+            assert (swapped.team.version, swapped.team.policy_version) == (5, 3)
+            after_ids = {
+                t.workflow.workflow_id: t.id
+                for t in swapped.team.work_types[0].triggers
+                if t.workflow is not None
+            }
+            assert after_ids == ids_by_wf
+
+            # Stale expected_version returns TeamConflict with current readback.
+            stale = await delete_work_type_in(session, team.id, wt_id, 4, ADA)
+            assert isinstance(stale, TeamConflict) and stale.current.version == 5
+
+            # Deleting a work type carrying a ci_workflow trigger bumps both counters.
+            deleted = await delete_work_type_in(session, team.id, wt_id, 5, ADA)
+            assert isinstance(deleted, TeamWritten) and deleted.changed is True
+            assert (deleted.team.version, deleted.team.policy_version) == (6, 4)
+            assert deleted.team.work_types == ()
+
+            # Create and delete a plain work type (no override, no ci_workflow): version only.
+            plain_created = await upsert_work_type_in(
+                session, team.id, None, label_spec, 6, ADA, FORGES
+            )
+            assert isinstance(plain_created, TeamWritten)
+            assert (plain_created.team.version, plain_created.team.policy_version) == (7, 4)
+            plain_deleted = await delete_work_type_in(
+                session, team.id, plain_created.team.work_types[0].id, 7, GRACE
+            )
+            assert isinstance(plain_deleted, TeamWritten)
+            assert (plain_deleted.team.version, plain_deleted.team.policy_version) == (8, 4)
+
+    _run(body)
+
+
+def test_delete_team_and_work_type_serialize_against_admission_and_refuse_in_use(
+    clean_db: None,
+) -> None:
+    async def body(sessions: async_sessionmaker[AsyncSession]) -> None:
+        agent_id = await seed_agent(sessions, name="acme-delete-race")
+        async with sessions.begin() as session:
+            await _lock_agent_key_share(session, agent_id)
+            ensured = await ensure_default_team_in(session, agent_id)
+            team_readback = await read_team_in(session, ensured.team_id)
+            assert team_readback.seeded_selected_work_type_id is not None
+            selected_wt_id = team_readback.seeded_selected_work_type_id
+            ci_wt_id = team_readback.seeded_ci_work_type_id
+            assert ci_wt_id is not None
+
+        # Concurrency proof (ADR 0307 section 5.3): admission holds coworker_teams FOR SHARE
+        # through WorkItem insert, so a concurrent delete_work_type_in blocks on FOR UPDATE
+        # until admission commits and then refuses WorkTypeInUse rather than racing the stamp.
+        async def try_delete_wt() -> str:
+            try:
+                async with sessions.begin() as s:
+                    await delete_work_type_in(s, ensured.team_id, selected_wt_id, 1, ADA)
+                    return "deleted"
+            except WorkTypeInUse:
+                return "in_use"
+
+        async with sessions.begin() as admitting:
+            await _lock_agent_key_share(admitting, agent_id)
+            granted = await resolve_admission_in(admitting, agent_id, AdmissionSignal("label"))
+            assert isinstance(granted, AdmissionGranted) and granted.work_type_id == selected_wt_id
+            deleter = asyncio.create_task(try_delete_wt())
+            await _wait_for_lock_waiters(sessions, [deleter], 1)
+            admitting.add(
+                _work_item_row(
+                    tenant_id=DEFAULT_TENANT_ID,
+                    agent_id=agent_id,
+                    team_id=ensured.team_id,
+                    work_type_id=selected_wt_id,
+                    issue_num=101,
+                )
+            )
+        assert await deleter == "in_use"
+
+        # delete_team_in refuses TeamHasMembers while agent_id is assigned, and TeamInUse once
+        # unassigned because a WorkItem still references the team.
+        async with sessions.begin() as session:
+            with pytest.raises(TeamHasMembers):
+                await delete_team_in(session, ensured.team_id, 1)
+            unassigned = await patch_team_in(
+                session, ensured.team_id, TeamPatch(member_agent_ids=()), 1, ADA
+            )
+            assert isinstance(unassigned, TeamWritten) and unassigned.team.version == 2
+            stale_del = await delete_team_in(session, ensured.team_id, 1)
+            assert isinstance(stale_del, TeamConflict) and stale_del.current.version == 2
+            with pytest.raises(TeamInUse):
+                await delete_team_in(session, ensured.team_id, 2)
+
+            # Deleting the unreferenced seeded CI work type clears seeded_ci_work_type_id.
+            cleared_ci = await delete_work_type_in(session, ensured.team_id, ci_wt_id, 2, ADA)
+            assert isinstance(cleared_ci, TeamWritten)
+            assert cleared_ci.team.seeded_ci_work_type_id is None
+
+        # An empty unreferenced team with pinned seeded work types deletes cleanly.
+        disposable_agent = await seed_agent(sessions, name="acme-disposable")
+        async with sessions.begin() as session:
+            await _lock_agent_key_share(session, disposable_agent)
+            disposable = await ensure_default_team_in(session, disposable_agent)
+            removed = await patch_team_in(
+                session, disposable.team_id, TeamPatch(member_agent_ids=()), 1, ADA
+            )
+            assert isinstance(removed, TeamWritten) and removed.team.version == 2
+            assert await delete_team_in(session, disposable.team_id, 2) is None
+            with pytest.raises(TeamNotFound):
+                await read_team_in(session, disposable.team_id)
 
     _run(body)
