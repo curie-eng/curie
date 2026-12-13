@@ -188,7 +188,9 @@ class ScheduledIssueState(Protocol):
 
 
 class ScheduledMarkedComments(Protocol):
-    """The tracker's marked comments, as intake writes them."""
+    """The tracker's marked comments, as intake reads and writes them."""
+
+    async def find_marked(self, target: ReplyTarget, marker: str) -> object | None: ...
 
     async def upsert_marked(self, target: ReplyTarget, marker: str, body: str) -> object: ...
 
@@ -688,6 +690,17 @@ async def _observe_runs(run: _Pass, source: ScheduledSource, binding: _Binding) 
     if policy.level == AutonomyLevel.OFF:
         _idle(run, "scheduled_policy_off")
         return
+    signal = AdmissionSignal("ci_workflow", source.workflow)
+    try:
+        decision = await coworker_policy.resolve_admission(
+            run.sessionmaker, binding.agent_id, signal
+        )
+    except Exception:
+        logger.exception("factory scheduled admission policy for %s unavailable", run.repo)
+        return
+    if isinstance(decision, AdmissionRefused):
+        _idle(run, _admission_idle_reason(decision.reason))
+        return
     lookback = timedelta(seconds=run.settings.factory_scheduled_lookback_s)
     async with run.sessionmaker() as session:
         now = await session.scalar(select(func.now()))
@@ -756,12 +769,23 @@ async def _observe_runs(run: _Pass, source: ScheduledSource, binding: _Binding) 
         # (AC5): a stop part way leaves nothing, so the run is resolved
         # again, never settled with part of its admissions.
         async with run.sessionmaker() as session:
+            await session.scalar(
+                select(Agent.id)
+                .where(Agent.id == binding.agent_id)
+                .with_for_update(read=True, key_share=True)
+            )
             try:
                 current = await run.policy.resolve_in(session, binding.agent_id, source.workflow)
             except WorkflowNotEnrolled:
                 await session.rollback()
                 continue
             if current.level == AutonomyLevel.OFF:
+                await session.rollback()
+                continue
+            in_decision = await coworker_policy.resolve_admission_in(
+                session, binding.agent_id, signal
+            )
+            if isinstance(in_decision, AdmissionRefused):
                 await session.rollback()
                 continue
             admit = ScheduledItems(
@@ -1203,10 +1227,45 @@ def _admission_signal(run: _Pass, item: FactoryScheduledItem) -> AdmissionSignal
     return AdmissionSignal("ci_workflow", BoundWorkflow(run.repository, item.wrapper_workflow_id))
 
 
+def _admission_idle_reason(reason: AdmissionRefusalReason) -> str:
+    if reason == "policy_off":
+        return "scheduled_policy_off"
+    if reason == "admission_denied":
+        return "scheduled_admission_denied"
+    return "scheduled_workflow_not_enrolled"
+
+
 def _admission_terminal_reason(
     reason: AdmissionRefusalReason,
 ) -> Literal["policy_off", "admission_denied"]:
     return "policy_off" if reason == "policy_off" else "admission_denied"
+
+
+async def _closed_issue_terminal_reason(
+    run: _Pass, issue: TrackerIssueRef, *, gone: bool, pull_request: bool
+) -> Literal["policy_off", "admission_denied", "tracker_cancelled"]:
+    """Classify an already-closed tracking issue during admission.
+
+    A crash or database failure after ``_end_admission_refused`` closes the
+    issue and before ``_end`` commits leaves the issue closed with our app's
+    refusal marker comment. Recognizing that marker preserves the refusal
+    reason instead of recording ``tracker_cancelled``.
+    """
+
+    if gone or pull_request:
+        return "tracker_cancelled"
+    target = ReplyTarget.on_issue(issue)
+    try:
+        if await run.tracker.marked_comments.find_marked(target, POLICY_OFF_MARKER) is not None:
+            return "policy_off"
+        if (
+            await run.tracker.marked_comments.find_marked(target, ADMISSION_DENIED_MARKER)
+            is not None
+        ):
+            return "admission_denied"
+    except NotFound:
+        return "tracker_cancelled"
+    return "tracker_cancelled"
 
 
 def _dispatch_admission_refusal(
@@ -1528,6 +1587,9 @@ async def _admit_work_item(run: _Pass, item: FactoryScheduledItem) -> None:
     )
     changed = False
     closed = False
+    gone = False
+    is_pr = False
+    closed_reason: Literal["policy_off", "admission_denied", "tracker_cancelled"] | None = None
     refusal_reason: Literal["policy_off", "admission_denied"] | None = None
     admitted: uuid.UUID | None = None
     async with run.sessionmaker() as session:
@@ -1556,13 +1618,15 @@ async def _admit_work_item(run: _Pass, item: FactoryScheduledItem) -> None:
             state = await run.tracker.issue_state(item.issue_number)
         except NotFound:
             closed = True
+            gone = True
         else:
             if not state.pull_request and state.state not in ("open", "closed"):
                 # Unknown: only a confirmed closure ends the item; retry.
                 await session.commit()
                 logger.info("factory scheduled item %s issue state deferred: unknown", item.id)
                 return
-            closed = state.pull_request or state.state == "closed"
+            is_pr = state.pull_request
+            closed = is_pr or state.state == "closed"
         # Binding writers lock their binding rows and then the pair advisory
         # lock (`routers/agents.py`), so this takes them in that order: the
         # rows are held against deletion to the commit, then the pair lock
@@ -1574,7 +1638,10 @@ async def _admit_work_item(run: _Pass, item: FactoryScheduledItem) -> None:
             await lock_pair(session, _GITHUB_SURFACE, run.repo)
             changed = _binding_changed(await _current_bindings(session, run.repo), locked)
         if closed:
-            locked.terminal_reason = "tracker_cancelled"
+            closed_reason = await _closed_issue_terminal_reason(
+                run, issue, gone=gone, pull_request=is_pr
+            )
+            locked.terminal_reason = closed_reason
             locked.terminal_at = locked.settled_at = await session.scalar(select(func.now()))
             locked.issue_post_started_at = None
             await session.commit()
@@ -1617,11 +1684,12 @@ async def _admit_work_item(run: _Pass, item: FactoryScheduledItem) -> None:
                 locked.work_item_id = admitted
                 locked.memory_rules_state, locked.memory_rules_sha256 = pin
                 await session.commit()
-    if closed:
+    if closed_reason is not None:
         logger.info(
-            "factory scheduled item %s ended: tracker_cancelled",
+            "factory scheduled item %s ended: %s",
             item.id,
-            extra={"item_id": str(item.id), "reason": "tracker_cancelled"},
+            closed_reason,
+            extra={"item_id": str(item.id), "reason": closed_reason},
         )
         return
     if changed:
