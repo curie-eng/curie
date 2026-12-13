@@ -23,10 +23,12 @@ from curie_api.identity.http_credential_registry import build_provider_credentia
 from curie_api.identity.http_invocation import HttpInvocationRuntime
 from curie_api.identity.http_transport import HttpIdentityClient, ProviderBearer
 from curie_api.main import create_app
-from curie_api.models import AgentChannel
+from curie_api.models import AgentChannel, IdentityAuditEvent
 from curie_internal import identity_context as codec
 from fastapi.testclient import TestClient
+from principal_adoption_support import ISSUER
 from role_policy_support import run
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from apps.api.tests import test_http_identity_initializer as initializer
@@ -573,3 +575,138 @@ def test_email_domain_ids_differ_from_trusted_slack_namespace_ids(tmp_path: Path
     slack["trusted_namespaces"][0]["id"] = EMAIL_NAMESPACE
     initializer.write(tmp_path, document)
     assert initializer.refused(module, tmp_path) == "invalid_runtime"
+
+
+OTHER_ISSUER = "https://expected.example.test/other"
+OTHER_SUBJECT = "ExpectedOtherSubject"
+
+
+def _audit_rows() -> int:
+    found: list[int] = []
+
+    async def read(factory: async_sessionmaker[AsyncSession]) -> None:
+        async with factory() as session:
+            count = await session.scalar(select(func.count()).select_from(IdentityAuditEvent))
+            found.append(int(count or 0))
+
+    run(read)
+    return found[0]
+
+
+def _expectation(issuer: str, subject: str) -> dict[str, dict[str, str]]:
+    return {"expected_identity": {"issuer": issuer, "subject": subject}}
+
+
+def _tamper_expected_subject(token: str) -> str:
+    prefix, payload, mac = token.split(".")
+    decoded = json.loads(codec.b64url_decode(payload))
+    decoded["expected_identity"]["subject"] = "TamperedSubject"
+    raw = json.dumps(
+        decoded, sort_keys=True, separators=(",", ":"), ensure_ascii=False,
+    ).encode()
+    return prefix + "." + codec.b64url(raw) + "." + mac
+
+
+def test_email_expected_identity_match_enqueues(
+    clean_db: None, valkey: redis.Redis, runs_stream: str,
+    synthetic_provider: SimpleNamespace,
+) -> None:
+    scope = _email_scope(synthetic_provider.url)
+    try:
+        with _client(synthetic_provider, scope) as client:
+            token = _email_credential(client, scope)
+            body = _body()
+            proof = _proof(scope, body, **_expectation(ISSUER, membership.SUBJECT))
+            accepted = _post(client, token, body, proof)
+            assert accepted.status_code == 200, accepted.text
+            assert accepted.json()["duplicate"] is False
+            assert valkey.xlen(runs_stream) == 1
+    finally:
+        _cleanup(valkey, scope)
+
+
+def test_email_expected_subject_mismatch_refuses_before_enqueue(
+    clean_db: None, valkey: redis.Redis, runs_stream: str,
+    synthetic_provider: SimpleNamespace,
+) -> None:
+    scope = _email_scope(synthetic_provider.url)
+    audits = _audit_rows()
+    try:
+        with _client(synthetic_provider, scope) as client:
+            token = _email_credential(client, scope)
+            body = _body()
+            proof = _proof(scope, body, **_expectation(ISSUER, OTHER_SUBJECT))
+            refused = _post(client, token, body, proof)
+            assert refused.status_code == 403
+            assert refused.json() == {"detail": "identity_mismatch"}
+            assert OTHER_SUBJECT not in refused.text and ISSUER not in refused.text
+            assert valkey.xlen(runs_stream) == 0
+            assert not membership._keys(valkey, scope["binding"])
+            assert _audit_rows() == audits
+    finally:
+        _cleanup(valkey, scope)
+
+
+def test_email_expected_issuer_mismatch_refuses_before_enqueue(
+    clean_db: None, valkey: redis.Redis, runs_stream: str,
+    synthetic_provider: SimpleNamespace,
+) -> None:
+    scope = _email_scope(synthetic_provider.url)
+    audits = _audit_rows()
+    try:
+        with _client(synthetic_provider, scope) as client:
+            token = _email_credential(client, scope)
+            body = _body()
+            proof = _proof(scope, body, **_expectation(OTHER_ISSUER, membership.SUBJECT))
+            refused = _post(client, token, body, proof)
+            assert refused.status_code == 403
+            assert refused.json() == {"detail": "identity_mismatch"}
+            assert valkey.xlen(runs_stream) == 0
+            assert _audit_rows() == audits
+    finally:
+        _cleanup(valkey, scope)
+
+
+def test_email_proof_without_expected_identity_still_enqueues(
+    clean_db: None, valkey: redis.Redis, runs_stream: str,
+    synthetic_provider: SimpleNamespace,
+) -> None:
+    scope = _email_scope(synthetic_provider.url)
+    try:
+        with _client(synthetic_provider, scope) as client:
+            token = _email_credential(client, scope)
+            body = _body()
+            proof = _proof(scope, body)
+            accepted = _post(client, token, body, proof)
+            assert accepted.status_code == 200, accepted.text
+            assert accepted.json()["duplicate"] is False
+            assert valkey.xlen(runs_stream) == 1
+    finally:
+        _cleanup(valkey, scope)
+
+
+def test_tampered_email_expected_identity_fails_the_proof_signature(
+    clean_db: None, valkey: redis.Redis, runs_stream: str,
+    synthetic_provider: SimpleNamespace,
+) -> None:
+    scope = _email_scope(synthetic_provider.url)
+    try:
+        body = _body()
+        proof = _proof(scope, body, **_expectation(ISSUER, membership.SUBJECT))
+        ring = codec.build_identity_keyring("receiver", ((scope["receiver_id"], 1, EMAIL_KEY),))
+        verified = codec.verify_email_receiver_proof(proof, ring)
+        assert isinstance(verified, codec.EmailReceiverProofV1)
+        assert verified.expected_identity is not None
+        assert verified.expected_identity.subject == membership.SUBJECT
+        forged = _tamper_expected_subject(proof)
+        assert isinstance(
+            codec.verify_email_receiver_proof(forged, ring), codec.ContextRefusal,
+        )
+        with _client(synthetic_provider, scope) as client:
+            token = _email_credential(client, scope)
+            refused = _post(client, token, body, forged)
+            assert refused.status_code == 401
+            assert refused.json() == {"detail": "invalid_http_receiver"}
+            _assert_untouched(valkey, runs_stream, synthetic_provider, scope)
+    finally:
+        _cleanup(valkey, scope)
