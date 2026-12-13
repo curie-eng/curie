@@ -1,20 +1,20 @@
 """Add co-worker teams, work types, triggers, backfill state, and work-item links (ADR 0307).
 
-Expand only: creates seven new tables, widens
-``factory_scheduled_items_terminal_ck`` (``NOT VALID``) with ``policy_off`` and
-``admission_denied``, and adds four nullable columns with ``NOT VALID`` check
-constraints and foreign keys to ``curie.work_items``. Locks ``work_items`` and
-``factory_scheduled_items`` upfront in cascade order under a 15-second
-``lock_timeout`` so concurrent agent deletion cannot deadlock with this
-revision. Revision 0214 validates all ``NOT VALID`` constraints and builds the
-composite index concurrently outside a transaction so no table scan runs under
-an ``ACCESS EXCLUSIVE`` lock.
+Expand only: creates seven new tables and adds four nullable columns with
+``NOT VALID`` check constraints and foreign keys to ``curie.work_items``.
+Locks only ``curie.work_items`` upfront under a 15-second ``lock_timeout``
+(before ``CREATE TABLE`` takes ``SHARE ROW EXCLUSIVE`` on ``curie.agents``)
+and never locks ``curie.factory_scheduled_items`` in the same transaction,
+so neither concurrent agent deletion nor scheduled settlement writers can
+deadlock with this revision. Revision 0214 widens and validates
+``factory_scheduled_items_terminal_ck``, validates all ``work_items``
+constraints, and builds the composite index concurrently outside a
+transaction.
 
-Downgrade refuses while any new table holds a row, any ``work_items`` row
+Downgrade refuses while any new table holds a row or any ``work_items`` row
 carries a non-null team, work-type, work-type source, or intake autonomy
-column, or any ``factory_scheduled_items`` row holds ``policy_off`` or
-``admission_denied``. Otherwise it restores the prior six-value
-``factory_scheduled_items_terminal_ck`` and drops all added columns and tables.
+column. Revision 0214's downgrade handles the ``factory_scheduled_items``
+new-value refusal and constraint restoration before this revision runs.
 
 Revision ID: 0213
 Revises: 0212
@@ -34,12 +34,10 @@ SLUG_REGEX = r"^[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?$"
 
 def upgrade() -> None:
     op.execute("SET LOCAL lock_timeout = '15000ms'")
-    # Acquire ACCESS EXCLUSIVE in delete-cascade order (work_items before
-    # factory_scheduled_items, and before CREATE TABLE takes SHARE ROW
-    # EXCLUSIVE on curie.agents) so concurrent delete_agent never deadlocks.
-    op.execute(
-        "LOCK TABLE curie.work_items, curie.factory_scheduled_items IN ACCESS EXCLUSIVE MODE"
-    )
+    # Lock only curie.work_items upfront (before CREATE TABLE takes SHARE ROW
+    # EXCLUSIVE on curie.agents) and never lock curie.factory_scheduled_items
+    # here, avoiding deadlocks with both delete_agent and scheduled settlement.
+    op.execute("LOCK TABLE curie.work_items IN ACCESS EXCLUSIVE MODE")
     op.execute(f"""
         CREATE TABLE curie.coworker_teams (
             id uuid PRIMARY KEY,
@@ -294,25 +292,12 @@ def upgrade() -> None:
                 REFERENCES curie.coworker_work_types (team_id, id)
                 MATCH SIMPLE ON DELETE RESTRICT NOT VALID
     """)
-    op.execute("""
-        ALTER TABLE curie.factory_scheduled_items
-            DROP CONSTRAINT factory_scheduled_items_terminal_ck,
-            ADD CONSTRAINT factory_scheduled_items_terminal_ck CHECK (
-                (terminal_reason IS NULL OR terminal_reason IN (
-                    'binding_changed', 'already_fixed', 'tracker_cancelled', 'issue_refused',
-                    'base_not_allowed', 'personal_owner_required',
-                    'policy_off', 'admission_denied'
-                ))
-                AND (terminal_reason IS NULL) = (terminal_at IS NULL)
-            ) NOT VALID
-    """)
 
 
 def downgrade() -> None:
     op.execute("SET LOCAL lock_timeout = '15000ms'")
     op.execute(
         "LOCK TABLE curie.work_items, "
-        "curie.factory_scheduled_items, "
         "curie.coworker_teams, "
         "curie.coworker_team_owners, "
         "curie.coworker_team_members, "
@@ -332,10 +317,6 @@ def downgrade() -> None:
                OR EXISTS (SELECT 1 FROM curie.coworker_work_types)
                OR EXISTS (SELECT 1 FROM curie.coworker_work_type_triggers)
                OR EXISTS (SELECT 1 FROM curie.coworker_team_backfill_state)
-               OR EXISTS (
-                   SELECT 1 FROM curie.factory_scheduled_items
-                   WHERE terminal_reason IN ('policy_off', 'admission_denied')
-               )
                OR EXISTS (
                    SELECT 1 FROM curie.work_items
                    WHERE team_id IS NOT NULL
@@ -359,17 +340,6 @@ def downgrade() -> None:
             DROP COLUMN IF EXISTS work_type_source,
             DROP COLUMN IF EXISTS work_type_id,
             DROP COLUMN IF EXISTS team_id
-    """)
-    op.execute("""
-        ALTER TABLE curie.factory_scheduled_items
-            DROP CONSTRAINT IF EXISTS factory_scheduled_items_terminal_ck,
-            ADD CONSTRAINT factory_scheduled_items_terminal_ck CHECK (
-                (terminal_reason IS NULL OR terminal_reason IN (
-                    'binding_changed', 'already_fixed', 'tracker_cancelled', 'issue_refused',
-                    'base_not_allowed', 'personal_owner_required'
-                ))
-                AND (terminal_reason IS NULL) = (terminal_at IS NULL)
-            )
     """)
     op.execute("""
         ALTER TABLE curie.coworker_teams
