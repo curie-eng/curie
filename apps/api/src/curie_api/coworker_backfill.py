@@ -5,7 +5,8 @@ from __future__ import annotations
 import uuid
 from collections import defaultdict
 from dataclasses import dataclass
-from typing import Any, Final
+from datetime import datetime
+from typing import Final
 
 from sqlalchemy import ColumnElement, and_, exists, func, or_, select, update
 from sqlalchemy.dialects.postgresql import insert
@@ -33,6 +34,7 @@ from .models import (
 _FACTORY_CHANNEL_KINDS: Final = ("github", "jira", "gitlab")
 _SEEDED_WORK_TYPES_PER_TEAM: Final = 2
 _MAX_BATCH_SIZE: Final = 2000
+_RECONCILE_BATCH_SIZE: Final = 500
 _DERIVED_BACKFILL_SOURCE: Final = "derived_backfill"
 
 
@@ -301,6 +303,179 @@ async def _sync_legacy_workflow_in(
             )
 
 
+def _latest_legacy_write_at(
+    policy: FactoryAutonomyPolicy, workflow: FactoryAutonomyWorkflow | None
+) -> datetime | None:
+    timestamps = [ts for ts in (policy.updated_at, workflow.updated_at if workflow else None) if ts]
+    return max(timestamps) if timestamps else None
+
+
+async def _reconcile_legacy_chunk_in(
+    session: AsyncSession,
+    *,
+    phase1_completed_at: datetime | None,
+    after_agent_id: uuid.UUID | None,
+    chunk_size: int,
+) -> tuple[int, uuid.UUID | None]:
+    # Global lock order: agents FOR KEY SHARE in ascending id order before teams FOR UPDATE.
+    agent_stmt = (
+        select(Agent.id)
+        .join(FactoryAutonomyPolicy, FactoryAutonomyPolicy.agent_id == Agent.id)
+        .order_by(Agent.id.asc())
+        .limit(chunk_size)
+        .with_for_update(read=True, key_share=True)
+    )
+    if after_agent_id is not None:
+        agent_stmt = agent_stmt.where(Agent.id > after_agent_id)
+    chunk_agent_ids = list((await session.scalars(agent_stmt)).all())
+    if not chunk_agent_ids:
+        return 0, None
+
+    last_agent_id = chunk_agent_ids[-1]
+    policies = {
+        row.agent_id: row
+        for row in (
+            await session.execute(
+                select(FactoryAutonomyPolicy)
+                .where(FactoryAutonomyPolicy.agent_id.in_(chunk_agent_ids))
+                .with_for_update(read=True)
+            )
+        )
+        .scalars()
+        .all()
+    }
+    tentative_rows = (
+        await session.execute(
+            select(
+                CoworkerTeamMember.agent_id,
+                CoworkerTeamMember.team_id,
+                CoworkerTeamMember.assigned_at,
+            ).where(CoworkerTeamMember.agent_id.in_(chunk_agent_ids))
+        )
+    ).all()
+    tentative_team_by_agent = {row.agent_id: row.team_id for row in tentative_rows}
+    tentative_team_ids = sorted(set(tentative_team_by_agent.values()))
+
+    teams: dict[uuid.UUID, CoworkerTeam] = {}
+    if tentative_team_ids:
+        teams = {
+            team.id: team
+            for team in (
+                await session.execute(
+                    select(CoworkerTeam)
+                    .where(CoworkerTeam.id.in_(tentative_team_ids))
+                    .order_by(CoworkerTeam.id.asc())
+                    .with_for_update()
+                    .execution_options(populate_existing=True)
+                )
+            )
+            .scalars()
+            .all()
+        }
+
+    # Re-read membership under the team FOR UPDATE locks so a concurrent removal
+    # or reassignment never mutates a former team.
+    confirmed_rows = (
+        await session.execute(
+            select(
+                CoworkerTeamMember.agent_id,
+                CoworkerTeamMember.team_id,
+                CoworkerTeamMember.assigned_at,
+            ).where(CoworkerTeamMember.agent_id.in_(chunk_agent_ids))
+        )
+    ).all()
+    confirmed_by_agent = {
+        row.agent_id: (row.team_id, row.assigned_at) for row in confirmed_rows
+    }
+
+    assigned_by_team: dict[uuid.UUID, list[tuple[uuid.UUID, datetime, FactoryAutonomyPolicy]]] = (
+        defaultdict(list)
+    )
+    unassigned_agent_ids: list[uuid.UUID] = []
+    for agent_id in chunk_agent_ids:
+        policy = policies.get(agent_id)
+        if policy is None:
+            continue
+        tentative_team_id = tentative_team_by_agent.get(agent_id)
+        confirmed = confirmed_by_agent.get(agent_id)
+        if confirmed is None:
+            if tentative_team_id is None:
+                unassigned_agent_ids.append(agent_id)
+            continue
+        confirmed_team_id, assigned_at = confirmed
+        if confirmed_team_id != tentative_team_id or confirmed_team_id not in teams:
+            continue
+        assigned_by_team[confirmed_team_id].append((agent_id, assigned_at, policy))
+
+    reconciled = 0
+
+    for team_id in sorted(assigned_by_team):
+        team = teams[team_id]
+        for agent_id, assigned_at, legacy in assigned_by_team[team_id]:
+            # Only reconcile the member this team was seeded for; an operator moving
+            # another agent into the team must never raise the team's autonomy.
+            if assigned_at != team.created_at:
+                continue
+            if team.legacy_policy_version is None and (
+                team.policy_version > 1 or team.updated_at is not None
+            ):
+                continue
+
+            baseline = 0 if team.legacy_policy_version is None else team.legacy_policy_version
+            if legacy.version <= baseline:
+                continue
+
+            new_pod_write = (
+                team.legacy_policy_version is not None
+                and team.policy_version != max(1, team.legacy_policy_version)
+            )
+            if not new_pod_write:
+                workflow = await _first_legacy_workflow(session, agent_id)
+                next_policy_version = max(team.policy_version + 1, legacy.version)
+                if workflow is not None:
+                    await _sync_legacy_workflow_in(session, team, workflow)
+                team.default_autonomy_level = int(AutonomyLevel(legacy.default_level))
+                team.version += 1
+                team.policy_version = next_policy_version
+                team.legacy_policy_version = legacy.version
+                if (
+                    legacy.updated_by_id is not None
+                    and legacy.updated_by_login is not None
+                    and legacy.updated_at is not None
+                ):
+                    team.updated_by_id = legacy.updated_by_id
+                    team.updated_by_login = legacy.updated_by_login
+                    team.updated_at = legacy.updated_at
+                elif workflow is not None and team.updated_by_id is None:
+                    team.updated_by_id = workflow.updated_by_id
+                    team.updated_by_login = workflow.updated_by_login
+                    team.updated_at = workflow.updated_at
+            else:
+                team.version += 1
+                team.policy_version = max(team.policy_version, legacy.version) + 1
+                team.legacy_policy_version = legacy.version
+            reconciled += 1
+
+    # Carry first legacy writes saved during rollout on agents Phase 1 skipped,
+    # while leaving agents deliberately removed after Phase 1 unteamed.
+    if phase1_completed_at is not None:
+        for agent_id in unassigned_agent_ids:
+            policy = policies.get(agent_id)
+            if policy is None:
+                continue
+            workflow = await _first_legacy_workflow(session, agent_id)
+            last_write_at = _latest_legacy_write_at(policy, workflow)
+            if last_write_at is None or last_write_at <= phase1_completed_at:
+                continue
+            seed = await _seed_for_agent(session, agent_id)
+            ensured = await coworker_team_store.ensure_default_team_in(session, agent_id, seed)
+            if ensured.created:
+                reconciled += 1
+
+    await session.flush()
+    return reconciled, last_agent_id
+
+
 async def reconcile_legacy_policy_writes_in(session: AsyncSession) -> int | None:
     """Reconcile any N-1 legacy policy writes once, guarded by legacy_reconciled_at."""
     await session.execute(
@@ -318,132 +493,19 @@ async def reconcile_legacy_policy_writes_in(session: AsyncSession) -> int | None
     if state.legacy_reconciled_at is not None:
         return None
 
-    # Global lock order: agents FOR KEY SHARE in ascending id order before teams FOR UPDATE.
-    legacy_agent_ids = list(
-        (
-            await session.scalars(
-                select(Agent.id)
-                .join(FactoryAutonomyPolicy, FactoryAutonomyPolicy.agent_id == Agent.id)
-                .order_by(Agent.id.asc())
-                .with_for_update(read=True, key_share=True)
-            )
-        ).all()
-    )
-
     reconciled = 0
-    if legacy_agent_ids:
-        policies = {
-            row.agent_id: row
-            for row in (
-                await session.execute(
-                    select(FactoryAutonomyPolicy)
-                    .where(FactoryAutonomyPolicy.agent_id.in_(legacy_agent_ids))
-                    .with_for_update(read=True)
-                )
-            )
-            .scalars()
-            .all()
-        }
-        member_rows = (
-            await session.execute(
-                select(CoworkerTeamMember.agent_id, CoworkerTeamMember.team_id).where(
-                    CoworkerTeamMember.agent_id.in_(legacy_agent_ids)
-                )
-            )
-        ).all()
-        policies_by_team: dict[uuid.UUID, list[FactoryAutonomyPolicy]] = defaultdict(list)
-        for agent_id, team_id in sorted(member_rows, key=lambda pair: (pair[1], pair[0])):
-            policy = policies.get(agent_id)
-            if policy is not None:
-                policies_by_team[team_id].append(policy)
-
-        team_ids = sorted(policies_by_team)
-        if team_ids:
-            teams = {
-                team.id: team
-                for team in (
-                    await session.execute(
-                        select(CoworkerTeam)
-                        .where(CoworkerTeam.id.in_(team_ids))
-                        .order_by(CoworkerTeam.id.asc())
-                        .with_for_update()
-                        .execution_options(populate_existing=True)
-                    )
-                )
-                .scalars()
-                .all()
-            }
-            for team_id in team_ids:
-                team = teams.get(team_id)
-                if team is None:
-                    continue
-                for legacy in policies_by_team[team_id]:
-                    baseline = (
-                        0 if team.legacy_policy_version is None else team.legacy_policy_version
-                    )
-                    if legacy.version <= baseline:
-                        continue
-
-                    if team.legacy_policy_version is not None:
-                        new_pod_write = team.policy_version != max(1, team.legacy_policy_version)
-                    else:
-                        new_pod_write = team.policy_version > 1 or team.updated_at is not None
-
-                    if not new_pod_write:
-                        workflow = await _first_legacy_workflow(session, legacy.agent_id)
-                        next_policy_version = max(team.policy_version + 1, legacy.version)
-                        team_values: dict[str, Any] = {
-                            "default_autonomy_level": int(AutonomyLevel(legacy.default_level)),
-                            "version": team.version + 1,
-                            "policy_version": next_policy_version,
-                            "legacy_policy_version": legacy.version,
-                        }
-                        if (
-                            legacy.updated_by_id is not None
-                            and legacy.updated_by_login is not None
-                            and legacy.updated_at is not None
-                        ):
-                            team_values |= {
-                                "updated_by_id": legacy.updated_by_id,
-                                "updated_by_login": legacy.updated_by_login,
-                                "updated_at": legacy.updated_at,
-                            }
-                        elif workflow is not None and team.updated_by_id is None:
-                            team_values |= {
-                                "updated_by_id": workflow.updated_by_id,
-                                "updated_by_login": workflow.updated_by_login,
-                                "updated_at": workflow.updated_at,
-                            }
-                        if workflow is not None:
-                            await _sync_legacy_workflow_in(session, team, workflow)
-                        await session.execute(
-                            update(CoworkerTeam)
-                            .where(CoworkerTeam.id == team.id)
-                            .values(**team_values)
-                        )
-                        team.default_autonomy_level = int(AutonomyLevel(legacy.default_level))
-                        team.version += 1
-                        team.policy_version = next_policy_version
-                        team.legacy_policy_version = legacy.version
-                        if "updated_by_id" in team_values:
-                            team.updated_by_id = team_values["updated_by_id"]
-                            team.updated_by_login = team_values["updated_by_login"]
-                            team.updated_at = team_values["updated_at"]
-                    else:
-                        next_policy_version = max(team.policy_version, legacy.version) + 1
-                        await session.execute(
-                            update(CoworkerTeam)
-                            .where(CoworkerTeam.id == team.id)
-                            .values(
-                                version=team.version + 1,
-                                policy_version=next_policy_version,
-                                legacy_policy_version=legacy.version,
-                            )
-                        )
-                        team.version += 1
-                        team.policy_version = next_policy_version
-                        team.legacy_policy_version = legacy.version
-                    reconciled += 1
+    cursor: uuid.UUID | None = None
+    while True:
+        chunk_count, next_cursor = await _reconcile_legacy_chunk_in(
+            session,
+            phase1_completed_at=state.phase1_completed_at,
+            after_agent_id=cursor,
+            chunk_size=_RECONCILE_BATCH_SIZE,
+        )
+        reconciled += chunk_count
+        if next_cursor is None:
+            break
+        cursor = next_cursor
 
     await session.execute(
         update(CoworkerTeamBackfillState)
@@ -451,6 +513,66 @@ async def reconcile_legacy_policy_writes_in(session: AsyncSession) -> int | None
         .values(legacy_reconciled_at=func.now())
     )
     return reconciled
+
+
+async def _reconcile_legacy_policy_writes_batched(
+    sessions: async_sessionmaker[AsyncSession],
+    *,
+    chunk_size: int = _RECONCILE_BATCH_SIZE,
+) -> int:
+    """Reconcile legacy policy writes in bounded, resumable transactions."""
+    async with sessions.begin() as session:
+        await session.execute(
+            insert(CoworkerTeamBackfillState)
+            .values(id=1)
+            .on_conflict_do_nothing(index_elements=[CoworkerTeamBackfillState.id])
+        )
+        initial = (
+            await session.execute(
+                select(CoworkerTeamBackfillState).where(CoworkerTeamBackfillState.id == 1)
+            )
+        ).scalar_one()
+        if initial.legacy_reconciled_at is not None:
+            return 0
+        phase1_completed_at = initial.phase1_completed_at
+
+    total_reconciled = 0
+    cursor: uuid.UUID | None = None
+    while True:
+        async with sessions.begin() as session:
+            state = (
+                await session.execute(
+                    select(CoworkerTeamBackfillState).where(CoworkerTeamBackfillState.id == 1)
+                )
+            ).scalar_one_or_none()
+            if state is not None and state.legacy_reconciled_at is not None:
+                return total_reconciled
+            effective_phase1 = (
+                state.phase1_completed_at if state is not None else phase1_completed_at
+            )
+            chunk_count, next_cursor = await _reconcile_legacy_chunk_in(
+                session,
+                phase1_completed_at=effective_phase1,
+                after_agent_id=cursor,
+                chunk_size=chunk_size,
+            )
+            total_reconciled += chunk_count
+            if next_cursor is None:
+                locked_state = (
+                    await session.execute(
+                        select(CoworkerTeamBackfillState)
+                        .where(CoworkerTeamBackfillState.id == 1)
+                        .with_for_update()
+                    )
+                ).scalar_one()
+                if locked_state.legacy_reconciled_at is None:
+                    await session.execute(
+                        update(CoworkerTeamBackfillState)
+                        .where(CoworkerTeamBackfillState.id == 1)
+                        .values(legacy_reconciled_at=func.now())
+                    )
+                return total_reconciled
+            cursor = next_cursor
 
 
 def _has_scheduled_trigger() -> ColumnElement[bool]:
@@ -516,11 +638,12 @@ async def backfill_work_items_batch(
     if isinstance(batch_size, bool) or not 1 <= batch_size <= _MAX_BATCH_SIZE:
         raise ValueError(f"batch_size must be an integer from 1 to {_MAX_BATCH_SIZE}")
 
-    phase1 = await backfill_agents_phase1(sessions)
-
-    async with sessions.begin() as session:
-        reconciled = await reconcile_legacy_policy_writes_in(session)
-    legacy_policies_reconciled = 0 if reconciled is None else reconciled
+    if tenant_id is None:
+        phase1 = await backfill_agents_phase1(sessions)
+        legacy_policies_reconciled = await _reconcile_legacy_policy_writes_batched(sessions)
+    else:
+        phase1 = Phase1Result(ran=False, teams_created=0, work_types_created=0)
+        legacy_policies_reconciled = 0
 
     work_items_updated = 0
     work_items_untyped = 0
@@ -558,7 +681,7 @@ async def backfill_work_items_batch(
             )
             locked_ids = [item.id for item in locked_items]
             agent_ids = sorted({item.agent_id for item in locked_items})
-            team_id_by_agent = {
+            tentative_team_id_by_agent = {
                 row.agent_id: row.team_id
                 for row in (
                     await session.execute(
@@ -568,7 +691,7 @@ async def backfill_work_items_batch(
                     )
                 ).all()
             }
-            distinct_team_ids = sorted(set(team_id_by_agent.values()))
+            distinct_team_ids = sorted(set(tentative_team_id_by_agent.values()))
             teams_by_id: dict[uuid.UUID, CoworkerTeam] = {}
             if distinct_team_ids:
                 teams_by_id = {
@@ -585,6 +708,19 @@ async def backfill_work_items_batch(
                     .scalars()
                     .all()
                 }
+            # Re-read membership under the team FOR SHARE locks so an agent removed
+            # or moved before the lock was acquired is deferred, not stamped with its
+            # former team.
+            confirmed_team_id_by_agent = {
+                row.agent_id: row.team_id
+                for row in (
+                    await session.execute(
+                        select(CoworkerTeamMember.agent_id, CoworkerTeamMember.team_id).where(
+                            CoworkerTeamMember.agent_id.in_(agent_ids)
+                        )
+                    )
+                ).all()
+            }
             scheduled_ids = {
                 row
                 for row in (
@@ -611,10 +747,11 @@ async def backfill_work_items_batch(
             team_only_groups: dict[uuid.UUID, list[uuid.UUID]] = defaultdict(list)
 
             for item in locked_items:
-                team_id = team_id_by_agent.get(item.agent_id)
-                if team_id is None:
+                tentative_team_id = tentative_team_id_by_agent.get(item.agent_id)
+                confirmed_team_id = confirmed_team_id_by_agent.get(item.agent_id)
+                if confirmed_team_id is None or confirmed_team_id != tentative_team_id:
                     continue
-                team = teams_by_id.get(team_id)
+                team = teams_by_id.get(confirmed_team_id)
                 if team is None:
                     continue
                 if item.team_id is not None and item.team_id != team.id:
@@ -635,9 +772,6 @@ async def backfill_work_items_batch(
                 if known_trigger and target_wt_id is not None:
                     typed_groups[(team.id, target_wt_id)].append(item.id)
                     work_items_updated += 1
-                elif known_trigger:
-                    if item.team_id is None:
-                        team_only_groups[team.id].append(item.id)
                 elif item.team_id is None:
                     team_only_groups[team.id].append(item.id)
                     work_items_untyped += 1

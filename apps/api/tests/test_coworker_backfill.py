@@ -22,6 +22,8 @@ from curie_api.factory_autonomy import AutonomyLevel, PolicyUpdated
 from curie_api.forges.types import Actor
 from curie_api.models import (
     DEFAULT_TENANT_ID,
+    Agent,
+    AgentChannel,
     CoworkerTeam,
     CoworkerTeamBackfillState,
     CoworkerTeamMember,
@@ -39,7 +41,8 @@ from curie_api.routers import coworker_team_backfill
 from curie_internal.sandbox_token import mint
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
-from sqlalchemy import delete, insert, select, text
+from sqlalchemy import delete, event, func, insert, select, text, update
+from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 from sqlalchemy.pool import NullPool
 
@@ -560,11 +563,12 @@ def test_backfill_end_to_end_real_postgres(clean_db: None) -> None:
                 assert len(tenant_a_batches) < 10
 
             # 600 eligible items for agent_a1 -> 3 batches (250 + 250 + 100).
+            # Tenant-scoped principal call must NOT run installation-wide reconciliation.
             assert [b["remaining"] for b in tenant_a_batches] == [350, 100, 0]
-            assert [b["legacy_policies_reconciled"] for b in tenant_a_batches] == [2, 0, 0]
+            assert [b["legacy_policies_reconciled"] for b in tenant_a_batches] == [0, 0, 0]
             assert [b["teams_created"] for b in tenant_a_batches] == [0, 0, 0]
             assert sum(b["work_items_updated"] for b in tenant_a_batches) == 301
-            assert sum(b["work_items_untyped"] for b in tenant_a_batches) == 99
+            assert sum(b["work_items_untyped"] for b in tenant_a_batches) == 299
             assert tenant_a_batches[-1]["skipped_no_team"] == 300
             assert tenant_a_batches[-1]["skipped_deleted_work_type"] == 200
 
@@ -591,28 +595,21 @@ def test_backfill_end_to_end_real_postgres(clean_db: None) -> None:
                     state = await session.get(CoworkerTeamBackfillState, 1)
                     assert state is not None
                     assert state.phase1_completed_at is not None
-                    assert state.legacy_reconciled_at is not None
+                    # Tenant A's principal call left global reconciliation untouched for Tenant B.
+                    assert state.legacy_reconciled_at is None
 
-                    # Second reconciliation call is a no-op returning None.
-                    assert (
-                        await coworker_backfill.reconcile_legacy_policy_writes_in(session)
-                        is None
-                    )
-
-                    # agent_a1 received the N-1 legacy write (level 4, version 6).
                     row_a1 = await session.get(CoworkerTeam, ctx["team_a1_id"])
                     assert row_a1 is not None
-                    assert row_a1.default_autonomy_level == int(AutonomyLevel.AUTONOMOUS)
-                    assert row_a1.policy_version == 6
-                    assert row_a1.legacy_policy_version == 6
-                    assert row_a1.updated_by_login == "bob"
+                    assert row_a1.default_autonomy_level == int(AutonomyLevel.TRUSTED)
+                    assert row_a1.version == 1
+                    assert row_a1.policy_version == 5
 
-                    # agent_b1 preserved its new-pod write and bumped policy_version=max+1.
                     row_b1 = await session.get(CoworkerTeam, ctx["team_b1_id"])
                     assert row_b1 is not None
                     assert row_b1.default_autonomy_level == int(AutonomyLevel.TRUSTED)
-                    assert row_b1.policy_version == 3
-                    assert row_b1.legacy_policy_version == 2
+                    assert row_b1.version == 2
+                    assert row_b1.policy_version == 2
+                    assert row_b1.legacy_policy_version == 0
                     assert row_b1.updated_by_login == "carol"
 
                     # Null-tenant legacy row of agent_a1 was backfilled under Tenant A principal.
@@ -698,7 +695,7 @@ def test_backfill_end_to_end_real_postgres(clean_db: None) -> None:
 
             asyncio.run(verify_after_tenant_a())
 
-            # Now run platform-key backfill (all tenants): processes Tenant B's 300 items.
+            # Operator platform-key backfill reconciles both tenants once and backfills Tenant B.
             platform_headers = {"X-API-Key": get_settings().api_key}
             platform_batches: list[dict[str, Any]] = []
             while True:
@@ -716,13 +713,42 @@ def test_backfill_end_to_end_real_postgres(clean_db: None) -> None:
                 assert len(platform_batches) < 10
 
             assert [b["remaining"] for b in platform_batches] == [50, 0]
+            assert [b["legacy_policies_reconciled"] for b in platform_batches] == [2, 0]
             assert sum(b["work_items_updated"] for b in platform_batches) == 300
             assert sum(b["work_items_untyped"] for b in platform_batches) == 0
             assert platform_batches[-1]["skipped_no_team"] == 300
             assert platform_batches[-1]["skipped_deleted_work_type"] == 200
 
-            async def verify_tenant_b() -> None:
+            async def verify_after_operator() -> None:
                 async with sessions() as session:
+                    state = await session.get(CoworkerTeamBackfillState, 1)
+                    assert state is not None
+                    assert state.legacy_reconciled_at is not None
+
+                    # Second reconciliation call is a no-op returning None.
+                    assert (
+                        await coworker_backfill.reconcile_legacy_policy_writes_in(session)
+                        is None
+                    )
+
+                    # agent_a1 received the N-1 legacy write with a single version bump (1 -> 2).
+                    row_a1 = await session.get(CoworkerTeam, ctx["team_a1_id"])
+                    assert row_a1 is not None
+                    assert row_a1.default_autonomy_level == int(AutonomyLevel.AUTONOMOUS)
+                    assert row_a1.version == 2
+                    assert row_a1.policy_version == 6
+                    assert row_a1.legacy_policy_version == 6
+                    assert row_a1.updated_by_login == "bob"
+
+                    # agent_b1 preserved its new-pod write and bumped version once (2 -> 3).
+                    row_b1 = await session.get(CoworkerTeam, ctx["team_b1_id"])
+                    assert row_b1 is not None
+                    assert row_b1.default_autonomy_level == int(AutonomyLevel.TRUSTED)
+                    assert row_b1.version == 3
+                    assert row_b1.policy_version == 3
+                    assert row_b1.legacy_policy_version == 2
+                    assert row_b1.updated_by_login == "carol"
+
                     b1_sched = (
                         await session.execute(
                             select(
@@ -766,7 +792,7 @@ def test_backfill_end_to_end_real_postgres(clean_db: None) -> None:
                         for row in b1_lbl
                     )
 
-            asyncio.run(verify_tenant_b())
+            asyncio.run(verify_after_operator())
             asyncio.run(_reset_backfill_tables(sessions))
         finally:
             asyncio.run(engine.dispose())
@@ -999,6 +1025,7 @@ def test_backfill_precedence_reconciliation_edges_and_route_guards(clean_db: Non
                     team = await session.get(CoworkerTeam, ctx["team_id"])
                     assert team is not None
                     assert team.default_autonomy_level == int(AutonomyLevel.AUTONOMOUS)
+                    assert team.version == 2
                     assert team.policy_version == 2
                     assert team.legacy_policy_version == 1
 
@@ -1058,3 +1085,493 @@ def test_backfill_precedence_reconciliation_edges_and_route_guards(clean_db: Non
             asyncio.run(_reset_backfill_tables(sessions))
         finally:
             asyncio.run(engine.dispose())
+
+
+def test_reconciliation_skips_moved_agent_higher_legacy_version(clean_db: None) -> None:
+    """Moving an agent with a higher legacy version into another team never raises its autonomy."""
+
+    async def run() -> None:
+        async with _sessions() as sessions:
+            await _reset_backfill_tables(sessions)
+            agent_a = await seed_agent(
+                sessions, name="acme-team-a", channels=(("github", "acme-corp/acme-a"),)
+            )
+            agent_b = await seed_agent(
+                sessions, name="acme-team-b", channels=(("github", "acme-corp/acme-b"),)
+            )
+            now = datetime.now(UTC)
+            async with sessions.begin() as session:
+                session.add_all(
+                    [
+                        FactoryAutonomyPolicy(
+                            agent_id=agent_a,
+                            default_level=int(AutonomyLevel.SUPERVISED),
+                            version=5,
+                            updated_by_id="U0ADMIN1",
+                            updated_by_login="alice",
+                            updated_at=now,
+                        ),
+                        FactoryAutonomyPolicy(
+                            agent_id=agent_b,
+                            default_level=int(AutonomyLevel.AUTONOMOUS),
+                            version=7,
+                            updated_by_id="U0ADMIN1",
+                            updated_by_login="alice",
+                            updated_at=now,
+                        ),
+                    ]
+                )
+
+            p1 = await coworker_backfill.backfill_agents_phase1(sessions)
+            assert p1 == Phase1Result(ran=True, teams_created=2, work_types_created=4)
+
+            async with sessions() as session:
+                team_a = await coworker_team_store.read_team_for_agent_in(session, agent_a)
+                assert team_a is not None
+                assert team_a.default_autonomy_level == AutonomyLevel.SUPERVISED
+                assert team_a.policy_version == 5
+
+            # Operator moves agent_b into team_a in a later transaction (assigned_at > created_at).
+            async with sessions.begin() as session:
+                await session.execute(
+                    delete(CoworkerTeamMember).where(CoworkerTeamMember.agent_id == agent_b)
+                )
+                session.add(
+                    CoworkerTeamMember(
+                        team_id=team_a.id,
+                        tenant_id=team_a.tenant_id,
+                        agent_id=agent_b,
+                    )
+                )
+                await session.execute(
+                    update(CoworkerTeam)
+                    .where(CoworkerTeam.id == team_a.id)
+                    .values(version=CoworkerTeam.version + 1)
+                )
+
+            batch = await coworker_backfill.backfill_work_items_batch(
+                sessions, tenant_id=None, batch_size=10
+            )
+            assert batch.legacy_policies_reconciled == 0
+
+            async with sessions() as session:
+                refreshed = await session.get(CoworkerTeam, team_a.id)
+                assert refreshed is not None
+                assert refreshed.default_autonomy_level == int(AutonomyLevel.SUPERVISED)
+                assert refreshed.version == 2
+                assert refreshed.policy_version == 5
+                assert refreshed.legacy_policy_version == 5
+
+            await _reset_backfill_tables(sessions)
+
+    asyncio.run(run())
+
+
+def test_reconciliation_carries_first_rollout_write_without_reteaming_removed_agent(
+    clean_db: None,
+) -> None:
+    """First old-pod write on a Phase-1-skipped agent is carried; removed agents stay unteamed."""
+
+    async def run() -> None:
+        async with _sessions() as sessions:
+            await _reset_backfill_tables(sessions)
+            agent_chat = await seed_agent(
+                sessions, name="acme-chat-agent", channels=(("slack", "C0EXAMPLE9"),)
+            )
+            agent_removed = await seed_agent(
+                sessions, name="acme-removed-agent", channels=(("github", "acme-corp/acme-rem"),)
+            )
+            async with sessions.begin() as session:
+                session.add(
+                    FactoryAutonomyPolicy(
+                        agent_id=agent_removed,
+                        default_level=int(AutonomyLevel.TRUSTED),
+                        version=5,
+                        updated_by_id="U0ADMIN1",
+                        updated_by_login="alice",
+                        updated_at=func.now(),
+                    )
+                )
+
+            p1 = await coworker_backfill.backfill_agents_phase1(sessions)
+            assert p1 == Phase1Result(ran=True, teams_created=1, work_types_created=2)
+
+            # Operator deliberately removes agent_removed from its Phase-1 team.
+            async with sessions.begin() as session:
+                await session.execute(
+                    delete(CoworkerTeamMember).where(CoworkerTeamMember.agent_id == agent_removed)
+                )
+
+            # An N-1 old pod saves Off (level 0) as version 1 on the chat-only agent during rollout.
+            async with sessions.begin() as session:
+                session.add(
+                    FactoryAutonomyPolicy(
+                        agent_id=agent_chat,
+                        default_level=int(AutonomyLevel.OFF),
+                        version=1,
+                        updated_by_id="U0OLD9",
+                        updated_by_login="frank",
+                        updated_at=func.now(),
+                    )
+                )
+
+            batch = await coworker_backfill.backfill_work_items_batch(
+                sessions, tenant_id=None, batch_size=10
+            )
+            assert batch.legacy_policies_reconciled == 1
+
+            async with sessions() as session:
+                chat_team = await coworker_team_store.read_team_for_agent_in(session, agent_chat)
+                assert chat_team is not None
+                assert chat_team.default_autonomy_level == AutonomyLevel.OFF
+                assert chat_team.policy_version == 1
+                assert chat_team.version == 1
+
+                assert (
+                    await coworker_team_store.team_id_for_agent_in(session, agent_removed) is None
+                )
+
+            await _reset_backfill_tables(sessions)
+
+    asyncio.run(run())
+
+
+async def _wait_for_team_lock_waiter(
+    observer: async_sessionmaker[AsyncSession],
+    *,
+    holder_pid: int,
+) -> None:
+    """Wait until another session blocks on a lock held by ``holder_pid`` on coworker_teams."""
+    for _ in range(500):
+        async with observer() as session:
+            blocked = await session.scalar(
+                text(
+                    "SELECT count(*) FROM pg_stat_activity "
+                    "WHERE datname = current_database() "
+                    "AND wait_event_type = 'Lock' "
+                    "AND :holder_pid = ANY(pg_blocking_pids(pid))"
+                ),
+                {"holder_pid": holder_pid},
+            )
+            if blocked and int(blocked) > 0:
+                return
+    raise AssertionError("timed out waiting for backfill task to block on coworker_teams lock")
+
+
+def test_phase2_and_reconciliation_defer_on_concurrent_membership_removal(clean_db: None) -> None:
+    """Concurrent removal between membership read and team lock never stamps or mutates old team."""
+
+    async def run() -> None:
+        async with _sessions() as sessions:
+            await _reset_backfill_tables(sessions)
+
+            # Part A: Phase 2 defers work item when agent is removed before team FOR SHARE lock.
+            agent_p2 = await seed_agent(
+                sessions, name="acme-race-p2", channels=(("github", "acme-corp/acme-r1"),)
+            )
+            p1 = await coworker_backfill.backfill_agents_phase1(sessions)
+            assert p1 == Phase1Result(ran=True, teams_created=1, work_types_created=2)
+
+            async with sessions.begin() as session:
+                await session.execute(
+                    update(CoworkerTeamBackfillState)
+                    .where(CoworkerTeamBackfillState.id == 1)
+                    .values(legacy_reconciled_at=func.now())
+                )
+                team_p2_id = await coworker_team_store.team_id_for_agent_in(session, agent_p2)
+                assert team_p2_id is not None
+                item_row = _work_item_row(
+                    agent_id=agent_p2,
+                    tenant_id=DEFAULT_TENANT_ID,
+                    issue_num=901,
+                    trigger_label="curie:go",
+                )
+                await session.execute(insert(WorkItem).values([item_row]))
+
+            async with sessions.begin() as holder:
+                holder_pid = int((await holder.scalar(text("SELECT pg_backend_pid()"))) or 0)
+                await holder.execute(
+                    select(CoworkerTeam.id).where(CoworkerTeam.id == team_p2_id).with_for_update()
+                )
+                backfill_task = asyncio.create_task(
+                    coworker_backfill.backfill_work_items_batch(
+                        sessions, tenant_id=None, batch_size=10
+                    )
+                )
+                await _wait_for_team_lock_waiter(sessions, holder_pid=holder_pid)
+                await holder.execute(
+                    delete(CoworkerTeamMember).where(CoworkerTeamMember.agent_id == agent_p2)
+                )
+            p2_batch = await backfill_task
+            assert p2_batch.work_items_updated == 0
+            assert p2_batch.work_items_untyped == 0
+            assert p2_batch.skipped_no_team == 1
+            assert p2_batch.remaining == 0
+
+            async with sessions() as session:
+                item = await session.get(WorkItem, item_row["id"])
+                assert item is not None
+                assert item.team_id is None
+                assert item.work_type_id is None
+
+            # Part B: Reconciliation defers when agent is removed before team FOR UPDATE lock.
+            await _reset_backfill_tables(sessions)
+            agent_rec = await seed_agent(
+                sessions, name="acme-race-rec", channels=(("github", "acme-corp/acme-r2"),)
+            )
+            async with sessions.begin() as session:
+                session.add(
+                    FactoryAutonomyPolicy(
+                        agent_id=agent_rec,
+                        default_level=int(AutonomyLevel.SUPERVISED),
+                        version=1,
+                        updated_by_id="U0ADMIN1",
+                        updated_by_login="alice",
+                        updated_at=func.now(),
+                    )
+                )
+            p1_b = await coworker_backfill.backfill_agents_phase1(sessions)
+            assert p1_b == Phase1Result(ran=True, teams_created=1, work_types_created=2)
+
+            async with sessions.begin() as session:
+                team_rec_id = await coworker_team_store.team_id_for_agent_in(session, agent_rec)
+                assert team_rec_id is not None
+                await session.execute(
+                    update(FactoryAutonomyPolicy)
+                    .where(FactoryAutonomyPolicy.agent_id == agent_rec)
+                    .values(
+                        default_level=int(AutonomyLevel.AUTONOMOUS),
+                        version=2,
+                        updated_by_id="U0OLD1",
+                        updated_by_login="bob",
+                        updated_at=func.now(),
+                    )
+                )
+
+            async def _run_reconcile() -> int | None:
+                async with sessions.begin() as session:
+                    return await coworker_backfill.reconcile_legacy_policy_writes_in(session)
+
+            async with sessions.begin() as holder:
+                holder_pid = int((await holder.scalar(text("SELECT pg_backend_pid()"))) or 0)
+                await holder.execute(
+                    select(CoworkerTeam.id).where(CoworkerTeam.id == team_rec_id).with_for_update()
+                )
+                rec_task = asyncio.create_task(_run_reconcile())
+                await _wait_for_team_lock_waiter(sessions, holder_pid=holder_pid)
+                await holder.execute(
+                    delete(CoworkerTeamMember).where(CoworkerTeamMember.agent_id == agent_rec)
+                )
+            reconciled = await rec_task
+            assert reconciled == 0
+
+            async with sessions() as session:
+                team_rec = await session.get(CoworkerTeam, team_rec_id)
+                assert team_rec is not None
+                assert team_rec.default_autonomy_level == int(AutonomyLevel.SUPERVISED)
+                assert team_rec.version == 1
+                assert team_rec.policy_version == 1
+                assert team_rec.legacy_policy_version == 1
+
+            await _reset_backfill_tables(sessions)
+
+    asyncio.run(run())
+
+
+def test_reconciliation_is_bounded_in_chunks_and_resumable(clean_db: None) -> None:
+    """Reconciliation bounds binds and transactions independently of batch_size and resumes."""
+
+    async def run() -> None:
+        engine = create_async_engine(get_settings().database_url, poolclass=NullPool)
+        bounded_engine = create_async_engine(
+            get_settings().database_url,
+            poolclass=NullPool,
+            connect_args={"server_settings": {"lock_timeout": "200ms"}},
+        )
+        sessions = async_sessionmaker(engine, expire_on_commit=False)
+        bounded_sessions = async_sessionmaker(bounded_engine, expire_on_commit=False)
+
+        max_binds = 0
+
+        def _observe_binds(
+            _conn: Any,
+            _cursor: Any,
+            _statement: str,
+            parameters: Any,
+            _context: Any,
+            _executemany: bool,
+        ) -> None:
+            nonlocal max_binds
+            if isinstance(parameters, (tuple, list, dict)):
+                max_binds = max(max_binds, len(parameters))
+
+        event.listen(bounded_engine.sync_engine, "before_cursor_execute", _observe_binds)
+        try:
+            await _reset_backfill_tables(sessions)
+            total_agents = 505
+            agent_ids = sorted(uuid.uuid4() for _ in range(total_agents))
+            team_by_agent = {aid: uuid.uuid4() for aid in agent_ids}
+            now = datetime.now(UTC)
+            async with sessions.begin() as session:
+                await session.execute(
+                    insert(Agent).values(
+                        [
+                            {
+                                "id": aid,
+                                "tenant_id": DEFAULT_TENANT_ID,
+                                "name": f"acme-bulk-{idx}",
+                            }
+                            for idx, aid in enumerate(agent_ids)
+                        ]
+                    )
+                )
+                await session.execute(
+                    insert(AgentChannel).values(
+                        [
+                            {
+                                "agent_id": aid,
+                                "tenant_id": DEFAULT_TENANT_ID,
+                                "kind": "github",
+                                "address": f"acme-corp/acme-bulk-{idx}",
+                            }
+                            for idx, aid in enumerate(agent_ids)
+                        ]
+                    )
+                )
+                await session.execute(
+                    insert(CoworkerTeam).values(
+                        [
+                            {
+                                "id": team_by_agent[aid],
+                                "tenant_id": DEFAULT_TENANT_ID,
+                                "slug": f"acme-bulk-{idx}-{team_by_agent[aid].hex[:8]}",
+                                "name": f"acme-bulk-{idx}",
+                                "description": "",
+                                "memory_scope_key": f"team:{team_by_agent[aid]}",
+                                "default_autonomy_level": int(AutonomyLevel.GUIDED),
+                                "default_question_policy": "",
+                                "legacy_policy_version": 1,
+                                "version": 1,
+                                "policy_version": 1,
+                                "created_at": now,
+                            }
+                            for idx, aid in enumerate(agent_ids)
+                        ]
+                    )
+                )
+                await session.execute(
+                    insert(CoworkerTeamMember).values(
+                        [
+                            {
+                                "team_id": team_by_agent[aid],
+                                "tenant_id": DEFAULT_TENANT_ID,
+                                "agent_id": aid,
+                                "assigned_at": now,
+                            }
+                            for aid in agent_ids
+                        ]
+                    )
+                )
+                await session.execute(
+                    insert(CoworkerTeamBackfillState).values(id=1, phase1_completed_at=now)
+                )
+                await session.execute(
+                    insert(FactoryAutonomyPolicy).values(
+                        [
+                            {
+                                "agent_id": aid,
+                                "default_level": int(AutonomyLevel.AUTONOMOUS),
+                                "version": 2,
+                                "updated_by_id": "U0OLD1",
+                                "updated_by_login": "bob",
+                                "updated_at": now,
+                            }
+                            for aid in agent_ids
+                        ]
+                    )
+                )
+
+            # Lock agent #501's team (chunk 2) so chunk 1 commits and chunk 2 aborts on timeout.
+            chunk2_team_id = team_by_agent[agent_ids[500]]
+            async with sessions.begin() as holder:
+                await holder.execute(
+                    select(CoworkerTeam.id)
+                    .where(CoworkerTeam.id == chunk2_team_id)
+                    .with_for_update()
+                )
+                with pytest.raises(DBAPIError, match="lock timeout"):
+                    await coworker_backfill.backfill_work_items_batch(
+                        bounded_sessions, tenant_id=None, batch_size=1
+                    )
+
+            assert max_binds <= 500
+
+            # Chunk 1 (first 500 agents) is durably committed; chunk 2 (last 5) is still pending;
+            # legacy_reconciled_at is still NULL so retry resumes cleanly.
+            async with sessions() as session:
+                state = await session.get(CoworkerTeamBackfillState, 1)
+                assert state is not None
+                assert state.legacy_reconciled_at is None
+                first_500_ids = [team_by_agent[aid] for aid in agent_ids[:500]]
+                last_5_ids = [team_by_agent[aid] for aid in agent_ids[500:]]
+                first_500 = (
+                    await session.execute(
+                        select(
+                            CoworkerTeam.default_autonomy_level,
+                            CoworkerTeam.version,
+                            CoworkerTeam.policy_version,
+                            CoworkerTeam.legacy_policy_version,
+                        ).where(CoworkerTeam.id.in_(first_500_ids))
+                    )
+                ).all()
+                assert len(first_500) == 500
+                assert all(
+                    row == (int(AutonomyLevel.AUTONOMOUS), 2, 2, 2) for row in first_500
+                )
+                last_5 = (
+                    await session.execute(
+                        select(
+                            CoworkerTeam.default_autonomy_level,
+                            CoworkerTeam.version,
+                            CoworkerTeam.policy_version,
+                            CoworkerTeam.legacy_policy_version,
+                        ).where(CoworkerTeam.id.in_(last_5_ids))
+                    )
+                ).all()
+                assert len(last_5) == 5
+                assert all(row == (int(AutonomyLevel.GUIDED), 1, 1, 1) for row in last_5)
+
+            # Retry with batch_size=1 reconciles only the remaining 5 without double-bumping.
+            resumed = await coworker_backfill.backfill_work_items_batch(
+                bounded_sessions, tenant_id=None, batch_size=1
+            )
+            assert resumed.legacy_policies_reconciled == 5
+            assert resumed.remaining == 0
+            assert max_binds <= 500
+
+            async with sessions() as session:
+                state = await session.get(CoworkerTeamBackfillState, 1)
+                assert state is not None
+                assert state.legacy_reconciled_at is not None
+                all_teams = (
+                    await session.execute(
+                        select(
+                            CoworkerTeam.default_autonomy_level,
+                            CoworkerTeam.version,
+                            CoworkerTeam.policy_version,
+                            CoworkerTeam.legacy_policy_version,
+                        )
+                    )
+                ).all()
+                assert len(all_teams) == total_agents
+                assert all(
+                    row == (int(AutonomyLevel.AUTONOMOUS), 2, 2, 2) for row in all_teams
+                )
+
+            await _reset_backfill_tables(sessions)
+        finally:
+            event.remove(bounded_engine.sync_engine, "before_cursor_execute", _observe_binds)
+            await bounded_engine.dispose()
+            await engine.dispose()
+
+    asyncio.run(run())
