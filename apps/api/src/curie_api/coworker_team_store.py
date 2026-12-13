@@ -345,7 +345,7 @@ def _seeded_name(agent_name: str, fallback_slug: str) -> str:
     trimmed = agent_name.strip()
     if not trimmed:
         return fallback_slug
-    return agent_name[:120] if len(agent_name) > 120 else agent_name
+    return trimmed[:120].rstrip()
 
 
 def _constraint_name(exc: IntegrityError) -> str | None:

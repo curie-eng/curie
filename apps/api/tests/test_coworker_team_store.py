@@ -437,6 +437,26 @@ def test_ensure_default_team_seeds_work_types_scopes_and_is_idempotent(clean_db:
             ci_wt = next(wt for wt in rb.work_types if wt.slug == SCHEDULED_CI_REPAIR_SLUG)
             assert ci_wt.updated_by == ADA
 
+        # Agent names exceeding the 120-char team-name cap are truncated deterministically.
+        long_name = "acme-" + ("a" * 116)
+        assert len(long_name) == 121
+        long_agent = await seed_agent(sessions, name=long_name)
+        padded_agent = await seed_agent(sessions, name=(" " * 120) + "acme-padded")
+        async with sessions.begin() as session:
+            await _lock_agent_key_share(session, long_agent)
+            ensured_long = await ensure_default_team_in(session, long_agent)
+            assert ensured_long.created is True
+            rb_long = await read_team_in(session, ensured_long.team_id)
+            assert rb_long.name == long_name[:120]
+            assert len(rb_long.name) == 120
+            assert rb_long.slug == f"{long_name[:48]}-{ensured_long.team_id.hex[:8]}"
+
+            await _lock_agent_key_share(session, padded_agent)
+            ensured_padded = await ensure_default_team_in(session, padded_agent)
+            assert ensured_padded.created is True
+            rb_padded = await read_team_in(session, ensured_padded.team_id)
+            assert rb_padded.name == "acme-padded"
+
     _run(body)
 
 
