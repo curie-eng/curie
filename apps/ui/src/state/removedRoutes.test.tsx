@@ -104,3 +104,31 @@ describe("the old Observability nav key", () => {
     expect(tabs).toContain("Cost");
   });
 });
+
+describe("the Work and Team setup views are navigable", () => {
+  it.each(["work", "team"] as const)("a saved history entry naming %s opens it on first paint", (nav) => {
+    window.history.replaceState({ nav }, "", "/");
+    expect(initialState().nav).toBe(nav);
+  });
+
+  it.each(["work", "team"] as const)("a Back or Forward move to an entry naming %s lands on it", (nav) => {
+    const s = reducer({ ...initialState(), nav: "agents" }, { type: "locate", pathname: "/", nav });
+    expect(s.nav).toBe(nav);
+  });
+
+  it("the legacy work-items id still opens the Coworker page on its Work items tab", () => {
+    window.history.replaceState({ nav: "work-items" }, "", "/");
+    const s = initialState();
+    expect(s.nav).toBe("factory");
+    expect(s.factoryTab).toBe("work-items");
+  });
+
+  it("a saved entry naming team renders the Team setup placeholder with only Team setup current", async () => {
+    window.history.replaceState({ nav: "team" }, "", "/");
+    renderApp();
+    expect(await screen.findByText("Team setup is coming")).toBeInTheDocument();
+    const nav = screen.getByRole("navigation");
+    await waitFor(() => expect(within(nav).getByText("Team setup").closest("button")).toHaveAttribute("aria-current", "page"));
+    expect(within(nav).getByText("Work").closest("button")).not.toHaveAttribute("aria-current", "page");
+  });
+});
