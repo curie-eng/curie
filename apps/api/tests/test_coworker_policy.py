@@ -22,7 +22,7 @@ from curie_api.coworker_policy import (
 from curie_api.coworker_team_store import TriggerSpec
 from curie_api.factory_autonomy import AutonomyLevel, BoundWorkflow, EffectivePolicy
 from curie_api.forges.types import RepositoryRef
-from curie_api.models import DEFAULT_TENANT_ID, Agent, CoworkerTeamScope
+from curie_api.models import DEFAULT_TENANT_ID, Agent, CoworkerTeamScope, Tenant
 from sqlalchemy import select, text
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
@@ -349,6 +349,35 @@ def test_resolve_work_type_policy_covers_stamped_id_fallback_other_trigger_and_l
                         {"id": new_team.id},
                     )
 
+        # Foreign-tenant work_type_id is refused (None) and never locks the foreign team,
+        # while a historical work_type_id on another team in the SAME tenant still resolves.
+        tenant_b = uuid.uuid4()
+        async with sessions.begin() as session:
+            session.add(Tenant(id=tenant_b, deployment_id=f"dep-{tenant_b.hex[:8]}"))
+        foreign_team = await seed_team(
+            sessions, tenant_id=tenant_b, slug="foreign-team", default_level=4, policy_version=9
+        )
+        foreign_wt = await seed_work_type(sessions, foreign_team, slug="foreign-wt")
+
+        async with sessions.begin() as session:
+            denied = await resolve_work_type_policy_in(
+                session, agent_id=agent_id, work_type_id=foreign_wt, workflow=WF_A, lock="update"
+            )
+            assert denied is None
+            # Confirm foreign_team was NOT locked by the rejected cross-tenant lookup.
+            async with sessions.begin() as other:
+                unlocked = await other.scalar(
+                    text("SELECT id FROM curie.coworker_teams WHERE id = :id FOR UPDATE NOWAIT"),
+                    {"id": foreign_team.id},
+                )
+                assert unlocked == foreign_team.id
+
+            # Same-tenant historical team (old_team) still resolves cleanly.
+            same_tenant = await resolve_work_type_policy_in(
+                session, agent_id=agent_id, work_type_id=stamped_wt, workflow=None, lock="share"
+            )
+            assert same_tenant is not None and same_tenant.team_id == old_team.id
+
     _run(body)
 
 
@@ -419,5 +448,29 @@ def test_spans_other_repositories_checks_repo_scopes_and_member_bindings(clean_d
             )
         async with sessions() as session:
             assert await spans_other_repositories_in(session, team_with_scope.id, REPO_A) is True
+
+        # Hostless numeric external_id matching project_id (not path) must still span other repos.
+        gitlab_repo = RepositoryRef(
+            kind="gitlab", host="gitlab.example.com", project_id="42", path="acme-corp/acme-bot"
+        )
+        team_numeric_scope = await seed_team(sessions, slug="numeric-gitlab-scope")
+        async with sessions.begin() as session:
+            session.add(
+                CoworkerTeamScope(
+                    id=uuid.uuid4(),
+                    tenant_id=DEFAULT_TENANT_ID,
+                    team_id=team_numeric_scope.id,
+                    resource_kind="repository",
+                    provider_kind="gitlab",
+                    host="",
+                    external_id="42",
+                    display_name="other-org/other-repo",
+                )
+            )
+        async with sessions() as session:
+            assert (
+                await spans_other_repositories_in(session, team_numeric_scope.id, gitlab_repo)
+                is True
+            )
 
     _run(body)
