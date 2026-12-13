@@ -874,7 +874,7 @@ async def _views(
             "derived_backfill",
         ):
             work_type = work_type_rows.get(item.work_type_id)
-            if work_type is not None:
+            if work_type is not None and work_type.team_id == item.team_id:
                 view.work_type = WorkItemWorkTypeOut(
                     id=work_type.id,
                     slug=work_type.slug,

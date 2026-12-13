@@ -13,9 +13,13 @@ the body. Every response sets ``Cache-Control: no-store``.
 from __future__ import annotations
 
 import uuid
+from collections.abc import Callable, Coroutine
 from typing import Annotated, Any, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response, status
+from fastapi.exception_handlers import http_exception_handler, request_validation_exception_handler
+from fastapi.exceptions import RequestValidationError
+from fastapi.routing import APIRoute
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -52,10 +56,32 @@ from ..schemas.factory_autonomy import (
 
 AdministratorDep = Annotated[AdministrativeActor, Depends(require_administrator)]
 
+
+class _NoStoreRoute(APIRoute):
+    """Mark every answer of a route uncacheable, including the ones FastAPI
+    renders itself: the 401 from authentication and the 422 from validation."""
+
+    def get_route_handler(self) -> Callable[[Request], Coroutine[Any, Any, Response]]:
+        handler = super().get_route_handler()
+
+        async def no_store_handler(request: Request) -> Response:
+            try:
+                response = await handler(request)
+            except RequestValidationError as exc:
+                response = await request_validation_exception_handler(request, exc)
+            except HTTPException as exc:
+                response = await http_exception_handler(request, exc)
+            response.headers["Cache-Control"] = "no-store"
+            return response
+
+        return no_store_handler
+
+
 router = APIRouter(
     prefix="/coworker-teams",
     tags=["coworker-teams"],
     dependencies=[Depends(require_administrator)],
+    route_class=_NoStoreRoute,
 )
 
 _NOT_FOUND: dict[int | str, dict[str, Any]] = {
@@ -85,6 +111,11 @@ _UNBOUND: dict[int | str, dict[str, Any]] = {
         },
     }
 }
+
+
+class _TriggerSpecError(ValueError):
+    """A trigger shape the route rejects before the store is called."""
+
 
 _NO_STORE = {"Cache-Control": "no-store"}
 _PLATFORM_KEY_ACTOR = Actor(id="platform-key", login="platform key")
@@ -117,7 +148,12 @@ def _mapped(exc: Exception, *, agent_code: str = "agent_not_found") -> HTTPExcep
     if isinstance(exc, store.WorkTypeNotFound):
         return _refusal("work_type_not_found", "No such work type exists on this team.")
     if isinstance(exc, store.AgentNotFound):
-        return _refusal(agent_code, "No such agent is visible to this credential.")
+        message = (
+            "No such co-worker team is visible to this credential."
+            if agent_code == "coworker_team_not_found"
+            else "No such agent is visible to this credential."
+        )
+        return _refusal(agent_code, message)
     if isinstance(exc, store.PrincipalNotFound):
         return _refusal("principal_not_found", "No such principal is visible to this credential.")
     if isinstance(exc, store.TeamSlugExists):
@@ -168,10 +204,16 @@ def _mapped(exc: Exception, *, agent_code: str = "agent_not_found") -> HTTPExcep
             "No binding of this deployment's forges config lists this repository.",
             status.HTTP_422_UNPROCESSABLE_ENTITY,
         )
+    if isinstance(exc, _TriggerSpecError):
+        return _refusal(
+            "trigger_conflict",
+            str(exc),
+            status.HTTP_422_UNPROCESSABLE_ENTITY,
+        )
     if isinstance(exc, ValueError):
         return _refusal(
             "trigger_conflict",
-            str(exc) or "The request could not be applied.",
+            "The request could not be applied.",
             status.HTTP_422_UNPROCESSABLE_ENTITY,
         )
     raise exc
@@ -335,6 +377,15 @@ def _conflict(current: coworker_team_store.TeamReadback) -> HTTPException:
     )
 
 
+def _check_visible(team: coworker_team_store.TeamReadback, tenant_id: uuid.UUID | None) -> None:
+    """Refuse a readback outside the caller tenant, whatever the store returned."""
+
+    if tenant_id is not None and team.tenant_id != tenant_id:
+        raise _refusal(
+            "coworker_team_not_found", "No such co-worker team is visible to this credential."
+        )
+
+
 def _scope_spec(scope: CoworkerTeamScopeIn) -> coworker_team_store.ScopeSpec:
     return coworker_team_store.ScopeSpec(
         resource_kind=scope.resource_kind,
@@ -348,7 +399,7 @@ def _scope_spec(scope: CoworkerTeamScopeIn) -> coworker_team_store.ScopeSpec:
 def _trigger_spec(trigger: CoworkerWorkTypeTriggerIn) -> coworker_team_store.TriggerSpec:
     if trigger.trigger_kind == "ci_workflow":
         if trigger.repository is None or trigger.workflow_id is None:
-            raise ValueError("A ci_workflow trigger needs a repository and a workflow_id.")
+            raise _TriggerSpecError("A ci_workflow trigger needs a repository and a workflow_id.")
         workflow = BoundWorkflow(
             repository=RepositoryRef(
                 kind=trigger.repository.kind,
@@ -359,7 +410,7 @@ def _trigger_spec(trigger: CoworkerWorkTypeTriggerIn) -> coworker_team_store.Tri
             workflow_id=trigger.workflow_id,
         )
     elif trigger.repository is not None or trigger.workflow_id is not None:
-        raise ValueError("Only a ci_workflow trigger carries a repository and workflow_id.")
+        raise _TriggerSpecError("Only a ci_workflow trigger carries a repository and workflow_id.")
     else:
         workflow = None
     return coworker_team_store.TriggerSpec(
@@ -402,6 +453,8 @@ async def list_coworker_teams(
             )
     except (LookupError, ValueError) as exc:
         raise _mapped(exc, agent_code="coworker_team_not_found") from None
+    for team in teams:
+        _check_visible(team, tenant_id)
     response.headers["Cache-Control"] = "no-store"
     return CoworkerTeamListOut(items=[_team_out(team) for team in teams])
 
@@ -447,6 +500,7 @@ async def create_coworker_team(
             )
     except (LookupError, ValueError) as exc:
         raise _mapped(exc) from None
+    _check_visible(team, tenant_id)
     response.headers["Cache-Control"] = "no-store"
     return _team_out(team)
 
@@ -468,6 +522,7 @@ async def get_coworker_team(
             team = await coworker_team_store.read_team_in(session, team_id, tenant_id=tenant_id)
     except (LookupError, ValueError) as exc:
         raise _mapped(exc) from None
+    _check_visible(team, tenant_id)
     response.headers["Cache-Control"] = "no-store"
     return _team_out(team)
 
@@ -511,9 +566,12 @@ async def patch_coworker_team(
             )
     except (LookupError, ValueError) as exc:
         raise _mapped(exc) from None
-    response.headers["Cache-Control"] = "no-store"
     if isinstance(outcome, coworker_team_store.TeamConflict):
+        _check_visible(outcome.current, tenant_id)
+        response.headers["Cache-Control"] = "no-store"
         raise _conflict(outcome.current)
+    _check_visible(outcome.team, tenant_id)
+    response.headers["Cache-Control"] = "no-store"
     return _team_out(outcome.team)
 
 
@@ -537,6 +595,7 @@ async def delete_coworker_team(
     except (LookupError, ValueError) as exc:
         raise _mapped(exc) from None
     if isinstance(outcome, coworker_team_store.TeamConflict):
+        _check_visible(outcome.current, tenant_id)
         raise _conflict(outcome.current)
     return Response(status_code=status.HTTP_204_NO_CONTENT, headers=_NO_STORE)
 
@@ -558,12 +617,13 @@ async def create_coworker_work_type(
     actor = await _actor(request, administrator, tenant_id)
     registry: ForgeRegistry = request.app.state.forges
     try:
+        spec = _work_type_spec(body)
         async with _sessions(request).begin() as session:
             outcome = await coworker_team_store.upsert_work_type_in(
                 session,
                 team_id,
                 None,
-                _work_type_spec(body),
+                spec,
                 body.expected_version,
                 actor,
                 registry.config,
@@ -571,9 +631,12 @@ async def create_coworker_work_type(
             )
     except (LookupError, ValueError) as exc:
         raise _mapped(exc) from None
-    response.headers["Cache-Control"] = "no-store"
     if isinstance(outcome, coworker_team_store.TeamConflict):
+        _check_visible(outcome.current, tenant_id)
+        response.headers["Cache-Control"] = "no-store"
         raise _conflict(outcome.current)
+    _check_visible(outcome.team, tenant_id)
+    response.headers["Cache-Control"] = "no-store"
     return _team_out(outcome.team)
 
 
@@ -594,12 +657,13 @@ async def upsert_coworker_work_type(
     actor = await _actor(request, administrator, tenant_id)
     registry: ForgeRegistry = request.app.state.forges
     try:
+        spec = _work_type_spec(body)
         async with _sessions(request).begin() as session:
             outcome = await coworker_team_store.upsert_work_type_in(
                 session,
                 team_id,
                 work_type_id,
-                _work_type_spec(body),
+                spec,
                 body.expected_version,
                 actor,
                 registry.config,
@@ -607,9 +671,12 @@ async def upsert_coworker_work_type(
             )
     except (LookupError, ValueError) as exc:
         raise _mapped(exc) from None
-    response.headers["Cache-Control"] = "no-store"
     if isinstance(outcome, coworker_team_store.TeamConflict):
+        _check_visible(outcome.current, tenant_id)
+        response.headers["Cache-Control"] = "no-store"
         raise _conflict(outcome.current)
+    _check_visible(outcome.team, tenant_id)
+    response.headers["Cache-Control"] = "no-store"
     return _team_out(outcome.team)
 
 
@@ -635,7 +702,10 @@ async def delete_coworker_work_type(
             )
     except (LookupError, ValueError) as exc:
         raise _mapped(exc) from None
-    response.headers["Cache-Control"] = "no-store"
     if isinstance(outcome, coworker_team_store.TeamConflict):
+        _check_visible(outcome.current, tenant_id)
+        response.headers["Cache-Control"] = "no-store"
         raise _conflict(outcome.current)
+    _check_visible(outcome.team, tenant_id)
+    response.headers["Cache-Control"] = "no-store"
     return _team_out(outcome.team)

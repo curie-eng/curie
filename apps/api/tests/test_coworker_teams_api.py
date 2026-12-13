@@ -234,9 +234,7 @@ async def test_create_platform_tenant_from_first_member(
     app.state.sessionmaker = FakeSessions(FakeSession(tenant_id=OTHER_TENANT_ID))
     app.state.forges = SimpleNamespace(config=SimpleNamespace())
     request = Request(scope={"type": "http", "app": app, "headers": []})
-    body = CoworkerTeamCreateIn(
-        slug="team-one", name="Team one", member_agent_ids=[AGENT_ID]
-    )
+    body = CoworkerTeamCreateIn(slug="team-one", name="Team one", member_agent_ids=[AGENT_ID])
     result = await create_coworker_team(
         body,
         request,
@@ -433,7 +431,7 @@ def test_upsert_refusals(monkeypatch: pytest.MonkeyPatch) -> None:
     plain = _platform().post(f"/coworker-teams/{TEAM_ID}/work-types", json=body)
     assert plain.status_code == 422
     assert plain.json()["detail"]["code"] == "trigger_conflict"
-    assert "two enabled" in plain.json()["detail"]["message"]
+    assert plain.json()["detail"]["message"] == "The request could not be applied."
 
 
 def test_label_trigger_with_repository_is_422_without_store_call(
@@ -490,3 +488,140 @@ def test_delete_work_type_in_use_is_409(monkeypatch: pytest.MonkeyPatch) -> None
     assert response.status_code == 409
     assert response.json()["detail"]["code"] == "work_type_in_use"
     assert response.headers["cache-control"] == "no-store"
+
+
+def test_list_success_passes_tenant_and_agent(monkeypatch: pytest.MonkeyPatch) -> None:
+    calls: dict[str, Any] = {}
+
+    async def fake_list(session: Any, *, tenant_id: Any = None, agent_id: Any = None) -> Any:
+        calls["tenant_id"] = tenant_id
+        calls["agent_id"] = agent_id
+        return (_rich_readback(),)
+
+    monkeypatch.setattr(coworker_team_store, "list_teams_in", fake_list)
+    response = _principal_session().get(f"/coworker-teams?agent_id={AGENT_ID}")
+    assert response.status_code == 200, response.text
+    assert calls["tenant_id"] == TENANT_ID
+    assert calls["agent_id"] == AGENT_ID
+    assert response.json()["items"][0]["id"] == str(TEAM_ID)
+    assert response.headers["cache-control"] == "no-store"
+
+
+def test_patch_success_maps_lists_and_level(monkeypatch: pytest.MonkeyPatch) -> None:
+    calls: dict[str, Any] = {}
+
+    async def fake_patch(
+        session: Any, team_id: Any, patch: Any, expected: Any, actor: Any, *, tenant_id: Any = None
+    ) -> Any:
+        calls["patch"] = patch
+        return coworker_team_store.TeamWritten(team=_rich_readback(), changed=True)
+
+    monkeypatch.setattr(coworker_team_store, "patch_team_in", fake_patch)
+    response = _platform().patch(
+        f"/coworker-teams/{TEAM_ID}",
+        json={
+            "expected_version": 3,
+            "default_autonomy_level": 4,
+            "member_agent_ids": [],
+            "scopes": [
+                {
+                    "resource_kind": "repository",
+                    "provider_kind": "github",
+                    "host": "github.com",
+                    "external_id": "acme-corp/acme-bot",
+                    "display_name": "acme-corp/acme-bot",
+                }
+            ],
+        },
+    )
+    assert response.status_code == 200, response.text
+    patch = calls["patch"]
+    assert patch.default_autonomy_level is AutonomyLevel.AUTONOMOUS
+    assert patch.member_agent_ids == ()
+    assert patch.scopes[0].external_id == "acme-corp/acme-bot"
+    assert patch.name is coworker_team_store.UNSET
+
+
+def test_delete_team_conflict_carries_current(monkeypatch: pytest.MonkeyPatch) -> None:
+    async def fake_delete(
+        session: Any, team_id: Any, expected: Any, *, tenant_id: Any = None
+    ) -> Any:
+        return coworker_team_store.TeamConflict(current=_rich_readback())
+
+    monkeypatch.setattr(coworker_team_store, "delete_team_in", fake_delete)
+    response = _platform().delete(f"/coworker-teams/{TEAM_ID}?expected_version=1")
+    assert response.status_code == 409
+    detail = response.json()["detail"]
+    assert detail["code"] == "team_version_conflict"
+    assert detail["current_version"] == 3
+    assert response.headers["cache-control"] == "no-store"
+
+
+def test_upsert_numeric_override_maps_to_level(monkeypatch: pytest.MonkeyPatch) -> None:
+    calls: dict[str, Any] = {}
+
+    async def fake_upsert(*args: Any, **kwargs: Any) -> Any:
+        calls["spec"] = args[3]
+        return coworker_team_store.TeamWritten(team=_rich_readback(), changed=True)
+
+    monkeypatch.setattr(coworker_team_store, "upsert_work_type_in", fake_upsert)
+    body = {
+        "expected_version": 3,
+        "slug": "bug-fix",
+        "name": "Bug fix",
+        "objective": "Fix the bug",
+        "acceptable_result": "Bug fixed",
+        "admission_rule": "Labelled issues only",
+        "autonomy_override": 0,
+        "triggers": [{"trigger_kind": "label"}],
+    }
+    response = _platform().post(f"/coworker-teams/{TEAM_ID}/work-types", json=body)
+    assert response.status_code == 201, response.text
+    assert calls["spec"].autonomy_override is AutonomyLevel.OFF
+
+
+def test_session_actor_named_from_console_session(monkeypatch: pytest.MonkeyPatch) -> None:
+    calls: dict[str, Any] = {}
+
+    async def fake_patch(
+        session: Any, team_id: Any, patch: Any, expected: Any, actor: Any, *, tenant_id: Any = None
+    ) -> Any:
+        calls["actor"] = actor
+        return coworker_team_store.TeamWritten(team=_rich_readback(), changed=True)
+
+    monkeypatch.setattr(coworker_team_store, "patch_team_in", fake_patch)
+    session_uuid = uuid.uuid4()
+    client = _app(
+        AdministrativeActor(
+            kind="console_session", subject=f"session:{session_uuid}", tenant_id=None
+        ),
+        FakeSession(tenant_id="U0EXAMPLE1"),
+    )
+    response = client.patch(f"/coworker-teams/{TEAM_ID}", json={"expected_version": 3})
+    assert response.status_code == 200, response.text
+    assert calls["actor"].id == f"session:{session_uuid}"
+    assert calls["actor"].login == "U0EXAMPLE1"
+
+
+def test_tenant_backstop_refuses_foreign_readback(monkeypatch: pytest.MonkeyPatch) -> None:
+    async def fake_read(session: Any, team_id: Any, *, tenant_id: Any = None) -> Any:
+        return make_team_readback(id=TEAM_ID, tenant_id=OTHER_TENANT_ID)
+
+    monkeypatch.setattr(coworker_team_store, "read_team_in", fake_read)
+    response = _principal_session().get(f"/coworker-teams/{TEAM_ID}")
+    assert response.status_code == 404
+    assert response.json()["detail"]["code"] == "coworker_team_not_found"
+
+
+def test_framework_answers_carry_no_store(monkeypatch: pytest.MonkeyPatch) -> None:
+    response = _platform().post("/coworker-teams", json={"slug": "Bad Slug!", "name": "Team"})
+    assert response.status_code == 422
+    assert response.headers["cache-control"] == "no-store"
+
+    app = FastAPI()
+    app.include_router(router)
+    app.state.sessionmaker = FakeSessions(FakeSession())
+    app.state.forges = SimpleNamespace(config=SimpleNamespace())
+    unauthenticated = TestClient(app, raise_server_exceptions=False).get("/coworker-teams")
+    assert unauthenticated.status_code == 401
+    assert unauthenticated.headers["cache-control"] == "no-store"
