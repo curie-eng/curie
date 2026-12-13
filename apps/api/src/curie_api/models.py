@@ -2367,7 +2367,7 @@ class FactoryScheduledItem(Base):
         CheckConstraint(
             "(terminal_reason IS NULL OR terminal_reason IN ('binding_changed', 'already_fixed',"
             " 'tracker_cancelled', 'issue_refused', 'base_not_allowed',"
-            " 'personal_owner_required'))"
+            " 'personal_owner_required', 'policy_off', 'admission_denied'))"
             " AND (terminal_reason IS NULL) = (terminal_at IS NULL)",
             name="factory_scheduled_items_terminal_ck",
         ),
