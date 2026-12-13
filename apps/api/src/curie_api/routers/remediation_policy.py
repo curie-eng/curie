@@ -47,7 +47,7 @@ from sqlalchemy import select
 
 from .. import approval_principal
 from ..approval_auth import APPROVAL_PRINCIPAL_HEADER
-from ..auth import require_api_key
+from ..auth import CallerTenantDep, require_administrator, require_api_key
 from ..config import get_settings
 from ..deps import SessionDep, StoreDep
 from ..hook_source_policy_schemas import SourceHook, SourceUuid
@@ -144,7 +144,7 @@ class _AuthorityFirstRoute(APIRoute):
 router = APIRouter(
     prefix="/agents",
     tags=["remediation-policy"],
-    dependencies=[Depends(require_api_key)],
+    dependencies=[Depends(require_administrator)],
     route_class=_AuthorityFirstRoute,
 )
 _AUTHORITY = [Depends(require_remediation_authority)]
@@ -271,7 +271,10 @@ async def _write(
 
 @router.get(_BASE, response_model=RemediationPolicyOut, responses=_READ_REFUSALS)
 async def get_remediation_policy(
-    agent_id: AgentPath, hook: HookPath, session: SessionDep
+    agent_id: AgentPath,
+    hook: HookPath,
+    session: SessionDep,
+    tenant_id: CallerTenantDep,
 ) -> JSONResponse:
     """The current remediation policy generation of a hook.
 
@@ -279,7 +282,7 @@ async def get_remediation_policy(
     @spec AUTOMATED-REMEDIATION-3.
     """
     try:
-        policy = await read_policy(session, uuid.UUID(agent_id), hook)
+        policy = await read_policy(session, uuid.UUID(agent_id), hook, tenant_id=tenant_id)
     except PolicyRefused as error:
         return _refusal(error)
     return _ok(policy)
@@ -457,6 +460,7 @@ async def list_remediation_breakers(
     agent_id: AgentPath,
     hook: HookPath,
     session: SessionDep,
+    tenant_id: CallerTenantDep,
     state: Annotated[Literal["open", "closed", "all"], Query()] = "open",
 ) -> JSONResponse:
     """The hook's breakers, newest opened first: how an operator finds an id to close.
@@ -468,7 +472,10 @@ async def list_remediation_breakers(
     @spec AUTOMATED-REMEDIATION-11 @spec AUTOMATED-REMEDIATION-3.
     """
     agent = uuid.UUID(agent_id)
-    if await session.get(Agent, agent) is None:
+    agent_query = select(Agent.id).where(Agent.id == agent)
+    if tenant_id is not None:
+        agent_query = agent_query.where(Agent.tenant_id == tenant_id)
+    if await session.scalar(agent_query) is None:
         return _refusal(PolicyRefused("agent_not_found", status_code=404))
     pairs = await _declared_pairs(session, agent, hook)
     query = select(RemediationBreaker).where(RemediationBreaker.agent_id == agent)

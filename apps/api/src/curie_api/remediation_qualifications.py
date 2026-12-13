@@ -65,6 +65,7 @@ from .config import get_settings
 from .models import (
     ActionAuditEntry,
     ActionExecution,
+    Agent,
     AgentAction,
     ExecutionKind,
     ExecutionState,
@@ -729,18 +730,26 @@ async def start_verifier_run(
 
 
 async def read_verifier_run(
-    session: AsyncSession, agent_id: uuid.UUID, qualification_id: uuid.UUID, run_id: uuid.UUID
+    session: AsyncSession,
+    agent_id: uuid.UUID,
+    qualification_id: uuid.UUID,
+    run_id: uuid.UUID,
+    *,
+    tenant_id: uuid.UUID | None = None,
 ) -> RemediationQualificationVerifierRun | None:
     """One run of this agent's qualification, or None. @spec AUTOMATED-REMEDIATION-22."""
 
+    stmt = select(RemediationQualificationVerifierRun).where(
+        RemediationQualificationVerifierRun.id == run_id,
+        RemediationQualificationVerifierRun.agent_id == agent_id,
+        RemediationQualificationVerifierRun.qualification_id == qualification_id,
+    )
+    if tenant_id is not None:
+        stmt = stmt.join(
+            Agent, RemediationQualificationVerifierRun.agent_id == Agent.id
+        ).where(Agent.tenant_id == tenant_id)
     run: RemediationQualificationVerifierRun | None = await session.scalar(
-        select(RemediationQualificationVerifierRun)
-        .where(
-            RemediationQualificationVerifierRun.id == run_id,
-            RemediationQualificationVerifierRun.agent_id == agent_id,
-            RemediationQualificationVerifierRun.qualification_id == qualification_id,
-        )
-        .execution_options(populate_existing=True)
+        stmt.execution_options(populate_existing=True)
     )
     return run
 

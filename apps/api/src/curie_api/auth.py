@@ -15,10 +15,11 @@ reaches, not only the principal-only ones.
 """
 
 import hmac
+import uuid
 from dataclasses import dataclass
 from typing import Annotated, Literal
 
-from fastapi import Cookie, Header, HTTPException, Request, status
+from fastapi import Cookie, Depends, Header, HTTPException, Request, status
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from .config import get_settings
@@ -81,12 +82,14 @@ class AdministrativeActor:
 
     ``platform_key`` has no subject: the key names no person. A console
     session's subject is ``principal:<principal id>`` when the session is
-    bound to a principal, else ``session:<console session id>``. Never the
+    bound to a principal (carrying that principal's ``tenant_id``), else
+    ``session:<console session id>`` with ``tenant_id=None``. Never the
     token, and never anything the request body says.
     """
 
     kind: Literal["platform_key", "console_session"]
     subject: str | None
+    tenant_id: uuid.UUID | None = None
 
 
 async def authenticate_administrator(
@@ -100,7 +103,7 @@ async def authenticate_administrator(
     """
 
     if verify_platform_key(x_api_key):
-        return AdministrativeActor(kind="platform_key", subject=None)
+        return AdministrativeActor(kind="platform_key", subject=None, tenant_id=None)
     token = request.cookies.get(CONSOLE_SESSION_COOKIE)
     if not token:
         raise HTTPException(
@@ -112,19 +115,23 @@ async def authenticate_administrator(
     enforce_console_cookie_origin(request)
     from .crud import console as crud_console
 
+    tenant_id: uuid.UUID | None = None
     async with request.app.state.sessionmaker() as session:
         row = await crud_console.live_console_session(session, token)
         if row is not None and row.principal_id is not None:
             # A principal-bound session is only as live as its principal: the
             # bare session row doesn't know the principal was disabled, its
             # tenant suspended, or the issuer changed out from under it.
-            if await authorized_console_principal(session, token, live_row=row) is None:
+            principal = await authorized_console_principal(session, token, live_row=row)
+            if principal is None:
                 row = None
+            else:
+                tenant_id = principal.tenant_id
     if row is not None:
         subject = (
             f"principal:{row.principal_id}" if row.principal_id is not None else f"session:{row.id}"
         )
-        return AdministrativeActor(kind="console_session", subject=subject)
+        return AdministrativeActor(kind="console_session", subject=subject, tenant_id=tenant_id)
     raise HTTPException(
         status_code=status.HTTP_401_UNAUTHORIZED,
         detail="missing or invalid API key",
@@ -145,6 +152,27 @@ async def require_administrator(
     """``require_api_key`` for a route that records who acted (#5431)."""
 
     return await authenticate_administrator(request, x_api_key)
+
+
+def caller_tenant_id(
+    actor: Annotated[AdministrativeActor, Depends(require_administrator)],
+) -> uuid.UUID | None:
+    """Tenant scope for an administrative caller: the principal's tenant, or None
+    for the platform key and platform-key-minted login-code console sessions."""
+
+    if (
+        actor.kind == "console_session"
+        and (actor.subject or "").startswith("principal:")
+        and actor.tenant_id is None
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="missing or invalid API key",
+        )
+    return actor.tenant_id
+
+
+CallerTenantDep = Annotated[uuid.UUID | None, Depends(caller_tenant_id)]
 
 
 async def require_platform_key(

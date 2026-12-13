@@ -21,6 +21,7 @@ from curie_protected_hooks.source_policy_sql import (
     SourceSnapshotUnavailable,
     read_source_snapshot,
 )
+from sqlalchemy import text
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine
 
@@ -96,7 +97,7 @@ class SourceAdminService:
 
     @asynccontextmanager
     async def _locked(
-        self, agent_id: str, hook: str
+        self, agent_id: str, hook: str, *, tenant_id: uuid.UUID | None = None
     ) -> AsyncIterator[tuple[AsyncConnection, SourceSnapshot]]:
         """@spec PROTECTED-HOOK-SOURCE-2/3/10."""
         agent = _identity(agent_id, hook)
@@ -105,6 +106,13 @@ class SourceAdminService:
                 async with self._work_engine.connect() as connection:
                     await connection.execution_options(isolation_level="READ COMMITTED")
                     async with connection.begin():
+                        if tenant_id is not None:
+                            row_tenant = await connection.scalar(
+                                text("SELECT tenant_id FROM curie.agents WHERE id=:agent"),
+                                {"agent": agent},
+                            )
+                            if row_tenant != tenant_id:
+                                raise SourceAgentNotFound("source_agent_not_found")
                         snapshot = await read_source_snapshot(context, connection, hook)
                         yield connection, snapshot
         except SourceAgentNotFound:
@@ -117,6 +125,8 @@ class SourceAdminService:
         agent_id: str,
         hook: str,
         source_activation: Callable[[SourcePolicySnapshot], Awaitable[SourceActivation]],
+        *,
+        tenant_id: uuid.UUID | None = None,
     ) -> HookSourcePolicyOut:
         """GET with source publication activation, evaluated after the gate is released.
 
@@ -128,7 +138,7 @@ class SourceAdminService:
         ``legacy_generation`` is the locked agent counter.
         @spec PROTECTED-HOOK-SOURCE-3 @spec PROTECTED-HOOK-SOURCE-5/6/10.
         """
-        async with self._locked(agent_id, hook) as (_, snapshot):
+        async with self._locked(agent_id, hook, tenant_id=tenant_id) as (_, snapshot):
             pass
         policy = snapshot.policy
         activation: Literal["closed", "active"] = "closed"
@@ -152,6 +162,8 @@ class SourceAdminService:
         source_activation: (
             Callable[[SourcePolicySnapshot], Awaitable[SourceActivation]] | None
         ) = None,
+        *,
+        tenant_id: uuid.UUID | None = None,
     ) -> SourcePolicySnapshot:
         """Refuse every state whose secret may not be served; else the active protected row.
 
@@ -163,7 +175,7 @@ class SourceAdminService:
         evaluation composed it is ``runtime_unavailable``. Never a key.
         @spec PROTECTED-HOOK-SOURCE-3/6.
         """
-        async with self._locked(agent_id, hook) as (_, snapshot):
+        async with self._locked(agent_id, hook, tenant_id=tenant_id) as (_, snapshot):
             pass
         policy = snapshot.policy
         if policy is None or policy.mode == "ordinary":

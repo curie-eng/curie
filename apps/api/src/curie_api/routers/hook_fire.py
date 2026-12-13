@@ -35,13 +35,13 @@ from starlette.concurrency import run_in_threadpool
 from curie_api.routers.schedules import read_triggers, resolve_agent
 from curie_api.schemas.schedules import HookFireOut, HookRunReason, ScheduleOutcome
 
-from ..auth import require_api_key
+from ..auth import CallerTenantDep, require_administrator
 from ..db import SCHEMA
 from ..deps import SessionDep, StoreDep
 from ..hook_partition import HOOK_NAME
 from ..models import Agent
 
-router = APIRouter(dependencies=[Depends(require_api_key)])
+router = APIRouter(dependencies=[Depends(require_administrator)])
 logger = logging.getLogger(__name__)
 
 _DEFAULT_USD = 10.0
@@ -401,10 +401,11 @@ async def get_hook_run(
     agent_id: str,
     name: str,
     run_id: uuid.UUID,
+    tenant_id: CallerTenantDep,
 ) -> HookFireOut:
     """Read one test-fire record, including a turn that has not settled."""
 
-    selected = await resolve_agent(session, agent_id)
+    selected = await resolve_agent(session, agent_id, tenant_id=tenant_id)
     row = (
         (
             await session.execute(

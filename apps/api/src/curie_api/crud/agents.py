@@ -117,19 +117,29 @@ async def create_agent(session: AsyncSession, data: AgentCreate) -> Agent:
     return await refresh_with_channels(session, agent)
 
 
-async def list_agents(session: AsyncSession) -> list[Agent]:
+async def list_agents(
+    session: AsyncSession, *, tenant_id: uuid.UUID | None = None
+) -> list[Agent]:
     # `selectinload` explicitly, even though the relationship is already
     # lazy="selectin": the list path is the one where the per-row alternative is
     # correct AND unboundedly slow, so a hundred-agent install would pay a
     # hundred round trips to render one page.
-    result = await session.scalars(
-        select(Agent).options(selectinload(Agent.channels)).order_by(Agent.created_at)
-    )
+    stmt = select(Agent).options(selectinload(Agent.channels)).order_by(Agent.created_at)
+    if tenant_id is not None:
+        stmt = stmt.where(Agent.tenant_id == tenant_id)
+    result = await session.scalars(stmt)
     return list(result)
 
 
-async def get_agent(session: AsyncSession, agent_id: uuid.UUID) -> Agent | None:
-    return await session.get(Agent, agent_id)
+async def get_agent(
+    session: AsyncSession, agent_id: uuid.UUID, *, tenant_id: uuid.UUID | None = None
+) -> Agent | None:
+    if tenant_id is None:
+        return await session.get(Agent, agent_id)
+    agent: Agent | None = await session.scalar(
+        select(Agent).where(Agent.id == agent_id, Agent.tenant_id == tenant_id)
+    )
+    return agent
 
 
 async def get_agents_by_ids(
@@ -776,8 +786,13 @@ async def get_agents_by_repo_casefold(session: AsyncSession, repo_full_name: str
     return list(result)
 
 
-async def get_agent_by_name(session: AsyncSession, name: str) -> Agent | None:
-    agent: Agent | None = await session.scalar(select(Agent).where(Agent.name == name))
+async def get_agent_by_name(
+    session: AsyncSession, name: str, *, tenant_id: uuid.UUID | None = None
+) -> Agent | None:
+    stmt = select(Agent).where(Agent.name == name)
+    if tenant_id is not None:
+        stmt = stmt.where(Agent.tenant_id == tenant_id)
+    agent: Agent | None = await session.scalar(stmt)
     return agent
 
 

@@ -7,7 +7,7 @@ from starlette.responses import StreamingResponse
 
 from .. import workspace_recovery as ledger
 from .. import workspace_recovery_access as access
-from ..auth import require_api_key
+from ..auth import CallerTenantDep, require_administrator
 from ..config import get_settings
 from ..deps import SessionDep
 from ..schemas import workspace_recovery as wire
@@ -15,7 +15,7 @@ from ..schemas import workspace_recovery as wire
 router = APIRouter(
     prefix="/work-items/{work_item_id}/recovery",
     tags=["workspace-recovery"],
-    dependencies=[Depends(require_api_key)],
+    dependencies=[Depends(require_administrator)],
 )
 
 
@@ -24,6 +24,7 @@ async def list_checkpoints(
     work_item_id: uuid.UUID,
     request: Request,
     session: SessionDep,
+    tenant_id: CallerTenantDep,
 ) -> wire.RecoveryPublicList:
     try:
         return await access.list_metadata(
@@ -32,6 +33,7 @@ async def list_checkpoints(
             request.app.state.forges,
             request.app.state.http_client,
             work_item_id,
+            tenant_id=tenant_id,
         )
     except ledger.RecoveryRefusal as refusal:
         await session.rollback()
@@ -44,6 +46,7 @@ async def checkpoint_status(
     checkpoint_id: uuid.UUID,
     request: Request,
     session: SessionDep,
+    tenant_id: CallerTenantDep,
 ) -> wire.RecoveryPublicCheckpoint:
     try:
         return await access.checkpoint_metadata(
@@ -53,6 +56,7 @@ async def checkpoint_status(
             request.app.state.http_client,
             work_item_id,
             checkpoint_id,
+            tenant_id=tenant_id,
         )
     except ledger.RecoveryRefusal as refusal:
         await session.rollback()
@@ -78,6 +82,7 @@ async def object_download(
     kind: access.ObjectKind,
     request: Request,
     session: SessionDep,
+    tenant_id: CallerTenantDep,
 ) -> access.VerifiedRecoveryResponse:
     try:
         return await access.download(
@@ -89,6 +94,7 @@ async def object_download(
             work_item_id,
             checkpoint_id,
             kind,
+            tenant_id=tenant_id,
         )
     except ledger.RecoveryRefusal as refusal:
         await session.rollback()

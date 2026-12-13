@@ -64,7 +64,7 @@ from curie_api.schemas.versions import BundleFile, BundleFiles, VersionCreate, V
 from .. import approver_tickets, bundles, deploy, hook_signing
 from ..action_forward import RESTORE_TOOL
 from ..approver_dm import dm_route
-from ..auth import AdministrativeActor, require_administrator, require_api_key
+from ..auth import AdministrativeActor, CallerTenantDep, require_administrator
 from ..config import Settings, get_settings
 from ..connector_decisions import approval_proof_tools
 from ..connector_proofs import (
@@ -144,7 +144,7 @@ class _SecretRedactingRoute(APIRoute):
 router = APIRouter(
     prefix="/agents",
     tags=["agents"],
-    dependencies=[Depends(require_api_key)],
+    dependencies=[Depends(require_administrator)],
     route_class=_SecretRedactingRoute,
 )
 
@@ -318,14 +318,16 @@ async def create_agent(data: AgentCreate, session: SessionDep) -> AgentOut:
 
 
 @router.get("", response_model=list[AgentOut])
-async def list_agents(session: SessionDep) -> list[AgentOut]:
-    agents = await crud_agents.list_agents(session)
+async def list_agents(session: SessionDep, tenant_id: CallerTenantDep) -> list[AgentOut]:
+    agents = await crud_agents.list_agents(session, tenant_id=tenant_id)
     return [AgentOut.model_validate(a) for a in agents]
 
 
 @router.get("/{agent_id}", response_model=AgentOut)
-async def get_agent(agent_id: uuid.UUID, session: SessionDep) -> AgentOut:
-    agent = await crud_agents.get_agent(session, agent_id)
+async def get_agent(
+    agent_id: uuid.UUID, session: SessionDep, tenant_id: CallerTenantDep
+) -> AgentOut:
+    agent = await crud_agents.get_agent(session, agent_id, tenant_id=tenant_id)
     if agent is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "agent not found")
     return AgentOut.model_validate(agent)
@@ -333,7 +335,11 @@ async def get_agent(agent_id: uuid.UUID, session: SessionDep) -> AgentOut:
 
 @router.get("/{agent_id}/hook-secret", response_model=HookSecretOut)
 async def get_hook_secret(
-    agent_id: uuid.UUID, session: SessionDep, response: Response, request: Request
+    agent_id: uuid.UUID,
+    session: SessionDep,
+    response: Response,
+    request: Request,
+    tenant_id: CallerTenantDep,
 ) -> HookSecretOut:
     # @spec PROTECTED-HOOK-SOURCE-2/5.
     try:
@@ -341,7 +347,7 @@ async def get_hook_secret(
         if not isinstance(gate, SourceGate):
             raise SourceSnapshotUnavailable("source_gate_unavailable")
         async with gate.hold(agent_id) as held:
-            agent = await crud_agents.get_agent(session, agent_id)
+            agent = await crud_agents.get_agent(session, agent_id, tenant_id=tenant_id)
             if agent is None:
                 raise HTTPException(status.HTTP_404_NOT_FOUND, "agent not found")
             counter = agent.hook_generation
@@ -686,8 +692,10 @@ async def delete_agent(agent_id: uuid.UUID, session: SessionDep) -> None:
 # a proxy hazard the query string does not have.
 
 
-async def _agent_or_404(session: AsyncSession, agent_id: uuid.UUID) -> Agent:
-    agent = await crud_agents.get_agent(session, agent_id)
+async def _agent_or_404(
+    session: AsyncSession, agent_id: uuid.UUID, *, tenant_id: uuid.UUID | None = None
+) -> Agent:
+    agent = await crud_agents.get_agent(session, agent_id, tenant_id=tenant_id)
     if agent is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "agent not found")
     return agent
@@ -1029,9 +1037,11 @@ async def set_agent_channel_approvers(
 
 
 @router.get("/{agent_id}/channels/approvers")
-async def agent_channel_approvers(agent_id: uuid.UUID, session: SessionDep) -> dict[str, Any]:
+async def agent_channel_approvers(
+    agent_id: uuid.UUID, session: SessionDep, tenant_id: CallerTenantDep
+) -> dict[str, Any]:
     """Report upgrade copies and effective restrictions by binding."""
-    agent = await _agent_or_404(session, agent_id)
+    agent = await _agent_or_404(session, agent_id, tenant_id=tenant_id)
     version = await session.scalar(text("SELECT version FROM curie.http_answer_policy"))
     if version != 2:
         raise HTTPException(503, "HTTP answer migration incomplete")
@@ -1169,8 +1179,10 @@ async def create_version(
 
 
 @router.get("/{agent_id}/versions", response_model=list[VersionOut])
-async def list_versions(agent_id: uuid.UUID, session: SessionDep) -> list[VersionOut]:
-    if await crud_agents.get_agent(session, agent_id) is None:
+async def list_versions(
+    agent_id: uuid.UUID, session: SessionDep, tenant_id: CallerTenantDep
+) -> list[VersionOut]:
+    if await crud_agents.get_agent(session, agent_id, tenant_id=tenant_id) is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "agent not found")
     versions = await crud_versions.list_versions(session, agent_id)
     return [VersionOut.model_validate(v) for v in versions]
@@ -1253,10 +1265,10 @@ def _registration_out(
 
 @router.get("/{agent_id}/connectors", response_model=list[HostedConnectorRegistrationOut])
 async def list_agent_connectors(
-    agent_id: uuid.UUID, session: SessionDep
+    agent_id: uuid.UUID, session: SessionDep, tenant_id: CallerTenantDep
 ) -> list[HostedConnectorRegistrationOut]:
     """List this agent's persistent hosted connector registrations and proof status."""
-    await _agent_or_404(session, agent_id)
+    await _agent_or_404(session, agent_id, tenant_id=tenant_id)
     settings = get_settings()
     rows = await crud_hosted_connectors.list_registrations(session, agent_id)
     return [_registration_out(row, settings) for row in rows]
@@ -1505,6 +1517,7 @@ async def read_version_connectors(
     release: str,
     namespace: str,
     app_name: str,
+    tenant_id: CallerTenantDep,
 ) -> ConnectorManifests:
     """Render this version's declared connectors into Kubernetes objects.
 
@@ -1514,12 +1527,12 @@ async def read_version_connectors(
     proof audiences stay stable across upgrades (ADR 0297).
     """
 
-    version = await crud_versions.get_version(session, version_id)
+    version = await crud_versions.get_version(session, version_id, tenant_id=tenant_id)
     if version is None or version.agent_id != agent_id:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "version not found")
     if version.bundle_ref is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "no bundle stored for this version")
-    agent = await crud_agents.get_agent(session, agent_id)
+    agent = await crud_agents.get_agent(session, agent_id, tenant_id=tenant_id)
     if agent is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "agent not found")
     data = await store.get(version.bundle_ref)
@@ -1790,12 +1803,13 @@ async def read_version_files(
     version_id: uuid.UUID,
     session: SessionDep,
     store: StoreDep,
+    tenant_id: CallerTenantDep,
 ) -> BundleFiles:
     # The UI reads a version's authored text (skills, manifest, eval cases) to
     # render the bundle without pulling the raw archive. 404 covers a missing
     # agent, a version that is not this agent's, and a version with no bundle
     # stored yet -- there is nothing to read in any of those cases.
-    version = await crud_versions.get_version(session, version_id)
+    version = await crud_versions.get_version(session, version_id, tenant_id=tenant_id)
     if version is None or version.agent_id != agent_id:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "version not found")
     if version.bundle_ref is None:

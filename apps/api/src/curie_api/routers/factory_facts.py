@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 import asyncio
+import uuid
 
 from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import ValidationError
 
-from ..auth import require_api_key
+from ..auth import CallerTenantDep, require_administrator
 from ..config import get_settings
 from ..deps import SessionDep
 from ..factory_facts import FACTS_DEADLINE_SECONDS, read_facts
@@ -19,7 +20,7 @@ from ..github_app import GitHubAppError, GitHubInstallationRefused
 from ..github_review_events import FeedbackIgnored, FeedbackUnavailable
 from ..repo_full_name import InvalidRepoFullName, normalize_repo_full_name
 
-router = APIRouter(tags=["factory-facts"], dependencies=[Depends(require_api_key)])
+router = APIRouter(tags=["factory-facts"], dependencies=[Depends(require_administrator)])
 
 
 @router.get("/factory/facts", response_model=FactoryFacts)
@@ -28,13 +29,20 @@ async def get_factory_facts(
     session: SessionDep,
     repository: str,
     trigger_label: str,
+    tenant_id: CallerTenantDep,
     executables: str = "",
     services: str = "",
 ) -> FactoryFacts:
     try:
         async with asyncio.timeout(FACTS_DEADLINE_SECONDS):
             return await _get_factory_facts(
-                request, session, repository, trigger_label, executables, services
+                request,
+                session,
+                repository,
+                trigger_label,
+                executables,
+                services,
+                tenant_id=tenant_id,
             )
     except HTTPException:
         raise
@@ -49,6 +57,8 @@ async def _get_factory_facts(
     trigger_label: str,
     executables: str,
     services: str,
+    *,
+    tenant_id: uuid.UUID | None = None,
 ) -> FactoryFacts:
     settings = get_settings()
     try:
@@ -80,4 +90,5 @@ async def _get_factory_facts(
         repository_id=repo.project_id,
         query=query,
         issue_number=None,
+        tenant_id=tenant_id,
     )

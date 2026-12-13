@@ -91,7 +91,7 @@ from .. import (
     team_authorization,
 )
 from ..admission import AdmissionDecision
-from ..approval_auth import platform_key_or_adapter
+from ..approval_auth import PlatformOrAdapter, platform_key_or_adapter
 from ..auth import require_api_key, require_platform_key, verify_platform_key
 from ..channel_token import CHANNEL_ENQUEUE_SCOPE
 from ..config import get_settings
@@ -384,8 +384,8 @@ def _unroutable(kind: str, address: str) -> HTTPException:
 async def mint_channel_token(
     data: ChannelTokenRequest,
     session: SessionDep,
-    adapter: Annotated[
-        adapter_principal.AdapterClaims | None,
+    caller: Annotated[
+        PlatformOrAdapter,
         Depends(platform_key_or_adapter(adapter_principal.SCOPE_CHANNELS_TOKEN)),
     ],
 ) -> ChannelTokenOut:
@@ -405,6 +405,7 @@ async def mint_channel_token(
     binding is re-pointed or merely re-asserted (another bump).
     """
 
+    adapter = caller.adapter
     if adapter is not None:
         # Decide served vs unknown on an UNLOCKED read first: an adapter must
         # never take `FOR UPDATE` on a row it does not serve, and unknown vs
