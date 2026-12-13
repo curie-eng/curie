@@ -52,7 +52,12 @@ from curie_api.identity.http_credential_registry import (
     ProviderCredentialRegistry,
     ResolvedProviderCredential,
 )
-from curie_api.identity.http_transport import HttpIdentityClient, HttpIdentityObservation
+from curie_api.identity.http_transport import (
+    ADMISSION_UNAVAILABLE_DETAIL,
+    AdmissionUnavailable,
+    HttpIdentityClient,
+    HttpIdentityObservation,
+)
 from curie_api.identity.slack import (
     SLACK_ENTERPRISE_KIND,
     SLACK_WORKSPACE_KIND,
@@ -623,6 +628,26 @@ def _deny() -> Never:
     raise HTTPException(403, "caller_not_allowed")
 
 
+def enforce_expected_identity(
+    facts: ValidatedFacts, expected: codec.ContextCanonicalV1 | None,
+) -> None:
+    """Refuse when a signed expectation is not the identity the lookup resolved.
+
+    The comparison is exact on the canonical issuer and subject already on
+    ``facts``. A lookup that did not resolve, or that resolved a value the
+    canonical identity cannot hold, is a mismatch. It does not look the
+    subject up again, and the refusal names no identity values.
+    """
+    if expected is None:
+        return
+    try:
+        resolved = resolved_identity(facts)
+    except ValueError:
+        resolved = None
+    if resolved != expected:
+        raise HTTPException(403, "identity_mismatch")
+
+
 class OriginalAssociation(Protocol):
     """Preserved invoker provenance a later phase checks. @spec HTTP-APPROVAL-CONTINUITY-8."""
 
@@ -661,6 +686,7 @@ class AuthenticatedSource:
     agent_id: str | None = None
     address: str | None = None
     represented: codec.ContextCanonicalV1 | None = None
+    expected_identity: codec.ContextCanonicalV1 | None = None
 
 
 def _receiver_source(
@@ -787,6 +813,7 @@ def _email_receiver_source(
     namespace = registration.domain(proof.sender.rpartition("@")[2])
     if namespace is None:
         _deny()
+    signed_expectation = proof.expected_identity
     return registration, AuthenticatedSource(
         claims.channel_id, claims.generation,
         SenderV1(
@@ -795,6 +822,9 @@ def _email_receiver_source(
             namespace=namespace, native_id=proof.sender,
         ),
         address=body.address,
+        expected_identity=None if signed_expectation is None else codec.ContextCanonicalV1(
+            issuer=signed_expectation.issuer, subject=signed_expectation.subject,
+        ),
     ), proof
 
 
@@ -830,16 +860,21 @@ async def _external_receiver_source(
         or proof.subject != body.author
     ):
         _invalid_receiver()
+    signed_expectation = proof.expected_identity
     return registration, _external_source(
         registration, binding_generation=claims.generation,
         represented=codec.ContextCanonicalV1(issuer=proof.issuer, subject=proof.subject),
         address=body.address,
+        expected_identity=None if signed_expectation is None else codec.ContextCanonicalV1(
+            issuer=signed_expectation.issuer, subject=signed_expectation.subject,
+        ),
     ), proof
 
 
 def _external_source(
     registration: SourceRegistrationV1, *, binding_generation: int,
     represented: codec.ContextCanonicalV1, agent_id: str | None = None, address: str | None = None,
+    expected_identity: codec.ContextCanonicalV1 | None = None,
 ) -> AuthenticatedSource:
     return AuthenticatedSource(
         registration.binding_id, binding_generation,
@@ -850,6 +885,7 @@ def _external_source(
             native_id=represented.subject,
         ),
         agent_id=agent_id, address=address, represented=represented,
+        expected_identity=expected_identity,
     )
 
 
@@ -1012,11 +1048,15 @@ def lookup_request(
 
 def source_facts(
     response_bytes: bytes, lookup: LookupRequestV1, credential: ResolvedProviderCredential,
+    *, expected: codec.ContextCanonicalV1 | None = None,
 ) -> ValidatedFacts:
     """@spec HTTP-INVOCATION-EXECUTION-4/5."""
     facts = validate_lookup(response_bytes, lookup, credential.limits, now=datetime.now(UTC))
     if isinstance(facts, FactsRefusal):
         _unavailable()
+    # Before the service and human denials, so an expected identity that the
+    # lookup did not resolve still refuses as identity_mismatch.
+    enforce_expected_identity(facts, expected)
     if facts.sender_kind in {"service", "agent"}:
         _deny()
     if facts.outcome != "unresolved" and (
@@ -1030,8 +1070,10 @@ def source_permission(
     capture: SourceCapture, binding: AgentChannel, facts: ValidatedFacts, independent_human: bool,
     original: codec.InvocationContextV1 | OriginalAssociation | None = None,
     *, role_name: Role = "invocation", represented: codec.ContextCanonicalV1 | None = None,
+    expected_identity: codec.ContextCanonicalV1 | None = None,
 ) -> None:
     """@spec HTTP-INVOCATION-EXECUTION-5/15/33 HTTP-APPROVAL-CONTINUITY-8."""
+    enforce_expected_identity(facts, expected_identity)
     if represented is not None and resolved_identity(facts) != represented:
         _deny()
     if not admission.admit(binding, [capture.sender.native_id]).allowed:
@@ -1111,6 +1153,47 @@ class CurrentHttpInvocation:
         Valid only while the boundary is open. @spec CONNECTOR-REQUESTER-1.
         """
         return resolved_identity(self.verified_facts())
+
+    def receipt_correlation(self) -> tuple[str, str | None, str | None]:
+        """Tenant, subject and principal for the enqueue receipt. Not authority.
+
+        The registration tenant is always present. The subject is present only
+        when the directory outcome is resolved. The principal id is present
+        only when a principal row was applied. Valid only while this boundary
+        is open.
+        """
+        identity = self.verified_identity()
+        principal = self.principal_ref
+        return (
+            str(self._registration.tenant_id),
+            None if identity is None else identity.subject,
+            None if principal is None else principal.principal_id,
+        )
+
+    def sealed_receipt_identity(self, capsule: str) -> dict[str, str]:
+        """Display fields from the capsule sealed with the original turn.
+
+        A duplicate retry must not substitute a fresh lookup. An unreadable
+        capsule yields nothing, so the receipt omits the echo.
+        """
+        opened = codec.open_invocation_context(capsule, self._runtime._context_keys)
+        if not isinstance(opened, codec.InvocationContextV1):
+            return {}
+        fields = {"tenant_id": str(opened.scope.tenant_id)}
+        if opened.outcome == "resolved" and opened.canonical is not None:
+            fields["subject"] = opened.canonical.subject
+        if opened.principal is not None:
+            fields["principal_id"] = opened.principal.principal_id
+        return fields
+
+    def expected_resolved_identity(self) -> codec.ContextCanonicalV1 | None:
+        """The signed directory identity, when the source attestation carried one.
+
+        Valid only while the boundary is open. Absent means no signed expectation.
+        """
+        if not self._open or not self.session.in_transaction():
+            _unavailable()
+        return self._source.expected_identity
 
     def require_original_requester(self) -> None:
         """The original requester, freshly resolved, active and unchanged, or a refusal.
@@ -1309,6 +1392,9 @@ async def current_source_authority(
                     target=credential.target, bearer=credential.bearer, request=lookup,
                     limits=credential.limits, deadline=deadline,
                 )
+                if isinstance(observation, AdmissionUnavailable):
+                    # Capacity, not an identity denial. Raised before enqueue.
+                    raise HTTPException(503, ADMISSION_UNAVAILABLE_DETAIL)
                 if not isinstance(observation, HttpIdentityObservation):
                     # Continue before _unavailable(); that helper's HTTPException is re-raised.
                     if (
@@ -1318,6 +1404,13 @@ async def current_source_authority(
                     ):
                         continue
                     _unavailable()
+                if source.expected_identity is not None:
+                    # Refuse before the writer and its Valkey fence. A mismatch
+                    # must not change admission state.
+                    source_facts(
+                        observation.response_bytes, lookup, credential,
+                        expected=source.expected_identity,
+                    )
                 async with identity_fence.mutation(factory, valkey) as writer:
                     async with writer.begin():
                         current, _ = await capture_source(
@@ -1325,7 +1418,10 @@ async def current_source_authority(
                         )
                         if current != captured:
                             raise _StaleCapture
-                        facts = source_facts(observation.response_bytes, lookup, credential)
+                        facts = source_facts(
+                            observation.response_bytes, lookup, credential,
+                            expected=source.expected_identity,
+                        )
                         identity = facts.identity
                         if source.represented is not None and (
                             identity is None or identity.issuer != source.represented.issuer
@@ -1391,6 +1487,7 @@ async def current_source_authority(
                         current, binding, facts,
                         independent_human(registration, current.sender.native_id), original,
                         represented=source.represented,
+                        expected_identity=source.expected_identity,
                     )
                     stable = await valkey.get(identity_fence.FENCE_KEY)
                     if isinstance(stable, bytes):

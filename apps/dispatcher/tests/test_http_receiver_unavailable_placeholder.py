@@ -19,12 +19,15 @@ from .test_http_receiver import native as channel_native
 from .test_http_receiver_direct_messages import DM_CHANNEL, dm_bindings, dm_native
 from .test_http_receiver_dispatch import (
     PLACEHOLDER_TS,
+    REFUSED_TEXT,
     UNAVAILABLE_TEXT,
     _answering,
     _deliver_selected,
 )
 
 DEFINITE = "identity_authority_unavailable"
+ADMISSION = "identity_admission_unavailable"
+BUSY_TEXT = "The system is busy right now, so nothing was queued. Please try again."
 
 
 def _ambiguous_then(status: int, detail: str) -> Any:
@@ -171,3 +174,42 @@ def test_a_redelivered_event_deletes_its_own_placeholder_instead_of_a_second_not
     assert web.chat_update.call_args.kwargs["text"] == UNAVAILABLE_TEXT
     web.chat_postEphemeral.assert_not_called()
     rig.closed()
+
+
+def test_admission_bound_uses_the_busy_placeholder_and_does_not_enqueue(
+    config: DispatcherConfig, redis_client: redis.Redis
+) -> None:
+    """A capacity refusal is not an access claim, and the turn was not queued."""
+    api()
+    rig = HttpRig(_answering(503, ADMISSION))
+    body, _event = channel_native()
+    web = _deliver_selected(config, redis_client, rig, body)
+    web.chat_update.assert_called_once_with(
+        channel=CHANNEL, ts=PLACEHOLDER_TS, text=BUSY_TEXT,
+    )
+    assert "access" not in BUSY_TEXT.lower()
+    assert "verify" not in BUSY_TEXT.lower()
+    assert redis_client.xlen(config.stream) == 0
+    rig.closed()
+
+
+def test_real_identity_denial_keeps_the_access_message(
+    config: DispatcherConfig, redis_client: redis.Redis
+) -> None:
+    """Authority failure still says access could not be checked. A caller denial stays refused."""
+    api()
+    unavailable = HttpRig(_answering(503, DEFINITE))
+    body, _event = channel_native()
+    web = _deliver_selected(config, redis_client, unavailable, body)
+    web.chat_update.assert_called_once_with(
+        channel=CHANNEL, ts=PLACEHOLDER_TS, text=UNAVAILABLE_TEXT,
+    )
+    unavailable.closed()
+    denied = HttpRig(_answering(403, "caller_not_allowed"))
+    body, _event = channel_native()
+    web = _deliver_selected(config, redis_client, denied, body)
+    updated = [call.kwargs.get("text") for call in web.chat_update.call_args_list]
+    posted = [call.kwargs.get("text") for call in web.chat_postEphemeral.call_args_list]
+    assert UNAVAILABLE_TEXT not in updated
+    assert REFUSED_TEXT in posted
+    denied.closed()

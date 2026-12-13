@@ -34,7 +34,13 @@ for the exact document shapes. Protect the directory and files using the
 [operator file rules](../packages/curie-internal/src/curie_internal/operator_file.py).
 The API reads the document once at startup. Replace the process after changing
 it. For a private CA, put `provider-ca.pem` beside it; TLS hostname checks remain
-mandatory. The chart mounts an operator supplied Secret through
+mandatory. `CURIE_HTTP_IDENTITY_ADMISSION_WAIT_SECONDS` defaults to 3. It is how
+long one lookup waits for a free concurrency slot before its exchange starts.
+The client still allows two lookups at a time, and each exchange keeps its own
+two second budget. The wait is also capped by the caller's remaining capacity
+budget. If that bound is exceeded, the API refuses the turn before enqueue
+with `identity_admission_unavailable`. A lookup that starts and then fails, and
+a real caller denial, keep their existing results. The chart mounts an operator supplied Secret through
 `api.httpIdentity.existingSecret`; enable `api.httpIdentity.providerCaBundle`
 when providing the private CA. Slack receivers also need the matching protected
 dispatcher registration through `dispatcher.httpIdentity.existingSecret`.
@@ -92,7 +98,32 @@ Submit an existing binding scoped channel credential in `X-API-Key` and the
 verifier's opaque proof in `X-Curie-Receiver-Proof`. The verifier authenticates
 the source and returns a `SourceAttestationV1` for the registration and
 binding generations, SHA-256 of the exact submitted body, delivery ID and
-stable issuer and subject. It returns `None` for an invalid proof. Use the
+stable issuer and subject. It returns `None` for an invalid proof. The
+attestation may also carry `expected_identity`, an issuer and subject pair for
+the directory identity the source expects the lookup to resolve. The pair is
+inside the verified attestation, so the verifier signature covers it. When it
+is present, Curie compares it with the resolved identity after lookup and
+before enqueue, and refuses `identity_mismatch` when they differ or the lookup
+resolves no identity. The refusal names no identity values. When the field is
+absent, admission is unchanged.
+
+A web Ask page submits on the built-in email receiver. `POST /channels/turns`
+with kind `email` verifies an
+[EmailReceiverProofV1](../packages/curie-internal/src/curie_internal/identity_context.py).
+That proof may include the same `expected_identity` pair, inside the signed
+`curie-email-receiver-v1` payload. The comparison, the `identity_mismatch`
+refusal, and the rule that an absent field keeps today's admission all apply
+to that proof. Changing the pair after signing fails verification, so the turn
+is not admitted. An external source registration is rejected when its binding,
+receiver, or identity scope overlaps a built-in receiver, in
+[http_invocation.py](../apps/api/src/curie_api/identity/http_invocation.py).
+Approval answering exempts only an email origin, then requires the origin
+binding on the Slack registration, in
+[http_approval_answer.py](../apps/api/src/curie_api/identity/http_approval_answer.py).
+Those checks are why the Ask page uses the email receiver. The optional field
+on `SourceAttestationV1` remains the guard for any other external channel kind.
+
+Use the
 same stable subject as the turn's `author` and in any binding caller list.
 The external HTTP identity authority must resolve that issuer and subject to
 the same active human.

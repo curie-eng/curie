@@ -72,6 +72,16 @@ def restarted_adapter(
 # --- ported: the platform is authenticated before any side effect -------------
 
 
+def test_a_pause_update_with_a_pending_approval_id_is_accepted(
+    mail: MailState, adapter: MailAdapter, egress_url: str
+) -> None:
+    """The mail handler accepts the structured id and still records the notice."""
+    seed(mail, adapter)
+    body = update("Awaiting approval (appr-1): Ship the patch\n")
+    body["pending_approval_id"] = "appr-1"
+    assert post_event(egress_url, body)[0] == 200
+
+
 @pytest.mark.parametrize("secret", [None, "", "wrong-secret"])
 def test_egress_rejects_a_bad_or_missing_secret_before_any_side_effect(
     mail: MailState, adapter: MailAdapter, egress_url: str, secret: str | None

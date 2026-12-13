@@ -107,6 +107,7 @@ class ProtectedBindingResolver:
 SELECT a.id AS agent_id, a.name AS agent_name,
        c.kind AS kind, c.address AS address, c.adapter AS adapter,
        c.endpoint AS endpoint,
+       c.reply_wire_version AS reply_wire_version,
        v.id AS version_id, v.version_label AS version_label,
        v.bundle_ref AS bundle_ref, v.bundle_sha256 AS bundle_sha256
 FROM {db_schema}.agents a
@@ -219,6 +220,7 @@ WHERE a.id = :agent_id AND c.kind = :kind AND c.address = :address
             memory_writes=False,
             endpoint=row["endpoint"],
             adapter=row["adapter"],
+            reply_wire_version=row["reply_wire_version"],
         )
 
     async def resolve_agent(self, agent_id: uuid.UUID) -> ResolvedDeployment | None:

@@ -581,6 +581,8 @@ class ApprovalTargetOut(ChannelBindingOut):
     # `ChannelBindingOut`, starts no work on an approval target; excluded so
     # this read shape stays exactly as it was.
     trigger_label: str | None = Field(default=None, exclude=True)
+    # Reply wire opt-in is a channel binding column, not part of a card target.
+    reply_wire_version: str | None = Field(default=None, exclude=True)
 
 
 class ApprovalApproversOut(BaseModel):

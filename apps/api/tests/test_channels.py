@@ -772,6 +772,36 @@ def test_the_enqueued_handle_takes_kind_endpoint_and_adapter_from_the_row(
     assert turn.reply_handle.adapter == EMAIL_ADAPTER == row["adapter"]
 
 
+def test_a_turn_without_http_identity_keeps_the_previous_receipt_fields(
+    channels_client: TestClient,
+    auth_headers: dict[str, str],
+    clean_db: None,
+    valkey: redis.Redis,
+    runs_stream: str,
+) -> None:
+    """A channel-token turn with no receiver proof returns the old receipt."""
+
+    _bind(
+        channels_client,
+        auth_headers,
+        name="receipt-fields-agent",
+        channel=_email_channel("receipt@example.test"),
+    )
+    token = _mint(channels_client, auth_headers, kind="email", address="receipt@example.test")
+    body = _turn("email", "receipt@example.test")
+    first = _post_turn(channels_client, token, body)
+    assert first.status_code == 200, first.text
+    assert set(first.json()) == {"event_id", "stream_id", "duplicate"}
+    assert first.json()["duplicate"] is False
+    again = _post_turn(channels_client, token, body)
+    assert again.status_code == 200, again.text
+    assert set(again.json()) == {"event_id", "stream_id", "duplicate"}
+    assert again.json()["duplicate"] is True
+    assert again.json()["event_id"] == first.json()["event_id"]
+    assert again.json()["stream_id"] == first.json()["stream_id"]
+    assert valkey.xlen(runs_stream) == 1
+
+
 def test_channel_ingress_injects_traceparent_adjacent_to_unchanged_payload(
     channels_client: TestClient,
     auth_headers: dict[str, str],

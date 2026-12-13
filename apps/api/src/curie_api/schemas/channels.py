@@ -1,11 +1,11 @@
 import logging
 import re
 from collections.abc import Callable
-from typing import Any
+from typing import Any, Literal
 from urllib.parse import urlsplit
 
 from aci_protocol.turn import SLACK_KIND, route_identity
-from pydantic import BaseModel, ConfigDict, model_validator
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from ..forges.config import MAX_LABEL_LENGTH, valid_config_name
 from ..forges.paths import valid_repository_path
@@ -454,6 +454,11 @@ class ChannelBindingOut(BaseModel):
     adapter: str | None = None
     allowed_callers: list[str] | None = None
     trigger_label: str | None = None
+    # NULL is the previous reply wire. "1.5" asks for pending_approval_id.
+    # Absent on the wire when unset, so a legacy read stays the previous shape.
+    reply_wire_version: str | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
 
     @model_validator(mode="after")
     def _present_route_identity(self) -> "ChannelBindingOut":
@@ -583,6 +588,7 @@ class ChannelBindingWrite(ChannelRouteWrite):
     """
 
     trigger_label: str | None = None
+    reply_wire_version: Literal["1.5"] | None = None
 
     @model_validator(mode="after")
     def _check_trigger_label(self) -> "ChannelBindingWrite":

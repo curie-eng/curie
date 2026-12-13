@@ -1331,6 +1331,7 @@ async def _pause_for_approval(
             delivery._join_reply_blocks(base, inference, notice),
             plain_text=safe_notice is not None,
             plain_notice=safe_notice,
+            pending_approval_id=created.id,
         )
     except Exception as exc:  # noqa: BLE001 - the approval is already durable
         logger.warning("pending notice delivery failed for approval %s: %s", created.id, exc)

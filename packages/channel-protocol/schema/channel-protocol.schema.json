@@ -747,6 +747,19 @@
           ],
           "default": null
         },
+        "pending_approval_id": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Set on the requester's paused reply.update, including when the card is delivered by approver direct message. Display and correlation for the adapter that received the notice.",
+          "title": "Pending Approval Id"
+        },
         "plain_notice": {
           "anyOf": [
             {
@@ -819,7 +832,8 @@
             "1.1",
             "1.2",
             "1.3",
-            "1.4"
+            "1.4",
+            "1.5"
           ],
           "title": "Version",
           "type": "string"

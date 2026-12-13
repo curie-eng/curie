@@ -260,6 +260,20 @@ def _valid_headers(response: httpx.Response) -> bool:
 
 # Upper bound for one provider exchange; a caller's earlier deadline wins.
 _LOOKUP_SECONDS = 2.0
+# Default slot wait used by the API setting of the same meaning. A client
+# constructed without ``admission_wait_seconds`` keeps that wait inside
+# ``_LOOKUP_SECONDS``. The concurrency cap stays two operations.
+ADMISSION_WAIT_SECONDS = 3.0
+ADMISSION_UNAVAILABLE_DETAIL = "identity_admission_unavailable"
+
+
+@dataclass(frozen=True, slots=True)
+class AdmissionUnavailable:
+    """No exchange started because the slot wait exceeded its bound.
+
+    Distinct from ``FactsRefusal(code="unavailable")``, which is an exchange
+    that ran or a client that is closing, and from an identity denial.
+    """
 
 
 class HttpIdentityClient:
@@ -267,12 +281,20 @@ class HttpIdentityClient:
 
     def __init__(
         self, *, tls_context: ssl.SSLContext | None = None, allow_loopback_http: bool = False,
+        admission_wait_seconds: float | None = None,
     ) -> None:
         _verified(tls_context)
         if type(allow_loopback_http) is not bool:
             raise ValueError("invalid_lookup_context") from None
+        if admission_wait_seconds is not None and (
+            type(admission_wait_seconds) is not float
+            or not math.isfinite(admission_wait_seconds)
+            or admission_wait_seconds <= 0
+        ):
+            raise ValueError("invalid_lookup_context") from None
         self._tls = tls_context
         self._allow_http = allow_loopback_http
+        self._admission_wait = admission_wait_seconds
         self._closing = False
         self._operations: set[_Operation] = set()
         self._parsers: set[Future[_ValidationResult]] = set()
@@ -294,19 +316,46 @@ class HttpIdentityClient:
             self._operations.discard(operation)
         self._notify()
 
+    def _drop_unstarted(self, operation: _Operation | None) -> None:
+        """A reserved slot with no exchange task must not stay occupied."""
+        if operation is None or operation.task is not None:
+            return
+        self._operations.discard(operation)
+        self._notify()
+
     async def lookup(
         self, *, target: LookupTarget, bearer: ProviderBearer,
         request: LookupRequestV1, limits: FreshnessLimits, deadline: float | None = None,
-    ) -> Result:
+    ) -> Result | AdmissionUnavailable:
         """One exchange within two seconds or the caller's earlier loop-time ``deadline``.
+
+        When ``admission_wait_seconds`` is set, waiting for a slot uses that
+        bound (also capped by ``deadline``) and does not consume the exchange
+        budget. Exceeding it returns ``AdmissionUnavailable`` before any
+        exchange. Otherwise the slot wait stays inside the exchange budget.
 
         @spec HTTP-IDENTITY-TRANSPORT-1 to HTTP-IDENTITY-TRANSPORT-5.
         """
         loop = asyncio.get_running_loop()
-        own = loop.time() + _LOOKUP_SECONDS
         if deadline is not None and (type(deadline) is not float or not math.isfinite(deadline)):
             raise ValueError("invalid_lookup_context") from None
-        deadline = own if deadline is None else min(own, deadline)
+        entry = loop.time()
+        combined = entry + _LOOKUP_SECONDS
+        if deadline is not None:
+            combined = min(combined, deadline)
+        split = self._admission_wait is not None
+        if split:
+            assert self._admission_wait is not None
+            admit_deadline = entry + self._admission_wait
+            if deadline is not None:
+                # End the slot wait before the caller's own timeout. That timeout
+                # is registered first, so an equal deadline becomes an access
+                # refusal instead of a capacity refusal.
+                admit_deadline = min(admit_deadline, deadline - 0.05)
+                if admit_deadline < entry:
+                    admit_deadline = entry
+        else:
+            admit_deadline = combined
         unavailable = FactsRefusal(code="unavailable")
         if self._closing:
             return unavailable
@@ -335,33 +384,51 @@ class HttpIdentityClient:
             raise ValueError("invalid_lookup_context") from None
         operation: _Operation | None = None
         try:
-            async with asyncio.timeout_at(deadline):
+            async with asyncio.timeout_at(admit_deadline):
                 while len(self._operations) >= 2 and not self._closing:
                     await self._changed.wait()
-                if self._closing or loop.time() >= deadline:
-                    return unavailable
+                if self._closing or loop.time() >= admit_deadline:
+                    return unavailable if self._closing or not split else AdmissionUnavailable()
                 operation = _Operation()
                 self._operations.add(operation)
+            if split:
+                exchange_deadline = loop.time() + _LOOKUP_SECONDS
+                if deadline is not None:
+                    exchange_deadline = min(exchange_deadline, deadline)
+            else:
+                exchange_deadline = combined
+            async with asyncio.timeout_at(exchange_deadline):
+                if self._closing or loop.time() >= exchange_deadline:
+                    self._drop_unstarted(operation)
+                    return unavailable
+                assert operation is not None
+                admitted = operation
                 with _dependency_log_guard():
                     task = asyncio.create_task(
                         self._run(
-                            operation, captured.endpoint, secret, body, req, budget, deadline,
+                            admitted, captured.endpoint, secret, body, req, budget,
+                            exchange_deadline,
                         ),
                         name="identity-exchange",
                     )
-                operation.task = task
-                task.add_done_callback(lambda done: self._operation_done(operation, done))
+                admitted.task = task
+                task.add_done_callback(lambda done: self._operation_done(admitted, done))
                 result = await asyncio.shield(task)
-                if self._closing or loop.time() >= deadline:
+                if self._closing or loop.time() >= exchange_deadline:
                     return unavailable
                 result = _fresh(result)
-                return unavailable if loop.time() >= deadline else result
+                return unavailable if loop.time() >= exchange_deadline else result
         except TimeoutError:
-            if operation is not None:
-                self._cancel(operation)
+            if operation is None or operation.task is None:
+                self._drop_unstarted(operation)
+                if split and not self._closing:
+                    return AdmissionUnavailable()
+                return unavailable
+            self._cancel(operation)
             return unavailable
         except asyncio.CancelledError:
-            if operation is not None:
+            self._drop_unstarted(operation)
+            if operation is not None and operation.task is not None:
                 self._cancel(operation)
             caller = asyncio.current_task()
             if self._closing and caller is not None and not caller.cancelling():
@@ -370,6 +437,7 @@ class HttpIdentityClient:
                 return unavailable
             raise
         except Exception:  # noqa: BLE001 - sanitize unexpected internal failures at the boundary.
+            self._drop_unstarted(operation)
             raise IdentityTransportInternalError() from None
 
     def _operation_done(self, operation: _Operation, task: asyncio.Task[Result]) -> None:

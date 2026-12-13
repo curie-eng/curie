@@ -238,7 +238,9 @@ def test_freshness_clock_after_real_lock_wait_preserves_t1_equality(
                 else:
                     result = await task
                     assert result.authorization_version == 4
-                    assert result.lifecycle_generation == 2
+                    # The stored principal already matches, so a fresh observation
+                    # does not move the tenant generation.
+                    assert result.lifecycle_generation == 1
                 # A caught refusal followed by commit still cannot persist effects.
                 await writer.commit()
             finally:
@@ -249,9 +251,7 @@ def test_freshness_clock_after_real_lock_wait_preserves_t1_equality(
         async with f() as s:
             row = await principal(s, tenant)
             assert (row.status, row.authorization_version) == ("active", 4)
-            assert (await s.get(TenantIdentityProvider, tenant)).lifecycle_generation == (
-                1 if boundary == "later" else 2
-            )
+            assert (await s.get(TenantIdentityProvider, tenant)).lifecycle_generation == 1
 
     run(body)
 
@@ -315,8 +315,51 @@ def test_mint_and_inactive_commit_serialize_and_old_cookie_never_returns(
 
 
 def test_two_same_generation_results_have_exactly_one_winner(clean_db: None) -> None:
-    """@spec HTTP-PRINCIPAL-ADOPTION-V1-6 HTTP-PRINCIPAL-ADOPTION-V1-7."""
+    """@spec HTTP-PRINCIPAL-ADOPTION-V1-6 HTTP-PRINCIPAL-ADOPTION-V1-7.
+
+    Both observations change the stored status, so the first commit moves the
+    generation and the second capture cannot also commit.
+    """
     service = api()
+
+    async def body(f: async_sessionmaker[AsyncSession]) -> None:
+        """@spec HTTP-PRINCIPAL-ADOPTION-V1-6 HTTP-PRINCIPAL-ADOPTION-V1-7."""
+        tenant, _ = await seed(f, status="active")
+        await adopt(f, tenant)
+        first_cap, second_cap = await capture(f, tenant), await capture(f, tenant)
+        async with f() as first, f() as second, f() as observer:
+            first_pid, second_pid = await pid(first), await pid(second)
+            result = await apply(first, first_cap, status="disabled")
+            task = asyncio.create_task(apply(second, second_cap, status="disabled"))
+            try:
+                await blocked(observer, second_pid, first_pid)
+                await first.commit()
+                with pytest.raises(
+                    service.PrincipalAuthorityRefusal, match="^stale_lifecycle_generation$"
+                ):
+                    await task
+                await second.commit()
+            finally:
+                if not task.done():
+                    task.cancel()
+                    await asyncio.gather(task, return_exceptions=True)
+            assert result.authorization_version == 5
+            assert result.lifecycle_generation == 2
+        async with f() as s:
+            row = await principal(s, tenant)
+            assert (row.status, row.authorization_version) == ("disabled", 5)
+        assert (await capture(f, tenant)).lifecycle_generation == 2
+
+    run(body)
+
+
+def test_two_unchanged_observations_at_one_generation_both_commit(clean_db: None) -> None:
+    """@spec HTTP-PRINCIPAL-ADOPTION-V1-6 HTTP-PRINCIPAL-ADOPTION-V1-7.
+
+    Neither observation changes the principal, so neither moves the generation
+    and both commits stand.
+    """
+    api()
 
     async def body(f: async_sessionmaker[AsyncSession]) -> None:
         """@spec HTTP-PRINCIPAL-ADOPTION-V1-6 HTTP-PRINCIPAL-ADOPTION-V1-7."""
@@ -330,17 +373,20 @@ def test_two_same_generation_results_have_exactly_one_winner(clean_db: None) -> 
             try:
                 await blocked(observer, second_pid, first_pid)
                 await first.commit()
-                with pytest.raises(
-                    service.PrincipalAuthorityRefusal, match="^stale_lifecycle_generation$"
-                ):
-                    await task
+                second_result = await task
                 await second.commit()
             finally:
                 if not task.done():
                     task.cancel()
                     await asyncio.gather(task, return_exceptions=True)
             assert result.authorization_version == 4
-        assert (await capture(f, tenant)).lifecycle_generation == 2
+            assert result.lifecycle_generation == 1
+            assert second_result.authorization_version == 4
+            assert second_result.lifecycle_generation == 1
+        async with f() as s:
+            row = await principal(s, tenant)
+            assert (row.status, row.authorization_version) == ("active", 4)
+        assert (await capture(f, tenant)).lifecycle_generation == 1
 
     run(body)
 

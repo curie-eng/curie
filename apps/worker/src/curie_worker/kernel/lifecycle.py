@@ -932,6 +932,7 @@ async def _process_event(
                     route = TargetRoute(
                         endpoint=undeployed.endpoint or handle.endpoint,
                         adapter=routing._bound_egress_adapter(undeployed.adapter, handle.adapter),
+                        reply_wire_version=getattr(undeployed, "reply_wire_version", None),
                     )
                     logger.warning(
                         "undeployed agent turn dropped for agent=%s route=%s:%s",
@@ -965,6 +966,7 @@ async def _process_event(
             route = TargetRoute(
                 endpoint=resolved.endpoint or handle.endpoint,
                 adapter=routing._bound_egress_adapter(resolved.adapter, handle.adapter),
+                reply_wire_version=getattr(resolved, "reply_wire_version", None),
             )
             constants._TURN_AGENT.set(getattr(resolved, "agent_name", None))
             hook_carry = constants._HOOK_RUN_CARRY.get()

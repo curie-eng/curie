@@ -6158,6 +6158,17 @@
             "title": "Kind",
             "type": "string"
           },
+          "reply_wire_version": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Reply Wire Version"
+          },
           "trigger_label": {
             "anyOf": [
               {
@@ -6252,6 +6263,18 @@
           "kind": {
             "title": "Kind",
             "type": "string"
+          },
+          "reply_wire_version": {
+            "anyOf": [
+              {
+                "const": "1.5",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Reply Wire Version"
           },
           "trigger_label": {
             "anyOf": [
@@ -21486,6 +21509,17 @@
             "title": "Event Id",
             "type": "string"
           },
+          "principal_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Principal Id"
+          },
           "reply_ref": {
             "anyOf": [
               {
@@ -21507,6 +21541,28 @@
               }
             ],
             "title": "Stream Id"
+          },
+          "subject": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Subject"
+          },
+          "tenant_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Tenant Id"
           }
         },
         "required": [

@@ -228,7 +228,12 @@
     {
       "struct": "ChannelBinding",
       "schema": "ChannelBindingOut",
-      "omissions": []
+      "omissions": [
+        {
+          "field": "reply_wire_version",
+          "why": "The reply wire 1.5 opt-in is set on the binding API. The CLI does not display or send it yet."
+        }
+      ]
     },
     {
       "struct": "ApprovalRouteBindingResponse",
@@ -817,7 +822,12 @@
     {
       "struct": "ChannelBindingWrite",
       "schema": "ChannelBindingWrite",
-      "omissions": []
+      "omissions": [
+        {
+          "field": "reply_wire_version",
+          "why": "The reply wire 1.5 opt-in is set on the binding API. No CLI verb sends it yet."
+        }
+      ]
     },
     {
       "struct": "AgentUpdate",

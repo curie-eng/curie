@@ -82,6 +82,11 @@ class TargetRoute(BaseModel):
 
     endpoint: str | None = None
     adapter: str | None = None
+    # The binding's declared reply wire. None keeps the previous bodies.
+    # "1.5" opts the binding into pending_approval_id on pause notices.
+    # Excluded from the persisted completion route: that proof is exactly
+    # endpoint and adapter, and a sweeper emits turn.completed, not a pause.
+    reply_wire_version: str | None = Field(default=None, exclude=True)
     factory_public: bool = Field(default=False, exclude_if=lambda value: not value)
 
 
@@ -132,6 +137,14 @@ class ObservedReplySink:
 
         check = getattr(self._sink, "edits_in_place", None)
         return bool(check(kind, route)) if check is not None else False
+
+    def accepts_pending_approval_id(self, kind: str, route: TargetRoute) -> bool:
+        """The wrapped sink's declaration, or false when it has none."""
+
+        check = getattr(self._sink, "accepts_pending_approval_id", None)
+        if check is None:
+            return False
+        return bool(check(kind, route))
 
 
 class TrackerReplySink:
@@ -358,6 +371,22 @@ class ReplySinkRouter:
         sink = self._adapters.get(kind, self._default)
         check = getattr(sink, "edits_in_place", None)
         return bool(check(kind, route)) if check is not None else False
+
+    def accepts_pending_approval_id(self, kind: str, route: TargetRoute) -> bool:
+        """Whether the adapter for this kind declared the pause approval id.
+
+        The relay and any sink without the declaration stay on the previous
+        wire: the field is omitted.
+        """
+
+        if route.adapter == CLUSTER_MESSAGE_ADAPTER:
+            sink = self._cluster_message
+        else:
+            sink = self._adapters.get(kind, self._default)
+        check = getattr(sink, "accepts_pending_approval_id", None)
+        if check is None or sink is None:
+            return False
+        return bool(check(kind, route))
 
     async def aclose(self) -> None:
         """Release every adapter that holds a connection of its own.

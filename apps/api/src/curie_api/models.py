@@ -479,6 +479,10 @@ class AgentChannel(Base):
         # A trigger label belongs only on a tracker surface (migration 0105).
         CheckConstraint(TRIGGER_LABEL_CHECK, name="agent_channels_trigger_label_ck"),
         CheckConstraint(
+            "reply_wire_version IS NULL OR reply_wire_version = '1.5'",
+            name="agent_channels_reply_wire_version_ck",
+        ),
+        CheckConstraint(
             "(kind = 'slack' AND adapter IS NOT NULL AND endpoint IS NULL) "
             "OR (kind <> 'slack' AND (endpoint IS NULL) = (adapter IS NULL))",
             name="agent_channels_route_ck",
@@ -540,6 +544,9 @@ class AgentChannel(Base):
     trigger_label: Mapped[str | None] = mapped_column(
         String(MAX_TRIGGER_LABEL_LENGTH), default=None
     )
+    # NULL keeps pause notices on the previous reply wire. "1.5" opts this
+    # binding into pending_approval_id. Migration 0210.
+    reply_wire_version: Mapped[str | None] = mapped_column(String(8), default=None)
 
     agent: Mapped[Agent] = relationship(back_populates="channels")
 
