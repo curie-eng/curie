@@ -1014,6 +1014,7 @@ async def capture_source(
         "kind": binding.kind, "address": binding.address, "adapter": binding.adapter,
         "endpoint": binding.endpoint, "topic": str(binding.topic_id),
         "allowed_callers": binding.allowed_callers,
+        "allowed_approvers": binding.allowed_approvers if role == "approver" else None,
         "policy": None if policy is None else policy.model_dump(mode="json"),
         "policy_version": None if policy_row is None else policy_row.version,
         "invocation_team": str(team_id),
@@ -1069,14 +1070,20 @@ def source_facts(
 def source_permission(
     capture: SourceCapture, binding: AgentChannel, facts: ValidatedFacts, independent_human: bool,
     original: codec.InvocationContextV1 | OriginalAssociation | None = None,
-    *, role_name: Role = "invocation", represented: codec.ContextCanonicalV1 | None = None,
+    *, role_name: Role = "invocation", answer_version: int | None = None,
+    represented: codec.ContextCanonicalV1 | None = None,
     expected_identity: codec.ContextCanonicalV1 | None = None,
 ) -> None:
     """@spec HTTP-INVOCATION-EXECUTION-5/15/33 HTTP-APPROVAL-CONTINUITY-8."""
     enforce_expected_identity(facts, expected_identity)
     if represented is not None and resolved_identity(facts) != represented:
         _deny()
-    if not admission.admit(binding, [capture.sender.native_id]).allowed:
+    if role_name == "approver" and answer_version not in (1, 2):
+        _unavailable()
+    if not admission.admit(
+        binding, [capture.sender.native_id],
+        approver=role_name == "approver" and answer_version == 2,
+    ).allowed:
         _deny()
     role = None if capture.policy is None else getattr(capture.policy.roles, role_name)
     raw = role is not None and role.legacy_state == "migrated" and role.filter is not None and any(

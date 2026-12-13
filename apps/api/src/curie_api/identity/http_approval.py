@@ -17,7 +17,7 @@ from curie_internal import identity_context as codec
 from curie_internal.approver_ticket import AnyApprovalTicket
 from curie_telemetry import TRACEPARENT_STREAM_FIELD, canonicalize_traceparent
 from fastapi import HTTPException, Request
-from sqlalchemy import select
+from sqlalchemy import select, text
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -178,9 +178,18 @@ def _digest(value: str) -> str:
     return hashlib.sha256(value.encode("utf-8")).hexdigest()
 
 
+async def require_answer_policy(session: AsyncSession) -> None:
+    if await session.scalar(text("SELECT version FROM curie.http_answer_policy")) != 2:
+        _refuse(503, "authority_unavailable")
+
+
 def approval_record_digest(approval: Approval) -> str:
     """@spec HTTP-APPROVAL-CONTINUITY-5 REQUEST-APPROVAL-4."""
     fields: tuple[str, ...] = _RECORD_FIELDS
+    if approval.answer_policy_version == 2:
+        fields += ("answer_policy_version", "note_admitted")
+    elif approval.answer_policy_version != 1:
+        _refuse(503, "authority_unavailable")
     if approval.selection_mode == "dynamic":
         fields += _SELECTION_FIELDS
     if approval.proof_request is not None:
@@ -1445,6 +1454,9 @@ async def create_http_approval(
                         row.proof_destination_audience = await _proof_destination(
                             writer, proof_request,
                         )
+                    if original.scope.provider in ("slack", "email"):
+                        await require_answer_policy(writer)
+                        row.answer_policy_version = 2
                     # Seal the row as stored: JSONB normalizes some numbers.
                     await writer.flush()
                     await writer.refresh(row)

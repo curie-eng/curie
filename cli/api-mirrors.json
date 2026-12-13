@@ -1363,6 +1363,7 @@
       "output": "CallersOutput",
       "struct": "ChannelBinding",
       "omissions": [
+        {"field": "allowed_approvers", "why": "The callers command reports invocation access only. The channel approvers report covers HTTP answer restrictions separately under ADR 0306."},
         {"field": "trigger_label", "why": "The callers verb reports who may start a turn through one surface; its trigger label is shown by the surfaces verb."}
       ]
     },

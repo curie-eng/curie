@@ -66,6 +66,7 @@ def queued_invocation(
             assert len(provider.requests) == 1
             yield SimpleNamespace(
                 client=client, scope=scope, capsule=capsule, context=context,
+                channel_token=credential,
                 payload=payload, entries=entries,
             )
         assert identity_client.close_status().state == "closed"

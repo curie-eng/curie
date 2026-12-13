@@ -1403,6 +1403,7 @@
           "/agents/{agent_id}/behavior-packs",
           "/agents/{agent_id}/budget",
           "/agents/{agent_id}/channels",
+          "/agents/{agent_id}/channels/approvers",
           "/agents/{agent_id}/channels/callers",
           "/agents/{agent_id}/connectors",
           "/agents/{agent_id}/connectors/{connector}",
@@ -1683,7 +1684,7 @@
           "5xx"
         ]
       },
-      "cardinality_bound": 11080
+      "cardinality_bound": 11120
     },
     "curie.http.server.request.duration": {
       "type": "histogram",
@@ -1714,6 +1715,7 @@
           "/agents/{agent_id}/behavior-packs",
           "/agents/{agent_id}/budget",
           "/agents/{agent_id}/channels",
+          "/agents/{agent_id}/channels/approvers",
           "/agents/{agent_id}/channels/callers",
           "/agents/{agent_id}/connectors",
           "/agents/{agent_id}/connectors/{connector}",
@@ -1994,7 +1996,7 @@
           "5xx"
         ]
       },
-      "cardinality_bound": 11080
+      "cardinality_bound": 11120
     },
     "curie.http.server.active": {
       "type": "up_down_counter",
@@ -2025,6 +2027,7 @@
           "/agents/{agent_id}/behavior-packs",
           "/agents/{agent_id}/budget",
           "/agents/{agent_id}/channels",
+          "/agents/{agent_id}/channels/approvers",
           "/agents/{agent_id}/channels/callers",
           "/agents/{agent_id}/connectors",
           "/agents/{agent_id}/connectors/{connector}",
@@ -2298,7 +2301,7 @@
           "OTHER"
         ]
       },
-      "cardinality_bound": 2216
+      "cardinality_bound": 2224
     },
     "curie.background.loop": {
       "type": "counter",

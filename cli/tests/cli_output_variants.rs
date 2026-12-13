@@ -592,6 +592,7 @@ fn registry() -> BTreeMap<&'static str, Vec<VariantJson>> {
                     address: "C0EXAMPLE1".to_string(),
                     adapter: Some("default".to_string()),
                     allowed_callers: Some(vec!["U0EXAMPLE1".to_string()]),
+                    allowed_approvers: None,
                     trigger_label: None,
                 },
                 changed: true,
@@ -624,6 +625,7 @@ fn registry() -> BTreeMap<&'static str, Vec<VariantJson>> {
                         address: "#legacy-alerts".to_string(),
                         adapter: None,
                         allowed_callers: None,
+                        allowed_approvers: None,
                         trigger_label: None,
                     },
                     // A named, non-default identity (ADR-0168 decision 3)
@@ -634,6 +636,7 @@ fn registry() -> BTreeMap<&'static str, Vec<VariantJson>> {
                         address: "C0EXAMPLE1".to_string(),
                         adapter: Some("ops-secondary".to_string()),
                         allowed_callers: None,
+                        allowed_approvers: None,
                         trigger_label: None,
                     },
                     // Tracker bindings carry `trigger_label`: a named one, and
@@ -643,6 +646,7 @@ fn registry() -> BTreeMap<&'static str, Vec<VariantJson>> {
                         address: "acme/widgets".to_string(),
                         adapter: None,
                         allowed_callers: None,
+                        allowed_approvers: None,
                         trigger_label: Some("curie-factory-fast".to_string()),
                     },
                     ChannelBinding {
@@ -650,6 +654,7 @@ fn registry() -> BTreeMap<&'static str, Vec<VariantJson>> {
                         address: "acme/other".to_string(),
                         adapter: None,
                         allowed_callers: None,
+                        allowed_approvers: None,
                         trigger_label: None,
                     },
                 ],

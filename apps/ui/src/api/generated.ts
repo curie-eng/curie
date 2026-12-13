@@ -530,6 +530,30 @@ export interface paths {
         patch: operations["move_agent_channel_agents__agent_id__channels_patch"];
         trace?: never;
     };
+    "/agents/{agent_id}/channels/approvers": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Agent Channel Approvers
+         * @description Report upgrade copies and effective restrictions by binding.
+         */
+        get: operations["agent_channel_approvers_agents__agent_id__channels_approvers_get"];
+        /**
+         * Set Agent Channel Approvers
+         * @description Change only the additional binding restriction for HTTP version 2 answers.
+         */
+        put: operations["set_agent_channel_approvers_agents__agent_id__channels_approvers_put"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/agents/{agent_id}/channels/callers": {
         parameters: {
             query?: never;
@@ -8168,6 +8192,14 @@ export interface components {
             kind: string;
         };
         /**
+         * ChannelApproversWrite
+         * @description Explicit null removes the binding restriction for version 2 answers.
+         */
+        ChannelApproversWrite: {
+            /** Allowed Approvers */
+            allowed_approvers: string[] | null;
+        };
+        /**
          * ChannelBindingOut
          * @description The READ side of a binding: the stored pair, serialized as it is stored.
          *
@@ -8205,6 +8237,8 @@ export interface components {
             adapter?: string | null;
             /** Address */
             address: string;
+            /** Allowed Approvers */
+            allowed_approvers?: string[] | null;
             /** Allowed Callers */
             allowed_callers?: string[] | null;
             /** Kind */
@@ -16739,6 +16773,82 @@ export interface operations {
         requestBody: {
             content: {
                 "application/json": components["schemas"]["ChannelBindingPatch"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AgentOut"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    agent_channel_approvers_agents__agent_id__channels_approvers_get: {
+        parameters: {
+            query?: never;
+            header?: {
+                "x-api-key"?: string | null;
+            };
+            path: {
+                agent_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        [key: string]: unknown;
+                    };
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    set_agent_channel_approvers_agents__agent_id__channels_approvers_put: {
+        parameters: {
+            query: {
+                kind: string;
+                address: string;
+                adapter?: string | null;
+            };
+            header?: {
+                "x-api-key"?: string | null;
+            };
+            path: {
+                agent_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ChannelApproversWrite"];
             };
         };
         responses: {

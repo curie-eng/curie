@@ -40,7 +40,7 @@ RECORD_FIELDS = (
     "reply_placeholder", "reply_endpoint", "reply_adapter", "reply_identity", "route",
     "card_channel", "dedupe_key", "status", "expires_at", "resolved_by", "resolution_note",
     "created_at", "resolved_at", "gate_kind", "granted_tool", "granted_arguments", "purpose",
-    "policy_identity", "policy_version",
+    "policy_identity", "policy_version", "answer_policy_version", "note_admitted",
 )
 
 
