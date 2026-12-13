@@ -81,6 +81,7 @@ from starlette.concurrency import run_in_threadpool
 
 from . import factory_rediscovery, identity_fence, workitem_dispatch
 from .config import Settings
+from .coworker_policy import AdmissionSignal
 from .crud import channels as crud_channels
 from .db import SCHEMA
 from .factory_base import BaseRefusal, ResolvedBase, bases_for, choose_base, resolve_base
@@ -132,6 +133,7 @@ logger = logging.getLogger(__name__)
 ISSUE_READ_SECONDS = 10.0
 # Admission refusals that mean the owner's enrollment changed after it was read.
 _ENROLLMENT_CODES = frozenset({"enrollment_inactive", "enrollment_generation_mismatch"})
+_ADMISSION_REFUSAL_CODES = frozenset({"policy_off", "admission_denied", "trigger_unmatched"})
 _ORIGIN = "kickoff"
 # The agent surface kind that serves a GitHub repository's issues.
 _GITHUB_SURFACE = SURFACE_KIND[GITHUB]
@@ -734,6 +736,7 @@ async def _admit(
         trigger_label=None,
         model_auth_mode="personal",
         owner=owner,
+        admission_signal=AdmissionSignal("slack_kickoff"),
     )
     # Dispatch commits inside a savepoint, so the identity reader and issue
     # locks stay held until the admission commits with its thread.
@@ -764,6 +767,14 @@ async def _admit(
         if code in _ENROLLMENT_CODES:
             return FactorySlackKickoffOut(
                 outcome="enrollment_inactive", plan_url=connect.plan_url(settings)
+            )
+        if code in _ADMISSION_REFUSAL_CODES:
+            logger.info(
+                "slack kickoff admission refused reason=%s agent=%s repo=%s issue=%s",
+                code,
+                receiving.agent_id,
+                target.path,
+                target.issue.issue_id,
             )
         return _refused("admission_refused", reason=code)
     request = result.request

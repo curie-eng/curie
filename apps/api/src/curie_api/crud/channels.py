@@ -15,6 +15,7 @@ from curie_api.schemas.channels import (
     ChannelBindingWrite,
 )
 
+from .. import coworker_team_store
 from ..models import Agent, AgentChannel
 
 
@@ -82,6 +83,11 @@ async def lock_agent_bindings(session: AsyncSession, agent_id: uuid.UUID) -> lis
     that would close it -- it is accepted, not overlooked.
     """
 
+    await session.execute(
+        select(Agent.id)
+        .where(Agent.id == agent_id)
+        .with_for_update(read=True, key_share=True)
+    )
     result = await session.scalars(
         select(AgentChannel)
         .where(AgentChannel.agent_id == agent_id)
@@ -456,6 +462,12 @@ async def add_channel_binding(
     )
     session.add(binding)
     await session.flush()
+    if channel.kind in TRACKER_SURFACE_KINDS:
+        ensured = await coworker_team_store.ensure_default_team_in(session, agent_id)
+        if not ensured.created:
+            await coworker_team_store.add_binding_scope_in(
+                session, agent_id, channel.kind, channel.address
+            )
     return binding
 
 

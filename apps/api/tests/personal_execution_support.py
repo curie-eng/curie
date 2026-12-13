@@ -29,6 +29,7 @@ import pytest
 from aci_protocol import STREAM_PAYLOAD_FIELD, QueuedTurn
 from curie_api import workitem_dispatch
 from curie_api.config import get_settings
+from curie_api.coworker_policy import AdmissionSignal
 from curie_api.db import create_sessionmaker
 from curie_api.forges.types import GITHUB, RepositoryRef, TrackerIssueRef
 from curie_api.workitem_dispatch import AcquireGrant, Admission, StartResult, TerminationClaim
@@ -420,6 +421,7 @@ def facts(
         objective=objective,
         requester=requester,
         request_id=request_id or uuid.uuid4(),
+        admission_signal=AdmissionSignal("manual_api"),
     )
 
 
