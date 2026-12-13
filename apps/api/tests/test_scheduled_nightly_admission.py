@@ -32,8 +32,9 @@ from typing import Any
 
 import httpx
 import pytest
-from curie_api import factory_scheduled_intake
+from curie_api import coworker_policy, factory_scheduled_intake
 from curie_api.config import get_settings, parse_scheduled_sources
+from curie_api.coworker_policy import AdmissionGranted, AdmissionRefused, AdmissionSignal
 from curie_api.factory_autonomy import (
     AutonomyLevel,
     BoundWorkflow,
@@ -377,6 +378,55 @@ def scheduled(
     runs, policy = FakeRuns(), FakePolicy()
     monkeypatch.setattr(factory_scheduled_intake, "policy_settings", lambda _settings: policy)
     monkeypatch.setattr(factory_scheduled_intake, "scheduled_runs", lambda *_a, **_k: runs)
+
+    def _granted(effective: EffectivePolicy) -> AdmissionGranted:
+        return AdmissionGranted(
+            team_id=uuid.UUID(int=0),
+            work_type_id=uuid.UUID(int=0),
+            work_type_slug="scheduled-ci-repair",
+            level=effective.level,
+            source=effective.source,
+            policy_version=effective.version,
+        )
+
+    async def fake_resolve_admission(
+        sessions: async_sessionmaker[Any], agent_id: uuid.UUID, signal: AdmissionSignal
+    ) -> AdmissionGranted | AdmissionRefused:
+        from curie_api.factory_autonomy_store import WorkflowNotEnrolled
+
+        store = factory_scheduled_intake.policy_settings(sessions)
+        if store is None or signal.workflow is None:
+            return AdmissionRefused("trigger_unmatched")
+        if store is policy:
+            return _granted(EffectivePolicy(AutonomyLevel.TRUSTED, 7, "override"))
+        try:
+            effective = await store.resolve(agent_id, signal.workflow)
+        except WorkflowNotEnrolled:
+            return AdmissionRefused("trigger_unmatched")
+        if effective.level == AutonomyLevel.OFF:
+            return AdmissionRefused("policy_off")
+        return _granted(effective)
+
+    async def fake_resolve_admission_in(
+        session: Any, agent_id: uuid.UUID, signal: AdmissionSignal
+    ) -> AdmissionGranted | AdmissionRefused:
+        from curie_api.factory_autonomy_store import WorkflowNotEnrolled
+
+        store = factory_scheduled_intake.policy_settings(session)
+        if store is None or signal.workflow is None:
+            return AdmissionRefused("trigger_unmatched")
+        if store is policy:
+            return _granted(EffectivePolicy(AutonomyLevel.TRUSTED, 7, "override"))
+        try:
+            effective = await store.resolve_in(session, agent_id, signal.workflow)
+        except WorkflowNotEnrolled:
+            return AdmissionRefused("trigger_unmatched")
+        if effective.level == AutonomyLevel.OFF:
+            return AdmissionRefused("policy_off")
+        return _granted(effective)
+
+    monkeypatch.setattr(coworker_policy, "resolve_admission", fake_resolve_admission)
+    monkeypatch.setattr(coworker_policy, "resolve_admission_in", fake_resolve_admission_in)
     _configure(monkeypatch, tmp_path)
     yield Scheduled(client, github, hub, runs, policy)
 

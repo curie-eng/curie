@@ -1,0 +1,1058 @@
+"""Co-worker team admission checks, lock order, and settlement on scheduled CI intake (ADR 0307).
+
+Drives real ``poll_once`` and ``poll_scheduled`` against a migrated disposable
+Postgres and the in-process ``ScheduledHub`` GitHub stand-in, calling the real
+``coworker_policy.resolve_admission`` and ``resolve_admission_in`` against
+seeded ``coworker_teams`` rows. Only ``poll_scheduled``'s legacy
+``policy_settings`` (awaiting autonomy cutover) and refusing
+``workitem_dispatch.admit`` results (awaiting dispatch admission enforcement)
+remain faked here.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import sys
+import time
+import uuid
+from collections.abc import Iterator
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any
+
+import httpx
+import pytest
+from curie_api import (
+    coworker_policy,
+    coworker_team_store,
+    factory_scheduled_intake,
+    workitem_dispatch,
+)
+from curie_api.config import get_settings
+from curie_api.coworker_policy import AdmissionSignal
+from curie_api.coworker_team_store import TriggerSpec
+from curie_api.crud.channels import lock_agent_bindings
+from curie_api.factory_autonomy import (
+    AutonomyLevel,
+    BoundWorkflow,
+    ChildRun,
+    FailingTest,
+    ScheduledAdmission,
+    ScheduledSource,
+    WrapperRun,
+)
+from curie_api.factory_poll_intake import poll_once
+from curie_api.forges.hosts import factory_tracker
+from curie_api.forges.registry import forges_registry
+from curie_api.forges.types import Actor, RepositoryRef
+from curie_api.models import DEFAULT_TENANT_ID, Tenant
+from curie_api.workitem_dispatch import AdmissionRefusalCode, DispatchConflict
+from sqlalchemy import text
+from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+from coworker_team_support import (  # noqa: E402
+    SeededTeam,
+    seed_agent,
+    seed_default_team,
+    seed_team,
+    seed_work_type,
+)
+from forge_fakes.github import (  # noqa: E402
+    INSTALLATION_ID,
+    REPO,
+    REPO_ID,
+    github_repository_binding,
+)
+from test_factory_poll_intake import _reconfigure  # noqa: E402
+from test_scheduled_nightly_admission import (  # noqa: E402
+    _RUNS,
+    ASSERTION,
+    CHILD,
+    CRON,
+    HEAD,
+    JOB,
+    STEP,
+    WRAPPER,
+    FakeRuns,
+    Scheduled,
+    _backdate_post,
+    _items,
+    _key,
+    _observations,
+    _pass,
+    _repository,
+    _sql,
+    _stop_admission,
+    _work_items,
+    admission,
+    poll_factory,
+    scheduled,
+)
+
+__all__ = ["poll_factory", "scheduled"]
+
+_REAL_RESOLVE_ADMISSION = coworker_policy.resolve_admission
+_REAL_RESOLVE_ADMISSION_IN = coworker_policy.resolve_admission_in
+_ACTOR = Actor(id="principal:00000000-0000-0000-0000-00000000a0da", login="Ada")
+_REPO_B = "acme-corp/acme-beta"
+_REPO_B_ID = REPO_ID + 1
+
+
+def _workflow() -> BoundWorkflow:
+    return BoundWorkflow(_repository(), WRAPPER)
+
+
+def _repo_b() -> RepositoryRef:
+    return RepositoryRef("github", "github.com", str(_REPO_B_ID), _REPO_B)
+
+
+def _workflow_b() -> BoundWorkflow:
+    return BoundWorkflow(_repo_b(), WRAPPER)
+
+
+def _expected_signal() -> AdmissionSignal:
+    return AdmissionSignal("ci_workflow", _workflow())
+
+
+def _agent_id() -> uuid.UUID:
+    [row] = _sql(
+        "SELECT agent_id FROM curie.agent_channels WHERE kind = 'github' AND address = :r",
+        {"r": REPO},
+    )
+    agent_id: uuid.UUID = row["agent_id"]
+    return agent_id
+
+
+def _seed_enrolled_team(
+    agent_id: uuid.UUID,
+    *,
+    default_level: int = int(AutonomyLevel.GUIDED),
+    ci_override: int | None = None,
+) -> SeededTeam:
+    async def go() -> SeededTeam:
+        engine = create_async_engine(get_settings().database_url)
+        try:
+            sessions = async_sessionmaker(engine, expire_on_commit=False)
+            return await seed_default_team(
+                sessions,
+                agent_id,
+                default_level=default_level,
+                ci_workflow=_workflow(),
+                ci_override=ci_override,
+            )
+        finally:
+            await engine.dispose()
+
+    return asyncio.run(go())
+
+
+def _seed_refusing_team(agent_id: uuid.UUID, scenario: str) -> None:
+    async def go() -> None:
+        engine = create_async_engine(get_settings().database_url)
+        try:
+            sessions = async_sessionmaker(engine, expire_on_commit=False)
+            if scenario == "override_off":
+                await seed_default_team(
+                    sessions,
+                    agent_id,
+                    default_level=int(AutonomyLevel.GUIDED),
+                    ci_workflow=_workflow(),
+                    ci_override=int(AutonomyLevel.OFF),
+                )
+            elif scenario == "default_off":
+                await seed_default_team(
+                    sessions,
+                    agent_id,
+                    default_level=int(AutonomyLevel.OFF),
+                    ci_workflow=_workflow(),
+                    ci_override=None,
+                )
+            elif scenario == "admission_denied":
+                team = await seed_team(
+                    sessions, agent_ids=[agent_id], default_level=int(AutonomyLevel.GUIDED)
+                )
+                await seed_work_type(
+                    sessions,
+                    team,
+                    slug="scheduled-ci-repair",
+                    triggers=(TriggerSpec("ci_workflow", _workflow(), enabled=True),),
+                    admission_mode="deny",
+                )
+            elif scenario == "trigger_disabled":
+                team = await seed_team(
+                    sessions, agent_ids=[agent_id], default_level=int(AutonomyLevel.GUIDED)
+                )
+                await seed_work_type(
+                    sessions,
+                    team,
+                    slug="scheduled-ci-repair",
+                    triggers=(TriggerSpec("ci_workflow", _workflow(), enabled=False),),
+                )
+        finally:
+            await engine.dispose()
+
+    asyncio.run(go())
+
+
+@pytest.fixture
+def scheduled_real_policy(
+    scheduled: Scheduled, monkeypatch: pytest.MonkeyPatch
+) -> Iterator[Scheduled]:
+    """Use real ``coworker_policy`` admission functions with a clean team table."""
+    _sql("TRUNCATE curie.coworker_teams CASCADE")
+    monkeypatch.setattr(coworker_policy, "resolve_admission", _REAL_RESOLVE_ADMISSION)
+    monkeypatch.setattr(coworker_policy, "resolve_admission_in", _REAL_RESOLVE_ADMISSION_IN)
+    try:
+        yield scheduled
+    finally:
+        _sql("TRUNCATE curie.work_items, curie.coworker_teams CASCADE")
+
+
+@pytest.mark.parametrize(
+    "scenario",
+    ["override_off", "default_off", "admission_denied", "trigger_disabled", "no_team"],
+)
+def test_observe_runs_refuses_before_polling_runs(
+    scheduled_real_policy: Scheduled,
+    monkeypatch: pytest.MonkeyPatch,
+    scenario: str,
+) -> None:
+    # Breaks if `_observe_runs` moves the `resolve_admission` check after
+    # `completed_schedule_runs` or relies on `run.policy.resolve` alone
+    # (which ignores `admission_mode="deny"`).
+    _seed_refusing_team(_agent_id(), scenario)
+
+    list_calls = 0
+    original_list = scheduled_real_policy.runs.completed_schedule_runs
+
+    async def spy_list(source: ScheduledSource, *, since: datetime) -> list[int]:
+        nonlocal list_calls
+        list_calls += 1
+        return await original_list(source, since=since)
+
+    monkeypatch.setattr(scheduled_real_policy.runs, "completed_schedule_runs", spy_list)
+
+    run_id = next(_RUNS)
+    scheduled_real_policy.runs.answer(run_id, (admission(run_id),))
+    _pass()
+
+    assert list_calls == 0
+    assert scheduled_real_policy.runs.calls == []
+    assert _observations() == []
+    assert _items() == []
+    assert scheduled_real_policy.hub.posts == 0
+    assert _work_items() == []
+
+
+def test_admission_denied_mid_resolution_defers_without_creating_item(
+    scheduled_real_policy: Scheduled, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Breaks if `_observe_runs` does not recheck `resolve_admission_in` inside
+    # the commit transaction when `admission_mode` flips to `"deny"` mid-pass.
+    team = _seed_enrolled_team(_agent_id(), ci_override=int(AutonomyLevel.GUIDED))
+    assert team.ci_work_type_id is not None
+
+    original_call = FakeRuns.__call__
+    flipped = False
+
+    async def flip_to_deny(self: FakeRuns, source: ScheduledSource, wrapper_run_id: int) -> Any:
+        nonlocal flipped
+        result = await original_call(self, source, wrapper_run_id)
+        if not flipped:
+            flipped = True
+            engine = create_async_engine(get_settings().database_url)
+            try:
+                async with engine.begin() as connection:
+                    await connection.execute(
+                        text(
+                            "UPDATE curie.coworker_work_types"
+                            " SET admission_mode = 'deny' WHERE id = :id"
+                        ),
+                        {"id": team.ci_work_type_id},
+                    )
+            finally:
+                await engine.dispose()
+        return result
+
+    monkeypatch.setattr(FakeRuns, "__call__", flip_to_deny)
+
+    run_id = next(_RUNS)
+    scheduled_real_policy.runs.answer(run_id, (admission(run_id),))
+    _pass()
+
+    assert flipped
+    [mode_row] = _sql(
+        "SELECT admission_mode FROM curie.coworker_work_types WHERE id = :id",
+        {"id": team.ci_work_type_id},
+    )
+    assert mode_row["admission_mode"] == "deny"
+    assert _items() == []
+    assert scheduled_real_policy.hub.posts == 0
+    assert _work_items() == []
+    [obs] = _observations()
+    assert obs["wrapper_run_id"] == run_id and obs["outcome"] is None
+
+    # Re-allowing resumes the unsettled observation on the next pass.
+    _sql(
+        "UPDATE curie.coworker_work_types SET admission_mode = 'allow' WHERE id = :id",
+        {"id": team.ci_work_type_id},
+    )
+    _pass()
+    [item] = _items()
+    assert item["work_item_id"] is not None and item["terminal_reason"] is None
+
+
+@pytest.mark.parametrize(
+    ("scenario", "expected_terminal"),
+    [
+        ("override_off", "policy_off"),
+        ("default_off", "policy_off"),
+        ("admission_denied", "admission_denied"),
+        ("trigger_disabled", "admission_denied"),
+        ("no_team", "admission_denied"),
+    ],
+)
+def test_drive_refusal_before_issue_allocation_settles_without_posting_issue(
+    scheduled_real_policy: Scheduled,
+    monkeypatch: pytest.MonkeyPatch,
+    scenario: str,
+    expected_terminal: str,
+) -> None:
+    agent_id = _agent_id()
+    team = _seed_enrolled_team(agent_id, ci_override=int(AutonomyLevel.GUIDED))
+    assert team.ci_work_type_id is not None
+
+    # Pass 1 observes and writes the unadmitted item while allowed, pausing
+    # before any tracker issue POST so `_drive` owns the refusal on pass 2.
+    original_allocate = factory_scheduled_intake._allocate_issue
+
+    async def pause_allocate(*_args: Any, **_kwargs: Any) -> int | None:
+        return None
+
+    monkeypatch.setattr(factory_scheduled_intake, "_allocate_issue", pause_allocate)
+    run_id = next(_RUNS)
+    scheduled_real_policy.runs.answer(run_id, (admission(run_id),))
+    _pass()
+
+    [pending] = _items()
+    assert pending["issue_number"] is None
+    assert pending["terminal_reason"] is None
+    assert scheduled_real_policy.hub.posts == 0
+    monkeypatch.setattr(factory_scheduled_intake, "_allocate_issue", original_allocate)
+
+    if scenario == "override_off":
+        _sql(
+            "UPDATE curie.coworker_work_types SET autonomy_override = :lvl WHERE id = :id",
+            {"lvl": int(AutonomyLevel.OFF), "id": team.ci_work_type_id},
+        )
+    elif scenario == "default_off":
+        _sql(
+            "UPDATE curie.coworker_work_types SET autonomy_override = NULL WHERE id = :id",
+            {"id": team.ci_work_type_id},
+        )
+        _sql(
+            "UPDATE curie.coworker_teams SET default_autonomy_level = :lvl WHERE id = :id",
+            {"lvl": int(AutonomyLevel.OFF), "id": team.id},
+        )
+    elif scenario == "admission_denied":
+        _sql(
+            "UPDATE curie.coworker_work_types SET admission_mode = 'deny' WHERE id = :id",
+            {"id": team.ci_work_type_id},
+        )
+    elif scenario == "trigger_disabled":
+        _sql(
+            "UPDATE curie.coworker_work_type_triggers SET enabled = false WHERE work_type_id = :id",
+            {"id": team.ci_work_type_id},
+        )
+    else:
+        _sql(
+            "DELETE FROM curie.coworker_team_members WHERE agent_id = :agent",
+            {"agent": agent_id},
+        )
+
+    _pass()
+
+    [item] = _items()
+    assert item["issue_number"] is None
+    assert item["work_item_id"] is None
+    assert item["terminal_reason"] == expected_terminal
+    assert item["terminal_at"] is not None and item["settled_at"] is not None
+    assert scheduled_real_policy.hub.posts == 0
+    assert _work_items() == []
+
+    # Liveness: settled item stays terminal on subsequent passes.
+    _pass()
+    assert scheduled_real_policy.hub.posts == 0
+    assert _work_items() == []
+
+
+@pytest.mark.parametrize("unknown", ["timeout", "crash"])
+@pytest.mark.parametrize(
+    ("transition", "expected_terminal"),
+    [
+        ("policy_off", "policy_off"),
+        ("admission_denied", "admission_denied"),
+        ("trigger_unmatched", "admission_denied"),
+        ("no_team", "admission_denied"),
+    ],
+)
+def test_resumed_item_after_ambiguous_post_refused_closes_marker_and_sweeps_late_issue(
+    scheduled_real_policy: Scheduled,
+    monkeypatch: pytest.MonkeyPatch,
+    unknown: str,
+    transition: str,
+    expected_terminal: str,
+) -> None:
+    agent_id = _agent_id()
+    team = _seed_enrolled_team(agent_id, ci_override=int(AutonomyLevel.GUIDED))
+    assert team.ci_work_type_id is not None
+
+    original_record = factory_scheduled_intake._record_posted
+    if unknown == "timeout":
+        scheduled_real_policy.hub.post_modes = ["lands"]
+    else:
+
+        async def crash(*_args: Any) -> None:
+            raise RuntimeError("process stopped after issue POST")
+
+        monkeypatch.setattr(factory_scheduled_intake, "_record_posted", crash)
+
+    run_id = next(_RUNS)
+    scheduled_real_policy.runs.answer(run_id, (admission(run_id),))
+    _pass()
+
+    [landed] = scheduled_real_policy.hub.created
+    assert scheduled_real_policy.github.issues[landed].state == "open"
+    [pending] = _items()
+    assert pending["issue_number"] is None and pending["terminal_reason"] is None
+    if unknown == "crash":
+        monkeypatch.setattr(factory_scheduled_intake, "_record_posted", original_record)
+        assert pending["issue_post_started_at"] is not None
+        assert pending["issue_post_ambiguous_at"] is None
+
+    if transition == "policy_off":
+
+        async def switch_off() -> None:
+            engine = create_async_engine(get_settings().database_url)
+            try:
+                sessions = async_sessionmaker(engine, expire_on_commit=False)
+                async with sessions.begin() as session:
+                    assert team.ci_work_type_id is not None
+                    await coworker_team_store.set_work_type_autonomy_in(
+                        session, team.id, team.ci_work_type_id, AutonomyLevel.OFF, 1, _ACTOR
+                    )
+            finally:
+                await engine.dispose()
+
+        asyncio.run(switch_off())
+    elif transition == "admission_denied":
+        _sql(
+            "UPDATE curie.coworker_work_types SET admission_mode = 'deny' WHERE id = :id",
+            {"id": team.ci_work_type_id},
+        )
+    elif transition == "trigger_unmatched":
+        _sql(
+            "UPDATE curie.coworker_work_type_triggers SET enabled = false WHERE work_type_id = :id",
+            {"id": team.ci_work_type_id},
+        )
+    else:
+        _sql(
+            "DELETE FROM curie.coworker_team_members WHERE agent_id = :agent",
+            {"agent": agent_id},
+        )
+
+    # Refusal runs immediately on resume before the 10-minute deferral window.
+    _pass()
+
+    [ended] = _items()
+    assert scheduled_real_policy.hub.posts == 1
+    assert ended["issue_number"] is None
+    assert ended["work_item_id"] is None
+    assert ended["terminal_reason"] == expected_terminal
+    assert ended["terminal_at"] is not None and ended["settled_at"] is not None
+    assert ended["issue_post_ambiguous_at"] is not None
+    assert ended["issue_post_started_at"] is None
+    assert scheduled_real_policy.github.issues[landed].state == "closed"
+    assert _work_items() == []
+    closing_comments = [
+        c["body"]
+        for c in scheduled_real_policy.github.comments.values()
+        if c["issue_url"].endswith(f"/{landed}")
+    ]
+    assert any(expected_terminal in body for body in closing_comments)
+
+    # Late duplicate landing within 24 hours is still swept and closed.
+    late = scheduled_real_policy.hub.land(
+        "late", f"body\n<!-- curie-scheduled-item:{ended['id']} -->"
+    )
+    _pass()
+    assert scheduled_real_policy.github.issues[late].state == "closed"
+    _backdate_post(minutes=25 * 60)
+    expired_late = scheduled_real_policy.hub.land(
+        "after-window", f"body\n<!-- curie-scheduled-item:{ended['id']} -->"
+    )
+    _pass()
+    assert scheduled_real_policy.github.issues[expired_late].state == "open"
+
+
+def test_admit_work_item_passes_ci_workflow_admission_signal(
+    scheduled_real_policy: Scheduled, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Supervised (level 1) admits under ADR 0307.
+    _seed_enrolled_team(_agent_id(), default_level=int(AutonomyLevel.SUPERVISED))
+    captured: list[AdmissionSignal | None] = []
+    original_admit = workitem_dispatch.admit
+
+    async def spy_admit(session: Any, facts: Any) -> Any:
+        captured.append(facts.admission_signal)
+        return await original_admit(session, facts)
+
+    monkeypatch.setattr(workitem_dispatch, "admit", spy_admit)
+    run_id = next(_RUNS)
+    scheduled_real_policy.runs.answer(run_id, (admission(run_id),))
+    _pass()
+
+    assert captured == [_expected_signal()]
+    [item] = _items()
+    assert item["work_item_id"] is not None
+    assert item["terminal_reason"] is None
+
+
+@pytest.mark.parametrize(
+    ("code", "expected_terminal", "expected_marker"),
+    [
+        ("policy_off", "policy_off", "curie-scheduled-policy-off"),
+        ("admission_denied", "admission_denied", "curie-scheduled-admission-denied"),
+        ("trigger_unmatched", "admission_denied", "curie-scheduled-admission-denied"),
+    ],
+)
+def test_admit_work_item_refusal_comments_closes_issue_and_settles(
+    scheduled_real_policy: Scheduled,
+    monkeypatch: pytest.MonkeyPatch,
+    code: AdmissionRefusalCode,
+    expected_terminal: str,
+    expected_marker: str,
+) -> None:
+    _seed_enrolled_team(_agent_id())
+    resume = _stop_admission(monkeypatch)
+    run_id = next(_RUNS)
+    scheduled_real_policy.runs.answer(run_id, (admission(run_id),))
+    _pass()
+
+    [linked] = _items()
+    number = linked["issue_number"]
+    assert number is not None and linked["work_item_id"] is None
+    assert scheduled_real_policy.github.issues[number].state == "open"
+    resume()
+
+    seen_signals: list[AdmissionSignal | None] = []
+
+    async def refuse_admit(_session: Any, facts: Any) -> DispatchConflict:
+        seen_signals.append(facts.admission_signal)
+        return DispatchConflict(code=code)
+
+    monkeypatch.setattr(workitem_dispatch, "admit", refuse_admit)
+
+    # First attempt hits a transient close failure: item must stay open and retry.
+    scheduled_real_policy.hub.patch_failures = 1
+    _pass()
+    [retrying] = _items()
+    assert retrying["terminal_reason"] is None
+    assert retrying["work_item_id"] is None
+    assert scheduled_real_policy.github.issues[number].state == "open"
+
+    # Second attempt closes cleanly and updates the marked comment in place.
+    _pass()
+    [ended] = _items()
+    assert seen_signals == [_expected_signal(), _expected_signal()]
+    assert ended["terminal_reason"] == expected_terminal
+    assert ended["terminal_at"] is not None and ended["settled_at"] is not None
+    assert ended["work_item_id"] is None
+    assert _work_items() == []
+    assert scheduled_real_policy.github.issues[number].state == "closed"
+    issue_comments = [
+        c["body"]
+        for c in scheduled_real_policy.github.comments.values()
+        if c["issue_url"].endswith(f"/{number}")
+    ]
+    assert len(issue_comments) == 1
+    assert f"<!-- {expected_marker} -->" in issue_comments[0]
+
+
+@pytest.mark.parametrize(
+    ("code", "expected_terminal"),
+    [
+        ("policy_off", "policy_off"),
+        ("admission_denied", "admission_denied"),
+        ("trigger_unmatched", "admission_denied"),
+    ],
+)
+def test_admit_work_item_refusal_survives_crash_between_close_and_end(
+    scheduled_real_policy: Scheduled,
+    monkeypatch: pytest.MonkeyPatch,
+    code: AdmissionRefusalCode,
+    expected_terminal: str,
+) -> None:
+    # Breaks if `_admit_work_item` unconditionally settles a closed issue as
+    # `tracker_cancelled` instead of recognizing our app's refusal marker.
+    _seed_enrolled_team(_agent_id())
+    resume = _stop_admission(monkeypatch)
+    run_id = next(_RUNS)
+    scheduled_real_policy.runs.answer(run_id, (admission(run_id),))
+    _pass()
+
+    [linked] = _items()
+    number = linked["issue_number"]
+    assert number is not None and linked["work_item_id"] is None
+    resume()
+
+    original_admit = workitem_dispatch.admit
+
+    async def refuse_admit(_session: Any, _facts: Any) -> DispatchConflict:
+        return DispatchConflict(code=code)
+
+    original_end = factory_scheduled_intake._end
+
+    async def crash_after_close(*_args: Any, **_kwargs: Any) -> bool:
+        raise RuntimeError("database write failed after close_issue")
+
+    monkeypatch.setattr(workitem_dispatch, "admit", refuse_admit)
+    monkeypatch.setattr(factory_scheduled_intake, "_end", crash_after_close)
+
+    # Pass 2 closes the issue with our marked comment, then fails before `_end`.
+    _pass()
+    assert scheduled_real_policy.github.issues[number].state == "closed"
+    [after_crash] = _items()
+    assert after_crash["terminal_reason"] is None
+    assert after_crash["work_item_id"] is None
+
+    # Pass 3 recovers with DB healthy and real dispatch restored; the closed
+    # issue must settle with the refusal reason, never `tracker_cancelled`.
+    monkeypatch.setattr(factory_scheduled_intake, "_end", original_end)
+    monkeypatch.setattr(workitem_dispatch, "admit", original_admit)
+    _pass()
+
+    [ended] = _items()
+    assert ended["terminal_reason"] == expected_terminal
+    assert ended["terminal_at"] is not None and ended["settled_at"] is not None
+    assert ended["work_item_id"] is None
+    assert _work_items() == []
+
+
+def test_closed_issue_with_human_spoofed_refusal_marker_settles_tracker_cancelled(
+    scheduled_real_policy: Scheduled, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Negative control: a non-app comment carrying our refusal marker must not
+    # disguise a human closure as `policy_off`.
+    _seed_enrolled_team(_agent_id())
+    resume = _stop_admission(monkeypatch)
+    run_id = next(_RUNS)
+    scheduled_real_policy.runs.answer(run_id, (admission(run_id),))
+    _pass()
+
+    [linked] = _items()
+    number = linked["issue_number"]
+    assert number is not None
+    resume()
+
+    scheduled_real_policy.github.add_issue_comment(
+        number, 991234, "closing manually\n\n<!-- curie-scheduled-policy-off -->\n"
+    )
+    scheduled_real_policy.github.close_issue(number)
+
+    _pass()
+    [ended] = _items()
+    assert ended["terminal_reason"] == "tracker_cancelled"
+    assert ended["work_item_id"] is None
+    assert _work_items() == []
+
+
+def test_admit_work_item_non_admission_conflict_does_not_end_item(
+    scheduled_real_policy: Scheduled, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _seed_enrolled_team(_agent_id())
+    resume = _stop_admission(monkeypatch)
+    run_id = next(_RUNS)
+    scheduled_real_policy.runs.answer(run_id, (admission(run_id),))
+    _pass()
+
+    [linked] = _items()
+    number = linked["issue_number"]
+    assert number is not None
+    resume()
+
+    async def non_admission_conflict(_session: Any, _facts: Any) -> DispatchConflict:
+        return DispatchConflict(code="binding_missing")
+
+    monkeypatch.setattr(workitem_dispatch, "admit", non_admission_conflict)
+    _pass()
+
+    [still_open] = _items()
+    assert still_open["terminal_reason"] is None
+    assert still_open["work_item_id"] is None
+    assert scheduled_real_policy.github.issues[number].state == "open"
+    assert _work_items() == []
+
+
+def test_admit_work_item_locks_agent_for_key_share_before_item_and_bindings(
+    scheduled_real_policy: Scheduled, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _seed_enrolled_team(_agent_id())
+    resume = _stop_admission(monkeypatch)
+    run_id = next(_RUNS)
+    scheduled_real_policy.runs.answer(run_id, (admission(run_id),))
+    _pass()
+
+    [item] = _items()
+    assert item["issue_number"] is not None and item["work_item_id"] is None
+    resume()
+
+    async def go() -> int:
+        engine = create_async_engine(get_settings().database_url)
+        maker = async_sessionmaker(engine, expire_on_commit=False)
+        try:
+            async with httpx.AsyncClient() as http, maker() as deleter:
+                await deleter.execute(
+                    text("SELECT id FROM curie.agents WHERE id = :agent FOR UPDATE"),
+                    {"agent": item["agent_id"]},
+                )
+                passing = asyncio.create_task(poll_once(maker, get_settings(), http))
+                waiting = 0
+                deadline = time.monotonic() + 20
+                while time.monotonic() < deadline:
+                    async with engine.connect() as probe:
+                        waiting = int(
+                            await probe.scalar(
+                                text(
+                                    "SELECT count(*) FROM pg_stat_activity"
+                                    " WHERE wait_event_type = 'Lock'"
+                                    " AND query ILIKE '%agents%FOR KEY SHARE%'"
+                                )
+                            )
+                            or 0
+                        )
+                    if waiting or passing.done():
+                        break
+                # While admission waits on agents FOR KEY SHARE, the deleter can
+                # still lock the scheduled item and bindings without deadlocking.
+                await deleter.execute(text("SET LOCAL lock_timeout = '1000ms'"))
+                await deleter.execute(
+                    text(
+                        "SELECT id FROM curie.factory_scheduled_items WHERE id = :item FOR UPDATE"
+                    ),
+                    {"item": item["id"]},
+                )
+                await lock_agent_bindings(deleter, item["agent_id"])
+                await deleter.commit()
+                await passing
+                return waiting
+        finally:
+            await engine.dispose()
+
+    assert asyncio.run(go()) == 1, "admission waited on agents FOR KEY SHARE first"
+    [admitted] = _items()
+    assert admitted["work_item_id"] is not None and admitted["terminal_reason"] is None
+
+
+@pytest.mark.parametrize("tenant_b_mode", ["denied_team", "no_team"])
+def test_two_tenants_settle_by_own_team_policy(
+    scheduled_real_policy: Scheduled,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    tenant_b_mode: str,
+) -> None:
+    # Breaks if scheduled admission resolves a team by workflow or slug without
+    # scoping to the item's agent and tenant: Tenant A's team holds an enabled
+    # `allow` trigger for Tenant B's exact repository and workflow, plus the
+    # same team slug.
+    agent_a = _agent_id()
+    tenant_b = uuid.uuid4()
+    agent_b: uuid.UUID | None = None
+    binding_b: uuid.UUID | None = None
+    item_b_id = uuid.uuid4()
+
+    async def seed_tenants() -> tuple[uuid.UUID, uuid.UUID]:
+        engine = create_async_engine(get_settings().database_url)
+        try:
+            sessions = async_sessionmaker(engine, expire_on_commit=False)
+            async with sessions.begin() as session:
+                session.add(Tenant(id=tenant_b, deployment_id=f"acme-beta-{tenant_b.hex[:8]}"))
+            created_agent_b = await seed_agent(
+                sessions,
+                tenant_id=tenant_b,
+                name=f"acme-beta-{tenant_b.hex[:8]}",
+                channels=[("github", _REPO_B)],
+            )
+            team_a = await seed_team(
+                sessions,
+                tenant_id=DEFAULT_TENANT_ID,
+                agent_ids=[agent_a],
+                slug="shared-ci-team",
+                default_level=int(AutonomyLevel.GUIDED),
+            )
+            await seed_work_type(
+                sessions,
+                team_a,
+                slug="scheduled-ci-repair",
+                triggers=(TriggerSpec("ci_workflow", _workflow(), enabled=True),),
+                admission_mode="allow",
+            )
+            # Cross-tenant lure: Tenant A allows Tenant B's exact workflow.
+            await seed_work_type(
+                sessions,
+                team_a,
+                slug="cross-tenant-lure",
+                triggers=(TriggerSpec("ci_workflow", _workflow_b(), enabled=True),),
+                admission_mode="allow",
+            )
+            if tenant_b_mode == "denied_team":
+                team_b = await seed_team(
+                    sessions,
+                    tenant_id=tenant_b,
+                    agent_ids=[created_agent_b],
+                    slug="shared-ci-team",
+                    default_level=int(AutonomyLevel.GUIDED),
+                )
+                await seed_work_type(
+                    sessions,
+                    team_b,
+                    slug="scheduled-ci-repair",
+                    triggers=(TriggerSpec("ci_workflow", _workflow_b(), enabled=True),),
+                    admission_mode="deny",
+                )
+            async with sessions.begin() as session:
+                found_binding_b = await session.scalar(
+                    text(
+                        "SELECT id FROM curie.agent_channels"
+                        " WHERE agent_id = :a AND kind = 'github' AND address = :r"
+                    ),
+                    {"a": created_agent_b, "r": _REPO_B},
+                )
+                assert isinstance(found_binding_b, uuid.UUID)
+                # Pre-existing unadmitted item for Tenant B to exercise `_drive`
+                # alongside `_observe_runs`.
+                run_b_existing = next(_RUNS)
+                await session.execute(
+                    text(
+                        "INSERT INTO curie.factory_scheduled_items ("
+                        "id, code_host_kind, code_host_host, repository_project_id,"
+                        " repository_path, work_item_key, generation, agent_id, binding_id,"
+                        " request_id, policy_level, policy_version, policy_source,"
+                        " wrapper_workflow_id, wrapper_run_id, wrapper_attempt, cron,"
+                        " target_ref, child_workflow_id, child_run_id, child_attempt,"
+                        " job, assertion, head_sha, failed_at, failed_head_sha"
+                        ") VALUES ("
+                        ":id, 'github', 'github.com', :proj, :path, :wkey, 1, :agent, :binding,"
+                        " :req, 2, 1, 'default', :wrapper, :wrun, 1, :cron, 'main', :child,"
+                        " :crun, 1, :job, :assertion, :head, now(), :head)"
+                    ),
+                    {
+                        "id": item_b_id,
+                        "proj": str(_REPO_B_ID),
+                        "path": _REPO_B,
+                        "wkey": _key(ASSERTION),
+                        "agent": created_agent_b,
+                        "binding": found_binding_b,
+                        "req": uuid.uuid4(),
+                        "wrapper": WRAPPER,
+                        "wrun": run_b_existing,
+                        "cron": CRON,
+                        "child": CHILD,
+                        "crun": run_b_existing + 500000,
+                        "job": JOB,
+                        "assertion": ASSERTION,
+                        "head": HEAD,
+                    },
+                )
+            return created_agent_b, found_binding_b
+        finally:
+            await engine.dispose()
+
+    try:
+        agent_b, binding_b = asyncio.run(seed_tenants())
+        assert binding_b is not None
+
+        _reconfigure(
+            monkeypatch,
+            tmp_path,
+            bindings=[
+                github_repository_binding(
+                    repo=REPO, repo_id=REPO_ID, bases=["main", "next"], default_base="main"
+                ),
+                github_repository_binding(
+                    repo=_REPO_B, repo_id=_REPO_B_ID, bases=["main", "next"], default_base="main"
+                ),
+            ],
+        )
+        monkeypatch.setenv(
+            "FACTORY_SCHEDULED_SOURCES",
+            json.dumps(
+                [
+                    {
+                        "repository": REPO,
+                        "repository_id": REPO_ID,
+                        "wrapper_workflow_id": WRAPPER,
+                        "cron": CRON,
+                        "target_ref": "main",
+                        "child_workflow_id": CHILD,
+                        "job": JOB,
+                        "test_step": STEP,
+                    },
+                    {
+                        "repository": _REPO_B,
+                        "repository_id": _REPO_B_ID,
+                        "wrapper_workflow_id": WRAPPER,
+                        "cron": CRON,
+                        "target_ref": "main",
+                        "child_workflow_id": CHILD,
+                        "job": JOB,
+                        "test_step": STEP,
+                    },
+                ]
+            ),
+        )
+        get_settings.cache_clear()
+
+        runs_a = FakeRuns()
+        runs_b = FakeRuns()
+        list_calls: dict[str, int] = {str(REPO_ID): 0, str(_REPO_B_ID): 0}
+
+        def _wrap_list(target: FakeRuns, project_id: str) -> None:
+            orig = target.completed_schedule_runs
+
+            async def counted(source: ScheduledSource, *, since: datetime) -> list[int]:
+                list_calls[project_id] += 1
+                return await orig(source, since=since)
+
+            monkeypatch.setattr(target, "completed_schedule_runs", counted)
+
+        _wrap_list(runs_a, str(REPO_ID))
+        _wrap_list(runs_b, str(_REPO_B_ID))
+
+        run_a = next(_RUNS)
+        runs_a.answer(run_a, (admission(run_a),))
+        run_b = next(_RUNS)
+        runs_b.answer(
+            run_b,
+            (
+                ScheduledAdmission(
+                    repository=_repo_b(),
+                    wrapper=WrapperRun(WRAPPER, run_b, 1, CRON),
+                    target_ref="main",
+                    child=ChildRun(CHILD, run_b + 500000, 1),
+                    head_sha=HEAD,
+                    failing_test=FailingTest(JOB, ASSERTION),
+                    work_item_key=_key(ASSERTION),
+                ),
+            ),
+        )
+
+        monkeypatch.setattr(
+            factory_scheduled_intake,
+            "scheduled_runs",
+            lambda *_a, repository, **_k: (
+                runs_a if repository.project_id == str(REPO_ID) else runs_b
+            ),
+        )
+
+        repo_b_posts = 0
+        original_handle = scheduled_real_policy.github.handle
+
+        def handle_both(request: httpx.Request) -> httpx.Response:
+            nonlocal repo_b_posts
+            if request.url.path == f"/repos/{_REPO_B}/issues" and request.method == "POST":
+                repo_b_posts += 1
+                return httpx.Response(
+                    201,
+                    json={
+                        "number": 9000 + repo_b_posts,
+                        "state": "open",
+                        "title": "unexpected",
+                        "body": "",
+                        "labels": [],
+                        "created_at": datetime.now(UTC).isoformat().replace("+00:00", "Z"),
+                        "updated_at": datetime.now(UTC).isoformat().replace("+00:00", "Z"),
+                    },
+                )
+            return original_handle(request)
+
+        monkeypatch.setattr(scheduled_real_policy.github, "handle", handle_both)
+
+        async def run_both_tenants() -> None:
+            settings = get_settings()
+            api = factory_tracker(forges_registry(settings)).config.api_url.rstrip("/")
+            engine = create_async_engine(settings.database_url)
+            try:
+                sessions = async_sessionmaker(engine, expire_on_commit=False)
+                async with httpx.AsyncClient() as http:
+                    await factory_scheduled_intake.poll_scheduled(
+                        sessions,
+                        settings,
+                        http,
+                        repo=REPO,
+                        api=api,
+                        token="installation-token",
+                        installation_id=INSTALLATION_ID,
+                        repository={"id": REPO_ID, "full_name": REPO, "default_branch": "main"},
+                    )
+                    await factory_scheduled_intake.poll_scheduled(
+                        sessions,
+                        settings,
+                        http,
+                        repo=_REPO_B,
+                        api=api,
+                        token="installation-token",
+                        installation_id=INSTALLATION_ID,
+                        repository={
+                            "id": _REPO_B_ID,
+                            "full_name": _REPO_B,
+                            "default_branch": "main",
+                        },
+                    )
+            finally:
+                await engine.dispose()
+
+        asyncio.run(run_both_tenants())
+
+        # Tenant A admitted via its own team.
+        assert list_calls[str(REPO_ID)] == 1
+        items_a = [row for row in _items() if row["agent_id"] == agent_a]
+        assert len(items_a) == 1
+        assert items_a[0]["issue_number"] is not None
+        assert items_a[0]["work_item_id"] is not None
+        assert items_a[0]["terminal_reason"] is None
+        work_a = [row for row in _work_items() if row["agent_id"] == agent_a]
+        assert len(work_a) == 1
+
+        # Tenant B refused both pre-poll and in `_drive`, never using Tenant A's team.
+        assert list_calls[str(_REPO_B_ID)] == 0
+        assert runs_b.calls == []
+        assert repo_b_posts == 0
+        obs_b = [row for row in _observations() if row["repository_project_id"] == str(_REPO_B_ID)]
+        assert obs_b == []
+        items_b = [row for row in _items() if row["agent_id"] == agent_b]
+        assert len(items_b) == 1
+        assert items_b[0]["id"] == item_b_id
+        assert items_b[0]["issue_number"] is None
+        assert items_b[0]["work_item_id"] is None
+        assert items_b[0]["terminal_reason"] == "admission_denied"
+        work_b = [row for row in _work_items() if row["agent_id"] == agent_b]
+        assert work_b == []
+    finally:
+        _sql(
+            "DELETE FROM curie.factory_scheduled_items WHERE repository_project_id = :proj",
+            {"proj": str(_REPO_B_ID)},
+        )
+        _sql(
+            "DELETE FROM curie.factory_scheduled_observations WHERE repository_project_id = :proj",
+            {"proj": str(_REPO_B_ID)},
+        )
+        if agent_b is not None:
+            _sql("DELETE FROM curie.work_items WHERE agent_id = :a", {"a": agent_b})
+            _sql("DELETE FROM curie.coworker_teams WHERE tenant_id = :t", {"t": tenant_b})
+            _sql("DELETE FROM curie.agent_channels WHERE agent_id = :a", {"a": agent_b})
+            _sql("DELETE FROM curie.agents WHERE id = :a", {"a": agent_b})
+        _sql("DELETE FROM curie.tenants WHERE id = :t", {"t": tenant_b})
