@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import uuid
 from collections.abc import Sequence
+from dataclasses import dataclass
 from typing import Literal
 
 import httpx
@@ -14,19 +15,19 @@ from sqlalchemy import exists, select
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from . import completion_contract, factory_decisions
+from . import completion_contract, coworker_policy, factory_decisions
 from .config import Settings
 from .crud.errors import PublicationLineageConflict
-from .factory_autonomy import AutonomyLevel, ScopeClassification
-from .factory_autonomy_store import PostgresPolicySettings, WorkflowNotEnrolled
+from .factory_autonomy import AutonomyLevel, BoundWorkflow, ScopeClassification
+from .factory_autonomy_store import WorkflowNotEnrolled
 from .factory_scope import UnparseablePatch, admits, changed_paths, combine, from_scope
 from .forges import hosts
 from .forges.errors import ForgeError
+from .forges.types import RepositoryRef
 from .github_app import GitHubAppError
 from .models import (
     Agent,
     ExecutionRequest,
-    FactoryAutonomyPolicy,
     FactoryScheduledItem,
     FactoryWorkItemDecision,
     Publication,
@@ -195,6 +196,72 @@ async def _scope_widening_conflict(
     return _widened() if isinstance(ended, WorkItemOutcome) else _refusal()
 
 
+@dataclass(frozen=True)
+class LockedScopePolicy:
+    """Co-worker team policy locked ``FOR SHARE`` before locking ``work_items``."""
+
+    work_item_id: uuid.UUID
+    work_type_id: uuid.UUID | None
+    policy: coworker_policy.WorkTypePolicy | None
+
+
+def _scheduled_workflow(scheduled_item: FactoryScheduledItem) -> BoundWorkflow:
+    return BoundWorkflow(
+        repository=RepositoryRef(
+            kind=scheduled_item.code_host_kind,
+            host=scheduled_item.code_host_host,
+            project_id=scheduled_item.repository_project_id,
+            path=scheduled_item.repository_path,
+        ),
+        workflow_id=scheduled_item.wrapper_workflow_id,
+    )
+
+
+async def lock_scope_policy(
+    session: AsyncSession,
+    *,
+    agent_id: uuid.UUID,
+    conversations: Sequence[str],
+    request_id: uuid.UUID | None,
+) -> LockedScopePolicy | None:
+    """Lock ``agents FOR KEY SHARE`` then ``coworker_teams FOR SHARE`` before ``work_items``.
+
+    Called by publication creation prior to locking ``work_items`` so that
+    publication verification and decision apply never take team and work-item
+    locks in opposite orders.
+    """
+
+    scheduled = (
+        select(FactoryScheduledItem, WorkItem)
+        .join(WorkItem, WorkItem.id == FactoryScheduledItem.work_item_id)
+        .where(WorkItem.agent_id == agent_id, WorkItem.conversation_id.in_(conversations))
+        .order_by(FactoryScheduledItem.created_at.desc(), FactoryScheduledItem.id.desc())
+    )
+    if request_id is not None:
+        scheduled = scheduled.join(
+            ExecutionRequest, ExecutionRequest.work_item_id == WorkItem.id
+        ).where(ExecutionRequest.id == request_id)
+    row = (await session.execute(scheduled.limit(1))).first()
+    if row is None:
+        return None
+    scheduled_item, work_item = row
+    await session.scalar(
+        select(Agent.id).where(Agent.id == agent_id).with_for_update(read=True, key_share=True)
+    )
+    policy = await coworker_policy.resolve_work_type_policy_in(
+        session,
+        agent_id=agent_id,
+        work_type_id=work_item.work_type_id,
+        workflow=_scheduled_workflow(scheduled_item),
+        lock="share",
+    )
+    return LockedScopePolicy(
+        work_item_id=work_item.id,
+        work_type_id=work_item.work_type_id,
+        policy=policy,
+    )
+
+
 async def require_scope_verdict(
     session: AsyncSession,
     *,
@@ -203,17 +270,20 @@ async def require_scope_verdict(
     conversations: Sequence[str],
     base_sha: str,
     patch: bytes,
+    locked_policy: LockedScopePolicy | None = None,
 ) -> None:
     """Fence every scheduled item, including a resume with no active request."""
 
     scheduled = (
-        select(FactoryScheduledItem.id)
+        select(FactoryScheduledItem, WorkItem)
         .join(WorkItem, WorkItem.id == FactoryScheduledItem.work_item_id)
         .where(WorkItem.agent_id == agent_id, WorkItem.conversation_id.in_(conversations))
+        .order_by(FactoryScheduledItem.created_at.desc(), FactoryScheduledItem.id.desc())
     )
     if request is not None:
         scheduled = scheduled.where(WorkItem.id == request.work_item_id)
-    if not await session.scalar(select(exists(scheduled))):
+    row = (await session.execute(scheduled.limit(1))).first()
+    if row is None:
         return
     if request is None or not isinstance(verdict := request.publication_scope_verdict, dict):
         raise _refusal()
@@ -225,12 +295,30 @@ async def require_scope_verdict(
     ):
         raise _refusal()
     if verdict["reason"] == "policy":
-        version = await session.scalar(
-            select(FactoryAutonomyPolicy.version)
-            .where(FactoryAutonomyPolicy.agent_id == agent_id)
-            .with_for_update(read=True)
-        )
-        if version is None or version != verdict.get("policy_version"):
+        scheduled_item, work_item = row
+        if locked_policy is not None:
+            if (
+                locked_policy.work_item_id != work_item.id
+                or locked_policy.work_type_id != work_item.work_type_id
+            ):
+                raise _refusal()
+            policy = locked_policy.policy
+        else:
+            policy = await coworker_policy.resolve_work_type_policy_in(
+                session,
+                agent_id=agent_id,
+                work_type_id=work_item.work_type_id,
+                workflow=_scheduled_workflow(scheduled_item),
+                lock="share",
+            )
+        verdict_version = verdict.get("policy_version")
+        if (
+            policy is None
+            or type(verdict_version) is not int
+            or policy.effective.version != verdict_version
+            or verdict.get("team_id") != str(policy.team_id)
+            or verdict.get("work_type_id") != str(policy.work_type_id)
+        ):
             raise _refusal()
 
 
@@ -292,6 +380,7 @@ async def record_scope_verdict(
             item = await governed.lookup(session, pair.work_item.id)
             if item is None:
                 return
+            pre_work_type_id = pair.work_item.work_type_id
             prior = await factory_decisions.decision_view(session, pair.work_item.id)
         if prior is not None and prior.asking_request_id == request_id:
             raise ScopeDecisionRequired(prior, created=False)
@@ -329,10 +418,22 @@ async def record_scope_verdict(
                 .where(Agent.id == agent_id)
                 .with_for_update(read=True, key_share=True)
             )
+            policy = await coworker_policy.resolve_work_type_policy_in(
+                session,
+                agent_id=item.factory,
+                work_type_id=pre_work_type_id,
+                workflow=item.workflow,
+                lock="share",
+            )
+            if policy is None:
+                raise WorkflowNotEnrolled(
+                    f"{item.workflow!r} is not enrolled in factory {item.factory}"
+                )
             pair = await completion_contract.load_pair(session, request_id, lock=True)
             if (
                 pair is None
                 or pair.work_item.id != item.work_item_id
+                or pair.work_item.work_type_id != pre_work_type_id
                 or not await _running_at_epoch(session, pair, epoch)
                 or await governed.lookup(session, item.work_item_id) != item
             ):
@@ -343,9 +444,7 @@ async def record_scope_verdict(
             if prior is not None and prior.outstanding:
                 return
             lineage = await _revision_lineage(session, pair.work_item, data.base_sha)
-            effective = await PostgresPolicySettings(sessions).resolve_in(
-                session, item.factory, item.workflow
-            )
+            effective = policy.effective
             if lineage is None:
                 if data.base_sha != item.base_sha:
                     raise _refusal()
@@ -370,6 +469,7 @@ async def record_scope_verdict(
                     patch=patch,
                     base_sha=data.base_sha,
                     on_change=(note_created,),
+                    resolved_policy=policy,
                 )
             else:
                 cumulative = await _cumulative_changes(session, item, lineage, changes)
@@ -398,6 +498,8 @@ async def record_scope_verdict(
                     "category": classification.category,
                     "required_level": classification.required_level,
                     "policy_version": effective.version,
+                    "team_id": str(policy.team_id),
+                    "work_type_id": str(policy.work_type_id),
                 }
         if isinstance(result, factory_decisions.DecisionPending):
             raise ScopeDecisionRequired(result.view, created=created)

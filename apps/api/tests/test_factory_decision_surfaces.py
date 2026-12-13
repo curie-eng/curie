@@ -485,19 +485,28 @@ def _policy(stack: Stack) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
 
     return (
         _rows(
-            "SELECT agent_id, version, default_level, updated_by_id "
-            "FROM curie.factory_autonomy_policies ORDER BY agent_id"
+            "SELECT m.agent_id, t.policy_version AS version, "
+            "t.default_autonomy_level AS default_level, t.updated_by_id "
+            "FROM curie.coworker_teams t "
+            "JOIN curie.coworker_team_members m ON m.team_id = t.id "
+            "ORDER BY m.agent_id"
         ),
         _rows(
-            "SELECT agent_id, workflow_id, override_level, updated_by_id, updated_by_login "
-            "FROM curie.factory_autonomy_workflows ORDER BY agent_id"
+            "SELECT m.agent_id, tr.workflow_id, wt.autonomy_override AS override_level, "
+            "wt.updated_by_id, wt.updated_by_login "
+            "FROM curie.coworker_work_types wt "
+            "JOIN curie.coworker_work_type_triggers tr ON tr.work_type_id = wt.id "
+            "JOIN curie.coworker_team_members m ON m.team_id = wt.team_id "
+            "WHERE tr.trigger_kind = 'ci_workflow' AND tr.enabled "
+            "ORDER BY m.agent_id, tr.workflow_id"
         ),
     )
 
 
 def _policy_version(stack: Stack) -> int:
     (row,) = _rows(
-        "SELECT version FROM curie.factory_autonomy_policies WHERE agent_id = :id",
+        "SELECT t.policy_version AS version FROM curie.coworker_teams t "
+        "JOIN curie.coworker_team_members m ON m.team_id = t.id WHERE m.agent_id = :id",
         {"id": stack.agent_id},
     )
     return int(row["version"])
@@ -793,7 +802,7 @@ def test_always_allow_on_github_reads_back_on_the_autonomy_route(stack: Stack) -
     assert workflow["override"] == 4
     assert workflow["effective"] == {"level": 4, "source": "override"}
     assert workflow["updated_by"] == {"id": str(MAINTAINER["id"]), "login": MAINTAINER["login"]}
-    assert after["default"] == before["default"]
+    assert after["default"]["level"] == before["default"]["level"]
     assert after["version"] == before["version"] + 1
     assert _autonomy(stack, stack.other_agent_id) == other  # type: ignore[arg-type]
 
@@ -813,7 +822,10 @@ def test_a_process_lost_after_the_policy_write_resumes_once_from_the_poll_pass(
     async def lost(session: AsyncSession, **kwargs: Any) -> Any:
         # The continuation is created after the policy write, in the same transaction.
         version = await session.scalar(
-            text("SELECT version FROM curie.factory_autonomy_policies WHERE agent_id = :id"),
+            text(
+                "SELECT t.policy_version FROM curie.coworker_teams t "
+                "JOIN curie.coworker_team_members m ON m.team_id = t.id WHERE m.agent_id = :id"
+            ),
             {"id": stack.agent_id},
         )
         reached.append(int(version))

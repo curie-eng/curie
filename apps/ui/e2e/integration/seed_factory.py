@@ -17,8 +17,6 @@ from curie_api.models import (
     AgentChannel,
     Approval,
     ExecutionRequest,
-    FactoryAutonomyPolicy,
-    FactoryAutonomyWorkflow,
     FactoryQuestionRound,
     FactoryScheduledItem,
     FactoryWorkItemDecision,
@@ -309,19 +307,71 @@ async def _facts(agent: uuid.UUID, deployment: uuid.UUID) -> dict[str, str]:
                     dedupe_key=f"seed-{selected}",
                 )
             )
-            session.add(FactoryAutonomyPolicy(agent_id=agent, default_level=1, version=1))
-            await session.flush()
-            session.add(
-                FactoryAutonomyWorkflow(
-                    agent_id=agent,
-                    repo_kind="github",
-                    repo_host="github.com",
-                    repo_project_id="101",
-                    repo_path=REPOSITORY,
+            from curie_api.factory_autonomy import BoundWorkflow
+            from curie_api.factory_autonomy_store import enroll_workflow_in
+            from curie_api.forges.config import ForgesConfig
+            from curie_api.forges.types import Actor, RepositoryRef
+
+            await enroll_workflow_in(
+                session,
+                agent,
+                BoundWorkflow(
+                    repository=RepositoryRef(
+                        kind="github",
+                        host="github.com",
+                        project_id="101",
+                        path=REPOSITORY,
+                    ),
                     workflow_id=7,
-                    updated_by_id="fixture",
-                    updated_by_login="fixture",
-                )
+                ),
+                Actor(id="fixture", login="fixture"),
+                ForgesConfig.model_validate(
+                    {
+                        "code_hosts": [
+                            {
+                                "name": "github",
+                                "kind": "github",
+                                "host": "github.com",
+                                "api_url": "https://api.github.com",
+                                "credential": {
+                                    "type": "github_app",
+                                    "app_id": "1",
+                                    "private_key": "example-private-key",
+                                },
+                            }
+                        ],
+                        "trackers": [
+                            {
+                                "name": "github",
+                                "kind": "github",
+                                "host": "github.com",
+                                "api_url": "https://api.github.com",
+                                "credential": {
+                                    "type": "github_app",
+                                    "app_id": "1",
+                                    "private_key": "example-private-key",
+                                },
+                                "label": "selected",
+                                "mention": "curie",
+                            }
+                        ],
+                        "bindings": [
+                            {
+                                "name": "seed",
+                                "tracker": "github",
+                                "tracker_scope_id": "101",
+                                "repos": [
+                                    {
+                                        "alias": "repo",
+                                        "code_host": "github",
+                                        "project_id": "101",
+                                        "path": REPOSITORY,
+                                    }
+                                ],
+                            }
+                        ],
+                    }
+                ),
             )
             session.add(
                 FactoryScheduledItem(
