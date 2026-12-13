@@ -15346,6 +15346,8 @@ export interface components {
              * Format: date-time
              */
             updated_at: string;
+            /** Waiting On People */
+            waiting_on_people: boolean;
         };
         /** WorkItemPrOut */
         WorkItemPrOut: {
