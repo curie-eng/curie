@@ -67,6 +67,7 @@ from curie_api.schemas.approvals import ApprovalApprovers, oidc_approval_user
 from curie_api.schemas.channels import SLACK_USER_ID, normalize_caller_id
 from curie_api.schemas.http_authority import HttpSelectionV1
 from curie_api.schemas.http_identity import (
+    CanonicalIdentityV1,
     FactsRefusal,
     LookupRequestV1,
     NamespaceV1,
@@ -126,6 +127,8 @@ _AUTHORIZER = "HttpApprovalAnswer"
 _RESUME_REFUSED: Literal["resume_refused"] = "resume_refused"
 _RESUME_AUTHORITY_ATTEMPTS = 3
 _RESUME_AUTHORITY_BACKOFF_S = 0.05
+_APPROVER_EMAIL_PROBE_TIMEOUT_S = 5.0
+_APPROVER_EMAIL_PROBE_CONCURRENCY = 4
 # The transaction-local setting and value that let a dynamic approval become
 # ``approved`` in storage. Only this owner's final commit sets it, after the
 # canonical-route judgment. Migration 0156 (``0156_dynamic_approval_answer_gate``,
@@ -830,6 +833,42 @@ class _Composition:
             return None
         return registration
 
+    async def _probe_approver_email(
+        self,
+        actor: _Subject,
+        address: str,
+        req: LookupRequestV1,
+        target_identity: CanonicalIdentityV1,
+    ) -> _EmailAdmissionProof | Literal["no_match", "unavailable", "admission_unavailable"]:
+        try:
+            observation = await self.client.lookup(
+                target=actor.credential.target,
+                bearer=actor.credential.bearer,
+                request=req,
+                limits=actor.credential.limits,
+            )
+        except Exception:  # noqa: BLE001 - treat transport errors as unavailable for this entry.
+            return "unavailable"
+        if isinstance(observation, AdmissionUnavailable):
+            return "admission_unavailable"
+        if not isinstance(observation, HttpIdentityObservation):
+            return "unavailable"
+        facts = validate_lookup(
+            observation.response_bytes, req, actor.credential.limits, now=datetime.now(UTC),
+        )
+        if isinstance(facts, FactsRefusal):
+            return "unavailable"
+        if (
+            facts.outcome == "resolved"
+            and facts.sender_kind == "human"
+            and facts.identity is not None
+            and facts.identity.kind == "human"
+            and facts.identity.account_status == "active"
+            and facts.identity == target_identity
+        ):
+            return _EmailAdmissionProof(address, req, observation.response_bytes)
+        return "no_match"
+
     async def _observe_approver_email(self, actor: _Subject) -> _EmailAdmissionProof | None:
         if not self._is_cross_channel_v2_dm_email_approver(actor, actor.binding_kind):
             return None
@@ -881,47 +920,58 @@ class _Composition:
                 ),
             )
             candidates.append((address, req))
+        if not candidates:
+            return None
         target_identity = actor_facts.identity
-        batch_size = 4
-        for start in range(0, len(candidates), batch_size):
-            batch = candidates[start : start + batch_size]
-            async with asyncio.TaskGroup() as group:
-                tasks = [
-                    (
-                        address,
-                        req,
-                        group.create_task(
-                            self.client.lookup(
-                                target=actor.credential.target,
-                                bearer=actor.credential.bearer,
-                                request=req,
-                                limits=actor.credential.limits,
-                            )
-                        ),
-                    )
-                    for address, req in batch
-                ]
-            for address, req, task in tasks:
-                observation = task.result()
-                if isinstance(observation, AdmissionUnavailable):
-                    _refuse(503, ADMISSION_UNAVAILABLE_DETAIL)
-                if not isinstance(observation, HttpIdentityObservation):
-                    _unavailable()
-                facts = validate_lookup(
-                    observation.response_bytes, req, actor.credential.limits,
-                    now=datetime.now(UTC),
+        deadline = asyncio.get_running_loop().time() + _APPROVER_EMAIL_PROBE_TIMEOUT_S
+        pending_iter = iter(candidates)
+        in_flight: set[asyncio.Task[
+            _EmailAdmissionProof | Literal["no_match", "unavailable", "admission_unavailable"]
+        ]] = set()
+        admission_unavailable = False
+        had_unavailable = False
+        exhausted = False
+        try:
+            while True:
+                remaining = deadline - asyncio.get_running_loop().time()
+                if remaining <= 0:
+                    if not exhausted or in_flight:
+                        had_unavailable = True
+                    break
+                while not exhausted and len(in_flight) < _APPROVER_EMAIL_PROBE_CONCURRENCY:
+                    next_item = next(pending_iter, None)
+                    if next_item is None:
+                        exhausted = True
+                        break
+                    address, req = next_item
+                    in_flight.add(asyncio.create_task(
+                        self._probe_approver_email(actor, address, req, target_identity),
+                    ))
+                if not in_flight:
+                    break
+                done, in_flight = await asyncio.wait(
+                    in_flight, timeout=remaining, return_when=asyncio.FIRST_COMPLETED,
                 )
-                if isinstance(facts, FactsRefusal):
-                    _unavailable()
-                if (
-                    facts.outcome == "resolved"
-                    and facts.sender_kind == "human"
-                    and facts.identity is not None
-                    and facts.identity.kind == "human"
-                    and facts.identity.account_status == "active"
-                    and facts.identity == target_identity
-                ):
-                    return _EmailAdmissionProof(address, req, observation.response_bytes)
+                if not done:
+                    had_unavailable = True
+                    break
+                for task in done:
+                    outcome = task.result()
+                    if isinstance(outcome, _EmailAdmissionProof):
+                        return outcome
+                    if outcome == "admission_unavailable":
+                        admission_unavailable = True
+                    elif outcome == "unavailable":
+                        had_unavailable = True
+        finally:
+            for task in in_flight:
+                task.cancel()
+            if in_flight:
+                await asyncio.gather(*in_flight, return_exceptions=True)
+        if admission_unavailable:
+            _refuse(503, ADMISSION_UNAVAILABLE_DETAIL)
+        if had_unavailable:
+            _unavailable()
         return None
 
     def _verified_approver_emails(

@@ -110,9 +110,11 @@ from apps.api.tests.test_http_email_approvals import email_answer
 EMAIL_SENDER = email_receivers.SENDER
 OTHER_EMAIL = email_receivers.OTHER_SENDER
 APPROVER_EMAIL = "approver-a@example.com"
+ERROR_EMAIL = "broken@example.com"
 UNTRUSTED_DOMAIN_EMAIL = "approver-a@other.example.com"
 CONTINUE = ("continue", "current_authority")
 REFUSE = ("refuse", "caller_not_allowed")
+UNAVAILABLE = ("unavailable", "authority_unavailable")
 
 
 def _email_dm_runtime(email: dict[str, Any]) -> Any:
@@ -437,6 +439,10 @@ def test_cross_channel_dm_refuses_when_allowed_approvers_excludes_email_empty_or
     no_effect(case, row["id"], card_channel=DM_CHANNEL)
 
     # 3. allowed_approvers lists an email outside the receiver's trusted domains.
+    # Map the untrusted-domain email to APPROVER_A so removing the domain filter fails this test.
+    case.provider.roster[UNTRUSTED_DOMAIN_EMAIL] = person(
+        APPROVER_A, groups=(membership.GROUP,),
+    )
     _set_email_list(case, "approvers", [UNTRUSTED_DOMAIN_EMAIL])
     untrusted = dm_answer(case, row["id"], NATIVE_A, channel=DM_CHANNEL)
     assert untrusted.status_code == 403, untrusted.text
@@ -476,6 +482,54 @@ def test_cross_channel_dm_refuses_when_allowed_approvers_excludes_email_empty_or
     assert open_ok.status_code == 200, open_ok.text
     open_entry = published(case, open_row["id"])
     assert turn_check(case, open_entry, open_row["id"]) == CONTINUE
+
+
+def test_cross_channel_dm_email_probe_skips_errors_and_enforces_deadline(
+    cross_channel_case: SimpleNamespace, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """One erroring candidate does not block a matching entry; all-error or timeout returns 503."""
+    from curie_api.identity import http_approval_answer
+
+    case = cross_channel_case
+    # groups=None produces an invalid lookup observation (FactsRefusal -> unavailable).
+    case.provider.roster[ERROR_EMAIL] = person(APPROVER_B, groups=None)
+    configured_dm(case)
+
+    # 1. One erroring entry plus one matching entry admits and resumes.
+    _set_email_list(case, "approvers", [ERROR_EMAIL, APPROVER_EMAIL])
+    row = _create_email_dm_approval(case)
+    ok = dm_answer(case, row["id"], NATIVE_A, channel=DM_CHANNEL)
+    assert ok.status_code == 200, ok.text
+    entry = published(case, row["id"])
+    assert turn_check(case, entry, row["id"]) == CONTINUE
+    assert grant_check(case, entry, row["id"]) == CONTINUE
+
+    # 2. All erroring entries fail closed with 503 at resume and at answer.
+    _set_email_list(case, "approvers", [ERROR_EMAIL])
+    assert turn_check(case, entry, row["id"]) == UNAVAILABLE
+    assert grant_check(case, entry, row["id"]) == UNAVAILABLE
+    assert republish(case, row["id"]) == "authority_unavailable"
+
+    err_row = _create_email_dm_approval(case)
+    all_err = dm_answer(case, err_row["id"], NATIVE_A, channel=DM_CHANNEL)
+    assert all_err.status_code == 503, all_err.text
+    assert all_err.json() == {"detail": "authority_unavailable"}
+    no_effect(case, err_row["id"], card_channel=DM_CHANNEL)
+
+    # 3. Exceeding the overall probe deadline fails closed with 503.
+    _set_email_list(case, "approvers", [APPROVER_EMAIL])
+    monkeypatch.setattr(http_approval_answer, "_APPROVER_EMAIL_PROBE_TIMEOUT_S", 0.0)
+    timed_out = dm_answer(case, err_row["id"], NATIVE_A, channel=DM_CHANNEL)
+    assert timed_out.status_code == 503, timed_out.text
+    assert timed_out.json() == {"detail": "authority_unavailable"}
+    no_effect(case, err_row["id"], card_channel=DM_CHANNEL)
+
+    # Liveness: restoring the deadline lets the matching entry approve.
+    monkeypatch.undo()
+    restored = dm_answer(case, err_row["id"], NATIVE_A, channel=DM_CHANNEL)
+    assert restored.status_code == 200, restored.text
+    restored_entry = published(case, err_row["id"])
+    assert turn_check(case, restored_entry, err_row["id"]) == CONTINUE
 
 
 def test_cross_channel_dm_refuses_non_selected_user_and_wrong_channel_or_thread(
