@@ -67,9 +67,9 @@ async function signIn(page: Page) {
 
 async function openWorkSetup(page: Page, team: TeamReadback) {
   await page.getByRole("navigation").getByRole("button", { name: "Team setup", exact: true }).click();
-  // Several teams may exist on a shared stack; choose ours when the page offers a selector.
-  const selector = page.getByLabel("Team", { exact: true });
-  if ((await selector.count()) > 0) await selector.selectOption({ label: team.name });
+  // Several teams may exist on a shared stack: wait for the selector, then choose ours.
+  await expect(page.getByTestId("team-select")).toBeVisible({ timeout: 30_000 });
+  await page.getByTestId("team-select").selectOption({ label: team.name });
   await page.getByRole("button", { name: "Work setup", exact: true }).click();
   await expect(page.getByTestId("team-work-setup")).toBeVisible({ timeout: 30_000 });
 }
@@ -134,6 +134,7 @@ test("a stale save from Work setup is refused and the panel shows the current te
   await page.getByTestId("team-work-defaults-save").click();
 
   // The Team setup shell owns the banner; the panel then shows what the server holds.
+  await expect(page.getByTestId("team-conflict-banner")).toBeVisible({ timeout: 15_000 });
   await expect(page.getByTestId("team-work-version")).toHaveText(`version ${moved.version}`, { timeout: 30_000 });
   await expect(page.getByTestId("team-work-default-level")).toHaveValue(String(moved.default_autonomy_level));
   const unchanged = await readTeam(team.id);
