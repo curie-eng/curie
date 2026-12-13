@@ -462,6 +462,11 @@ _HTTP_OPERATIONS = [
     # Owner personal Claude enrollment (#5377).
     "/personal-claude/enrollment",
     "/coding-instructions",
+    "/coworker-teams",
+    "/coworker-teams/backfill",
+    "/coworker-teams/{team_id}",
+    "/coworker-teams/{team_id}/work-types",
+    "/coworker-teams/{team_id}/work-types/{work_type_id}",
     "/deploy-targets/list",
     "/deploy-targets/resolve",
     "/deployments",
