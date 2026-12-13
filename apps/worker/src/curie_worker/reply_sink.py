@@ -84,7 +84,9 @@ class TargetRoute(BaseModel):
     adapter: str | None = None
     # The binding's declared reply wire. None keeps the previous bodies.
     # "1.5" opts the binding into pending_approval_id on pause notices.
-    reply_wire_version: str | None = None
+    # Excluded from the persisted completion route: that proof is exactly
+    # endpoint and adapter, and a sweeper emits turn.completed, not a pause.
+    reply_wire_version: str | None = Field(default=None, exclude=True)
     factory_public: bool = Field(default=False, exclude_if=lambda value: not value)
 
 
