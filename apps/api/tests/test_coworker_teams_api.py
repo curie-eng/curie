@@ -698,6 +698,7 @@ def stack(clean_db: None, tmp_path: Path) -> Iterator[Stack]:
             owner=enrollment.seed_owner(tenant_id, issuer=idp.issuer),
             platform={"X-API-Key": get_settings().api_key},
         )
+        _truncate_coworker_tables()
     assert pe.cleanup_owned() == 0
 
 
