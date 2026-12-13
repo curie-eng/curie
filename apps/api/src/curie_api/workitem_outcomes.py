@@ -61,6 +61,7 @@ from curie_api.schemas.workitems import (
     WorkItemRequestOut,
     WorkItemStageOut,
     WorkItemTrackerOut,
+    WorkItemWorkTypeOut,
 )
 
 from . import factory_decisions, memory_rules_admission
@@ -76,9 +77,9 @@ from .factory_notices import (
 from .factory_retry_policy import RetrySafety, condition_text
 from .models import (
     Approval,
+    CoworkerWorkType,
     ExecutionRequest,
     ExecutionRequestPhaseReport,
-    FactoryAutonomyWorkflow,
     FactoryCiObservation,
     FactoryMaintenanceEvent,
     FactoryScheduledItem,
@@ -665,33 +666,23 @@ async def _views(
         return []
     now = (await session.execute(select(func.now()))).scalar_one()
     ids = [item.id for item in items]
-    scheduled: dict[uuid.UUID, tuple[FactoryScheduledItem, set[int]]] = {}
-    for row, enrolled_id in (
-        await session.execute(
-            select(FactoryScheduledItem, FactoryAutonomyWorkflow.workflow_id)
-            .join(WorkItem, WorkItem.id == FactoryScheduledItem.work_item_id)
-            .outerjoin(
-                FactoryAutonomyWorkflow,
-                (FactoryAutonomyWorkflow.agent_id == WorkItem.agent_id)
-                & (FactoryAutonomyWorkflow.repo_kind == WorkItem.code_host_kind)
-                & (FactoryAutonomyWorkflow.repo_host == WorkItem.code_host_host)
-                & (FactoryAutonomyWorkflow.repo_project_id == WorkItem.repository_project_id)
-                & (
-                    FactoryAutonomyWorkflow.workflow_id.in_(
-                        [
-                            FactoryScheduledItem.wrapper_workflow_id,
-                            FactoryScheduledItem.child_workflow_id,
-                        ]
-                    )
-                ),
-            )
-            .where(FactoryScheduledItem.work_item_id.in_(ids))
+    scheduled: dict[uuid.UUID, FactoryScheduledItem] = {}
+    for scheduled_row in (
+        await session.scalars(
+            select(FactoryScheduledItem).where(FactoryScheduledItem.work_item_id.in_(ids))
         )
     ).all():
-        assert row.work_item_id is not None
-        entry = scheduled.setdefault(row.work_item_id, (row, set()))
-        if enrolled_id is not None:
-            entry[1].add(enrolled_id)
+        assert scheduled_row.work_item_id is not None
+        scheduled[scheduled_row.work_item_id] = scheduled_row
+    work_type_rows: dict[uuid.UUID, CoworkerWorkType] = {}
+    work_type_ids = {item.work_type_id for item in items if item.work_type_id is not None}
+    if work_type_ids:
+        for loaded in (
+            await session.scalars(
+                select(CoworkerWorkType).where(CoworkerWorkType.id.in_(work_type_ids))
+            )
+        ).all():
+            work_type_rows[loaded.id] = loaded
     requests: dict[uuid.UUID, list[ExecutionRequest]] = defaultdict(list)
     for req in (
         await session.scalars(
@@ -874,13 +865,22 @@ async def _views(
         )
         origin = scheduled.get(item.id)
         if origin is not None:
-            row, enrolled = origin
             view.origin = "ci_signal"
-            view.origin_workflow_id = (
-                row.child_workflow_id
-                if row.wrapper_workflow_id not in enrolled and row.child_workflow_id in enrolled
-                else row.wrapper_workflow_id
-            )
+            view.origin_workflow_id = origin.wrapper_workflow_id
+        view.team_id = item.team_id
+        view.autonomy_level_at_intake = item.autonomy_level_at_intake
+        if item.work_type_id is not None and item.work_type_source in (
+            "admitted",
+            "derived_backfill",
+        ):
+            work_type = work_type_rows.get(item.work_type_id)
+            if work_type is not None:
+                view.work_type = WorkItemWorkTypeOut(
+                    id=work_type.id,
+                    slug=work_type.slug,
+                    name=work_type.name,
+                    source=cast(Literal["admitted", "derived_backfill"], item.work_type_source),
+                )
         view.title = _title(comments[item.id], sequences)
         view.maintenance_history = maintenance[item.id]
         comment_row = latest_comment.get(item.id)
