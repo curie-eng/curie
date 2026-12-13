@@ -5,13 +5,33 @@ import importlib.util
 import json
 import uuid
 from pathlib import Path
-from typing import Any
+from typing import Any, get_args
 
 from curie_api.config import get_settings
 from curie_api.factory_decisions import ScheduledGovernedWorkItems
 from curie_api.main import create_app
+from curie_api.schemas.workitems import WorkItemOutcomeState
 from fastapi.testclient import TestClient
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+
+# The states the seeder produces, keyed by seeded item. The other two states of
+# WorkItemOutcomeState are not seeded: cancellation_requested needs a runtime
+# termination in flight and publishing a publication in progress, so a
+# hand-written row would not be a real one.
+SEEDED_STATES = {
+    "selected": "awaiting_approval",
+    "scheduled": "queued",
+    "published": "published",
+    "failed": "failed",
+    "cancelled": "cancelled",
+    "questions": "completed_unpublished",
+    "running": "running",
+    "waiting": "waiting",
+    "expired": "expired",
+}
+
+ALL_STATES = set(get_args(WorkItemOutcomeState))
+NOT_SEEDABLE_STATES = {"cancellation_requested", "publishing"}
 
 
 def test_factory_seed_exposes_console_facts(isolated_migration_db: Any, capsys: Any) -> None:
@@ -28,13 +48,38 @@ def test_factory_seed_exposes_console_facts(isolated_migration_db: Any, capsys: 
         response = client.get("/work-items", headers=headers)
         assert response.status_code == 200, response.text
         items = {item["id"]: item for item in response.json()["items"]}
-        assert set(items) == {ids["selected_work_item_id"], ids["scheduled_work_item_id"]}
+        assert set(items) == {
+            ids[key]
+            for key in (
+                "selected_work_item_id",
+                "scheduled_work_item_id",
+                "published_work_item_id",
+                "failed_work_item_id",
+                "cancelled_work_item_id",
+                "questions_work_item_id",
+                "running_work_item_id",
+                "waiting_work_item_id",
+                "expired_work_item_id",
+            )
+        }
+        states = {key: items[ids[f"{key}_work_item_id"]]["state"] for key in SEEDED_STATES}
+        assert states == SEEDED_STATES
+        assert set(SEEDED_STATES.values()) | NOT_SEEDABLE_STATES == ALL_STATES
+        published = items[ids["published_work_item_id"]]
+        assert published["pr"]["number"] == 5001
+        assert published["pr"]["status"] == "open"
+        assert items[ids["failed_work_item_id"]]["actionable_cause"].startswith("failed:")
+        assert items[ids["cancelled_work_item_id"]]["actionable_cause"].startswith("cancelled:")
+        questions = items[ids["questions_work_item_id"]]
+        assert [r["terminal_cause"] for r in questions["requests"]] == ["questions_asked"]
+        assert questions["pr"] is None
         assert items[ids["selected_work_item_id"]]["origin"] == "selected"
         assert items[ids["selected_work_item_id"]]["state"] == "awaiting_approval"
         assert items[ids["scheduled_work_item_id"]]["origin"] == "ci_signal"
         assert items[ids["scheduled_work_item_id"]]["origin_workflow_id"] == 7
         detail = client.get(f"/work-items/{ids['selected_work_item_id']}", headers=headers)
         assert detail.status_code == 200, detail.text
+        assert not set(SEEDED_STATES.values()) & NOT_SEEDABLE_STATES
         assert detail.json()["decision"]["url"]
         assert detail.json()["decision"]["state"] == "outstanding"
         schedules = client.get("/schedules", headers=headers)
