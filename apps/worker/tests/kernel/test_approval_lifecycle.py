@@ -4130,6 +4130,35 @@ def test_http_binding_reply_wire_gates_the_pause_post(make_harness) -> None:
         plain_notice: dict[str, Any] | None = None
         message_mode: str | None = None
 
+    class ReplyWire15Update(PreviousReplyUpdate):
+        pending_approval_id: str | None = None
+
+    def assert_pause_wire(posted: dict[str, Any], version: str | None, approval_id: str) -> None:
+        if version == "1.6":
+            assert posted["version"] == "1.6"
+            assert posted["pending_approval_id"] == approval_id
+            assert posted["approval_status"] == {
+                "approval_id": approval_id,
+                "request_id": None,
+                "approval_state": "pending",
+                "grant_state": None,
+                "approver_display_name": None,
+                "resource": None,
+                "level": None,
+                "duration": None,
+                "sequence": 1,
+            }
+            assert "delivery_id" not in posted
+        elif version == "1.5":
+            assert posted["version"] == "1.5"
+            assert posted["pending_approval_id"] == approval_id
+            # A closed 1.5 model still parses it: no approval_status key at all.
+            ReplyWire15Update.model_validate(posted)
+        else:
+            assert posted["version"] == "1.0"
+            assert "pending_approval_id" not in posted
+            PreviousReplyUpdate.model_validate(posted)
+
     class WireBinding(RoutedBinding):
         def __init__(
             self, version: str | None, endpoint: str, routes: dict[str, Any] | None = None,
@@ -4180,7 +4209,7 @@ def test_http_binding_reply_wire_gates_the_pause_post(make_harness) -> None:
         assert isinstance(sink, ReplySinkRouter)
         assert isinstance(sink._default, HttpReplyAdapter)
         try:
-            for version, want_id in (("1.5", True), (None, False)):
+            for version in ("1.6", "1.5", None):
                 bodies.clear()
                 async with make_harness(
                     approvals=RecordingApprovals(),
@@ -4193,15 +4222,8 @@ def test_http_binding_reply_wire_gates_the_pause_post(make_harness) -> None:
                     ))
                 updates = pause_updates("Approval requested")
                 assert updates, bodies
-                posted = updates[-1]
-                if want_id:
-                    assert posted["version"] == "1.5"
-                    assert posted["pending_approval_id"] == "appr-1"
-                else:
-                    assert posted["version"] == "1.0"
-                    assert "pending_approval_id" not in posted
-                    PreviousReplyUpdate.model_validate(posted)
-            for version, want_id in (("1.5", True), (None, False)):
+                assert_pause_wire(updates[-1], version, "appr-1")
+            for version in ("1.6", "1.5", None):
                 bodies.clear()
                 binding = _dm_binding()
                 binding.resolved = binding.resolved.model_copy(update={
@@ -4224,17 +4246,161 @@ def test_http_binding_reply_wire_gates_the_pause_post(make_harness) -> None:
                     await process(h, event, raw=raw_payload(event))
                 dm_updates = pause_updates("Awaiting approval")
                 assert dm_updates, bodies
-                posted = dm_updates[-1]
-                if want_id:
-                    assert posted["version"] == "1.5"
-                    assert posted["pending_approval_id"] == (
-                        "77777777-7777-4777-8777-777777777777"
-                    )
-                else:
-                    assert posted["version"] == "1.0"
-                    assert "pending_approval_id" not in posted
-                    PreviousReplyUpdate.model_validate(posted)
+                assert_pause_wire(
+                    dm_updates[-1], version, "77777777-7777-4777-8777-777777777777",
+                )
         finally:
+            await sink.aclose()
+            await server.close()
+
+    asyncio.run(go())
+
+
+@pytest.mark.parametrize("state", ["approved", "rejected", "expired"])
+def test_approval_status_after_the_pause_reaches_the_originating_route(
+    make_harness, state: str,
+) -> None:
+    """ADR 0309: a 1.6 binding's pause carries approval_status at sequence 1, and
+    the later transition, committed with its outbox row, is delivered by the
+    worker loop as a status-only update to the route the pause went to, with
+    the pause notice's ref and no answer text."""
+    from aiohttp import web
+    from aiohttp.test_utils import TestServer
+    from curie_worker.approval_status_delivery import (
+        ApprovalStatusDeliveryLoop,
+        PostgresApprovalStatusStore,
+    )
+    from curie_worker.binding import ResolvedDeployment
+    from curie_worker.reply_sink import ReplySinkRouter, build_reply_sink
+    from sqlalchemy import text
+
+    from ..approval_status_fixtures import (
+        Seeded,
+        database,
+        drop_agent,
+        seed_approval,
+        transition,
+    )
+    from ..test_worker_reply_sink_mut import _config
+
+    approval_id = uuid.uuid4()
+
+    class UuidApprovals(RecordingApprovals):
+        async def create(self, request: ApprovalRequest, *, budget_s: float = 120):  # noqa: ANN201
+            await super().create(request, budget_s=budget_s)
+            return CreatedApproval(id=str(approval_id), status="pending")
+
+    class WireBinding(RoutedBinding):
+        def __init__(self, endpoint: str, routes: dict[str, Any]) -> None:
+            super().__init__(routes)
+            self.endpoint = endpoint
+
+        async def resolve(self, kind: str, adapter: str | None, channel: str):  # noqa: ANN201
+            resolved = await super().resolve(kind, adapter, channel)
+            assert isinstance(resolved, ResolvedDeployment)
+            return resolved.model_copy(update={
+                "endpoint": self.endpoint, "adapter": _MAIL_ADAPTER, "reply_wire_version": "1.6",
+            })
+
+    async def go() -> None:
+        bodies: list[dict[str, Any]] = []
+
+        async def accept(request: web.Request) -> web.Response:
+            bodies.append(await request.json())
+            return web.json_response({"ref": "msg-paused"})
+
+        app = web.Application()
+        app.router.add_post("/reply", accept)
+        server = TestServer(app)
+        await server.start_server()
+        url = str(server.make_url("/reply"))
+        sink = build_reply_sink(_config(adapter_credentials={_MAIL_ADAPTER: "test-egress-secret"}))
+        assert isinstance(sink, ReplySinkRouter)
+        agent_id: uuid.UUID | None = None
+        try:
+            approvals = UuidApprovals()
+            async with database() as engine, make_harness(
+                approvals=approvals,
+                binding=WireBinding(url, {"confirm": _LISTED_EMAIL_ROUTE}),
+                sink=sink,
+            ) as h:
+                h.runner.default_script = _awaiting_routed_script("Ship the patch", "confirm")
+                event = _email_qevent("please ship", thread=f"th-status-{state}")
+                handle = event.reply_handle.model_copy(update={"endpoint": url})
+                await h.kernel.process_event(event.model_copy(update={"reply_handle": handle}))
+                [pause] = [
+                    body for body in bodies
+                    if body.get("event") == "reply.update" and "approval_status" in body
+                ]
+                assert pause["approval_status"]["approval_id"] == str(approval_id)
+                assert pause["approval_status"]["sequence"] == 1
+                assert pause["approval_status"]["approval_state"] == "pending"
+                target = pause["target"]
+                # The row's placeholder is the turn's ref when the approval was
+                # created; with none, the pause notice's minted ref is remembered.
+                placeholder = approvals.requests[-1].reply_placeholder
+                notice_ref = placeholder or await h.card_store.read_notice_ref(str(approval_id))
+                assert notice_ref is not None
+
+                # The approval row the API holds for this pause, on the same route.
+                agent_id = uuid.uuid4()
+                async with engine.begin() as connection:
+                    await connection.execute(
+                        text("INSERT INTO curie.agents (id, name) VALUES (:id, :name)"),
+                        {"id": agent_id, "name": f"status-{agent_id.hex[:8]}"},
+                    )
+                    await connection.execute(
+                        text(
+                            "INSERT INTO curie.agent_channels (id, agent_id, kind, address, "
+                            "endpoint, adapter, reply_wire_version) VALUES (:id, :agent_id, "
+                            ":kind, :address, :endpoint, :adapter, '1.6')"
+                        ),
+                        {
+                            "id": uuid.uuid4(), "agent_id": agent_id, "kind": target["kind"],
+                            "address": target["address"], "endpoint": url,
+                            "adapter": _MAIL_ADAPTER,
+                        },
+                    )
+                seeded = Seeded(
+                    agent_id=agent_id, binding_id=uuid.uuid4(), kind=target["kind"],
+                    address=target["address"],
+                )
+                await seed_approval(
+                    engine, seeded, endpoint=url, approval_id=approval_id,
+                    conversation_id=target["conversation_id"], placeholder=placeholder,
+                    adapter=_MAIL_ADAPTER,
+                )
+                delivery_id = await transition(
+                    engine, approval_id, state,
+                    **({"approver_display_name": "Ada Example"} if state != "expired" else {}),
+                )
+                assert delivery_id is not None
+                bodies.clear()
+                loop = ApprovalStatusDeliveryLoop(
+                    store=PostgresApprovalStatusStore(
+                        engine, schema="curie", lease_owner="worker-kernel-status",
+                    ),
+                    replies=sink,
+                    notice_refs=h.card_store,
+                )
+                assert await loop.deliver_one()
+                assert not await loop.deliver_one()
+            [update] = bodies
+            assert update["version"] == "1.6"
+            assert update["event"] == "reply.update"
+            assert update["delivery_id"] == str(delivery_id)
+            assert update["target"] == {**target, "reply_ref": notice_ref}
+            assert not {"text", "message", "settled", "nav", "pending_approval_id"} & set(update)
+            assert update["approval_status"]["approval_id"] == str(approval_id)
+            assert update["approval_status"]["approval_state"] == state
+            assert update["approval_status"]["sequence"] == 2
+            assert update["approval_status"]["approver_display_name"] == (
+                None if state == "expired" else "Ada Example"
+            )
+        finally:
+            if agent_id is not None:
+                async with database() as engine:
+                    await drop_agent(engine, agent_id)
             await sink.aclose()
             await server.close()
 

@@ -268,6 +268,35 @@ it. Set `reply_wire_version` to `"1.5"` when you add the HTTP binding
 adapter models the field. A later move keeps the stored value. Changing it
 is a remove and an add.
 
+Version `"1.6"`
+([ADR-0309](../adr/0309-structured-approval-and-grant-status-on-reply-wire.md))
+adds structured approval state on `reply.update` as `approval_status`:
+`approval_id`, `request_id`, `approval_state` (`pending`, `approved`,
+`rejected`, `withdrawn` or `expired`), `grant_state` (only with `approved`),
+`approver_display_name` (only on `approved` and `rejected`, and null when the
+approver has no display name), `resource`, `level`, `duration` and `sequence`.
+Set the binding's `reply_wire_version` to `"1.6"` to receive it; a NULL or
+`"1.5"` binding keeps its exact prior bodies. A 1.6 `reply.update` takes one
+of two shapes:
+
+1. The **pause notice** is the 1.5 notice (`text` and `pending_approval_id`)
+   plus `approval_status` with `approval_state` `pending` and `sequence` 1. It
+   carries no `delivery_id`; dedupe a retry on `approval_id` and `sequence`.
+2. A **status-only update** reports each later transition. It carries a
+   `delivery_id`, `approval_status` with `sequence` 2 or more, and no answer
+   field at all (`text`, `message`, `settled` and `nav` are absent, not null).
+   It can arrive after `turn.completed`. `target.reply_ref` is the pause
+   notice's ref, or null when none was kept; then key the status on
+   `conversation_id` and `approval_id`.
+
+Branch on `approval_status` first, as on `progress`, so a status-only update
+never replaces or clears answer text. Dedupe on `delivery_id`, ignore any
+`sequence` at or below the last you applied for that approval, and answer 200
+with `{"ref": ...}`. The worker retries a failed delivery with the same
+`delivery_id` up to 5 attempts in total; a 4xx other than 408 or 429 ends it
+at once. Moving the binding back to `"1.5"` or NULL drops any update still
+owed.
+
 Version `"1.1"`
 ([ADR-0130](../adr/0130-deliberate-progress-is-bounded-durable-channel-state.md))
 adds two optional fields to `reply.update` and `reply.post` and nothing else. A
