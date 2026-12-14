@@ -9402,3 +9402,52 @@ def test_auto_policy_owes_its_decision_to_a_reply_wire_1_6_route(
     assert (outbox[0]["sequence"], outbox[0]["status"]) == (2, "pending")
     assert outbox[0]["payload"]["approval_state"] == "approved"
     assert outbox[0]["payload"]["approver_display_name"] is None
+
+
+def test_concurrent_auto_policy_deliveries_of_one_dedupe_key_are_arbitrated(
+    publication_stack: tuple[TestClient, str],
+    auth_headers: dict[str, str],
+    clean_db: None,
+) -> None:
+    """Two deliveries sharing a dedupe key, for two conversations, on two threads.
+    Each passes its opening replay lookup before the other commits, so the
+    loser's first colliding write is the automatic decision's outbox flush, which
+    sits under the replay arbitration: one 201 and one 409, never a 500."""
+
+    client, _ = publication_stack
+    deployment = _create_deployment(client, auth_headers)
+    _set_publication_policy(
+        client,
+        auth_headers,
+        deployment["agent_id"],
+        {"publication_policy": "auto", "publication_branch_prefix": "factory/"},
+    )
+    payloads = [
+        _publication_payload(
+            deployment["id"],
+            conversation_id=f"thread-auto-race-{index}-{uuid.uuid4().hex[:6]}",
+            dedupe_key="auto-race",
+        )
+        for index in range(2)
+    ]
+    for payload in payloads:
+        selected = client.post(
+            f"/v1/internal/workspaces/{payload['deployment_id']}/selection",
+            json={
+                "conversation_id": _workspace_identity(payload),
+                "author": payload["author"],
+                "repo_full_name": payload["repo_full_name"],
+            },
+            headers=WORKER_HEADERS,
+        )
+        assert selected.status_code == 200, selected.text
+
+    def attempt(payload: dict[str, Any]) -> Any:
+        return client.post("/v1/internal/publications", json=payload, headers=WORKER_HEADERS)
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        responses = list(pool.map(attempt, payloads))
+
+    assert sorted(response.status_code for response in responses) == [201, 409], [
+        (response.status_code, response.text[:200]) for response in responses
+    ]

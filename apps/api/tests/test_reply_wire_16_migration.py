@@ -139,3 +139,54 @@ def test_the_outbox_row_shape_refuses_what_the_delivery_loop_cannot_settle(
         with pytest.raises(IntegrityError):
             insert(**bad)
     insert(sequence=3, status="delivered", attempts=5, terminal_at=_SETTLED)
+
+
+def test_an_upgrade_that_timed_out_on_the_binding_lock_reruns_cleanly(
+    isolated_migration_db: IsolatedMigrationDb,
+) -> None:
+    """A deploy whose upgrade lost the binding table lock retries to completion."""
+
+    import asyncio
+    import threading
+
+    from curie_api.config import get_settings
+    from sqlalchemy import text
+    from sqlalchemy.ext.asyncio import create_async_engine
+    from sqlalchemy.pool import NullPool
+
+    isolated_migration_db.at(BELOW)
+    url = get_settings().database_url
+    locked = threading.Event()
+    release = threading.Event()
+
+    def hold_binding_lock() -> None:
+        async def run() -> None:
+            engine = create_async_engine(url, poolclass=NullPool)
+            try:
+                async with engine.connect() as connection:
+                    await connection.execute(
+                        text("LOCK TABLE curie.agent_channels IN ACCESS SHARE MODE")
+                    )
+                    locked.set()
+                    await asyncio.to_thread(release.wait, 120)
+                    await connection.rollback()
+            finally:
+                await engine.dispose()
+
+        asyncio.run(run())
+
+    holder = threading.Thread(target=hold_binding_lock)
+    holder.start()
+    try:
+        assert locked.wait(30)
+        with pytest.raises(DBAPIError, match="lock timeout"):
+            command.upgrade(alembic_config(), REVISION)
+        assert stamped_revision() == BELOW
+    finally:
+        release.set()
+        holder.join(60)
+
+    command.upgrade(alembic_config(), REVISION)
+    assert stamped_revision() == REVISION
+    assert _outbox_exists()
+    _binding("1.6")

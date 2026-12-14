@@ -265,11 +265,12 @@ class HttpReplyAdapter:
                 status = response.status
                 try:
                     payload = await read_capped_ack(response, endpoint)
-                except (OversizedAdapterResponseError, aiohttp.ClientPayloadError):
+                except (OversizedAdapterResponseError, aiohttp.ClientError, TimeoutError):
                     if status < 400:
                         raise
-                    # The status already refused the delivery; an unreadable
-                    # error body must not turn that refusal into a transient fault.
+                    # The status already refused the delivery; an error body
+                    # that is too large, broken or never finishes arriving must
+                    # not turn that refusal into a transient fault.
                     rejected = RejectedAdapterResponseError(
                         f"adapter endpoint {redacted_endpoint(endpoint)} answered "
                         f"{status}; the delivery failed"

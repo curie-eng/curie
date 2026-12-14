@@ -28,8 +28,28 @@ depends_on: str | Sequence[str] | None = None
 
 
 def upgrade() -> None:
-    # The outbox is new, so creating it locks only itself and, briefly, the
-    # approvals row lock its foreign key needs.
+    # The check swap and its validation run first, each committing on its own
+    # (both are idempotent, so a rerun after a lock timeout repeats them
+    # safely). The ACCESS EXCLUSIVE swap is released before the validation scan,
+    # which holds only SHARE UPDATE EXCLUSIVE and never blocks binding reads.
+    with op.get_context().autocommit_block():
+        op.execute("SET lock_timeout = '15000ms'")
+        try:
+            op.execute("""
+                ALTER TABLE curie.agent_channels
+                    DROP CONSTRAINT IF EXISTS agent_channels_reply_wire_version_ck,
+                    ADD CONSTRAINT agent_channels_reply_wire_version_ck CHECK (
+                        reply_wire_version IS NULL OR reply_wire_version IN ('1.5', '1.6')
+                    ) NOT VALID
+            """)
+            op.execute(
+                "ALTER TABLE curie.agent_channels "
+                "VALIDATE CONSTRAINT agent_channels_reply_wire_version_ck"
+            )
+        finally:
+            op.execute("RESET lock_timeout")
+    # The outbox and the version stamp then commit together, so a failure
+    # before that point leaves no table behind for a rerun to collide with.
     op.execute("SET LOCAL lock_timeout = '15000ms'")
     op.create_table(
         "approval_status_outbox",
@@ -85,25 +105,6 @@ def upgrade() -> None:
         schema="curie",
         postgresql_where=sa.text("status = 'pending'"),
     )
-    # The check swap and its validation each commit on their own, so the
-    # ACCESS EXCLUSIVE swap is released before the validation scan, which then
-    # holds only SHARE UPDATE EXCLUSIVE and never blocks binding reads.
-    with op.get_context().autocommit_block():
-        op.execute("SET lock_timeout = '15000ms'")
-        try:
-            op.execute("""
-                ALTER TABLE curie.agent_channels
-                    DROP CONSTRAINT IF EXISTS agent_channels_reply_wire_version_ck,
-                    ADD CONSTRAINT agent_channels_reply_wire_version_ck CHECK (
-                        reply_wire_version IS NULL OR reply_wire_version IN ('1.5', '1.6')
-                    ) NOT VALID
-            """)
-            op.execute(
-                "ALTER TABLE curie.agent_channels "
-                "VALIDATE CONSTRAINT agent_channels_reply_wire_version_ck"
-            )
-        finally:
-            op.execute("RESET lock_timeout")
 
 
 def downgrade() -> None:

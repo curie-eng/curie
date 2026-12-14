@@ -36,6 +36,7 @@ sys.path.insert(0, str(Path(__file__).parent))
 from approval_status_fixtures import (  # noqa: E402
     ADAPTER,
     ADAPTER_SECRET,
+    STALLED_BODY,
     adapter_endpoint,
     database,
     drop_agent,
@@ -434,5 +435,32 @@ def test_a_failed_delivery_never_persists_endpoint_credentials() -> None:
                 await adapter.aclose()
                 for agent_id in agents:
                     await drop_agent(engine, agent_id)
+
+    asyncio.run(go())
+
+
+def test_a_refusal_whose_body_never_finishes_fails_on_its_first_attempt() -> None:
+    """A 422 whose body read times out is still a refusal: failed at once, no retry."""
+
+    async def go() -> None:
+        async with database() as engine, adapter_endpoint() as endpoint:
+            seeded = await seed_binding(engine, endpoint=endpoint.url, wire="1.6")
+            adapter = HttpReplyAdapter({ADAPTER: ADAPTER_SECRET}, timeout_s=1.0)
+            try:
+                approval_id = await seed_approval(engine, seeded, endpoint=endpoint.url)
+                await transition(engine, approval_id, "rejected")
+                endpoint.statuses = [(422, STALLED_BODY)]
+                loop = _loop(engine, adapter)
+                assert await loop.deliver_one()
+                await make_due(engine, approval_id)
+                assert not await loop.deliver_one()
+                assert len(endpoint.bodies) == 1
+                [row] = await outbox(engine, approval_id)
+                assert (row["status"], row["attempts"], row["terminal_reason"]) == (
+                    "failed", 1, "refused",
+                )
+            finally:
+                await adapter.aclose()
+                await drop_agent(engine, seeded.agent_id)
 
     asyncio.run(go())

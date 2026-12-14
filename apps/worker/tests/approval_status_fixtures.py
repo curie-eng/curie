@@ -11,6 +11,7 @@ Every identifier is a placeholder.
 
 from __future__ import annotations
 
+import asyncio
 import os
 import uuid
 from collections.abc import AsyncIterator
@@ -32,6 +33,8 @@ DB_URL = os.environ.get(
 ADAPTER = "webchat-example"
 ADAPTER_SECRET = "test-webchat-egress-secret"
 SECRET_HEADER = "X-Curie-Adapter-Secret"
+STALLED_BODY = "__stalled_body__"
+"""A scripted detail that sends the status, then never finishes the body."""
 
 
 @dataclass
@@ -49,6 +52,15 @@ class AdapterEndpoint:
         self.secrets.append(request.headers.get(SECRET_HEADER))
         scripted = self.statuses.pop(0) if self.statuses else 200
         status, detail = scripted if isinstance(scripted, tuple) else (scripted, "scripted failure")
+        if detail == STALLED_BODY:
+            # The status and headers arrive; the body never finishes.
+            response = web.StreamResponse(
+                status=status, headers={"Content-Type": "application/json"}
+            )
+            await response.prepare(request)
+            await response.write(b'{"detail": "')
+            await asyncio.Event().wait()
+            return response
         if status >= 400:
             return web.json_response({"detail": detail}, status=status)
         return web.json_response({"ref": "msg-adapter"})
