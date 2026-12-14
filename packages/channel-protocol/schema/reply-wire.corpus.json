@@ -638,10 +638,6 @@
           "reply_ref": "msg_example_1"
         },
         "event": "reply.update",
-        "text": null,
-        "message": null,
-        "settled": null,
-        "nav": null,
         "delivery_id": "00000000-0000-4000-8000-000000000061",
         "approval_status": {
           "approval_id": "5f0c2a8e-1d7b-4c3e-9a61-2b7f0d4e8c19",
@@ -667,10 +663,6 @@
           "reply_ref": "msg_example_1"
         },
         "event": "reply.update",
-        "text": null,
-        "message": null,
-        "settled": null,
-        "nav": null,
         "delivery_id": "00000000-0000-4000-8000-000000000062",
         "approval_status": {
           "approval_id": "5f0c2a8e-1d7b-4c3e-9a61-2b7f0d4e8c19",
@@ -696,10 +688,6 @@
           "reply_ref": null
         },
         "event": "reply.update",
-        "text": null,
-        "message": null,
-        "settled": null,
-        "nav": null,
         "delivery_id": "00000000-0000-4000-8000-000000000063",
         "approval_status": {
           "approval_id": "5f0c2a8e-1d7b-4c3e-9a61-2b7f0d4e8c19",
@@ -725,10 +713,6 @@
           "reply_ref": "msg_example_1"
         },
         "event": "reply.update",
-        "text": null,
-        "message": null,
-        "settled": null,
-        "nav": null,
         "delivery_id": "00000000-0000-4000-8000-000000000064",
         "approval_status": {
           "approval_id": "5f0c2a8e-1d7b-4c3e-9a61-2b7f0d4e8c19",

@@ -23,16 +23,13 @@ native id, a principal id or an email address.
 from __future__ import annotations
 
 import uuid
-from typing import TYPE_CHECKING, Literal
+from typing import Literal
 
 from channel_protocol.reply import APPROVAL_STATUS_REPLY_WIRE_VERSION, ApprovalStatusUpdate
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from .models import AgentChannel, Approval, ApprovalStatusOutbox, Principal
-
-if TYPE_CHECKING:
-    from .approval_auth import AuthenticatedApprovalPrincipal
 
 ApprovalTransitionState = Literal["approved", "rejected", "withdrawn", "expired"]
 GrantTransitionState = Literal["applied", "revoked", "expired", "failed"]
@@ -130,22 +127,23 @@ async def enqueue_approval_status(
 
 
 async def approver_display_name(
-    session: AsyncSession, principal: AuthenticatedApprovalPrincipal
+    session: AsyncSession, *, principal_id: uuid.UUID | None, tenant_id: uuid.UUID | str | None
 ) -> str | None:
     """The verified approver's display name, or None (ADR 0309 decision 5.3).
 
-    Only a principal whose credential names a verified ``principal_id`` (today,
-    a console session) has a name, read from that principal in its own tenant.
-    Everything else, and a blank name, is None: never the subject, a native id
-    or an email address.
+    ``principal_id`` is the principal the resolving path verified as the
+    approver (a console session's principal, or the approver principal the
+    identity runtime applied on a signed answer), read only within
+    ``tenant_id``. No verified principal, and a blank name, is None: never the
+    subject, a native id or an email address.
     """
 
-    if principal.principal_id is None or principal.tenant_id is None:
+    if principal_id is None or tenant_id is None:
         return None
     name = await session.scalar(
         select(Principal.display_name).where(
-            Principal.id == principal.principal_id,
-            Principal.tenant_id == principal.tenant_id,
+            Principal.id == principal_id,
+            Principal.tenant_id == uuid.UUID(str(tenant_id)),
         )
     )
     if name is None or not name.strip():

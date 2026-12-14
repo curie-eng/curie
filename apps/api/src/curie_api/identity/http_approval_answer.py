@@ -1437,7 +1437,9 @@ async def answer_listed_http_approval(
             ))
             await enqueue_approval_status(
                 writer, row.id, approval_state=decision,
-                approver_display_name=await approver_display_name(writer, principal),
+                approver_display_name=await approver_display_name(
+                    writer, principal_id=principal.principal_id, tenant_id=principal.tenant_id,
+                ),
             )
             await writer.commit()
     return row
@@ -1743,7 +1745,13 @@ async def _decide(
                 approval_state=(
                     "approved" if answer.decision == ApprovalStatus.approved else "rejected"
                 ),
-                approver_display_name=await approver_display_name(writer, principal),
+                # The approver the identity runtime verified, not the adapter
+                # that relayed the answer.
+                approver_display_name=await approver_display_name(
+                    writer,
+                    principal_id=composition.applications["approver"].principal_id,
+                    tenant_id=actor.registration.tenant_id,
+                ),
             )
             await writer.flush()
             await writer.commit()

@@ -984,7 +984,9 @@ async def resolve_approval(
             await _audit("denied", authorized=False, reason=decision.reason)
             raise HTTPException(status.HTTP_403_FORBIDDEN, decision.reason)
 
-    display_name = await approver_display_name(session, principal)
+    display_name = await approver_display_name(
+        session, principal_id=principal.principal_id, tenant_id=principal.tenant_id
+    )
     with operation_span(
         "curie.approval.resolve",
         kind=SpanKind.INTERNAL,

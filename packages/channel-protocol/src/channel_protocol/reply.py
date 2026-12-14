@@ -142,6 +142,13 @@ _OPTIONAL_WIRE_FIELDS = (
     "delivery_id", "progress", "text_mode", "message_mode", "audience_user", "plain_notice",
     "pending_approval_id", "approval_status",
 )
+# The reply wire 1.0 answer fields a 1.6 status-only update leaves out of its body
+# entirely (ADR 0309 status-only form), where every other update serializes them as null.
+_STATUS_ONLY_ABSENT_FIELDS = ("text", "message", "settled", "nav")
+_STATUS_ONLY_FORBIDDEN_FIELDS = (
+    *_STATUS_ONLY_ABSENT_FIELDS, "progress", "text_mode", "plain_notice",
+    "pending_approval_id", "message_mode",
+)
 _DELIVERY_ID_DESCRIPTION = (
     "Reply wire 1.1. The platform-minted idempotency key of this one post or edit; "
     "a retry of an ambiguous attempt carries the same value. Outbound, and unrelated "
@@ -352,6 +359,12 @@ class _DeliveredEvent(_ReplyEventBase):
         for name in _OPTIONAL_WIRE_FIELDS:
             if getattr(self, name, None) is None:
                 body.pop(name, None)
+        if (
+            getattr(self, "approval_status", None) is not None
+            and getattr(self, "delivery_id", None) is not None
+        ):
+            for name in _STATUS_ONLY_ABSENT_FIELDS:
+                body.pop(name, None)
         return body
 
 
@@ -449,20 +462,8 @@ class ReplyUpdate(_DeliveredEvent):
                     "a status-only update carries a sequence of 2 or more; "
                     "the sequence 1 pause notice carries no delivery_id",
                 )
-            if any(
-                value is not None
-                for value in (
-                    self.text,
-                    self.message,
-                    self.settled,
-                    self.nav,
-                    self.progress,
-                    self.text_mode,
-                    self.plain_notice,
-                    self.pending_approval_id,
-                    self.message_mode,
-                )
-            ):
+            # Present at all, even as an explicit null, is refused.
+            if self.model_fields_set.intersection(_STATUS_ONLY_FORBIDDEN_FIELDS):
                 raise PydanticCustomError(
                     "approval_status_not_an_answer",
                     "a status-only update carries no text, message, settled, nav, "

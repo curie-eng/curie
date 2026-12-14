@@ -19,10 +19,16 @@ Per row, in order:
 2. A route whose adapter does not declare reply wire 1.6 (the Slack sink, the
    cluster message relay) drops the row (``adapter_unsupported``).
 3. Otherwise the update is sent. Success marks it ``delivered``. A refusal no
-   retry can change (an unaddressable target, a deleted thread, or a 4xx other
-   than 408 and 429) marks it ``failed`` at once. Any other failure counts an
+   retry can change (a 4xx other than 408 and 429, including an unaddressable
+   target, a deleted thread and a missing adapter credential) marks it
+   ``failed`` at once. Any other failure counts an
    attempt and backs off exponentially; the fifth failed attempt marks it
    ``failed`` with its last error.
+
+An attempt is counted when its lease is taken, before anything is sent, so a
+worker that dies mid-send still spends one of the five. A row whose fifth
+lease expires unsettled is marked ``failed`` (``retry_limit``) by the next
+claim instead of being sent a sixth time.
 
 A retry reuses the row's ``delivery_id`` and ``sequence``, which adapters
 dedupe and order on. A row is never sent while an earlier ``sequence`` of the
@@ -47,9 +53,8 @@ from channel_protocol.reply import (
     ReplyUpdate,
 )
 from curie_channel_gateway.reply_errors import (
-    DeletedReplyTargetError,
-    InvalidReplyTargetError,
     RejectedAdapterResponseError,
+    reply_error_response,
 )
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncEngine
@@ -102,16 +107,19 @@ class ApprovalStatusWork:
 
 
 def is_refusal(exc: BaseException) -> bool:
-    """Whether a delivery error is one no retry can change."""
+    """Whether a delivery error is one no retry can change.
 
-    if isinstance(exc, (InvalidReplyTargetError, DeletedReplyTargetError)):
-        return True
-    if isinstance(exc, RejectedAdapterResponseError):
-        status = exc.status
-        return (
-            status is not None and 400 <= status < 500 and status not in _RETRYABLE_CLIENT_STATUSES
-        )
-    return False
+    The status is the one the adapter answered when the sender recorded it,
+    else the status the gateway's error table gives the error's type (a
+    missing adapter credential is 403, an unaddressable target 400). A 4xx
+    other than 408 and 429 is a refusal; a 5xx, a connection failure or an
+    unmapped error is transient.
+    """
+
+    status = exc.status if isinstance(exc, RejectedAdapterResponseError) else None
+    if status is None and isinstance(exc, Exception):
+        status, _ = reply_error_response(exc)
+    return status is not None and 400 <= status < 500 and status not in _RETRYABLE_CLIENT_STATUSES
 
 
 def backoff(attempts: int, *, base_seconds: float = 2.0, cap_seconds: float = 300.0) -> timedelta:
@@ -168,6 +176,7 @@ class PostgresApprovalStatusStore:
               FROM {self._outbox} o
               JOIN {self._approvals} a ON a.id = o.approval_id
              WHERE o.status = 'pending'
+               AND o.attempts < :max_attempts
                AND o.next_attempt_at <= now()
                AND (o.lease_expires_at IS NULL OR o.lease_expires_at < now())
                AND NOT EXISTS (
@@ -181,32 +190,58 @@ class PostgresApprovalStatusStore:
              LIMIT 1
             """
         )
+        exhausted = text(
+            f"""
+            UPDATE {self._outbox}
+               SET status = 'failed',
+                   terminal_at = now(),
+                   terminal_reason = :reason,
+                   last_error = COALESCE(last_error, 'lease expired unsettled'),
+                   lease_owner = NULL,
+                   lease_expires_at = NULL,
+                   updated_at = now()
+             WHERE status = 'pending'
+               AND attempts >= :max_attempts
+               AND lease_expires_at < now()
+            """
+        )
         lease = text(
             f"""
             UPDATE {self._outbox}
                SET lease_owner = :owner,
                    lease_expires_at = now() + :lease,
+                   attempts = attempts + 1,
                    updated_at = now()
              WHERE delivery_id = :delivery_id AND status = 'pending'
+         RETURNING attempts
             """
         )
         async with self._engine.begin() as connection:
-            row = (await connection.execute(claim)).mappings().first()
+            await connection.execute(
+                exhausted, {"reason": FAILED_RETRY_LIMIT, "max_attempts": MAX_ATTEMPTS}
+            )
+            row = (
+                (await connection.execute(claim, {"max_attempts": MAX_ATTEMPTS}))
+                .mappings()
+                .first()
+            )
             if row is None:
                 return None
-            await connection.execute(
-                lease,
-                {
-                    "owner": self._lease_owner,
-                    "lease": timedelta(seconds=self._lease_seconds),
-                    "delivery_id": row["delivery_id"],
-                },
-            )
+            attempts = (
+                await connection.execute(
+                    lease,
+                    {
+                        "owner": self._lease_owner,
+                        "lease": timedelta(seconds=self._lease_seconds),
+                        "delivery_id": row["delivery_id"],
+                    },
+                )
+            ).scalar_one()
         return ApprovalStatusWork(
             delivery_id=uuid.UUID(str(row["delivery_id"])),
             approval_id=uuid.UUID(str(row["approval_id"])),
             sequence=int(row["sequence"]),
-            attempts=int(row["attempts"]),
+            attempts=int(attempts),
             approval_status=ApprovalStatusUpdate.model_validate(row["payload"]),
             reply_kind=str(row["reply_kind"]),
             reply_channel=str(row["reply_channel"]),
@@ -246,9 +281,7 @@ class PostgresApprovalStatusStore:
     async def mark_delivered(self, work: ApprovalStatusWork) -> None:
         await self._settle(
             work,
-            "status = 'delivered', terminal_at = now(), last_error = NULL, "
-            "attempts = LEAST(attempts + 1, :max_attempts)",
-            max_attempts=MAX_ATTEMPTS,
+            "status = 'delivered', terminal_at = now(), last_error = NULL",
         )
 
     async def mark_dropped(self, work: ApprovalStatusWork, *, reason: str) -> None:
@@ -261,24 +294,22 @@ class PostgresApprovalStatusStore:
     async def record_failure(
         self, work: ApprovalStatusWork, *, error: str, refused: bool
     ) -> str:
-        """Count one failed attempt; returns the row's status afterwards."""
+        """Settle one failed attempt (counted at claim); returns the row's status afterwards."""
 
-        attempts = work.attempts + 1
+        attempts = work.attempts
         terminal = refused or attempts >= MAX_ATTEMPTS
         if terminal:
             await self._settle(
                 work,
                 "status = 'failed', terminal_at = now(), terminal_reason = :reason, "
-                "attempts = :attempts, last_error = :error",
+                "last_error = :error",
                 reason=FAILED_REFUSED if refused else FAILED_RETRY_LIMIT,
-                attempts=attempts,
                 error=error[:2000],
             )
             return "failed"
         await self._settle(
             work,
-            "attempts = :attempts, last_error = :error, next_attempt_at = now() + :wait",
-            attempts=attempts,
+            "last_error = :error, next_attempt_at = now() + :wait",
             error=error[:2000],
             wait=backoff(attempts, base_seconds=self._backoff_base),
         )

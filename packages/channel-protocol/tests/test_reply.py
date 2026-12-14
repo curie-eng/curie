@@ -439,11 +439,22 @@ def test_approval_status_only_update_round_trips_with_no_answer_fields() -> None
     )
     wire = json.loads(event.model_dump_json())
     assert wire["approval_status"]["approval_state"] == "approved"
-    # The 1.0 answer fields stay null, as on a 1.1 progress body; every newer
-    # answer field is omitted.
-    assert wire["text"] is None and wire["message"] is None
-    assert not {"pending_approval_id", "text_mode", "plain_notice", "progress"} & set(wire)
+    # Every answer field is absent from the body, the reply wire 1.0 ones included.
+    assert not {
+        "text", "message", "settled", "nav", "progress", "text_mode", "plain_notice",
+        "pending_approval_id", "message_mode",
+    } & set(wire)
     assert _round_trip(event) == event
+
+
+@pytest.mark.parametrize("field", ["text", "message", "settled", "nav", "pending_approval_id"])
+def test_approval_status_only_update_refuses_an_answer_field_even_as_null(field: str) -> None:
+    body = _body(
+        delivery_id=_DELIVERY,
+        approval_status=_status(approval_state="rejected", sequence=2),
+    )
+    body[field] = None
+    assert "approval_status_not_an_answer" in _refusal(body)
 
 
 def test_approval_status_grant_state_rides_only_on_approved() -> None:

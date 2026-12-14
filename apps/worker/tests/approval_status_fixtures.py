@@ -38,7 +38,8 @@ SECRET_HEADER = "X-Curie-Adapter-Secret"
 class AdapterEndpoint:
     """A channel adapter endpoint that records each body and answers scripted statuses."""
 
-    statuses: list[int] = field(default_factory=list)
+    # Each entry is a status, or a (status, detail) pair for a mapped refusal.
+    statuses: list[int | tuple[int, str]] = field(default_factory=list)
     bodies: list[dict[str, Any]] = field(default_factory=list)
     secrets: list[str | None] = field(default_factory=list)
     url: str = ""
@@ -46,9 +47,10 @@ class AdapterEndpoint:
     async def handle(self, request: web.Request) -> web.Response:
         self.bodies.append(await request.json())
         self.secrets.append(request.headers.get(SECRET_HEADER))
-        status = self.statuses.pop(0) if self.statuses else 200
+        scripted = self.statuses.pop(0) if self.statuses else 200
+        status, detail = scripted if isinstance(scripted, tuple) else (scripted, "scripted failure")
         if status >= 400:
-            return web.json_response({"detail": "scripted failure"}, status=status)
+            return web.json_response({"detail": detail}, status=status)
         return web.json_response({"ref": "msg-adapter"})
 
 

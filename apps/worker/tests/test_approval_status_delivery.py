@@ -17,6 +17,7 @@ import sys
 import uuid
 from pathlib import Path
 
+import pytest
 from channel_protocol.reply import ReplyEvent
 from curie_channel_gateway.reply_transport import HttpReplyAdapter
 from curie_worker.approval_status_delivery import (
@@ -90,10 +91,6 @@ def test_a_resolved_approval_is_delivered_as_a_status_only_update_to_its_stored_
                         "reply_ref": "msg-pause-1",
                     },
                     "event": "reply.update",
-                    "text": None,
-                    "message": None,
-                    "settled": None,
-                    "nav": None,
                     "delivery_id": str(delivery_id),
                     "approval_status": {
                         "approval_id": str(approval_id),
@@ -174,7 +171,12 @@ def test_five_failed_attempts_mark_the_row_failed_and_stop_sending() -> None:
     asyncio.run(go())
 
 
-def test_a_non_retryable_refusal_fails_the_row_at_once() -> None:
+@pytest.mark.parametrize(
+    "answer",
+    [422, (403, "missing_adapter_credential"), (400, "invalid_reply_target")],
+    ids=["unmapped-422", "missing-adapter-credential", "invalid-reply-target"],
+)
+def test_a_non_retryable_refusal_fails_the_row_at_once(answer: int | tuple[int, str]) -> None:
     async def go() -> None:
         async with database() as engine, adapter_endpoint() as endpoint:
             seeded = await seed_binding(engine, endpoint=endpoint.url, wire="1.6")
@@ -182,7 +184,7 @@ def test_a_non_retryable_refusal_fails_the_row_at_once() -> None:
             try:
                 approval_id = await seed_approval(engine, seeded, endpoint=endpoint.url)
                 await transition(engine, approval_id, "approved")
-                endpoint.statuses = [422]
+                endpoint.statuses = [answer]
                 loop = _loop(engine, adapter)
                 assert await loop.deliver_one()
                 await make_due(engine, approval_id)
@@ -308,6 +310,43 @@ def test_an_unreachable_endpoint_counts_an_attempt_and_stays_pending() -> None:
                 assert (row["status"], row["attempts"]) == ("pending", 1)
             finally:
                 await adapter.aclose()
+                await drop_agent(engine, seeded.agent_id)
+
+    asyncio.run(go())
+
+
+def test_an_interrupted_delivery_still_spends_an_attempt_and_the_cap_holds() -> None:
+    async def go() -> None:
+        async with database() as engine:
+            seeded = await seed_binding(engine, endpoint="http://127.0.0.1:9/reply", wire="1.6")
+            try:
+                approval_id = await seed_approval(
+                    engine, seeded, endpoint="http://127.0.0.1:9/reply"
+                )
+                await transition(engine, approval_id, "approved")
+                store = PostgresApprovalStatusStore(
+                    engine, schema="curie", lease_owner="worker-crashing"
+                )
+                # Each claim stands for a worker that died mid-send: the lease
+                # is taken, nothing is settled, and the lease then expires.
+                for expected in range(1, MAX_ATTEMPTS + 1):
+                    work = await store.claim()
+                    assert work is not None and work.attempts == expected
+                    async with engine.begin() as connection:
+                        await connection.execute(
+                            text(
+                                "UPDATE curie.approval_status_outbox "
+                                "SET lease_expires_at = now() - interval '1 second' "
+                                "WHERE approval_id = :id"
+                            ),
+                            {"id": approval_id},
+                        )
+                assert await store.claim() is None
+                [row] = await outbox(engine, approval_id)
+                assert (row["status"], row["attempts"], row["terminal_reason"]) == (
+                    "failed", MAX_ATTEMPTS, "retry_limit",
+                )
+            finally:
                 await drop_agent(engine, seeded.agent_id)
 
     asyncio.run(go())
