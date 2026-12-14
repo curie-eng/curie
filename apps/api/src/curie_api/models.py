@@ -17,6 +17,7 @@ from typing import Any
 from sqlalchemy import (
     CHAR,
     BigInteger,
+    Boolean,
     CheckConstraint,
     ColumnElement,
     DateTime,
@@ -1129,6 +1130,41 @@ class WorkItem(Base):
         UniqueConstraint(
             "id", "tenant_id", "owner_principal_id", name="work_items_id_tenant_owner_key"
         ),
+        CheckConstraint(
+            "work_type_source IS NULL OR work_type_source IN ('admitted', 'derived_backfill')",
+            name="work_items_work_type_source_ck",
+        ),
+        CheckConstraint(
+            "autonomy_level_at_intake IS NULL OR autonomy_level_at_intake BETWEEN 0 AND 4",
+            name="work_items_autonomy_level_at_intake_ck",
+        ),
+        CheckConstraint(
+            "((work_type_id IS NULL AND work_type_source IS NULL) "
+            "OR (work_type_id IS NOT NULL AND work_type_source IS NOT NULL "
+            "AND team_id IS NOT NULL)) IS TRUE",
+            name="work_items_work_type_pair_ck",
+        ),
+        ForeignKeyConstraint(
+            ["team_id"],
+            [f"{SCHEMA}.coworker_teams.id"],
+            name="work_items_team_id_fkey",
+            ondelete="RESTRICT",
+        ),
+        ForeignKeyConstraint(
+            ["tenant_id", "team_id"],
+            [f"{SCHEMA}.coworker_teams.tenant_id", f"{SCHEMA}.coworker_teams.id"],
+            name="work_items_tenant_team_fkey",
+            ondelete="RESTRICT",
+            match="SIMPLE",
+        ),
+        ForeignKeyConstraint(
+            ["team_id", "work_type_id"],
+            [f"{SCHEMA}.coworker_work_types.team_id", f"{SCHEMA}.coworker_work_types.id"],
+            name="work_items_team_work_type_fkey",
+            ondelete="RESTRICT",
+            match="SIMPLE",
+        ),
+        Index("ix_work_items_team_work_type", "team_id", "work_type_id"),
     )
 
     id: Mapped[uuid.UUID] = mapped_column(
@@ -1220,6 +1256,10 @@ class WorkItem(Base):
     workspace_recovery_outcome_at: Mapped[datetime | None] = mapped_column(
         DateTime(timezone=True), default=None
     )
+    team_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), default=None)
+    work_type_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), default=None)
+    work_type_source: Mapped[str | None] = mapped_column(Text, default=None)
+    autonomy_level_at_intake: Mapped[int | None] = mapped_column(SmallInteger, default=None)
     version: Mapped[int] = mapped_column(default=1, server_default="1")
     next_sequence: Mapped[int] = mapped_column(default=1, server_default="1")
     automatic_retries_used: Mapped[int] = mapped_column(default=0, server_default="0")
@@ -2327,7 +2367,7 @@ class FactoryScheduledItem(Base):
         CheckConstraint(
             "(terminal_reason IS NULL OR terminal_reason IN ('binding_changed', 'already_fixed',"
             " 'tracker_cancelled', 'issue_refused', 'base_not_allowed',"
-            " 'personal_owner_required'))"
+            " 'personal_owner_required', 'policy_off', 'admission_denied'))"
             " AND (terminal_reason IS NULL) = (terminal_at IS NULL)",
             name="factory_scheduled_items_terminal_ck",
         ),
@@ -7129,4 +7169,360 @@ class ChannelTurn(Base):
     cache_write_tokens: Mapped[int] = mapped_column(BigInteger, server_default="0", default=0)
     segments: Mapped[list[dict[str, Any]]] = mapped_column(
         JSONB, server_default=text("'[]'::jsonb"), default=list
+    )
+
+
+COWORKER_SLUG_REGEX = r"^[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?$"
+
+
+class CoworkerTeam(Base):
+    """Tenant-scoped operational container for co-workers, scopes, and work types (ADR 0307)."""
+
+    __tablename__ = "coworker_teams"
+    __table_args__ = (
+        UniqueConstraint("tenant_id", "id", name="coworker_teams_tenant_id_id_key"),
+        UniqueConstraint("tenant_id", "slug", name="uq_coworker_teams_tenant_slug"),
+        UniqueConstraint("memory_scope_key", name="uq_coworker_teams_memory_scope_key"),
+        CheckConstraint(f"slug ~ '{COWORKER_SLUG_REGEX}'", name="coworker_teams_slug_ck"),
+        CheckConstraint("length(btrim(name)) BETWEEN 1 AND 120", name="coworker_teams_name_ck"),
+        CheckConstraint("length(description) <= 1000", name="coworker_teams_description_ck"),
+        CheckConstraint(
+            "length(btrim(memory_scope_key)) > 0",
+            name="coworker_teams_memory_scope_key_ck",
+        ),
+        CheckConstraint(
+            "default_autonomy_level BETWEEN 0 AND 4",
+            name="coworker_teams_default_autonomy_level_ck",
+        ),
+        CheckConstraint(
+            "length(default_question_policy) <= 1000",
+            name="coworker_teams_default_question_policy_ck",
+        ),
+        CheckConstraint(
+            "legacy_policy_version IS NULL OR legacy_policy_version >= 0",
+            name="coworker_teams_legacy_policy_version_ck",
+        ),
+        CheckConstraint("version >= 1", name="coworker_teams_version_ck"),
+        CheckConstraint("policy_version >= 1", name="coworker_teams_policy_version_ck"),
+        CheckConstraint(
+            "(updated_by_id IS NULL) = (updated_by_login IS NULL) "
+            "AND (updated_by_id IS NULL) = (updated_at IS NULL) "
+            "AND (updated_by_id IS NULL OR length(btrim(updated_by_id)) > 0) "
+            "AND (updated_by_login IS NULL OR length(btrim(updated_by_login)) > 0)",
+            name="coworker_teams_updated_ck",
+        ),
+        {"schema": SCHEMA},
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    tenant_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey(f"{SCHEMA}.tenants.id", name="coworker_teams_tenant_id_fkey"),
+    )
+    slug: Mapped[str] = mapped_column(Text)
+    name: Mapped[str] = mapped_column(Text)
+    description: Mapped[str] = mapped_column(Text, default="", server_default="")
+    memory_scope_key: Mapped[str] = mapped_column(Text)
+    default_autonomy_level: Mapped[int] = mapped_column(
+        SmallInteger, default=2, server_default="2"
+    )
+    default_question_policy: Mapped[str] = mapped_column(Text, default="", server_default="")
+    seeded_selected_work_type_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey(
+            f"{SCHEMA}.coworker_work_types.id",
+            ondelete="SET NULL",
+            use_alter=True,
+            name="coworker_teams_seeded_selected_work_type_fkey",
+        ),
+        default=None,
+    )
+    seeded_ci_work_type_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey(
+            f"{SCHEMA}.coworker_work_types.id",
+            ondelete="SET NULL",
+            use_alter=True,
+            name="coworker_teams_seeded_ci_work_type_fkey",
+        ),
+        default=None,
+    )
+    legacy_policy_version: Mapped[int | None] = mapped_column(Integer, default=None)
+    version: Mapped[int] = mapped_column(Integer, default=1, server_default="1")
+    policy_version: Mapped[int] = mapped_column(Integer, default=1, server_default="1")
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now()
+    )
+    updated_by_id: Mapped[str | None] = mapped_column(Text, default=None)
+    updated_by_login: Mapped[str | None] = mapped_column(Text, default=None)
+    updated_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), default=None)
+
+
+class CoworkerTeamOwner(Base):
+    """Principal owning a co-worker team operationally (ADR 0307)."""
+
+    __tablename__ = "coworker_team_owners"
+    __table_args__ = (
+        ForeignKeyConstraint(
+            ["tenant_id", "team_id"],
+            [f"{SCHEMA}.coworker_teams.tenant_id", f"{SCHEMA}.coworker_teams.id"],
+            name="coworker_team_owners_tenant_team_fkey",
+            ondelete="CASCADE",
+        ),
+        ForeignKeyConstraint(
+            ["tenant_id", "principal_id"],
+            [f"{SCHEMA}.principals.tenant_id", f"{SCHEMA}.principals.id"],
+            name="coworker_team_owners_tenant_principal_fkey",
+            ondelete="CASCADE",
+        ),
+        {"schema": SCHEMA},
+    )
+
+    team_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True)
+    tenant_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True))
+    principal_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True)
+    added_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+
+class CoworkerTeamMember(Base):
+    """Agent assigned to at most one co-worker team (ADR 0307)."""
+
+    __tablename__ = "coworker_team_members"
+    __table_args__ = (
+        UniqueConstraint("agent_id", name="uq_coworker_team_members_agent_id"),
+        ForeignKeyConstraint(
+            ["tenant_id", "team_id"],
+            [f"{SCHEMA}.coworker_teams.tenant_id", f"{SCHEMA}.coworker_teams.id"],
+            name="coworker_team_members_tenant_team_fkey",
+            ondelete="CASCADE",
+        ),
+        ForeignKeyConstraint(
+            ["tenant_id", "agent_id"],
+            [f"{SCHEMA}.agents.tenant_id", f"{SCHEMA}.agents.id"],
+            name="coworker_team_members_tenant_agent_fkey",
+            ondelete="CASCADE",
+        ),
+        {"schema": SCHEMA},
+    )
+
+    team_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True)
+    tenant_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True))
+    agent_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True)
+    assigned_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now()
+    )
+
+
+class CoworkerTeamScope(Base):
+    """Normalized repository, tracker, or connection scope owned by a co-worker team (ADR 0307)."""
+
+    __tablename__ = "coworker_team_scopes"
+    __table_args__ = (
+        ForeignKeyConstraint(
+            ["tenant_id", "team_id"],
+            [f"{SCHEMA}.coworker_teams.tenant_id", f"{SCHEMA}.coworker_teams.id"],
+            name="coworker_team_scopes_tenant_team_fkey",
+            ondelete="CASCADE",
+        ),
+        UniqueConstraint(
+            "team_id",
+            "resource_kind",
+            "provider_kind",
+            "host",
+            "external_id",
+            name="uq_coworker_team_scopes_identity",
+        ),
+        CheckConstraint(
+            "resource_kind IN ('repository', 'tracker', 'connection')",
+            name="coworker_team_scopes_resource_kind_ck",
+        ),
+        CheckConstraint(
+            "length(btrim(provider_kind)) > 0",
+            name="coworker_team_scopes_provider_kind_ck",
+        ),
+        CheckConstraint(
+            "length(btrim(external_id)) > 0",
+            name="coworker_team_scopes_external_id_ck",
+        ),
+        CheckConstraint(
+            "length(btrim(display_name)) > 0",
+            name="coworker_team_scopes_display_name_ck",
+        ),
+        {"schema": SCHEMA},
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    tenant_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True))
+    team_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True))
+    resource_kind: Mapped[str] = mapped_column(Text)
+    provider_kind: Mapped[str] = mapped_column(Text)
+    host: Mapped[str] = mapped_column(Text, default="", server_default="")
+    external_id: Mapped[str] = mapped_column(Text)
+    display_name: Mapped[str] = mapped_column(Text)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now()
+    )
+
+
+class CoworkerWorkType(Base):
+    """One work type governed by a co-worker team (ADR 0307)."""
+
+    __tablename__ = "coworker_work_types"
+    __table_args__ = (
+        UniqueConstraint("team_id", "slug", name="uq_coworker_work_types_team_slug"),
+        UniqueConstraint("team_id", "id", name="coworker_work_types_team_id_id_key"),
+        UniqueConstraint(
+            "tenant_id",
+            "team_id",
+            "id",
+            name="coworker_work_types_tenant_team_id_key",
+        ),
+        ForeignKeyConstraint(
+            ["tenant_id", "team_id"],
+            [f"{SCHEMA}.coworker_teams.tenant_id", f"{SCHEMA}.coworker_teams.id"],
+            name="coworker_work_types_tenant_team_fkey",
+            ondelete="CASCADE",
+        ),
+        CheckConstraint(f"slug ~ '{COWORKER_SLUG_REGEX}'", name="coworker_work_types_slug_ck"),
+        CheckConstraint(
+            "length(btrim(name)) BETWEEN 1 AND 120",
+            name="coworker_work_types_name_ck",
+        ),
+        CheckConstraint(
+            "length(btrim(objective)) BETWEEN 1 AND 1000",
+            name="coworker_work_types_objective_ck",
+        ),
+        CheckConstraint(
+            "length(btrim(acceptable_result)) BETWEEN 1 AND 1000",
+            name="coworker_work_types_acceptable_result_ck",
+        ),
+        CheckConstraint(
+            "admission_mode IN ('allow', 'deny')",
+            name="coworker_work_types_admission_mode_ck",
+        ),
+        CheckConstraint(
+            "length(btrim(admission_rule)) BETWEEN 1 AND 1000",
+            name="coworker_work_types_admission_rule_ck",
+        ),
+        CheckConstraint(
+            "autonomy_override IS NULL OR autonomy_override BETWEEN 0 AND 4",
+            name="coworker_work_types_autonomy_override_ck",
+        ),
+        CheckConstraint(
+            "question_policy IS NULL OR length(question_policy) <= 1000",
+            name="coworker_work_types_question_policy_ck",
+        ),
+        {"schema": SCHEMA},
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    team_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True))
+    tenant_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True))
+    slug: Mapped[str] = mapped_column(Text)
+    name: Mapped[str] = mapped_column(Text)
+    objective: Mapped[str] = mapped_column(Text)
+    acceptable_result: Mapped[str] = mapped_column(Text)
+    admission_mode: Mapped[str] = mapped_column(Text, default="allow", server_default="allow")
+    admission_rule: Mapped[str] = mapped_column(Text)
+    autonomy_override: Mapped[int | None] = mapped_column(SmallInteger, default=None)
+    question_policy: Mapped[str | None] = mapped_column(Text, default=None)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now()
+    )
+    updated_by_id: Mapped[str | None] = mapped_column(Text, default=None)
+    updated_by_login: Mapped[str | None] = mapped_column(Text, default=None)
+    updated_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), default=None)
+
+
+class CoworkerWorkTypeTrigger(Base):
+    """Trigger matching incoming signals onto a co-worker work type (ADR 0307)."""
+
+    __tablename__ = "coworker_work_type_triggers"
+    __table_args__ = (
+        ForeignKeyConstraint(
+            ["tenant_id", "team_id", "work_type_id"],
+            [
+                f"{SCHEMA}.coworker_work_types.tenant_id",
+                f"{SCHEMA}.coworker_work_types.team_id",
+                f"{SCHEMA}.coworker_work_types.id",
+            ],
+            name="coworker_work_type_triggers_work_type_fkey",
+            ondelete="CASCADE",
+        ),
+        CheckConstraint(
+            "trigger_kind IN ('label', 'ci_workflow', 'slack_kickoff', 'manual_api')",
+            name="coworker_work_type_triggers_kind_ck",
+        ),
+        CheckConstraint(
+            "((trigger_kind = 'ci_workflow' "
+            "AND repo_kind IS NOT NULL AND length(btrim(repo_kind)) > 0 "
+            "AND repo_host IS NOT NULL AND length(btrim(repo_host)) > 0 "
+            "AND repo_project_id IS NOT NULL AND length(btrim(repo_project_id)) > 0 "
+            "AND repo_path IS NOT NULL AND length(btrim(repo_path)) > 0 "
+            "AND workflow_id IS NOT NULL AND workflow_id > 0) "
+            "OR (trigger_kind <> 'ci_workflow' "
+            "AND repo_kind IS NULL AND repo_host IS NULL "
+            "AND repo_project_id IS NULL AND repo_path IS NULL "
+            "AND workflow_id IS NULL)) IS TRUE",
+            name="coworker_work_type_triggers_shape_ck",
+        ),
+        Index(
+            "uq_coworker_triggers_one_ci_per_work_type",
+            "work_type_id",
+            unique=True,
+            postgresql_where=text("trigger_kind = 'ci_workflow' AND enabled"),
+        ),
+        Index(
+            "uq_coworker_triggers_ci_team_identity",
+            "team_id",
+            "repo_kind",
+            "repo_host",
+            "repo_project_id",
+            "workflow_id",
+            unique=True,
+            postgresql_where=text("trigger_kind = 'ci_workflow' AND enabled"),
+        ),
+        Index(
+            "uq_coworker_triggers_unfiltered_team_kind",
+            "team_id",
+            "trigger_kind",
+            unique=True,
+            postgresql_where=text(
+                "trigger_kind IN ('label', 'slack_kickoff', 'manual_api') AND enabled"
+            ),
+        ),
+        {"schema": SCHEMA},
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    tenant_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True))
+    team_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True))
+    work_type_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True))
+    trigger_kind: Mapped[str] = mapped_column(Text)
+    repo_kind: Mapped[str | None] = mapped_column(Text, default=None)
+    repo_host: Mapped[str | None] = mapped_column(Text, default=None)
+    repo_project_id: Mapped[str | None] = mapped_column(Text, default=None)
+    repo_path: Mapped[str | None] = mapped_column(Text, default=None)
+    workflow_id: Mapped[int | None] = mapped_column(BigInteger, default=None)
+    enabled: Mapped[bool] = mapped_column(Boolean, default=True, server_default=text("true"))
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now()
+    )
+
+
+class CoworkerTeamBackfillState(Base):
+    """Singleton rollout watermark for one-shot Phase 1 and legacy reconciliation (ADR 0307)."""
+
+    __tablename__ = "coworker_team_backfill_state"
+    __table_args__ = (
+        CheckConstraint("id = 1", name="coworker_team_backfill_state_singleton_ck"),
+        {"schema": SCHEMA},
+    )
+
+    id: Mapped[int] = mapped_column(SmallInteger, primary_key=True, default=1)
+    phase1_completed_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), default=None
+    )
+    legacy_reconciled_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), default=None
     )
