@@ -32,6 +32,8 @@ from curie_telemetry import operation_span, record_metric
 from opentelemetry.trace import SpanKind, StatusCode
 from redis.asyncio import Redis
 
+from .cancel_join import join_cancelled
+
 # ASCII RS: consumer names are hostname-pid and do not contain this.
 _OWNER_SEP = "\x1e"
 
@@ -105,27 +107,6 @@ class LockAcquireTimeout(TimeoutError):
 
 class LockLeaseLost(TimeoutError):
     """The lock token expired or was replaced while its holder was working."""
-
-
-async def _join_cancelled(task: asyncio.Task[None]) -> asyncio.CancelledError | None:
-    """Wait for ``task``, which the caller just cancelled, to finish.
-
-    The task's own ``CancelledError`` is the expected end and is absorbed. A
-    cancellation aimed at the waiting task is not: it is returned so the caller
-    can finish its cleanup and then re-raise it, instead of losing it. A bare
-    ``suppress(CancelledError)`` around the await cannot tell the two apart, so
-    a task cancelled while it released its lock went on running as if it had
-    never been cancelled.
-    """
-
-    current = asyncio.current_task()
-    cancelling_before = current.cancelling() if current is not None else 0
-    try:
-        await task
-    except asyncio.CancelledError as exc:
-        if current is not None and current.cancelling() > cancelling_before:
-            return exc
-    return None
 
 
 class LockLease:
@@ -334,7 +315,7 @@ class ThreadLock:
             raise
         finally:
             renewer.cancel()
-            cancelled_while_stopping = await _join_cancelled(renewer)
+            cancelled_while_stopping = await join_cancelled(renewer)
             try:
                 if body_failed:
                     await self.release(key, token)
