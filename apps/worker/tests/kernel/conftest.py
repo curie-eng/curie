@@ -1250,6 +1250,29 @@ def make_harness(
     return factory
 
 
+def purge_test_state(
+    sync_redis: redis.Redis, names: dict[str, str], config: WorkerConfig
+) -> None:
+    """Start the test from a clean stream and consumer group (#6266).
+
+    Whatever an earlier run left under this test's own names, such as a stream
+    with a pending entry, its consumer group and consumers, its dead-letter
+    stream and every key under its prefixes, is removed before the kernel is
+    built. A run killed before its teardown leaves exactly that behind, and a
+    consumer group that survived would hand its pending entries and consumers to
+    the next kernel built on the same names.
+    """
+
+    stream = names["stream"]
+    dead = config.dead_letter_stream_name()
+    with contextlib.suppress(redis.ResponseError):
+        sync_redis.xgroup_destroy(stream, names["group"])
+    leftovers = {stream, dead}
+    for prefix in (names["prefix"], names["sandbox_prefix"]):
+        leftovers.update(sync_redis.scan_iter(match=f"{prefix}*"))
+    sync_redis.delete(*leftovers)
+
+
 @contextlib.asynccontextmanager
 async def kernel_harness(
     names: dict[str, str],
@@ -1284,6 +1307,7 @@ async def kernel_harness(
 ) -> AsyncIterator[Harness]:
     """Assemble a live kernel. @spec HTTP-INVOCATION-EXECUTION-18."""
     config = make_config(names, **config_overrides)
+    purge_test_state(sync_redis, names, config)
     if binding_factory is not None:
         assert binding is None
         binding = binding_factory(config)

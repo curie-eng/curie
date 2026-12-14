@@ -31,6 +31,7 @@ from typing import Any
 import pytest
 from aci_protocol import Final, OutboundEvent, SessionStatus, TextDelta
 from curie_worker.kernel import memory as kernel_memory
+from redis.exceptions import ResponseError
 
 sys.path.insert(0, str(Path(__file__).parent.parent))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -168,6 +169,34 @@ def test_turn_is_closed_when_the_turn_is_cancelled(make_harness) -> None:
             await _wait_until(
                 lambda: binding.closed == binding.minted, "the cancelled turn to be closed"
             )
+
+    asyncio.run(go())
+
+
+def test_a_harness_starts_from_a_clean_stream_and_consumer_group(
+    names: dict[str, str], sync_redis: Any, make_harness
+) -> None:
+    # #6266: a test killed before its teardown leaves its stream, consumer group
+    # and pending entry behind. The next kernel built on the same names must
+    # start from none of it, so a hung test cannot turn into a failure of the
+    # tests that follow it. The leftovers are planted here, under this test's own
+    # names, because that is where an earlier run's would sit.
+    stream, group = names["stream"], names["group"]
+    sync_redis.xadd(stream, {"left": "over"})
+    sync_redis.xgroup_create(stream, group, id="0")
+    claimed = sync_redis.xreadgroup(group, "dead-consumer", {stream: ">"}, count=1)
+    assert claimed, "the planted entry was not delivered to the dead consumer"
+    sync_redis.xadd(f"{stream}:dead", {"left": "over"})
+    sync_redis.set(f"{names['prefix']}:left-over", "1")
+
+    async def go() -> None:
+        async with make_harness() as h:
+            assert await h.async_redis.exists(stream) == 0, "the earlier stream survived"
+            assert await h.async_redis.exists(f"{stream}:dead") == 0
+            assert await h.async_redis.exists(f"{names['prefix']}:left-over") == 0
+            # No group, so no pending entry and no dead consumer to inherit.
+            with pytest.raises(ResponseError, match="NOGROUP"):
+                await h.async_redis.xpending(stream, group)
 
     asyncio.run(go())
 
