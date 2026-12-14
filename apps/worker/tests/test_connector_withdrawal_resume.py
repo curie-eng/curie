@@ -14,20 +14,22 @@ from __future__ import annotations
 import asyncio
 import os
 import uuid
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from typing import Any
 
 import pytest
 from aci_protocol import Final, QueuedTurn, SessionStatus
-from curie_api.resumequeue import build_withdrawal_resume_turn, resume_event_id
+from curie_api.resumequeue import ResumeQueue, build_withdrawal_resume_turn, resume_event_id
+from curie_api.resumereconciler import ResumeReconciler
 from curie_test_support.postgres import pg_connect_or_skip
 from curie_worker.approval_cards import DEFAULT_CARD_TTL_S, ApprovalCardStore
 from curie_worker.approvals import SettledApproval
 from curie_worker.binding import BindingResolver
 from curie_worker.config import WorkerConfig
 from redis.asyncio import Redis
-from sqlalchemy.ext.asyncio import create_async_engine
+from sqlalchemy import text
+from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 # ruff: noqa: F811 (the shared harness fixture is imported and then requested)
 from apps.worker.tests.binding import test_approval_grant as grants
@@ -91,6 +93,97 @@ def test_the_withdrawal_resume_ends_the_turn_once_without_escalation(make_harnes
             assert not await h.async_redis.exists(h.config.approval_card_key("appr-1"))
 
     asyncio.run(go())
+
+
+def test_a_wake_owed_past_the_done_marker_retention_is_settled_not_replayed(
+    make_harness: Any,
+) -> None:
+    """The wake ran, lost its ``resumed_at`` mark, and the API came back after a day.
+
+    By then the worker's done marker (``idempotency_ttl_s``) is gone, so a
+    replayed copy would run the turn a second time. The production reconciler
+    pass settles that owed row instead of appending it, and the kernel, fed
+    every copy for this event that pass published, opens no second turn.
+    """
+
+    async def go() -> None:
+        engine = create_async_engine(os.environ.get("TEST_DATABASE_URL", grants._DB_URL))
+        try:
+            await pg_connect_or_skip(engine)
+            agent_id, approval_id = uuid.uuid4(), uuid.uuid4()
+            await grants._seed_agent(engine, agent_id)
+            await grants._seed_approval(
+                engine, approval_id=approval_id, status="withdrawn",
+                summary="Refund order 42", agent_id=agent_id,
+            )
+            async with engine.begin() as conn:
+                await conn.execute(
+                    text(
+                        f"UPDATE {grants._SCHEMA}.approvals SET resolved_at = :at, "
+                        "resumed_at = NULL WHERE id = :id"
+                    ),
+                    {"at": datetime.now(UTC).replace(tzinfo=None) - timedelta(days=2),
+                     "id": approval_id},
+                )
+            try:
+                reader = RecordingReader(_WITHDRAWN)
+                reader.resolve(str(approval_id))
+                async with make_harness(
+                    approvals=RecordingApprovals(), approval_reader=reader,
+                ) as h:
+                    h.runner.default_script = [
+                        Final(text="Acknowledged the withdrawal.", status=SessionStatus.DONE),
+                    ]
+                    first = _resume_turn(
+                        _withdrawal_text(), thread=f"th-{approval_id.hex[:8]}",
+                        approval_id=str(approval_id), author="system",
+                    )
+                    await h.kernel.process_event(first)
+                    opened = len(h.runner.opened)
+                    completions = len(h.sink.completions)
+                    assert opened == 1 and await h.kernel._markers.is_terminal(first.event_id)
+
+                    # A day later the worker's records that the turn ran have expired.
+                    async for key in h.async_redis.scan_iter(match=f"*{first.event_id}*"):
+                        await h.async_redis.delete(key)
+                    assert not await h.kernel._markers.is_terminal(first.event_id)
+
+                    stream = f"{h.config.key_prefix}:withdrawal-replay"
+                    reconciler = ResumeReconciler(
+                        async_sessionmaker(engine, expire_on_commit=False),
+                        ResumeQueue(h.async_redis, stream=stream),
+                        interval_seconds=1, grace_seconds=0, batch_limit=1000,
+                    )
+                    await reconciler.reconcile_once()
+                    for _entry, fields in await h.async_redis.xrange(stream):
+                        turn = QueuedTurn.model_validate_json(fields["payload"])
+                        if turn.event_id == first.event_id:
+                            await h.kernel.process_event(turn)
+                    await h.async_redis.delete(stream)
+
+                    assert len(h.runner.opened) == opened
+                    assert len(h.sink.completions) == completions
+                async with engine.connect() as conn:
+                    resumed = await conn.scalar(
+                        text(f"SELECT resumed_at FROM {grants._SCHEMA}.approvals WHERE id = :id"),
+                        {"id": approval_id},
+                    )
+                assert resumed is not None
+            finally:
+                await grants._cleanup_agents(engine, [agent_id])
+        finally:
+            await engine.dispose()
+
+    asyncio.run(go())
+
+
+def test_the_reconciler_settles_before_the_worker_forgets_a_finished_turn() -> None:
+    """#6310: the API's owed-wake horizon never outlives the worker's done marker."""
+    from curie_api.config import Settings
+
+    worker_marker_ttl = WorkerConfig.model_fields["idempotency_ttl_s"].default
+    api_horizon = Settings.model_fields["resume_reconciler_max_age_seconds"].default
+    assert api_horizon <= worker_marker_ttl
 
 
 def test_a_withdrawn_reference_settles_its_retention_window(

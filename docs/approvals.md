@@ -728,12 +728,18 @@ no resolver, and an email card gets one follow-up saying the requester withdrew 
 
 The suspended session receives one platform-authored turn that begins `[approval
 withdrawn]`, tells the model not to perform the gated action, and carries no grant. It
-uses the same resume event id as an answer or an expiry, which the worker claims and marks
-done, so the turn runs once. If the API stops between the commit and that wake, the resume
-reconciler publishes it after the restart. If the API stops after the wake reached the
-stream but before it was recorded, the reconciler appends a second copy, exactly as it
-does for an answer or an expiry in that window; the copy carries the same event id and
-runs nothing. A connector retry never publishes a wake.
+uses the same resume event id as an answer or an expiry. The worker claims that id while
+the turn runs and keeps a done marker for it for one day (`idempotency_ttl_s`), and a copy
+of the event that arrives while either is held runs nothing. If the API stops between the
+commit and that wake, the resume reconciler publishes it after the restart. If the API
+stops after the wake reached the stream but before it was recorded, the reconciler appends
+a second copy, as it does for an answer or an expiry in that window, and the worker drops
+it. The reconciler publishes an owed wake only while the approval was resolved less than
+`RESUME_RECONCILER_MAX_AGE_SECONDS` ago (one day by default, never more than the worker's
+done marker). Past that it settles the row without a wake and logs a warning, because a
+turn that already ran could no longer be told apart from one that never did. So a wake
+that never reached the stream and was still owed a day later is not delivered: the
+session does not resume. A connector retry never publishes a wake.
 
 ## Delivering the card to the selected approver's DM (ADR 0272)
 
