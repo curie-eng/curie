@@ -480,7 +480,7 @@ class AgentChannel(Base):
         # A trigger label belongs only on a tracker surface (migration 0105).
         CheckConstraint(TRIGGER_LABEL_CHECK, name="agent_channels_trigger_label_ck"),
         CheckConstraint(
-            "reply_wire_version IS NULL OR reply_wire_version = '1.5'",
+            "reply_wire_version IS NULL OR reply_wire_version IN ('1.5', '1.6')",
             name="agent_channels_reply_wire_version_ck",
         ),
         CheckConstraint(

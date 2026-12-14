@@ -596,7 +596,7 @@ class ChannelBindingWrite(ChannelRouteWrite):
     """
 
     trigger_label: str | None = None
-    reply_wire_version: Literal["1.5"] | None = None
+    reply_wire_version: Literal["1.5", "1.6"] | None = None
 
     @model_validator(mode="after")
     def _check_trigger_label(self) -> "ChannelBindingWrite":
