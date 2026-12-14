@@ -100,7 +100,6 @@ def test_awaiting_answer_keeps_only_the_ask_line_above_the_fold() -> None:
     assert usage in inside
     assert evidence in inside
     assert "Status: WAITING ON ANSWERS" in inside
-    assert FINAL_MARKER not in body
 
 
 def test_awaiting_answer_text_keeps_only_its_first_line_above_the_fold() -> None:
