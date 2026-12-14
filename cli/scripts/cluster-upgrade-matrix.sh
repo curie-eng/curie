@@ -27,6 +27,7 @@ SHARD=""
 SHARD_SETUP=0
 SHARD_ITEMS=()
 LIST_SHARDS=0
+RESOLVE_SHARD=0
 CURRENT_LABEL=""
 CURRENT_NAME=""
 CURRENT_PHASES=""
@@ -159,7 +160,7 @@ die() {
 
 usage() {
     cat <<'EOF' >&2
-usage: cluster-upgrade-matrix.sh [--kind-cluster <name>] [--scenario all|soak-refusal|fresh-n|n1-to-n-nonempty|same-version|fail-every-phase|interrupt-resume|n-to-n1|guarded-rollback|rollback-published-088|rollback-published-089|migration-crash|converge-negative|previous-serves|apply-kill-takeover|rollback-to-serving|rollback-interrupted|runner-layer-retire|hook-fail-not-serving|terminal-pods|rollback-uncatalogued] [--shard <id>] [--list-shards] [--force] [--keep] [--json] [--self-test]
+usage: cluster-upgrade-matrix.sh [--kind-cluster <name>] [--scenario all|soak-refusal|fresh-n|n1-to-n-nonempty|same-version|fail-every-phase|interrupt-resume|n-to-n1|guarded-rollback|rollback-published-088|rollback-published-089|migration-crash|converge-negative|previous-serves|apply-kill-takeover|rollback-to-serving|rollback-interrupted|runner-layer-retire|hook-fail-not-serving|terminal-pods|rollback-uncatalogued] [--shard <id>] [--resolve-shard] [--list-shards] [--force] [--keep] [--json] [--self-test]
 EOF
 }
 
@@ -286,6 +287,7 @@ parse_args() {
                 KIND_CLUSTER="$2"; shift 2 ;;
             --scenario) SCENARIO="${2:-}"; SCENARIO_SET=1; shift 2 ;;
             --shard) SHARD="${2:-}"; [[ -n "$SHARD" ]] || die "--shard needs an id"; shift 2 ;;
+            --resolve-shard) RESOLVE_SHARD=1; shift ;;
             --list-shards) LIST_SHARDS=1; shift ;;
             --force) FORCE=1; shift ;;
             --keep) KEEP=1; shift ;;
@@ -316,6 +318,11 @@ parse_args() {
                 SHARD_ITEMS+=("$line")
             fi
         done <<<"$out"
+    fi
+    if (( RESOLVE_SHARD )); then
+        [[ -n "$SHARD" ]] || die "--resolve-shard requires --shard"
+        (( LIST_SHARDS == 0 )) || die "--resolve-shard and --list-shards are mutually exclusive"
+        (( SELF_TEST == 0 )) || die "--resolve-shard and --self-test are mutually exclusive"
     fi
 }
 
@@ -4987,6 +4994,10 @@ if (( LIST_SHARDS )); then
         shard_manifest check "$SHARDS"
         printf '%s\n' "$SHARDS"
     fi
+    exit 0
+fi
+if (( RESOLVE_SHARD )); then
+    printf 'shard=%s setup=%s items=%s\n' "$SHARD" "$SHARD_SETUP" "${SHARD_ITEMS[*]:-}"
     exit 0
 fi
 if (( SELF_TEST )); then

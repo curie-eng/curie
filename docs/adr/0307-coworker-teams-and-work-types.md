@@ -4,6 +4,8 @@ Date: 2026-12-13
 
 Status: Accepted
 
+**Partially amended by [ADR 0308](0308-admission-outcomes-are-visible-without-exposing-operator-details.md)** for decisions 1.4 and 2 where environment readiness follows policy. A measured environment failure is a visible hold; unreadable evidence is unknown.
+
 **Amends [ADR 0299](0299-factory-autonomy-governs-work-item-decisions.md)** in
 Decision clauses 1 (factory default and workflow overrides), 2 (configured
 signal admission), and 3 (always-allow policy updates), so that a co-worker
