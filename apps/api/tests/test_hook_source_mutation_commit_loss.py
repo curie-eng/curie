@@ -277,7 +277,12 @@ def test_registration_commit_response_loss_consumes_pending_without_broker_conti
                 SourceGate(gate), work, authority_resolver=boundary
             )
             operation = str(uuid.uuid4())
-            await error(service.mutate(wire_source["agent"], HOOK, "0", operation, PROTECTED), 503)
+            await error(
+                service.mutate(
+                    wire_source["agent"], HOOK, "0", operation, PROTECTED, tenant_id=None
+                ),
+                503,
+            )
             await asyncio.wait_for(relay.dropped.wait(), 2)
             counter, policy, ledger = await state(observer, wire_source)
             assert counter == 3 and not policy and len(ledger) == 1
@@ -285,7 +290,12 @@ def test_registration_commit_response_loss_consumes_pending_without_broker_conti
             assert str(ledger[0]["operation_id"]) == operation
             assert boundary.reserve_calls == boundary.publish_calls == 0 and boundary.closed == 1
             assert await asyncio.to_thread(wire_source["admin"].get, wire_source["key"]) is None
-            await error(service.mutate(wire_source["agent"], HOOK, "0", operation, PROTECTED), 409)
+            await error(
+                service.mutate(
+                    wire_source["agent"], HOOK, "0", operation, PROTECTED, tenant_id=None
+                ),
+                409,
+            )
             # @spec PROTECTED-HOOK-SOURCE-7/10: explicitly fake EXTERNAL recovery setup.
             await asyncio.to_thread(
                 wire_source["admin"].set,
@@ -293,7 +303,9 @@ def test_registration_commit_response_loss_consumes_pending_without_broker_conti
                 json.dumps(dict(floor="1", operation_id=operation, active=None)),
             )
             await error(
-                service.mutate(wire_source["agent"], HOOK, "0", str(uuid.uuid4()), PROTECTED),
+                service.mutate(
+                    wire_source["agent"], HOOK, "0", str(uuid.uuid4()), PROTECTED, tenant_id=None
+                ),
                 503,
                 "2",
             )
@@ -343,7 +355,9 @@ def test_authoritative_ordinary_commit_response_loss_never_publishes_until_exact
                 SourceGate(gate), work, authority_resolver=boundary
             )
             operation = str(uuid.uuid4())
-            await error(service.remove(wire_source["agent"], HOOK, "0", operation), 503)
+            await error(
+                service.remove(wire_source["agent"], HOOK, "0", operation, tenant_id=None), 503
+            )
             await asyncio.wait_for(relay.dropped.wait(), 2)
             before = await state(observer, wire_source)
             counter, policy, ledger = before
@@ -357,7 +371,9 @@ def test_authoritative_ordinary_commit_response_loss_never_publishes_until_exact
             assert (
                 boundary.reserve_calls == 1 and boundary.publish_calls == 0 and boundary.closed == 1
             )
-            replay = await service.remove(wire_source["agent"], HOOK, "0", operation)
+            replay = await service.remove(
+                wire_source["agent"], HOOK, "0", operation, tenant_id=None
+            )
             assert isinstance(replay, SourcePolicySnapshot) and replay.generation == 5
             assert await state(observer, wire_source) == before
             assert boundary.reserve_calls == 1 and boundary.publish_calls == 1

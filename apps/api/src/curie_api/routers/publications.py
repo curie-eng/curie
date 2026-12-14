@@ -987,7 +987,9 @@ async def advance_publication_lineage(
 ) -> PublicationLineageOut:
     settings = get_settings()
     try:
-        publication = await crud_publication_queries.get_publication(session, publication_id)
+        publication = await crud_publication_queries.get_publication(
+            session, publication_id, tenant_id=None
+        )
         if publication is None or publication.lineage is None:
             raise LookupError("publication lineage not found")
         identity = await _verified_identity(request, session, publication, data)
@@ -1145,7 +1147,9 @@ async def redeem_publication_credential(
     response: Response,
 ) -> RepositoryCredentialOut:
     response.headers["Cache-Control"] = "no-store"
-    publication = await crud_publication_queries.get_publication(session, publication_id)
+    publication = await crud_publication_queries.get_publication(
+        session, publication_id, tenant_id=None
+    )
     repo = publication.repo_full_name if publication is not None else None
     deployment_id = publication.deployment_id if publication is not None else None
 
@@ -1180,8 +1184,10 @@ async def redeem_publication_credential(
             status.HTTP_409_CONFLICT,
             "publication must be approved before a write credential can be redeemed",
         )
-    deployment = await crud_deployments.get_deployment(session, publication.deployment_id)
-    approval = await crud_approvals.get_approval(session, publication.approval_id)
+    deployment = await crud_deployments.get_deployment(
+        session, publication.deployment_id, tenant_id=None
+    )
+    approval = await crud_approvals.get_approval(session, publication.approval_id, tenant_id=None)
     if deployment is None or approval is None:
         await refused(status.HTTP_409_CONFLICT, "publication workspace binding is absent")
     assert deployment is not None and approval is not None
@@ -1236,7 +1242,7 @@ async def redeem_publication_credential(
             status.HTTP_409_CONFLICT,
             {"code": maintenance_refusal, "message": "Maintenance publication authority changed."},
         )
-    agent = await crud_agents.get_agent(session, deployment.agent_id)
+    agent = await crud_agents.get_agent(session, deployment.agent_id, tenant_id=None)
     if not policy_still_authorizes(agent, approval):
         await refused(
             status.HTTP_409_CONFLICT,

@@ -29,7 +29,7 @@ router = APIRouter(prefix="/v1/internal/workspaces", tags=["internal-workspaces"
 
 
 async def _workspace_deployment(session: SessionDep, deployment_id: uuid.UUID) -> Deployment:
-    deployment = await crud_deployments.get_deployment(session, deployment_id)
+    deployment = await crud_deployments.get_deployment(session, deployment_id, tenant_id=None)
     if deployment is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "deployment not found")
     return deployment
@@ -145,7 +145,7 @@ async def redeem_workspace_credential(
     response: Response,
 ) -> WorkspaceCredentialOut:
     response.headers["Cache-Control"] = "no-store"
-    deployment = await crud_deployments.get_deployment(session, deployment_id)
+    deployment = await crud_deployments.get_deployment(session, deployment_id, tenant_id=None)
     if deployment is None:
         await crud_publications.append_credential_redemption_audit(
             session,

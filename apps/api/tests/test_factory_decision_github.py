@@ -276,11 +276,12 @@ def _scheduled(site: Site, number: int) -> Job:
     site.github.planted_issues[number] = PlantedIssue(labels=())
     tr._exec(
         "INSERT INTO curie.work_items "
-        "(id, tracker_kind, tracker_host, tracker_scope_id, tracker_issue_id, "
+        "(id, tenant_id, tracker_kind, tracker_host, tracker_scope_id, tracker_issue_id, "
         "code_host_kind, code_host_host, repository_project_id, repository_path, "
         "code_host_installation_id, agent_id, conversation_id, next_sequence) "
-        "VALUES (:id, 'github', :host, :scope, :issue, 'github', :code_host, "
-        ":scope, :repo, :installation, :agent, :conversation, 2)",
+        "SELECT :id, tenant_id, 'github', :host, :scope, :issue, 'github', :code_host, "
+        ":scope, :repo, :installation, id, :conversation, 2 "
+        "FROM curie.agents WHERE id = :agent",
         {
             "id": work_item_id,
             "host": host,

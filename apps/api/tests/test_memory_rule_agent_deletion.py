@@ -136,7 +136,9 @@ def test_agent_deletion_waits_for_a_proposal_holding_its_locks(
                     )
                 )
                 await _paused(paused, proposal)
-                deletion = asyncio.create_task(crud_agents.delete_agent(deleter, run.agent_id))
+                deletion = asyncio.create_task(
+                    crud_agents.delete_agent(deleter, run.agent_id, tenant_id=None)
+                )
                 await _blocked_by(observer, deleter_pid, proposer_pid, deletion)
                 release.set()
                 await proposal
@@ -190,7 +192,9 @@ def test_agent_deletion_waits_for_a_terminal_write_settling_its_candidate(
                 )
                 reconcile = asyncio.create_task(reconciler.run_once())
                 await _paused(paused, reconcile)
-                deletion = asyncio.create_task(crud_agents.delete_agent(deleter, run.agent_id))
+                deletion = asyncio.create_task(
+                    crud_agents.delete_agent(deleter, run.agent_id, tenant_id=None)
+                )
                 await _blocked_by(observer, deleter_pid, writer[0], deletion)
                 release.set()
                 result = await reconcile

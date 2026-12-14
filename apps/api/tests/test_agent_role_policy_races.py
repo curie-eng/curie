@@ -104,7 +104,9 @@ def test_migration_and_direct_legacy_writer_use_same_scope_order(
                 await service.apply_role_change(
                     new, change=change(tenant, agent, operation="migrate_role")
                 )
-                task = asyncio.create_task(agent_access.replace_policy(old, agent, old_input))
+                task = asyncio.create_task(
+                    agent_access.replace_policy(old, agent, old_input, tenant_id=None)
+                )
                 waiter, holder = old_pid, new_pid
             else:
                 await scope(old, tenant)
@@ -124,7 +126,9 @@ def test_migration_and_direct_legacy_writer_use_same_scope_order(
                         await task
                     await old.commit()
                 else:
-                    result = await agent_access.replace_policy(old, agent, old_input)
+                    result = await agent_access.replace_policy(
+                        old, agent, old_input, tenant_id=None
+                    )
                     assert result.version == 1
                     with refused(service, "stale_role_policy_version"):
                         await task
@@ -254,6 +258,7 @@ def test_agent_deletion_orders_preserve_committed_history_without_orphan_policy(
                         AgentAccessPolicyWrite(
                             invocation_team_id=None, approver_team_id=None, expected_version=1
                         ),
+                        tenant_id=None,
                     )
                 return await service.apply_role_change(
                     role_session, change=change(tenant, agent, version=1)
@@ -273,7 +278,7 @@ def test_agent_deletion_orders_preserve_committed_history_without_orphan_policy(
                     )
                 else:
                     await role_write()
-                task = asyncio.create_task(agents.delete_agent(deletion, agent))
+                task = asyncio.create_task(agents.delete_agent(deletion, agent, tenant_id=None))
                 waiter, holder = delete_pid, role_pid
             try:
                 await blocked(observer, waiter, holder)

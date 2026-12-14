@@ -17,8 +17,10 @@ from curie_api.models import (
     AgentChannel,
     Approval,
     ExecutionRequest,
+    FactoryQuestionRound,
     FactoryScheduledItem,
     FactoryWorkItemDecision,
+    ThreadPublicationLineage,
     WorkItem,
 )
 from fastapi.testclient import TestClient
@@ -58,12 +60,179 @@ def _ok(response: Response) -> dict[str, Any]:
     return response.json()  # type: ignore[no-any-return]
 
 
-async def _facts(agent: uuid.UUID) -> dict[str, str]:
+_MORE = ("published", "failed", "cancelled", "questions", "running", "waiting", "expired")
+
+
+def _work_item(item_id: uuid.UUID, agent: uuid.UUID, issue: str, **extra: Any) -> WorkItem:
+    return WorkItem(
+        id=item_id,
+        tracker_kind="github",
+        tracker_host="github.com",
+        tracker_scope_id="101",
+        tracker_issue_id=issue,
+        code_host_kind="github",
+        code_host_host="github.com",
+        repository_project_id="101",
+        repository_path=REPOSITORY,
+        code_host_installation_id=1,
+        agent_id=agent,
+        conversation_id=f"factory-{item_id}",
+        next_sequence=2,
+        trigger_label="selected",
+        **extra,
+    )
+
+
+def _ran(now: datetime, status: str, cause: str) -> dict[str, Any]:
+    """The columns a request that ran and then ended carries."""
+
+    return {
+        "status": status,
+        "wait_deadline": now - timedelta(minutes=50),
+        "started_at": now - timedelta(minutes=45),
+        "execution_deadline": now - timedelta(minutes=45) + timedelta(hours=2),
+        "terminal_at": now - timedelta(minutes=30),
+        "terminal_cause": cause,
+        "execution_attempts": 1,
+    }
+
+
+async def _more_items(session: Any, agent: uuid.UUID, deployment: uuid.UUID) -> dict[str, str]:
+    """Add one WorkItem for each state the first two rows do not already show.
+
+    Not seeded: ``cancellation_requested`` and ``publishing``. They need a
+    runtime termination or a publication in flight that the fixture does not
+    run, so a row forced into them would not be honest.
+    """
+
+    now = datetime.now(UTC)
+    ids = {key: uuid.uuid4() for key in _MORE}
+    requests = {key: uuid.uuid4() for key in ids}
+    lineage = uuid.uuid4()
+    session.add(
+        ThreadPublicationLineage(
+            id=lineage,
+            agent_id=agent,
+            deployment_id=deployment,
+            conversation_id=f"factory-{ids['published']}",
+            repo_full_name=REPOSITORY,
+            base_sha=BASE,
+            branch="curie/seed-published",
+            pr_number=5001,
+            pr_url=f"https://github.com/{REPOSITORY}/pull/5001",
+            head_sha="d" * 40,
+            status="open",
+            code_host_kind="github",
+            code_host_host="github.com",
+            repository_project_id="101",
+            code_host_installation_id=1,
+            code_host_pr_id="PR_kwSEED5001",
+            base_ref="main",
+        )
+    )
+    await session.flush()
+    session.add(_work_item(ids["published"], agent, "103", publication_lineage_id=lineage))
+    session.add(_work_item(ids["failed"], agent, "104"))
+    session.add(
+        _work_item(ids["cancelled"], agent, "105", cancelled_at=now - timedelta(minutes=20))
+    )
+    for issue, key in ((106, "questions"), (107, "running"), (108, "waiting"), (109, "expired")):
+        session.add(_work_item(ids[key], agent, str(issue)))
+    await session.flush()
+    session.add(
+        ExecutionRequest(
+            id=requests["published"],
+            work_item_id=ids["published"],
+            sequence=1,
+            **_ran(now, "completed", "completed"),
+        )
+    )
+    session.add(
+        ExecutionRequest(
+            id=requests["failed"],
+            work_item_id=ids["failed"],
+            sequence=1,
+            **_ran(now, "failed", "deadline_halted"),
+        )
+    )
+    session.add(
+        ExecutionRequest(
+            id=requests["cancelled"],
+            work_item_id=ids["cancelled"],
+            sequence=1,
+            status="cancelled",
+            wait_deadline=None,
+            terminal_at=now - timedelta(minutes=20),
+            terminal_cause="issue_cancelled",
+        )
+    )
+    session.add(
+        ExecutionRequest(
+            id=requests["running"],
+            work_item_id=ids["running"],
+            sequence=1,
+            status="running",
+            wait_deadline=now + timedelta(minutes=5),
+            started_at=now - timedelta(minutes=2),
+            execution_deadline=now + timedelta(hours=2),
+            execution_attempts=1,
+            runtime_owner="fixture",
+            runtime_epoch=1,
+            runtime_heartbeat_expires_at=now + timedelta(minutes=5),
+        )
+    )
+    session.add(
+        ExecutionRequest(
+            id=requests["waiting"],
+            work_item_id=ids["waiting"],
+            sequence=1,
+            status="waiting",
+            wait_deadline=now + timedelta(hours=1),
+        )
+    )
+    session.add(
+        ExecutionRequest(
+            id=requests["expired"],
+            work_item_id=ids["expired"],
+            sequence=1,
+            status="expired",
+            wait_deadline=now - timedelta(minutes=30),
+            terminal_at=now - timedelta(minutes=25),
+            terminal_cause="capacity_wait_expired",
+        )
+    )
+    session.add(
+        ExecutionRequest(
+            id=requests["questions"],
+            work_item_id=ids["questions"],
+            sequence=1,
+            **_ran(now, "completed", "questions_asked"),
+        )
+    )
+    await session.flush()
+    session.add(
+        FactoryQuestionRound(
+            work_item_id=ids["questions"],
+            rounds_used=1,
+            state="outstanding",
+            asking_request_id=requests["questions"],
+            comment_id="77002",
+            body_sha256="e" * 64,
+        )
+    )
+    return {
+        **{f"{key}_work_item_id": str(value) for key, value in ids.items()},
+        **{f"{key}_request_id": str(value) for key, value in requests.items()},
+    }
+
+
+async def _facts(agent: uuid.UUID, deployment: uuid.UUID) -> dict[str, str]:
     selected, scheduled, selected_request, scheduled_request, decision = (
         uuid.uuid4() for _ in range(5)
     )
     now = datetime.now(UTC)
     binding_id = uuid.uuid4()
+    terminal: dict[str, str] = {}
     engine = create_async_engine(get_settings().database_url)
     sessions = async_sessionmaker(engine, expire_on_commit=False)
     try:
@@ -264,6 +433,7 @@ async def _facts(agent: uuid.UUID) -> dict[str, str]:
                 )
             )
             await session.flush()
+            terminal = await _more_items(session, agent, deployment)
             if not await mark_github_posted(
                 session, decision, "77001", "c" * 64, state="outstanding", question_version=1
             ):
@@ -275,6 +445,7 @@ async def _facts(agent: uuid.UUID) -> dict[str, str]:
         "scheduled_work_item_id": str(scheduled),
         "selected_request_id": str(selected_request),
         "decision_id": str(decision),
+        **terminal,
     }
 
 
@@ -307,7 +478,7 @@ def main() -> None:
                 files={"file": ("acme-factory.tar.gz", _bundle())},
             )
         )
-        _ok(
+        deployment = _ok(
             client.post(
                 "/deployments",
                 headers=headers,
@@ -318,7 +489,7 @@ def main() -> None:
                 },
             )
         )
-        facts = asyncio.run(_facts(uuid.UUID(agent_id)))
+        facts = asyncio.run(_facts(uuid.UUID(agent_id), uuid.UUID(deployment["id"])))
     print(json.dumps({"agent_id": agent_id, "version_id": version_id, **facts}))
 
 

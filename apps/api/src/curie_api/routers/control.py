@@ -27,7 +27,7 @@ router = APIRouter(
 
 
 async def _load_agent(
-    session: SessionDep, agent_id: uuid.UUID, *, tenant_id: uuid.UUID | None = None
+    session: SessionDep, agent_id: uuid.UUID, *, tenant_id: uuid.UUID | None
 ) -> Agent:
     agent = await crud_agents.get_agent(session, agent_id, tenant_id=tenant_id)
     if agent is None:
@@ -37,18 +37,24 @@ async def _load_agent(
 
 @router.post("/kill", response_model=KillState)
 async def kill_agent(
-    agent_id: uuid.UUID, session: SessionDep, kill_switch: KillSwitchDep
+    agent_id: uuid.UUID,
+    session: SessionDep,
+    kill_switch: KillSwitchDep,
+    tenant_id: CallerTenantDep,
 ) -> KillState:
-    await _load_agent(session, agent_id)
+    await _load_agent(session, agent_id, tenant_id=tenant_id)
     await kill_switch.kill(agent_id)
     return KillState(killed=True)
 
 
 @router.post("/resume", response_model=KillState)
 async def resume_agent(
-    agent_id: uuid.UUID, session: SessionDep, kill_switch: KillSwitchDep
+    agent_id: uuid.UUID,
+    session: SessionDep,
+    kill_switch: KillSwitchDep,
+    tenant_id: CallerTenantDep,
 ) -> KillState:
-    await _load_agent(session, agent_id)
+    await _load_agent(session, agent_id, tenant_id=tenant_id)
     await kill_switch.resume(agent_id)
     return KillState(killed=False)
 
@@ -64,12 +70,17 @@ async def get_kill_state(
     return KillState(killed=await kill_switch.is_killed(agent_id))
 
 
-@router.post("/threads/{thread_key}/reset", response_model=ThreadResetState)
+@router.post(
+    "/threads/{thread_key}/reset",
+    response_model=ThreadResetState,
+    dependencies=[Depends(require_non_principal_administrator)],
+)
 async def reset_thread(
     agent_id: uuid.UUID,
     thread_key: str,
     session: SessionDep,
     thread_reset_requests: ThreadResetRequestsDep,
+    tenant_id: CallerTenantDep,
 ) -> ThreadResetState:
     """Force the thread's sandbox to be released (#713): the worker's next
     maintenance tick deletes its claim and route, so the NEXT message on this
@@ -85,7 +96,7 @@ async def reset_thread(
     thread -- the release is purely thread-keyed, mirroring
     ``SandboxSubstrate.release``.
     """
-    await _load_agent(session, agent_id)
+    await _load_agent(session, agent_id, tenant_id=tenant_id)
     await thread_reset_requests.request(thread_key)
     return ThreadResetState(requested=True)
 
@@ -151,9 +162,12 @@ async def get_budget(
 
 @router.put("/budget", response_model=BudgetConfig)
 async def put_budget(
-    agent_id: uuid.UUID, config: BudgetConfig, session: SessionDep
+    agent_id: uuid.UUID,
+    config: BudgetConfig,
+    session: SessionDep,
+    tenant_id: CallerTenantDep,
 ) -> BudgetConfig:
-    agent = await _load_agent(session, agent_id)
+    agent = await _load_agent(session, agent_id, tenant_id=tenant_id)
     updated = await crud_agents.update_budget(
         session,
         agent,
@@ -176,9 +190,12 @@ async def get_behavior_packs(
 
 @router.put("/behavior-packs", response_model=BehaviorPacksConfig)
 async def put_behavior_packs(
-    agent_id: uuid.UUID, config: BehaviorPacksConfig, session: SessionDep
+    agent_id: uuid.UUID,
+    config: BehaviorPacksConfig,
+    session: SessionDep,
+    tenant_id: CallerTenantDep,
 ) -> BehaviorPacksConfig:
-    agent = await _load_agent(session, agent_id)
+    agent = await _load_agent(session, agent_id, tenant_id=tenant_id)
     enforce_behavior_packs_size(config)
     updated = await crud_agents.update_behavior_packs(session, agent, config.model_dump())
     return BehaviorPacksConfig.model_validate(updated.behavior_packs)

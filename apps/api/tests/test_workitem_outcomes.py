@@ -550,7 +550,9 @@ async def _first_parent_proof(
         verify_publication_commit,
     )
 
-    publication = await crud_publication_queries.get_publication(session, uuid.UUID(publication_id))
+    publication = await crud_publication_queries.get_publication(
+        session, uuid.UUID(publication_id), tenant_id=None
+    )
     assert publication is not None
     parent = parent_sha or publication.expected_prior_head
 

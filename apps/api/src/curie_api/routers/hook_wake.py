@@ -336,7 +336,7 @@ async def _gated_agent(
     session: AsyncSession,
     agent_id: uuid.UUID,
     *,
-    tenant_id: uuid.UUID | None = None,
+    tenant_id: uuid.UUID | None,
 ) -> AsyncIterator[tuple[Agent, SourceGateContext]]:
     """Hold the agent's source gate, as ``hook_fire._source_locked_agent`` does.
 
@@ -346,11 +346,12 @@ async def _gated_agent(
     missing agent is ``wake_not_declared``.
     """
 
+    tid = tenant_id
     try:
         await session.rollback()
-        if tenant_id is not None:
+        if tid is not None:
             visible = await session.scalar(
-                select(Agent.id).where(Agent.id == agent_id, Agent.tenant_id == tenant_id)
+                select(Agent.id).where(Agent.id == agent_id, Agent.tenant_id == tid)
             )
             await session.rollback()
             if visible is None:
@@ -360,8 +361,8 @@ async def _gated_agent(
             raise SourceSnapshotUnavailable("source_gate_unavailable")
         async with gate.hold(agent_id) as held:
             stmt = select(Agent).where(Agent.id == agent_id)
-            if tenant_id is not None:
-                stmt = stmt.where(Agent.tenant_id == tenant_id)
+            if tid is not None:
+                stmt = stmt.where(Agent.tenant_id == tid)
             agent: Agent | None = await session.scalar(
                 stmt.execution_options(populate_existing=True)
             )
@@ -564,7 +565,10 @@ async def _wake(
     if raw != hook_wake_signing.MAX_BODY:
         raise _Refusal(status.HTTP_422_UNPROCESSABLE_CONTENT, _BODY)
 
-    async with _gated_agent(request, session, agent_uuid) as (agent, held):
+    async with _gated_agent(request, session, agent_uuid, tenant_id=None) as (
+        agent,
+        held,
+    ):
         # Rotation holds this gate, so this recheck covers every later answer, coalesce included.
         if await _generation(session, agent_uuid, hook) != generation:
             raise _Refusal(status.HTTP_401_UNAUTHORIZED, _INVALID)
@@ -728,7 +732,12 @@ async def get_wake_secret(
     responses=_ROTATE_RESPONSES,
 )
 async def rotate_wake_secret(
-    request: Request, session: SessionDep, store: StoreDep, agent_id: str, hook: str
+    request: Request,
+    session: SessionDep,
+    store: StoreDep,
+    agent_id: str,
+    hook: str,
+    tenant_id: CallerTenantDep,
 ) -> JSONResponse:
     """Rotate one hook's wake key; the previous key stops working at once.
 
@@ -742,7 +751,10 @@ async def rotate_wake_secret(
 
     try:
         canonical, agent_uuid = await _admin_target(request, agent_id, hook)
-        async with _gated_agent(request, session, agent_uuid) as (_agent, held):
+        async with _gated_agent(request, session, agent_uuid, tenant_id=tenant_id) as (
+            _agent,
+            held,
+        ):
             await _declaration(session, store, agent_uuid, hook)
             await _require_ordinary(session, held, agent_uuid, hook, lock_agent=False)
             await session.commit()

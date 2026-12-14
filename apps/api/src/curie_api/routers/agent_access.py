@@ -34,10 +34,13 @@ async def get_agent_access_policy(
 
 @router.put("/{agent_id}/access-policy", response_model=AgentAccessPolicyOut)
 async def put_agent_access_policy(
-    agent_id: uuid.UUID, data: AgentAccessPolicyWrite, session: SessionDep
+    agent_id: uuid.UUID,
+    data: AgentAccessPolicyWrite,
+    session: SessionDep,
+    tenant_id: CallerTenantDep,
 ) -> AgentAccessPolicyOut:
     try:
-        result = await agent_access.replace_policy(session, agent_id, data)
+        result = await agent_access.replace_policy(session, agent_id, data, tenant_id=tenant_id)
     except agent_access.PolicyConflict as exc:
         raise HTTPException(status.HTTP_409_CONFLICT, str(exc)) from None
     except agent_access.PolicyInvalid as exc:

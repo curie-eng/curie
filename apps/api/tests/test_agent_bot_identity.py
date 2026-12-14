@@ -343,10 +343,11 @@ def test_crud_create_paths_keep_children_in_the_agents_tenant(migrated: None) ->
                         name=f"{MARK}{uuid.uuid4().hex[:8]}",
                         channel=ChannelBindingWrite(kind="slack", address=_slack_channel_id()),
                     ),
+                    tenant_id=None,
                 )
                 agent_ids.append(agent.id)
                 version = await crud_versions.create_version_row(
-                    session, agent.id, version_label="v1", created_by="test"
+                    session, agent.id, version_label="v1", created_by="test", tenant_id=None
                 )
                 deployment = await crud_deployments.create_deployment_row(
                     session, agent.id, version.id, Environment.dev
@@ -395,7 +396,7 @@ def test_crud_create_paths_keep_children_in_the_agents_tenant(migrated: None) ->
                 binding_tenant = binding.tenant_id
                 await session.commit()
                 version = await crud_versions.create_version_row(
-                    session, agent.id, version_label="v2", created_by="test"
+                    session, agent.id, version_label="v2", created_by="test", tenant_id=None
                 )
                 deployment = await crud_deployments.create_deployment_row(
                     session, agent.id, version.id, Environment.dev
