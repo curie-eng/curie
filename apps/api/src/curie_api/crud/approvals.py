@@ -139,8 +139,21 @@ async def create_approval(
     return approval
 
 
-async def get_approval(session: AsyncSession, approval_id: uuid.UUID) -> Approval | None:
-    return await session.get(Approval, approval_id)
+async def get_approval(
+    session: AsyncSession,
+    approval_id: uuid.UUID,
+    *,
+    tenant_id: uuid.UUID | None,
+) -> Approval | None:
+    tid = tenant_id
+    if tid is None:
+        return await session.get(Approval, approval_id)
+    approval: Approval | None = await session.scalar(
+        select(Approval)
+        .join(Agent, Approval.agent_id == Agent.id)
+        .where(Approval.id == approval_id, Agent.tenant_id == tid)
+    )
+    return approval
 
 
 class ConnectorDecision(NamedTuple):
@@ -281,7 +294,7 @@ async def get_approval_route_binding(session: AsyncSession, approval: Approval) 
 
     if approval.agent_id is None or not approval.route:
         return None
-    agent = await get_agent(session, approval.agent_id)
+    agent = await get_agent(session, approval.agent_id, tenant_id=None)
     if agent is None or not isinstance(agent.approval_routes, dict):
         return None
     return agent.approval_routes.get(approval.route)
@@ -528,12 +541,16 @@ async def list_approvals(
     conversation_id: str | None = None,
     limit: int = 50,
     served_by: frozenset[uuid.UUID] | None = None,
+    tenant_id: uuid.UUID | None,
 ) -> list[Approval]:
     """Newest first. ``served_by`` (an adapter principal's bindings) narrows the
     result to approvals that adapter serves, BEFORE ``limit`` applies, so an
     adapter never gets a short page because unserved rows took the slots."""
 
+    tid = tenant_id
     stmt = select(Approval).order_by(Approval.created_at.desc())
+    if tid is not None:
+        stmt = stmt.join(Agent, Approval.agent_id == Agent.id).where(Agent.tenant_id == tid)
     if status is not None:
         stmt = stmt.where(Approval.status == status)
     if agent_id is not None:

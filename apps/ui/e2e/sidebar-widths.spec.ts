@@ -14,7 +14,7 @@ test.beforeEach(async ({ page }) => {
   );
 });
 
-const ITEMS = ["Overview", "Agents", "Coworker", "Memory", "Evals", "Approvals", "Versions", "Connections", "Settings"];
+const ITEMS = ["Overview", "Agents", "Coworker", "Work", "Team setup", "Memory", "Evals", "Approvals", "Versions", "Connections", "Settings"];
 
 for (const [width, height] of [
   [1280, 900],

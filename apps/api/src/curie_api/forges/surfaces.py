@@ -184,7 +184,12 @@ def binding_location(binding: BindingConfig, tracker: TrackerConfig) -> tuple[st
 
 
 async def bound_labels(
-    session: AsyncSession, registry: ForgeRegistry, kind: str, address: str
+    session: AsyncSession,
+    registry: ForgeRegistry,
+    kind: str,
+    address: str,
+    *,
+    tenant_id: uuid.UUID | None = None,
 ) -> dict[str, list[AgentChannel]]:
     """The ``kind`` surfaces at ``address``, grouped by effective trigger label
     (#4361 decision 14).
@@ -194,11 +199,12 @@ async def bound_labels(
     list, and admission under it refuses.
     """
 
-    rows = await session.scalars(
-        select(AgentChannel)
-        .where(AgentChannel.kind == kind, AgentChannel.address == address)
-        .order_by(AgentChannel.agent_id)
+    stmt = select(AgentChannel).where(
+        AgentChannel.kind == kind, AgentChannel.address == address
     )
+    if tenant_id is not None:
+        stmt = stmt.where(AgentChannel.tenant_id == tenant_id)
+    rows = await session.scalars(stmt.order_by(AgentChannel.agent_id))
     grouped: dict[str, list[AgentChannel]] = {}
     for row in rows:
         label = effective_trigger_label(row, registry)

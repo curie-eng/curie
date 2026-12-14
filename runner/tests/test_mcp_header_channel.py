@@ -1397,6 +1397,7 @@ def test_turn_start_reprobe_still_sends_the_grant_the_mount_took_from_the_env(
         failures: tuple[ConnectorCapabilityFailure, ...],
         _servers: dict[str, Any],
         inherited_env: dict[str, str] | None = None,
+        turn_id: str | None = None,
     ) -> tuple[ConnectorCapabilityFailure, ...]:
         seen.append(dict(inherited_env or {}))
         return failures

@@ -9,6 +9,8 @@ const ITEMS: [Nav, string][] = [
   ["overview", "Overview"],
   ["agents", "Agents"],
   ["factory", "Coworker"],
+  ["work", "Work"],
+  ["team", "Team setup"],
   ["memory", "Memory"],
   ["evals", "Evals"],
   ["observability", "Approvals"],

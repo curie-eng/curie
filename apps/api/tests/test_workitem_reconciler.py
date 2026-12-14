@@ -23,6 +23,7 @@ from aci_protocol import (
 )
 from channel_protocol.work_item_events import WorkItemEventId, parse_work_item_event_id
 from curie_api.config import get_settings
+from curie_api.coworker_policy import AdmissionSignal
 from curie_api.forges.hosts import github_issue_ref, repository_ref
 from curie_api.workitem_dispatch import acquire, admit, defer, fence_published
 from curie_api.workitem_reconciler import WorkItemReconciler
@@ -410,6 +411,7 @@ def _facts(
         "requester": REQUESTER,
         "request_id": uuid.uuid4(),
         "trigger_label": None,
+        "admission_signal": AdmissionSignal("manual_api"),
     }
     values.update(overrides)
     return SimpleNamespace(**values)

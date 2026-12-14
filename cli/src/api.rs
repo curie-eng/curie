@@ -12,9 +12,9 @@ use crate::api_requests::{
     ActionUndo, AgentAccessPolicyWrite, AgentCreate, AgentUpdate, ApprovalPrincipalMint,
     ApprovalRecover, ApprovalResolve, AuthorityMutation, AuthoritySelectionMutation,
     ChannelBindingWrite, ChannelCallersWrite, ChannelTokenRequest, ConsoleLoginCodeMint,
-    DeploymentCreate, DirectoryConfigIn, DirectoryNamespaceIn, DirectoryTeamIn, EvalTriggerRequest,
-    GroupFilterMutation, MemoryEntryCreate, MemoryGuidanceIn, OperatorMutation,
-    RemediationBreakerClose, RemediationPolicyMutation, RemediationPolicyWrite,
+    CoworkerTeamBackfillIn, DeploymentCreate, DirectoryConfigIn, DirectoryNamespaceIn,
+    DirectoryTeamIn, EvalTriggerRequest, GroupFilterMutation, MemoryEntryCreate, MemoryGuidanceIn,
+    OperatorMutation, RemediationBreakerClose, RemediationPolicyMutation, RemediationPolicyWrite,
     RemediationQualificationWrite, RemediationVerifierRunStart, ResolveTargetRequest,
     RoutingCheckRequest, VersionCreate, WorkItemRetryRequest,
 };
@@ -54,6 +54,19 @@ fn required_response_string(
         .and_then(serde_json::Value::as_str)
         .map(str::to_owned)
         .with_context(|| format!("decoding {response_name}: missing string field {field:?}"))
+}
+
+/// One batch response from `POST /coworker-teams/backfill` (`CoworkerTeamBackfillOut`, ADR 0307).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CoworkerTeamBackfillOut {
+    pub teams_created: u64,
+    pub work_types_created: u64,
+    pub legacy_policies_reconciled: u64,
+    pub work_items_updated: u64,
+    pub work_items_untyped: u64,
+    pub skipped_no_team: u64,
+    pub skipped_deleted_work_type: u64,
+    pub remaining: u64,
 }
 
 /// One cursor page from the rollout-free disconnected cluster-message reply
@@ -282,6 +295,9 @@ pub struct ChannelBinding {
     pub adapter: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub allowed_callers: Option<Vec<String>>,
+    /// Additional binding restriction on version 2 HTTP answers (ADR 0306).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allowed_approvers: Option<Vec<String>>,
     /// The label that starts factory work through a tracker surface (#4361).
     /// `None` serves the configured tracker label, and is what a platform that
     /// predates the field reads as.
@@ -3333,6 +3349,27 @@ impl ApiClient {
             .json()
             .await
             .context("decoding directory team response")
+    }
+
+    /// Run one batch of co-worker team backfill (`POST /coworker-teams/backfill`, ADR 0307).
+    pub async fn backfill_coworker_teams(
+        &self,
+        body: &CoworkerTeamBackfillIn,
+    ) -> Result<CoworkerTeamBackfillOut> {
+        let response = self
+            .send_request(
+                self.http
+                    .post(format!("{}/coworker-teams/backfill", self.base_url))
+                    .header("X-API-Key", &self.api_key)
+                    .json::<CoworkerTeamBackfillIn>(body),
+                "POST /coworker-teams/backfill",
+            )
+            .await?;
+        Self::expect_ok(response, "backfilling co-worker teams")
+            .await?
+            .json()
+            .await
+            .context("decoding co-worker teams backfill response")
     }
 
     /// The server caps `/approvals` results at this many rows
@@ -7608,6 +7645,7 @@ mod tests {
             address: address.to_string(),
             adapter: Some(adapter.to_string()),
             allowed_callers: None,
+            allowed_approvers: None,
             trigger_label: None,
         };
         let channels = [
@@ -8030,6 +8068,7 @@ mod tests {
             address: "C0EXAMPLE1".into(),
             adapter: adapter.map(str::to_string),
             allowed_callers: None,
+            allowed_approvers: None,
             trigger_label: None,
         };
         assert_eq!(binding("slack", Some("default")).named_adapter(), None);

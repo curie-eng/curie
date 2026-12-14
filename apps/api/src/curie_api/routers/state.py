@@ -868,7 +868,7 @@ async def _put_state(
 ) -> StateEntryOut:
     # Unknown agent is a 404 (the FK would also reject, but this is the clear
     # signal). expected_version opts into compare-and-set.
-    if await crud_agents.get_agent(session, agent_id) is None:
+    if await crud_agents.get_agent(session, agent_id, tenant_id=None) is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "agent not found")
     if namespace == TRANSCRIPT_NAMESPACE:
         row = await transcripts.put(
@@ -987,7 +987,7 @@ async def _append_state(
     value must already be an array, else the append is a 409. Subject to the
     same per-value and per-namespace size caps as a put.
     """
-    if await crud_agents.get_agent(session, agent_id) is None:
+    if await crud_agents.get_agent(session, agent_id, tenant_id=None) is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "agent not found")
     if namespace == TRANSCRIPT_NAMESPACE:
         row = await transcripts.append(session, agent_id, scope, key, data.item, data.reserve_bytes)

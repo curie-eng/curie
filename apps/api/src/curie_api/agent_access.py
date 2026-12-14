@@ -58,27 +58,36 @@ async def _require_idp_team(
 
 
 async def replace_policy(
-    session: AsyncSession, agent_id: uuid.UUID, data: AgentAccessPolicyWrite
+    session: AsyncSession,
+    agent_id: uuid.UUID,
+    data: AgentAccessPolicyWrite,
+    *,
+    tenant_id: uuid.UUID | None,
 ) -> AgentAccessPolicyOut | None:
     """@spec AGENT-ROLE-PERSISTENCE-V1-4/6."""
 
+    caller_tid = tenant_id
     # @spec AGENT-ROLE-PERSISTENCE-V1-4/6: caller work precedes the operation savepoint.
     await session.flush()
     async with session.begin_nested():
         with session.no_autoflush:
-            tenant_id = await session.scalar(select(Agent.tenant_id).where(Agent.id == agent_id))
-        if tenant_id is None:
+            agent_tenant_id = await session.scalar(
+                select(Agent.tenant_id).where(Agent.id == agent_id)
+            )
+        if agent_tenant_id is None or (caller_tid is not None and agent_tenant_id != caller_tid):
             return None
         try:
             agent, policy, sql_null = await lock_policy_rows(
                 session,
-                tenant_id=tenant_id,
+                tenant_id=agent_tenant_id,
                 agent_id=agent_id,
                 require_active=False,
             )
             if agent is None:
                 return None
-            snapshot = stored_snapshot(policy, sql_null, tenant_id=tenant_id, agent_id=agent_id)
+            snapshot = stored_snapshot(
+                policy, sql_null, tenant_id=agent_tenant_id, agent_id=agent_id
+            )
         except RolePolicyRefusal:
             raise PolicyConflict("invalid_role_policy_state") from None
         if snapshot is not None and any(

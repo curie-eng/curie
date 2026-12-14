@@ -1,0 +1,797 @@
+import { useId, useState } from "react";
+import { C } from "../../tokens";
+import { Button, Card, Chip } from "../../primitives";
+import { useStore } from "../../state/store";
+import {
+  CoworkerTeamConflictError,
+  CoworkerTeamRefusalError,
+  deleteCoworkerWorkType,
+  patchCoworkerTeam,
+  upsertCoworkerWorkType,
+  type CoworkerTeam,
+  type CoworkerWorkType,
+  type CoworkerWorkTypeIn,
+} from "../../api/client";
+
+// Work setup (ADR 0307): the team's default autonomy and question policy, and the
+// work types it takes on. A work type carries an objective, an acceptable result,
+// its triggers, an admission rule, an optional autonomy override and an optional
+// question policy. Level names, level descriptions, the always-ask rule and the
+// answer surfaces come from the team readback; the console holds no copy of them.
+//
+// Every write is a compare-and-set on the team version this panel was given. A
+// stale write is handed to `onConflict`, which owns the banner and the swap to
+// the server's current readback; a coded refusal is shown beside the form.
+
+type Trigger = CoworkerWorkType["triggers"][number];
+type TriggerKind = Trigger["trigger_kind"];
+type Override = CoworkerWorkType["autonomy_override"];
+type AdmissionMode = CoworkerWorkType["admission_mode"];
+type Level = CoworkerTeam["levels"][number];
+
+const FILTERLESS: ReadonlyArray<{ kind: Exclude<TriggerKind, "ci_workflow">; label: string; detail: string }> = [
+  { kind: "label", label: "Label", detail: "An issue carries the factory label" },
+  { kind: "slack_kickoff", label: "Slack kickoff", detail: "A person starts work from Slack" },
+  { kind: "manual_api", label: "Manual API", detail: "An explicit admission request through the API" },
+];
+type FilterlessKind = (typeof FILTERLESS)[number]["kind"];
+
+const SLUG_PATTERN = /^[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?$/;
+// The API's bounds (schemas/coworker_teams.py and schemas/factory_autonomy.py).
+const MAX_TEXT = 1000;
+const MAX_NAME = 120;
+const MAX_IDENTITY = 512;
+const MAX_PATH = 1024;
+const MAX_WORKFLOW_ID = 9_007_199_254_740_991;
+
+const FIELD_STYLE = {
+  background: C.input,
+  border: "1px solid " + C.border,
+  borderRadius: 7,
+  color: C.text,
+  fontSize: 13,
+  padding: "6px 8px",
+  fontFamily: "inherit",
+} as const;
+const ROW_STYLE = {
+  border: "1px solid " + C.border,
+  borderRadius: 6,
+  padding: "10px 12px",
+  background: C.darkest,
+  display: "flex",
+  flexDirection: "column",
+  gap: 8,
+} as const;
+const META_STYLE = { fontSize: 11.5, color: C.muted, lineHeight: 1.4 } as const;
+const LABEL_STYLE = { fontSize: 11.5, color: C.text2, fontFamily: C.mono } as const;
+
+function sortedLevels(team: CoworkerTeam): Level[] {
+  return [...team.levels].sort((a, b) => a.level - b.level);
+}
+
+function levelName(team: CoworkerTeam, level: number): string {
+  return team.levels.find((l) => l.level === level)?.name ?? `Level ${level}`;
+}
+
+function levelDescription(team: CoworkerTeam, level: number): string {
+  return team.levels.find((l) => l.level === level)?.description ?? "";
+}
+
+function lowestLevel(team: CoworkerTeam): number {
+  return sortedLevels(team)[0]?.level ?? 0;
+}
+
+// The lowest level means matching signals are not admitted; say so wherever it is chosen or shown.
+function levelOptionLabel(team: CoworkerTeam, level: number): string {
+  const name = levelName(team, level);
+  return level === lowestLevel(team) ? `${name}: matching signals are not admitted` : name;
+}
+
+function changedText(by: { login: string } | null, at: string | null): string {
+  if (!by) return "Not changed yet";
+  const when = at ? new Date(at) : null;
+  const stamp = when && !Number.isNaN(when.getTime()) ? `, ${when.toLocaleString()}` : "";
+  return `Changed by ${by.login}${stamp}`;
+}
+
+function describeError(e: unknown): string {
+  if (e instanceof CoworkerTeamRefusalError) return e.message;
+  return e instanceof Error ? e.message : String(e);
+}
+
+function triggerText(t: Trigger): string {
+  if (t.trigger_kind === "ci_workflow") {
+    const where = t.repository ? `${t.repository.path} workflow ${t.workflow_id}` : `workflow ${t.workflow_id}`;
+    return `CI workflow: ${where}`;
+  }
+  return FILTERLESS.find((f) => f.kind === t.trigger_kind)?.label ?? t.trigger_kind;
+}
+
+interface FilterlessDraft {
+  present: boolean;
+  enabled: boolean;
+}
+
+interface CiDraft {
+  enabled: boolean;
+  kind: string;
+  host: string;
+  path: string;
+  projectId: string;
+  workflowId: string;
+}
+
+interface Draft {
+  slug: string;
+  name: string;
+  objective: string;
+  acceptableResult: string;
+  admissionMode: AdmissionMode;
+  admissionRule: string;
+  override: Override;
+  questionPolicy: string;
+  filterless: Record<FilterlessKind, FilterlessDraft>;
+  ci: CiDraft | null;
+}
+
+function blankDraft(): Draft {
+  return {
+    slug: "",
+    name: "",
+    objective: "",
+    acceptableResult: "",
+    admissionMode: "allow",
+    admissionRule: "",
+    override: "inherit",
+    questionPolicy: "",
+    filterless: {
+      label: { present: false, enabled: false },
+      slack_kickoff: { present: false, enabled: false },
+      manual_api: { present: false, enabled: false },
+    },
+    ci: null,
+  };
+}
+
+function draftOf(workType: CoworkerWorkType): Draft {
+  const draft = blankDraft();
+  draft.slug = workType.slug;
+  draft.name = workType.name;
+  draft.objective = workType.objective;
+  draft.acceptableResult = workType.acceptable_result;
+  draft.admissionMode = workType.admission_mode;
+  draft.admissionRule = workType.admission_rule;
+  draft.override = workType.autonomy_override;
+  draft.questionPolicy = workType.question_policy ?? "";
+  for (const t of workType.triggers) {
+    if (t.trigger_kind === "ci_workflow") {
+      draft.ci = {
+        enabled: t.enabled,
+        kind: t.repository?.kind ?? "github",
+        host: t.repository?.host ?? "",
+        path: t.repository?.path ?? "",
+        projectId: t.repository?.project_id ?? "",
+        workflowId: t.workflow_id === null ? "" : String(t.workflow_id),
+      };
+    } else {
+      draft.filterless[t.trigger_kind] = { present: true, enabled: t.enabled };
+    }
+  }
+  return draft;
+}
+
+function ciProblem(ci: CiDraft): string | null {
+  const workflowId = ci.workflowId.trim();
+  if (!/^[1-9][0-9]*$/.test(workflowId) || Number(workflowId) > MAX_WORKFLOW_ID) {
+    return `The CI workflow id must be a whole number from 1 to ${MAX_WORKFLOW_ID}.`;
+  }
+  if (ci.kind.trim() === "" || ci.host.trim() === "" || ci.path.trim() === "" || ci.projectId.trim() === "") {
+    return "The CI workflow needs a repository kind, host, path and project id.";
+  }
+  return null;
+}
+
+// What stops this draft from being saved, in the words shown beside the form.
+function draftProblem(draft: Draft, creating: boolean): string | null {
+  if (draft.name.trim() === "") return "Give the work type a name.";
+  if (creating && !SLUG_PATTERN.test(draft.slug)) {
+    return "The slug is lowercase letters, digits and hyphens, starting and ending with a letter or digit. It cannot change later.";
+  }
+  if (draft.objective.trim() === "") return "Say what the work type is for.";
+  if (draft.acceptableResult.trim() === "") return "Say what an acceptable result looks like.";
+  if (draft.admissionRule.trim() === "") return "Write the admission rule.";
+  if (draft.ci) return ciProblem(draft.ci);
+  return null;
+}
+
+function inputOf(draft: Draft, expectedVersion: number): CoworkerWorkTypeIn {
+  const triggers: CoworkerWorkTypeIn["triggers"] = [];
+  for (const { kind } of FILTERLESS) {
+    const t = draft.filterless[kind];
+    if (t.present || t.enabled) triggers.push({ trigger_kind: kind, enabled: t.enabled });
+  }
+  if (draft.ci) {
+    triggers.push({
+      trigger_kind: "ci_workflow",
+      enabled: draft.ci.enabled,
+      workflow_id: Number(draft.ci.workflowId.trim()),
+      repository: {
+        kind: draft.ci.kind.trim(),
+        host: draft.ci.host.trim(),
+        path: draft.ci.path.trim(),
+        project_id: draft.ci.projectId.trim(),
+      },
+    });
+  }
+  const question = draft.questionPolicy.trim();
+  return {
+    expected_version: expectedVersion,
+    slug: draft.slug,
+    name: draft.name.trim(),
+    objective: draft.objective.trim(),
+    acceptable_result: draft.acceptableResult.trim(),
+    triggers,
+    admission_mode: draft.admissionMode,
+    admission_rule: draft.admissionRule.trim(),
+    autonomy_override: draft.override,
+    question_policy: question === "" ? null : question,
+  };
+}
+
+function TextField({
+  label,
+  value,
+  onChange,
+  testId,
+  disabled,
+  multiline,
+  mono,
+  maxLength = MAX_TEXT,
+}: {
+  label: string;
+  value: string;
+  onChange: (v: string) => void;
+  testId: string;
+  disabled?: boolean;
+  multiline?: boolean;
+  mono?: boolean;
+  maxLength?: number;
+}) {
+  const id = useId();
+  const common = {
+    id,
+    "data-testid": testId,
+    value,
+    disabled,
+    maxLength,
+    style: { ...FIELD_STYLE, fontFamily: mono ? C.mono : "inherit", width: "100%", boxSizing: "border-box" as const },
+  };
+  return (
+    <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
+      <label htmlFor={id} style={LABEL_STYLE}>
+        {label}
+      </label>
+      {multiline ? (
+        <textarea {...common} rows={2} onChange={(e) => onChange(e.target.value)} />
+      ) : (
+        <input {...common} type="text" onChange={(e) => onChange(e.target.value)} />
+      )}
+    </div>
+  );
+}
+
+function LevelSelect({
+  team,
+  label,
+  value,
+  onChange,
+  testId,
+  disabled,
+  inheritLabel,
+}: {
+  team: CoworkerTeam;
+  label: string;
+  value: Override;
+  onChange: (v: Override) => void;
+  testId: string;
+  disabled: boolean;
+  inheritLabel?: string;
+}) {
+  const id = useId();
+  return (
+    <div style={{ display: "flex", alignItems: "center", flexWrap: "wrap", gap: 8 }}>
+      <label htmlFor={id} style={LABEL_STYLE}>
+        {label}
+      </label>
+      <select
+        id={id}
+        data-testid={testId}
+        value={String(value)}
+        disabled={disabled}
+        onChange={(e) => onChange(e.target.value === "inherit" ? "inherit" : Number(e.target.value))}
+        style={FIELD_STYLE}
+      >
+        {inheritLabel ? <option value="inherit">{inheritLabel}</option> : null}
+        {sortedLevels(team).map((l) => (
+          <option key={l.level} value={String(l.level)}>
+            {levelOptionLabel(team, l.level)}
+          </option>
+        ))}
+      </select>
+    </div>
+  );
+}
+
+function DefaultsCard({ team, busy, run }: { team: CoworkerTeam; busy: boolean; run: Runner }) {
+  const [level, setLevel] = useState<number>(team.default_autonomy_level);
+  const [policy, setPolicy] = useState(team.default_question_policy);
+  const levelChanged = level !== team.default_autonomy_level;
+  const policyChanged = policy !== team.default_question_policy;
+
+  const save = () =>
+    run("defaults", `Team defaults saved`, () =>
+      patchCoworkerTeam(team.id, {
+        expected_version: team.version,
+        ...(levelChanged ? { default_autonomy_level: level } : {}),
+        ...(policyChanged ? { default_question_policy: policy } : {}),
+      }),
+    );
+
+  return (
+    <div data-testid="team-work-defaults" style={ROW_STYLE}>
+      <div style={{ fontWeight: 600, fontSize: 13.5, color: C.text2 }}>Team defaults</div>
+      <LevelSelect
+        team={team}
+        label="default autonomy"
+        value={level}
+        onChange={(v) => setLevel(Number(v))}
+        testId="team-work-default-level"
+        disabled={busy}
+      />
+      <div data-testid="team-work-default-description" style={{ fontSize: 12.5, color: C.text2, lineHeight: 1.45 }}>
+        {levelDescription(team, level)}
+      </div>
+      <TextField
+        label="default question policy"
+        value={policy}
+        onChange={setPolicy}
+        testId="team-work-default-question-policy"
+        disabled={busy}
+        multiline
+      />
+      <div data-testid="team-work-always-ask" style={META_STYLE}>{`Always asks: ${team.always_ask}`}</div>
+      <div data-testid="team-work-answer-surfaces" style={META_STYLE}>
+        {team.answer_surfaces.length === 0
+          ? "Questions can be answered nowhere yet."
+          : `Questions can be answered on ${team.answer_surfaces.join(", ")}. A question blocks its item until answered.`}
+      </div>
+      <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+        <Button
+          label={busy ? "Saving…" : "Save defaults"}
+          variant="secondary"
+          size="sm"
+          testId="team-work-defaults-save"
+          disabled={busy || (!levelChanged && !policyChanged)}
+          onClick={save}
+        />
+        <span style={META_STYLE}>{changedText(team.updated_by, team.updated_at)}</span>
+      </div>
+    </div>
+  );
+}
+
+function Editor({
+  team,
+  workType,
+  busy,
+  run,
+  onCancel,
+}: {
+  team: CoworkerTeam;
+  workType: CoworkerWorkType | null;
+  busy: boolean;
+  run: Runner;
+  onCancel: () => void;
+}) {
+  const creating = workType === null;
+  const [draft, setDraft] = useState<Draft>(() => (workType ? draftOf(workType) : blankDraft()));
+  const set = (patch: Partial<Draft>) => setDraft((d) => ({ ...d, ...patch }));
+  const problem = draftProblem(draft, creating);
+  const defaultName = levelName(team, team.default_autonomy_level);
+  const effectiveLevel = draft.override === "inherit" ? team.default_autonomy_level : draft.override;
+
+  const save = () =>
+    run(
+      "editor",
+      creating ? `Work type ${draft.name.trim()} created` : `Work type ${draft.name.trim()} saved`,
+      () => upsertCoworkerWorkType(team.id, workType?.id ?? null, inputOf(draft, team.version)),
+    );
+
+  return (
+    <div data-testid="team-work-editor" style={{ ...ROW_STYLE, borderColor: C.borderStrong }}>
+      <div style={{ fontWeight: 600, fontSize: 13.5, color: C.text2 }}>
+        {creating ? "New work type" : `Edit ${workType.name}`}
+      </div>
+      <TextField
+        label="name"
+        value={draft.name}
+        onChange={(name) => set({ name })}
+        testId="team-work-name"
+        disabled={busy}
+        maxLength={MAX_NAME}
+      />
+      <TextField
+        label={creating ? "slug (cannot change later)" : "slug (fixed)"}
+        value={draft.slug}
+        onChange={(slug) => set({ slug })}
+        testId="team-work-slug"
+        disabled={busy || !creating}
+        mono
+      />
+      <TextField
+        label="objective"
+        value={draft.objective}
+        onChange={(objective) => set({ objective })}
+        testId="team-work-objective"
+        disabled={busy}
+        multiline
+      />
+      <TextField
+        label="acceptable result"
+        value={draft.acceptableResult}
+        onChange={(acceptableResult) => set({ acceptableResult })}
+        testId="team-work-acceptable-result"
+        disabled={busy}
+        multiline
+      />
+
+      <div style={LABEL_STYLE}>triggers</div>
+      {FILTERLESS.map(({ kind, label, detail }) => (
+        <label key={kind} style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 12.5, color: C.text }}>
+          <input
+            type="checkbox"
+            data-testid={`team-work-trigger-${kind}`}
+            checked={draft.filterless[kind].enabled}
+            disabled={busy}
+            onChange={(e) =>
+              set({ filterless: { ...draft.filterless, [kind]: { ...draft.filterless[kind], enabled: e.target.checked } } })
+            }
+          />
+          <span>{label}</span>
+          <span style={META_STYLE}>{detail}</span>
+        </label>
+      ))}
+      {draft.ci ? (
+        <CiFields ci={draft.ci} busy={busy} onChange={(ci) => set({ ci })} onRemove={() => set({ ci: null })} />
+      ) : (
+        <div>
+          <Button
+            label="Add a CI workflow trigger"
+            variant="ghost"
+            size="sm"
+            testId="team-work-add-ci"
+            disabled={busy}
+            onClick={() => set({ ci: { enabled: true, kind: "github", host: "", path: "", projectId: "", workflowId: "" } })}
+          />
+        </div>
+      )}
+
+      <div style={LABEL_STYLE}>admission</div>
+      <div style={{ display: "flex", alignItems: "center", flexWrap: "wrap", gap: 8 }}>
+        <select
+          aria-label="admission mode"
+          data-testid="team-work-admission-mode"
+          value={draft.admissionMode}
+          disabled={busy}
+          onChange={(e) => set({ admissionMode: e.target.value as AdmissionMode })}
+          style={FIELD_STYLE}
+        >
+          <option value="allow">Allow matching signals</option>
+          <option value="deny">Deny: matching signals are not admitted</option>
+        </select>
+      </div>
+      <TextField
+        label="admission rule"
+        value={draft.admissionRule}
+        onChange={(admissionRule) => set({ admissionRule })}
+        testId="team-work-admission-rule"
+        disabled={busy}
+        multiline
+      />
+
+      <LevelSelect
+        team={team}
+        label="autonomy"
+        value={draft.override}
+        onChange={(override) => set({ override })}
+        testId="team-work-override"
+        disabled={busy}
+        inheritLabel={`Inherit (team default: ${defaultName})`}
+      />
+      <div data-testid="team-work-override-description" style={{ fontSize: 12.5, color: C.text2, lineHeight: 1.45 }}>
+        {levelDescription(team, effectiveLevel)}
+      </div>
+      <TextField
+        label={`question policy (empty inherits: ${workType ? workType.effective_question_policy || "none" : team.default_question_policy || "none"})`}
+        value={draft.questionPolicy}
+        onChange={(questionPolicy) => set({ questionPolicy })}
+        testId="team-work-question-policy"
+        disabled={busy}
+        multiline
+      />
+
+      {problem ? (
+        <div data-testid="team-work-editor-problem" style={META_STYLE}>
+          {problem}
+        </div>
+      ) : null}
+      <div style={{ display: "flex", gap: 8 }}>
+        <Button
+          label={busy ? "Saving…" : creating ? "Create work type" : "Save work type"}
+          variant="primary"
+          size="sm"
+          testId="team-work-save"
+          disabled={busy || problem !== null}
+          onClick={save}
+        />
+        <Button label="Cancel" variant="ghost" size="sm" testId="team-work-cancel" disabled={busy} onClick={onCancel} />
+      </div>
+    </div>
+  );
+}
+
+function CiFields({
+  ci,
+  busy,
+  onChange,
+  onRemove,
+}: {
+  ci: CiDraft;
+  busy: boolean;
+  onChange: (ci: CiDraft) => void;
+  onRemove: () => void;
+}) {
+  const field = (label: string, key: keyof Omit<CiDraft, "enabled">, maxLength: number) => (
+    <TextField
+      label={label}
+      value={ci[key]}
+      onChange={(v) => onChange({ ...ci, [key]: v })}
+      testId={`team-work-ci-${key}`}
+      disabled={busy}
+      maxLength={maxLength}
+      mono
+    />
+  );
+  return (
+    <div data-testid="team-work-ci" style={{ ...ROW_STYLE, background: C.card }}>
+      <label style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 12.5, color: C.text }}>
+        <input
+          type="checkbox"
+          data-testid="team-work-trigger-ci_workflow"
+          checked={ci.enabled}
+          disabled={busy}
+          onChange={(e) => onChange({ ...ci, enabled: e.target.checked })}
+        />
+        <span>CI workflow</span>
+        <span style={META_STYLE}>One per work type; a signal from this workflow</span>
+      </label>
+      {field("repository kind", "kind", MAX_IDENTITY)}
+      {field("repository host", "host", MAX_IDENTITY)}
+      {field("repository path", "path", MAX_PATH)}
+      {field("repository project id", "projectId", MAX_IDENTITY)}
+      {field("workflow id", "workflowId", 16)}
+      <div>
+        <Button label="Remove CI workflow trigger" variant="ghost" size="sm" testId="team-work-remove-ci" disabled={busy} onClick={onRemove} />
+      </div>
+    </div>
+  );
+}
+
+function WorkTypeRow({
+  team,
+  workType,
+  busy,
+  confirmingDelete,
+  onEdit,
+  onAskDelete,
+  onCancelDelete,
+  onDelete,
+}: {
+  team: CoworkerTeam;
+  workType: CoworkerWorkType;
+  busy: boolean;
+  confirmingDelete: boolean;
+  onEdit: () => void;
+  onAskDelete: () => void;
+  onCancelDelete: () => void;
+  onDelete: () => void;
+}) {
+  const effective = workType.effective_autonomy;
+  const explicit = effective.source === "override";
+  const off = effective.level === lowestLevel(team);
+  const denied = workType.admission_mode === "deny";
+  return (
+    <div data-testid={`team-work-type-${workType.slug}`} style={ROW_STYLE}>
+      <div style={{ display: "flex", alignItems: "center", flexWrap: "wrap", gap: 8 }}>
+        <span style={{ fontSize: 13.5, color: C.text, fontWeight: 500 }}>{workType.name}</span>
+        <span style={{ fontFamily: C.mono, fontSize: 11.5, color: C.muted }}>{workType.slug}</span>
+        <span style={{ marginLeft: "auto", display: "flex", gap: 6, flexWrap: "wrap" }}>
+          <span data-testid={`team-work-effective-${workType.slug}`}>
+            <Chip color={explicit ? C.brand : C.text2}>
+              {`${levelName(team, effective.level)} (${explicit ? "explicit" : "inherited"})`}
+            </Chip>
+          </span>
+          {denied ? <Chip color={C.warn}>Denied</Chip> : null}
+        </span>
+      </div>
+      {off || denied ? (
+        <div data-testid={`team-work-not-admitted-${workType.slug}`} style={{ fontSize: 12, color: C.warn }}>
+          {denied ? "Admission is denied: matching signals are not admitted." : "Off: matching signals are not admitted."}
+        </div>
+      ) : null}
+      <div style={{ fontSize: 12.5, color: C.text2, lineHeight: 1.45 }}>{workType.objective}</div>
+      <div style={META_STYLE}>{`Acceptable result: ${workType.acceptable_result}`}</div>
+      <div style={META_STYLE}>{`Admission rule: ${workType.admission_rule}`}</div>
+      <div style={{ display: "flex", flexWrap: "wrap", gap: 6 }}>
+        {workType.triggers.length === 0 ? (
+          <span style={META_STYLE}>No triggers: nothing is admitted into this work type.</span>
+        ) : (
+          workType.triggers.map((t) => (
+            <Chip key={t.id} color={t.enabled ? C.text2 : C.muted}>
+              {t.enabled ? triggerText(t) : `${triggerText(t)} (disabled)`}
+            </Chip>
+          ))
+        )}
+      </div>
+      <div style={META_STYLE}>{`Question policy: ${workType.effective_question_policy || "none"}`}</div>
+      <div style={META_STYLE}>{changedText(workType.updated_by, workType.updated_at)}</div>
+      <div style={{ display: "flex", gap: 8 }}>
+        <Button label="Edit" variant="secondary" size="sm" testId={`team-work-edit-${workType.slug}`} disabled={busy} onClick={onEdit} />
+        {confirmingDelete ? (
+          <>
+            <Button label="Confirm delete" variant="danger" size="sm" testId={`team-work-confirm-delete-${workType.slug}`} disabled={busy} onClick={onDelete} />
+            <Button label="Keep" variant="ghost" size="sm" disabled={busy} onClick={onCancelDelete} />
+          </>
+        ) : (
+          <Button label="Delete" variant="danger" size="sm" testId={`team-work-delete-${workType.slug}`} disabled={busy} onClick={onAskDelete} />
+        )}
+      </div>
+    </div>
+  );
+}
+
+type Runner = (scope: string, toast: string, write: () => Promise<CoworkerTeam>) => Promise<boolean>;
+
+export interface WiredTeamWorkSetupProps {
+  team: CoworkerTeam;
+  /** A successful write's readback. */
+  onSaved: (team: CoworkerTeam) => void;
+  /** A stale write; the caller shows the banner and swaps in `error.current`. */
+  onConflict: (error: CoworkerTeamConflictError) => void;
+}
+
+type Editing = { kind: "new" } | { kind: "edit"; id: string } | null;
+
+function WorkSetup({ team, onSaved, onConflict }: WiredTeamWorkSetupProps) {
+  const { dispatch } = useStore();
+  const [busy, setBusy] = useState(false);
+  const [editing, setEditing] = useState<Editing>(null);
+  const [deleting, setDeleting] = useState<string | null>(null);
+  const [error, setError] = useState<{ scope: string; message: string } | null>(null);
+
+  const run: Runner = async (scope, toast, write) => {
+    if (busy) return false;
+    setBusy(true);
+    setError(null);
+    try {
+      const next = await write();
+      onSaved(next);
+      dispatch({ type: "toast", message: toast });
+      return true;
+    } catch (e) {
+      if (e instanceof CoworkerTeamConflictError) onConflict(e);
+      else setError({ scope, message: describeError(e) });
+      return false;
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const editingType = editing?.kind === "edit" ? team.work_types.find((w) => w.id === editing.id) ?? null : null;
+  const errorFor = (scope: string) =>
+    error?.scope === scope ? (
+      <div data-testid={`team-work-error-${scope}`} role="alert" style={{ fontSize: 12, color: C.destructive, lineHeight: 1.4 }}>
+        {`Could not save: ${error.message}`}
+      </div>
+    ) : null;
+
+  return (
+    <Card>
+      <div data-testid="team-work-setup" style={{ padding: "4px 4px", display: "flex", flexDirection: "column", gap: 10 }}>
+        <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
+          <div style={{ fontWeight: 600, fontSize: 14, color: C.text2 }}>Work setup</div>
+          <span data-testid="team-work-version" style={{ marginLeft: "auto", fontSize: 11, color: C.muted, fontFamily: C.mono }}>
+            {`version ${team.version}`}
+          </span>
+        </div>
+        <div style={{ color: C.muted, fontSize: 12.5 }}>
+          What this team takes on, which signals admit it, and how much each kind of work may decide without asking.
+        </div>
+
+        <DefaultsCard team={team} busy={busy} run={run} />
+        {errorFor("defaults")}
+
+        <div style={{ display: "flex", alignItems: "center", gap: 8, marginTop: 4 }}>
+          <div style={{ fontSize: 12, color: C.text2, fontFamily: C.mono }}>Work types</div>
+          <span style={{ marginLeft: "auto" }}>
+            <Button
+              label="Add work type"
+              variant="secondary"
+              size="sm"
+              testId="team-work-add"
+              disabled={busy || editing !== null}
+              onClick={() => {
+                setError(null);
+                setDeleting(null);
+                setEditing({ kind: "new" });
+              }}
+            />
+          </span>
+        </div>
+
+        {team.work_types.length === 0 && editing === null ? (
+          <div data-testid="team-work-empty" style={{ ...ROW_STYLE, fontSize: 12.5, color: C.text2 }}>
+            This team has no work types yet. Nothing is admitted until one has a matching trigger.
+          </div>
+        ) : null}
+
+        {editing?.kind === "new" ? (
+          <>
+            <Editor team={team} workType={null} busy={busy} run={run} onCancel={() => setEditing(null)} />
+            {errorFor("editor")}
+          </>
+        ) : null}
+
+        {team.work_types.map((w) =>
+          editingType?.id === w.id ? (
+            <div key={w.id} style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+              <Editor team={team} workType={w} busy={busy} run={run} onCancel={() => setEditing(null)} />
+              {errorFor("editor")}
+            </div>
+          ) : (
+            <div key={w.id} style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+              <WorkTypeRow
+                team={team}
+                workType={w}
+                busy={busy}
+                confirmingDelete={deleting === w.id}
+                onEdit={() => {
+                  setError(null);
+                  setDeleting(null);
+                  setEditing({ kind: "edit", id: w.id });
+                }}
+                onAskDelete={() => {
+                  setError(null);
+                  setDeleting(w.id);
+                }}
+                onCancelDelete={() => setDeleting(null)}
+                onDelete={() =>
+                  void run(`delete-${w.id}`, `Work type ${w.name} deleted`, () =>
+                    deleteCoworkerWorkType(team.id, w.id, team.version),
+                  )
+                }
+              />
+              {errorFor(`delete-${w.id}`)}
+            </div>
+          ),
+        )}
+      </div>
+    </Card>
+  );
+}
+
+export function WiredTeamWorkSetup(props: WiredTeamWorkSetupProps) {
+  // Keyed by team and version: a new readback (a save, or a conflict's current
+  // value) resets every unsaved edit to what the API now holds.
+  return <WorkSetup key={`${props.team.id}:${props.team.version}`} {...props} />;
+}

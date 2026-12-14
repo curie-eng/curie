@@ -149,11 +149,12 @@ def email_case(
 def email_answer(
     case: SimpleNamespace, *, decision: str = "approved", actor: str = EMAIL_SENDER,
     signed_body: bytes | None = None, key: bytes = email_receivers.EMAIL_KEY,
-    proof: str | None = "answer", **changes: Any,
+    proof: str | None = "answer", note: str | None = None, **changes: Any,
 ) -> tuple[bytes, dict[str, str]]:
     """@spec HTTP-APPROVAL-CONTINUITY-15: what a mail adapter forwards for one email reply."""
     email = case.email
-    body = json.dumps({"decision": decision}, separators=(",", ":")).encode()
+    data = {"decision": decision, **({"note": note} if note else {})}
+    body = json.dumps(data, separators=(",", ":")).encode()
     headers = {
         "X-Curie-Adapter-Principal": adapter_principal.mint(
             get_settings().api_key, subject=email_receivers.MAIL_ADAPTER,

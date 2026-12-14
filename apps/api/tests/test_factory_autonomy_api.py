@@ -87,9 +87,14 @@ class Stack:
         return f"/agents/{agent_id or self.agent_id}/factory-autonomy{suffix}"
 
 
+def _cleanup() -> int:
+    pe.rows("TRUNCATE curie.coworker_teams CASCADE")
+    return pe.cleanup_owned()
+
+
 @pytest.fixture
 def stack(clean_db: None, tmp_path: Path) -> Iterator[Stack]:
-    pe.cleanup_owned()
+    _cleanup()
     document = forges_document(bindings=[github_repository_binding(repo=REPO, repo_id=REPO_ID)])
     forges = forges_env_json(document, tmp_path)
     with (
@@ -105,7 +110,7 @@ def stack(clean_db: None, tmp_path: Path) -> Iterator[Stack]:
             agent_id=pe.insert_agent(tenant_id),
             platform={"X-API-Key": get_settings().api_key},
         )
-    assert pe.cleanup_owned() == 0
+    assert _cleanup() == 0
 
 
 def _login_code_session(stack: Stack) -> dict[str, str]:
@@ -133,12 +138,35 @@ def _session_id(stack: Stack) -> str:
 
 
 def _stored(agent_id: uuid.UUID) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-    return (
+    assert (
         pe.rows(
             "SELECT * FROM curie.factory_autonomy_policies WHERE agent_id = :id", {"id": agent_id}
-        ),
+        )
+        == []
+    )
+    assert (
         pe.rows(
             "SELECT * FROM curie.factory_autonomy_workflows WHERE agent_id = :id",
+            {"id": agent_id},
+        )
+        == []
+    )
+    return (
+        pe.rows(
+            "SELECT t.* FROM curie.coworker_teams t "
+            "JOIN curie.coworker_team_members m ON m.team_id = t.id "
+            "WHERE m.agent_id = :id ORDER BY t.id",
+            {"id": agent_id},
+        ),
+        pe.rows(
+            "SELECT wt.id, wt.slug, wt.autonomy_override, wt.updated_by_id, "
+            "wt.updated_by_login, wt.updated_at, tr.trigger_kind, tr.repo_kind, "
+            "tr.repo_host, tr.repo_project_id, tr.repo_path, tr.workflow_id, tr.enabled "
+            "FROM curie.coworker_work_types wt "
+            "JOIN curie.coworker_team_members m ON m.team_id = wt.team_id "
+            "LEFT JOIN curie.coworker_work_type_triggers tr ON tr.work_type_id = wt.id "
+            "WHERE m.agent_id = :id "
+            "ORDER BY wt.slug, tr.trigger_kind, tr.workflow_id",
             {"id": agent_id},
         ),
     )
@@ -340,7 +368,9 @@ def test_enrollment_seeds_trusted_once_and_refuses_unbound_or_second_workflows(
     assert enrolled.status_code == 201, enrolled.text
     body = enrolled.json()
     assert body["version"] == 1
-    assert body["default"] == {"level": 2, "updated_by": None, "updated_at": None}
+    assert body["default"]["level"] == 2
+    assert body["default"]["updated_by"] == PLATFORM_ACTOR
+    assert body["default"]["updated_at"] is not None
     workflow = _workflow(body)
     assert workflow["repository"] == {**REPOSITORY, "path": REPO}
     assert workflow["workflow_id"] == WORKFLOW_ID
@@ -505,6 +535,7 @@ def test_an_unknown_agent_is_404_on_every_route(stack: Stack) -> None:
     ):
         assert response.status_code == 404, response.text
         assert response.json()["detail"]["code"] == "factory_not_found"
+    assert pe.rows("SELECT count(*) AS n FROM curie.coworker_teams") == [{"n": 0}]
     assert pe.rows("SELECT count(*) AS n FROM curie.factory_autonomy_policies") == [{"n": 0}]
 
 

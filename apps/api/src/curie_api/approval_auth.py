@@ -11,7 +11,7 @@ from __future__ import annotations
 import hmac
 import uuid
 from collections.abc import Awaitable, Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Annotated, Literal
 from urllib.parse import urlsplit
 
@@ -21,7 +21,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from curie_api.crud import console as crud_console
 
 from . import adapter_principal, approval_principal
-from .auth import CONSOLE_SESSION_COOKIE, require_api_key
+from .auth import CONSOLE_SESSION_COOKIE, authenticate_administrator, caller_tenant_id
 from .config import get_settings
 from .deps import SessionDep
 from .identity.slack import SlackEvidence
@@ -67,6 +67,7 @@ class AuthenticatedApprovalPrincipal:
     adapter_bindings: frozenset[uuid.UUID] = frozenset()
     principal_id: uuid.UUID | None = None
     slack: SlackEvidence | None = None
+    tenant_id: uuid.UUID | None = field(kw_only=True)
 
 
 def _unauthorized(detail: str = "missing or invalid approval principal") -> HTTPException:
@@ -97,7 +98,7 @@ async def authenticate_console_session(
             return None
         return AuthenticatedApprovalPrincipal(
             subject=str(principal.id), kind="console", actor_channel=None,
-            principal_id=principal.id,
+            principal_id=principal.id, tenant_id=principal.tenant_id,
         )
     if row.subject is None or not row.subject.strip():
         return None
@@ -105,6 +106,7 @@ async def authenticate_console_session(
         subject=row.subject,
         kind="console",
         actor_channel=None,
+        tenant_id=None,
     )
 
 
@@ -296,6 +298,7 @@ async def authenticate_principal(
         kind=claims.kind,
         actor_channel=claims.actor_channel,
         slack=claims.slack,
+        tenant_id=None,
     )
 
 
@@ -346,19 +349,31 @@ def _authenticate_adapter(token: str, actor: str | None) -> AuthenticatedApprova
         actor_channel=None,
         adapter=claims.subject,
         adapter_bindings=claims.bindings,
+        tenant_id=None,
     )
+
+
+@dataclass(frozen=True)
+class PlatformOrAdapter:
+    """Caller accepted by ``platform_key_or_adapter``: either an adapter
+    principal or an administrative caller (carrying ``tenant_id`` when bound
+    to a principal console session)."""
+
+    adapter: adapter_principal.AdapterClaims | None
+    tenant_id: uuid.UUID | None
 
 
 def platform_key_or_adapter(
     scope: str,
-) -> Callable[..., Awaitable[adapter_principal.AdapterClaims | None]]:
+) -> Callable[..., Awaitable[PlatformOrAdapter]]:
     """A dependency accepting the platform key OR an adapter credential with
-    ``scope`` (ADR-0154), returning the adapter's claims or None for the key.
+    ``scope`` (ADR-0154), returning ``PlatformOrAdapter``.
 
     Exactly one credential: both together are ambiguous and fail closed, as
-    the resolver's credentials do. The platform-key half is ``require_api_key``,
-    and a live console session is that same half. An adapter plus the platform
-    key, or an adapter plus a session cookie, fails closed before verification.
+    the resolver's credentials do. The platform-key half is
+    ``authenticate_administrator``, and a live console session is that same
+    half. An adapter plus the platform key, or an adapter plus a session
+    cookie, fails closed before verification.
     """
 
     async def dependency(
@@ -367,10 +382,10 @@ def platform_key_or_adapter(
         x_curie_adapter_principal: Annotated[
             str | None, Header(alias=ADAPTER_PRINCIPAL_HEADER)
         ] = None,
-    ) -> adapter_principal.AdapterClaims | None:
+    ) -> PlatformOrAdapter:
         if x_curie_adapter_principal is None:
-            await require_api_key(request, x_api_key)
-            return None
+            actor = await authenticate_administrator(request, x_api_key)
+            return PlatformOrAdapter(adapter=None, tenant_id=caller_tenant_id(actor))
         if x_api_key is not None or CONSOLE_SESSION_COOKIE in request.cookies:
             raise _unauthorized("ambiguous credentials")
         claims = adapter_principal.verify(
@@ -378,7 +393,7 @@ def platform_key_or_adapter(
         )
         if claims is None:
             raise _unauthorized("missing or invalid adapter principal")
-        return claims
+        return PlatformOrAdapter(adapter=claims, tenant_id=None)
 
     return dependency
 

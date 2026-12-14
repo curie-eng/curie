@@ -131,7 +131,12 @@ class Stack:
 def _cleanup() -> int:
     owned = "SELECT id FROM curie.tenants WHERE deployment_id LIKE :mark"
     mark = {"mark": f"{pe.MARK}%"}
-    for table in ("identity_links", "identity_audit_events", "identity_namespaces"):
+    for table in (
+        "coworker_teams",
+        "identity_links",
+        "identity_audit_events",
+        "identity_namespaces",
+    ):
         pe.rows(f"DELETE FROM curie.{table} WHERE tenant_id IN ({owned})", mark)
     return pe.cleanup_owned()
 
@@ -234,13 +239,14 @@ def _case(stack: Stack, classification: ScopeClassification = SHARED) -> Case:
     now = datetime.now(UTC)
     pe.rows(
         "INSERT INTO curie.work_items "
-        "(id, tracker_kind, tracker_host, tracker_scope_id, tracker_issue_id, "
+        "(id, tenant_id, tracker_kind, tracker_host, tracker_scope_id, tracker_issue_id, "
         "code_host_kind, code_host_host, repository_project_id, repository_path, "
         "code_host_installation_id, agent_id, conversation_id, next_sequence) "
-        "VALUES (:id, 'github', 'github.com', :scope, :issue, 'github', 'github.com', "
+        "VALUES (:id, :tenant, 'github', 'github.com', :scope, :issue, 'github', 'github.com', "
         ":scope, :repo, :installation, :agent, :conversation, 2)",
         {
             "id": work_item_id,
+            "tenant": stack.tenant_id,
             "scope": str(REPO_ID),
             "issue": str(ISSUE),
             "repo": REPO,
@@ -251,14 +257,15 @@ def _case(stack: Stack, classification: ScopeClassification = SHARED) -> Case:
     )
     pe.rows(
         "INSERT INTO curie.execution_requests "
-        "(id, work_item_id, sequence, status, wait_deadline, started_at, "
+        "(id, work_item_id, tenant_id, sequence, status, wait_deadline, started_at, "
         "execution_deadline, execution_attempts, runtime_owner, runtime_epoch, "
         "runtime_heartbeat_expires_at) "
-        "VALUES (:id, :item, 1, 'running', :wait, :started, :deadline, 1, "
+        "VALUES (:id, :item, :tenant, 1, 'running', :wait, :started, :deadline, 1, "
         "'fixture-runner', 7, :lease)",
         {
             "id": request_id,
             "item": work_item_id,
+            "tenant": stack.tenant_id,
             "wait": now + timedelta(minutes=5),
             "started": now - timedelta(minutes=1),
             "deadline": now + timedelta(hours=2),
@@ -364,11 +371,18 @@ def _snapshot(stack: Stack, case: Case) -> tuple[Any, ...]:
             {"id": case.work_item_id},
         ),
         pe.rows(
-            "SELECT * FROM curie.factory_autonomy_policies WHERE agent_id = :id",
+            "SELECT t.* FROM curie.coworker_teams t "
+            "JOIN curie.coworker_team_members m ON m.team_id = t.id "
+            "WHERE m.agent_id = :id ORDER BY t.id",
             {"id": stack.agent_id},
         ),
         pe.rows(
-            "SELECT * FROM curie.factory_autonomy_workflows WHERE agent_id = :id",
+            "SELECT wt.id, wt.slug, wt.autonomy_override, wt.updated_by_id, wt.updated_by_login, "
+            "tr.trigger_kind, tr.workflow_id, tr.enabled "
+            "FROM curie.coworker_work_types wt "
+            "JOIN curie.coworker_team_members m ON m.team_id = wt.team_id "
+            "LEFT JOIN curie.coworker_work_type_triggers tr ON tr.work_type_id = wt.id "
+            "WHERE m.agent_id = :id ORDER BY wt.slug, tr.trigger_kind, tr.workflow_id",
             {"id": stack.agent_id},
         ),
     )
@@ -494,28 +508,28 @@ def test_work_item_detail_carries_the_outstanding_decision_without_evidence(
     assert [item["decision"] for item in listed.json()["items"]] == [None]
 
 
-def test_work_item_detail_hides_the_decision_from_a_principal_of_another_tenant(
+def test_work_item_detail_hides_the_work_item_from_a_principal_of_another_tenant(
     stack: Stack,
 ) -> None:
-    """The decision route refuses a principal whose tenant does not own the
-    agent, so the work item read does not show it the decision either; the
-    rest of the answer is unchanged."""
+    """A principal whose tenant does not own the work item gets the same 404
+    as an unknown id, revealing neither the work item nor its decision."""
 
     case = _case(stack)
     stranger = enrollment.seed_owner(enrollment.seed_tenant(), issuer=stack.issuer)
     path = f"/work-items/{case.work_item_id}"
 
     foreign = stack.client.get(path, headers=stranger.headers())
-    assert foreign.status_code == 200, foreign.text
-    assert foreign.json()["decision"] is None
+    unknown = stack.client.get(f"/work-items/{uuid.uuid4()}", headers=stranger.headers())
+    assert foreign.status_code == 404, foreign.text
+    assert foreign.json() == unknown.json()
+    assert foreign.headers.get("cache-control") == "no-store"
 
     # Liveness: a principal of the agent's own tenant still reads it, as the
-    # platform key does, and nothing else in the answer differs.
+    # platform key does.
     own = stack.client.get(path, headers=stack.owner.headers())
     assert own.status_code == 200, own.text
     assert own.json()["decision"]["id"] == str(case.decision.id)
     assert own.json()["decision"] == _work_item(stack, case)["decision"]
-    assert {**foreign.json(), "decision": None} == {**own.json(), "decision": None}
 
 
 def test_work_item_detail_without_a_decision_is_null_and_unknown_offers_once(
@@ -575,7 +589,7 @@ def test_always_allow_sets_only_that_workflows_level_and_reads_back(stack: Stack
     assert workflow["override"] == 4
     assert workflow["effective"] == {"level": 4, "source": "override"}
     assert workflow["updated_by"] == {"id": str(SENDER_ID), "login": SENDER}
-    assert after["default"] == before["default"]
+    assert after["default"]["level"] == before["default"]["level"]
     assert after["version"] == before["version"] + 1
     assert _autonomy(stack, other) == other_before
 

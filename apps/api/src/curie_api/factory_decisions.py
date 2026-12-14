@@ -19,10 +19,11 @@ covers it, and "always allow" is never offered for it.
 `apply_decision` is the one answer. Each surface authenticates the person and
 decides their authority (`decision_authority`) before it, since provider reads
 never happen under a lock. In one transaction it runs the surface's
-``revalidate`` fence, then takes the agent row ``FOR KEY SHARE``, rechecks the
-governed item through the port, locks the WorkItem, then the decision row
-``FOR UPDATE``, and only then (for "always allow") the policy row through
-`compare_and_set_in`. Exactly once comes from three things together: the
+``revalidate`` fence, then takes the agent row ``FOR KEY SHARE``, locks the
+co-worker team ``FOR UPDATE`` before reading it when answering "always allow",
+rechecks the governed item through the port, locks the WorkItem, then the
+asking request and decision row ``FOR UPDATE``, and writes the override through
+`set_work_type_autonomy_in`. Exactly once comes from three things together: the
 deterministic continuation request id, the receipt per (decision, surface,
 source) and the decision row lock. A replayed answer returns its recorded
 result and writes nothing.
@@ -41,7 +42,7 @@ import uuid
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
-from typing import Final, Literal, Protocol, cast
+from typing import Any, Final, Literal, Protocol, cast
 
 import httpx
 from sqlalchemy import Text, delete, exists, func, or_, select, update
@@ -49,6 +50,7 @@ from sqlalchemy import cast as sql_cast
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+from . import coworker_policy, coworker_team_store
 from .config import Settings, get_settings
 from .factory_autonomy import (
     AllowedOnce,
@@ -65,10 +67,8 @@ from .factory_autonomy import (
     PolicyConflict,
     PolicySource,
     ScopeClassification,
-    WorkflowSetting,
 )
 from .factory_autonomy_levels import LEVELS
-from .factory_autonomy_store import compare_and_set_in
 from .factory_scope import UnparseablePatch, admits, changed_paths
 from .forges.authority import may_start_with
 from .forges.errors import ForgeError
@@ -81,8 +81,7 @@ from .github_app import GitHubAppError
 from .models import (
     Agent,
     AgentChannel,
-    FactoryAutonomyPolicy,
-    FactoryAutonomyWorkflow,
+    ExecutionRequest,
     FactoryScheduledItem,
     FactoryWorkItemDecision,
     FactoryWorkItemDecisionReceipt,
@@ -121,6 +120,7 @@ __all__ = [
     "mark_github_attempted",
     "mark_github_posted",
     "outstanding_decision_asked_by",
+    "outstanding_decisions_asked_by",
     "parse_reply",
     "patch_sha256",
     "permitted_by",
@@ -498,19 +498,29 @@ async def request_asked_decision(session: AsyncSession, request_id: uuid.UUID) -
     )
 
 
-async def outstanding_decision_asked_by(session: AsyncSession, request_id: uuid.UUID) -> bool:
-    """Whether ``request_id`` asked a decision that is still outstanding."""
+async def outstanding_decisions_asked_by(
+    session: AsyncSession, request_ids: Sequence[uuid.UUID]
+) -> set[uuid.UUID]:
+    """The subset of ``request_ids`` that asked a still-outstanding decision."""
 
-    return bool(
-        await session.scalar(
-            select(
-                exists().where(
-                    FactoryWorkItemDecision.asking_request_id == request_id,
+    if not request_ids:
+        return set()
+    return set(
+        (
+            await session.scalars(
+                select(FactoryWorkItemDecision.asking_request_id).where(
+                    FactoryWorkItemDecision.asking_request_id.in_(request_ids),
                     FactoryWorkItemDecision.state == OUTSTANDING,
                 )
             )
-        )
+        ).all()
     )
+
+
+async def outstanding_decision_asked_by(session: AsyncSession, request_id: uuid.UUID) -> bool:
+    """Whether ``request_id`` asked a decision that is still outstanding."""
+
+    return request_id in await outstanding_decisions_asked_by(session, [request_id])
 
 
 async def has_outstanding_decision(session: AsyncSession, work_item_id: uuid.UUID) -> bool:
@@ -916,21 +926,51 @@ async def _lock_work_item(session: AsyncSession, work_item_id: uuid.UUID) -> Wor
     return await lock_work_item(session, work_item_id)
 
 
-async def _asking_request_open(session: AsyncSession, request_id: uuid.UUID) -> bool:
+async def _asking_request_open(
+    session: AsyncSession, request_id: uuid.UUID
+) -> ExecutionRequest | None:
     """Lock the asking request row ``FOR UPDATE``, the row publication creation
-    locks before its decision fence, and answer whether it may still hold a
+    locks before its decision fence, and return it when it may still hold a
     decision: the row exists and no publication names it. A request that
     ended on its question stays open; one that published, or is gone, can
     never be continued by an answer."""
 
     from .workitems.lifecycle import lock_request_by_id
 
-    if await lock_request_by_id(session, request_id) is None:
-        return False
+    locked = await lock_request_by_id(session, request_id)
+    if locked is None:
+        return None
     published = await session.scalar(
         select(exists().where(Publication.execution_request_id == request_id))
     )
-    return not published
+    return None if published else locked
+
+
+def _offer_binding_payload(
+    decision_id: uuid.UUID, policy: coworker_policy.WorkTypePolicy
+) -> dict[str, Any]:
+    return {
+        "kind": "decision_offer",
+        "decision_id": str(decision_id),
+        "team_id": str(policy.team_id),
+        "work_type_id": str(policy.work_type_id),
+        "policy_version": policy.effective.version,
+    }
+
+
+def _offer_binding(
+    asking_request: ExecutionRequest, decision_id: uuid.UUID
+) -> tuple[str, str] | None:
+    raw = asking_request.publication_scope_verdict
+    if not isinstance(raw, dict):
+        return None
+    if raw.get("kind") != "decision_offer" or raw.get("decision_id") != str(decision_id):
+        return None
+    team_id = raw.get("team_id")
+    work_type_id = raw.get("work_type_id")
+    if not isinstance(team_id, str) or not isinstance(work_type_id, str):
+        return None
+    return team_id, work_type_id
 
 
 async def propose_scope(
@@ -943,6 +983,7 @@ async def propose_scope(
     patch: bytes,
     base_sha: str,
     on_change: Sequence[DecisionHook] = (),
+    resolved_policy: coworker_policy.WorkTypePolicy | None = None,
 ) -> Proceed | DecisionPending:
     """The policy stop for one proposed repair scope, in the caller's transaction.
 
@@ -952,24 +993,39 @@ async def propose_scope(
        outstanding decision, else a new outstanding one: ``DecisionPending``.
        ``on_change`` runs only when a new decision row was written.
 
-    Takes the agent row ``FOR KEY SHARE``, the WorkItem row and the asking
-    request row, in that order, before deciding 2 and 3. The request lock
-    serializes the stop with publication creation, which locks the same row
-    before it checks the decision fence: a publication either sees the
-    decision this stop records or waits until the stop has committed. A
-    request that is gone, or that a publication already names, raises
-    `AskingRequestClosed` with nothing written. Never
-    commits: the caller commits, then does its post-commit work with the
-    returned view.
+    Takes the agent row ``FOR KEY SHARE``, the WorkItem row, the asking
+    request row, and the governing co-worker team row ``FOR SHARE``, in that
+    order, matching ADR 0307 section 5.3.2. The request lock serializes the
+    stop with publication creation, which locks the same row before it checks
+    the decision fence: a publication either sees the decision this stop
+    records or waits until the stop has committed. A request that is gone, or
+    that a publication already names, raises `AskingRequestClosed` with
+    nothing written. Never commits: the caller commits, then does its
+    post-commit work with the returned view.
     """
 
-    if admits(effective.level, classification):
-        return Proceed(reason="policy", effective=effective)
     if not await _lock_agent(session, item.factory):
         raise DecisionNotFound(f"agent {item.factory}")
-    if await _lock_work_item(session, item.work_item_id) is None:
+    work_item = await _lock_work_item(session, item.work_item_id)
+    if work_item is None:
         raise DecisionNotFound(f"work item {item.work_item_id}")
-    if not await _asking_request_open(session, request_id):
+    asking_request = await _asking_request_open(session, request_id)
+    if resolved_policy is None:
+        policy = await coworker_policy.resolve_work_type_policy_in(
+            session,
+            agent_id=item.factory,
+            work_type_id=work_item.work_type_id,
+            workflow=item.workflow,
+            lock="share",
+        )
+        if policy is not None:
+            effective = policy.effective
+    else:
+        policy = resolved_policy
+        effective = policy.effective
+    if admits(effective.level, classification):
+        return Proceed(reason="policy", effective=effective)
+    if asking_request is None:
         raise AskingRequestClosed(f"request {request_id}")
     if await _covered(session, item.work_item_id, base_sha, patch, classification):
         return Proceed(reason="allowed_once", effective=effective)
@@ -980,6 +1036,17 @@ async def propose_scope(
     required = classification.required_level
     workflow = item.workflow
     repository = workflow.repository
+    offered_always = required != "unknown" and admits(required, classification)
+    if offered_always and (
+        policy is None
+        or (
+            policy.has_other_enabled_trigger
+            and await coworker_policy.spans_other_repositories_in(
+                session, policy.team_id, item.repository
+            )
+        )
+    ):
+        offered_always = False
     decision_id = uuid.uuid4()
     inserted = await session.scalar(
         insert(FactoryWorkItemDecision)
@@ -1000,7 +1067,7 @@ async def propose_scope(
             category=classification.category,
             evidence=list(classification.evidence),
             required_level=None if required == "unknown" else int(required),
-            offered_always=required != "unknown" and admits(required, classification),
+            offered_always=offered_always,
             effective_level=int(effective.level),
             effective_source=effective.source,
             offered_policy_version=effective.version,
@@ -1017,6 +1084,9 @@ async def propose_scope(
         if existing is None:
             raise RuntimeError("factory decision insert conflicted with no row")
         return DecisionPending(view=_view(existing))
+    if policy is not None:
+        asking_request.publication_scope_verdict = _offer_binding_payload(decision_id, policy)
+        await session.flush()
     row = await _decision_row(session, decision_id)
     assert row is not None
     view = _view(row)
@@ -1151,23 +1221,25 @@ async def apply_decision(
     The caller has already authenticated the actor and decided their
     authority; a surface refusal is `refused` and never reaches here.
     ``revalidate`` runs first (the surface's identity fence); a refusal it
-    returns rolls back and is answered with nothing written. Then: the
-    agent row ``FOR KEY SHARE``, ``governed.recheck`` (False:
-    ``DecisionClosed("not_governed")``), the WorkItem lock (cancelled:
-    ``DecisionClosed("work_item_cancelled")``), the asking request row (gone,
-    or named by a publication: ``DecisionClosed("not_governed")``; a request
-    that ended on its question stays answerable) and the decision row
-    ``FOR UPDATE``. First rule wins:
+    returns rolls back and is answered with nothing written. Then, following
+    ADR 0307 section 5.3.2: the agent row ``FOR KEY SHARE``,
+    ``governed.recheck`` (False: ``DecisionClosed("not_governed")``), the
+    WorkItem lock (cancelled: ``DecisionClosed("work_item_cancelled")``), the
+    asking request row (gone, or named by a publication:
+    ``DecisionClosed("not_governed")``; a request that ended on its question
+    stays answerable), the decision row ``FOR UPDATE``, and last the co-worker
+    team row ``FOR UPDATE`` when answering ``always``. First rule wins:
 
     1. A receipt for (decision, surface, source): its recorded result, no write.
     2. Not outstanding: ``DecisionSuperseded`` by the recorded resolution.
     3. Another question version or displayed level: ``DecisionStale``.
     4. "always" not offered: ``DecisionRefused("choice_not_offered")``.
     5. "always" whose workflow left the policy: ``choice_not_offered``. "always"
-       when the policy version moved since the offer: the offer is refreshed
-       (question version bumped, current effective policy stored) and
-       ``DecisionStale`` answered; no policy write. Else the workflow's
-       override is set to the required level through `compare_and_set_in`.
+       when the team, work type, or policy version moved since the offer: the
+       offer is refreshed (question version bumped, current effective policy
+       and binding stored) and ``DecisionStale`` answered; no policy write.
+       Else the work type's override is set to the required level through
+       `set_work_type_autonomy_in`.
     6. The decision is resolved and its continuation request created.
 
     Rules 2 to 6 write a receipt; ``on_change`` runs after a decision row
@@ -1180,10 +1252,10 @@ async def apply_decision(
         try:
             outcome = await _apply(session, decision, governed, revalidate, on_change)
             await session.commit()
+            return outcome
         except BaseException:
             await session.rollback()
             raise
-    return outcome
 
 
 async def _apply(
@@ -1217,7 +1289,8 @@ async def _apply(
         raise DecisionNotFound(f"work item {row.work_item_id}")
     if work_item.cancelled_at is not None:
         return ApplyOutcome(result=DecisionClosed(reason="work_item_cancelled"), view=_view(row))
-    if not await _asking_request_open(session, row.asking_request_id):
+    asking_request = await _asking_request_open(session, row.asking_request_id)
+    if asking_request is None:
         return ApplyOutcome(result=DecisionClosed(reason="not_governed"), view=_view(row))
     row = await _decision_row(session, decision.question_id, lock=True)
     if row is None:
@@ -1243,22 +1316,33 @@ async def _apply(
     policy_version: int | None = None
     if decision.choice == "always":
         assert isinstance(required, AutonomyLevel)
-        current = await _locked_effective(session, row)
-        if current is None:
+        policy = await _locked_effective(session, row, work_item.work_type_id)
+        if policy is None or (
+            policy.has_other_enabled_trigger
+            and await coworker_policy.spans_other_repositories_in(
+                session, policy.team_id, _view(row).workflow.repository
+            )
+        ):
             _record(session, decision, row, "choice_not_offered")
             refusal = DecisionRefused(reason="choice_not_offered")
             return ApplyOutcome(result=refusal, view=_view(row))
-        if current.version != row.offered_policy_version:
-            return await _refresh(session, decision, row, current, on_change)
-        changed = await compare_and_set_in(
+        current = policy.effective
+        bound = _offer_binding(asking_request, row.id)
+        if current.version != row.offered_policy_version or bound != (
+            str(policy.team_id),
+            str(policy.work_type_id),
+        ):
+            return await _refresh(session, decision, row, asking_request, policy, on_change)
+        changed = await coworker_team_store.set_work_type_autonomy_in(
             session,
-            row.agent_id,
-            WorkflowSetting(workflow=_view(row).workflow, override=required),
+            policy.team_id,
+            policy.work_type_id,
+            required,
             current.version,
             decision.actor,
         )
         if isinstance(changed, PolicyConflict):
-            # Unreachable: the policy row is locked by this transaction.
+            # Unreachable: the team row is locked by this transaction.
             raise RuntimeError(f"policy moved under its lock: {changed}")
         policy_version = changed.version
 
@@ -1292,38 +1376,19 @@ async def _apply(
 
 
 async def _locked_effective(
-    session: AsyncSession, row: FactoryWorkItemDecision
-) -> EffectivePolicy | None:
-    """The workflow's effective policy under the policy row lock; None when the
-    workflow is no longer enrolled. The caller holds the agent row."""
+    session: AsyncSession,
+    row: FactoryWorkItemDecision,
+    work_type_id: uuid.UUID | None,
+) -> coworker_policy.WorkTypePolicy | None:
+    """The governing work type's policy under the team ``FOR UPDATE`` lock; None when gone.
+    Called after locking agents, governed item, work item, and decision (ADR 0307 5.3.2)."""
 
-    policy = (
-        await session.execute(
-            select(FactoryAutonomyPolicy.version, FactoryAutonomyPolicy.default_level)
-            .where(FactoryAutonomyPolicy.agent_id == row.agent_id)
-            .with_for_update()
-        )
-    ).one_or_none()
-    if policy is None:
-        return None
-    override = (
-        await session.execute(
-            select(FactoryAutonomyWorkflow.override_level).where(
-                FactoryAutonomyWorkflow.agent_id == row.agent_id,
-                FactoryAutonomyWorkflow.repo_kind == row.repo_kind,
-                FactoryAutonomyWorkflow.repo_host == row.repo_host,
-                FactoryAutonomyWorkflow.repo_project_id == row.repo_project_id,
-                FactoryAutonomyWorkflow.workflow_id == row.workflow_id,
-            )
-        )
-    ).one_or_none()
-    if override is None:
-        return None
-    level = override.override_level
-    return EffectivePolicy(
-        level=AutonomyLevel(policy.default_level if level is None else level),
-        version=policy.version,
-        source="default" if level is None else "override",
+    return await coworker_policy.resolve_work_type_policy_in(
+        session,
+        agent_id=row.agent_id,
+        work_type_id=work_type_id,
+        workflow=_view(row).workflow,
+        lock="update",
     )
 
 
@@ -1331,11 +1396,13 @@ async def _refresh(
     session: AsyncSession,
     decision: Decision,
     row: FactoryWorkItemDecision,
-    current: EffectivePolicy,
+    asking_request: ExecutionRequest,
+    policy: coworker_policy.WorkTypePolicy,
     on_change: Sequence[DecisionHook],
 ) -> ApplyOutcome:
     """Re-present the offer under the current policy; nothing else is written."""
 
+    current = policy.effective
     await session.execute(
         update(FactoryWorkItemDecision)
         .where(FactoryWorkItemDecision.id == row.id)
@@ -1349,6 +1416,7 @@ async def _refresh(
             updated_at=func.clock_timestamp(),
         )
     )
+    asking_request.publication_scope_verdict = _offer_binding_payload(row.id, policy)
     refreshed = await _decision_row(session, row.id)
     assert refreshed is not None
     _record(session, decision, refreshed, "stale")

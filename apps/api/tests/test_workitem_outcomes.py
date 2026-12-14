@@ -26,6 +26,7 @@ import pytest
 from aci_protocol import ApprovalRequest
 from curie_api import approval_principal, factory_ci, factory_decisions, workitem_outcomes
 from curie_api.config import get_settings
+from curie_api.coworker_policy import AdmissionSignal
 from curie_api.crud import approvals as crud_approvals
 from curie_api.crud import lineages as crud_lineages
 from curie_api.crud import publication_queries as crud_publication_queries
@@ -54,7 +55,11 @@ from curie_api.github_app import (
 )
 from curie_api.main import create_app
 from curie_api.models import (
+    DEFAULT_TENANT_ID,
+    CoworkerTeam,
+    CoworkerWorkType,
     ExecutionRequest,
+    FactoryQuestionRound,
     FactoryWorkItemDecision,
     ThreadPublicationLineage,
     WorkItem,
@@ -274,6 +279,7 @@ def _facts(
         "request_id": uuid.uuid4(),
         "base": ResolvedBase(branch="main", source="default", commit=BASE_SHA),
         "trigger_label": None,
+        "admission_signal": AdmissionSignal("manual_api"),
     }
     values.update(overrides)
     return SimpleNamespace(**values)
@@ -544,7 +550,9 @@ async def _first_parent_proof(
         verify_publication_commit,
     )
 
-    publication = await crud_publication_queries.get_publication(session, uuid.UUID(publication_id))
+    publication = await crud_publication_queries.get_publication(
+        session, uuid.UUID(publication_id), tenant_id=None
+    )
     assert publication is not None
     parent = parent_sha or publication.expected_prior_head
 
@@ -2251,12 +2259,14 @@ def test_list_and_detail_show_original_admission_and_enrolled_workflow(
         await session.commit()
 
     with_session(readmit_scheduled)
+    # origin_workflow_id is always the scheduled wrapper id (ADR 0307); the
+    # enrolled child workflow 7 no longer wins over its wrapper 9.
     expected = [
         ("ci_signal", 7),
         ("ci_signal", 7),
         ("selected", None),
         ("ci_signal", 9),
-        ("ci_signal", 7),
+        ("ci_signal", 9),
         ("unknown", None),
     ]
     response = stack.get("/work-items", headers=auth_headers)
@@ -2267,6 +2277,81 @@ def test_list_and_detail_show_original_admission_and_enrolled_workflow(
         assert detail.status_code == 200, detail.text
         for result in (listed[str(item.work_item_id)], detail.json()):
             assert (result["origin"], result["origin_workflow_id"]) == (origin, workflow)
+
+
+def test_list_and_detail_show_stamped_team_and_work_type(
+    stack: TestClient, auth_headers: dict[str, str]
+) -> None:
+    agent = _agent(stack, auth_headers)
+    stamped = _admit(_facts(agent["agent_id"]))
+    plain = _admit(_facts(agent["agent_id"], issue_number=2601))
+    team_id = uuid.uuid4()
+    work_type_id = uuid.uuid4()
+
+    async def stamp(session: AsyncSession) -> None:
+        item = await session.get(WorkItem, stamped.work_item_id)
+        assert item is not None
+        tenant_id = item.tenant_id or DEFAULT_TENANT_ID
+        session.add(
+            CoworkerTeam(
+                id=team_id,
+                tenant_id=tenant_id,
+                slug="team-stamped",
+                name="Stamped team",
+                description="",
+                memory_scope_key=f"team:{team_id}",
+                default_autonomy_level=2,
+                default_question_policy="",
+                version=1,
+                policy_version=1,
+            )
+        )
+        await session.flush()
+        session.add(
+            CoworkerWorkType(
+                id=work_type_id,
+                team_id=team_id,
+                tenant_id=tenant_id,
+                slug="bug-fix",
+                name="Bug fix",
+                objective="Fix the bug",
+                acceptable_result="Bug fixed",
+                admission_mode="allow",
+                admission_rule="Labelled issues only",
+                autonomy_override=None,
+                question_policy=None,
+            )
+        )
+        item.team_id = team_id
+        item.work_type_id = work_type_id
+        item.work_type_source = "admitted"
+        item.autonomy_level_at_intake = 3
+        plain_item = await session.get(WorkItem, plain.work_item_id)
+        assert plain_item is not None
+        plain_item.team_id = None
+        plain_item.work_type_id = None
+        plain_item.work_type_source = None
+        plain_item.autonomy_level_at_intake = None
+        await session.commit()
+
+    with_session(stamp)
+    listed = stack.get("/work-items", headers=auth_headers).json()["items"]
+    by_id = {entry["id"]: entry for entry in listed}
+    detail = stack.get(f"/work-items/{stamped.work_item_id}", headers=auth_headers)
+    assert detail.status_code == 200, detail.text
+    for result in (by_id[str(stamped.work_item_id)], detail.json()):
+        assert result["team_id"] == str(team_id)
+        assert result["work_type"] == {
+            "id": str(work_type_id),
+            "slug": "bug-fix",
+            "name": "Bug fix",
+            "source": "admitted",
+        }
+        assert result["autonomy_level_at_intake"] == 3
+    untouched = by_id[str(plain.work_item_id)]
+    assert untouched["team_id"] is None
+    assert untouched["work_type"] is None
+    assert untouched["autonomy_level_at_intake"] is None
 
 
 def test_detail_decision_url_tracks_github_delivery(
@@ -4120,3 +4205,299 @@ def test_outcome_ci_view_uses_the_stored_code_host_and_reports_app_not_configure
     assert absent["ci"]["state"] == "unavailable"
     assert absent["ci"]["reason"] == "app_not_configured"
     assert len(creds.calls) == 1
+
+
+def test_derive_outcome_waiting_on_people_rules() -> None:
+    now = datetime.now(UTC)
+
+    def make_item(*, cancelled: bool = False) -> WorkItem:
+        return WorkItem(
+            id=uuid.uuid4(),
+            agent_id=uuid.uuid4(),
+            tracker_kind="github",
+            tracker_host="github.com",
+            tracker_scope_id="101",
+            tracker_issue_id="5296",
+            code_host_kind="github",
+            code_host_host="github.com",
+            repository_project_id="101",
+            repository_path=REPO,
+            cancelled_at=now if cancelled else None,
+            created_at=now,
+            updated_at=now,
+            model_auth_mode="service",
+            coding_instructions_state="absent",
+            memory_rules_state="absent",
+            memory_rules_count=0,
+            coding_instructions_absence_reason="historical",
+            automatic_retries_used=0,
+        )
+
+    def make_req(
+        work_item_id: uuid.UUID,
+        *,
+        sequence: int = 1,
+        status: str = "completed",
+        terminal_cause: str | None = "questions_asked",
+    ) -> ExecutionRequest:
+        return ExecutionRequest(
+            id=uuid.uuid4(),
+            work_item_id=work_item_id,
+            sequence=sequence,
+            status=status,
+            wait_deadline=now + timedelta(minutes=5) if status == "waiting" else None,
+            started_at=now,
+            execution_deadline=now,
+            terminal_at=now if status in {"completed", "failed", "expired", "cancelled"} else None,
+            terminal_cause=terminal_cause,
+            termination_observation=None,
+            created_at=now,
+            capacity_deferrals=0,
+            last_deferral_reason=None,
+            last_start_failure_detail=None,
+            objective=OBJECTIVE,
+            requester=REQUESTER,
+            model_auth_mode="service",
+            coding_instructions_evidence="none",
+            memory_rules_evidence="none",
+            dispatch_not_before=now,
+            owner_lost_retry=False,
+        )
+
+    def derive(
+        item: WorkItem,
+        requests: list[ExecutionRequest],
+        *,
+        outstanding: bool,
+    ) -> workitem_outcomes.WorkItemOutcomeOut:
+        return derive_outcome(
+            item,
+            requests,
+            lineage=None,
+            publication=None,
+            approval=None,
+            pending_turn_approval=False,
+            now=now,
+            issue_url=f"https://github.com/{REPO}/issues/5296",
+            question_round_outstanding=outstanding,
+        )
+
+    item = make_item()
+    asked = make_req(item.id)
+    assert derive(item, [asked], outstanding=True).waiting_on_people is True
+    assert derive(item, [asked], outstanding=False).waiting_on_people is False
+
+    # A new request admitted after the question round clears waiting_on_people.
+    followup = make_req(item.id, sequence=2, status="waiting", terminal_cause=None)
+    assert derive(item, [asked, followup], outstanding=True).waiting_on_people is False
+
+    # Cancelled or failed items never read waiting_on_people.
+    cancelled_item = make_item(cancelled=True)
+    assert (
+        derive(cancelled_item, [make_req(cancelled_item.id)], outstanding=True).waiting_on_people
+        is False
+    )
+    failed_req = make_req(item.id, status="failed", terminal_cause="budget_exceeded")
+    assert derive(item, [failed_req], outstanding=True).waiting_on_people is False
+
+    # Ordinary completed items read false.
+    completed_req = make_req(item.id, status="completed", terminal_cause="completed")
+    assert derive(item, [completed_req], outstanding=True).waiting_on_people is False
+
+
+def test_waiting_on_people_tracks_outstanding_question_rounds_on_list_and_detail(
+    stack: TestClient, auth_headers: dict[str, str]
+) -> None:
+    agent = _agent(stack, auth_headers)
+
+    # 1. Latest request ended questions_asked with an outstanding question round.
+    asked_item = _completed(
+        stack, agent, issue_number=1001, reply_conversation_id="1700000000.001001"
+    )
+
+    async def insert_round(session: AsyncSession) -> None:
+        session.add(
+            FactoryQuestionRound(
+                work_item_id=asked_item.work_item_id,
+                rounds_used=1,
+                state="outstanding",
+                asking_request_id=asked_item.request_id,
+                comment_id="9001",
+                body_sha256="a" * 64,
+            )
+        )
+        await session.commit()
+
+    with_session(insert_round)
+    _finish(asked_item.request_id, asked_item.runtime_epoch, "failed", "no_pull_request")
+
+    # 2. Latest request ended questions_asked with an outstanding decision (ADR 0299).
+    decision_item = _completed(
+        stack, agent, issue_number=1002, reply_conversation_id="1700000000.001002"
+    )
+
+    async def insert_decision(session: AsyncSession) -> None:
+        session.add(
+            FactoryWorkItemDecision(
+                id=uuid.uuid4(),
+                work_item_id=decision_item.work_item_id,
+                agent_id=uuid.UUID(agent["agent_id"]),
+                asking_request_id=decision_item.request_id,
+                repo_kind="github",
+                repo_host="github.com",
+                repo_project_id="101",
+                repo_path=REPO,
+                workflow_id=7,
+                base_sha=BASE_SHA,
+                approved_paths=[],
+                paths_known=False,
+                patch_sha256="b" * 64,
+                category="unknown",
+                evidence=[],
+                required_level=None,
+                offered_always=False,
+                effective_level=1,
+                effective_source="default",
+                offered_policy_version=1,
+                question_version=1,
+                state="outstanding",
+                github_comment_state="pending",
+            )
+        )
+        await session.commit()
+
+    with_session(insert_decision)
+    _finish(decision_item.request_id, decision_item.runtime_epoch, "failed", "no_pull_request")
+
+    # 3. Cancelled item whose latest request had ended questions_asked.
+    cancelled_item = _completed(
+        stack, agent, issue_number=1003, reply_conversation_id="1700000000.001003"
+    )
+
+    async def insert_cancelled_round(session: AsyncSession) -> None:
+        session.add(
+            FactoryQuestionRound(
+                work_item_id=cancelled_item.work_item_id,
+                rounds_used=1,
+                state="outstanding",
+                asking_request_id=cancelled_item.request_id,
+                comment_id="9003",
+                body_sha256="c" * 64,
+            )
+        )
+        await session.commit()
+
+    with_session(insert_cancelled_round)
+    _finish(cancelled_item.request_id, cancelled_item.runtime_epoch, "failed", "no_pull_request")
+    _cancel(cancelled_item.work_item_id, cancelled_item.request_id)
+
+    # 4. Ordinary completed item.
+    completed_conv = "1700000000.001004"
+    completed_item = _completed(
+        stack, agent, issue_number=1004, reply_conversation_id=completed_conv
+    )
+    publication = _publish(stack, agent["deployment_id"], conversation_id=completed_conv)
+    _resolve(stack, auth_headers, publication["approval_id"])
+    _open_pr(stack, publication["id"])
+    _complete(completed_item)
+
+    listed = stack.get(f"/work-items?agent_id={agent['agent_id']}", headers=auth_headers)
+    assert listed.status_code == 200, listed.text
+    by_id = {row["id"]: row for row in listed.json()["items"]}
+    assert by_id[str(asked_item.work_item_id)]["waiting_on_people"] is True
+    assert by_id[str(decision_item.work_item_id)]["waiting_on_people"] is True
+    assert by_id[str(cancelled_item.work_item_id)]["waiting_on_people"] is False
+    assert by_id[str(completed_item.work_item_id)]["waiting_on_people"] is False
+
+    assert _detail(stack, auth_headers, asked_item.work_item_id)["waiting_on_people"] is True
+    assert _detail(stack, auth_headers, decision_item.work_item_id)["waiting_on_people"] is True
+    assert _detail(stack, auth_headers, cancelled_item.work_item_id)["waiting_on_people"] is False
+    assert _detail(stack, auth_headers, completed_item.work_item_id)["waiting_on_people"] is False
+
+    # After the answer admits a new request on asked_item, it reads false on list and detail.
+    _admit(
+        _facts(
+            agent["agent_id"],
+            issue_number=1001,
+            reply_conversation_id="1700000000.001001",
+        )
+    )
+    listed_after = stack.get(f"/work-items?agent_id={agent['agent_id']}", headers=auth_headers)
+    assert listed_after.status_code == 200, listed_after.text
+    by_id_after = {row["id"]: row for row in listed_after.json()["items"]}
+    assert by_id_after[str(asked_item.work_item_id)]["waiting_on_people"] is False
+    assert _detail(stack, auth_headers, asked_item.work_item_id)["waiting_on_people"] is False
+
+
+def test_list_work_items_batches_question_round_lookup(
+    stack: TestClient, auth_headers: dict[str, str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from sqlalchemy import event
+    from sqlalchemy.engine import Engine
+
+    agent = _agent(stack, auth_headers)
+
+    def seed_asked(issue_number: int) -> SimpleNamespace:
+        item = _completed(
+            stack,
+            agent,
+            issue_number=issue_number,
+            reply_conversation_id=f"1700000000.{issue_number:06d}",
+        )
+
+        async def insert_round(session: AsyncSession) -> None:
+            session.add(
+                FactoryQuestionRound(
+                    work_item_id=item.work_item_id,
+                    rounds_used=1,
+                    state="outstanding",
+                    asking_request_id=item.request_id,
+                    comment_id=str(9100 + issue_number),
+                    body_sha256="d" * 64,
+                )
+            )
+            await session.commit()
+
+        with_session(insert_round)
+        _finish(item.request_id, item.runtime_epoch, "failed", "no_pull_request")
+        return item
+
+    def count_list_queries() -> int:
+        queries = 0
+
+        def before_cursor_execute(
+            _conn: Any, _cursor: Any, _stmt: str, _params: Any, _ctx: Any, _many: bool
+        ) -> None:
+            nonlocal queries
+            queries += 1
+
+        event.listen(Engine, "before_cursor_execute", before_cursor_execute)
+        try:
+            response = stack.get(
+                f"/work-items?agent_id={agent['agent_id']}&limit=200", headers=auth_headers
+            )
+            assert response.status_code == 200, response.text
+        finally:
+            event.remove(Engine, "before_cursor_execute", before_cursor_execute)
+        return queries
+
+    seed_asked(2001)
+    queries_for_one = count_list_queries()
+
+    for issue_number in range(2002, 2006):
+        seed_asked(issue_number)
+
+    batch_calls: list[int] = []
+    real_batch = workitem_outcomes.outstanding_question_rounds
+
+    async def spy_batch(
+        session: AsyncSession, requests: list[tuple[uuid.UUID, uuid.UUID]]
+    ) -> set[uuid.UUID]:
+        batch_calls.append(len(requests))
+        return await real_batch(session, requests)
+
+    monkeypatch.setattr(workitem_outcomes, "outstanding_question_rounds", spy_batch)
+    queries_for_five = count_list_queries()
+
+    assert batch_calls == [5]
+    assert queries_for_five == queries_for_one

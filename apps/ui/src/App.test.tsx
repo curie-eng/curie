@@ -60,7 +60,7 @@ function renderApp() {
 }
 
 describe("App shell (wired)", () => {
-  it("renders exactly the nine nav items: Approvals where Observability was", () => {
+  it("renders exactly the eleven nav items: Approvals where Observability was", () => {
     vi.mocked(getAgents).mockResolvedValue([]);
     renderApp();
     const nav = screen.getByRole("navigation");
@@ -71,6 +71,8 @@ describe("App shell (wired)", () => {
       "Overview",
       "Agents",
       "Coworker",
+      "Work",
+      "Team setup",
       "Memory",
       "Evals",
       "Approvals",

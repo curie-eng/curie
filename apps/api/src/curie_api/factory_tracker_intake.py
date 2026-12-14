@@ -96,6 +96,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from . import factory_questions, factory_rediscovery, workitem_dispatch
 from .config import Settings
+from .coworker_policy import AdmissionSignal
 from .factory_admission import LABEL_REFUSAL_MARKER, cancel_work_item, label_refusal
 from .forges.authority import may_start_with
 from .forges.config import BindingConfig, RepositoryBindingConfig, TrackerConfig
@@ -886,6 +887,7 @@ async def _admission(
         trigger_label=label,
         # The installation's mode and never an owner: the actor is not one (#5376).
         model_auth_mode=scope.settings.factory_model_auth_mode,
+        admission_signal=AdmissionSignal("label"),
     )
 
 

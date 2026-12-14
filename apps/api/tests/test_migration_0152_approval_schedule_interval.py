@@ -13,10 +13,14 @@ from sqlalchemy.exc import IntegrityError
 def _record(row: dict[str, object]) -> SimpleNamespace:
     """The row as the current API reads it.
 
-    Revisions 0153 and 0198 keep existing approvals ordinary and without proof.
+    Existing rows keep ordinary selection, no proof and the version 1 seal.
     """
     return SimpleNamespace(
-        selection_mode="ordinary", proof_request=None, source_provenance=None, **row
+        selection_mode="ordinary",
+        proof_request=None,
+        source_provenance=None,
+        answer_policy_version=1,
+        **row,
     )
 
 

@@ -47,8 +47,9 @@ from sqlalchemy import select
 
 from .. import approval_principal
 from ..approval_auth import APPROVAL_PRINCIPAL_HEADER
-from ..auth import require_api_key
+from ..auth import CallerTenantDep, require_administrator, require_api_key
 from ..config import get_settings
+from ..crud import agents as crud_agents
 from ..deps import SessionDep, StoreDep
 from ..hook_source_policy_schemas import SourceHook, SourceUuid
 from ..models import Agent, RemediationBreaker, RemediationPolicyGeneration
@@ -144,7 +145,7 @@ class _AuthorityFirstRoute(APIRoute):
 router = APIRouter(
     prefix="/agents",
     tags=["remediation-policy"],
-    dependencies=[Depends(require_api_key)],
+    dependencies=[Depends(require_administrator)],
     route_class=_AuthorityFirstRoute,
 )
 _AUTHORITY = [Depends(require_remediation_authority)]
@@ -250,6 +251,7 @@ async def _write(
     verb: Verb,
     cas: RemediationPolicyMutation,
     principal: str,
+    tenant_id: uuid.UUID | None,
     document: dict[str, Any] | None = None,
 ) -> JSONResponse:
     """@spec AUTOMATED-REMEDIATION-2 @spec AUTOMATED-REMEDIATION-3."""
@@ -263,6 +265,7 @@ async def _write(
             operation_id=uuid.UUID(cas.operation_id),
             principal=principal,
             document=document,
+            tenant_id=tenant_id,
         )
     except PolicyRefused as error:
         return _refusal(error)
@@ -271,7 +274,10 @@ async def _write(
 
 @router.get(_BASE, response_model=RemediationPolicyOut, responses=_READ_REFUSALS)
 async def get_remediation_policy(
-    agent_id: AgentPath, hook: HookPath, session: SessionDep
+    agent_id: AgentPath,
+    hook: HookPath,
+    session: SessionDep,
+    tenant_id: CallerTenantDep,
 ) -> JSONResponse:
     """The current remediation policy generation of a hook.
 
@@ -279,7 +285,7 @@ async def get_remediation_policy(
     @spec AUTOMATED-REMEDIATION-3.
     """
     try:
-        policy = await read_policy(session, uuid.UUID(agent_id), hook)
+        policy = await read_policy(session, uuid.UUID(agent_id), hook, tenant_id=tenant_id)
     except PolicyRefused as error:
         return _refusal(error)
     return _ok(policy)
@@ -298,6 +304,7 @@ async def put_remediation_policy(
     session: SessionDep,
     store: StoreDep,
     principal: OperatorDep,
+    tenant_id: CallerTenantDep,
 ) -> JSONResponse:
     """Bind, tighten or widen a protected hook's remediation policy.
 
@@ -319,9 +326,12 @@ async def put_remediation_policy(
         document = validate_document(body.policy)
     except PolicyRefused as error:
         return _refusal(error)
+    agent_uuid = uuid.UUID(agent_id)
+    if await crud_agents.get_agent(session, agent_uuid, tenant_id=tenant_id) is None:
+        return _refusal(PolicyRefused("agent_not_found", status_code=404))
     for index, action in enumerate(document.get("actions") or []):
         if isinstance(action, dict) and await independence_refusal(
-            session, uuid.UUID(agent_id), action, store=store
+            session, agent_uuid, action, store=store
         ):
             return _refusal(
                 PolicyRefused(
@@ -333,7 +343,7 @@ async def put_remediation_policy(
                     ),
                 )
             )
-    unqualified = await automatic_unqualified(session, uuid.UUID(agent_id), document, store=store)
+    unqualified = await automatic_unqualified(session, agent_uuid, document, store=store)
     if unqualified is not None:
         return _refusal(
             PolicyRefused(
@@ -347,7 +357,7 @@ async def put_remediation_policy(
         )
     # The checks only read; the store opens its own transaction for the write.
     await session.rollback()
-    return await _write(session, agent_id, hook, "bind", body, principal, document)
+    return await _write(session, agent_id, hook, "bind", body, principal, tenant_id, document)
 
 
 @router.delete(_BASE, response_model=RemediationPolicyOut, responses=_WRITE_REFUSALS)
@@ -357,13 +367,14 @@ async def delete_remediation_policy(
     cas: Annotated[RemediationPolicyMutation, Query()],
     session: SessionDep,
     principal: OperatorDep,
+    tenant_id: CallerTenantDep,
 ) -> JSONResponse:
     """Remove the policy: a new generation, inactive, disarmed and with no actions.
 
     \f
     @spec AUTOMATED-REMEDIATION-2 @spec AUTOMATED-REMEDIATION-3.
     """
-    return await _write(session, agent_id, hook, "remove", cas, principal)
+    return await _write(session, agent_id, hook, "remove", cas, principal, tenant_id)
 
 
 @router.post(
@@ -378,6 +389,7 @@ async def arm_remediation_policy(
     body: RemediationPolicyMutation,
     session: SessionDep,
     principal: OperatorDep,
+    tenant_id: CallerTenantDep,
 ) -> JSONResponse:
     """Arm the current policy as a new generation.
 
@@ -387,7 +399,7 @@ async def arm_remediation_policy(
     \f
     @spec AUTOMATED-REMEDIATION-2 @spec AUTOMATED-REMEDIATION-3.
     """
-    return await _write(session, agent_id, hook, "arm", body, principal)
+    return await _write(session, agent_id, hook, "arm", body, principal, tenant_id)
 
 
 @router.post(f"{_BASE}/disarm", response_model=RemediationPolicyOut, responses=_WRITE_REFUSALS)
@@ -397,13 +409,14 @@ async def disarm_remediation_policy(
     body: RemediationPolicyMutation,
     session: SessionDep,
     principal: OperatorDep,
+    tenant_id: CallerTenantDep,
 ) -> JSONResponse:
     """Disarm the current policy as a new generation.
 
     \f
     @spec AUTOMATED-REMEDIATION-2 @spec AUTOMATED-REMEDIATION-3.
     """
-    return await _write(session, agent_id, hook, "disarm", body, principal)
+    return await _write(session, agent_id, hook, "disarm", body, principal, tenant_id)
 
 
 _CLOSE_RESPONSES: dict[int | str, dict[str, Any]] = {
@@ -457,6 +470,7 @@ async def list_remediation_breakers(
     agent_id: AgentPath,
     hook: HookPath,
     session: SessionDep,
+    tenant_id: CallerTenantDep,
     state: Annotated[Literal["open", "closed", "all"], Query()] = "open",
 ) -> JSONResponse:
     """The hook's breakers, newest opened first: how an operator finds an id to close.
@@ -468,7 +482,11 @@ async def list_remediation_breakers(
     @spec AUTOMATED-REMEDIATION-11 @spec AUTOMATED-REMEDIATION-3.
     """
     agent = uuid.UUID(agent_id)
-    if await session.get(Agent, agent) is None:
+    tid = tenant_id
+    agent_query = select(Agent.id).where(Agent.id == agent)
+    if tid is not None:
+        agent_query = agent_query.where(Agent.tenant_id == tid)
+    if await session.scalar(agent_query) is None:
         return _refusal(PolicyRefused("agent_not_found", status_code=404))
     pairs = await _declared_pairs(session, agent, hook)
     query = select(RemediationBreaker).where(RemediationBreaker.agent_id == agent)
@@ -499,6 +517,7 @@ async def close_remediation_breaker(
     body: RemediationBreakerClose,
     session: SessionDep,
     principal: OperatorDep,
+    tenant_id: CallerTenantDep,
 ) -> JSONResponse:
     """Close an open breaker, recording the operator principal and the reason.
 
@@ -510,6 +529,8 @@ async def close_remediation_breaker(
     @spec AUTOMATED-REMEDIATION-11 @spec AUTOMATED-REMEDIATION-3.
     """
     agent = uuid.UUID(agent_id)
+    if await crud_agents.get_agent(session, agent, tenant_id=tenant_id) is None:
+        raise HTTPException(status_code=404, detail="breaker not found", headers=_NO_STORE)
     breaker = await close_breaker(
         session,
         agent_id=agent,

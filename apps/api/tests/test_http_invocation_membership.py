@@ -100,7 +100,7 @@ def synthetic_provider(tmp_path: Path) -> Iterator[SimpleNamespace]:
     stop, ready = threading.Event(), threading.Event()
     provider = SimpleNamespace(
         member=True, subject=SUBJECT, account_status="active", requests=[], responses=[],
-        errors=[], during_lookup=None,
+        errors=[], during_lookup=None, directory={},
     )
 
     async def serve() -> None:
@@ -134,12 +134,16 @@ def synthetic_provider(tmp_path: Path) -> Iterator[SimpleNamespace]:
                 response.update(copy.deepcopy(request))
                 stamp = (datetime.now(UTC) - timedelta(milliseconds=20)).isoformat()
                 observation = {"as_of": stamp, "max_source_lag_ms": 5}
+                subject, groups = provider.directory.get(
+                    request["scope"]["sender"]["native_id"],
+                    (provider.subject, [GROUP if provider.member else "SyntheticOtherGroup"]),
+                )
                 response.update(
                     outcome="resolved",
                     sender_kind="human",
                     identity={
                         "issuer": request["scope"]["expected_issuer"],
-                        "subject": provider.subject,
+                        "subject": subject,
                         "kind": "human",
                         "account_status": provider.account_status,
                     },
@@ -147,10 +151,8 @@ def synthetic_provider(tmp_path: Path) -> Iterator[SimpleNamespace]:
                     membership={
                         "complete": True,
                         "groups": [
-                            {
-                                "issuer": request["scope"]["expected_issuer"],
-                                "id": GROUP if provider.member else "SyntheticOtherGroup",
-                            },
+                            {"issuer": request["scope"]["expected_issuer"], "id": group}
+                            for group in groups
                         ],
                         "observation": observation,
                     },
@@ -381,7 +383,9 @@ def _credential(client: TestClient, scope: dict[str, Any]) -> str:
     return token
 
 
-def _submission(scope: dict[str, Any], **proof_changes: Any) -> tuple[bytes, str]:
+def _submission(
+    scope: dict[str, Any], *, author: str = SENDER, **proof_changes: Any,
+) -> tuple[bytes, str]:
     """@spec HTTP-INVOCATION-EXECUTION-2/3: proof binds exact submitted bytes."""
     body = json.dumps(
         {
@@ -390,7 +394,7 @@ def _submission(scope: dict[str, Any], **proof_changes: Any) -> tuple[bytes, str
             "adapter": scope["adapter"],
             "delivery_id": "synthetic-event-" + uuid.uuid4().hex,
             "conversation_id": scope["address"] + ":synthetic-thread",
-            "author": SENDER,
+            "author": author,
             "text": "Synthetic member invocation",
             "reply_ref": "",
             "attachments": [],
@@ -412,7 +416,7 @@ def _submission(scope: dict[str, Any], **proof_changes: Any) -> tuple[bytes, str
         body_sha256=hashlib.sha256(body).hexdigest(),
         slack=codec.ReceiverSlackEvidenceV1(
             delivery="app_mention",
-            user_id=SENDER,
+            user_id=author,
             event_user_team=None,
             event_team=ACCOUNT,
             interaction_user_team_id=None,

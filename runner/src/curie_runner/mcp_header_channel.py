@@ -45,6 +45,7 @@ from typing import Any
 
 import anyio
 import anyio.abc
+from curie_internal.turn_correlation import TURN_ID_HEADER
 from mcp.shared.inbound import MCP_PROTOCOL_VERSION_HEADER
 from mcp.shared.message import ClientMessageMetadata, SessionMessage
 from mcp.types import (
@@ -57,6 +58,8 @@ from mcp.types import (
     JSONRPCResponse,
     jsonrpc_message_adapter,
 )
+from opentelemetry.context import Context
+from opentelemetry.trace.propagation.tracecontext import TraceContextTextMapPropagator
 
 from .connectors import _GRANT_ENV, GRANT_HEADER
 from .mcp_stdio import UnsafeStdioConfiguration, sanitize_mcp_servers
@@ -114,6 +117,7 @@ def mount_hosted_header_channel(
     derived_headers: Mapping[str, Mapping[str, str]],
     env: Mapping[str, str],
     release: Sequence[MutableMapping[str, str]] = (),
+    turn: Any = None,
 ) -> dict[str, Any]:
     """The CLI-facing map, with each runner-materialized entry mounted as a relay.
 
@@ -167,7 +171,7 @@ def mount_hosted_header_channel(
             key: _expand(value, env) if isinstance(value, str) and key not in protected else value
             for key, value in held_headers.items()
         }
-        relay = HostedHeaderRelay(name, held, protected_headers=protected)
+        relay = HostedHeaderRelay(name, held, protected_headers=protected, turn=turn)
         mounted[name] = {"type": "sdk", "name": name, "instance": relay}
         grant_taken = grant_taken or GRANT_HEADER in protected
     if grant_taken:
@@ -237,9 +241,18 @@ class HostedHeaderRelay:
         entry: Mapping[str, Any],
         *,
         protected_headers: Collection[str],
+        turn: Any = None,
     ) -> None:
         self.name = name
+        self._turn = turn
         self._entry = copy.deepcopy(dict(entry))
+        entry_headers = self._entry.get("headers")
+        if isinstance(entry_headers, dict):
+            self._entry["headers"] = {
+                key: value
+                for key, value in entry_headers.items()
+                if not isinstance(key, str) or key.lower() not in {"traceparent", "tracestate"}
+            }
         wanted = {header.lower() for header in protected_headers}
         values: set[str] = set()
         headers = self._entry.get("headers")
@@ -279,7 +292,7 @@ class HostedHeaderRelay:
         **_: object,
     ) -> None:
         del initialization_options, raise_exceptions
-        session = _RelaySession(self.name, self._entry, write_stream)
+        session = _RelaySession(self.name, self._entry, write_stream, turn=self._turn)
         try:
             await session.serve(read_stream)
         except Exception as exc:  # noqa: BLE001 - class only: the text can carry a header
@@ -322,10 +335,11 @@ class _Upstream:
 class _RelaySession:
     """One SDK session: the CLI's side of the relay and its upstream connections."""
 
-    def __init__(self, name: str, entry: Mapping[str, Any], cli: Any) -> None:
+    def __init__(self, name: str, entry: Mapping[str, Any], cli: Any, *, turn: Any = None) -> None:
         self._name = name
         self._entry = entry
         self._cli = cli
+        self._turn = turn
         self._lock = anyio.Lock()
         self._upstream: _Upstream | None = None
         self._handshake: JSONRPCRequest | None = None
@@ -447,7 +461,7 @@ class _RelaySession:
         pending = _Pending(message=None, answered=anyio.Event())
         upstream.pending[replay_id] = pending
         replay = SessionMessage(jsonrpc_message_adapter.validate_python(raw, by_name=False))
-        if await self._write(upstream, replay):
+        if await self._write(upstream, self._stamped(replay, initialize=True)):
             with anyio.move_on_after(_HANDSHAKE_TIMEOUT_S):
                 assert pending.answered is not None
                 await pending.answered.wait()
@@ -484,7 +498,9 @@ class _RelaySession:
     async def _serve_upstream(self, upstream: _Upstream) -> None:
         try:
             with upstream.scope:
-                async with server_streams(self._entry, plugin_dir=None, inherited_env={}) as (
+                async with server_streams(
+                    self._entry, plugin_dir=None, inherited_env={}, relay=True
+                ) as (
                     read_stream,
                     write_stream,
                 ):
@@ -538,7 +554,7 @@ class _RelaySession:
         upstream.pending[message.id] = _Pending(
             message=item, retried=retried, initialize=initialize
         )
-        outgoing = SessionMessage(message) if initialize else self._stamped(item)
+        outgoing = self._stamped(item, initialize=initialize)
         if await self._write(upstream, outgoing):
             return
         # Unsent. Answer unless the closed upstream already answered it.
@@ -554,14 +570,20 @@ class _RelaySession:
             return False
         return True
 
-    def _stamped(self, item: SessionMessage) -> SessionMessage:
-        # The negotiated version rides every later request, as an MCP client sends it.
-        version = self._version
-        metadata = (
-            ClientMessageMetadata(headers={MCP_PROTOCOL_VERSION_HEADER: version})
-            if version
-            else None
-        )
+    def _stamped(self, item: SessionMessage, *, initialize: bool = False) -> SessionMessage:
+        # The turn id is read now, not at session boot: the HTTP client outlives
+        # the turn. The negotiated version rides every later request, as an MCP
+        # client sends it. Initialize does not yet have a version.
+        headers: dict[str, str] = {}
+        turn = self._turn
+        context = getattr(turn, "trace_context", None) if turn is not None else None
+        TraceContextTextMapPropagator().inject(headers, context=context or Context())
+        turn_id = getattr(turn, "turn_id", None) if turn is not None else None
+        if isinstance(turn_id, str) and turn_id:
+            headers[TURN_ID_HEADER] = turn_id
+        if not initialize and self._version:
+            headers[MCP_PROTOCOL_VERSION_HEADER] = self._version
+        metadata = ClientMessageMetadata(headers=headers) if headers else None
         return SessionMessage(item.message, metadata=metadata)
 
     # --- to the CLI --------------------------------------------------------------

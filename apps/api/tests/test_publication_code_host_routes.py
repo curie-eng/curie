@@ -2291,7 +2291,9 @@ def _insert_repair_revision(seeded: Seeded, *, patch: bytes | None) -> RepairRev
     revision_id = uuid.uuid4()
 
     async def insert(session: AsyncSession) -> None:
-        original = await publication_queries.get_publication(session, uuid.UUID(previous["id"]))
+        original = await publication_queries.get_publication(
+            session, uuid.UUID(previous["id"]), tenant_id=None
+        )
         assert original is not None and original.lineage is not None
         lineage = original.lineage
         approved = await session.get(Approval, original.approval_id)
@@ -2473,7 +2475,9 @@ def test_repair_lineage_cas_requires_the_second_parent_bound_to_the_verified_sna
     )
 
     async def prove_before_rollback(session: AsyncSession) -> VerifiedPublicationCommit:
-        publication = await publication_queries.get_publication(session, repair_id)
+        publication = await publication_queries.get_publication(
+            session, repair_id, tenant_id=None
+        )
         assert publication is not None
         publication.expected_merge_sha = _REPAIRED_HEAD
         await session.flush()

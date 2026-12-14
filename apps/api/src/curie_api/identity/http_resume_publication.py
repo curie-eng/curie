@@ -44,6 +44,7 @@ from .http_approval import (
     approval_is_selected,
     approval_record_digest,
     identity_runtime,
+    require_answer_policy,
     verified_capsule,
 )
 from .http_invocation import HttpInvocationRuntime, current_http_approval_caller
@@ -231,6 +232,9 @@ class HttpResumeOwner:
                 if not await approval_is_selected(session, row, runtime=runtime):
                     raise ApprovalResumeRefused("unsupported_resume")
                 snapshot = approval_record_digest(row)
+            from .http_approval_answer import admit_note, resume_note_observation
+
+            note = await resume_note_observation(self._state, runtime, row, saved)
             required: frozenset[Role]
             if saved.status == "approved":
                 if self._approved is None:
@@ -262,7 +266,16 @@ class HttpResumeOwner:
                 ):
                     raise ApprovalResumeRefused("authority_unavailable")
                 assert row is not None
-                authorized = self._publication(runtime, saved, row, current, lower, upper)
+                include_note = True
+                if row.answer_policy_version == 2:
+                    await require_answer_policy(current.session)
+                    if saved.actor_scope is not None:
+                        include_note = await admit_note(
+                            current.session, note, saved.actor_canonical,
+                        )
+                authorized = self._publication(
+                    runtime, saved, row, current, lower, upper, include_note,
+                )
                 entered = True
                 yield authorized
         except Exception as error:
@@ -272,14 +285,14 @@ class HttpResumeOwner:
 
     def _publication(
         self, runtime: HttpInvocationRuntime, saved: wire.ApprovalContextV1, row: Approval,
-        current: CurrentResumeAuthority, lower: int, upper: int,
+        current: CurrentResumeAuthority, lower: int, upper: int, include_note: bool,
     ) -> AuthorizedResume:
         """Build from the committed row, serialize once, seal over those bytes.
 
         @spec HTTP-APPROVAL-CONTINUITY-6/11.
         """
         principal = saved.principal
-        turn = resume_turn_for(row).model_copy(update={
+        turn = resume_turn_for(row, include_note=include_note).model_copy(update={
             # The original invoker from verified continuity, never resolved_by/system.
             "author_principal": None if principal is None else PrincipalRef(
                 principal_id=principal.principal_id,

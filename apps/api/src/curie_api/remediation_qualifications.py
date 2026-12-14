@@ -65,6 +65,7 @@ from .config import get_settings
 from .models import (
     ActionAuditEntry,
     ActionExecution,
+    Agent,
     AgentAction,
     ExecutionKind,
     ExecutionState,
@@ -497,6 +498,7 @@ async def record_qualification(
     evidence: Mapping[str, Any],
     worst_case: str,
     principal: str,
+    tenant_id: uuid.UUID | None,
 ) -> RemediationQualification:
     """Write one record after checking its evidence, or raise ``QualificationRefused``.
 
@@ -509,11 +511,24 @@ async def record_qualification(
             CONFLICT, "this qualification id recorded another request", status_code=409
         )
 
+    tid = tenant_id
     if not 1 <= len(worst_case) <= WORST_CASE_MAX or not worst_case.strip():
         raise QualificationRefused(
             DOCUMENT_INVALID, f"worst_case must be text of 1 to {WORST_CASE_MAX} characters"
         )
-    existing = await session.get(RemediationQualification, qualification_id)
+    agent_stmt = select(Agent.id).where(Agent.id == agent_id)
+    if tid is not None:
+        agent_stmt = agent_stmt.where(Agent.tenant_id == tid)
+    if await session.scalar(agent_stmt) is None:
+        raise QualificationRefused(UNKNOWN_ACTION, "that policy generation declares no such action")
+    existing_stmt = select(RemediationQualification).where(
+        RemediationQualification.id == qualification_id
+    )
+    if tid is not None:
+        existing_stmt = existing_stmt.join(
+            Agent, RemediationQualification.agent_id == Agent.id
+        ).where(Agent.tenant_id == tid)
+    existing = await session.scalar(existing_stmt)
     if existing is not None:
         if _same_request(existing, agent_id, hook, action, generation, evidence, worst_case):
             return existing
@@ -556,12 +571,17 @@ async def record_qualification(
         .returning(RemediationQualification.id)
     )
     await session.commit()
-    record = await session.scalar(
+    record_stmt = (
         select(RemediationQualification)
         .where(RemediationQualification.id == qualification_id)
         .execution_options(populate_existing=True)
     )
-    if record is None:  # pragma: no cover - the agent was deleted meanwhile
+    if tid is not None:
+        record_stmt = record_stmt.join(
+            Agent, RemediationQualification.agent_id == Agent.id
+        ).where(Agent.tenant_id == tid)
+    record = await session.scalar(record_stmt)
+    if record is None:
         raise QualificationRefused(NOT_FOUND, "the agent is gone", status_code=404)
     if written is None and not _same_request(
         record, agent_id, hook, action, generation, evidence, worst_case
@@ -675,6 +695,7 @@ async def start_verifier_run(
     action: str,
     target: Any,
     principal: str,
+    tenant_id: uuid.UUID | None,
 ) -> RemediationQualificationVerifierRun:
     """Start one verifier evaluation of the declared verifier, or raise.
 
@@ -686,6 +707,14 @@ async def start_verifier_run(
     ``verifier-unavailable`` at once. Commits.
     """
 
+    tid = tenant_id
+    agent_stmt = select(Agent.id).where(Agent.id == agent_id)
+    if tid is not None:
+        agent_stmt = agent_stmt.where(Agent.tenant_id == tid)
+    if await session.scalar(agent_stmt) is None:
+        raise QualificationRefused(
+            UNKNOWN_ACTION, "the hook's current policy declares no such action with a verifier"
+        )
     current = await session.get(RemediationPolicy, (agent_id, hook))
     generation = (
         await session.get(RemediationPolicyGeneration, (agent_id, hook, current.generation))
@@ -729,18 +758,27 @@ async def start_verifier_run(
 
 
 async def read_verifier_run(
-    session: AsyncSession, agent_id: uuid.UUID, qualification_id: uuid.UUID, run_id: uuid.UUID
+    session: AsyncSession,
+    agent_id: uuid.UUID,
+    qualification_id: uuid.UUID,
+    run_id: uuid.UUID,
+    *,
+    tenant_id: uuid.UUID | None,
 ) -> RemediationQualificationVerifierRun | None:
     """One run of this agent's qualification, or None. @spec AUTOMATED-REMEDIATION-22."""
 
+    tid = tenant_id
+    stmt = select(RemediationQualificationVerifierRun).where(
+        RemediationQualificationVerifierRun.id == run_id,
+        RemediationQualificationVerifierRun.agent_id == agent_id,
+        RemediationQualificationVerifierRun.qualification_id == qualification_id,
+    )
+    if tid is not None:
+        stmt = stmt.join(
+            Agent, RemediationQualificationVerifierRun.agent_id == Agent.id
+        ).where(Agent.tenant_id == tid)
     run: RemediationQualificationVerifierRun | None = await session.scalar(
-        select(RemediationQualificationVerifierRun)
-        .where(
-            RemediationQualificationVerifierRun.id == run_id,
-            RemediationQualificationVerifierRun.agent_id == agent_id,
-            RemediationQualificationVerifierRun.qualification_id == qualification_id,
-        )
-        .execution_options(populate_existing=True)
+        stmt.execution_options(populate_existing=True)
     )
     return run
 

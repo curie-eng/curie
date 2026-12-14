@@ -208,7 +208,7 @@ def test_an_agent_scoped_lookup_is_not_ambiguous(
         try:
             async with async_sessionmaker(engine)() as session:
                 row = await crud_channels.binding_for_route(
-                    session, "email", None, ADDRESS, agent_id=uuid.UUID(first)
+                    session, "email", None, ADDRESS, agent_id=uuid.UUID(first), tenant_id=None
                 )
                 return None if row is None else row.adapter
         finally:

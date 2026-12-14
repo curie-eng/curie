@@ -1573,7 +1573,7 @@ async def test_process_push_reports_a_clone_timeout_as_archive_failed(monkeypatc
         repo_full_name = REPO
         name = "agent"
 
-    async def one_agent(session, full_name):
+    async def one_agent(session, full_name, *, tenant_id):
         return [StubAgent()]
 
     monkeypatch.setattr(crud_agents, "get_agents_by_repo", one_agent)
@@ -1609,7 +1609,7 @@ async def test_a_permanently_timing_out_repository_stops_being_recloned(
         repo_full_name = REPO
         name = "agent"
 
-    async def one_agent(session, full_name):
+    async def one_agent(session, full_name, *, tenant_id):
         return [StubAgent()]
 
     clones: list[list[str]] = []

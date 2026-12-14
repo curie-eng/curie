@@ -519,6 +519,46 @@ impl<C: clap::Args> ActionsCommand<C> {
     }
 }
 
+/// Co-worker teams administration verbs, shared by `local` and `cluster`
+/// (ADR 0307). `C` is the tier's connection flags, carried on each leaf so
+/// they parse after the verb's own arguments.
+#[derive(Subcommand, Debug, Clone)]
+pub(crate) enum CoworkerTeamsCommand<C: clap::Args> {
+    /// Run one-shot legacy reconciliation and Phase 2 work-item backfill
+    /// (`POST /coworker-teams/backfill`), looping until `remaining == 0`.
+    Backfill {
+        /// Maximum work items processed per API batch (1 to 2000).
+        #[arg(
+            long,
+            default_value_t = commands::DEFAULT_BACKFILL_BATCH_SIZE,
+            value_name = "N",
+            value_parser = clap::value_parser!(u32).range(1..=commands::MAX_BACKFILL_BATCH_SIZE as i64)
+        )]
+        batch_size: u32,
+        /// Print the backfill plan and exit without making a request.
+        #[arg(long)]
+        dry_run: bool,
+        #[command(flatten)]
+        conn: C,
+    },
+}
+
+impl<C: clap::Args> CoworkerTeamsCommand<C> {
+    /// The leaf's connection flags.
+    pub(crate) fn conn(&self) -> &C {
+        match self {
+            CoworkerTeamsCommand::Backfill { conn, .. } => conn,
+        }
+    }
+
+    /// The leaf's connection flags, mutably.
+    pub(crate) fn conn_mut(&mut self) -> &mut C {
+        match self {
+            CoworkerTeamsCommand::Backfill { conn, .. } => conn,
+        }
+    }
+}
+
 /// The CAS flags every remediation policy write carries.
 #[derive(Args, Debug, Clone)]
 pub(crate) struct RemediationPolicyWriteArgs {

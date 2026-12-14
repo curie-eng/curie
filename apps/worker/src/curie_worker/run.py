@@ -1148,6 +1148,7 @@ def build(
             async_redis=async_redis,
             claim_timeout_seconds=sub_config.claim_timeout_seconds,
         ),
+        record_channel_turns=True,
     )
     owner.register_close("work-item-settlement", kernel.close, order=5)
     killswitch = KillSwitch(async_redis, on_kill=kernel.interrupt_agent)

@@ -605,7 +605,7 @@ def _record_pull_request(
     async def advance() -> None:
         async with install.client.app.state.sessionmaker() as session:
             stored = await publication_queries.get_publication(
-                session, uuid.UUID(publication["id"])
+                session, uuid.UUID(publication["id"]), tenant_id=None
             )
             assert stored is not None and stored.lineage is not None
             settings = get_settings()
