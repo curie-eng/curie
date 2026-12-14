@@ -1,12 +1,10 @@
 """Co-worker team admission checks, lock order, and settlement on scheduled CI intake (ADR 0307).
 
 Drives real ``poll_once`` and ``poll_scheduled`` against a migrated disposable
-Postgres and the in-process ``ScheduledHub`` GitHub stand-in, calling the real
-``coworker_policy.resolve_admission`` and ``resolve_admission_in`` against
-seeded ``coworker_teams`` rows. Only ``poll_scheduled``'s legacy
-``policy_settings`` (awaiting autonomy cutover) and refusing
-``workitem_dispatch.admit`` results (awaiting dispatch admission enforcement)
-remain faked here.
+Postgres and the in-process ``ScheduledHub`` GitHub stand-in, running end to end
+against the real co-worker team policy store (``PostgresPolicySettings``), real
+``coworker_policy.resolve_admission`` / ``resolve_admission_in``, and real
+``workitem_dispatch.admit``.
 """
 
 from __future__ import annotations
@@ -24,7 +22,6 @@ from typing import Any
 import httpx
 import pytest
 from curie_api import (
-    coworker_policy,
     coworker_team_store,
     factory_scheduled_intake,
     workitem_dispatch,
@@ -47,7 +44,6 @@ from curie_api.forges.hosts import factory_tracker
 from curie_api.forges.registry import forges_registry
 from curie_api.forges.types import Actor, RepositoryRef
 from curie_api.models import DEFAULT_TENANT_ID, Tenant
-from curie_api.workitem_dispatch import AdmissionRefusalCode, DispatchConflict
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
@@ -94,8 +90,6 @@ from test_scheduled_nightly_admission import (  # noqa: E402
 
 __all__ = ["poll_factory", "scheduled"]
 
-_REAL_RESOLVE_ADMISSION = coworker_policy.resolve_admission
-_REAL_RESOLVE_ADMISSION_IN = coworker_policy.resolve_admission_in
 _ACTOR = Actor(id="principal:00000000-0000-0000-0000-00000000a0da", login="Ada")
 _REPO_B = "acme-corp/acme-beta"
 _REPO_B_ID = REPO_ID + 1
@@ -198,13 +192,9 @@ def _seed_refusing_team(agent_id: uuid.UUID, scenario: str) -> None:
 
 
 @pytest.fixture
-def scheduled_real_policy(
-    scheduled: Scheduled, monkeypatch: pytest.MonkeyPatch
-) -> Iterator[Scheduled]:
-    """Use real ``coworker_policy`` admission functions with a clean team table."""
+def scheduled_real_policy(scheduled: Scheduled) -> Iterator[Scheduled]:
+    """Start each test with an empty team table; policy and dispatch are real."""
     _sql("TRUNCATE curie.coworker_teams CASCADE")
-    monkeypatch.setattr(coworker_policy, "resolve_admission", _REAL_RESOLVE_ADMISSION)
-    monkeypatch.setattr(coworker_policy, "resolve_admission_in", _REAL_RESOLVE_ADMISSION_IN)
     try:
         yield scheduled
     finally:
@@ -498,11 +488,32 @@ def test_resumed_item_after_ambiguous_post_refused_closes_marker_and_sweeps_late
     assert scheduled_real_policy.github.issues[expired_late].state == "open"
 
 
+def _apply_admission_refusal_state(team: SeededTeam, reason: str) -> None:
+    assert team.ci_work_type_id is not None
+    if reason == "policy_off":
+        _sql(
+            "UPDATE curie.coworker_work_types SET autonomy_override = :lvl WHERE id = :id",
+            {"lvl": int(AutonomyLevel.OFF), "id": team.ci_work_type_id},
+        )
+    elif reason == "admission_denied":
+        _sql(
+            "UPDATE curie.coworker_work_types SET admission_mode = 'deny' WHERE id = :id",
+            {"id": team.ci_work_type_id},
+        )
+    elif reason == "trigger_unmatched":
+        _sql(
+            "UPDATE curie.coworker_work_type_triggers SET enabled = false WHERE work_type_id = :id",
+            {"id": team.ci_work_type_id},
+        )
+    else:
+        raise ValueError(f"unsupported refusal state {reason!r}")
+
+
 def test_admit_work_item_passes_ci_workflow_admission_signal(
     scheduled_real_policy: Scheduled, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    # Supervised (level 1) admits under ADR 0307.
-    _seed_enrolled_team(_agent_id(), default_level=int(AutonomyLevel.SUPERVISED))
+    # Supervised (level 1) admits under ADR 0307 and stamps team and work type.
+    team = _seed_enrolled_team(_agent_id(), default_level=int(AutonomyLevel.SUPERVISED))
     captured: list[AdmissionSignal | None] = []
     original_admit = workitem_dispatch.admit
 
@@ -519,6 +530,12 @@ def test_admit_work_item_passes_ci_workflow_admission_signal(
     [item] = _items()
     assert item["work_item_id"] is not None
     assert item["terminal_reason"] is None
+    [work_item] = _work_items()
+    assert work_item["id"] == item["work_item_id"]
+    assert work_item["team_id"] == team.id
+    assert work_item["work_type_id"] == team.ci_work_type_id
+    assert work_item["work_type_source"] == "admitted"
+    assert work_item["autonomy_level_at_intake"] == int(AutonomyLevel.SUPERVISED)
 
 
 @pytest.mark.parametrize(
@@ -532,11 +549,11 @@ def test_admit_work_item_passes_ci_workflow_admission_signal(
 def test_admit_work_item_refusal_comments_closes_issue_and_settles(
     scheduled_real_policy: Scheduled,
     monkeypatch: pytest.MonkeyPatch,
-    code: AdmissionRefusalCode,
+    code: str,
     expected_terminal: str,
     expected_marker: str,
 ) -> None:
-    _seed_enrolled_team(_agent_id())
+    team = _seed_enrolled_team(_agent_id())
     resume = _stop_admission(monkeypatch)
     run_id = next(_RUNS)
     scheduled_real_policy.runs.answer(run_id, (admission(run_id),))
@@ -548,13 +565,7 @@ def test_admit_work_item_refusal_comments_closes_issue_and_settles(
     assert scheduled_real_policy.github.issues[number].state == "open"
     resume()
 
-    seen_signals: list[AdmissionSignal | None] = []
-
-    async def refuse_admit(_session: Any, facts: Any) -> DispatchConflict:
-        seen_signals.append(facts.admission_signal)
-        return DispatchConflict(code=code)
-
-    monkeypatch.setattr(workitem_dispatch, "admit", refuse_admit)
+    _apply_admission_refusal_state(team, code)
 
     # First attempt hits a transient close failure: item must stay open and retry.
     scheduled_real_policy.hub.patch_failures = 1
@@ -567,7 +578,6 @@ def test_admit_work_item_refusal_comments_closes_issue_and_settles(
     # Second attempt closes cleanly and updates the marked comment in place.
     _pass()
     [ended] = _items()
-    assert seen_signals == [_expected_signal(), _expected_signal()]
     assert ended["terminal_reason"] == expected_terminal
     assert ended["terminal_at"] is not None and ended["settled_at"] is not None
     assert ended["work_item_id"] is None
@@ -593,12 +603,12 @@ def test_admit_work_item_refusal_comments_closes_issue_and_settles(
 def test_admit_work_item_refusal_survives_crash_between_close_and_end(
     scheduled_real_policy: Scheduled,
     monkeypatch: pytest.MonkeyPatch,
-    code: AdmissionRefusalCode,
+    code: str,
     expected_terminal: str,
 ) -> None:
     # Breaks if `_admit_work_item` unconditionally settles a closed issue as
     # `tracker_cancelled` instead of recognizing our app's refusal marker.
-    _seed_enrolled_team(_agent_id())
+    team = _seed_enrolled_team(_agent_id())
     resume = _stop_admission(monkeypatch)
     run_id = next(_RUNS)
     scheduled_real_policy.runs.answer(run_id, (admission(run_id),))
@@ -609,17 +619,12 @@ def test_admit_work_item_refusal_survives_crash_between_close_and_end(
     assert number is not None and linked["work_item_id"] is None
     resume()
 
-    original_admit = workitem_dispatch.admit
-
-    async def refuse_admit(_session: Any, _facts: Any) -> DispatchConflict:
-        return DispatchConflict(code=code)
-
+    _apply_admission_refusal_state(team, code)
     original_end = factory_scheduled_intake._end
 
     async def crash_after_close(*_args: Any, **_kwargs: Any) -> bool:
         raise RuntimeError("database write failed after close_issue")
 
-    monkeypatch.setattr(workitem_dispatch, "admit", refuse_admit)
     monkeypatch.setattr(factory_scheduled_intake, "_end", crash_after_close)
 
     # Pass 2 closes the issue with our marked comment, then fails before `_end`.
@@ -629,10 +634,19 @@ def test_admit_work_item_refusal_survives_crash_between_close_and_end(
     assert after_crash["terminal_reason"] is None
     assert after_crash["work_item_id"] is None
 
-    # Pass 3 recovers with DB healthy and real dispatch restored; the closed
+    # Pass 3 recovers with DB healthy; even if policy is re-enabled, the closed
     # issue must settle with the refusal reason, never `tracker_cancelled`.
     monkeypatch.setattr(factory_scheduled_intake, "_end", original_end)
-    monkeypatch.setattr(workitem_dispatch, "admit", original_admit)
+    assert team.ci_work_type_id is not None
+    _sql(
+        "UPDATE curie.coworker_work_types"
+        " SET autonomy_override = :lvl, admission_mode = 'allow' WHERE id = :id",
+        {"lvl": int(AutonomyLevel.GUIDED), "id": team.ci_work_type_id},
+    )
+    _sql(
+        "UPDATE curie.coworker_work_type_triggers SET enabled = true WHERE work_type_id = :id",
+        {"id": team.ci_work_type_id},
+    )
     _pass()
 
     [ended] = _items()
@@ -684,10 +698,10 @@ def test_admit_work_item_non_admission_conflict_does_not_end_item(
     assert number is not None
     resume()
 
-    async def non_admission_conflict(_session: Any, _facts: Any) -> DispatchConflict:
-        return DispatchConflict(code="binding_missing")
-
-    monkeypatch.setattr(workitem_dispatch, "admit", non_admission_conflict)
+    # Real `workitem_dispatch.admit` returns `repository_not_allowed` (a
+    # non-admission conflict), which must leave the issue open and item active.
+    monkeypatch.setenv("GITHUB_REPO_ALLOWLIST", json.dumps(["acme-corp/other-repo"]))
+    get_settings.cache_clear()
     _pass()
 
     [still_open] = _items()
@@ -695,6 +709,76 @@ def test_admit_work_item_non_admission_conflict_does_not_end_item(
     assert still_open["work_item_id"] is None
     assert scheduled_real_policy.github.issues[number].state == "open"
     assert _work_items() == []
+
+
+def test_observe_runs_locks_scheduled_item_before_team_for_share(
+    scheduled_real_policy: Scheduled, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Breaks if `_observe_runs` locks `coworker_teams FOR SHARE` before locking
+    # existing `factory_scheduled_items` rows: a transaction holding the item
+    # `FOR UPDATE` (matching `_admit_work_item`'s ADR 0307 order) then blocks
+    # when acquiring `coworker_teams FOR UPDATE` (or deadlocks with a writer).
+    team = _seed_enrolled_team(_agent_id())
+    resume = _stop_admission(monkeypatch)
+    first_run = next(_RUNS)
+    scheduled_real_policy.runs.answer(first_run, (admission(first_run),))
+    _pass()
+
+    [item] = _items()
+    assert item["issue_number"] is not None and item["work_item_id"] is None
+
+    second_run = next(_RUNS)
+    scheduled_real_policy.runs.answer(second_run, (admission(second_run),))
+
+    async def go() -> int:
+        engine = create_async_engine(get_settings().database_url)
+        maker = async_sessionmaker(engine, expire_on_commit=False)
+        try:
+            async with httpx.AsyncClient() as http, maker() as holder:
+                await holder.execute(
+                    text(
+                        "SELECT id FROM curie.factory_scheduled_items WHERE id = :item FOR UPDATE"
+                    ),
+                    {"item": item["id"]},
+                )
+                observing = asyncio.create_task(poll_once(maker, get_settings(), http))
+                waiting = 0
+                deadline = time.monotonic() + 20
+                while time.monotonic() < deadline:
+                    async with engine.connect() as probe:
+                        waiting = int(
+                            await probe.scalar(
+                                text(
+                                    "SELECT count(*) FROM pg_stat_activity"
+                                    " WHERE wait_event_type = 'Lock'"
+                                    " AND query ILIKE '%factory_scheduled_items%FOR UPDATE%'"
+                                )
+                            )
+                            or 0
+                        )
+                    if waiting or observing.done():
+                        break
+                # While `_observe_runs` waits on the scheduled item row, it
+                # must NOT already hold `coworker_teams FOR SHARE`, so acquiring
+                # `coworker_teams FOR UPDATE` here succeeds immediately.
+                await holder.execute(text("SET LOCAL lock_timeout = '1000ms'"))
+                locked_team = await holder.scalar(
+                    text("SELECT id FROM curie.coworker_teams WHERE id = :team FOR UPDATE"),
+                    {"team": team.id},
+                )
+                assert locked_team == team.id
+                await holder.commit()
+                await observing
+                return waiting
+        finally:
+            await engine.dispose()
+
+    assert asyncio.run(go()) == 1, "observe path waited on scheduled item before locking team"
+    resume()
+    signals = _sql(
+        "SELECT wrapper_run_id FROM curie.factory_scheduled_signals ORDER BY observed_at"
+    )
+    assert [row["wrapper_run_id"] for row in signals] == [first_run, second_run]
 
 
 def test_admit_work_item_locks_agent_for_key_share_before_item_and_bindings(

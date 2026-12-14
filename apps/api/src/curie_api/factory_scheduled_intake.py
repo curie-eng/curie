@@ -97,7 +97,7 @@ from typing import Any, Literal, Protocol
 
 import httpx
 from curie_telemetry import record_metric
-from sqlalchemy import and_, exists, func, or_, select, text, update
+from sqlalchemy import and_, exists, func, or_, select, text, tuple_, update
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from sqlalchemy.orm import InstrumentedAttribute
@@ -767,13 +767,16 @@ async def _observe_runs(run: _Pass, source: ScheduledSource, binding: _Binding) 
             continue
         # The whole admission set and the run's outcome commit together
         # (AC5): a stop part way leaves nothing, so the run is resolved
-        # again, never settled with part of its admissions.
+        # again, never settled with part of its admissions. Lock order matches
+        # ADR 0307 section 5.3.2: agents FOR KEY SHARE -> scheduled items
+        # FOR UPDATE -> coworker_teams FOR SHARE.
         async with run.sessionmaker() as session:
             await session.scalar(
                 select(Agent.id)
                 .where(Agent.id == binding.agent_id)
                 .with_for_update(read=True, key_share=True)
             )
+            await ScheduledItems.lock(session, result)
             try:
                 current = await run.policy.resolve_in(session, binding.agent_id, source.workflow)
             except WorkflowNotEnrolled:
@@ -795,7 +798,6 @@ async def _observe_runs(run: _Pass, source: ScheduledSource, binding: _Binding) 
                 policy=current,
                 wrapper_created_at=created,
             )
-            await admit.lock(session, result)
             for admission in result:
                 await admit.write(session, admission)
             settled = await _settle_in(session, run, source, wrapper_run_id, "admitted", None)
@@ -864,30 +866,44 @@ class ScheduledItems:
 
     @staticmethod
     async def lock(session: AsyncSession, admissions: Sequence[ScheduledAdmission]) -> None:
-        """Take every key's lock, in key order, for the caller's transaction.
+        """Take every key's lock and its existing item rows, in deterministic
+        order, for the caller's transaction.
 
         Every writer of a key's items holds its lock, so at most one
-        generation is unsettled (the partial unique index backs it). One
-        order for every set keeps two passes writing overlapping sets from
-        deadlocking."""
+        generation is unsettled (the partial unique index backs it). Locking
+        existing ``FactoryScheduledItem`` rows here before any team policy read
+        keeps `_observe_runs` aligned with `_admit_work_item`'s ADR 0307 lock
+        order (`agents` -> `factory_scheduled_items` -> `coworker_teams`)."""
 
-        keys = sorted(
+        identities = sorted(
             {
-                json.dumps(
-                    [
-                        "scheduled-item",
-                        admission.repository.kind,
-                        admission.repository.host,
-                        admission.repository.project_id,
-                        admission.work_item_key,
-                    ]
+                (
+                    admission.repository.kind,
+                    admission.repository.host,
+                    admission.repository.project_id,
+                    admission.work_item_key,
                 )
                 for admission in admissions
             }
         )
-        for key in keys:
+        for kind, host, project_id, work_item_key in identities:
+            key = json.dumps(["scheduled-item", kind, host, project_id, work_item_key])
             await session.execute(
                 text("SELECT pg_advisory_xact_lock(hashtextextended(:key, 0))"), {"key": key}
+            )
+        if identities:
+            await session.execute(
+                select(FactoryScheduledItem.id)
+                .where(
+                    tuple_(
+                        FactoryScheduledItem.code_host_kind,
+                        FactoryScheduledItem.code_host_host,
+                        FactoryScheduledItem.repository_project_id,
+                        FactoryScheduledItem.work_item_key,
+                    ).in_(identities)
+                )
+                .order_by(FactoryScheduledItem.id)
+                .with_for_update()
             )
 
     async def write(self, session: AsyncSession, admission: ScheduledAdmission) -> uuid.UUID:

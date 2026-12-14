@@ -8,10 +8,11 @@ https://docs.github.com/en/rest/issues/issues#create-an-issue
 https://docs.github.com/en/rest/issues/issues#list-repository-issues
 https://docs.github.com/en/rest/issues/issues#update-an-issue
 
-The scheduled run resolver and the policy store are fakes with the production
-call shapes (`factory_scheduled_intake.ScheduledRuns`,
-`factory_autonomy.PolicySettings`), injected at the module's two wiring
-functions. Each test names, in a comment, the source change that makes it fail.
+The scheduled run resolver is a fake with the production call shape
+(`factory_scheduled_intake.ScheduledRuns`), injected at `scheduled_runs`,
+while policy and admission run against the real co-worker team store and
+real `workitem_dispatch.admit`. Each test names, in a comment, the source
+change that makes it fail.
 """
 
 from __future__ import annotations
@@ -32,9 +33,8 @@ from typing import Any
 
 import httpx
 import pytest
-from curie_api import coworker_policy, coworker_team_store, factory_scheduled_intake
+from curie_api import factory_scheduled_intake
 from curie_api.config import get_settings, parse_scheduled_sources
-from curie_api.coworker_policy import AdmissionGranted, AdmissionRefused, AdmissionSignal
 from curie_api.factory_autonomy import (
     AutonomyLevel,
     BoundWorkflow,
@@ -58,6 +58,7 @@ from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
+from coworker_team_support import seed_default_team  # noqa: E402
 from forge_fakes.github import (  # noqa: E402
     APP_SLUG,
     LABEL,
@@ -202,23 +203,6 @@ class FakeRuns:
 
 
 @dataclass
-class FakePolicy:
-    calls: list[tuple[uuid.UUID, BoundWorkflow]] = field(default_factory=list)
-
-    async def resolve(self, factory: uuid.UUID, workflow: BoundWorkflow) -> EffectivePolicy:
-        self.calls.append((factory, workflow))
-        return EffectivePolicy(AutonomyLevel.TRUSTED, 7, "override")
-
-    async def resolve_in(
-        self, session: Any, factory: uuid.UUID, workflow: BoundWorkflow
-    ) -> EffectivePolicy:
-        return EffectivePolicy(AutonomyLevel.TRUSTED, 7, "override")
-
-    async def compare_and_set(self, *args: Any, **kwargs: Any) -> Any:
-        raise AssertionError("intake never writes policy")
-
-
-@dataclass
 class ScheduledHub:
     """GitHub issue creation, listing and closing over `PollGitHub`."""
 
@@ -316,7 +300,6 @@ class Scheduled:
     github: PollGitHub
     hub: ScheduledHub
     runs: FakeRuns
-    policy: FakePolicy
 
 
 def _sources_env() -> str:
@@ -372,80 +355,37 @@ def scheduled(
     poll_factory: tuple[TestClient, PollGitHub], monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> Iterator[Scheduled]:
     client, github = poll_factory
-    _sql("TRUNCATE curie.factory_scheduled_observations")
+    _sql("TRUNCATE curie.factory_scheduled_observations, curie.coworker_teams CASCADE")
     hub = ScheduledHub(github, github.handle)
     monkeypatch.setattr(github, "handle", hub.handle)
-    runs, policy = FakeRuns(), FakePolicy()
-    monkeypatch.setattr(factory_scheduled_intake, "policy_settings", lambda _settings: policy)
+    runs = FakeRuns()
     monkeypatch.setattr(factory_scheduled_intake, "scheduled_runs", lambda *_a, **_k: runs)
-
-    real_resolve_admission = coworker_policy.resolve_admission
-    real_resolve_admission_in = coworker_policy.resolve_admission_in
-
-    async def _granted_in(
-        session: Any, agent_id: uuid.UUID, effective: EffectivePolicy
-    ) -> AdmissionGranted:
-        team = await coworker_team_store.read_team_for_agent_in(session, agent_id)
-        if team is None:
-            await coworker_team_store.ensure_default_team_in(session, agent_id)
-            team = await coworker_team_store.read_team_for_agent_in(session, agent_id)
-        assert team is not None and team.seeded_ci_work_type_id is not None
-        return AdmissionGranted(
-            team_id=team.id,
-            work_type_id=team.seeded_ci_work_type_id,
-            work_type_slug="scheduled-ci-repair",
-            level=effective.level,
-            source=effective.source,
-            policy_version=effective.version,
-        )
-
-    async def fake_resolve_admission(
-        sessions: async_sessionmaker[Any], agent_id: uuid.UUID, signal: AdmissionSignal
-    ) -> AdmissionGranted | AdmissionRefused:
-        from curie_api.factory_autonomy_store import WorkflowNotEnrolled
-
-        if signal.kind != "ci_workflow":
-            return await real_resolve_admission(sessions, agent_id, signal)
-        store = factory_scheduled_intake.policy_settings(sessions)
-        if store is None or signal.workflow is None:
-            return AdmissionRefused("trigger_unmatched")
-        if store is policy:
-            effective = EffectivePolicy(AutonomyLevel.TRUSTED, 7, "override")
-        else:
-            try:
-                effective = await store.resolve(agent_id, signal.workflow)
-            except WorkflowNotEnrolled:
-                return AdmissionRefused("trigger_unmatched")
-            if effective.level == AutonomyLevel.OFF:
-                return AdmissionRefused("policy_off")
-        async with sessions.begin() as session:
-            return await _granted_in(session, agent_id, effective)
-
-    async def fake_resolve_admission_in(
-        session: Any, agent_id: uuid.UUID, signal: AdmissionSignal
-    ) -> AdmissionGranted | AdmissionRefused:
-        from curie_api.factory_autonomy_store import WorkflowNotEnrolled
-
-        if signal.kind != "ci_workflow":
-            return await real_resolve_admission_in(session, agent_id, signal)
-        store = factory_scheduled_intake.policy_settings(session)
-        if store is None or signal.workflow is None:
-            return AdmissionRefused("trigger_unmatched")
-        if store is policy:
-            effective = EffectivePolicy(AutonomyLevel.TRUSTED, 7, "override")
-        else:
-            try:
-                effective = await store.resolve_in(session, agent_id, signal.workflow)
-            except WorkflowNotEnrolled:
-                return AdmissionRefused("trigger_unmatched")
-            if effective.level == AutonomyLevel.OFF:
-                return AdmissionRefused("policy_off")
-        return await _granted_in(session, agent_id, effective)
-
-    monkeypatch.setattr(coworker_policy, "resolve_admission", fake_resolve_admission)
-    monkeypatch.setattr(coworker_policy, "resolve_admission_in", fake_resolve_admission_in)
     _configure(monkeypatch, tmp_path)
-    yield Scheduled(client, github, hub, runs, policy)
+
+    [agent] = _sql(
+        "SELECT agent_id FROM curie.agent_channels WHERE kind = 'github' AND address = :r",
+        {"r": REPO},
+    )
+
+    async def seed_enrolled() -> None:
+        engine = create_async_engine(get_settings().database_url)
+        try:
+            sessions = async_sessionmaker(engine, expire_on_commit=False)
+            await seed_default_team(
+                sessions,
+                agent["agent_id"],
+                default_level=int(AutonomyLevel.GUIDED),
+                ci_workflow=_source().workflow,
+                ci_override=int(AutonomyLevel.TRUSTED),
+            )
+        finally:
+            await engine.dispose()
+
+    asyncio.run(seed_enrolled())
+    try:
+        yield Scheduled(client, github, hub, runs)
+    finally:
+        _sql("TRUNCATE curie.work_items, curie.coworker_teams CASCADE")
 
 
 def _pass() -> None:
@@ -548,11 +488,13 @@ def test_one_admission_starts_one_repair(scheduled: Scheduled) -> None:
     assert "pnpm" not in issue["body"] and "apps/ui" not in issue["body"]
     assert (item["policy_level"], item["policy_version"], item["policy_source"]) == (
         int(AutonomyLevel.TRUSTED),
-        7,
+        1,
         "override",
     )
-    [(factory, workflow)] = scheduled.policy.calls
-    assert factory == item["agent_id"] and workflow.workflow_id == WRAPPER
+    assert work_item["team_id"] is not None
+    assert work_item["work_type_id"] is not None
+    assert work_item["work_type_source"] == "admitted"
+    assert work_item["autonomy_level_at_intake"] == int(AutonomyLevel.TRUSTED)
     assert item["work_item_id"] == work_item["id"]
     assert work_item["requests"] == 1
     [request] = _sql(
@@ -907,29 +849,27 @@ def test_production_policy_wiring_is_the_factory_store() -> None:
 
 @pytest.mark.parametrize("answer", ["off", "not_enrolled"])
 def test_a_workflow_off_or_not_enrolled_has_its_signals_left_alone(
-    scheduled: Scheduled, monkeypatch: pytest.MonkeyPatch, answer: str
+    scheduled: Scheduled, answer: str
 ) -> None:
     # Breaks if `_observe_runs` lists, observes or admits runs of a workflow
     # its factory has set to Off or never enrolled (ADR 0299 levels).
-    from curie_api.factory_autonomy_store import WorkflowNotEnrolled
-
-    async def resolve(factory: uuid.UUID, workflow: BoundWorkflow) -> EffectivePolicy:
-        scheduled.policy.calls.append((factory, workflow))
-        if answer == "not_enrolled":
-            raise WorkflowNotEnrolled("not enrolled")
-        return EffectivePolicy(AutonomyLevel.OFF, 3, "override")
-
-    monkeypatch.setattr(scheduled.policy, "resolve", resolve)
+    if answer == "not_enrolled":
+        _sql("TRUNCATE curie.coworker_teams CASCADE")
+    else:
+        _sql(
+            "UPDATE curie.coworker_work_types SET autonomy_override = :lvl"
+            " WHERE slug = 'scheduled-ci-repair'",
+            {"lvl": int(AutonomyLevel.OFF)},
+        )
     run_id = next(_RUNS)
     scheduled.runs.answer(run_id, (admission(run_id),))
     _pass()
-    assert len(scheduled.policy.calls) == 1
     assert scheduled.runs.calls == [] and _observations() == [] and _items() == []
     assert scheduled.hub.posts == 0
 
 
 def test_the_factory_policy_store_gates_and_records_admission(
-    scheduled: Scheduled, monkeypatch: pytest.MonkeyPatch
+    scheduled: Scheduled,
 ) -> None:
     # The production store end to end: breaks if intake admits before the
     # wrapper workflow is enrolled in the agent's factory, or records a
@@ -938,7 +878,7 @@ def test_the_factory_policy_store_gates_and_records_admission(
     from curie_api.forges.config import ForgesConfig
     from curie_api.forges.types import Actor
 
-    monkeypatch.setattr(factory_scheduled_intake, "policy_settings", _STORE_POLICY_SETTINGS)
+    _sql("TRUNCATE curie.coworker_teams CASCADE")
     run_id = next(_RUNS)
     scheduled.runs.answer(run_id, (admission(run_id),))
     _pass()
@@ -987,7 +927,7 @@ def test_admission_holds_policy_lock_through_its_write(
     from curie_api.forges.types import Actor
     from sqlalchemy.exc import DBAPIError
 
-    monkeypatch.setattr(factory_scheduled_intake, "policy_settings", _STORE_POLICY_SETTINGS)
+    _sql("TRUNCATE curie.coworker_teams CASCADE")
     [agent] = _sql(
         "SELECT agent_id FROM curie.agent_channels WHERE kind = 'github' AND address = :r",
         {"r": REPO},
@@ -1046,7 +986,7 @@ def test_policy_switched_off_during_resolution_defers_admission(
     from curie_api.forges.config import ForgesConfig
     from curie_api.forges.types import Actor
 
-    monkeypatch.setattr(factory_scheduled_intake, "policy_settings", _STORE_POLICY_SETTINGS)
+    _sql("TRUNCATE curie.coworker_teams CASCADE")
     [agent] = _sql(
         "SELECT agent_id FROM curie.agent_channels WHERE kind = 'github' AND address = :r",
         {"r": REPO},
@@ -1917,6 +1857,11 @@ def _seam(
 
     monkeypatch.setattr(env.github, "handle", route)
     monkeypatch.setattr(factory_scheduled_intake, "scheduled_runs", _REAL_SCHEDULED_RUNS)
+    _sql(
+        "UPDATE curie.coworker_work_type_triggers SET workflow_id = :wf"
+        " WHERE trigger_kind = 'ci_workflow'",
+        {"wf": source["workflow"]["workflow_id"]},
+    )
     _configure(
         monkeypatch,
         tmp_path,
