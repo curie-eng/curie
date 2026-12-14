@@ -658,7 +658,9 @@ already posted the approval card. The connector reports that withdrawal to Curie
 approval settles as `withdrawn`: a terminal outcome distinct from an approver's
 rejection and from a deadline's expiry. It works for any approval created from a
 connector ticket: a selector ticket on a dynamic route, or a `cat2` source ticket on an
-explicit-users route. Reply wire 1.6 is not needed.
+explicit-users route. Reply wire 1.6 is not needed; when the approval's originating
+binding is on reply wire 1.6, the withdrawal also queues one status-only `withdrawn`
+update for it.
 
 ### The signed request
 
@@ -719,6 +721,12 @@ The withdrawing transaction records the status, clears reminders, and appends on
 requester is never recorded as an approver. Approval identity checks for selected
 approvals are kept, and a sealed approval is resealed in the same commit.
 
+When the approval's originating binding (the reply route stored at pause time) is on
+reply wire 1.6, the same transaction queues one status-only update with
+`approval_state` `withdrawn`, which the worker delivers to that route. A retry of an
+already withdrawn request queues nothing more, and a binding on NULL or `"1.5"` is sent
+nothing.
+
 The card stops working at once. Approving or rejecting it, from Slack, email, the CLI or
 the console, is refused `409` with "the request was withdrawn by its requester and can no
 longer be resolved", and no grant can be registered or redeemed, because only an
@@ -740,6 +748,70 @@ done marker). Past that it settles the row without a wake and logs a warning, be
 turn that already ran could no longer be told apart from one that never did. So a wake
 that never reached the stream and was still owed a day later is not delivered: the
 session does not resume. A connector retry never publishes a wake.
+
+## Reporting grant status from its connector
+
+An approved request becomes a grant inside the connector that prepared it, and that grant
+later changes: the connector applies it, revokes it, lets it expire, or fails to apply
+it. A channel adapter on reply wire 1.6 renders that grant state beside the approval
+([ADR 0309](adr/0309-structured-approval-and-grant-status-on-reply-wire.md) decision
+4.3), so the connector reports each transition to Curie. The report is display only: it
+changes no approval, mints or redeems no grant, and carries no authority.
+
+### The signed report
+
+```http
+POST /v1/connector-proofs/approval-grant-status
+X-Curie-Connector-Proxy-Auth: <the registration's proxy assertion>
+Content-Type: application/json
+
+{
+  "tenant_id": "<the ticket's tenant_id>",
+  "agent_id": "<the ticket's agent_id>",
+  "connector": "<the ticket's connector>",
+  "nonce": "<the ticket's nonce>",
+  "grant_state": "applied",
+  "request_id": "<optional, up to 128 characters>",
+  "resource": "<optional, up to 256 characters>",
+  "level": "<optional, up to 64 characters>",
+  "duration": "<optional, up to 64 characters>"
+}
+```
+
+`grant_state` is one of `applied`, `revoked`, `expired` or `failed`. The four display
+details are optional, and when present must be nonempty. Authentication and the closed
+body are exactly as for a withdrawal: HTTPS only, the registration's proxy assertion, and
+`422` for an unknown field or an unknown `grant_state`.
+
+### Correlation
+
+The report names its approval exactly as a withdrawal does. `tenant_id`, `agent_id` and
+`connector` must equal the authenticated registration's own, or the report is refused
+`403 binding_mismatch`, and the approval is the one row of that agent whose stored ticket
+nonce and connector name match. The report is scoped strictly to the registration's
+agent, tenant and connector: another tenant's, another agent's or another connector's
+approval answers the same `404 approval_not_found` as a nonce that matches nothing.
+
+### Outcomes
+
+| Response | Meaning |
+| --- | --- |
+| `200 {"approval_state": "approved", "grant_state": ..., "queued": true}` | Accepted, and one status update is owed to the approval's reply wire 1.6 binding. |
+| `200 {"approval_state": "approved", "grant_state": ..., "queued": false}` | Accepted; the approval's originating binding is not on reply wire 1.6, so nothing is sent. |
+| `403 binding_mismatch` | The body names another tenant, agent or connector than the registration. Nothing written. |
+| `404 approval_not_found` | No approval of this registration matches the nonce. Nothing written. |
+| `409 {"detail": {"code": "approval_not_approved", "status": "<status>"}}` | The approval is `pending`, `rejected`, `withdrawn` or `expired`. Nothing written. |
+| `422` | The body is not a valid report. Nothing written. |
+| `503 authority_unavailable` | Curie could not read or write the row. Nothing written; retry. |
+
+Each accepted report on a reply wire 1.6 binding queues one status-only update with
+`approval_state` `approved`, the reported `grant_state` and details, a fresh
+`delivery_id` and the approval's next `sequence`. Repeating the approval's latest report
+with the same `grant_state` and details answers `200` with `queued` true and queues
+nothing more, so a retry after a lost response is safe. Only a binding on reply wire 1.6
+receives updates. The worker delivers each one to the approval's stored reply route, even
+after the turn that asked for the approval has completed, retrying with the same
+`delivery_id` and `sequence`. Every response carries `Cache-Control: no-store`.
 
 ## Delivering the card to the selected approver's DM (ADR 0272)
 

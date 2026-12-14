@@ -212,14 +212,8 @@ class ApprovalRedemptionResponse(BaseModel):
     approval_token: str
 
 
-class ApprovalWithdrawalRequest(BaseModel):
-    """The exact request a connector issued, named by its own preparation ticket.
-
-    ``tenant_id``, ``agent_id`` and ``connector`` repeat the ticket's signed
-    claims and must equal the authenticated registration's; ``nonce`` is the
-    ticket's single-use nonce, which the approval stored at creation. Nothing
-    here selects by resource, message text or recency (#6310).
-    """
+class ApprovalTicketReference(BaseModel):
+    """One request a connector issued, named by its preparation ticket's identity."""
 
     model_config = ConfigDict(extra="forbid")
 
@@ -227,6 +221,16 @@ class ApprovalWithdrawalRequest(BaseModel):
     agent_id: uuid.UUID
     connector: str = Field(min_length=1, max_length=63)
     nonce: str = Field(pattern=r"^[A-Za-z0-9_-]{43}$")
+
+
+class ApprovalWithdrawalRequest(ApprovalTicketReference):
+    """The exact request a connector issued, named by its own preparation ticket.
+
+    ``tenant_id``, ``agent_id`` and ``connector`` repeat the ticket's signed
+    claims and must equal the authenticated registration's; ``nonce`` is the
+    ticket's single-use nonce, which the approval stored at creation. Nothing
+    here selects by resource, message text or recency (#6310).
+    """
 
 
 class ApprovalWithdrawalResponse(BaseModel):
@@ -238,3 +242,35 @@ class ApprovalWithdrawalResponse(BaseModel):
 
     status: Literal["withdrawn"]
     resolved_at: datetime
+
+
+GrantState = Literal["applied", "revoked", "expired", "failed"]
+
+
+class ApprovalGrantStatusRequest(ApprovalTicketReference):
+    """A grant transition of an approved request, reported by its issuing connector.
+
+    The ticket identity names the approval exactly as a withdrawal does
+    (ADR 0309 decision 5.2). ``grant_state`` and the optional details are
+    display-only: they are relayed to a reply wire 1.6 binding and carry no
+    authority, grant no access and change no approval.
+    """
+
+    grant_state: GrantState
+    request_id: str | None = Field(default=None, min_length=1, max_length=128)
+    resource: str | None = Field(default=None, min_length=1, max_length=256)
+    level: str | None = Field(default=None, min_length=1, max_length=64)
+    duration: str | None = Field(default=None, min_length=1, max_length=64)
+
+
+class ApprovalGrantStatusResponse(BaseModel):
+    """The approval's state and the reported grant transition.
+
+    ``queued`` is True when the approval's originating binding is on reply
+    wire 1.6 and an update is owed for this report, whether this call or an
+    identical earlier report wrote it.
+    """
+
+    approval_state: Literal["approved"]
+    grant_state: GrantState
+    queued: bool

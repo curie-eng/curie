@@ -282,7 +282,9 @@ of two shapes:
 1. The **pause notice** is the 1.5 notice (`text` and `pending_approval_id`)
    plus `approval_status` with `approval_state` `pending` and `sequence` 1. It
    carries no `delivery_id`; dedupe a retry on `approval_id` and `sequence`.
-2. A **status-only update** reports each later transition. It carries a
+2. A **status-only update** reports each later transition: an answer, an
+   expiry, a withdrawal by the issuing connector, or a grant transition that
+   connector reports (`approved` with a `grant_state`). It carries a
    `delivery_id`, `approval_status` with `sequence` 2 or more, and no answer
    field at all (`text`, `message`, `settled` and `nav` are absent, not null).
    It can arrive after `turn.completed`. `target.reply_ref` is the pause
