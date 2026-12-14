@@ -44,8 +44,22 @@ def names(sync_redis: redis.Redis) -> Iterator[dict[str, str]]:
         "prefix": f"test:curie:worker:{token}",
         "sandbox_prefix": f"test:curie:sandbox:{token}",
     }
+    _purge_names(sync_redis, ns)
     yield ns
-    for pat in (f"{ns['prefix']}*", f"{ns['sandbox_prefix']}*", ns["stream"]):
+    _purge_names(sync_redis, ns)
+
+
+def _purge_names(sync_redis: redis.Redis, ns: dict[str, str]) -> None:
+    """Remove every key under one test's names, on a clean start and at the end.
+
+    A test killed before its teardown leaves its stream, consumer group, pending
+    entries, dead-letter stream and prefixed keys behind (#6266). Clearing them
+    at the start as well means no test begins from a predecessor's leftovers,
+    whatever ended that predecessor. ``{stream}*`` takes the stream and its
+    ``:dead`` graveyard; deleting the stream takes its consumer groups with it.
+    """
+
+    for pat in (f"{ns['prefix']}*", f"{ns['sandbox_prefix']}*", f"{ns['stream']}*"):
         keys = list(sync_redis.scan_iter(match=pat))
         if keys:
             sync_redis.delete(*keys)

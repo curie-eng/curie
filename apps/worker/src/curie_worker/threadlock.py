@@ -25,7 +25,7 @@ import asyncio
 import time
 import uuid
 from collections.abc import AsyncIterator
-from contextlib import asynccontextmanager, suppress
+from contextlib import asynccontextmanager
 from typing import Protocol
 
 from curie_telemetry import operation_span, record_metric
@@ -105,6 +105,27 @@ class LockAcquireTimeout(TimeoutError):
 
 class LockLeaseLost(TimeoutError):
     """The lock token expired or was replaced while its holder was working."""
+
+
+async def _join_cancelled(task: asyncio.Task[None]) -> asyncio.CancelledError | None:
+    """Wait for ``task``, which the caller just cancelled, to finish.
+
+    The task's own ``CancelledError`` is the expected end and is absorbed. A
+    cancellation aimed at the waiting task is not: it is returned so the caller
+    can finish its cleanup and then re-raise it, instead of losing it. A bare
+    ``suppress(CancelledError)`` around the await cannot tell the two apart, so
+    a task cancelled while it released its lock went on running as if it had
+    never been cancelled.
+    """
+
+    current = asyncio.current_task()
+    cancelling_before = current.cancelling() if current is not None else 0
+    try:
+        await task
+    except asyncio.CancelledError as exc:
+        if current is not None and current.cancelling() > cancelling_before:
+            return exc
+    return None
 
 
 class LockLease:
@@ -313,19 +334,24 @@ class ThreadLock:
             raise
         finally:
             renewer.cancel()
-            with suppress(asyncio.CancelledError):
-                await renewer
-            if body_failed:
-                await self.release(key, token)
-            elif lease.lost:
-                await self.release(key, token)
-                raise LockLeaseLost(key)
-            else:
-                try:
-                    released = await self._release_owned(key, token)
-                except Exception as exc:
-                    lease.mark_lost()
-                    raise LockLeaseLost(key) from exc
-                if not released:
-                    lease.mark_lost()
+            cancelled_while_stopping = await _join_cancelled(renewer)
+            try:
+                if body_failed:
+                    await self.release(key, token)
+                elif lease.lost:
+                    await self.release(key, token)
                     raise LockLeaseLost(key)
+                else:
+                    try:
+                        released = await self._release_owned(key, token)
+                    except Exception as exc:
+                        lease.mark_lost()
+                        raise LockLeaseLost(key) from exc
+                    if not released:
+                        lease.mark_lost()
+                        raise LockLeaseLost(key)
+            finally:
+                # The lock is released first, then the cancellation that
+                # arrived while the renewer was stopping goes on its way.
+                if cancelled_while_stopping is not None:
+                    raise cancelled_while_stopping
