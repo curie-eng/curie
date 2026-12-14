@@ -591,3 +591,35 @@ def test_approval_status_absent_keeps_the_1_5_pause_body_byte_identical() -> Non
         '"text":"Awaiting approval.","message":null,"settled":null,"nav":null,'
         f'"pending_approval_id":"{_APPROVAL}"}}'
     )
+
+
+@pytest.mark.parametrize("sequence", [True, "1", 1.0])
+def test_approval_status_sequence_is_never_coerced(sequence: object) -> None:
+    body = _body(
+        text="Awaiting approval",
+        pending_approval_id=_APPROVAL,
+        approval_status={**_status(), "sequence": sequence},
+    )
+    with pytest.raises(ValidationError):
+        _EVENTS.validate_python(body)
+    with pytest.raises(ValidationError):
+        _EVENTS.validate_json(json.dumps(body))
+
+
+@pytest.mark.parametrize("state", ["pending", "withdrawn", "expired"])
+def test_approval_status_display_name_rides_only_on_a_decision(state: str) -> None:
+    sequence = 1 if state == "pending" else 2
+    assert "approval_status_shape" in _refusal(
+        _body(
+            delivery_id=None if state == "pending" else _DELIVERY,
+            approval_status=_status(
+                approval_state=state, approver_display_name="Ada Example", sequence=sequence,
+            ),
+        )
+    )
+
+
+def test_an_explicit_null_approval_status_needs_reply_wire_1_6() -> None:
+    body = _body(text="Awaiting approval", pending_approval_id=_APPROVAL, approval_status=None)
+    body["version"] = "1.5"
+    assert "reply_wire_version" in _refusal(body)

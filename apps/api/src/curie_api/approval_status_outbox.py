@@ -25,17 +25,16 @@ from __future__ import annotations
 import uuid
 from typing import Literal
 
-from channel_protocol.reply import APPROVAL_STATUS_REPLY_WIRE_VERSION, ApprovalStatusUpdate
-from sqlalchemy import func, select
+from channel_protocol.reply import ApprovalStatusUpdate
+from curie_internal.approval_status_outbox import PAUSE_SEQUENCE, record_approval_status
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from .models import AgentChannel, Approval, ApprovalStatusOutbox, Principal
+from .db import SCHEMA
+from .models import Principal
 
 ApprovalTransitionState = Literal["approved", "rejected", "withdrawn", "expired"]
 GrantTransitionState = Literal["applied", "revoked", "expired", "failed"]
-
-# The pause notice is sequence 1 and the worker sends it itself (decision 4.1).
-_PAUSE_SEQUENCE = 1
 
 
 async def enqueue_approval_status(
@@ -77,53 +76,28 @@ async def enqueue_approval_status(
             ``ApprovalStatusUpdate`` (``grant_state`` without ``approved``).
     """
 
-    approval = await session.scalar(
-        select(Approval).where(Approval.id == approval_id).with_for_update()
-    )
-    if approval is None or approval.agent_id is None:
-        return None
-    opted_in = await session.scalar(
-        select(AgentChannel.id).where(
-            AgentChannel.agent_id == approval.agent_id,
-            AgentChannel.kind == approval.reply_kind,
-            AgentChannel.address == approval.reply_channel,
-            AgentChannel.adapter.is_not_distinct_from(approval.reply_adapter),
-            AgentChannel.endpoint.is_not_distinct_from(approval.reply_endpoint),
-            AgentChannel.reply_wire_version == APPROVAL_STATUS_REPLY_WIRE_VERSION,
-        )
-    )
-    if opted_in is None:
-        return None
     if approval_state not in ("approved", "rejected"):
         approver_display_name = None
-    previous = await session.scalar(
-        select(func.max(ApprovalStatusOutbox.sequence)).where(
-            ApprovalStatusOutbox.approval_id == approval_id
-        )
-    )
-    sequence = (previous or _PAUSE_SEQUENCE) + 1
-    payload = ApprovalStatusUpdate(
-        approval_id=str(approval_id),
-        request_id=request_id,
-        approval_state=approval_state,
-        grant_state=grant_state,
-        approver_display_name=approver_display_name,
-        resource=resource,
-        level=level,
-        duration=duration,
-        sequence=sequence,
-    )
-    delivery_id = uuid.uuid4()
-    session.add(
-        ApprovalStatusOutbox(
-            delivery_id=delivery_id,
-            approval_id=approval_id,
+
+    def payload_for(sequence: int) -> dict[str, object]:
+        return ApprovalStatusUpdate(
+            approval_id=str(approval_id),
+            request_id=request_id,
+            approval_state=approval_state,
+            grant_state=grant_state,
+            approver_display_name=approver_display_name,
+            resource=resource,
+            level=level,
+            duration=duration,
             sequence=sequence,
-            payload=payload.model_dump(mode="json"),
-        )
+        ).model_dump(mode="json")
+
+    # Validated before any row is locked or written, so a bad combination
+    # raises without touching the transaction.
+    payload_for(PAUSE_SEQUENCE + 1)
+    return await record_approval_status(
+        session, approval_id, payload_for=payload_for, schema=SCHEMA
     )
-    await session.flush()
-    return delivery_id
 
 
 async def approver_display_name(

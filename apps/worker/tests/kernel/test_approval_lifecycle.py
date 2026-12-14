@@ -4223,6 +4223,22 @@ def test_http_binding_reply_wire_gates_the_pause_post(make_harness) -> None:
                 updates = pause_updates("Approval requested")
                 assert updates, bodies
                 assert_pause_wire(updates[-1], version, "appr-1")
+            # The 1.6 binding moved after the turn was queued: the pause reaches
+            # the binding's new endpoint, but the approval stores the queued
+            # route, so the pause claims no status its updates could not follow.
+            bodies.clear()
+            async with make_harness(
+                approvals=RecordingApprovals(),
+                binding=WireBinding("1.6", url, {"confirm": _LISTED_EMAIL_ROUTE}),
+                sink=sink,
+            ) as h:
+                h.runner.default_script = _awaiting_routed_script("Ship the patch", "confirm")
+                await h.kernel.process_event(_email_qevent("please ship", thread="th-wire-moved"))
+            moved = pause_updates("Approval requested")
+            assert moved, bodies
+            assert moved[-1]["version"] == "1.5"
+            assert moved[-1]["pending_approval_id"] == "appr-1"
+            assert "approval_status" not in moved[-1]
             for version in ("1.6", "1.5", None):
                 bodies.clear()
                 binding = _dm_binding()
@@ -4338,7 +4354,12 @@ def test_approval_status_after_the_pause_reaches_the_originating_route(
                 target = pause["target"]
                 # The row's placeholder is the turn's ref when the approval was
                 # created; with none, the pause notice's minted ref is remembered.
-                placeholder = approvals.requests[-1].reply_placeholder
+                request = approvals.requests[-1]
+                placeholder = request.reply_placeholder
+                # The API stores exactly the route the creation request names.
+                assert (request.reply_kind, request.reply_channel) == (
+                    target["kind"], target["address"],
+                )
                 notice_ref = placeholder or await h.card_store.read_notice_ref(str(approval_id))
                 assert notice_ref is not None
 
@@ -4356,8 +4377,8 @@ def test_approval_status_after_the_pause_reaches_the_originating_route(
                             ":kind, :address, :endpoint, :adapter, '1.6')"
                         ),
                         {
-                            "id": uuid.uuid4(), "agent_id": agent_id, "kind": target["kind"],
-                            "address": target["address"], "endpoint": url,
+                            "id": uuid.uuid4(), "agent_id": agent_id, "kind": request.reply_kind,
+                            "address": request.reply_channel, "endpoint": url,
                             "adapter": _MAIL_ADAPTER,
                         },
                     )
@@ -4365,10 +4386,11 @@ def test_approval_status_after_the_pause_reaches_the_originating_route(
                     agent_id=agent_id, binding_id=uuid.uuid4(), kind=target["kind"],
                     address=target["address"],
                 )
+                assert request.reply_endpoint is not None and request.reply_adapter is not None
                 await seed_approval(
-                    engine, seeded, endpoint=url, approval_id=approval_id,
-                    conversation_id=target["conversation_id"], placeholder=placeholder,
-                    adapter=_MAIL_ADAPTER,
+                    engine, seeded, endpoint=request.reply_endpoint, approval_id=approval_id,
+                    conversation_id=request.conversation_id,
+                    placeholder=placeholder, adapter=request.reply_adapter,
                 )
                 delivery_id = await transition(
                     engine, approval_id, state,

@@ -42,6 +42,8 @@ import asyncio
 import logging
 import re
 import uuid
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import timedelta
 from typing import Any, Final, Protocol
@@ -120,6 +122,17 @@ def is_refusal(exc: BaseException) -> bool:
     if status is None and isinstance(exc, Exception):
         status, _ = reply_error_response(exc)
     return status is not None and 400 <= status < 500 and status not in _RETRYABLE_CLIENT_STATUSES
+
+
+def error_summary(exc: BaseException) -> str:
+    """What the row keeps of a failure: its type and HTTP status, never its message.
+
+    A transport message can carry the endpoint, and an endpoint can carry
+    credentials (userinfo or a query token), so none of it is persisted.
+    """
+
+    status = exc.status if isinstance(exc, RejectedAdapterResponseError) else None
+    return type(exc).__name__ if status is None else f"{type(exc).__name__} status={status}"
 
 
 def backoff(attempts: int, *, base_seconds: float = 2.0, cap_seconds: float = 300.0) -> timedelta:
@@ -255,6 +268,38 @@ class PostgresApprovalStatusStore:
             binding_wire_version=row["binding_wire_version"],
         )
 
+    @asynccontextmanager
+    async def binding_held(self, work: ApprovalStatusWork) -> AsyncIterator[str | None]:
+        """The stored route's current binding wire, share-locked until the block exits.
+
+        Held across the send, so a binding change waits for an in-flight
+        delivery and no 1.6 body leaves after a downgrade or removal commits.
+        """
+
+        async with self._engine.begin() as connection:
+            wire = (
+                await connection.execute(
+                    text(
+                        f"""
+                        SELECT c.reply_wire_version
+                          FROM {self._approvals} a
+                          JOIN {self._channels} c
+                            ON c.agent_id = a.agent_id
+                           AND c.kind = a.reply_kind
+                           AND c.address = a.reply_channel
+                           AND c.adapter IS NOT DISTINCT FROM a.reply_adapter
+                           AND c.endpoint IS NOT DISTINCT FROM a.reply_endpoint
+                         WHERE a.id = :approval_id
+                         ORDER BY c.id
+                         LIMIT 1
+                           FOR SHARE OF c
+                        """
+                    ),
+                    {"approval_id": work.approval_id},
+                )
+            ).scalar_one_or_none()
+            yield wire
+
     async def _settle(self, work: ApprovalStatusWork, assignments: str, **params: Any) -> None:
         async with self._engine.begin() as connection:
             settled = (
@@ -375,6 +420,7 @@ class ApprovalStatusDeliveryLoop:
                 work.approval_id, work.sequence, DROPPED_ADAPTER_UNSUPPORTED,
             )
             return True
+        reply_ref = await self._reply_ref(work)
         event = ReplyUpdate(
             version=APPROVAL_STATUS_REPLY_WIRE_VERSION,
             event="reply.update",
@@ -382,20 +428,36 @@ class ApprovalStatusDeliveryLoop:
                 kind=work.reply_kind,
                 address=work.reply_channel,
                 conversation_id=work.conversation_id,
-                reply_ref=await self._reply_ref(work),
+                reply_ref=reply_ref,
             ),
             delivery_id=str(work.delivery_id),
             approval_status=work.approval_status,
         )
-        try:
-            await self._replies.emit(event, route=work.route, best_effort_unreachable=False)
-        except Exception as exc:  # noqa: BLE001 - every failure is counted on the row
+        failure: BaseException | None = None
+        async with self._store.binding_held(work) as wire:
+            # Rechecked at send time, under the lock: the claim's snapshot may
+            # predate a downgrade that committed while the ref was read.
+            if wire == APPROVAL_STATUS_REPLY_WIRE_VERSION:
+                try:
+                    await self._replies.emit(
+                        event, route=work.route, best_effort_unreachable=False
+                    )
+                except Exception as exc:  # noqa: BLE001 - every failure is counted on the row
+                    failure = exc
+        if wire != APPROVAL_STATUS_REPLY_WIRE_VERSION:
+            await self._store.mark_dropped(work, reason=DROPPED_WIRE_VERSION_DOWNGRADED)
+            logger.info(
+                "approval status update dropped approval=%s sequence=%d reason=%s",
+                work.approval_id, work.sequence, DROPPED_WIRE_VERSION_DOWNGRADED,
+            )
+            return True
+        if failure is not None:
             status = await self._store.record_failure(
-                work, error=f"{type(exc).__name__}: {str(exc)[:1000]}", refused=is_refusal(exc)
+                work, error=error_summary(failure), refused=is_refusal(failure)
             )
             logger.warning(
                 "approval status update delivery failed approval=%s sequence=%d status=%s: %s",
-                work.approval_id, work.sequence, status, type(exc).__name__,
+                work.approval_id, work.sequence, status, type(failure).__name__,
             )
             return True
         await self._store.mark_delivered(work)
@@ -433,5 +495,6 @@ __all__ = [
     "ApprovalStatusWork",
     "PostgresApprovalStatusStore",
     "backoff",
+    "error_summary",
     "is_refusal",
 ]

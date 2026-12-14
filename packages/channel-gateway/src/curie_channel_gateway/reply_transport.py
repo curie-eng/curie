@@ -263,7 +263,19 @@ class HttpReplyAdapter:
                         "egress credential to the redirect target"
                     )
                 status = response.status
-                payload = await read_capped_ack(response, endpoint)
+                try:
+                    payload = await read_capped_ack(response, endpoint)
+                except (OversizedAdapterResponseError, aiohttp.ClientPayloadError):
+                    if status < 400:
+                        raise
+                    # The status already refused the delivery; an unreadable
+                    # error body must not turn that refusal into a transient fault.
+                    rejected = RejectedAdapterResponseError(
+                        f"adapter endpoint {redacted_endpoint(endpoint)} answered "
+                        f"{status}; the delivery failed"
+                    )
+                    rejected.status = status
+                    raise rejected from None
         except UNREACHABLE_REPLY_ERRORS as exc:
             if best_effort_unreachable:
                 logger.warning(

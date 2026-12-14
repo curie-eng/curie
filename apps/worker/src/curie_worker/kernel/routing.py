@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import asyncio
 from dataclasses import dataclass
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from aci_protocol import (
     QueuedTurn,
@@ -561,6 +561,10 @@ async def _reply(
         version = PLAIN_REPLY_WIRE_VERSION
     else:
         version = REPLY_WIRE_VERSION
+    # Only a 1.6 body names approval_status at all; an older wire refuses even a null.
+    status_field: dict[str, Any] = (
+        {} if approval_status is None else {"approval_status": approval_status}
+    )
     return await self._sink.emit(
         ReplyUpdate(
             version=version,
@@ -570,7 +574,7 @@ async def _reply(
             text_mode="plain" if plain_text else None,
             plain_notice=plain_notice,
             pending_approval_id=pending_approval_id,
-            approval_status=approval_status,
+            **status_field,
         ),
         route=route,
         best_effort_unreachable=best_effort_unreachable,

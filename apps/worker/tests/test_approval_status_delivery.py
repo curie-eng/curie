@@ -19,7 +19,7 @@ from pathlib import Path
 
 import pytest
 from channel_protocol.reply import ReplyEvent
-from curie_channel_gateway.reply_transport import HttpReplyAdapter
+from curie_channel_gateway.reply_transport import MAX_ACK_BODY_BYTES, HttpReplyAdapter
 from curie_worker.approval_status_delivery import (
     MAX_ATTEMPTS,
     ApprovalStatusDeliveryLoop,
@@ -173,8 +173,13 @@ def test_five_failed_attempts_mark_the_row_failed_and_stop_sending() -> None:
 
 @pytest.mark.parametrize(
     "answer",
-    [422, (403, "missing_adapter_credential"), (400, "invalid_reply_target")],
-    ids=["unmapped-422", "missing-adapter-credential", "invalid-reply-target"],
+    [
+        422,
+        (403, "missing_adapter_credential"),
+        (400, "invalid_reply_target"),
+        (422, "x" * (MAX_ACK_BODY_BYTES + 1)),
+    ],
+    ids=["unmapped-422", "missing-adapter-credential", "invalid-reply-target", "oversized-422"],
 )
 def test_a_non_retryable_refusal_fails_the_row_at_once(answer: int | tuple[int, str]) -> None:
     async def go() -> None:
@@ -348,5 +353,86 @@ def test_an_interrupted_delivery_still_spends_an_attempt_and_the_cap_holds() -> 
                 )
             finally:
                 await drop_agent(engine, seeded.agent_id)
+
+    asyncio.run(go())
+
+
+def test_a_downgrade_committed_while_the_ref_is_read_stops_the_send() -> None:
+    """The binding is rechecked at send time, not only at claim: a downgrade that
+    commits while a ref-less approval's notice ref is being read drops the row."""
+
+    async def go() -> None:
+        async with database() as engine, adapter_endpoint() as endpoint:
+            seeded = await seed_binding(engine, endpoint=endpoint.url, wire="1.6")
+            adapter = HttpReplyAdapter({ADAPTER: ADAPTER_SECRET})
+
+            class DowngradingRefs:
+                async def read_notice_ref(self, approval_id: str) -> str | None:
+                    async with engine.begin() as connection:
+                        await connection.execute(
+                            text(
+                                "UPDATE curie.agent_channels SET reply_wire_version = '1.5' "
+                                "WHERE id = :id"
+                            ),
+                            {"id": seeded.binding_id},
+                        )
+                    return "msg-notice-1"
+
+            try:
+                approval_id = await seed_approval(
+                    engine, seeded, endpoint=endpoint.url, placeholder=None
+                )
+                await transition(engine, approval_id, "approved")
+                loop = ApprovalStatusDeliveryLoop(
+                    store=PostgresApprovalStatusStore(
+                        engine, schema="curie", lease_owner="worker-recheck"
+                    ),
+                    replies=ObservedReplySink(adapter),
+                    notice_refs=DowngradingRefs(),
+                )
+                assert await loop.deliver_one()
+                assert endpoint.bodies == []
+                [row] = await outbox(engine, approval_id)
+                assert (row["status"], row["terminal_reason"]) == (
+                    "dropped", "wire_version_downgraded",
+                )
+            finally:
+                await adapter.aclose()
+                await drop_agent(engine, seeded.agent_id)
+
+    asyncio.run(go())
+
+
+def test_a_failed_delivery_never_persists_endpoint_credentials() -> None:
+    async def go() -> None:
+        async with database() as engine, adapter_endpoint() as endpoint:
+            secret_url = endpoint.url.replace("http://", "http://user:pw-s3cr3t@") + (
+                "?token=tok-s3cr3t"
+            )
+            agents: list[uuid.UUID] = []
+            adapter = HttpReplyAdapter({ADAPTER: ADAPTER_SECRET}, timeout_s=2.0)
+            try:
+                for url, answer in (
+                    (secret_url, 503),
+                    ("http://user:pw-s3cr3t@127.0.0.1:9/reply?token=tok-s3cr3t", None),
+                ):
+                    seeded = await seed_binding(engine, endpoint=url, wire="1.6")
+                    agents.append(seeded.agent_id)
+                    approval_id = await seed_approval(engine, seeded, endpoint=url)
+                    await transition(engine, approval_id, "approved")
+                    if answer is not None:
+                        endpoint.statuses = [answer]
+                    assert await _loop(engine, adapter).deliver_one()
+                    [row] = await outbox(engine, approval_id)
+                    assert row["status"] == "pending"
+                    assert row["last_error"], row
+                    assert "s3cr3t" not in row["last_error"], row["last_error"]
+                    assert "127.0.0.1" not in row["last_error"], row["last_error"]
+                    # Settle this case's row so the next case claims its own.
+                    await drop_agent(engine, agents.pop())
+            finally:
+                await adapter.aclose()
+                for agent_id in agents:
+                    await drop_agent(engine, agent_id)
 
     asyncio.run(go())

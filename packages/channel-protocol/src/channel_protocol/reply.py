@@ -110,6 +110,7 @@ from pydantic import (
     ConfigDict,
     Field,
     SerializerFunctionWrapHandler,
+    StrictInt,
     StringConstraints,
     model_serializer,
     model_validator,
@@ -225,7 +226,8 @@ class ApprovalStatusUpdate(BaseModel):
     resource: str | None = None
     level: str | None = None
     duration: str | None = None
-    sequence: int
+    # Strict: a JSON true or "1" is not a sequence.
+    sequence: StrictInt
 
     @model_validator(mode="after")
     def _state_combination(self) -> Self:
@@ -237,6 +239,13 @@ class ApprovalStatusUpdate(BaseModel):
             raise PydanticCustomError(
                 "approval_status_shape",
                 "grant_state is set only when approval_state is approved",
+            )
+        if self.approver_display_name is not None and self.approval_state not in (
+            "approved", "rejected",
+        ):
+            raise PydanticCustomError(
+                "approval_status_shape",
+                "approver_display_name is set only when approval_state is approved or rejected",
             )
         return self
 
@@ -495,8 +504,9 @@ class ReplyUpdate(_DeliveredEvent):
 
     @model_validator(mode="after")
     def _approval_status_needs_its_wire(self) -> Self:
+        # Present at all, even as an explicit null, needs the 1.6 wire.
         if (
-            self.approval_status is not None
+            "approval_status" in self.model_fields_set
             and self.version != APPROVAL_STATUS_REPLY_WIRE_VERSION
         ):
             raise PydanticCustomError(

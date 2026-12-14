@@ -9354,3 +9354,51 @@ def test_an_adopted_predecessor_commit_advances_the_lineage_only_from_the_set(
     assert lineage(recovery) == lineage(ordinary)
     assert lineage(recovery)["head_sha"] == FIRST_REVISION_SHA
     assert lineage(recovery)["pr_number"] == PR_NUMBER
+
+
+def test_auto_policy_owes_its_decision_to_a_reply_wire_1_6_route(
+    publication_stack: tuple[TestClient, str],
+    auth_headers: dict[str, str],
+    clean_db: None,
+) -> None:
+    """ADR 0309: an approval created already approved owes that decision as the
+    first status update; the pause never claims it is pending."""
+
+    client, _ = publication_stack
+    deployment = _create_deployment(client, auth_headers)
+    _set_publication_policy(
+        client,
+        auth_headers,
+        deployment["agent_id"],
+        {"publication_policy": "auto", "publication_branch_prefix": "factory/"},
+    )
+
+    async def opt_in() -> None:
+        engine = create_async_engine(get_settings().database_url)
+        try:
+            async with engine.begin() as conn:
+                await conn.execute(
+                    text(
+                        "UPDATE curie.agent_channels SET reply_wire_version = '1.6' "
+                        "WHERE agent_id = :id"
+                    ),
+                    {"id": uuid.UUID(deployment["agent_id"])},
+                )
+        finally:
+            await engine.dispose()
+
+    asyncio.run(opt_in())
+    created, publication = _create_publication(
+        client, _publication_payload(deployment["id"], dedupe_key="auto-status")
+    )
+    assert created == 201
+    assert publication["status"] == "approved"
+    outbox = _rows(
+        "SELECT sequence, status, payload FROM curie.approval_status_outbox "
+        "WHERE approval_id = :id",
+        {"id": uuid.UUID(publication["approval_id"])},
+    )
+    assert len(outbox) == 1, outbox
+    assert (outbox[0]["sequence"], outbox[0]["status"]) == (2, "pending")
+    assert outbox[0]["payload"]["approval_state"] == "approved"
+    assert outbox[0]["payload"]["approver_display_name"] is None

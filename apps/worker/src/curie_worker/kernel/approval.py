@@ -1338,8 +1338,18 @@ async def _pause_for_approval(
             pending_approval_id=created.id,
             # Reply wire 1.6 (ADR 0309 decision 4.1): the pause is the
             # approval's first transition. Dropped unless the route declares 1.6.
-            approval_status=ApprovalStatusUpdate(
-                approval_id=created.id, approval_state="pending", sequence=1
+            # Never claimed for a row created already decided (a publication
+            # under automatic policy), whose decision the API's outbox reports,
+            # nor when the binding moved since the turn was queued: the approval
+            # stores the queued route, and its later updates go only there.
+            approval_status=(
+                ApprovalStatusUpdate(
+                    approval_id=created.id, approval_state="pending", sequence=1
+                )
+                if created.status == "pending"
+                and route.endpoint == handle.endpoint
+                and route.adapter == handle.adapter
+                else None
             ),
         )
     except Exception as exc:  # noqa: BLE001 - the approval is already durable
