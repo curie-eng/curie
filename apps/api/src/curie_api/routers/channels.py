@@ -91,8 +91,13 @@ from .. import (
     team_authorization,
 )
 from ..admission import AdmissionDecision
-from ..approval_auth import platform_key_or_adapter
-from ..auth import require_api_key, require_platform_key, verify_platform_key
+from ..approval_auth import PlatformOrAdapter, platform_key_or_adapter
+from ..auth import (
+    require_api_key,
+    require_non_principal_administrator,
+    require_platform_key,
+    verify_platform_key,
+)
 from ..channel_token import CHANNEL_ENQUEUE_SCOPE
 from ..config import get_settings
 from ..delivery import (
@@ -328,7 +333,9 @@ async def _resolve_binding(
     """
 
     try:
-        return await crud_channels.binding_for_route(session, kind, adapter, address)
+        return await crud_channels.binding_for_route(
+            session, kind, adapter, address, tenant_id=None
+        )
     except crud_channels.AmbiguousRoute as exc:
         raise _ambiguous(exc) from exc
 
@@ -384,8 +391,8 @@ def _unroutable(kind: str, address: str) -> HTTPException:
 async def mint_channel_token(
     data: ChannelTokenRequest,
     session: SessionDep,
-    adapter: Annotated[
-        adapter_principal.AdapterClaims | None,
+    caller: Annotated[
+        PlatformOrAdapter,
         Depends(platform_key_or_adapter(adapter_principal.SCOPE_CHANNELS_TOKEN)),
     ],
 ) -> ChannelTokenOut:
@@ -405,6 +412,7 @@ async def mint_channel_token(
     binding is re-pointed or merely re-asserted (another bump).
     """
 
+    adapter = caller.adapter
     if adapter is not None:
         # Decide served vs unknown on an UNLOCKED read first: an adapter must
         # never take `FOR UPDATE` on a row it does not serve, and unknown vs
@@ -419,7 +427,7 @@ async def mint_channel_token(
         # reads as unserved too.
         try:
             unlocked_row = await crud_channels.binding_for_route(
-                session, data.kind, data.adapter, data.address
+                session, data.kind, data.adapter, data.address, tenant_id=None
             )
         except crud_channels.AmbiguousRoute:
             unlocked_row = None
@@ -435,7 +443,12 @@ async def mint_channel_token(
     # for a row the adapter (or the platform key) actually serves.
     try:
         row = await crud_channels.binding_for_route(
-            session, data.kind, data.adapter, data.address, for_update=True
+            session,
+            data.kind,
+            data.adapter,
+            data.address,
+            for_update=True,
+            tenant_id=caller.tenant_id,
         )
     except crud_channels.AmbiguousRoute as exc:
         raise _ambiguous(exc) from exc
@@ -925,10 +938,17 @@ async def _enqueue_turn(
                     assert turn.reply_handle is not None
                     # @spec HTTP-INVOCATION-EXECUTION-27: a nonempty slot is the
                     # placeholder the worker edits; an empty one replies fresh.
+                    # Non-Slack HTTP deliveries (e.g. email) keep their own
+                    # per-delivery reply_ref on reply_handle.placeholder while
+                    # leaving reply_slot empty in the identity seal.
                     reply_handle = turn.reply_handle
-                    if row.kind in {"slack", "email"}:
+                    if row.kind == "slack":
                         reply_handle = reply_handle.model_copy(
                             update={"placeholder": reply_slot or None},
+                        )
+                    elif row.kind == "email":
+                        reply_handle = reply_handle.model_copy(
+                            update={"placeholder": body.reply_ref or None},
                         )
                     turn = turn.model_copy(update={
                         "author_principal": http_invocation.principal_ref,
@@ -1086,7 +1106,7 @@ async def is_factory_slack_root(data: SlackRootIn, session: SessionDep, response
     "/admission",
     response_model=AdmissionOut,
     response_model_exclude_none=True,
-    dependencies=[Depends(require_api_key)],
+    dependencies=[Depends(require_api_key), Depends(require_non_principal_administrator)],
 )
 async def check_admission(
     data: AdmissionIn, session: SessionDep, response: Response
@@ -1110,7 +1130,9 @@ async def check_admission(
 
     response.headers["Cache-Control"] = "private, no-store"
     await identity_fence.lock_identity_reader(session)
-    row = await crud_channels.binding_for_route(session, data.kind, data.adapter, data.address)
+    row = await crud_channels.binding_for_route(
+        session, data.kind, data.adapter, data.address, tenant_id=None
+    )
 
     def on_list_refusal(decision: AdmissionDecision) -> None:
         """@spec COMMON-ADMISSION-EXTRACTION-3"""

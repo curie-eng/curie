@@ -676,6 +676,7 @@ def _move_agent(stack: SteeringStack, tenant_id: uuid.UUID, *, whole: bool) -> N
     if not whole:
         _rows("UPDATE curie.agent_channels SET tenant_id = :tenant WHERE agent_id = :agent", params)
         return
+    _rows("DELETE FROM curie.coworker_team_members WHERE agent_id = :agent", params)
     _rows(
         "WITH a AS (UPDATE curie.agents SET tenant_id = :tenant WHERE id = :agent), "
         "c AS (UPDATE curie.agent_channels SET tenant_id = :tenant WHERE agent_id = :agent), "
@@ -737,6 +738,7 @@ def _refusal_case(
 
         def restore() -> None:
             _move_agent(stack, DEFAULT_TENANT_ID, whole=whole)
+            _rows("DELETE FROM curie.coworker_teams WHERE tenant_id = :id", {"id": tenant_id})
             _rows("DELETE FROM curie.tenants WHERE id = :id", {"id": tenant_id})
 
         return person_mention(stack, person.slack_user, text_), overrides, restore

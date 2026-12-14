@@ -56,7 +56,12 @@ from .approval import (
 )
 from .connectors import CALLER_HEADER
 from .history import ConversationMessage
-from .mcp_tool_capability import _caller_refusal, _probe_error_leaves, server_streams
+from .mcp_tool_capability import (
+    _caller_refusal,
+    _probe_error_leaves,
+    server_streams,
+    stamp_turn_id,
+)
 from .tool_access import TurnToolAccess
 from .turn_progress import NOT_SHOWN_TEXT, TurnProgress
 
@@ -802,7 +807,10 @@ async def _dial_connector_tool(
 
 
 async def call_connector_tool(
-    servers: Mapping[str, Mapping[str, Any]], call: _ConnectorToolCall
+    servers: Mapping[str, Mapping[str, Any]],
+    call: _ConnectorToolCall,
+    *,
+    turn_id: str | None = None,
 ) -> str:
     """The ``[fake:connector-tool]`` answer: exactly one line."""
 
@@ -811,11 +819,11 @@ async def call_connector_tool(
     base = servers.get(call.connector)
     if base is None:
         return f"connector-tool {call.connector}: failed unknown_connector"
-    config: Mapping[str, Any] = base
+    config: Mapping[str, Any] = stamp_turn_id(base, turn_id)
     if call.forged_principal is not None:
-        headers = base.get("headers")
+        headers = config.get("headers")
         config = {
-            **base,
+            **config,
             "headers": {
                 **(dict(headers) if isinstance(headers, Mapping) else {}),
                 _FORGED_PRINCIPAL_HEADER: call.forged_principal,
@@ -838,14 +846,16 @@ async def call_connector_tool(
     return f"{label}: failed {first or 'tool_error'} caller={caller}"
 
 
-async def call_connectors(servers: Mapping[str, Mapping[str, Any]]) -> str:
+async def call_connectors(
+    servers: Mapping[str, Mapping[str, Any]], *, turn_id: str | None = None
+) -> str:
     """The ``[fake:connector-call]`` answer: one line per connector, by name."""
 
     if not servers:
         return "connector-call: none"
     lines = []
     for name in sorted(servers):
-        config = servers[name]
+        config = stamp_turn_id(servers[name], turn_id)
         outcome = await _call_connector(config)
         lines.append(f"connector-call {name}: {outcome} caller={_caller_fingerprint(config)}")
     return "\n".join(lines)
@@ -913,12 +923,14 @@ class FakeModelSession:
         tool_access: TurnToolAccess | None = None,
         connector_servers: Mapping[str, Mapping[str, Any]] | None = None,
         cwd: str | None = None,
+        turn: Any | None = None,
     ) -> None:
         self._script_factory = script_factory or self._default_script
         # The session's working directory, as the real CLI's ``cwd`` option;
         # None means the process's own.
         self._cwd = cwd
         self._connector_servers: Mapping[str, Mapping[str, Any]] = connector_servers or {}
+        self._turn = turn
         # The session's progress holder (ADR 0130); None when the tool is not
         # mounted, which the demo answers as "not shown", like no capability.
         self._turn_progress = turn_progress
@@ -960,6 +972,11 @@ class FakeModelSession:
         # Strictly per-turn -- reset in ``query`` beside ``_interrupted``, so a
         # halt can never truncate an unrelated later replay.
         self._halted = False
+
+    def _open_turn_id(self) -> str | None:
+        turn = self._turn
+        turn_id = getattr(turn, "turn_id", None)
+        return turn_id if isinstance(turn_id, str) and turn_id else None
 
     def _default_script(self) -> list[Any]:
         """The default per-turn script, branching on the approval marker.
@@ -1037,11 +1054,15 @@ class FakeModelSession:
                 # The answer exists only once every connector has answered, so
                 # the dial expands in place into the turn's closing messages,
                 # which then take the same path as any scripted message.
-                answer = await call_connectors(self._connector_servers)
+                answer = await call_connectors(
+                    self._connector_servers, turn_id=self._open_turn_id()
+                )
                 script.extendleft(reversed(_connector_call_answer(answer)))
                 continue
             if isinstance(message, _ConnectorToolCall):
-                answer = await call_connector_tool(self._connector_servers, message)
+                answer = await call_connector_tool(
+                    self._connector_servers, message, turn_id=self._open_turn_id()
+                )
                 script.extendleft(reversed(_connector_call_answer(answer)))
                 continue
             if isinstance(message, _Pause):

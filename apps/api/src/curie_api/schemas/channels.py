@@ -365,6 +365,13 @@ def validate_allowed_callers(kind: str, callers: list[str] | None) -> list[str] 
     return stored
 
 
+class ChannelApproversWrite(BaseModel):
+    """Explicit null removes the binding restriction for version 2 answers."""
+
+    model_config = ConfigDict(extra="forbid")
+    allowed_approvers: list[str] | None
+
+
 class ChannelCallersWrite(BaseModel):
     """The body of `PUT /agents/{agent_id}/channels/callers` (ADR 0175).
 
@@ -453,6 +460,7 @@ class ChannelBindingOut(BaseModel):
     address: str
     adapter: str | None = None
     allowed_callers: list[str] | None = None
+    allowed_approvers: list[str] | None = None
     trigger_label: str | None = None
     # NULL is the previous reply wire. "1.5" asks for pending_approval_id.
     # Absent on the wire when unset, so a legacy read stays the previous shape.

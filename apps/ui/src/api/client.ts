@@ -1348,3 +1348,139 @@ export async function setFactoryAutonomyWorkflow(
   });
   return factoryAutonomyOrThrow(resp);
 }
+
+// ---- Co-worker teams: scopes, members and work types (ADR 0307) ----
+//
+// Every write on an existing team is a compare-and-set on the readback's `version`:
+// a stale version is refused with 409 carrying the current readback, so the console
+// can swap it in instead of silently overwriting it. Other 409 and 404 answers are
+// coded refusals. Slugs are immutable after create.
+
+export type CoworkerTeam = Schemas["CoworkerTeamOut"];
+export type CoworkerWorkType = Schemas["CoworkerWorkTypeOut"];
+export type CoworkerWorkTypeTrigger = Schemas["CoworkerWorkTypeTriggerOut"];
+export type CoworkerTeamCreateIn = Schemas["CoworkerTeamCreateIn"];
+export type CoworkerTeamPatchIn = Schemas["CoworkerTeamPatchIn"];
+export type CoworkerWorkTypeIn = Schemas["CoworkerWorkTypeIn"];
+export type CoworkerTeamConflict = Schemas["CoworkerTeamConflict"];
+export type CoworkerTeamRefusal = Schemas["CoworkerTeamRefusal"];
+export type CoworkerTeamRefusalCode = CoworkerTeamRefusal["detail"]["code"];
+export type WorkItemWorkType = Schemas["WorkItemWorkTypeOut"];
+
+/** A write refused because the team moved since it was read (409). */
+export class CoworkerTeamConflictError extends ApiError {
+  currentVersion: number;
+  current: CoworkerTeam;
+  constructor(conflict: CoworkerTeamConflict) {
+    super(409, `The team is now at version ${conflict.detail.current_version}.`);
+    this.name = "CoworkerTeamConflictError";
+    this.currentVersion = conflict.detail.current_version;
+    this.current = conflict.detail.current;
+  }
+}
+
+/** A coded refusal from the team routes (unknown team, slug taken, agent already assigned, ...). */
+export class CoworkerTeamRefusalError extends ApiError {
+  code: CoworkerTeamRefusalCode;
+  constructor(status: number, refusal: CoworkerTeamRefusal) {
+    super(status, refusal.detail.message);
+    this.name = "CoworkerTeamRefusalError";
+    this.code = refusal.detail.code;
+  }
+}
+
+function isTeamConflictBody(body: unknown): body is CoworkerTeamConflict {
+  const detail = detailOf(body);
+  return (
+    !!detail &&
+    detail.code === "team_version_conflict" &&
+    typeof detail.current_version === "number" &&
+    !!detail.current &&
+    typeof detail.current === "object" &&
+    typeof (detail.current as { version?: unknown }).version === "number"
+  );
+}
+
+async function coworkerTeamFailure(resp: Response): Promise<never> {
+  const body = await resp.json().catch(() => null);
+  if (resp.status === 409 && isTeamConflictBody(body)) throw new CoworkerTeamConflictError(body);
+  if (isRefusalBody(body)) throw new CoworkerTeamRefusalError(resp.status, body as CoworkerTeamRefusal);
+  throw new ApiError(resp.status, describeError(body) || resp.statusText || `HTTP ${resp.status}`);
+}
+
+async function coworkerTeamOrThrow(resp: Response): Promise<CoworkerTeam> {
+  if (resp.ok) return (await resp.json()) as CoworkerTeam;
+  return coworkerTeamFailure(resp);
+}
+
+function coworkerTeamPath(teamId: string, suffix = ""): string {
+  return `/coworker-teams/${encodeURIComponent(teamId)}${suffix}`;
+}
+
+function jsonBody(method: string, input: unknown): RequestInit {
+  return { method, headers: { "Content-Type": "application/json" }, body: JSON.stringify(input) };
+}
+
+// The teams in the caller's tenant; `agentId` narrows to the team holding that agent.
+export async function listCoworkerTeams(params: { agentId?: string } = {}): Promise<CoworkerTeam[]> {
+  const query = params.agentId ? `?agent_id=${encodeURIComponent(params.agentId)}` : "";
+  const resp = await request(`/coworker-teams${query}`);
+  if (!resp.ok) return coworkerTeamFailure(resp);
+  return ((await resp.json()) as Schemas["CoworkerTeamListOut"]).items;
+}
+
+export async function getCoworkerTeam(teamId: string): Promise<CoworkerTeam> {
+  return coworkerTeamOrThrow(await request(coworkerTeamPath(teamId)));
+}
+
+// Create a team at version 1. Not a compare-and-set: there is nothing to compare.
+export async function createCoworkerTeam(input: CoworkerTeamCreateIn): Promise<CoworkerTeam> {
+  return coworkerTeamOrThrow(await request("/coworker-teams", jsonBody("POST", input)));
+}
+
+export async function patchCoworkerTeam(
+  teamId: string,
+  input: CoworkerTeamPatchIn,
+): Promise<CoworkerTeam> {
+  return coworkerTeamOrThrow(await request(coworkerTeamPath(teamId), jsonBody("PATCH", input)));
+}
+
+export async function deleteCoworkerTeam(teamId: string, expectedVersion: number): Promise<void> {
+  const resp = await request(
+    coworkerTeamPath(teamId, `?expected_version=${encodeURIComponent(String(expectedVersion))}`),
+    { method: "DELETE" },
+  );
+  if (!resp.ok) await coworkerTeamFailure(resp);
+}
+
+// Create a work type (`workTypeId` null, POST) or replace one (an id, PUT). Both
+// answer with the whole team readback.
+export async function upsertCoworkerWorkType(
+  teamId: string,
+  workTypeId: string | null,
+  input: CoworkerWorkTypeIn,
+): Promise<CoworkerTeam> {
+  const resp =
+    workTypeId === null
+      ? await request(coworkerTeamPath(teamId, "/work-types"), jsonBody("POST", input))
+      : await request(
+          coworkerTeamPath(teamId, `/work-types/${encodeURIComponent(workTypeId)}`),
+          jsonBody("PUT", input),
+        );
+  return coworkerTeamOrThrow(resp);
+}
+
+export async function deleteCoworkerWorkType(
+  teamId: string,
+  workTypeId: string,
+  expectedVersion: number,
+): Promise<CoworkerTeam> {
+  const resp = await request(
+    coworkerTeamPath(
+      teamId,
+      `/work-types/${encodeURIComponent(workTypeId)}?expected_version=${encodeURIComponent(String(expectedVersion))}`,
+    ),
+    { method: "DELETE" },
+  );
+  return coworkerTeamOrThrow(resp);
+}

@@ -148,7 +148,11 @@ def graph_payload() -> dict[str, Any]:
         ("0207", False),
         ("0208", False),
         ("0209", False),
-        ("0210", True),
+        ("0210", False),
+        ("0211", False),
+        ("0212", False),
+        ("0213", False),
+        ("0214", True),
         ("0000", True),
         ("future-expand", True),
     ],
@@ -214,10 +218,13 @@ def test_candidate_window_requires_schema_for_decision_closure() -> None:
     Closure of decisions after binding removal requires 0208.
     Addressed factory question rounds require 0209.
     Reply wire 1.5 opt-in reads require 0210.
+    HTTP answer policy versioning requires 0211.
+    Channel turn records require 0212.
+    Co-worker teams and work types (ADR 0307) require 0213 and 0214.
     """
     window = shared().load_metadata().window
-    assert window.schema_min == "0210"
-    assert window.schema_head == "0210"
+    assert window.schema_min == "0214"
+    assert window.schema_head == "0214"
 
 
 @pytest.mark.parametrize("mutation", ["bounds", "parent", "cycle", "duplicate", "type"])

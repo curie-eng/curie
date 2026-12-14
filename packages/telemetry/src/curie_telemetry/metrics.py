@@ -356,6 +356,7 @@ _HTTP_OPERATIONS = [
     "/agents/{agent_id}/behavior-packs",
     "/agents/{agent_id}/budget",
     "/agents/{agent_id}/channels",
+    "/agents/{agent_id}/channels/approvers",
     "/agents/{agent_id}/channels/callers",
     "/agents/{agent_id}/connectors",
     "/agents/{agent_id}/connectors/{connector}",
@@ -440,6 +441,8 @@ _HTTP_OPERATIONS = [
     # @spec HTTP-INVOCATION-EXECUTION-22
     "/v1/internal/identity/binding-classification/check",
     "/channel-read",
+    "/channel-turns",
+    "/channel-turns/{turn_id}",
     "/channels/admission",
     "/channels/factory-slack/mapped-root",
     "/channels/token",
@@ -459,6 +462,11 @@ _HTTP_OPERATIONS = [
     # Owner personal Claude enrollment (#5377).
     "/personal-claude/enrollment",
     "/coding-instructions",
+    "/coworker-teams",
+    "/coworker-teams/backfill",
+    "/coworker-teams/{team_id}",
+    "/coworker-teams/{team_id}/work-types",
+    "/coworker-teams/{team_id}/work-types/{work_type_id}",
     "/deploy-targets/list",
     "/deploy-targets/resolve",
     "/deployments",
@@ -608,6 +616,7 @@ _HTTP_OPERATIONS = [
     "/v1/work-item-progress/{request_id}/usage",
     "/v1/work-item-progress/{request_id}/verification",
     # Deliberate progress from a running turn (ADR 0130).
+    "/channel-turns/{turn_id}/usage",
     "/v1/turn-progress/{progress_id}",
     "/v1/factory/cards/{token}.svg",
     "/v1/connector-proofs/exchange",

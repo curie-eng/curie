@@ -577,6 +577,7 @@ class ApprovalTargetOut(ChannelBindingOut):
     # not a place a caller starts a turn; excluded for the same reason as
     # `adapter` above, so this read shape stays exactly as it was.
     allowed_callers: list[str] | None = Field(default=None, exclude=True)
+    allowed_approvers: list[str] | None = Field(default=None, exclude=True)
     # A tracker surface's trigger label (#4361), inherited from
     # `ChannelBindingOut`, starts no work on an approval target; excluded so
     # this read shape stays exactly as it was.

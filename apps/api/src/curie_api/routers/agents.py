@@ -1,13 +1,14 @@
 """Agents and their versions."""
 
 import functools
+import json
 import re
 import tempfile
 import uuid
 from collections.abc import AsyncIterator, Callable, Coroutine
 from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import Any, NoReturn
+from typing import Annotated, Any, NoReturn
 
 from aci_protocol.turn import route_identity
 from curie_channel_gateway.read_transport import GatewayError
@@ -27,7 +28,7 @@ from plugin_format import connector_lock, connector_render
 from plugin_format.connector_render import AmbiguousObjectName, ConnectorProof
 from plugin_format.deploy_targets import connectors_for_agent, restrict_connectors
 from pydantic import BaseModel
-from sqlalchemy import select
+from sqlalchemy import select, text
 from sqlalchemy.exc import DBAPIError, IntegrityError, SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 from starlette.concurrency import run_in_threadpool
@@ -42,6 +43,8 @@ from curie_api.forges.surfaces import TRACKER_SURFACE_KINDS, SurfaceUnconfigured
 from curie_api.schemas.action_executions import DIGEST_PATTERN
 from curie_api.schemas.agents import AgentCreate, AgentOut, AgentUpdate, enforce_behavior_packs_size
 from curie_api.schemas.channels import (
+    BUILTIN_CLUSTER_MESSAGE_ADAPTER,
+    ChannelApproversWrite,
     ChannelBindingPatch,
     ChannelBindingWrite,
     ChannelCallersWrite,
@@ -61,7 +64,7 @@ from curie_api.schemas.versions import BundleFile, BundleFiles, VersionCreate, V
 from .. import approver_tickets, bundles, deploy, hook_signing
 from ..action_forward import RESTORE_TOOL
 from ..approver_dm import dm_route
-from ..auth import require_api_key
+from ..auth import AdministrativeActor, CallerTenantDep, require_administrator
 from ..config import Settings, get_settings
 from ..connector_decisions import approval_proof_tools
 from ..connector_proofs import (
@@ -141,7 +144,7 @@ class _SecretRedactingRoute(APIRoute):
 router = APIRouter(
     prefix="/agents",
     tags=["agents"],
-    dependencies=[Depends(require_api_key)],
+    dependencies=[Depends(require_administrator)],
     route_class=_SecretRedactingRoute,
 )
 
@@ -254,7 +257,9 @@ def _resolve_surface_or_422(registry: ForgeRegistry, kind: str, address: str) ->
 
 
 @router.post("", response_model=AgentOut, status_code=status.HTTP_201_CREATED)
-async def create_agent(data: AgentCreate, session: SessionDep) -> AgentOut:
+async def create_agent(
+    data: AgentCreate, session: SessionDep, tenant_id: CallerTenantDep
+) -> AgentOut:
     # Reject oversized behavior packs (#936) before we touch the DB.
     if data.behavior_packs is not None:
         enforce_behavior_packs_size(data.behavior_packs)
@@ -298,9 +303,15 @@ async def create_agent(data: AgentCreate, session: SessionDep) -> AgentOut:
         )
         # Under the pair lock, in the transaction the create commits (#4361).
         await crud_channels.refuse_label_overlap(
-            session, registry, None, channel.kind, channel.address, channel.trigger_label
+            session,
+            registry,
+            None,
+            channel.kind,
+            channel.address,
+            channel.trigger_label,
+            tenant_id=tenant_id,
         )
-        agent = await crud_agents.create_agent(session, data)
+        agent = await crud_agents.create_agent(session, data, tenant_id=tenant_id)
     except (crud_channels.RoutelessPairShared, crud_channels.LabelOverlap) as exc:
         await session.rollback()
         raise HTTPException(status.HTTP_409_CONFLICT, str(exc)) from exc
@@ -315,14 +326,16 @@ async def create_agent(data: AgentCreate, session: SessionDep) -> AgentOut:
 
 
 @router.get("", response_model=list[AgentOut])
-async def list_agents(session: SessionDep) -> list[AgentOut]:
-    agents = await crud_agents.list_agents(session)
+async def list_agents(session: SessionDep, tenant_id: CallerTenantDep) -> list[AgentOut]:
+    agents = await crud_agents.list_agents(session, tenant_id=tenant_id)
     return [AgentOut.model_validate(a) for a in agents]
 
 
 @router.get("/{agent_id}", response_model=AgentOut)
-async def get_agent(agent_id: uuid.UUID, session: SessionDep) -> AgentOut:
-    agent = await crud_agents.get_agent(session, agent_id)
+async def get_agent(
+    agent_id: uuid.UUID, session: SessionDep, tenant_id: CallerTenantDep
+) -> AgentOut:
+    agent = await crud_agents.get_agent(session, agent_id, tenant_id=tenant_id)
     if agent is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "agent not found")
     return AgentOut.model_validate(agent)
@@ -330,15 +343,27 @@ async def get_agent(agent_id: uuid.UUID, session: SessionDep) -> AgentOut:
 
 @router.get("/{agent_id}/hook-secret", response_model=HookSecretOut)
 async def get_hook_secret(
-    agent_id: uuid.UUID, session: SessionDep, response: Response, request: Request
+    agent_id: uuid.UUID,
+    session: SessionDep,
+    response: Response,
+    request: Request,
+    tenant_id: CallerTenantDep,
 ) -> HookSecretOut:
     # @spec PROTECTED-HOOK-SOURCE-2/5.
     try:
+        tid = tenant_id
+        if tid is not None:
+            visible = await session.scalar(
+                select(Agent.id).where(Agent.id == agent_id, Agent.tenant_id == tid)
+            )
+            await session.rollback()
+            if visible is None:
+                raise HTTPException(status.HTTP_404_NOT_FOUND, "agent not found")
         gate = getattr(request.app.state, "source_gate", None)
         if not isinstance(gate, SourceGate):
             raise SourceSnapshotUnavailable("source_gate_unavailable")
         async with gate.hold(agent_id) as held:
-            agent = await crud_agents.get_agent(session, agent_id)
+            agent = await crud_agents.get_agent(session, agent_id, tenant_id=tenant_id)
             if agent is None:
                 raise HTTPException(status.HTTP_404_NOT_FOUND, "agent not found")
             counter = agent.hook_generation
@@ -364,12 +389,13 @@ async def update_agent(
     session: SessionDep,
     store: StoreDep,
     request: Request,
+    tenant_id: CallerTenantDep,
 ) -> AgentOut:
     # No binding key here since ADR-0118: an agent may hold several bindings, so
     # "move the agent's channel" has no referent and the write surface is the
     # `/agents/{agent_id}/channels` subresource below. A caller still sending the
     # retired key is refused by the schema (422), never ignored.
-    agent = await crud_agents.get_agent(session, agent_id)
+    agent = await crud_agents.get_agent(session, agent_id, tenant_id=tenant_id)
     if agent is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "agent not found")
     # ADR 0270 decision 1 (@spec CONNECTOR-REQUESTER-1). The schema has already
@@ -644,12 +670,14 @@ def _preflight_selector_write(agent: Agent, data: AgentUpdate, proposed: dict[st
 
 
 @router.delete("/{agent_id}", status_code=status.HTTP_204_NO_CONTENT)
-async def delete_agent(agent_id: uuid.UUID, session: SessionDep) -> None:
+async def delete_agent(
+    agent_id: uuid.UUID, session: SessionDep, tenant_id: CallerTenantDep
+) -> None:
     # Deleting an agent cascades its versions and deployments rows (bundle
     # objects in RustFS are left as-is, out of scope). Refuse while a deployment
     # is still active so a live agent cannot be pulled out from under Slack
     # traffic; the caller must stop it (kill/undeploy) first.
-    agent = await crud_agents.get_agent(session, agent_id)
+    agent = await crud_agents.get_agent(session, agent_id, tenant_id=tenant_id)
     if agent is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "agent not found")
     if await crud_deployments.agent_has_active_deployment(session, agent_id):
@@ -658,7 +686,7 @@ async def delete_agent(agent_id: uuid.UUID, session: SessionDep) -> None:
             "agent has an active deployment; stop it before deleting",
         )
     try:
-        await crud_agents.delete_agent(session, agent_id)
+        deleted = await crud_agents.delete_agent(session, agent_id, tenant_id=tenant_id)
     except crud_agents.RecoveryRetained:
         raise HTTPException(
             status.HTTP_409_CONFLICT,
@@ -669,6 +697,8 @@ async def delete_agent(agent_id: uuid.UUID, session: SessionDep) -> None:
             status.HTTP_409_CONFLICT,
             {"code": "publication_candidates.retained_objects"},
         ) from None
+    if not deleted:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "agent not found")
 
 
 # --- the channel-binding subresource (ADR-0118, #1525) ------------------------
@@ -683,8 +713,10 @@ async def delete_agent(agent_id: uuid.UUID, session: SessionDep) -> None:
 # a proxy hazard the query string does not have.
 
 
-async def _agent_or_404(session: AsyncSession, agent_id: uuid.UUID) -> Agent:
-    agent = await crud_agents.get_agent(session, agent_id)
+async def _agent_or_404(
+    session: AsyncSession, agent_id: uuid.UUID, *, tenant_id: uuid.UUID | None
+) -> Agent:
+    agent = await crud_agents.get_agent(session, agent_id, tenant_id=tenant_id)
     if agent is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "agent not found")
     return agent
@@ -839,13 +871,16 @@ async def _raise_binding_conflict(
 
 @router.post("/{agent_id}/channels", response_model=AgentOut, status_code=status.HTTP_201_CREATED)
 async def add_agent_channel(
-    agent_id: uuid.UUID, data: ChannelBindingWrite, session: SessionDep
+    agent_id: uuid.UUID,
+    data: ChannelBindingWrite,
+    session: SessionDep,
+    tenant_id: CallerTenantDep,
 ) -> AgentOut:
     """Bind this agent to one more channel. Appends; never moves."""
 
     registry = forges_registry(get_settings())
     async with _deadlock_as_conflict():
-        agent = await _agent_or_404(session, agent_id)
+        agent = await _agent_or_404(session, agent_id, tenant_id=tenant_id)
         _resolve_surface_or_422(registry, data.kind, data.address)
         # Taken before the insert even though nothing is read from the set: it
         # serializes this add against a concurrent move or delete of the same
@@ -870,7 +905,13 @@ async def add_agent_channel(
             return AgentOut.model_validate(await crud_agents.refresh_with_channels(session, agent))
         try:
             await crud_channels.refuse_label_overlap(
-                session, registry, agent_id, data.kind, data.address, data.trigger_label
+                session,
+                registry,
+                agent_id,
+                data.kind,
+                data.address,
+                data.trigger_label,
+                tenant_id=tenant_id,
             )
             async with session.begin_nested():  # SAVEPOINT
                 await crud_channels.add_channel_binding(session, agent_id, data)
@@ -905,6 +946,7 @@ async def move_agent_channel(
     address: str,
     data: ChannelBindingPatch,
     session: SessionDep,
+    tenant_id: CallerTenantDep,
     adapter: str | None = None,
     expected_generation: int | None = None,
 ) -> AgentOut:
@@ -924,7 +966,7 @@ async def move_agent_channel(
 
     registry = forges_registry(get_settings())
     async with _deadlock_as_conflict():
-        agent = await _agent_or_404(session, agent_id)
+        agent = await _agent_or_404(session, agent_id, tenant_id=tenant_id)
         _resolve_surface_or_422(registry, data.kind, data.address)
         bindings = await crud_channels.lock_agent_bindings(session, agent_id)
         binding = _binding_for(bindings, kind, address, adapter)
@@ -933,6 +975,8 @@ async def move_agent_channel(
                 status.HTTP_409_CONFLICT,
                 f"generation mismatch: expected {expected_generation}, stored {binding.generation}",
             )
+        if binding.allowed_approvers is not None and data.kind != binding.kind:
+            raise HTTPException(409, "Clear the approver restriction before changing channel kind.")
         if binding.allowed_callers is not None and data.kind != binding.kind:
             # ADR 0175: the list's entries were checked against THIS kind's id
             # shape (a Slack user id is not an email address), so carrying it
@@ -967,6 +1011,7 @@ async def move_agent_channel(
                 data.address,
                 binding.trigger_label,
                 exclude_binding_id=binding.id,
+                tenant_id=tenant_id,
             )
             async with session.begin_nested():  # SAVEPOINT
                 await crud_channels.update_channel_binding(session, binding, data)
@@ -985,6 +1030,92 @@ async def move_agent_channel(
         return AgentOut.model_validate(await crud_agents.refresh_with_channels(session, agent))
 
 
+@router.put("/{agent_id}/channels/approvers", response_model=AgentOut)
+async def set_agent_channel_approvers(
+    agent_id: uuid.UUID, kind: str, address: str, data: ChannelApproversWrite,
+    actor: Annotated[AdministrativeActor, Depends(require_administrator)],
+    session: SessionDep, tenant_id: CallerTenantDep, adapter: str | None = None,
+) -> AgentOut:
+    """Change only the additional binding restriction for HTTP version 2 answers."""
+    async with _deadlock_as_conflict():
+        agent = await _agent_or_404(session, agent_id, tenant_id=tenant_id)
+        bindings = await crud_channels.lock_agent_bindings(session, agent_id)
+        binding = _binding_for(bindings, kind, address, adapter)
+        try:
+            stored = validate_allowed_callers(binding.kind, data.allowed_approvers)
+        except ValueError as exc:
+            message = str(exc).replace("allowed_callers", "allowed_approvers")
+            raise RequestValidationError([{
+                "type": "value_error", "loc": ("body", "allowed_approvers"),
+                "msg": f"Value error, {message}", "input": data.allowed_approvers,
+            }]) from exc
+        await session.execute(
+            text("""
+                INSERT INTO curie.approver_policy_history
+                    (binding_id, action, previous, restriction, actor_kind, actor_subject)
+                VALUES (:binding, 'edit', CAST(:previous AS jsonb), CAST(:stored AS jsonb),
+                        :kind, :subject)
+            """),
+            {
+                "binding": binding.id, "kind": actor.kind, "subject": actor.subject,
+                "previous": None if binding.allowed_approvers is None else
+                json.dumps(binding.allowed_approvers),
+                "stored": None if stored is None else json.dumps(stored),
+            },
+        )
+        binding.allowed_approvers = stored
+        await session.flush()
+        return AgentOut.model_validate(await crud_agents.refresh_with_channels(session, agent))
+
+
+@router.get("/{agent_id}/channels/approvers")
+async def agent_channel_approvers(
+    agent_id: uuid.UUID, session: SessionDep, tenant_id: CallerTenantDep
+) -> dict[str, Any]:
+    """Report upgrade copies and effective restrictions by binding."""
+    agent = await _agent_or_404(session, agent_id, tenant_id=tenant_id)
+    version = await session.scalar(text("SELECT version FROM curie.http_answer_policy"))
+    if version != 2:
+        raise HTTPException(503, "HTTP answer migration incomplete")
+    fixed_slack = any(
+        (route.get("resolution") or {}).get("kind") == "slack"
+        for route in (agent.approval_routes or {}).values()
+    )
+    reports = await session.execute(text("""
+        SELECT b.id, b.kind, b.address, b.adapter, b.allowed_approvers,
+               h.restriction AS copied_restriction,
+               (SELECT count(*) FROM curie.approvals a
+                WHERE a.agent_id = b.agent_id AND a.status = 'pending'
+                  AND a.identity_context IS NOT NULL AND a.answer_policy_version = 1
+                  AND a.reply_kind = b.kind AND a.reply_channel = b.address
+                  AND CASE WHEN b.kind = 'slack' THEN
+                      coalesce(CASE WHEN a.reply_adapter = :relay THEN a.reply_identity
+                                    ELSE a.reply_adapter END, 'default')
+                          = coalesce(b.adapter, 'default')
+                      ELSE a.reply_adapter IS NOT DISTINCT FROM b.adapter
+                  END) AS pending_version_1
+        FROM curie.agent_channels b LEFT JOIN curie.approver_policy_history h
+          ON h.binding_id = b.id AND h.action = 'migration'
+        WHERE b.agent_id = :agent ORDER BY b.id
+    """), {"agent": agent_id, "relay": BUILTIN_CLUSTER_MESSAGE_ADAPTER})
+    bindings = []
+    for row in reports.mappings():
+        warning = None
+        if fixed_slack and row["kind"] == "email" and row["allowed_approvers"] is not None:
+            warning = (
+                "A fixed Slack card cannot be answered with this email restriction. "
+                "Correct the card destination. Clearing the restriction widens access."
+            )
+        bindings.append({**row, "warning": warning})
+    return {
+        "answer_policy_version": version, "bindings": bindings,
+        "guidance": (
+            "Caller edits affect invocation independently. Clearing a copied restriction "
+            "widens version 2 answer eligibility. Version 1 still requires live caller access."
+        ),
+    }
+
+
 @router.put("/{agent_id}/channels/callers", response_model=AgentOut)
 async def set_agent_channel_callers(
     agent_id: uuid.UUID,
@@ -992,6 +1123,7 @@ async def set_agent_channel_callers(
     address: str,
     data: ChannelCallersWrite,
     session: SessionDep,
+    tenant_id: CallerTenantDep,
     adapter: str | None = None,
 ) -> AgentOut:
     """Set or clear who may talk to the bot through one binding (ADR 0175).
@@ -1014,7 +1146,7 @@ async def set_agent_channel_callers(
     """
 
     async with _deadlock_as_conflict():
-        agent = await _agent_or_404(session, agent_id)
+        agent = await _agent_or_404(session, agent_id, tenant_id=tenant_id)
         bindings = await crud_channels.lock_agent_bindings(session, agent_id)
         binding = _binding_for(bindings, kind, address, adapter)
         try:
@@ -1036,7 +1168,12 @@ async def set_agent_channel_callers(
 
 @router.delete("/{agent_id}/channels", status_code=status.HTTP_204_NO_CONTENT)
 async def remove_agent_channel(
-    agent_id: uuid.UUID, kind: str, address: str, session: SessionDep, adapter: str | None = None
+    agent_id: uuid.UUID,
+    kind: str,
+    address: str,
+    session: SessionDep,
+    tenant_id: CallerTenantDep,
+    adapter: str | None = None,
 ) -> None:
     """Unbind the route, unless it is this agent's last binding.
 
@@ -1051,7 +1188,7 @@ async def remove_agent_channel(
     """
 
     async with _deadlock_as_conflict():
-        await _agent_or_404(session, agent_id)
+        await _agent_or_404(session, agent_id, tenant_id=tenant_id)
         bindings = await crud_channels.lock_agent_bindings(session, agent_id)
         binding = _binding_for(bindings, kind, address, adapter)
         if len(bindings) <= 1:
@@ -1071,17 +1208,29 @@ async def remove_agent_channel(
     status_code=status.HTTP_201_CREATED,
 )
 async def create_version(
-    agent_id: uuid.UUID, data: VersionCreate, session: SessionDep
+    agent_id: uuid.UUID,
+    data: VersionCreate,
+    session: SessionDep,
+    tenant_id: CallerTenantDep,
 ) -> VersionOut:
-    if await crud_agents.get_agent(session, agent_id) is None:
+    if await crud_agents.get_agent(session, agent_id, tenant_id=tenant_id) is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "agent not found")
-    version = await crud_versions.create_version(session, agent_id, data)
+    try:
+        version = await crud_versions.create_version(
+            session, agent_id, data, tenant_id=tenant_id
+        )
+    except crud_versions.BundleRefForbidden as exc:
+        raise HTTPException(status.HTTP_403_FORBIDDEN, str(exc)) from None
+    except LookupError as exc:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, str(exc)) from None
     return VersionOut.model_validate(version)
 
 
 @router.get("/{agent_id}/versions", response_model=list[VersionOut])
-async def list_versions(agent_id: uuid.UUID, session: SessionDep) -> list[VersionOut]:
-    if await crud_agents.get_agent(session, agent_id) is None:
+async def list_versions(
+    agent_id: uuid.UUID, session: SessionDep, tenant_id: CallerTenantDep
+) -> list[VersionOut]:
+    if await crud_agents.get_agent(session, agent_id, tenant_id=tenant_id) is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "agent not found")
     versions = await crud_versions.list_versions(session, agent_id)
     return [VersionOut.model_validate(v) for v in versions]
@@ -1164,10 +1313,10 @@ def _registration_out(
 
 @router.get("/{agent_id}/connectors", response_model=list[HostedConnectorRegistrationOut])
 async def list_agent_connectors(
-    agent_id: uuid.UUID, session: SessionDep
+    agent_id: uuid.UUID, session: SessionDep, tenant_id: CallerTenantDep
 ) -> list[HostedConnectorRegistrationOut]:
     """List this agent's persistent hosted connector registrations and proof status."""
-    await _agent_or_404(session, agent_id)
+    await _agent_or_404(session, agent_id, tenant_id=tenant_id)
     settings = get_settings()
     rows = await crud_hosted_connectors.list_registrations(session, agent_id)
     return [_registration_out(row, settings) for row in rows]
@@ -1179,6 +1328,7 @@ async def configure_agent_connector(
     connector: str,
     data: HostedConnectorProofUpdate,
     session: SessionDep,
+    tenant_id: CallerTenantDep,
 ) -> HostedConnectorRegistrationOut:
     """Operator-owned connector proof configuration (ADR 0297 Run 2a).
 
@@ -1193,14 +1343,16 @@ async def configure_agent_connector(
             status.HTTP_422_UNPROCESSABLE_ENTITY,
             "connector name must be 1 to 63 lowercase letters, digits or hyphens",
         )
-    agent = await _agent_or_404(session, agent_id)
+    agent = await _agent_or_404(session, agent_id, tenant_id=tenant_id)
     settings = get_settings()
     fields = data.model_fields_set
     peer_callers: list[uuid.UUID] | None = None
     if data.peer_callers is not None:
         peer_callers = []
         for ref in data.peer_callers:
-            caller_agent = await crud_agents.get_agent_by_name(session, ref.agent)
+            caller_agent = await crud_agents.get_agent_by_name(
+                session, ref.agent, tenant_id=agent.tenant_id
+            )
             if caller_agent is None or caller_agent.tenant_id != agent.tenant_id:
                 raise HTTPException(
                     status.HTTP_422_UNPROCESSABLE_ENTITY,
@@ -1250,6 +1402,7 @@ async def register_agent_connector_proxy_key(
     connector: str,
     data: ConnectorProxyKeyRegister,
     session: SessionDep,
+    tenant_id: CallerTenantDep,
 ) -> HostedConnectorRegistrationOut:
     """Register ONLY the public half of a locally generated connector proxy keypair."""
     if _CONNECTOR_NAME_RE.fullmatch(connector) is None:
@@ -1257,7 +1410,7 @@ async def register_agent_connector_proxy_key(
             status.HTTP_422_UNPROCESSABLE_ENTITY,
             "connector name must be 1 to 63 lowercase letters, digits or hyphens",
         )
-    await _agent_or_404(session, agent_id)
+    await _agent_or_404(session, agent_id, tenant_id=tenant_id)
     try:
         row = await crud_hosted_connectors.register_proxy_public_key(
             session,
@@ -1282,6 +1435,7 @@ async def register_agent_connector_peer_credential(
     connector: str,
     data: ConnectorPeerCredentialRegister,
     session: SessionDep,
+    tenant_id: CallerTenantDep,
 ) -> HostedConnectorRegistrationOut:
     """Register ONLY the SHA-256 of a locally generated peer-exchange credential.
 
@@ -1293,7 +1447,7 @@ async def register_agent_connector_peer_credential(
             status.HTTP_422_UNPROCESSABLE_ENTITY,
             "connector name must be 1 to 63 lowercase letters, digits or hyphens",
         )
-    await _agent_or_404(session, agent_id)
+    await _agent_or_404(session, agent_id, tenant_id=tenant_id)
     try:
         row = await crud_hosted_connectors.register_peer_credential(
             session,
@@ -1335,7 +1489,7 @@ async def _peer_render_facts(
             continue
         if not target.peer_mcp_url:
             continue
-        owner = await crud_agents.get_agent(session, target.agent_id)
+        owner = await crud_agents.get_agent(session, target.agent_id, tenant_id=row.tenant_id)
         if owner is None:
             continue
         targets.append(
@@ -1350,7 +1504,7 @@ async def _peer_render_facts(
     for caller in await crud_hosted_connectors.list_registrations_by_ids(
         session, row.tenant_id, sorted(crud_hosted_connectors.peer_caller_ids(row), key=str)
     ):
-        owner = await crud_agents.get_agent(session, caller.agent_id)
+        owner = await crud_agents.get_agent(session, caller.agent_id, tenant_id=row.tenant_id)
         if owner is None:
             continue
         callers.append(
@@ -1363,7 +1517,9 @@ async def _peer_render_facts(
     admits: list[str] = []
     if callers:
         for name in admitted:
-            admitted_agent = await crud_agents.get_agent_by_name(session, name)
+            admitted_agent = await crud_agents.get_agent_by_name(
+                session, name, tenant_id=row.tenant_id
+            )
             if admitted_agent is not None and admitted_agent.tenant_id == row.tenant_id:
                 admits.append(agent_subject(row.tenant_id, admitted_agent.id))
     return (
@@ -1416,6 +1572,7 @@ async def read_version_connectors(
     release: str,
     namespace: str,
     app_name: str,
+    tenant_id: CallerTenantDep,
 ) -> ConnectorManifests:
     """Render this version's declared connectors into Kubernetes objects.
 
@@ -1425,12 +1582,12 @@ async def read_version_connectors(
     proof audiences stay stable across upgrades (ADR 0297).
     """
 
-    version = await crud_versions.get_version(session, version_id)
+    version = await crud_versions.get_version(session, version_id, tenant_id=tenant_id)
     if version is None or version.agent_id != agent_id:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "version not found")
     if version.bundle_ref is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "no bundle stored for this version")
-    agent = await crud_agents.get_agent(session, agent_id)
+    agent = await crud_agents.get_agent(session, agent_id, tenant_id=tenant_id)
     if agent is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "agent not found")
     data = await store.get(version.bundle_ref)
@@ -1701,12 +1858,13 @@ async def read_version_files(
     version_id: uuid.UUID,
     session: SessionDep,
     store: StoreDep,
+    tenant_id: CallerTenantDep,
 ) -> BundleFiles:
     # The UI reads a version's authored text (skills, manifest, eval cases) to
     # render the bundle without pulling the raw archive. 404 covers a missing
     # agent, a version that is not this agent's, and a version with no bundle
     # stored yet -- there is nothing to read in any of those cases.
-    version = await crud_versions.get_version(session, version_id)
+    version = await crud_versions.get_version(session, version_id, tenant_id=tenant_id)
     if version is None or version.agent_id != agent_id:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "version not found")
     if version.bundle_ref is None:

@@ -313,6 +313,7 @@ async def _governed(
             FactoryWorkItemDecision.work_item_id == work_item_id,
             FactoryWorkItemDecision.agent_id == agent_id,
             WorkItem.agent_id == agent_id,
+            WorkItem.tenant_id == principal.tenant_id,
         )
     )
     if found is None:

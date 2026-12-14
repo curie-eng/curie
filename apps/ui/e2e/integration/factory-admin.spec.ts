@@ -58,11 +58,11 @@ test("Factory shows origins, the ask link, an answerable decision and the routin
   const picker = page.getByLabel("Agent");
   if (await picker.count()) await picker.selectOption(ids.agent_id);
 
-  // Overview: the origin chips and the link to the ask.
-  const lines = page.getByTestId("factory-line");
-  await expect(lines.filter({ hasText: "#102" })).toContainText("CI", { timeout: 30_000 });
-  await expect(lines.filter({ hasText: "#101" }).first()).toContainText("labelled");
-  const ask = page.getByTestId("factory-waiting").getByRole("link", { name: "open the ask on GitHub" });
+  // Overview: the origin chips and the link to the ask on the waiting card.
+  const cards = page.getByTestId("factory-card");
+  await expect(cards.filter({ hasText: "#102" })).toContainText("CI", { timeout: 30_000 });
+  await expect(cards.filter({ hasText: "#101" }).first()).toContainText("labelled");
+  const ask = page.getByTestId("factory-lane-needs-you").getByRole("link", { name: "open the ask on GitHub" });
   await expect(ask).toBeVisible();
   expect(await ask.getAttribute("href")).toMatch(new RegExp(`#issuecomment-${COMMENT_ID}$`));
 

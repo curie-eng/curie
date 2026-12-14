@@ -22,7 +22,7 @@ import logging
 import uuid
 from collections.abc import AsyncIterator, Callable
 from contextlib import AbstractAsyncContextManager, asynccontextmanager
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from types import SimpleNamespace
 from typing import Any, Literal, NoReturn, cast
@@ -64,13 +64,27 @@ from curie_api.models import (
 )
 from curie_api.resumequeue import ApprovalResumeRefused, approval_trace_context
 from curie_api.schemas.approvals import ApprovalApprovers, oidc_approval_user
-from curie_api.schemas.channels import SLACK_USER_ID
+from curie_api.schemas.channels import SLACK_USER_ID, normalize_caller_id
 from curie_api.schemas.http_authority import HttpSelectionV1
-from curie_api.schemas.http_identity import LookupRequestV1, NamespaceV1, SenderV1, ValidatedFacts
+from curie_api.schemas.http_identity import (
+    CanonicalIdentityV1,
+    FactsRefusal,
+    LookupRequestV1,
+    NamespaceV1,
+    ScopeV1,
+    SenderV1,
+    ValidatedFacts,
+    validate_lookup,
+)
 from curie_api.slack_approvers import SlackUserGroupMembers, approval_token_identity
 
 from .delivery_validity import identity_delivery_window
-from .http_approval import approval_record_digest, connector_requester, verified_capsule
+from .http_approval import (
+    approval_record_digest,
+    connector_requester,
+    require_answer_policy,
+    verified_capsule,
+)
 from .http_credential_registry import ResolvedProviderCredential
 from .http_invocation import (
     AnyReceiverRegistration,
@@ -113,6 +127,8 @@ _AUTHORIZER = "HttpApprovalAnswer"
 _RESUME_REFUSED: Literal["resume_refused"] = "resume_refused"
 _RESUME_AUTHORITY_ATTEMPTS = 3
 _RESUME_AUTHORITY_BACKOFF_S = 0.05
+_APPROVER_EMAIL_PROBE_TIMEOUT_S = 5.0
+_APPROVER_EMAIL_PROBE_CONCURRENCY = 4
 # The transaction-local setting and value that let a dynamic approval become
 # ``approved`` in storage. Only this owner's final commit sets it, after the
 # canonical-route judgment. Migration 0156 (``0156_dynamic_approval_answer_gate``,
@@ -467,6 +483,15 @@ def _authenticate_actor(
 
 
 @dataclass(frozen=True)
+class _EmailAdmissionProof:
+    """One server-verified email observation matching the answering Slack actor."""
+
+    email: str
+    lookup: LookupRequestV1
+    response_bytes: bytes
+
+
+@dataclass(frozen=True)
 class _Subject:
     """One subject's captured scope and external observation. @spec HTTP-APPROVAL-CONTINUITY-9."""
 
@@ -477,6 +502,8 @@ class _Subject:
     credential: ResolvedProviderCredential
     lookup: LookupRequestV1
     response_bytes: bytes = b""
+    binding_kind: str = ""
+    allowed_approvers: tuple[str, ...] | None = None
 
     def independent_human(self) -> bool:
         """Registered evidence only, never inferred.
@@ -498,7 +525,7 @@ async def _prepare(
 
     @spec HTTP-APPROVAL-CONTINUITY-8/9.
     """
-    captured, _ = await capture_source(
+    captured, binding = await capture_source(
         session, registration, source, role=role, binding_identity=role == "invocation",
     )
     credential = runtime._providers.resolve(captured.authority.configuration)
@@ -510,6 +537,11 @@ async def _prepare(
     return _Subject(
         role, registration, source, captured, credential,
         lookup_request(registration, captured, credential, purpose=purpose),
+        binding_kind=binding.kind,
+        allowed_approvers=(
+            None if role != "approver" or binding.allowed_approvers is None
+            else tuple(binding.allowed_approvers)
+        ),
     )
 
 
@@ -522,6 +554,60 @@ async def _recapture(
         writer_agent=subject.capture.agent_id if writer else None, role=subject.role,
         binding_identity=subject.role == "invocation",
     )
+
+
+async def _note_observation(
+    state: Any, runtime: HttpInvocationRuntime, actor: _Actor,
+) -> _Subject | None:
+    """Optional invocation evidence never lends authority to the answer."""
+    try:
+        async with state.sessionmaker() as session, session.begin():
+            await identity_fence.lock_identity_reader(session)
+            subject = await _prepare(
+                session, runtime, "invocation", actor.registration, actor.source,
+            )
+        credential = subject.credential
+        observation = await state.http_identity_client.lookup(
+            target=credential.target, bearer=credential.bearer, request=subject.lookup,
+            limits=credential.limits,
+        )
+        if isinstance(observation, HttpIdentityObservation):
+            return replace(subject, response_bytes=observation.response_bytes)
+    except Exception:  # noqa: BLE001 - optional note fails closed.
+        return None
+    return None
+
+
+async def resume_note_observation(
+    state: Any, runtime: HttpInvocationRuntime, row: Approval, saved: wire.ApprovalContextV1,
+) -> _Subject | None:
+    if not row.note_admitted or not row.resolution_note or saved.actor_scope is None:
+        return None
+    try:
+        async with state.sessionmaker() as session:
+            dm = await approver_dm.card(session, row)
+            actor, _ = _preserved_actor(runtime, row, saved, dm)
+        return await _note_observation(state, runtime, actor)
+    except Exception:  # noqa: BLE001 - missing actor evidence suppresses only the note.
+        return None
+
+
+async def admit_note(
+    session: AsyncSession, subject: _Subject | None, canonical: codec.ContextCanonicalV1 | None,
+) -> bool:
+    if subject is None:
+        return False
+    try:
+        current, binding = await _recapture(session, subject, writer=False)
+        if current.fingerprint != subject.capture.fingerprint:
+            return False
+        facts = source_facts(subject.response_bytes, subject.lookup, subject.credential)
+        if resolved_identity(facts) != canonical:
+            return False
+        source_permission(current, binding, facts, subject.independent_human())
+    except HTTPException:
+        return False
+    return True
 
 
 async def _check_principal(
@@ -718,6 +804,193 @@ class _Composition:
     stage: str = "capture"
     dm: DmCard | None = None
     preserve_inactive: bool = False
+    approver_email_proof: _EmailAdmissionProof | None = None
+    verified_email_facts: ValidatedFacts | None = None
+
+    def _is_cross_channel_v2_dm_email_approver(self, subject: _Subject, binding_kind: str) -> bool:
+        return (
+            subject.role == "approver"
+            and self.row.answer_policy_version == 2
+            and self.row.selection_mode == "dynamic"
+            and self.dm is not None
+            and binding_kind == "email"
+            and subject.source.sender.provider == "slack"
+        )
+
+    def _origin_email_registration(self) -> EmailReceiverRegistrationV1 | None:
+        if self.saved.scope.provider != "email":
+            return None
+        registration = self.runtime._email_receivers.get(
+            (self.saved.receiver_id, self.saved.receiver_generation),
+        )
+        if (
+            registration is None
+            or registration.tenant_id != self.saved.scope.tenant_id
+            or self.saved.scope.binding_id not in registration.binding_ids
+            or registration.channel_identity_id != self.saved.scope.channel_identity_id
+            or registration.provider_installation_id != self.saved.scope.provider_installation_id
+        ):
+            return None
+        return registration
+
+    async def _probe_approver_email(
+        self,
+        actor: _Subject,
+        address: str,
+        req: LookupRequestV1,
+        target_identity: CanonicalIdentityV1,
+    ) -> _EmailAdmissionProof | Literal["no_match", "unavailable", "admission_unavailable"]:
+        try:
+            observation = await self.client.lookup(
+                target=actor.credential.target,
+                bearer=actor.credential.bearer,
+                request=req,
+                limits=actor.credential.limits,
+            )
+        except Exception:  # noqa: BLE001 - treat transport errors as unavailable for this entry.
+            return "unavailable"
+        if isinstance(observation, AdmissionUnavailable):
+            return "admission_unavailable"
+        if not isinstance(observation, HttpIdentityObservation):
+            return "unavailable"
+        facts = validate_lookup(
+            observation.response_bytes, req, actor.credential.limits, now=datetime.now(UTC),
+        )
+        if isinstance(facts, FactsRefusal):
+            return "unavailable"
+        if (
+            facts.outcome == "resolved"
+            and facts.sender_kind == "human"
+            and facts.identity is not None
+            and facts.identity.kind == "human"
+            and facts.identity.account_status == "active"
+            and facts.identity == target_identity
+        ):
+            return _EmailAdmissionProof(address, req, observation.response_bytes)
+        return "no_match"
+
+    async def _observe_approver_email(self, actor: _Subject) -> _EmailAdmissionProof | None:
+        if not self._is_cross_channel_v2_dm_email_approver(actor, actor.binding_kind):
+            return None
+        if not actor.allowed_approvers:
+            return None
+        actor_facts = validate_lookup(
+            actor.response_bytes, actor.lookup, actor.credential.limits, now=datetime.now(UTC),
+        )
+        if (
+            isinstance(actor_facts, FactsRefusal)
+            or actor_facts.outcome != "resolved"
+            or actor_facts.sender_kind != "human"
+            or actor_facts.identity is None
+            or actor_facts.identity.kind != "human"
+            or actor_facts.identity.account_status != "active"
+        ):
+            return None
+        email_reg = self._origin_email_registration()
+        if email_reg is None:
+            return None
+        candidates: list[tuple[str, LookupRequestV1]] = []
+        seen: set[str] = set()
+        for raw in actor.allowed_approvers:
+            if type(raw) is not str:
+                continue
+            address = normalize_caller_id("email", raw)
+            if address in seen or not codec.is_email_sender(address):
+                continue
+            namespace = _email_namespace(email_reg, address)
+            if namespace is None:
+                continue
+            seen.add(address)
+            sender = SenderV1(
+                provider="email",
+                channel_identity_id=email_reg.channel_identity_id,
+                provider_installation_id=email_reg.provider_installation_id,
+                namespace=namespace,
+                native_id=address,
+            )
+            req = LookupRequestV1(
+                schema_version=1,
+                request_id=str(uuid.uuid4()),
+                purpose="approval",
+                authority_version=actor.capture.authority.configuration.version,
+                scope=ScopeV1(
+                    tenant_id=email_reg.tenant_id,
+                    expected_issuer=actor.credential.target.expected_issuer,
+                    sender=sender,
+                ),
+            )
+            candidates.append((address, req))
+        if not candidates:
+            return None
+        target_identity = actor_facts.identity
+        deadline = asyncio.get_running_loop().time() + _APPROVER_EMAIL_PROBE_TIMEOUT_S
+        pending_iter = iter(candidates)
+        in_flight: set[asyncio.Task[
+            _EmailAdmissionProof | Literal["no_match", "unavailable", "admission_unavailable"]
+        ]] = set()
+        admission_unavailable = False
+        had_unavailable = False
+        exhausted = False
+        try:
+            while True:
+                remaining = deadline - asyncio.get_running_loop().time()
+                if remaining <= 0:
+                    if not exhausted or in_flight:
+                        had_unavailable = True
+                    break
+                while not exhausted and len(in_flight) < _APPROVER_EMAIL_PROBE_CONCURRENCY:
+                    next_item = next(pending_iter, None)
+                    if next_item is None:
+                        exhausted = True
+                        break
+                    address, req = next_item
+                    in_flight.add(asyncio.create_task(
+                        self._probe_approver_email(actor, address, req, target_identity),
+                    ))
+                if not in_flight:
+                    break
+                done, in_flight = await asyncio.wait(
+                    in_flight, timeout=remaining, return_when=asyncio.FIRST_COMPLETED,
+                )
+                if not done:
+                    had_unavailable = True
+                    break
+                for task in done:
+                    outcome = task.result()
+                    if isinstance(outcome, _EmailAdmissionProof):
+                        return outcome
+                    if outcome == "admission_unavailable":
+                        admission_unavailable = True
+                    elif outcome == "unavailable":
+                        had_unavailable = True
+        finally:
+            for task in in_flight:
+                task.cancel()
+            if in_flight:
+                await asyncio.gather(*in_flight, return_exceptions=True)
+        if admission_unavailable:
+            _refuse(503, ADMISSION_UNAVAILABLE_DETAIL)
+        if had_unavailable:
+            _unavailable()
+        return None
+
+    def _verified_approver_emails(
+        self, subject: _Subject, observed: ValidatedFacts,
+    ) -> tuple[str, ...]:
+        if observed.outcome != "resolved" or observed.identity is None:
+            return ()
+        proof = self.approver_email_proof
+        if proof is None:
+            return ()
+        email_facts = source_facts(proof.response_bytes, proof.lookup, subject.credential)
+        if (
+            email_facts.outcome != "resolved"
+            or email_facts.identity is None
+            or email_facts.identity != observed.identity
+        ):
+            return ()
+        self.verified_email_facts = email_facts
+        return (proof.email,)
 
     async def _observe(self, subject: _Subject) -> _Subject:
         """Phase 2 for one subject. @spec HTTP-APPROVAL-CONTINUITY-9."""
@@ -729,10 +1002,7 @@ class _Composition:
             _refuse(503, ADMISSION_UNAVAILABLE_DETAIL)
         if not isinstance(observation, HttpIdentityObservation):
             _unavailable()
-        return _Subject(
-            subject.role, subject.registration, subject.source, subject.capture,
-            subject.credential, subject.lookup, observation.response_bytes,
-        )
+        return replace(subject, response_bytes=observation.response_bytes)
 
     async def observe_and_apply(self) -> None:
         """Phases 2 and 3: lookups outside SQL, then chained lifecycle application.
@@ -760,6 +1030,11 @@ class _Composition:
             raise
         self.subjects = [task.result() for task in tasks]
         self.route_evidence = None if route is None else route.result()
+        observed_actor = next((item for item in self.subjects if item.role == "approver"), None)
+        self.approver_email_proof = (
+            None if observed_actor is None
+            else await self._observe_approver_email(observed_actor)
+        )
         async with identity_fence.mutation(self.factory, self.valkey) as writer:
             async with writer.begin():
                 for subject in self.subjects:
@@ -786,6 +1061,16 @@ class _Composition:
                             raise principal_authority.PrincipalAuthorityRefusal(
                                 "principal_inactive",
                             )
+                if self.approver_email_proof is not None and observed_actor is not None:
+                    email_facts = source_facts(
+                        self.approver_email_proof.response_bytes,
+                        self.approver_email_proof.lookup,
+                        observed_actor.credential,
+                    )
+                    email_sender = self.approver_email_proof.lookup.scope.sender
+                    email_key = (email_sender.native_id, email_sender.namespace.id)
+                    if observed.setdefault(email_key, email_facts.identity) != email_facts.identity:
+                        _unavailable()
                 lifecycle = self.subjects[0].capture.authority
                 for subject in self.subjects:
                     application = await principal_authority.apply_http_principal(
@@ -815,6 +1100,8 @@ class _Composition:
         its own permission, with the configuration version read in this same
         session. @spec REQUEST-APPROVAL-5/6.
         """
+        if self.row.answer_policy_version == 2:
+            await require_answer_policy(session)
         current_facts: dict[str, ValidatedFacts] = {}
         state = self.request.app.state
         captures: list[tuple[_Subject, SourceCapture, Any]] = []
@@ -833,12 +1120,18 @@ class _Composition:
             _unavailable()
         if lifecycle_conflict:
             raise _LifecycleGenerationConflict()
+        self.verified_email_facts = None
         for subject, current, binding in captures:
             observed = source_facts(subject.response_bytes, subject.lookup, subject.credential)
             await _check_principal(session, subject, observed, self.applications[subject.role])
+            admission_ids: tuple[str, ...] | None = None
+            if self._is_cross_channel_v2_dm_email_approver(subject, binding.kind):
+                admission_ids = self._verified_approver_emails(subject, observed)
             source_permission(
                 current, binding, observed, subject.independent_human(),
                 self.associations.get(subject.role), role_name=subject.role,
+                answer_version=self.row.answer_policy_version,
+                admission_ids=admission_ids,
             )
             current_facts[subject.role] = observed
         await self._judge_selection(session, current_facts)
@@ -1179,10 +1472,16 @@ async def _listed_resume(
             if person is None:
                 _refuse(403, "identity_policy")
             principal = AuthenticatedApprovalPrincipal(
-                str(person.id), "console", None, principal_id=person.id,
+                str(person.id),
+                "console",
+                None,
+                principal_id=person.id,
+                tenant_id=person.tenant_id,
             )
         else:
-            principal = AuthenticatedApprovalPrincipal(actor.subject, "operator", None)
+            principal = AuthenticatedApprovalPrincipal(
+                actor.subject, "operator", None, tenant_id=None
+            )
         if await _listed_actor(session, row, saved, principal) != actor:
             _refuse(403, "identity_policy")
         stable, validity = caller.publication_window()
@@ -1337,6 +1636,9 @@ async def _decide(
     approval_id, snapshot, saved = composition.approval_id, composition.snapshot, composition.saved
     await composition.observe_and_apply()
     await composition.recheck()
+    note = None
+    if composition.row.answer_policy_version == 2 and answer.note:
+        note = await _note_observation(composition.request.app.state, runtime, actor_scope)
     actor = composition.subjects[1]
 
     # Phase 5: the one mutation; no external call here.
@@ -1393,6 +1695,9 @@ async def _decide(
             locked.next_remind_at = None
             locked.resolved_by = principal.subject
             locked.resolution_note = answer.note
+            locked.note_admitted = await admit_note(
+                writer, note, resolved_identity(current_facts["approver"]),
+            )
             locked.resolved_at = datetime.now(UTC).replace(tzinfo=None)
             if sealed_actor is not None:
                 locked.proof_approver = sealed_actor.model_dump(mode="json")
@@ -1674,10 +1979,25 @@ def approved_resume_current(
                     validity = identity_delivery_window(
                         facts[subject.role], subject.credential.limits,
                     )
-                    windows[subject.role] = ResumeWindow(
-                        validity.lower_seconds * 1_000_000 + validity.lower_microseconds,
-                        validity.upper_seconds * 1_000_000 + validity.upper_microseconds,
-                    )
+                    lower = validity.lower_seconds * 1_000_000 + validity.lower_microseconds
+                    upper = validity.upper_seconds * 1_000_000 + validity.upper_microseconds
+                    if subject.role == "approver" and composition.verified_email_facts is not None:
+                        email_validity = identity_delivery_window(
+                            composition.verified_email_facts, subject.credential.limits,
+                        )
+                        lower = max(
+                            lower,
+                            email_validity.lower_seconds * 1_000_000
+                            + email_validity.lower_microseconds,
+                        )
+                        upper = min(
+                            upper,
+                            email_validity.upper_seconds * 1_000_000
+                            + email_validity.upper_microseconds,
+                        )
+                        if lower > upper:
+                            _unavailable()
+                    windows[subject.role] = ResumeWindow(lower, upper)
                 current = ApprovedResumeCurrent(
                     CurrentResumeAuthority(session=session, stable_fence=stable, windows=windows),
                     invoker=resolved_identity(facts["invocation"]),

@@ -10,21 +10,24 @@ from curie_api.crud import versions as crud_versions
 from curie_api.schemas.deployments import DeploymentCreate, DeploymentOut
 
 from .. import approver_tickets, deploy
-from ..auth import require_api_key
+from ..auth import CallerTenantDep, require_administrator
 from ..deps import SessionDep, StoreDep
 
 router = APIRouter(
     prefix="/deployments",
     tags=["deployments"],
-    dependencies=[Depends(require_api_key)],
+    dependencies=[Depends(require_administrator)],
 )
 
 
 @router.post("", response_model=DeploymentOut, status_code=status.HTTP_201_CREATED)
 async def create_deployment(
-    data: DeploymentCreate, session: SessionDep, store: StoreDep
+    data: DeploymentCreate,
+    session: SessionDep,
+    store: StoreDep,
+    tenant_id: CallerTenantDep,
 ) -> DeploymentOut:
-    agent = await crud_agents.get_agent(session, data.agent_id)
+    agent = await crud_agents.get_agent(session, data.agent_id, tenant_id=tenant_id)
     if agent is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "agent not found")
     if (
@@ -35,7 +38,7 @@ async def create_deployment(
             status.HTTP_422_UNPROCESSABLE_ENTITY,
             "workspace_enabled must be true or false when provided",
         )
-    version = await crud_versions.get_version(session, data.version_id)
+    version = await crud_versions.get_version(session, data.version_id, tenant_id=tenant_id)
     if version is None or version.agent_id != data.agent_id:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "version not found")
     # Revalidate the stored bundle against current size/ratio caps (ADR-0059
@@ -65,25 +68,29 @@ async def create_deployment(
 
 @router.get("", response_model=list[DeploymentOut])
 async def list_deployments(
-    session: SessionDep, agent_id: uuid.UUID | None = None
+    session: SessionDep,
+    tenant_id: CallerTenantDep,
+    agent_id: uuid.UUID | None = None,
 ) -> list[DeploymentOut]:
-    deployments = await crud_deployments.list_deployments(session, agent_id)
+    deployments = await crud_deployments.list_deployments(session, agent_id, tenant_id=tenant_id)
     return [DeploymentOut.model_validate(d) for d in deployments]
 
 
 @router.get("/{deployment_id}", response_model=DeploymentOut)
 async def get_deployment(
-    deployment_id: uuid.UUID, session: SessionDep
+    deployment_id: uuid.UUID, session: SessionDep, tenant_id: CallerTenantDep
 ) -> DeploymentOut:
-    deployment = await crud_deployments.get_deployment(session, deployment_id)
+    deployment = await crud_deployments.get_deployment(session, deployment_id, tenant_id=tenant_id)
     if deployment is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "deployment not found")
     return DeploymentOut.model_validate(deployment)
 
 
 @router.delete("/{deployment_id}", status_code=status.HTTP_204_NO_CONTENT)
-async def end_deployment(deployment_id: uuid.UUID, session: SessionDep) -> None:
-    deployment = await crud_deployments.get_deployment(session, deployment_id)
+async def end_deployment(
+    deployment_id: uuid.UUID, session: SessionDep, tenant_id: CallerTenantDep
+) -> None:
+    deployment = await crud_deployments.get_deployment(session, deployment_id, tenant_id=tenant_id)
     if deployment is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "deployment not found")
     await crud_deployments.end_deployment(session, deployment)

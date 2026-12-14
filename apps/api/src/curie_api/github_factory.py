@@ -39,6 +39,7 @@ from . import (
     workitem_dispatch,
 )
 from .config import Settings, get_settings
+from .coworker_policy import AdmissionSignal
 from .factory_admission import (
     LABEL_REFUSAL_MARKER,
     cancel_work_item,
@@ -98,6 +99,8 @@ from .workspace_policy import repository_is_allowed
 
 logger = logging.getLogger(__name__)
 
+_ADMISSION_REFUSAL_CODES = frozenset({"policy_off", "admission_denied", "trigger_unmatched"})
+
 IGNORED = {
     "unsupported_action",
     "unsupported_event",
@@ -143,6 +146,8 @@ IGNORED = {
     "not_after_question",
     # Decision replies (ADR 0299): a reply that changed nothing.
     *factory_decision_github.REFUSALS,
+    # Co-worker team admission refusals (ADR 0307).
+    *_ADMISSION_REFUSAL_CODES,
 }
 
 
@@ -332,6 +337,9 @@ def _facts(selection: Selection, binding: AgentChannel, registry: ForgeRegistry)
             effective_trigger_label(binding, registry) if selection.disposition == "admit" else None
         ),
         model_auth_mode=get_settings().factory_model_auth_mode,
+        admission_signal=(
+            AdmissionSignal("label") if selection.disposition == "admit" else None
+        ),
     )
 
 
@@ -675,6 +683,14 @@ async def admit_selection(
             )
         ):
             reason = "installation_changed"
+        elif result.code in _ADMISSION_REFUSAL_CODES:
+            logger.info(
+                "factory label admission refused reason=%s agent=%s repo=%s issue=%d",
+                result.code,
+                binding.agent_id,
+                selection.repo_full_name,
+                selection.issue_number,
+            )
         if reason is not None:
             return Selected(ignored(reason), notice_reason=reason, result=result)
     # A label refusal can stand only where several labels are served, so a

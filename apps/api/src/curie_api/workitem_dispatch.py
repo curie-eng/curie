@@ -39,8 +39,14 @@ from curie_api.workitems.lifecycle import (
     terminalize_execution,
 )
 
-from . import factory_steering_execution, factory_steering_ledger
+from . import (
+    coworker_policy,
+    coworker_team_store,
+    factory_steering_execution,
+    factory_steering_ledger,
+)
 from .config import Settings, get_settings
+from .coworker_policy import AdmissionSignal
 from .factory_conflict_authority import (
     ConflictAuthorityMismatch,
     ConflictPublicationSettled,
@@ -152,6 +158,8 @@ RefusalCode = Literal[
     OwnerRefusalCode,
 ]
 
+type AdmissionRefusalCode = Literal["policy_off", "admission_denied", "trigger_unmatched"]
+
 DispatchResult = WorkItemOutcome | WorkItemConflict
 
 
@@ -193,11 +201,12 @@ class Admission:
     model_auth_mode: ModelAuthMode = "service"
     owner: OwnerContext | None = None
     requester_principal_id: uuid.UUID | None = None
+    admission_signal: AdmissionSignal | None = None
 
 
 @dataclass(frozen=True)
 class DispatchConflict:
-    code: RefusalCode
+    code: RefusalCode | AdmissionRefusalCode
     work_item_id: uuid.UUID | None = None
     request_id: uuid.UUID | None = None
     status: str | None = None
@@ -327,7 +336,7 @@ class TerminatePublish:
 
 async def _refuse(
     session: AsyncSession,
-    code: RefusalCode,
+    code: RefusalCode | AdmissionRefusalCode,
     *,
     work_item_id: uuid.UUID | None = None,
     request_id: uuid.UUID | None = None,
@@ -475,7 +484,7 @@ async def _admission_refusal(session: AsyncSession, facts: Any) -> DispatchConfl
     # pair are ambiguous, which admission refuses rather than picking one.
     try:
         binding = await crud_channels.binding_for_route(
-            session, facts.kind, None, facts.address, agent_id=facts.agent_id
+            session, facts.kind, None, facts.address, agent_id=facts.agent_id, tenant_id=None
         )
     except crud_channels.AmbiguousRoute:
         logger.warning("work item admission for agent %s is ambiguous", facts.agent_id)
@@ -740,6 +749,13 @@ async def _admit_new(
 async def _admit_new_transaction(
     session: AsyncSession, facts: Any, adapter: str | None
 ) -> WorkItemOutcome | WorkItemConflict | DispatchConflict:
+    agent_locked = await session.scalar(
+        select(Agent.id)
+        .where(Agent.id == facts.agent_id)
+        .with_for_update(read=True, key_share=True)
+    )
+    if agent_locked is None:
+        return await _refuse(session, "not_found")
     # The owner is settled before any row is written, in the transaction that
     # inserts the WorkItem (#5376): a refusal leaves no WorkItem or request. An
     # existing WorkItem stays locked so it keeps the tuple it is compared to.
@@ -759,6 +775,10 @@ async def _admit_new_transaction(
             session, owner.code, work_item_id=existing.id if existing is not None else None
         )
     requester = getattr(facts, "requester_principal_id", None)
+    team_id: uuid.UUID | None = None
+    work_type_id: uuid.UUID | None = None
+    work_type_source: Literal["admitted", "derived_backfill"] | None = None
+    autonomy_level_at_intake: int | None = None
     if existing is None:
         if owner is not None and owner.is_personal:
             if requester is not None and requester != owner.owner_principal_id:
@@ -768,6 +788,21 @@ async def _admit_new_transaction(
             session, agent_id=facts.agent_id, principal_id=requester
         ):
             return await _refuse(session, "requester_principal_invalid")
+        signal = getattr(facts, "admission_signal", None)
+        if signal is None:
+            return await _refuse(session, "trigger_unmatched")
+        if await coworker_team_store.team_id_for_agent_in(session, facts.agent_id) is None:
+            await coworker_team_store.ensure_default_team_in(session, facts.agent_id)
+        decision = await coworker_policy.resolve_admission_in(session, facts.agent_id, signal)
+        if isinstance(decision, coworker_policy.AdmissionRefused):
+            refusal_code: AdmissionRefusalCode = (
+                "trigger_unmatched" if decision.reason == "no_team" else decision.reason
+            )
+            return await _refuse(session, refusal_code)
+        team_id = decision.team_id
+        work_type_id = decision.work_type_id
+        work_type_source = "admitted"
+        autonomy_level_at_intake = int(decision.level)
     created = await lifecycle.create_or_get_work_item(
         session,
         issue=facts.issue,
@@ -779,6 +814,10 @@ async def _admit_new_transaction(
         trigger_label=facts.trigger_label,
         owner=owner,
         requester_principal_id=requester,
+        team_id=team_id,
+        work_type_id=work_type_id,
+        work_type_source=work_type_source,
+        autonomy_level_at_intake=autonomy_level_at_intake,
     )
     if isinstance(created, WorkItemConflict):
         return created
@@ -1022,6 +1061,7 @@ async def _factory_context(
             adapter,
             request.reply_address,
             agent_id=work_item.agent_id,
+            tenant_id=None,
         )
     except crud_channels.AmbiguousRoute:
         return "factory_binding_ambiguous"
@@ -2895,6 +2935,7 @@ async def load_execute_wake(
                 adapter,
                 request.reply_address,
                 agent_id=work_item.agent_id,
+                tenant_id=None,
             )
         except crud_channels.AmbiguousRoute:
             logger.warning("execute wake for request %s names an ambiguous route", request.id)

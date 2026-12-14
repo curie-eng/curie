@@ -30,7 +30,7 @@ from typing import Annotated, Any
 from fastapi import APIRouter, Depends, HTTPException, Path
 from fastapi.responses import JSONResponse
 
-from ..auth import require_api_key
+from ..auth import CallerTenantDep, require_administrator
 from ..deps import SessionDep, StoreDep
 from ..hook_source_policy_schemas import SourceUuid
 from ..models import RemediationQualification, RemediationQualificationVerifierRun
@@ -52,7 +52,7 @@ from .remediation_policy import OperatorDep
 router = APIRouter(
     prefix="/agents",
     tags=["remediation-qualifications"],
-    dependencies=[Depends(require_api_key)],
+    dependencies=[Depends(require_administrator)],
 )
 
 _NO_STORE = {"Cache-Control": "no-store"}
@@ -137,6 +137,7 @@ async def put_remediation_qualification(
     session: SessionDep,
     store: StoreDep,
     principal: OperatorDep,
+    tenant_id: CallerTenantDep,
 ) -> JSONResponse:
     """Record a qualification of one action declaration, recorded by the operator principal.
 
@@ -158,6 +159,7 @@ async def put_remediation_qualification(
             evidence=body.evidence,
             worst_case=body.worst_case,
             principal=principal,
+            tenant_id=tenant_id,
         )
     except QualificationRefused as error:
         await session.rollback()
@@ -178,6 +180,7 @@ async def start_remediation_verifier_run(
     session: SessionDep,
     store: StoreDep,
     principal: OperatorDep,
+    tenant_id: CallerTenantDep,
 ) -> JSONResponse:
     """Start a verifier evaluation of the declared verifier for a qualification.
 
@@ -196,6 +199,7 @@ async def start_remediation_verifier_run(
             action=body.action,
             target=body.target,
             principal=principal,
+            tenant_id=tenant_id,
         )
     except QualificationRefused as error:
         await session.rollback()
@@ -213,13 +217,16 @@ async def get_remediation_verifier_run(
     qualification_id: QualificationPath,
     run_id: Annotated[uuid.UUID, Path()],
     session: SessionDep,
+    tenant_id: CallerTenantDep,
 ) -> JSONResponse:
     """A qualification verifier run and its outcome.
 
     \f
     @spec AUTOMATED-REMEDIATION-22.
     """
-    run = await read_verifier_run(session, uuid.UUID(agent_id), qualification_id, run_id)
+    run = await read_verifier_run(
+        session, uuid.UUID(agent_id), qualification_id, run_id, tenant_id=tenant_id
+    )
     if run is None:
         raise HTTPException(status_code=404, detail="verifier run not found", headers=_NO_STORE)
     return _run_out(run)

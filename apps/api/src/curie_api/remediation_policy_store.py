@@ -65,9 +65,22 @@ def _snapshot(row: RemediationPolicyGeneration) -> PolicyGeneration:
     )
 
 
-async def read_policy(session: AsyncSession, agent_id: uuid.UUID, hook: str) -> PolicyGeneration:
+async def read_policy(
+    session: AsyncSession,
+    agent_id: uuid.UUID,
+    hook: str,
+    *,
+    tenant_id: uuid.UUID | None,
+) -> PolicyGeneration:
     """The current generation, or a refusal. @spec AUTOMATED-REMEDIATION-3."""
-    if await session.get(Agent, agent_id) is None:
+    tid = tenant_id
+    if tid is None:
+        agent = await session.get(Agent, agent_id)
+    else:
+        agent = await session.scalar(
+            select(Agent).where(Agent.id == agent_id, Agent.tenant_id == tid)
+        )
+    if agent is None:
         raise PolicyRefused("agent_not_found", status_code=404)
     current = await session.get(RemediationPolicy, (agent_id, hook))
     if current is None:
@@ -132,13 +145,22 @@ async def write_policy(
     operation_id: uuid.UUID,
     principal: str,
     document: dict[str, Any] | None = None,
+    tenant_id: uuid.UUID | None,
 ) -> PolicyGeneration:
     """Commit one write and return its generation, or raise ``PolicyRefused``.
 
     ``document`` is the already validated policy for ``bind`` and ``None``
     otherwise. @spec AUTOMATED-REMEDIATION-2 @spec AUTOMATED-REMEDIATION-3.
     """
+    tid = tenant_id
     intent = intent_sha256(verb, document)
+    if tid is not None:
+        visible = await session.scalar(
+            select(Agent.id).where(Agent.id == agent_id, Agent.tenant_id == tid)
+        )
+        await session.rollback()
+        if visible is None:
+            raise PolicyRefused("agent_not_found", status_code=404)
     async with session.begin():
         # The agent's source gate first (the key ``SourceGate.hold`` takes): the
         # protected ingress reads the remediation generation while holding it,
@@ -152,10 +174,11 @@ async def write_policy(
             text("SELECT pg_advisory_xact_lock(hashtextextended(:key, 0))"),
             {"key": f"remediation_policy:{agent_id}:{hook}"},
         )
+        agent_stmt = select(Agent).where(Agent.id == agent_id)
+        if tid is not None:
+            agent_stmt = agent_stmt.where(Agent.tenant_id == tid)
         agent = (
-            await session.execute(
-                select(Agent).where(Agent.id == agent_id).with_for_update(read=True)
-            )
+            await session.execute(agent_stmt.with_for_update(read=True))
         ).scalar_one_or_none()
         if agent is None:
             raise PolicyRefused("agent_not_found", status_code=404)

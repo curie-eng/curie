@@ -567,6 +567,22 @@ pub(super) async fn run(action: LocalAction) -> Result<()> {
                 .await?,
             )
         }
+        LocalAction::CoworkerTeams { verb } => match verb {
+            CoworkerTeamsCommand::Backfill {
+                batch_size,
+                dry_run,
+                conn,
+            } => emit(
+                commands::coworker_teams_backfill(commands::CoworkerTeamsBackfillOpts {
+                    api_url: conn.api_url,
+                    api_key: conn.api_key,
+                    tier: "local",
+                    batch_size,
+                    dry_run,
+                })
+                .await?,
+            ),
+        },
         LocalAction::Observability { query, open } => match query {
             None => emit(commands::observability(open).await?),
             Some(_) if open => Err(curie::exit::usage(

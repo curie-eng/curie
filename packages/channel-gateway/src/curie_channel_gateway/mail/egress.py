@@ -289,6 +289,7 @@ class EgressHandler(BaseHTTPRequestHandler):
                     conversation_id,
                     interaction.id,
                     event.message.text,
+                    reply_ref=event.target.reply_ref,
                     requester=event.requested_by,
                     approvers=[
                         item.value

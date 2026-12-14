@@ -198,7 +198,7 @@ def _framed_note(note: str | None, author: str | None) -> str:
     return f"\n\n{open_line}\n{body}\n{_NOTE_FRAME_CLOSE}"
 
 
-def build_resume_turn(approval: Approval) -> QueuedTurn:
+def build_resume_turn(approval: Approval, *, include_note: bool = True) -> QueuedTurn:
     """The turn that continues a suspended session with the human decision.
 
     The text is platform-authored (not user input): it tells the model what was
@@ -212,7 +212,7 @@ def build_resume_turn(approval: Approval) -> QueuedTurn:
         f"[approval resolved] The request \"{approval.summary}\" was {decision} "
         f"by {approval.resolved_by}. Continue the task accordingly: proceed "
         "with the approved action, or acknowledge the rejection and stop."
-        f"{_framed_note(approval.resolution_note, approval.resolved_by)}"
+        f"{_framed_note(approval.resolution_note if include_note else None, approval.resolved_by)}"
     )
     return _build_turn(approval, author=approval.resolved_by or "approver", text=text)
 
@@ -245,7 +245,7 @@ def build_expiry_resume_turn(approval: Approval) -> QueuedTurn:
     return _build_turn(approval, author="system", text=text)
 
 
-def resume_turn_for(approval: Approval) -> QueuedTurn:
+def resume_turn_for(approval: Approval, *, include_note: bool = True) -> QueuedTurn:
     """The resume turn owed for a resolved-or-expired approval, by status.
 
     The single status -> builder mapping, kept beside the builders so a new
@@ -262,7 +262,7 @@ def resume_turn_for(approval: Approval) -> QueuedTurn:
     if approval.status == ApprovalStatus.expired:
         return build_expiry_resume_turn(approval)
     if approval.status in (ApprovalStatus.approved, ApprovalStatus.rejected):
-        return build_resume_turn(approval)
+        return build_resume_turn(approval, include_note=include_note)
     raise ValueError(
         f"approval {approval.id} status {approval.status} owes no resume turn"
     )

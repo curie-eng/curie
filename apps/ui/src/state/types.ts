@@ -5,6 +5,8 @@ export type Nav =
   | "agents"
   | "work-items"
   | "factory"
+  | "work"
+  | "team"
   | "memory"
   | "evals"
   | "observability"

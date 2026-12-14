@@ -32,6 +32,7 @@ from channel_protocol.reply import (
 from curie_telemetry.redact import redact_text
 from redis.exceptions import RedisError
 
+from .. import channel_turns
 from ..actions import ActionBackendError
 from ..approvals import (
     ApprovalBackendError,
@@ -1411,6 +1412,10 @@ async def _consume(
         # stream ended, so the drain sees all of this turn's commands.
         if pump is not None:
             await pump.stop()
+        if self.record_channel_turns:
+            await channel_turns.record_segment(
+                self._config, getattr(turn, "channel_usage", None)
+            )
 
     return await self._finish(acc, reply)
 

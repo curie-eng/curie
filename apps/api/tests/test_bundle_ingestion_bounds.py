@@ -76,9 +76,11 @@ def test_oversized_upload_is_rejected_before_buffering(
     calls: list[uuid.UUID] = []
     real_get_version = crud_versions.get_version
 
-    async def _tracking_get_version(session: Any, vid: uuid.UUID) -> Any:
+    async def _tracking_get_version(
+        session: Any, vid: uuid.UUID, *, tenant_id: uuid.UUID | None
+    ) -> Any:
         calls.append(vid)
-        return await real_get_version(session, vid)
+        return await real_get_version(session, vid, tenant_id=tenant_id)
 
     monkeypatch.setattr(crud_versions, "get_version", _tracking_get_version)
 
@@ -232,7 +234,9 @@ def _store_legacy_bundle(agent_id: str, version_id: str, data: bytes) -> None:
         engine = create_async_engine(settings.database_url)
         maker = async_sessionmaker(engine, expire_on_commit=False)
         async with maker() as session:
-            version = await crud_versions.get_version(session, uuid.UUID(version_id))
+            version = await crud_versions.get_version(
+                session, uuid.UUID(version_id), tenant_id=None
+            )
             assert version is not None
             await crud_versions.attach_bundle(
                 session, version, key, hashlib.sha256(data).hexdigest()
