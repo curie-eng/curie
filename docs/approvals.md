@@ -806,9 +806,13 @@ approval answers the same `404 approval_not_found` as a nonce that matches nothi
 
 Each accepted report on a reply wire 1.6 binding queues one status-only update with
 `approval_state` `approved`, the reported `grant_state` and details, a fresh
-`delivery_id` and the approval's next `sequence`. Repeating the approval's latest report
-with the same `grant_state` and details answers `200` with `queued` true and queues
-nothing more, so a retry after a lost response is safe. Only a binding on reply wire 1.6
+`delivery_id` and the approval's next `sequence`. A report identical to any earlier
+report of the approval (same `grant_state`, `request_id`, `resource`, `level` and
+`duration`) is recognised as already recorded and answers `200` with `queued` true and
+queues nothing more, so a retry after a lost response is safe even when a later
+transition was reported in between. A connector distinguishes a genuinely new transition
+with the same state by its `request_id`. Grant updates carry the approver display name
+the approved update showed, when one was resolved. Only a binding on reply wire 1.6
 receives updates. The worker delivers each one to the approval's stored reply route, even
 after the turn that asked for the approval has completed, retrying with the same
 `delivery_id` and `sequence`. Every response carries `Cache-Control: no-store`.

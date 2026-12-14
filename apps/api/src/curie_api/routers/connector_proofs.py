@@ -555,8 +555,9 @@ async def report_approval_grant_status(
 
     Authenticated with the registration's proxy assertion; the body repeats the
     ticket's tenant, agent and connector and names its nonce. Display-only: a
-    reply wire 1.6 binding is queued one status update, and an identical repeat
-    of the latest report queues nothing more. A request that is not approved
+    reply wire 1.6 binding is queued one status update, and a report identical
+    to any earlier report of the approval is already recorded and queues
+    nothing more. A request that is not approved
     is 409 with its ``status``.
     """
     response.headers["Cache-Control"] = "no-store"

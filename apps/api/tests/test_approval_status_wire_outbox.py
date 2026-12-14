@@ -19,7 +19,7 @@ import pytest
 from _migration_support import sql_rows
 from approval_answer_support import NATIVE_A, approval_row, still_pending
 from approver_dm_support import DM_CHANNEL, dm_answer
-from approver_ticket_support import CONNECTOR, OTHER_CONNECTOR
+from approver_ticket_support import APPROVER_A, CONNECTOR, OTHER_CONNECTOR
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from curie_api.crud import hosted_connectors
 from curie_api.models import HostedConnectorRegistration
@@ -278,6 +278,65 @@ def test_grant_reports_take_the_next_sequence_with_a_fresh_delivery_id(
         "queued": True,
     }
     assert _outbox(row) == written
+
+
+def test_a_grant_report_retried_after_a_later_transition_is_already_recorded(
+    withdrawal_case: SimpleNamespace,
+) -> None:
+    case = withdrawal_case
+    row = _approved(case, "1.6")
+    assert report(case, row, "applied", **DETAILS).status_code == 200
+    assert report(case, row, "revoked").status_code == 200
+    before = _outbox(row)
+    assert [entry["sequence"] for entry in before] == [2, 3, 4]
+
+    retried = report(case, row, "applied", **DETAILS)
+
+    assert retried.status_code == 200, retried.text
+    assert retried.json() == {
+        "approval_state": "approved",
+        "grant_state": "applied",
+        "queued": True,
+    }
+    assert _outbox(row) == before
+    assert [e["sequence"] for e in before if e["payload"]["grant_state"] == "applied"] == [3]
+
+    fresh = report(case, row, "applied", **{**DETAILS, "request_id": "req-example-2"})
+
+    assert fresh.status_code == 200, fresh.text
+    assert fresh.json()["queued"] is True
+    written = _outbox(row)
+    assert [entry["sequence"] for entry in written] == [2, 3, 4, 5]
+    assert written[:3] == before
+    assert written[3]["payload"] == _payload(
+        row, 5, grant_state="applied", **{**DETAILS, "request_id": "req-example-2"}
+    )
+
+
+@pytest.mark.parametrize("name", ["Ada Example", None], ids=["named", "unnamed"])
+def test_a_grant_update_carries_the_resolved_approver_display_name(
+    withdrawal_case: SimpleNamespace,
+    name: str | None,
+) -> None:
+    case = withdrawal_case
+    row, _ = _two_requests(case, 2)
+    _opt_in(row, "1.6")
+    updated = sql_rows(
+        "UPDATE curie.principals SET display_name = :name "
+        "WHERE tenant_id = :tenant AND idp_subject = :subject RETURNING id",
+        {"name": name, "tenant": uuid.UUID(case.scope["tenant"]), "subject": APPROVER_A},
+    )
+    assert len(updated) == 1, updated
+    answered = dm_answer(case, row["id"], NATIVE_A, channel=DM_CHANNEL)
+    assert answered.status_code == 200, answered.text
+    [approved] = _outbox(row)
+    assert approved["payload"]["approver_display_name"] == name
+
+    for sequence, state in ((3, "applied"), (4, "revoked")):
+        assert report(case, row, state).status_code == 200
+        assert _outbox(row)[-1]["payload"] == _payload(
+            row, sequence, grant_state=state, approver_display_name=name
+        )
 
 
 def test_a_grant_report_from_another_tenant_or_agent_is_404_and_writes_nothing(

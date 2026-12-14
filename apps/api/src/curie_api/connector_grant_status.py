@@ -58,8 +58,10 @@ async def report_grant_status(
     """Queue the reported grant transition inside the caller's open transaction.
 
     Raises ``ConnectorApprovalRefused`` for an unknown correlation (404) or an
-    approval that is not ``approved`` (409 with its status). A repeat of the
-    approval's latest report writes nothing and answers as that report did.
+    approval that is not ``approved`` (409 with its status). A report identical
+    to any earlier report of the approval (same grant state, request id,
+    resource, level and duration) is already recorded: it writes nothing and
+    answers with that row's delivery id.
     """
     found = list(
         await session.scalars(
@@ -83,26 +85,36 @@ async def report_grant_status(
     if row.status != ApprovalStatus.approved:
         raise ConnectorApprovalRefused(409, "approval_not_approved", status=str(row.status))
 
-    latest = (
+    earlier = (
         await session.execute(
             select(ApprovalStatusOutbox.delivery_id, ApprovalStatusOutbox.payload)
             .where(ApprovalStatusOutbox.approval_id == row.id)
-            .order_by(ApprovalStatusOutbox.sequence.desc())
-            .limit(1)
+            .order_by(ApprovalStatusOutbox.sequence)
         )
-    ).first()
-    if (
-        latest is not None
-        and latest.payload.get("approval_state") == "approved"
-        and all(latest.payload.get(name) == getattr(request, name) for name in _DETAILS)
-    ):
-        return GrantStatusReport(row.id, request.grant_state, True, latest.delivery_id)
+    ).all()
+    for recorded in earlier:
+        if recorded.payload.get("approval_state") == "approved" and all(
+            recorded.payload.get(name) == getattr(request, name) for name in _DETAILS
+        ):
+            return GrantStatusReport(row.id, request.grant_state, True, recorded.delivery_id)
+    # The name the approved update showed, from the resolution row #6277 wrote;
+    # None when the binding opted into 1.6 after the approval resolved.
+    resolved_name = next(
+        (
+            recorded.payload.get("approver_display_name")
+            for recorded in earlier
+            if recorded.payload.get("approval_state") == "approved"
+            and recorded.payload.get("grant_state") is None
+        ),
+        None,
+    )
 
     delivery_id = await enqueue_approval_status(
         session,
         row.id,
         approval_state="approved",
         grant_state=request.grant_state,
+        approver_display_name=resolved_name,
         request_id=request.request_id,
         resource=request.resource,
         level=request.level,
