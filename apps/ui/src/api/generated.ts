@@ -3953,6 +3953,33 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/connector-proofs/approval-grant-status": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Report Approval Grant Status
+         * @description Report a grant transition of the approved request this connector's ticket created.
+         *
+         *     Authenticated with the registration's proxy assertion; the body repeats the
+         *     ticket's tenant, agent and connector and names its nonce. Display-only: a
+         *     reply wire 1.6 binding is queued one status update, and a report identical
+         *     to any earlier report of the approval is already recorded and queues
+         *     nothing more. A request that is not approved
+         *     is 409 with its ``status``.
+         */
+        post: operations["report_approval_grant_status_v1_connector_proofs_approval_grant_status_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/connector-proofs/approval-redemption": {
         parameters: {
             query?: never;
@@ -7067,6 +7094,66 @@ export interface components {
             approval_id: string;
             /** Grant */
             grant: string;
+        };
+        /**
+         * ApprovalGrantStatusRequest
+         * @description A grant transition of an approved request, reported by its issuing connector.
+         *
+         *     The ticket identity names the approval exactly as a withdrawal does
+         *     (ADR 0309 decision 5.2). ``grant_state`` and the optional details are
+         *     display-only: they are relayed to a reply wire 1.6 binding and carry no
+         *     authority, grant no access and change no approval.
+         */
+        ApprovalGrantStatusRequest: {
+            /**
+             * Agent Id
+             * Format: uuid
+             */
+            agent_id: string;
+            /** Connector */
+            connector: string;
+            /** Duration */
+            duration?: string | null;
+            /**
+             * Grant State
+             * @enum {string}
+             */
+            grant_state: "applied" | "revoked" | "expired" | "failed";
+            /** Level */
+            level?: string | null;
+            /** Nonce */
+            nonce: string;
+            /** Request Id */
+            request_id?: string | null;
+            /** Resource */
+            resource?: string | null;
+            /**
+             * Tenant Id
+             * Format: uuid
+             */
+            tenant_id: string;
+        };
+        /**
+         * ApprovalGrantStatusResponse
+         * @description The approval's state and the reported grant transition.
+         *
+         *     ``queued`` is True when the approval's originating binding is on reply
+         *     wire 1.6 and an update is owed for this report, whether this call or an
+         *     identical earlier report wrote it.
+         */
+        ApprovalGrantStatusResponse: {
+            /**
+             * Approval State
+             * @constant
+             */
+            approval_state: "approved";
+            /**
+             * Grant State
+             * @enum {string}
+             */
+            grant_state: "applied" | "revoked" | "expired" | "failed";
+            /** Queued */
+            queued: boolean;
         };
         /**
          * ApprovalIdentityFactsOut
@@ -25564,6 +25651,39 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content?: never;
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    report_approval_grant_status_v1_connector_proofs_approval_grant_status_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ApprovalGrantStatusRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApprovalGrantStatusResponse"];
+                };
             };
             /** @description Validation Error */
             422: {

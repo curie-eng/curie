@@ -18,7 +18,8 @@ import uuid
 from pathlib import Path
 
 import pytest
-from channel_protocol.reply import ReplyEvent
+from channel_protocol.reply import ReplyEvent, ReplyTarget, TurnCompleted
+from curie_channel_gateway.reply_route import ReplyDestination
 from curie_channel_gateway.reply_transport import MAX_ACK_BODY_BYTES, HttpReplyAdapter
 from curie_worker.approval_status_delivery import (
     MAX_ATTEMPTS,
@@ -37,13 +38,17 @@ from approval_status_fixtures import (  # noqa: E402
     ADAPTER,
     ADAPTER_SECRET,
     STALLED_BODY,
+    ConnectorSeed,
+    ConnectorWriter,
     adapter_endpoint,
+    connector_transition,
     database,
     drop_agent,
     make_due,
     outbox,
     seed_approval,
     seed_binding,
+    seed_connector_approval,
     transition,
 )
 
@@ -462,5 +467,191 @@ def test_a_refusal_whose_body_never_finishes_fails_on_its_first_attempt() -> Non
             finally:
                 await adapter.aclose()
                 await drop_agent(engine, seeded.agent_id)
+
+    asyncio.run(go())
+
+
+_WRITERS = pytest.mark.parametrize("writer", ["withdrawn", "grant-applied"])
+_ANSWER_FIELDS = (
+    "text",
+    "message",
+    "settled",
+    "nav",
+    "progress",
+    "text_mode",
+    "plain_notice",
+    "pending_approval_id",
+    "message_mode",
+)
+
+
+async def _connector_seed(
+    engine: AsyncEngine,
+    endpoint: str,
+    writer: ConnectorWriter,
+    placeholder: str | None = "msg-pause-1",
+) -> ConnectorSeed:
+    """A withdrawal needs a pending approval; a grant report an approved one."""
+    return await seed_connector_approval(
+        engine,
+        endpoint=endpoint,
+        status="pending" if writer == "withdrawn" else "approved",
+        placeholder=placeholder,
+    )
+
+
+@_WRITERS
+@pytest.mark.parametrize("placeholder", ["msg-pause-1", None], ids=["with-ref", "ref-less"])
+def test_a_connector_transition_after_turn_completed_is_delivered_status_only(
+    writer: ConnectorWriter,
+    placeholder: str | None,
+) -> None:
+    async def go() -> None:
+        async with database() as engine, adapter_endpoint() as endpoint:
+            adapter = HttpReplyAdapter({ADAPTER: ADAPTER_SECRET})
+            seed = await _connector_seed(engine, endpoint.url, writer, placeholder)
+            target = {
+                "kind": seed.seeded.kind,
+                "address": seed.seeded.address,
+                "conversation_id": "conv-example-1",
+                "reply_ref": placeholder,
+            }
+            try:
+                await adapter.emit(
+                    TurnCompleted(
+                        version="1.0",
+                        event="turn.completed",
+                        target=ReplyTarget(**target),
+                        event_id="turn-example-1",
+                        outcome="delivered",
+                    ),
+                    route=ReplyDestination(endpoint=endpoint.url, adapter=ADAPTER),
+                )
+                assert [body["event"] for body in endpoint.bodies] == ["turn.completed"]
+
+                delivery_id = await connector_transition(engine, seed, writer)
+                assert await _drain(_loop(engine, adapter)) == 1
+
+                [body] = endpoint.bodies[1:]
+                [row] = await outbox(engine, seed.approval_id)
+                assert (body["version"], body["event"]) == ("1.6", "reply.update")
+                assert body["delivery_id"] == str(delivery_id)
+                assert body["target"] == target
+                assert body["approval_status"] == row["payload"]
+                expected = ("withdrawn", None) if writer == "withdrawn" else ("approved", "applied")
+                assert (
+                    row["payload"]["approval_state"],
+                    row["payload"]["grant_state"],
+                    row["payload"]["sequence"],
+                ) == (*expected, 2)
+                assert not set(_ANSWER_FIELDS) & set(body), body
+                _EVENTS.validate_json(json.dumps(body))
+                assert (row["status"], row["attempts"]) == ("delivered", 1)
+            finally:
+                await adapter.aclose()
+                await drop_agent(engine, seed.seeded.agent_id)
+
+    asyncio.run(go())
+
+
+@_WRITERS
+def test_a_connector_transition_retries_with_the_same_delivery_id_and_sequence(
+    writer: ConnectorWriter,
+) -> None:
+    async def go() -> None:
+        async with database() as engine, adapter_endpoint() as endpoint:
+            adapter = HttpReplyAdapter({ADAPTER: ADAPTER_SECRET})
+            seed = await _connector_seed(engine, endpoint.url, writer)
+            try:
+                delivery_id = await connector_transition(engine, seed, writer)
+                endpoint.statuses = [500, 200]
+                loop = _loop(engine, adapter)
+                for _ in range(2):
+                    await make_due(engine, seed.approval_id)
+                    assert await loop.deliver_one()
+                assert [body["delivery_id"] for body in endpoint.bodies] == [
+                    str(delivery_id),
+                    str(delivery_id),
+                ]
+                assert [body["approval_status"]["sequence"] for body in endpoint.bodies] == [
+                    2,
+                    2,
+                ]
+                [row] = await outbox(engine, seed.approval_id)
+                assert (row["status"], row["attempts"]) == ("delivered", 2)
+            finally:
+                await adapter.aclose()
+                await drop_agent(engine, seed.seeded.agent_id)
+
+    asyncio.run(go())
+
+
+@_WRITERS
+@pytest.mark.parametrize("wire", ["1.5", None], ids=["to-1.5", "to-null"])
+def test_a_connector_transition_on_a_downgraded_binding_is_dropped(
+    writer: ConnectorWriter,
+    wire: str | None,
+) -> None:
+    async def go() -> None:
+        async with database() as engine, adapter_endpoint() as endpoint:
+            adapter = HttpReplyAdapter({ADAPTER: ADAPTER_SECRET})
+            seed = await _connector_seed(engine, endpoint.url, writer)
+            try:
+                await connector_transition(engine, seed, writer)
+                async with engine.begin() as connection:
+                    await connection.execute(
+                        text(
+                            "UPDATE curie.agent_channels SET reply_wire_version = :wire "
+                            "WHERE id = :id"
+                        ),
+                        {"wire": wire, "id": seed.seeded.binding_id},
+                    )
+                assert await _loop(engine, adapter).deliver_one()
+                [row] = await outbox(engine, seed.approval_id)
+                assert (row["status"], row["terminal_reason"]) == (
+                    "dropped",
+                    "wire_version_downgraded",
+                )
+                assert endpoint.bodies == []
+            finally:
+                await adapter.aclose()
+                await drop_agent(engine, seed.seeded.agent_id)
+
+    asyncio.run(go())
+
+
+@_WRITERS
+@pytest.mark.parametrize(
+    ("statuses", "sends", "reason"),
+    [([500] * (MAX_ATTEMPTS + 2), MAX_ATTEMPTS, "retry_limit"), ([422], 1, "refused")],
+    ids=["five-500s", "a-422"],
+)
+def test_a_connector_transition_fails_after_five_attempts_or_a_4xx(
+    writer: ConnectorWriter,
+    statuses: list[int],
+    sends: int,
+    reason: str,
+) -> None:
+    async def go() -> None:
+        async with database() as engine, adapter_endpoint() as endpoint:
+            adapter = HttpReplyAdapter({ADAPTER: ADAPTER_SECRET})
+            seed = await _connector_seed(engine, endpoint.url, writer)
+            try:
+                await connector_transition(engine, seed, writer)
+                endpoint.statuses = list(statuses)
+                loop = _loop(engine, adapter)
+                for _ in range(MAX_ATTEMPTS + 2):
+                    await make_due(engine, seed.approval_id)
+                    await loop.deliver_one()
+                assert len(endpoint.bodies) == sends
+                [row] = await outbox(engine, seed.approval_id)
+                assert (row["status"], row["attempts"], row["terminal_reason"]) == (
+                    "failed",
+                    sends,
+                    reason,
+                )
+            finally:
+                await adapter.aclose()
+                await drop_agent(engine, seed.seeded.agent_id)
 
     asyncio.run(go())

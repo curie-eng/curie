@@ -21,7 +21,12 @@ from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
 from fastapi.responses import JSONResponse
 from sqlalchemy.exc import IntegrityError
 
-from .. import connector_attachment_uploads, connector_redemption, connector_withdrawal
+from .. import (
+    connector_attachment_uploads,
+    connector_grant_status,
+    connector_redemption,
+    connector_withdrawal,
+)
 from ..__main__ import TLS_LISTENER_SCOPE_KEY
 from ..auth import require_internal_worker_token
 from ..config import Settings, get_settings
@@ -47,6 +52,8 @@ from ..models import Agent, HostedConnectorRegistration
 from ..schemas.connectors import (
     ApprovalGrantRegistered,
     ApprovalGrantRegistration,
+    ApprovalGrantStatusRequest,
+    ApprovalGrantStatusResponse,
     ApprovalRedemptionRequest,
     ApprovalRedemptionResponse,
     ApprovalWithdrawalRequest,
@@ -528,19 +535,56 @@ async def withdraw_approval(
         withdrawal = await connector_withdrawal.withdraw_connector_approval(
             request.app.state, proxy.registration, data,
         )
-    except connector_withdrawal.WithdrawalRefused as refused:
-        detail: str | dict[str, str] = refused.code
-        if refused.status is not None:
-            detail = {"code": refused.code, "status": refused.status}
-        raise HTTPException(
-            status_code=refused.http_status, detail=detail,
-            headers={"Cache-Control": "no-store"},
-        ) from None
+    except connector_withdrawal.ConnectorApprovalRefused as refused:
+        raise _approval_refused(refused) from None
     approval = withdrawal.approval
     if withdrawal.settled:
         await connector_withdrawal.publish_withdrawal_wake(request.app.state, approval)
     assert approval.resolved_at is not None
     return ApprovalWithdrawalResponse(status="withdrawn", resolved_at=approval.resolved_at)
+
+
+@router.post("/approval-grant-status", response_model=ApprovalGrantStatusResponse)
+async def report_approval_grant_status(
+    data: ApprovalGrantStatusRequest,
+    proxy: ProxyAuthDep,
+    request: Request,
+    response: Response,
+) -> ApprovalGrantStatusResponse:
+    """Report a grant transition of the approved request this connector's ticket created.
+
+    Authenticated with the registration's proxy assertion; the body repeats the
+    ticket's tenant, agent and connector and names its nonce. Display-only: a
+    reply wire 1.6 binding is queued one status update, and a report identical
+    to any earlier report of the approval is already recorded and queues
+    nothing more. A request that is not approved
+    is 409 with its ``status``.
+    """
+    response.headers["Cache-Control"] = "no-store"
+    try:
+        report = await connector_grant_status.record_grant_status(
+            request.app.state,
+            proxy.registration,
+            data,
+        )
+    except connector_withdrawal.ConnectorApprovalRefused as refused:
+        raise _approval_refused(refused) from None
+    return ApprovalGrantStatusResponse(
+        approval_state="approved",
+        grant_state=report.grant_state,
+        queued=report.queued,
+    )
+
+
+def _approval_refused(refused: connector_withdrawal.ConnectorApprovalRefused) -> HTTPException:
+    detail: str | dict[str, str] = refused.code
+    if refused.status is not None:
+        detail = {"code": refused.code, "status": refused.status}
+    return HTTPException(
+        status_code=refused.http_status,
+        detail=detail,
+        headers={"Cache-Control": "no-store"},
+    )
 
 
 @internal_router.post("/approval-grants", response_model=ApprovalGrantRegistered)

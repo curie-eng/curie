@@ -1,6 +1,7 @@
 """Shared fixtures for reply wire 1.6 approval status delivery tests (ADR 0309).
 
-Rows are written by the API's own ``enqueue_approval_status`` against the real
+Rows are written by the API's own writers (``enqueue_approval_status``, and the
+connector withdrawal and grant status writers that call it) against the real
 migrated Postgres the worker suite uses, and delivered by the worker's
 ``ApprovalStatusDeliveryLoop`` through the real ``HttpReplyAdapter`` to an
 in-process aiohttp endpoint. Only the channel adapter on the far side of the
@@ -13,17 +14,20 @@ from __future__ import annotations
 
 import asyncio
 import os
+import secrets
 import uuid
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
-from typing import Any
+from datetime import UTC, datetime
+from types import SimpleNamespace
+from typing import Any, Literal
 
 from aiohttp import web
 from aiohttp.test_utils import TestServer
 from curie_api.approval_status_outbox import enqueue_approval_status
 from curie_test_support.postgres import pg_connect_or_skip
-from sqlalchemy import text
+from sqlalchemy import select, text
 from sqlalchemy.ext.asyncio import AsyncEngine, async_sessionmaker, create_async_engine
 from sqlalchemy.pool import NullPool
 
@@ -106,17 +110,24 @@ async def seed_binding(
     kind: str = "webchat",
     address: str | None = None,
     adapter: str = ADAPTER,
+    tenant_id: uuid.UUID | None = None,
 ) -> Seeded:
-    """One agent with one HTTP binding on ``wire``."""
+    """One agent (of ``tenant_id``, if given) with one HTTP binding on ``wire``."""
 
     agent_id = uuid.uuid4()
     binding_id = uuid.uuid4()
     address = address or f"chat-{uuid.uuid4().hex[:12]}"
     async with engine.begin() as connection:
-        await connection.execute(
-            text("INSERT INTO curie.agents (id, name) VALUES (:id, :name)"),
-            {"id": agent_id, "name": f"status-{agent_id.hex[:8]}"},
-        )
+        if tenant_id is None:
+            await connection.execute(
+                text("INSERT INTO curie.agents (id, name) VALUES (:id, :name)"),
+                {"id": agent_id, "name": f"status-{agent_id.hex[:8]}"},
+            )
+        else:
+            await connection.execute(
+                text("INSERT INTO curie.agents (id, name, tenant_id) VALUES (:id, :name, :tenant)"),
+                {"id": agent_id, "name": f"status-{agent_id.hex[:8]}", "tenant": tenant_id},
+            )
         await connection.execute(
             text(
                 "INSERT INTO curie.agent_channels "
@@ -194,6 +205,127 @@ async def transition(
         )
 
 
+CONNECTOR = "access-example"
+ConnectorWriter = Literal["withdrawn", "grant-applied"]
+
+
+@dataclass(frozen=True)
+class ConnectorSeed:
+    """A tenant's agent, its 1.6 binding, and one connector-issued dynamic approval."""
+
+    seeded: Seeded
+    approval_id: uuid.UUID
+    registration: SimpleNamespace
+    nonce: str
+
+
+async def seed_connector_approval(
+    engine: AsyncEngine,
+    *,
+    endpoint: str,
+    status: Literal["pending", "approved"],
+    placeholder: str | None = "msg-pause-1",
+) -> ConnectorSeed:
+    """A dynamic-selection approval issued by ``CONNECTOR``'s ticket (ADR 0271).
+
+    The registration is the hosted registration's shape as the connector
+    writers read it (id, tenant, agent and connector), not a stored row.
+    """
+
+    tenant_id = uuid.uuid4()
+    async with engine.begin() as connection:
+        await connection.execute(
+            text(
+                "INSERT INTO curie.tenants (id, deployment_id, status) "
+                "VALUES (:id, :deployment, 'active')"
+            ),
+            {"id": tenant_id, "deployment": f"status-{tenant_id}"},
+        )
+    seeded = await seed_binding(engine, endpoint=endpoint, wire="1.6", tenant_id=tenant_id)
+    approval_id = await seed_approval(engine, seeded, endpoint=endpoint, placeholder=placeholder)
+    nonce = secrets.token_urlsafe(32)
+    assert len(nonce) == 43
+    async with engine.begin() as connection:
+        # Only the enforcing answer owner may approve a dynamic row (0156); it
+        # sets this transaction-local gate before its update.
+        await connection.execute(
+            text("SELECT set_config('curie.approval_selection_enforced', 'v1', true)")
+        )
+        await connection.execute(
+            text(
+                "UPDATE curie.approvals SET status = :status, selection_mode = 'dynamic', "
+                "selection_requester = CAST(:requester AS jsonb), "
+                "selection_connector = :connector, selection_tool = 'grant_access', "
+                "selection_key_id = 'selector-key-1', selection_nonce = :nonce, "
+                "selection_arguments_sha256 = :digest, "
+                "selected_approvers = CAST(:approvers AS jsonb) "
+                "WHERE id = :id"
+            ),
+            {
+                "id": approval_id,
+                "status": status,
+                "requester": '{"subject": "requester-example"}',
+                "connector": CONNECTOR,
+                "nonce": nonce,
+                "digest": "0" * 64,
+                "approvers": '[{"subject": "approver-example"}]',
+            },
+        )
+    registration = SimpleNamespace(
+        id=uuid.uuid4(),
+        tenant_id=tenant_id,
+        agent_id=seeded.agent_id,
+        connector=CONNECTOR,
+    )
+    return ConnectorSeed(seeded, approval_id, registration, nonce)
+
+
+async def connector_transition(
+    engine: AsyncEngine, seed: ConnectorSeed, writer: ConnectorWriter
+) -> uuid.UUID:
+    """Commit one transition through the API's own connector writer; its delivery id.
+
+    ``withdrawn`` settles the pending approval with ``settle_withdrawn`` under
+    its row lock; ``grant-applied`` reports an ``applied`` grant with
+    ``report_grant_status``. Imported here so the module collects on a tree
+    that predates them.
+    """
+
+    from curie_api.connector_grant_status import report_grant_status
+    from curie_api.connector_withdrawal import settle_withdrawn
+    from curie_api.models import Approval
+    from curie_api.schemas.connectors import ApprovalGrantStatusRequest
+
+    sessions = async_sessionmaker(engine, expire_on_commit=False)
+    async with sessions() as session, session.begin():
+        if writer == "withdrawn":
+            row = (
+                await session.execute(
+                    select(Approval).where(Approval.id == seed.approval_id).with_for_update()
+                )
+            ).scalar_one()
+            await settle_withdrawn(
+                session, row, seed.registration, now=datetime.now(UTC).replace(tzinfo=None)
+            )
+        else:
+            report = await report_grant_status(
+                session,
+                seed.registration,
+                ApprovalGrantStatusRequest(
+                    tenant_id=seed.registration.tenant_id,
+                    agent_id=seed.registration.agent_id,
+                    connector=CONNECTOR,
+                    nonce=seed.nonce,
+                    grant_state="applied",
+                ),
+                runtime=None,
+            )
+            assert report.queued
+    rows = await outbox(engine, seed.approval_id)
+    assert len(rows) == 1, rows
+    return uuid.UUID(str(rows[0]["delivery_id"]))
+
+
 async def outbox(engine: AsyncEngine, approval_id: uuid.UUID) -> list[dict[str, Any]]:
     async with engine.connect() as connection:
         rows = await connection.execute(
@@ -228,4 +360,14 @@ async def drop_agent(engine: AsyncEngine, agent_id: uuid.UUID) -> None:
         await connection.execute(
             text("DELETE FROM curie.agent_channels WHERE agent_id = :id"), {"id": agent_id}
         )
-        await connection.execute(text("DELETE FROM curie.agents WHERE id = :id"), {"id": agent_id})
+        tenant_id = (
+            await connection.execute(
+                text("DELETE FROM curie.agents WHERE id = :id RETURNING tenant_id"),
+                {"id": agent_id},
+            )
+        ).scalar_one_or_none()
+        # Only a tenant ``seed_connector_approval`` created; never the default one.
+        await connection.execute(
+            text("DELETE FROM curie.tenants WHERE id = :id AND deployment_id = :deployment"),
+            {"id": tenant_id, "deployment": f"status-{tenant_id}"},
+        )

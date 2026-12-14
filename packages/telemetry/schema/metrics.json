@@ -1648,6 +1648,7 @@
           "/v1/connector-proofs/exchange",
           "/v1/connector-proofs/approval-redemption",
           "/v1/connector-proofs/approval-withdrawal",
+          "/v1/connector-proofs/approval-grant-status",
           "/v1/connector-proofs/peer-exchange",
           "/v1/internal/connector-proofs/approval-grants",
           "/forges/credentials/health",
@@ -1693,7 +1694,7 @@
           "5xx"
         ]
       },
-      "cardinality_bound": 11480
+      "cardinality_bound": 11520
     },
     "curie.http.server.request.duration": {
       "type": "histogram",
@@ -1969,6 +1970,7 @@
           "/v1/connector-proofs/exchange",
           "/v1/connector-proofs/approval-redemption",
           "/v1/connector-proofs/approval-withdrawal",
+          "/v1/connector-proofs/approval-grant-status",
           "/v1/connector-proofs/peer-exchange",
           "/v1/internal/connector-proofs/approval-grants",
           "/forges/credentials/health",
@@ -2014,7 +2016,7 @@
           "5xx"
         ]
       },
-      "cardinality_bound": 11480
+      "cardinality_bound": 11520
     },
     "curie.http.server.active": {
       "type": "up_down_counter",
@@ -2290,6 +2292,7 @@
           "/v1/connector-proofs/exchange",
           "/v1/connector-proofs/approval-redemption",
           "/v1/connector-proofs/approval-withdrawal",
+          "/v1/connector-proofs/approval-grant-status",
           "/v1/connector-proofs/peer-exchange",
           "/v1/internal/connector-proofs/approval-grants",
           "/forges/credentials/health",
@@ -2328,7 +2331,7 @@
           "OTHER"
         ]
       },
-      "cardinality_bound": 2296
+      "cardinality_bound": 2304
     },
     "curie.background.loop": {
       "type": "counter",

@@ -18,9 +18,10 @@ answer, expiry and other withdrawal on the approval row lock, so exactly one
 terminal outcome wins and an earlier one is never overwritten. A sealed row
 (HTTP identity) changes under the identity writer and is resealed in the same
 commit, exactly like ``identity.http_approval.expire_http_approval``. The
-winning transaction clears reminders and appends one ``withdrawn`` audit row.
-``settle_withdrawn`` is the in-transaction step a later status-delivery
-outbox hooks into. No grant can follow: only ``approved`` rows mint or redeem.
+winning transaction clears reminders, appends one ``withdrawn`` audit row and,
+through ``settle_withdrawn``, queues the status-only ``withdrawn`` update a
+reply wire 1.6 binding is owed (ADR 0309 decision 4.2). No grant can follow:
+only ``approved`` rows mint or redeem.
 
 The wake is published after the commit through ``ResumeQueue.enqueue_approval``,
 the same publisher answers and expiry use. A failed or unknown publish leaves
@@ -41,6 +42,7 @@ from sqlalchemy import and_, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from . import identity_fence
+from .approval_status_outbox import enqueue_approval_status
 from .connector_proofs import connector_audience
 from .crud import approvals as approvals_crud
 from .identity.http_approval import (
@@ -51,14 +53,14 @@ from .identity.http_approval import (
 from .identity.http_invocation import HttpInvocationRuntime
 from .models import Approval, ApprovalAuditEntry, ApprovalStatus, HostedConnectorRegistration
 from .resumequeue import approval_trace_context
-from .schemas.connectors import ApprovalWithdrawalRequest
+from .schemas.connectors import ApprovalTicketReference, ApprovalWithdrawalRequest
 
 logger = logging.getLogger(__name__)
 
 AUTHORIZER = "ConnectorWithdrawal"
 
 
-class WithdrawalRefused(Exception):  # noqa: N818 - a bounded answer, not a fault.
+class ConnectorApprovalRefused(Exception):  # noqa: N818 - a bounded answer, not a fault.
     """A refusal that changed nothing. ``status`` is the terminal state it met, if any."""
 
     def __init__(self, http_status: int, code: str, *, status: str | None = None) -> None:
@@ -80,7 +82,7 @@ def _now() -> datetime:
     return datetime.now(UTC).replace(tzinfo=None)
 
 
-def _correlated(registration: HostedConnectorRegistration, nonce: str) -> Any:
+def correlated_approval(registration: HostedConnectorRegistration, nonce: str) -> Any:
     """The stored correlation of exactly one issued request (#6310 decision 2)."""
     connector = registration.connector
     return and_(
@@ -101,8 +103,8 @@ def _correlated(registration: HostedConnectorRegistration, nonce: str) -> Any:
     )
 
 
-def _bound(
-    registration: HostedConnectorRegistration, request: ApprovalWithdrawalRequest,
+def require_bound(
+    registration: HostedConnectorRegistration, request: ApprovalTicketReference,
 ) -> None:
     """The request repeats the authenticated registration's own identity."""
     if (
@@ -110,19 +112,21 @@ def _bound(
         or request.agent_id != registration.agent_id
         or request.connector != registration.connector
     ):
-        raise WithdrawalRefused(403, "binding_mismatch")
+        raise ConnectorApprovalRefused(403, "binding_mismatch")
 
 
 async def _locate(
     session: AsyncSession, registration: HostedConnectorRegistration, nonce: str,
 ) -> uuid.UUID:
     found = list(
-        await session.scalars(select(Approval.id).where(_correlated(registration, nonce)).limit(2))
+        await session.scalars(
+            select(Approval.id).where(correlated_approval(registration, nonce)).limit(2)
+        )
     )
     # The nonce is single use per agent (``approvals_*_nonce_key``); two rows
     # would mean the stored correlation is ambiguous, so neither is touched.
     if len(found) != 1:
-        raise WithdrawalRefused(404, "approval_not_found")
+        raise ConnectorApprovalRefused(404, "approval_not_found")
     return found[0]
 
 
@@ -133,13 +137,13 @@ async def _locked(
     row = (
         await session.execute(
             select(Approval)
-            .where(Approval.id == approval_id, _correlated(registration, nonce))
+            .where(Approval.id == approval_id, correlated_approval(registration, nonce))
             .with_for_update()
             .execution_options(populate_existing=True)
         )
     ).scalar_one_or_none()
     if row is None:
-        raise WithdrawalRefused(404, "approval_not_found")
+        raise ConnectorApprovalRefused(404, "approval_not_found")
     return row
 
 
@@ -148,22 +152,23 @@ def _admit(row: Approval, now: datetime) -> bool:
     if row.status == ApprovalStatus.withdrawn:
         return False
     if row.status != ApprovalStatus.pending:
-        raise WithdrawalRefused(409, "approval_settled", status=str(row.status))
+        raise ConnectorApprovalRefused(409, "approval_settled", status=str(row.status))
     if row.expires_at is not None and row.expires_at <= now:
         # The deadline already decided it; the expiry owner records that.
-        raise WithdrawalRefused(409, "approval_settled", status=ApprovalStatus.expired)
+        raise ConnectorApprovalRefused(409, "approval_settled", status=ApprovalStatus.expired)
     return True
 
 
-def settle_withdrawn(
+async def settle_withdrawn(
     session: AsyncSession, row: Approval, registration: HostedConnectorRegistration,
     *, now: datetime,
 ) -> None:
     """Record the withdrawal on a locked pending row inside the caller's transaction.
 
     Clears reminders and leaves the wake owed (``resumed_at`` NULL). Names no
-    resolver: the requester is never recorded as an approver. A status
-    delivery outbox (ADR 0309) adds its row here, in this same transaction.
+    resolver: the requester is never recorded as an approver. The status
+    update a reply wire 1.6 binding is owed (ADR 0309) is queued here, in this
+    same transaction.
     """
     row.status = ApprovalStatus.withdrawn
     row.next_remind_at = None
@@ -182,6 +187,7 @@ def settle_withdrawn(
             "correlation": "selection" if row.selection_mode == "dynamic" else "source",
         },
     ))
+    await enqueue_approval_status(session, row.id, approval_state="withdrawn")
 
 
 async def _withdraw_sealed(
@@ -195,10 +201,10 @@ async def _withdraw_sealed(
             now = _now()
             saved = verified_capsule(runtime, row)
             if saved is None:
-                raise WithdrawalRefused(503, "authority_unavailable")
+                raise ConnectorApprovalRefused(503, "authority_unavailable")
             if not _admit(row, now):
                 return Withdrawal(row, settled=False)
-            settle_withdrawn(writer, row, registration, now=now)
+            await settle_withdrawn(writer, row, registration, now=now)
             await writer.flush()
             resealed = saved.model_dump()
             resealed.update(
@@ -225,12 +231,12 @@ async def _withdraw_legacy(
         now = _now()
         if row.identity_context is not None:
             # Sealed since it was located: the sealing owner must change it.
-            raise WithdrawalRefused(503, "authority_unavailable")
+            raise ConnectorApprovalRefused(503, "authority_unavailable")
         if not _admit(row, now):
             return Withdrawal(row, settled=False)
         if await approval_is_selected(session, row, runtime=runtime):
-            raise WithdrawalRefused(503, "authority_unavailable")
-        settle_withdrawn(session, row, registration, now=now)
+            raise ConnectorApprovalRefused(503, "authority_unavailable")
+        await settle_withdrawn(session, row, registration, now=now)
     return Withdrawal(row, settled=True)
 
 
@@ -239,19 +245,19 @@ async def withdraw_connector_approval(
 ) -> Withdrawal:
     """Withdraw the one pending approval this connector's ticket created, once.
 
-    Raises ``WithdrawalRefused`` with nothing changed for a mismatched identity
+    Raises ``ConnectorApprovalRefused`` with nothing changed for a mismatched identity
     (403), an unknown correlation (404), a different terminal outcome (409) or
     unavailable identity authority (503). A repeat of a committed withdrawal
     returns it again with ``settled`` False and writes nothing.
     """
-    _bound(registration, request)
+    require_bound(registration, request)
     try:
         return await _withdraw(state, registration, request)
-    except WithdrawalRefused:
+    except ConnectorApprovalRefused:
         raise
     except Exception as error:  # noqa: BLE001 - SQL, fence and provider details never cross.
         logger.warning("approval withdrawal unavailable (%s)", type(error).__name__)
-        raise WithdrawalRefused(503, "authority_unavailable") from None
+        raise ConnectorApprovalRefused(503, "authority_unavailable") from None
 
 
 async def _withdraw(
@@ -268,7 +274,7 @@ async def _withdraw(
         )
     if sealed:
         if type(runtime) is not HttpInvocationRuntime:
-            raise WithdrawalRefused(503, "authority_unavailable")
+            raise ConnectorApprovalRefused(503, "authority_unavailable")
         return await _withdraw_sealed(
             factory, state.valkey, runtime, approval_id, registration, request.nonce,
         )
