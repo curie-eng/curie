@@ -27,12 +27,14 @@ protected record one reader session shows.
 
 from __future__ import annotations
 
+import uuid
 from collections.abc import Awaitable, Callable
 from typing import Annotated, Any
 
 from curie_protected_hooks.source_policy_sql import SourceGate, SourcePolicySnapshot
 from fastapi import APIRouter, Depends, Path, Query, Request
 from fastapi.responses import JSONResponse
+from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncEngine
 
 from .. import hook_source_signing
@@ -110,12 +112,34 @@ def _stores(request: Request) -> tuple[SourceGate, AsyncEngine]:
     return gate, engine
 
 
+async def _require_principal_agent(
+    engine: AsyncEngine, agent_id: str, tenant_id: uuid.UUID
+) -> None:
+    """Verify tenant ownership before acquiring an administration slot or loading runtime files."""
+    try:
+        agent_uuid = uuid.UUID(agent_id)
+    except ValueError:
+        raise SourceAdminError("source_agent_not_found", 404) from None
+    async with engine.connect() as conn:
+        found = await conn.scalar(
+            text("SELECT 1 FROM curie.agents WHERE id = :agent_id AND tenant_id = :tenant_id"),
+            {"agent_id": agent_uuid, "tenant_id": tenant_id},
+        )
+    if found is None:
+        raise SourceAdminError("source_agent_not_found", 404)
+
+
 async def _mutate(
     request: Request,
+    agent_id: str,
+    tenant_id: uuid.UUID | None,
     run: Callable[[SourceMutationCoordinator], Awaitable[SourcePolicySnapshot]],
     references: tuple[str, str, str] | None = None,
 ) -> SourcePolicySnapshot:
     """Steps 2 through 7 of the SOURCE-3 mutation order, @spec PROTECTED-HOOK-SOURCE-3/6/10."""
+    gate, engine = _stores(request)
+    if tenant_id is not None:
+        await _require_principal_agent(engine, agent_id, tenant_id)
     directory = get_settings().protected_runtime_dir
     if not directory:
         raise SourceAdminError("runtime_unavailable", 503)
@@ -127,7 +151,6 @@ async def _mutate(
         authority = ProvisionedSourceAuthority(runtime, slot)
         if references is not None:
             authority.check_references(*references)
-        gate, engine = _stores(request)
         coordinator = SourceMutationCoordinator(
             gate,
             engine,
@@ -167,7 +190,11 @@ async def get_source_policy(
     responses=_REFERENCE_REFUSALS,
 )
 async def put_source_policy(
-    agent_id: AgentPath, hook: HookPath, body: HookSourcePolicyWrite, request: Request
+    agent_id: AgentPath,
+    hook: HookPath,
+    body: HookSourcePolicyWrite,
+    request: Request,
+    tenant_id: CallerTenantDep,
 ) -> JSONResponse:
     """Target mandatory read-only protected delivery under the deployment's runtime.
 
@@ -188,8 +215,15 @@ async def put_source_policy(
     try:
         policy = await _mutate(
             request,
+            agent_id,
+            tenant_id,
             lambda coordinator: coordinator.mutate(
-                agent_id, hook, body.expected_generation, body.operation_id, target
+                agent_id,
+                hook,
+                body.expected_generation,
+                body.operation_id,
+                target,
+                tenant_id=tenant_id,
             ),
             (body.runtime_id, body.qualification_id, body.bundle_digest),
         )
@@ -208,6 +242,7 @@ async def delete_source_policy(
     hook: HookPath,
     cas: Annotated[HookSourcePolicyMutation, Query()],
     request: Request,
+    tenant_id: CallerTenantDep,
 ) -> JSONResponse:
     """Commit and publish the ordinary tombstone.
 
@@ -219,8 +254,10 @@ async def delete_source_policy(
     try:
         policy = await _mutate(
             request,
+            agent_id,
+            tenant_id,
             lambda coordinator: coordinator.remove(
-                agent_id, hook, cas.expected_generation, cas.operation_id
+                agent_id, hook, cas.expected_generation, cas.operation_id, tenant_id=tenant_id
             ),
         )
     except SourceAdminError as error:
@@ -234,7 +271,11 @@ async def delete_source_policy(
     responses=_REFERENCE_REFUSALS,
 )
 async def rotate_source_policy(
-    agent_id: AgentPath, hook: HookPath, body: HookSourcePolicyMutation, request: Request
+    agent_id: AgentPath,
+    hook: HookPath,
+    body: HookSourcePolicyMutation,
+    request: Request,
+    tenant_id: CallerTenantDep,
 ) -> JSONResponse:
     """Allocate and publish a fresh generation for the current protected target.
 
@@ -244,8 +285,10 @@ async def rotate_source_policy(
     try:
         policy = await _mutate(
             request,
+            agent_id,
+            tenant_id,
             lambda coordinator: coordinator.rotate(
-                agent_id, hook, body.expected_generation, body.operation_id
+                agent_id, hook, body.expected_generation, body.operation_id, tenant_id=tenant_id
             ),
         )
     except SourceAdminError as error:

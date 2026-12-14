@@ -40,9 +40,10 @@ from curie_upgrade_pause import PAUSE_LEASE_S, marker_keys, renew_pause
 from redis.asyncio import Redis
 from redis.asyncio.retry import Retry
 from redis.backoff import NoBackoff
-from sqlalchemy import text
-from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine
+from sqlalchemy import event, text
+from sqlalchemy.ext.asyncio import AsyncEngine, async_sessionmaker, create_async_engine
 
+from . import coworker_backfill
 from .config import get_settings
 from .db import SCHEMA
 
@@ -58,6 +59,7 @@ _KINDS_RESOURCE = "revision_kinds.json"
 POSTGRES_ATTEMPTS = 60
 POSTGRES_RETRY_S = 2
 POSTGRES_CONNECT_TIMEOUT_S = 2
+PHASE1_BACKFILL_LOCK_TIMEOUT_MS = 15_000
 PAUSE_RENEW_INTERVAL_S = 100
 _PAUSE_ENV = (
     "VALKEY_HOST",
@@ -501,6 +503,44 @@ def _report_upgrade(decision: CompatDecision) -> int:
     return 2 if decision.action == "refuse" else 0
 
 
+async def _run_coworker_backfill_phase1() -> bool:
+    engine: AsyncEngine | None = None
+    try:
+        lock_timeout_ms = max(1, int(PHASE1_BACKFILL_LOCK_TIMEOUT_MS))
+        engine = create_async_engine(
+            get_settings().database_url,
+            pool_size=1,
+            max_overflow=0,
+            connect_args={"timeout": POSTGRES_CONNECT_TIMEOUT_S},
+        )
+
+        def _set_lock_timeout(dbapi_connection: Any, _connection_record: Any) -> None:
+            dbapi_connection.run_async(
+                lambda connection: connection.execute(
+                    f"SET lock_timeout = '{lock_timeout_ms}ms'"
+                )
+            )
+
+        event.listen(engine.sync_engine, "connect", _set_lock_timeout)
+        sessions = async_sessionmaker(engine, expire_on_commit=False)
+        await coworker_backfill.backfill_agents_phase1(sessions)
+        return True
+    except Exception as error:  # noqa: BLE001 - redact driver and credential details
+        print(
+            f"Co-worker team Phase 1 backfill failed; error class: {type(error).__name__}",
+            file=sys.stderr,
+            flush=True,
+        )
+        return False
+    finally:
+        if engine is not None:
+            try:
+                async with asyncio.timeout(5):
+                    await engine.dispose()
+            except Exception:  # noqa: BLE001 - redact cleanup driver details
+                pass
+
+
 async def upgrade_with_pause(*, forward_only: bool) -> int:
     """Own readiness, renewal and guarded migration for the whole Job lifetime."""
     if not all(name in os.environ for name in _PAUSE_ENV):
@@ -509,6 +549,10 @@ async def upgrade_with_pause(*, forward_only: bool) -> int:
         decision = await asyncio.to_thread(
             apply_upgrade, forward_only=forward_only, before_apply=lambda: None
         )
+        if decision.outcome in {"applied", "already_at_head"}:
+            if not await _run_coworker_backfill_phase1():
+                print(json.dumps(render_decision(decision), sort_keys=True))
+                return 1
         return _report_upgrade(decision)
 
     try:
@@ -572,6 +616,14 @@ async def upgrade_with_pause(*, forward_only: bool) -> int:
             print(json.dumps(render_decision(decision), sort_keys=True))
             authority.report_loss()
             return 1
+        if decision.outcome in {"applied", "already_at_head"}:
+            if not await _run_coworker_backfill_phase1():
+                print(json.dumps(render_decision(decision), sort_keys=True))
+                return 1
+            if not authority.valid():
+                print(json.dumps(render_decision(decision), sort_keys=True))
+                authority.report_loss()
+                return 1
         return _report_upgrade(decision)
     finally:
         for task in tasks:

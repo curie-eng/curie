@@ -712,6 +712,18 @@ the recorded bot installation, by the selected person, under every ADR 0271 chec
 principals and email replies are refused. The requester's thread gets a non-interactive
 pending notice and the outcome.
 
+When an `approver_dm` approval originates from a restricted email binding under answer policy
+version 2 ([ADR 0306](adr/0306-http-approvers-need-no-invocation-access.md)), the API resolves
+the Slack approver's verified identity-provider email server-side and checks it against the
+originating binding's `allowed_approvers` list at answer time and on every resume check. The
+answer and resume fail closed when no verified email resolves, when that email is not listed,
+or when `allowed_approvers` is empty; an open `allowed_approvers` (`null`) adds no binding
+restriction. Pending version 1 approvals retain the live caller intersection unchanged. To let
+a cross-channel Slack DM approver answer on a restricted email binding, migrate to answer
+policy version 2, list the approver's verified email in `allowed_approvers` through
+`PUT /agents/{agent_id}/channels/approvers`, cancel any stranded version 1 approval, and issue
+a new request.
+
 Rollout is readers first. API, worker, dispatcher and CLI versions from before ADR 0272
 refuse the mode, so roll the release out everywhere and drain old card writers before any
 operator writes an `approver_dm` route. The worker creates a DM approval only when

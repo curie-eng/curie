@@ -19,6 +19,7 @@ from typing import Any
 
 import pytest
 from curie_api.config import get_settings
+from curie_api.coworker_policy import AdmissionSignal
 from curie_api.forges.hosts import github_issue_ref, repository_ref
 from curie_api.github_app import _RESOLVERS
 from curie_api.main import create_app
@@ -171,6 +172,7 @@ def _facts(agent_id: str, issue_number: int) -> SimpleNamespace:
         requester="U0REQUEST1",
         request_id=uuid.uuid4(),
         trigger_label=None,
+        admission_signal=AdmissionSignal("manual_api"),
     )
 
 

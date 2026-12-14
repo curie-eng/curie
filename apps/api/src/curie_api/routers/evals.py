@@ -16,7 +16,7 @@ from curie_api.schemas.evals import (
     EvalTriggerResult,
 )
 
-from ..auth import require_api_key, require_non_principal_administrator
+from ..auth import CallerTenantDep, require_api_key, require_non_principal_administrator
 from ..config import get_settings
 from ..deps import EvalQueueDep, GitHubReporterDep, LangfuseDep, SessionDep
 from ..evalqueue import now_iso
@@ -65,18 +65,21 @@ def _stream_trace_window(stream_id: str) -> datetime | None:
 
 @router.post("/trigger", response_model=EvalTriggerResult)
 async def trigger_eval(
-    body: EvalTriggerRequest, session: SessionDep, queue: EvalQueueDep
+    body: EvalTriggerRequest,
+    session: SessionDep,
+    queue: EvalQueueDep,
+    tenant_id: CallerTenantDep,
 ) -> EvalTriggerResult:
     # On-demand sibling of the git-push eval fan-out (gitflow.process_push):
     # enqueue the SAME EvalJob onto curie:evals, minus the push-only
     # gate. This does NOT parse the eval-case format (worker/CLI concern); it
     # only resolves and emits agent_id/version_id/sha/suite/bundle_ref.
-    agent = await crud_agents.get_agent(session, body.agent_id)
+    agent = await crud_agents.get_agent(session, body.agent_id, tenant_id=tenant_id)
     if agent is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "agent not found")
 
     if body.version_id is not None:
-        version = await crud_versions.get_version(session, body.version_id)
+        version = await crud_versions.get_version(session, body.version_id, tenant_id=tenant_id)
         if version is None or version.agent_id != agent.id:
             raise HTTPException(
                 status.HTTP_404_NOT_FOUND, "version not found for this agent"
@@ -91,7 +94,9 @@ async def trigger_eval(
                 status.HTTP_404_NOT_FOUND,
                 "agent has no active dev deployment to evaluate",
             )
-        version = await crud_versions.get_version(session, deployment.version_id)
+        version = await crud_versions.get_version(
+            session, deployment.version_id, tenant_id=tenant_id
+        )
         if version is None:
             raise HTTPException(
                 status.HTTP_404_NOT_FOUND, "deployed version not found"
@@ -179,7 +184,11 @@ async def eval_matrix(
     return build_matrix(traces, suite, versions)
 
 
-@router.post("/report", response_model=EvalReportResult)
+@router.post(
+    "/report",
+    response_model=EvalReportResult,
+    dependencies=[Depends(require_non_principal_administrator)],
+)
 async def report_eval(
     report: EvalReportBody, reporter: GitHubReporterDep
 ) -> EvalReportResult:

@@ -1348,7 +1348,7 @@ def test_newer_ci_failure_and_always_answer_race_without_deadlock(cutover_env: N
             assert isinstance(proposed, factory_decisions.DecisionPending)
             decision_view = proposed.view
 
-        observer_has_team_share = asyncio.Event()
+        observer_has_item_lock = asyncio.Event()
         newer_head = "deadbeef" + "0" * 32
         newer_admission = ScheduledAdmission(
             repository=REPOSITORY,
@@ -1376,7 +1376,9 @@ def test_newer_ci_failure_and_always_answer_race_without_deadlock(cutover_env: N
                     )
                 if waiting and waiting >= 1:
                     return
-            raise AssertionError("apply_decision did not block waiting on coworker_teams lock")
+            raise AssertionError(
+                "apply_decision did not block waiting on factory_scheduled_items lock"
+            )
 
         async def run_observer() -> None:
             async with sessions() as session:
@@ -1387,11 +1389,12 @@ def test_newer_ci_failure_and_always_answer_race_without_deadlock(cutover_env: N
                     .where(Agent.id == agent_id)
                     .with_for_update(read=True, key_share=True)
                 )
+                await factory_scheduled_intake.ScheduledItems.lock(session, [newer_admission])
+                observer_has_item_lock.set()
+                await wait_for_blocked_locker(holder_pid)
                 current = await PostgresPolicySettings(sessions).resolve_in(
                     session, agent_id, PILOT
                 )
-                observer_has_team_share.set()
-                await wait_for_blocked_locker(holder_pid)
                 admit = factory_scheduled_intake.ScheduledItems(
                     sessions,
                     agent_id=agent_id,
@@ -1399,12 +1402,11 @@ def test_newer_ci_failure_and_always_answer_race_without_deadlock(cutover_env: N
                     policy=current,
                     wrapper_created_at=newer_failed_at,
                 )
-                await admit.lock(session, [newer_admission])
                 await admit.write(session, newer_admission)
                 await session.commit()
 
         async def run_apply() -> factory_decisions.ApplyOutcome:
-            await observer_has_team_share.wait()
+            await observer_has_item_lock.wait()
             return await factory_decisions.apply_decision(
                 sessions,
                 Decision(

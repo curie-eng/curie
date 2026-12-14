@@ -92,7 +92,12 @@ from .. import (
 )
 from ..admission import AdmissionDecision
 from ..approval_auth import PlatformOrAdapter, platform_key_or_adapter
-from ..auth import require_api_key, require_platform_key, verify_platform_key
+from ..auth import (
+    require_api_key,
+    require_non_principal_administrator,
+    require_platform_key,
+    verify_platform_key,
+)
 from ..channel_token import CHANNEL_ENQUEUE_SCOPE
 from ..config import get_settings
 from ..delivery import (
@@ -328,7 +333,9 @@ async def _resolve_binding(
     """
 
     try:
-        return await crud_channels.binding_for_route(session, kind, adapter, address)
+        return await crud_channels.binding_for_route(
+            session, kind, adapter, address, tenant_id=None
+        )
     except crud_channels.AmbiguousRoute as exc:
         raise _ambiguous(exc) from exc
 
@@ -420,7 +427,7 @@ async def mint_channel_token(
         # reads as unserved too.
         try:
             unlocked_row = await crud_channels.binding_for_route(
-                session, data.kind, data.adapter, data.address
+                session, data.kind, data.adapter, data.address, tenant_id=None
             )
         except crud_channels.AmbiguousRoute:
             unlocked_row = None
@@ -436,7 +443,12 @@ async def mint_channel_token(
     # for a row the adapter (or the platform key) actually serves.
     try:
         row = await crud_channels.binding_for_route(
-            session, data.kind, data.adapter, data.address, for_update=True
+            session,
+            data.kind,
+            data.adapter,
+            data.address,
+            for_update=True,
+            tenant_id=caller.tenant_id,
         )
     except crud_channels.AmbiguousRoute as exc:
         raise _ambiguous(exc) from exc
@@ -1094,7 +1106,7 @@ async def is_factory_slack_root(data: SlackRootIn, session: SessionDep, response
     "/admission",
     response_model=AdmissionOut,
     response_model_exclude_none=True,
-    dependencies=[Depends(require_api_key)],
+    dependencies=[Depends(require_api_key), Depends(require_non_principal_administrator)],
 )
 async def check_admission(
     data: AdmissionIn, session: SessionDep, response: Response
@@ -1118,7 +1130,9 @@ async def check_admission(
 
     response.headers["Cache-Control"] = "private, no-store"
     await identity_fence.lock_identity_reader(session)
-    row = await crud_channels.binding_for_route(session, data.kind, data.adapter, data.address)
+    row = await crud_channels.binding_for_route(
+        session, data.kind, data.adapter, data.address, tenant_id=None
+    )
 
     def on_list_refusal(decision: AdmissionDecision) -> None:
         """@spec COMMON-ADMISSION-EXTRACTION-3"""

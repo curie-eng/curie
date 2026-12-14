@@ -85,7 +85,7 @@ async def _adopt_publication_replay(
         and (data.work_item_request_id is None or data.work_item_runtime_epoch is None)
     ):
         raise PublicationReplayConflict("publication replay has a different execution request")
-    deployment = await get_deployment(session, data.deployment_id)
+    deployment = await get_deployment(session, data.deployment_id, tenant_id=None)
     if deployment is None:
         raise LookupError("deployment not found")
     review_origin = await session.scalar(
@@ -176,7 +176,7 @@ async def _require_current_publication_workspace(
     """Authorize the request against current deployment and thread policy."""
 
     if deployment is None:
-        deployment = await get_deployment(session, data.deployment_id)
+        deployment = await get_deployment(session, data.deployment_id, tenant_id=None)
     if deployment is None:
         raise LookupError("deployment not found")
     thread_workspace = await get_thread_workspace(
@@ -479,7 +479,7 @@ async def create_publication(
         data,
         conversation_id=workspace_conversation_id,
     )
-    agent = await get_agent(session, deployment.agent_id)
+    agent = await get_agent(session, deployment.agent_id, tenant_id=None)
     if agent is None:
         raise LookupError("agent not found")
     auto = agent.publication_policy == POLICY_AUTO
@@ -505,7 +505,7 @@ async def create_publication(
     if record_scope is not None:
         await record_scope(deployment.agent_id, workspace_conversation_id)
     conversations = fence_key_forms(workspace_conversation_id)
-    locked_scope_policy = await factory_publication_scope.lock_scope_policy(
+    await factory_publication_scope.lock_scope_agent(
         session,
         agent_id=deployment.agent_id,
         conversations=conversations,
@@ -530,7 +530,6 @@ async def create_publication(
         conversations=conversations,
         base_sha=data.base_sha,
         patch=patch,
-        locked_policy=locked_scope_policy,
     )
     lineage = await select_thread_publication_lineage(
         session,
@@ -575,6 +574,7 @@ async def create_publication(
                 data.reply_channel,
                 agent_id=deployment.agent_id,
                 for_update=True,
+                tenant_id=agent.tenant_id,
             )
         except AmbiguousRoute:
             binding = None

@@ -26,6 +26,7 @@ import pytest
 from aci_protocol import ApprovalRequest
 from curie_api import approval_principal, factory_ci, factory_decisions, workitem_outcomes
 from curie_api.config import get_settings
+from curie_api.coworker_policy import AdmissionSignal
 from curie_api.crud import approvals as crud_approvals
 from curie_api.crud import lineages as crud_lineages
 from curie_api.crud import publication_queries as crud_publication_queries
@@ -278,6 +279,7 @@ def _facts(
         "request_id": uuid.uuid4(),
         "base": ResolvedBase(branch="main", source="default", commit=BASE_SHA),
         "trigger_label": None,
+        "admission_signal": AdmissionSignal("manual_api"),
     }
     values.update(overrides)
     return SimpleNamespace(**values)
@@ -548,7 +550,9 @@ async def _first_parent_proof(
         verify_publication_commit,
     )
 
-    publication = await crud_publication_queries.get_publication(session, uuid.UUID(publication_id))
+    publication = await crud_publication_queries.get_publication(
+        session, uuid.UUID(publication_id), tenant_id=None
+    )
     assert publication is not None
     parent = parent_sha or publication.expected_prior_head
 
@@ -2322,6 +2326,12 @@ def test_list_and_detail_show_stamped_team_and_work_type(
         item.work_type_id = work_type_id
         item.work_type_source = "admitted"
         item.autonomy_level_at_intake = 3
+        plain_item = await session.get(WorkItem, plain.work_item_id)
+        assert plain_item is not None
+        plain_item.team_id = None
+        plain_item.work_type_id = None
+        plain_item.work_type_source = None
+        plain_item.autonomy_level_at_intake = None
         await session.commit()
 
     with_session(stamp)

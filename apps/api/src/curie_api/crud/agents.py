@@ -38,6 +38,7 @@ from ..models import (
     WorkspaceRecoveryGroup,
 )
 from ..publication_policy import PublicationPolicyConflict
+from . import channels as crud_channels
 
 # ADR 0272 decision 1 route-write refusal codes. @spec APPROVER-DM-1.
 APPROVER_DM_STATIC_ROUTE = "approver_dm_static_route"
@@ -64,10 +65,13 @@ async def refresh_with_channels(session: AsyncSession, agent: Agent) -> Agent:
     return agent
 
 
-async def create_agent(session: AsyncSession, data: AgentCreate) -> Agent:
+async def create_agent(
+    session: AsyncSession, data: AgentCreate, *, tenant_id: uuid.UUID | None
+) -> Agent:
+    owner_tenant_id = tenant_id or DEFAULT_TENANT_ID
     agent = Agent(
         name=data.name,
-        tenant_id=DEFAULT_TENANT_ID,
+        tenant_id=owner_tenant_id,
         # Attached through the relationship rather than inserted separately, so
         # the agent row and its binding are one transaction: a unique-constraint
         # collision on either rolls BOTH back, and no agent is ever left behind
@@ -81,7 +85,7 @@ async def create_agent(session: AsyncSession, data: AgentCreate) -> Agent:
         # singular); the rest arrive through `add_channel_binding`.
         channels=[
             AgentChannel(
-                tenant_id=DEFAULT_TENANT_ID,
+                tenant_id=owner_tenant_id,
                 kind=data.channel.kind,
                 address=data.channel.address,
                 endpoint=data.channel.endpoint,
@@ -114,30 +118,36 @@ async def create_agent(session: AsyncSession, data: AgentCreate) -> Agent:
         publication_branch_prefix=data.publication_branch_prefix,
     )
     session.add(agent)
+    await session.flush()
+    await crud_channels.ensure_tracker_binding_team_in(
+        session, agent.id, data.channel.kind, data.channel.address
+    )
     return await refresh_with_channels(session, agent)
 
 
 async def list_agents(
-    session: AsyncSession, *, tenant_id: uuid.UUID | None = None
+    session: AsyncSession, *, tenant_id: uuid.UUID | None
 ) -> list[Agent]:
     # `selectinload` explicitly, even though the relationship is already
     # lazy="selectin": the list path is the one where the per-row alternative is
     # correct AND unboundedly slow, so a hundred-agent install would pay a
     # hundred round trips to render one page.
+    tid = tenant_id
     stmt = select(Agent).options(selectinload(Agent.channels)).order_by(Agent.created_at)
-    if tenant_id is not None:
-        stmt = stmt.where(Agent.tenant_id == tenant_id)
+    if tid is not None:
+        stmt = stmt.where(Agent.tenant_id == tid)
     result = await session.scalars(stmt)
     return list(result)
 
 
 async def get_agent(
-    session: AsyncSession, agent_id: uuid.UUID, *, tenant_id: uuid.UUID | None = None
+    session: AsyncSession, agent_id: uuid.UUID, *, tenant_id: uuid.UUID | None
 ) -> Agent | None:
-    if tenant_id is None:
+    tid = tenant_id
+    if tid is None:
         return await session.get(Agent, agent_id)
     agent: Agent | None = await session.scalar(
-        select(Agent).where(Agent.id == agent_id, Agent.tenant_id == tenant_id)
+        select(Agent).where(Agent.id == agent_id, Agent.tenant_id == tid)
     )
     return agent
 
@@ -160,8 +170,16 @@ class PublicationCandidatesRetained(Exception):
     pass
 
 
-async def delete_agent(session: AsyncSession, agent_id: uuid.UUID) -> None:
-    await session.scalar(select(Agent).where(Agent.id == agent_id).with_for_update())
+async def delete_agent(
+    session: AsyncSession, agent_id: uuid.UUID, *, tenant_id: uuid.UUID | None
+) -> bool:
+    tid = tenant_id
+    lock_stmt = select(Agent).where(Agent.id == agent_id)
+    if tid is not None:
+        lock_stmt = lock_stmt.where(Agent.tenant_id == tid)
+    locked = await session.scalar(lock_stmt.with_for_update())
+    if locked is None:
+        return False
     item_ids = list(await session.scalars(
         select(WorkItem.id).where(WorkItem.agent_id == agent_id)
         .order_by(WorkItem.id).with_for_update()
@@ -190,6 +208,7 @@ async def delete_agent(session: AsyncSession, agent_id: uuid.UUID) -> None:
     await session.execute(delete(AgentVersion).where(AgentVersion.agent_id == agent_id))
     await session.execute(delete(Agent).where(Agent.id == agent_id))
     await session.commit()
+    return True
 
 
 async def update_agent_model(session: AsyncSession, agent: Agent, model: str | None) -> Agent:
@@ -764,7 +783,7 @@ async def get_agents_by_repo(
     session: AsyncSession,
     repo_full_name: str,
     *,
-    tenant_id: uuid.UUID | None = None,
+    tenant_id: uuid.UUID | None,
 ) -> list[Agent]:
     """Every agent built from this repository (ADR-0091).
 
@@ -774,9 +793,10 @@ async def get_agents_by_repo(
     the same one every time rather than whatever the planner returned.
     """
 
+    tid = tenant_id
     stmt = select(Agent).where(Agent.repo_full_name == repo_full_name)
-    if tenant_id is not None:
-        stmt = stmt.where(Agent.tenant_id == tenant_id)
+    if tid is not None:
+        stmt = stmt.where(Agent.tenant_id == tid)
     result = await session.scalars(stmt.order_by(Agent.name))
     return list(result)
 
@@ -793,11 +813,12 @@ async def get_agents_by_repo_casefold(session: AsyncSession, repo_full_name: str
 
 
 async def get_agent_by_name(
-    session: AsyncSession, name: str, *, tenant_id: uuid.UUID | None = None
+    session: AsyncSession, name: str, *, tenant_id: uuid.UUID | None
 ) -> Agent | None:
+    tid = tenant_id
     stmt = select(Agent).where(Agent.name == name)
-    if tenant_id is not None:
-        stmt = stmt.where(Agent.tenant_id == tenant_id)
+    if tid is not None:
+        stmt = stmt.where(Agent.tenant_id == tid)
     agent: Agent | None = await session.scalar(stmt)
     return agent
 

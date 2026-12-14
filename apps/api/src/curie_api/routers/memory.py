@@ -55,7 +55,7 @@ OPERATOR_MEMORY_SOURCE = "operator"
 
 
 async def _require_agent(
-    session: SessionDep, agent_id: uuid.UUID, *, tenant_id: uuid.UUID | None = None
+    session: SessionDep, agent_id: uuid.UUID, *, tenant_id: uuid.UUID | None
 ) -> None:
     if await crud_agents.get_agent(session, agent_id, tenant_id=tenant_id) is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "agent not found")
@@ -102,10 +102,14 @@ def _operator_record(content: str) -> dict[str, Any]:
 
 
 async def _locked_log(
-    session: SessionDep, agent_id: uuid.UUID, expected_version: int
+    session: SessionDep,
+    agent_id: uuid.UUID,
+    expected_version: int,
+    *,
+    tenant_id: uuid.UUID | None,
 ) -> tuple[WorkflowStateEntry, list[dict[str, Any]]]:
     """Load and lock the memory log, then validate its expected parent version."""
-    await _require_agent(session, agent_id)
+    await _require_agent(session, agent_id, tenant_id=tenant_id)
     entry: WorkflowStateEntry | None = await session.scalar(
         select(WorkflowStateEntry)
         .where(
@@ -163,7 +167,10 @@ async def list_memory(
     status_code=status.HTTP_201_CREATED,
 )
 async def create_memory(
-    agent_id: uuid.UUID, data: MemoryEntryCreate, session: SessionDep
+    agent_id: uuid.UUID,
+    data: MemoryEntryCreate,
+    session: SessionDep,
+    tenant_id: CallerTenantDep,
 ) -> MemoryEntryOut:
     """Append an operator-authored memory record (#1904).
 
@@ -173,7 +180,7 @@ async def create_memory(
     the log at the next session boot; a live thread keeps the memory it booted
     with.
     """
-    await _require_agent(session, agent_id)
+    await _require_agent(session, agent_id, tenant_id=tenant_id)
     record = _operator_record(data.content)
     entry: WorkflowStateEntry | None = await session.scalar(
         select(WorkflowStateEntry)
@@ -255,14 +262,17 @@ async def get_memory_guidance(
 
 @router.put("/{agent_id}/memory/guidance", response_model=MemoryGuidanceOut)
 async def put_memory_guidance(
-    agent_id: uuid.UUID, data: MemoryGuidanceIn, session: SessionDep
+    agent_id: uuid.UUID,
+    data: MemoryGuidanceIn,
+    session: SessionDep,
+    tenant_id: CallerTenantDep,
 ) -> MemoryGuidanceOut:
     """Store operator guidance, replacing any earlier one (#1461).
 
     The runner reads it at the next session boot; a live thread keeps the
     guidance it booted with.
     """
-    await _require_agent(session, agent_id)
+    await _require_agent(session, agent_id, tenant_id=tenant_id)
     value = {"text": data.text}
     await enforce_caps(
         session, agent_id, None, MEMORY_NAMESPACE, MEMORY_GUIDANCE_KEY, value
@@ -296,12 +306,14 @@ async def put_memory_guidance(
 @router.delete(
     "/{agent_id}/memory/guidance", status_code=status.HTTP_204_NO_CONTENT
 )
-async def delete_memory_guidance(agent_id: uuid.UUID, session: SessionDep) -> Response:
+async def delete_memory_guidance(
+    agent_id: uuid.UUID, session: SessionDep, tenant_id: CallerTenantDep
+) -> Response:
     """Remove operator guidance, so the platform default applies again (#1461).
 
     Removing guidance that is not stored is a no-op, still 204.
     """
-    await _require_agent(session, agent_id)
+    await _require_agent(session, agent_id, tenant_id=tenant_id)
     entry = await _get_guidance_entry(session, agent_id)
     if entry is not None:
         await session.delete(entry)
@@ -342,7 +354,11 @@ async def memory_trace_back(
 
 @router.put("/{agent_id}/memory/{index}", response_model=MemoryEntryOut)
 async def edit_memory(
-    agent_id: uuid.UUID, index: int, data: MemoryEntryEdit, session: SessionDep
+    agent_id: uuid.UUID,
+    index: int,
+    data: MemoryEntryEdit,
+    session: SessionDep,
+    tenant_id: CallerTenantDep,
 ) -> MemoryEntryOut:
     """Edit one entry's content using the parent log version.
 
@@ -350,7 +366,9 @@ async def edit_memory(
     provenance is carried through unchanged. A stale version conflicts before
     the positional index can address a changed or reordered log.
     """
-    entry, records = await _locked_log(session, agent_id, data.expected_version)
+    entry, records = await _locked_log(
+        session, agent_id, data.expected_version, tenant_id=tenant_id
+    )
     if index < 0 or index >= len(records):
         raise HTTPException(status.HTTP_404_NOT_FOUND, "memory entry not found")
     updated = {**records[index], "content": data.content}
@@ -385,6 +403,7 @@ async def delete_memory(
     agent_id: uuid.UUID,
     index: int,
     session: SessionDep,
+    tenant_id: CallerTenantDep,
     expected_version: int = Query(
         description=(
             "Parent log version returned with the positional memory entry. "
@@ -397,7 +416,9 @@ async def delete_memory(
     Remaining entries keep their order. A stale version conflicts before the
     positional index can address a changed or reordered log.
     """
-    entry, records = await _locked_log(session, agent_id, expected_version)
+    entry, records = await _locked_log(
+        session, agent_id, expected_version, tenant_id=tenant_id
+    )
     if index < 0 or index >= len(records):
         raise HTTPException(status.HTTP_404_NOT_FOUND, "memory entry not found")
     entry.value = [*records[:index], *records[index + 1 :]]

@@ -122,6 +122,10 @@ async def _delete_agents_and_tenants(
                 )
             for tenant_id in tenant_ids:
                 await conn.execute(
+                    text("DELETE FROM curie.coworker_teams WHERE tenant_id = :id"),
+                    {"id": tenant_id},
+                )
+                await conn.execute(
                     text("DELETE FROM curie.tenants WHERE id = :id"), {"id": tenant_id}
                 )
     finally:
@@ -339,10 +343,11 @@ def test_crud_create_paths_keep_children_in_the_agents_tenant(migrated: None) ->
                         name=f"{MARK}{uuid.uuid4().hex[:8]}",
                         channel=ChannelBindingWrite(kind="slack", address=_slack_channel_id()),
                     ),
+                    tenant_id=None,
                 )
                 agent_ids.append(agent.id)
                 version = await crud_versions.create_version_row(
-                    session, agent.id, version_label="v1", created_by="test"
+                    session, agent.id, version_label="v1", created_by="test", tenant_id=None
                 )
                 deployment = await crud_deployments.create_deployment_row(
                     session, agent.id, version.id, Environment.dev
@@ -362,6 +367,11 @@ def test_crud_create_paths_keep_children_in_the_agents_tenant(migrated: None) ->
             async with engine.begin() as conn:
                 second = await _insert_tenant(conn)
                 tenant_ids.append(second)
+                await _exec(
+                    conn,
+                    "DELETE FROM curie.coworker_team_members WHERE agent_id = :id",
+                    {"id": agent.id},
+                )
                 await _exec(
                     conn,
                     "UPDATE curie.agents SET tenant_id = :tenant WHERE id = :id",
@@ -386,7 +396,7 @@ def test_crud_create_paths_keep_children_in_the_agents_tenant(migrated: None) ->
                 binding_tenant = binding.tenant_id
                 await session.commit()
                 version = await crud_versions.create_version_row(
-                    session, agent.id, version_label="v2", created_by="test"
+                    session, agent.id, version_label="v2", created_by="test", tenant_id=None
                 )
                 deployment = await crud_deployments.create_deployment_row(
                     session, agent.id, version.id, Environment.dev

@@ -238,7 +238,9 @@ async def exchange_workload_proof(
             headers={"Cache-Control": "no-store"},
         ) from None
 
-    owning_agent = await crud_agents.get_agent(session, registration.agent_id)
+    owning_agent = await crud_agents.get_agent(
+        session, registration.agent_id, tenant_id=registration.tenant_id
+    )
     if owning_agent is None or owning_agent.tenant_id != registration.tenant_id:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
@@ -260,7 +262,9 @@ async def exchange_workload_proof(
     caller_agent = (
         owning_agent
         if verified_caller.agent == owning_agent.name
-        else await crud_agents.get_agent_by_name(session, verified_caller.agent)
+        else await crud_agents.get_agent_by_name(
+            session, verified_caller.agent, tenant_id=registration.tenant_id
+        )
     )
     if caller_agent is None or caller_agent.tenant_id != registration.tenant_id:
         raise HTTPException(
@@ -446,7 +450,7 @@ async def _origin_agent(session: SessionDep, subject: str, tenant_id: uuid.UUID)
         agent_id = uuid.UUID(subject.removeprefix(prefix))
     except ValueError:
         return None
-    agent = await crud_agents.get_agent(session, agent_id)
+    agent = await crud_agents.get_agent(session, agent_id, tenant_id=tenant_id)
     if agent is None or agent.tenant_id != tenant_id:
         return None
     return agent
@@ -458,7 +462,7 @@ async def _admitted_at(
     """Whether the receiving connector's admission list names ``agent_name``."""
     if target.admitted_agents is not None:
         return agent_name in target.admitted_agents
-    owner = await crud_agents.get_agent(session, target.agent_id)
+    owner = await crud_agents.get_agent(session, target.agent_id, tenant_id=target.tenant_id)
     return owner is not None and owner.name == agent_name
 
 

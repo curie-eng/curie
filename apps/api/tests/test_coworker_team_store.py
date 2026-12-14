@@ -437,6 +437,26 @@ def test_ensure_default_team_seeds_work_types_scopes_and_is_idempotent(clean_db:
             ci_wt = next(wt for wt in rb.work_types if wt.slug == SCHEDULED_CI_REPAIR_SLUG)
             assert ci_wt.updated_by == ADA
 
+        # Agent names exceeding the 120-char team-name cap are truncated deterministically.
+        long_name = "acme-" + ("a" * 116)
+        assert len(long_name) == 121
+        long_agent = await seed_agent(sessions, name=long_name)
+        padded_agent = await seed_agent(sessions, name=(" " * 120) + "acme-padded")
+        async with sessions.begin() as session:
+            await _lock_agent_key_share(session, long_agent)
+            ensured_long = await ensure_default_team_in(session, long_agent)
+            assert ensured_long.created is True
+            rb_long = await read_team_in(session, ensured_long.team_id)
+            assert rb_long.name == long_name[:120]
+            assert len(rb_long.name) == 120
+            assert rb_long.slug == f"{long_name[:48]}-{ensured_long.team_id.hex[:8]}"
+
+            await _lock_agent_key_share(session, padded_agent)
+            ensured_padded = await ensure_default_team_in(session, padded_agent)
+            assert ensured_padded.created is True
+            rb_padded = await read_team_in(session, ensured_padded.team_id)
+            assert rb_padded.name == "acme-padded"
+
     _run(body)
 
 
@@ -964,6 +984,71 @@ def test_patch_team_version_bumps_noop_concurrent_cas_and_deadlock_free_member_c
             assert assigned_exc.value.agent_id == agent_other
             assert (await read_team_in(session, team_id)).version == 3
 
+        # Foreign-tenant member ids are refused as AgentNotFound without locking or waiting on
+        # foreign agent rows, and wrong-tenant team patches refuse without locking any agent.
+        foreign_agent = await seed_agent(sessions, tenant_id=tenant_b, name="acme-foreign-member")
+        async with sessions.begin() as holder:
+            locked = await holder.scalar(
+                select(Agent.id).where(Agent.id == foreign_agent).with_for_update()
+            )
+            assert locked == foreign_agent
+            async with sessions.begin() as caller:
+                with pytest.raises(AgentNotFound):
+                    await asyncio.wait_for(
+                        patch_team_in(
+                            caller,
+                            team_id,
+                            TeamPatch(member_agent_ids=(foreign_agent,)),
+                            3,
+                            ADA,
+                            tenant_id=DEFAULT_TENANT_ID,
+                        ),
+                        timeout=5.0,
+                    )
+                with pytest.raises(TeamNotFound):
+                    await asyncio.wait_for(
+                        patch_team_in(
+                            caller,
+                            team_id,
+                            TeamPatch(member_agent_ids=(foreign_agent,)),
+                            3,
+                            ADA,
+                            tenant_id=tenant_b,
+                        ),
+                        timeout=5.0,
+                    )
+                with pytest.raises(AgentNotFound):
+                    await asyncio.wait_for(
+                        create_team_in(
+                            caller,
+                            TeamCreate(
+                                tenant_id=DEFAULT_TENANT_ID,
+                                slug="foreign-member-create",
+                                name="Foreign Member Create",
+                                member_agent_ids=(foreign_agent,),
+                            ),
+                            ADA,
+                        ),
+                        timeout=5.0,
+                    )
+        async with sessions.begin() as caller:
+            with pytest.raises(AgentNotFound):
+                await patch_team_in(
+                    caller,
+                    team_id,
+                    TeamPatch(member_agent_ids=(foreign_agent,)),
+                    3,
+                    ADA,
+                    tenant_id=DEFAULT_TENANT_ID,
+                )
+            async with sessions.begin() as probe:
+                nowait_id = await probe.scalar(
+                    select(Agent.id)
+                    .where(Agent.id == foreign_agent)
+                    .with_for_update(nowait=True)
+                )
+                assert nowait_id == foreign_agent
+
         # Concurrent CAS race at expected_version = 3: one writes version 4, one conflicts with 4.
         async def cas_writer(name: str, actor: Actor) -> TeamWritten | TeamConflict:
             async with sessions.begin() as s:
@@ -1328,5 +1413,139 @@ def test_delete_team_and_work_type_serialize_against_admission_and_refuse_in_use
             assert await delete_team_in(session, disposable.team_id, 2) is None
             with pytest.raises(TeamNotFound):
                 await read_team_in(session, disposable.team_id)
+
+    _run(body)
+
+
+def test_upsert_work_type_refuses_foreign_tenant(clean_db: None) -> None:
+    async def body(sessions: async_sessionmaker[AsyncSession]) -> None:
+        tenant_b = await _seed_tenant(sessions)
+        team = await seed_team(sessions, slug="wt-upsert-tenant")
+        wt_id = await seed_work_type(
+            sessions,
+            team,
+            slug="existing-wt",
+            triggers=[TriggerSpec(trigger_kind="label")],
+        )
+        new_spec = WorkTypeSpec(
+            slug="foreign-wt",
+            name="Foreign WT",
+            objective="Foreign objective.",
+            acceptable_result="Foreign result.",
+            admission_rule="Admit manual requests.",
+            triggers=(TriggerSpec(trigger_kind="manual_api"),),
+        )
+        update_spec = WorkTypeSpec(
+            slug="existing-wt",
+            name="Mutated Name",
+            objective="Mutated objective.",
+            acceptable_result="Mutated result.",
+            admission_rule="Admit labelled issues.",
+            triggers=(TriggerSpec(trigger_kind="label"),),
+        )
+
+        async with sessions.begin() as session:
+            before = await read_team_in(session, team.id, tenant_id=DEFAULT_TENANT_ID)
+            with pytest.raises(TeamNotFound):
+                await upsert_work_type_in(
+                    session,
+                    team.id,
+                    None,
+                    new_spec,
+                    before.version,
+                    ADA,
+                    FORGES,
+                    tenant_id=tenant_b,
+                )
+            with pytest.raises(TeamNotFound):
+                await upsert_work_type_in(
+                    session,
+                    team.id,
+                    wt_id,
+                    update_spec,
+                    before.version,
+                    ADA,
+                    FORGES,
+                    tenant_id=tenant_b,
+                )
+            after = await read_team_in(session, team.id, tenant_id=DEFAULT_TENANT_ID)
+            assert (after.version, after.policy_version) == (before.version, before.policy_version)
+            assert [(wt.id, wt.name) for wt in after.work_types] == [
+                (wt.id, wt.name) for wt in before.work_types
+            ]
+
+            written = await upsert_work_type_in(
+                session,
+                team.id,
+                wt_id,
+                update_spec,
+                before.version,
+                ADA,
+                FORGES,
+                tenant_id=DEFAULT_TENANT_ID,
+            )
+            assert isinstance(written, TeamWritten) and written.changed is True
+            assert written.team.version == before.version + 1
+
+    _run(body)
+
+
+def test_delete_work_type_refuses_foreign_tenant(clean_db: None) -> None:
+    async def body(sessions: async_sessionmaker[AsyncSession]) -> None:
+        tenant_b = await _seed_tenant(sessions)
+        team = await seed_team(sessions, slug="wt-delete-tenant")
+        wt_id = await seed_work_type(
+            sessions,
+            team,
+            slug="protected-wt",
+            triggers=[TriggerSpec(trigger_kind="label")],
+        )
+
+        async with sessions.begin() as session:
+            before = await read_team_in(session, team.id, tenant_id=DEFAULT_TENANT_ID)
+            with pytest.raises(TeamNotFound):
+                await delete_work_type_in(
+                    session, team.id, wt_id, before.version, ADA, tenant_id=tenant_b
+                )
+            after = await read_team_in(session, team.id, tenant_id=DEFAULT_TENANT_ID)
+            assert (after.version, after.policy_version) == (before.version, before.policy_version)
+            assert [wt.id for wt in after.work_types] == [wt_id]
+
+            deleted = await delete_work_type_in(
+                session, team.id, wt_id, before.version, ADA, tenant_id=DEFAULT_TENANT_ID
+            )
+            assert isinstance(deleted, TeamWritten) and deleted.changed is True
+            assert deleted.team.work_types == ()
+
+    _run(body)
+
+
+def test_delete_team_refuses_foreign_tenant(clean_db: None) -> None:
+    async def body(sessions: async_sessionmaker[AsyncSession]) -> None:
+        tenant_b = await _seed_tenant(sessions)
+        team = await seed_team(sessions, slug="team-delete-tenant")
+        wt_id = await seed_work_type(
+            sessions,
+            team,
+            slug="kept-wt",
+            triggers=[TriggerSpec(trigger_kind="label")],
+        )
+
+        async with sessions.begin() as session:
+            before = await read_team_in(session, team.id, tenant_id=DEFAULT_TENANT_ID)
+            with pytest.raises(TeamNotFound):
+                await delete_team_in(session, team.id, before.version, tenant_id=tenant_b)
+            after = await read_team_in(session, team.id, tenant_id=DEFAULT_TENANT_ID)
+            assert (after.version, after.policy_version) == (before.version, before.policy_version)
+            assert [wt.id for wt in after.work_types] == [wt_id]
+
+            assert (
+                await delete_team_in(
+                    session, team.id, before.version, tenant_id=DEFAULT_TENANT_ID
+                )
+                is None
+            )
+            with pytest.raises(TeamNotFound):
+                await read_team_in(session, team.id, tenant_id=DEFAULT_TENANT_ID)
 
     _run(body)

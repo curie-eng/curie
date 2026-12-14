@@ -1962,10 +1962,11 @@ one GitHub agent binding; with none or several, the pass logs
 `scheduled_binding_unavailable` and retries the runs on later passes. That
 binding's agent is the factory, and its autonomy policy for the wrapper
 workflow decides next: until the wrapper workflow is enrolled in that factory
-the pass logs `scheduled_workflow_not_enrolled`, and while the workflow's level
-is Off it logs `scheduled_policy_off`. Either way it lists, records and admits
-nothing, so a run is read only once the workflow is enrolled at a level above
-Off. An admitted item records the effective level and policy version. In `personal` model auth mode an admitting run is recorded `refused`
+the pass logs `scheduled_workflow_not_enrolled`, while the workflow's level
+is Off it logs `scheduled_policy_off`, and while team policy denies admission
+for the matching work type it logs `scheduled_admission_denied`. Either way it
+lists, records and admits nothing, so a run is read only once the workflow is
+enrolled, allowed, and at a level above Off. An admitted item records the effective level and policy version. In `personal` model auth mode an admitting run is recorded `refused`
 with reason `personal_owner_required`.
 
 The chart has no key for these settings. Set them on the API through

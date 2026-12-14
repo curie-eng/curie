@@ -166,17 +166,25 @@ def _record(
 
 @asynccontextmanager
 async def _source_locked_agent(
-    request: Request, session: AsyncSession, agent_id: uuid.UUID
+    request: Request,
+    session: AsyncSession,
+    agent_id: uuid.UUID,
+    *,
+    tenant_id: uuid.UUID | None,
 ) -> AsyncIterator[tuple[Agent, SourceGateContext]]:
     """@spec PROTECTED-HOOK-SOURCE-2."""
+    tid = tenant_id
     try:
         await session.rollback()
         gate = getattr(request.app.state, "source_gate", None)
         if not isinstance(gate, SourceGate):
             raise SourceSnapshotUnavailable("source_gate_unavailable")
         async with gate.hold(agent_id) as held:
+            stmt = select(Agent).where(Agent.id == agent_id)
+            if tid is not None:
+                stmt = stmt.where(Agent.tenant_id == tid)
             agent: Agent | None = await session.scalar(
-                select(Agent).where(Agent.id == agent_id).execution_options(populate_existing=True)
+                stmt.execution_options(populate_existing=True)
             )
             if agent is None:
                 raise HTTPException(404, "agent not found")
@@ -263,15 +271,19 @@ async def fire_hook(
     store: StoreDep,
     agent_id: str,
     name: str,
+    tenant_id: CallerTenantDep,
 ) -> HookFireOut:
     """Run one named cron hook now and return its run record.
     \f
     @spec PROTECTED-HOOK-SOURCE-2/10.
     """
 
-    selected = await resolve_agent(session, agent_id)
+    selected = await resolve_agent(session, agent_id, tenant_id=tenant_id)
     selected_id = uuid.UUID(str(selected.id))
-    async with _source_locked_agent(request, session, selected_id) as (selected, held):
+    async with _source_locked_agent(request, session, selected_id, tenant_id=tenant_id) as (
+        selected,
+        held,
+    ):
         deployment = (
             (await session.execute(_sql(_IN_FORCE_SQL), {"agent_id": selected.id}))
             .mappings()

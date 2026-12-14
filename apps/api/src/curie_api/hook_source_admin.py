@@ -97,30 +97,31 @@ class SourceAdminService:
 
     @asynccontextmanager
     async def _locked(
-        self, agent_id: str, hook: str, *, tenant_id: uuid.UUID | None = None
+        self, agent_id: str, hook: str, *, tenant_id: uuid.UUID | None
     ) -> AsyncIterator[tuple[AsyncConnection, SourceSnapshot]]:
         """@spec PROTECTED-HOOK-SOURCE-2/3/10."""
         agent = _identity(agent_id, hook)
+        tid = tenant_id
         try:
-            if tenant_id is not None:
+            if tid is not None:
                 async with self._work_engine.connect() as pre_conn:
                     await pre_conn.execution_options(isolation_level="READ COMMITTED")
                     row_tenant = await pre_conn.scalar(
                         text("SELECT tenant_id FROM curie.agents WHERE id=:agent"),
                         {"agent": agent},
                     )
-                    if row_tenant != tenant_id:
+                    if row_tenant != tid:
                         raise SourceAgentNotFound("source_agent_not_found")
             async with self._gate.hold(agent, wait_seconds=GATE_WAIT_SECONDS) as context:
                 async with self._work_engine.connect() as connection:
                     await connection.execution_options(isolation_level="READ COMMITTED")
                     async with connection.begin():
-                        if tenant_id is not None:
+                        if tid is not None:
                             row_tenant = await connection.scalar(
                                 text("SELECT tenant_id FROM curie.agents WHERE id=:agent"),
                                 {"agent": agent},
                             )
-                            if row_tenant != tenant_id:
+                            if row_tenant != tid:
                                 raise SourceAgentNotFound("source_agent_not_found")
                         snapshot = await read_source_snapshot(context, connection, hook)
                         yield connection, snapshot
@@ -135,7 +136,7 @@ class SourceAdminService:
         hook: str,
         source_activation: Callable[[SourcePolicySnapshot], Awaitable[SourceActivation]],
         *,
-        tenant_id: uuid.UUID | None = None,
+        tenant_id: uuid.UUID | None,
     ) -> HookSourcePolicyOut:
         """GET with source publication activation, evaluated after the gate is released.
 
@@ -172,7 +173,7 @@ class SourceAdminService:
             Callable[[SourcePolicySnapshot], Awaitable[SourceActivation]] | None
         ) = None,
         *,
-        tenant_id: uuid.UUID | None = None,
+        tenant_id: uuid.UUID | None,
     ) -> SourcePolicySnapshot:
         """Refuse every state whose secret may not be served; else the active protected row.
 

@@ -993,9 +993,9 @@ async def propose_scope(
        outstanding decision, else a new outstanding one: ``DecisionPending``.
        ``on_change`` runs only when a new decision row was written.
 
-    Takes the agent row ``FOR KEY SHARE``, the governing co-worker team row
-    ``FOR SHARE``, the WorkItem row and the asking request row, in that order,
-    matching the scheduled-intake lock order. The request lock serializes the
+    Takes the agent row ``FOR KEY SHARE``, the WorkItem row, the asking
+    request row, and the governing co-worker team row ``FOR SHARE``, in that
+    order, matching ADR 0307 section 5.3.2. The request lock serializes the
     stop with publication creation, which locks the same row before it checks
     the decision fence: a publication either sees the decision this stop
     records or waits until the stop has committed. A request that is gone, or
@@ -1006,31 +1006,25 @@ async def propose_scope(
 
     if not await _lock_agent(session, item.factory):
         raise DecisionNotFound(f"agent {item.factory}")
+    work_item = await _lock_work_item(session, item.work_item_id)
+    if work_item is None:
+        raise DecisionNotFound(f"work item {item.work_item_id}")
+    asking_request = await _asking_request_open(session, request_id)
     if resolved_policy is None:
-        pre_work_type_id = await session.scalar(
-            select(WorkItem.work_type_id).where(WorkItem.id == item.work_item_id)
-        )
         policy = await coworker_policy.resolve_work_type_policy_in(
             session,
             agent_id=item.factory,
-            work_type_id=pre_work_type_id,
+            work_type_id=work_item.work_type_id,
             workflow=item.workflow,
             lock="share",
         )
         if policy is not None:
             effective = policy.effective
     else:
-        pre_work_type_id = None
         policy = resolved_policy
         effective = policy.effective
     if admits(effective.level, classification):
         return Proceed(reason="policy", effective=effective)
-    work_item = await _lock_work_item(session, item.work_item_id)
-    if work_item is None:
-        raise DecisionNotFound(f"work item {item.work_item_id}")
-    if resolved_policy is None and work_item.work_type_id != pre_work_type_id:
-        raise AskingRequestClosed(f"request {request_id}")
-    asking_request = await _asking_request_open(session, request_id)
     if asking_request is None:
         raise AskingRequestClosed(f"request {request_id}")
     if await _covered(session, item.work_item_id, base_sha, patch, classification):
@@ -1214,10 +1208,6 @@ def _record(
     )
 
 
-class _RetryApplyLock(Exception):
-    """Internal retry when work_item.work_type_id was stamped before the item lock."""
-
-
 async def apply_decision(
     sessions: async_sessionmaker[AsyncSession],
     decision: Decision,
@@ -1231,15 +1221,14 @@ async def apply_decision(
     The caller has already authenticated the actor and decided their
     authority; a surface refusal is `refused` and never reaches here.
     ``revalidate`` runs first (the surface's identity fence); a refusal it
-    returns rolls back and is answered with nothing written. Then: the
-    agent row ``FOR KEY SHARE``, the co-worker team row ``FOR UPDATE`` when
-    answering ``always`` (before reading the team or locking any item row,
-    matching the scheduled-intake lock order), ``governed.recheck`` (False:
-    ``DecisionClosed("not_governed")``), the WorkItem lock (cancelled:
-    ``DecisionClosed("work_item_cancelled")``), the asking request row (gone,
-    or named by a publication: ``DecisionClosed("not_governed")``; a request
-    that ended on its question stays answerable) and the decision row
-    ``FOR UPDATE``. First rule wins:
+    returns rolls back and is answered with nothing written. Then, following
+    ADR 0307 section 5.3.2: the agent row ``FOR KEY SHARE``,
+    ``governed.recheck`` (False: ``DecisionClosed("not_governed")``), the
+    WorkItem lock (cancelled: ``DecisionClosed("work_item_cancelled")``), the
+    asking request row (gone, or named by a publication:
+    ``DecisionClosed("not_governed")``; a request that ended on its question
+    stays answerable), the decision row ``FOR UPDATE``, and last the co-worker
+    team row ``FOR UPDATE`` when answering ``always``. First rule wins:
 
     1. A receipt for (decision, surface, source): its recorded result, no write.
     2. Not outstanding: ``DecisionSuperseded`` by the recorded resolution.
@@ -1259,20 +1248,14 @@ async def apply_decision(
     provider read.
     """
 
-    for attempt in range(2):
-        async with sessions() as session:
-            try:
-                outcome = await _apply(session, decision, governed, revalidate, on_change)
-                await session.commit()
-                return outcome
-            except _RetryApplyLock:
-                await session.rollback()
-                if attempt == 1:
-                    raise RuntimeError("work_item.work_type_id moved across lock retries") from None
-            except BaseException:
-                await session.rollback()
-                raise
-    raise AssertionError("unreachable")
+    async with sessions() as session:
+        try:
+            outcome = await _apply(session, decision, governed, revalidate, on_change)
+            await session.commit()
+            return outcome
+        except BaseException:
+            await session.rollback()
+            raise
 
 
 async def _apply(
@@ -1296,15 +1279,8 @@ async def _apply(
         raise DecisionNotFound(str(decision.question_id))
     if receipt is not None:
         return ApplyOutcome(result=_replayed(receipt, row), view=_view(row))
-    pre_work_type_id = await session.scalar(
-        select(WorkItem.work_type_id).where(WorkItem.id == row.work_item_id)
-    )
     if not await _lock_agent(session, row.agent_id):
         raise DecisionNotFound(f"agent {row.agent_id}")
-    need_team_lock = decision.choice == "always" and row.state == OUTSTANDING and row.offered_always
-    policy: coworker_policy.WorkTypePolicy | None = None
-    if need_team_lock:
-        policy = await _locked_effective(session, row, pre_work_type_id)
     item = await governed.lookup(session, row.work_item_id)
     if item is None or not await governed.recheck(session, item):
         return ApplyOutcome(result=DecisionClosed(reason="not_governed"), view=_view(row))
@@ -1313,8 +1289,6 @@ async def _apply(
         raise DecisionNotFound(f"work item {row.work_item_id}")
     if work_item.cancelled_at is not None:
         return ApplyOutcome(result=DecisionClosed(reason="work_item_cancelled"), view=_view(row))
-    if need_team_lock and work_item.work_type_id != pre_work_type_id:
-        raise _RetryApplyLock()
     asking_request = await _asking_request_open(session, row.asking_request_id)
     if asking_request is None:
         return ApplyOutcome(result=DecisionClosed(reason="not_governed"), view=_view(row))
@@ -1342,6 +1316,7 @@ async def _apply(
     policy_version: int | None = None
     if decision.choice == "always":
         assert isinstance(required, AutonomyLevel)
+        policy = await _locked_effective(session, row, work_item.work_type_id)
         if policy is None or (
             policy.has_other_enabled_trigger
             and await coworker_policy.spans_other_repositories_in(
@@ -1406,7 +1381,7 @@ async def _locked_effective(
     work_type_id: uuid.UUID | None,
 ) -> coworker_policy.WorkTypePolicy | None:
     """The governing work type's policy under the team ``FOR UPDATE`` lock; None when gone.
-    The caller holds the agent row ``FOR KEY SHARE`` and takes no item row lock yet."""
+    Called after locking agents, governed item, work item, and decision (ADR 0307 5.3.2)."""
 
     return await coworker_policy.resolve_work_type_policy_in(
         session,

@@ -11,7 +11,7 @@ from __future__ import annotations
 import hmac
 import uuid
 from collections.abc import Awaitable, Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Annotated, Literal
 from urllib.parse import urlsplit
 
@@ -67,6 +67,7 @@ class AuthenticatedApprovalPrincipal:
     adapter_bindings: frozenset[uuid.UUID] = frozenset()
     principal_id: uuid.UUID | None = None
     slack: SlackEvidence | None = None
+    tenant_id: uuid.UUID | None = field(kw_only=True)
 
 
 def _unauthorized(detail: str = "missing or invalid approval principal") -> HTTPException:
@@ -97,7 +98,7 @@ async def authenticate_console_session(
             return None
         return AuthenticatedApprovalPrincipal(
             subject=str(principal.id), kind="console", actor_channel=None,
-            principal_id=principal.id,
+            principal_id=principal.id, tenant_id=principal.tenant_id,
         )
     if row.subject is None or not row.subject.strip():
         return None
@@ -105,6 +106,7 @@ async def authenticate_console_session(
         subject=row.subject,
         kind="console",
         actor_channel=None,
+        tenant_id=None,
     )
 
 
@@ -296,6 +298,7 @@ async def authenticate_principal(
         kind=claims.kind,
         actor_channel=claims.actor_channel,
         slack=claims.slack,
+        tenant_id=None,
     )
 
 
@@ -346,6 +349,7 @@ def _authenticate_adapter(token: str, actor: str | None) -> AuthenticatedApprova
         actor_channel=None,
         adapter=claims.subject,
         adapter_bindings=claims.bindings,
+        tenant_id=None,
     )
 
 

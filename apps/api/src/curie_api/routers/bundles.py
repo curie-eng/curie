@@ -45,7 +45,7 @@ async def _load_version(
     agent_id: uuid.UUID,
     version_id: uuid.UUID,
     *,
-    tenant_id: uuid.UUID | None = None,
+    tenant_id: uuid.UUID | None,
 ) -> AgentVersion:
     version = await crud_versions.get_version(session, version_id, tenant_id=tenant_id)
     if version is None or version.agent_id != agent_id:
@@ -107,12 +107,13 @@ async def upload_bundle(
     session: SessionDep,
     store: StoreDep,
     file: UploadFile,
+    tenant_id: CallerTenantDep,
 ) -> BundleOut:
     # Enforced before touching the DB or anything else: an oversized upload is
     # rejected on the size gate alone, not after a wasted version lookup.
     data = await _read_bounded_upload(file, get_settings().bundle_upload_max_bytes)
 
-    version = await _load_version(session, agent_id, version_id)
+    version = await _load_version(session, agent_id, version_id, tenant_id=tenant_id)
     if version.bundle_ref is not None:
         raise HTTPException(
             status.HTTP_409_CONFLICT,
@@ -129,7 +130,7 @@ async def upload_bundle(
             {"detail": "bundle failed validation", "errors": exc.errors},
         ) from exc
 
-    agent = await crud_agents.get_agent(session, agent_id)
+    agent = await crud_agents.get_agent(session, agent_id, tenant_id=tenant_id)
     if agent is None:  # pragma: no cover -- the version lookup above proves it
         raise HTTPException(status.HTTP_404_NOT_FOUND, "agent not found")
 

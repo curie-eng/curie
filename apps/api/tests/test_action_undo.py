@@ -107,7 +107,9 @@ def _undo(client: Any, headers: Any, action_id: str, **body: Any) -> Any:
 def _operator(subject: str) -> AuthenticatedApprovalPrincipal:
     """The authenticated principal an in-process ruling is called with."""
 
-    return AuthenticatedApprovalPrincipal(subject=subject, kind="operator", actor_channel=None)
+    return AuthenticatedApprovalPrincipal(
+        subject=subject, kind="operator", actor_channel=None, tenant_id=None
+    )
 
 
 def _audit(client: Any, headers: Any, action_id: str) -> list[dict[str, Any]]:

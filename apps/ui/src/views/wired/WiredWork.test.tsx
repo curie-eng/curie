@@ -137,6 +137,37 @@ describe("WiredWork", () => {
     expect(within(card).getByText("Pull request #5001 opened")).toBeInTheDocument();
   });
 
+  it("shows the API sentence on Waiting and Completed cards, not on queued or working ones", async () => {
+    serve([outcome("wi-1", "queued"), outcome("wi-2", "running"), outcome("wi-3", "failed"), outcome("wi-4", "awaiting_approval")]);
+    render(<WiredWork />, { wrapper: wrapper() });
+    await screen.findByTestId("work-board");
+    expect(within(lane("completed")).getByTestId("work-card-cause")).toHaveTextContent("cause-failed");
+    expect(within(lane("waiting-on-people")).getByTestId("work-card-cause")).toHaveTextContent("cause-awaiting_approval");
+    expect(within(lane("queued")).queryByTestId("work-card-cause")).toBeNull();
+    expect(within(lane("working")).queryByTestId("work-card-cause")).toBeNull();
+  });
+
+  it("offers an agent picker for several agents and shows the picked agent's items", async () => {
+    vi.mocked(getAgents).mockResolvedValue([
+      ...AGENTS,
+      { id: "ag-2", name: "beta", channels: [], model: null, created_at: "2026-09-01T00:00:00Z" },
+    ] as unknown as AgentOut[]);
+    vi.mocked(listWorkItems).mockImplementation(async (params) => ({
+      items: [outcome("wi-1", "queued", { agent_id: "ag-1" }), outcome("wi-2", "running", { agent_id: "ag-2" })].filter(
+        (i) => !params?.agentId || i.agent_id === params.agentId,
+      ),
+      limit: 200,
+      truncated: false,
+    }));
+    render(<WiredWork />, { wrapper: wrapper() });
+    const picker = await screen.findByLabelText("Agent");
+    await waitFor(() => expect(within(lane("queued")).getAllByTestId("work-card")).toHaveLength(1));
+    expect(picker).toHaveValue("ag-1");
+    await userEvent.selectOptions(picker, "ag-2");
+    await waitFor(() => expect(within(lane("working")).getAllByTestId("work-card")).toHaveLength(1));
+    expect(within(lane("queued")).queryAllByTestId("work-card")).toHaveLength(0);
+  });
+
   it("computes the breakdowns from the list and shows the not-recorded and not-available cards", async () => {
     serve([
       outcome("wi-1", "queued", { origin: "ci_signal" }),
