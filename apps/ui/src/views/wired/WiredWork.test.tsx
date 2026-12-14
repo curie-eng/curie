@@ -21,6 +21,16 @@ vi.mock("../../api/client", async (importOriginal) => {
 });
 
 type State = WorkItemOutcome["state"];
+type WorkType = NonNullable<WorkItemOutcome["work_type"]>;
+
+const ISSUE_TYPE: WorkType = { id: "00000000-0000-4000-8000-000000000001", slug: "selected-issue", name: "Selected issue", source: "admitted" };
+const CI_TYPE: WorkType = { id: "00000000-0000-4000-8000-000000000002", slug: "scheduled-ci-repair", name: "Scheduled CI repair", source: "admitted" };
+
+const typedExtra = (work_type: WorkType, level: number | null = 2) => ({
+  team_id: "00000000-0000-4000-8000-0000000000aa",
+  work_type,
+  autonomy_level_at_intake: level,
+});
 
 const AGENTS = [{ id: "ag-1", name: "factory", channels: [], model: null, created_at: "2026-09-01T00:00:00Z" }] as unknown as AgentOut[];
 
@@ -162,5 +172,96 @@ describe("WiredWork", () => {
     serve([outcome("wi-1", "queued")], true);
     render(<WiredWork />, { wrapper: wrapper() });
     expect(await screen.findByTestId("work-truncated")).toHaveTextContent("Showing the first 200 work items");
+  });
+
+  describe("work types", () => {
+    const rowCount = (testId: string, label: string) =>
+      within(screen.getByTestId(testId)).getByText(label).nextSibling?.nextSibling?.textContent;
+
+    it("typed items only: counts by work type and renders neither untyped breakdown", async () => {
+      serve([
+        outcome("wi-1", "queued", typedExtra(ISSUE_TYPE)),
+        outcome("wi-2", "running", typedExtra(ISSUE_TYPE)),
+        outcome("wi-3", "failed", typedExtra(CI_TYPE)),
+      ]);
+      render(<WiredWork />, { wrapper: wrapper() });
+      await screen.findByTestId("work-board");
+      expect(rowCount("work-breakdown-type", "Selected issue")).toBe("2");
+      expect(rowCount("work-breakdown-type", "Scheduled CI repair")).toBe("1");
+      expect(screen.queryByTestId("work-breakdown-trigger")).not.toBeInTheDocument();
+      expect(screen.queryByTestId("work-breakdown-status")).not.toBeInTheDocument();
+      expect(screen.queryByTestId("work-types-card")).not.toBeInTheDocument();
+      expect(within(lane("queued")).getByTestId("work-type-chip")).toHaveTextContent("Selected issue");
+    });
+
+    it("mixed cohort: by work type counts typed items, trigger and status cover only the untyped ones", async () => {
+      serve([
+        outcome("wi-1", "queued", typedExtra(ISSUE_TYPE)),
+        outcome("wi-2", "queued", { ...typedExtra(CI_TYPE), origin: "ci_signal" }),
+        outcome("wi-3", "running"),
+        outcome("wi-4", "running", { work_type: null }),
+        outcome("wi-5", "failed", { origin: "ci_signal" }),
+      ]);
+      render(<WiredWork />, { wrapper: wrapper() });
+      await screen.findByTestId("work-board");
+      const byType = screen.getByTestId("work-breakdown-type");
+      expect(within(byType).getAllByText(/^(Selected issue|Scheduled CI repair)$/)).toHaveLength(2);
+      expect(rowCount("work-breakdown-type", "Selected issue")).toBe("1");
+      expect(rowCount("work-breakdown-type", "Scheduled CI repair")).toBe("1");
+
+      const status = screen.getByTestId("work-breakdown-status");
+      expect(within(status).getByText("Queued").nextSibling?.nextSibling).toHaveTextContent("0");
+      expect(rowCount("work-breakdown-status", "Working")).toBe("2");
+      expect(rowCount("work-breakdown-status", "Completed")).toBe("1");
+      const trigger = screen.getByTestId("work-breakdown-trigger");
+      expect(rowCount("work-breakdown-trigger", "Labelled")).toBe("2");
+      expect(rowCount("work-breakdown-trigger", "CI signal")).toBe("1");
+      expect(within(trigger).queryByText("Not recorded")).not.toBeInTheDocument();
+      expect(screen.getByText("By trigger (no work type)")).toBeInTheDocument();
+      expect(screen.queryByTestId("work-types-card")).not.toBeInTheDocument();
+    });
+
+    it("untyped items only: no by-type card and the not-recorded card stays", async () => {
+      serve([outcome("wi-1", "queued"), outcome("wi-2", "running", { work_type: null })]);
+      render(<WiredWork />, { wrapper: wrapper() });
+      await screen.findByTestId("work-board");
+      expect(screen.queryByTestId("work-breakdown-type")).not.toBeInTheDocument();
+      expect(screen.queryByTestId("work-type-chip")).not.toBeInTheDocument();
+      expect(screen.getByTestId("work-types-card")).toHaveTextContent("Work types: not recorded");
+      expect(rowCount("work-breakdown-status", "Queued")).toBe("1");
+      expect(screen.getByText("By trigger")).toBeInTheDocument();
+    });
+
+    it("marks a derived type on the card and in the detail", async () => {
+      const derived = outcome("wi-1", "failed", typedExtra({ ...ISSUE_TYPE, source: "derived_backfill" }, null));
+      serve([derived, outcome("wi-2", "failed", typedExtra(ISSUE_TYPE))]);
+      vi.mocked(getWorkItem).mockResolvedValue(derived);
+      render(<WiredWork />, { wrapper: wrapper() });
+      await screen.findByTestId("work-board");
+      const [first, second] = screen.getAllByTestId("work-card");
+      const cards = [first, second];
+      const derivedCard = cards.find((c) => within(c).queryByText("title-wi-1"))!;
+      const admittedCard = cards.find((c) => within(c).queryByText("title-wi-2"))!;
+      expect(within(derivedCard).getByTestId("work-type-derived")).toHaveTextContent("derived");
+      expect(within(admittedCard).queryByTestId("work-type-derived")).not.toBeInTheDocument();
+
+      await userEvent.click(derivedCard);
+      await waitFor(() => expect(screen.getByTestId("work-intake")).toBeInTheDocument());
+      expect(screen.getByTestId("work-intake-type")).toHaveTextContent("Selected issue (derived from history)");
+      expect(screen.getByTestId("work-intake-level")).toHaveTextContent("Not recorded");
+    });
+
+    it("shows the autonomy level at intake, level 0 included, and the tracker link in the detail", async () => {
+      const item = outcome("wi-7", "running", typedExtra(ISSUE_TYPE, 0));
+      serve([item]);
+      vi.mocked(getWorkItem).mockResolvedValue(item);
+      render(<WiredWork />, { wrapper: wrapper() });
+      await screen.findByTestId("work-board");
+      await userEvent.click(screen.getByTestId("work-card"));
+      const detail = await screen.findByTestId("factory-detail");
+      expect(screen.getByTestId("work-intake-type")).toHaveTextContent("Selected issue");
+      expect(screen.getByTestId("work-intake-level")).toHaveTextContent("Level 0");
+      expect(within(detail).getByRole("link", { name: /acme\/app/ })).toHaveAttribute("href", "https://example.test/wi-7");
+    });
   });
 });

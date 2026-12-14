@@ -119,6 +119,7 @@ UNPARSEABLE = b"this is not a patch\n"
 def factory_db(monkeypatch: pytest.MonkeyPatch, clean_db: None, tmp_path: Path) -> Iterator[None]:
     """The fixture forges binding (the GitHub fixture repository) on a clean database."""
 
+    tr._exec("TRUNCATE curie.coworker_teams, curie.principals CASCADE")
     binding = github_repository_binding(repo=REPO, repo_id=REPO_ID)
     for key, value in factory_env(tmp_path, bindings=[binding]).items():
         monkeypatch.setenv(key, value)
@@ -438,16 +439,34 @@ def _receipts(view: fd.DecisionView) -> list[dict[str, Any]]:
 
 
 def _policy(factory: uuid.UUID) -> tuple[Any, ...]:
-    """Every stored column of the factory's policy and workflow rows."""
+    """Every stored column of the factory's co-worker team policy rows."""
 
-    policy = _rows(
-        "SELECT * FROM curie.factory_autonomy_policies WHERE agent_id = :id", {"id": factory}
+    assert (
+        _rows("SELECT * FROM curie.factory_autonomy_policies WHERE agent_id = :id", {"id": factory})
+        == []
     )
-    workflows = _rows(
-        "SELECT * FROM curie.factory_autonomy_workflows WHERE agent_id = :id ORDER BY workflow_id",
+    assert (
+        _rows(
+            "SELECT * FROM curie.factory_autonomy_workflows WHERE agent_id = :id", {"id": factory}
+        )
+        == []
+    )
+    teams = _rows(
+        "SELECT t.* FROM curie.coworker_teams t "
+        "JOIN curie.coworker_team_members m ON m.team_id = t.id "
+        "WHERE m.agent_id = :id ORDER BY t.id",
         {"id": factory},
     )
-    return tuple(tuple(row.items()) for row in policy + workflows)
+    work_types = _rows(
+        "SELECT wt.id, wt.slug, wt.autonomy_override, wt.updated_by_id, wt.updated_by_login, "
+        "tr.trigger_kind, tr.workflow_id, tr.enabled "
+        "FROM curie.coworker_work_types wt "
+        "JOIN curie.coworker_team_members m ON m.team_id = wt.team_id "
+        "LEFT JOIN curie.coworker_work_type_triggers tr ON tr.work_type_id = wt.id "
+        "WHERE m.agent_id = :id ORDER BY wt.slug, tr.trigger_kind, tr.workflow_id",
+        {"id": factory},
+    )
+    return tuple(tuple(row.items()) for row in teams + work_types)
 
 
 def _snapshot(case: _Case) -> tuple[Any, ...]:
@@ -473,7 +492,8 @@ def _set_policy(case: _Case, change: FactoryDefault | WorkflowSetting) -> int:
 
 def _effective_version(case: _Case) -> int:
     (row,) = _rows(
-        "SELECT version FROM curie.factory_autonomy_policies WHERE agent_id = :id",
+        "SELECT t.policy_version AS version FROM curie.coworker_teams t "
+        "JOIN curie.coworker_team_members m ON m.team_id = t.id WHERE m.agent_id = :id",
         {"id": case.factory},
     )
     return int(row["version"])
@@ -740,8 +760,8 @@ def test_always_allow_sets_only_this_workflow_to_the_required_level(
     other_before = _policy(other)
     view = _pending(case, SHARED)
     (default_before,) = _rows(
-        "SELECT default_level, updated_by_id FROM curie.factory_autonomy_policies "
-        "WHERE agent_id = :id",
+        "SELECT t.default_autonomy_level FROM curie.coworker_teams t "
+        "JOIN curie.coworker_team_members m ON m.team_id = t.id WHERE m.agent_id = :id",
         {"id": case.factory},
     )
     version = _effective_version(case)
@@ -750,8 +770,11 @@ def test_always_allow_sets_only_this_workflow_to_the_required_level(
     applied = _apply(case, decision)
     assert applied.result == AlwaysAllowed(decision=decision, policy_version=version + 1)
     (workflow,) = _rows(
-        "SELECT override_level, updated_by_id, updated_by_login "
-        "FROM curie.factory_autonomy_workflows WHERE agent_id = :id",
+        "SELECT wt.autonomy_override AS override_level, wt.updated_by_id, wt.updated_by_login "
+        "FROM curie.coworker_work_types wt "
+        "JOIN curie.coworker_work_type_triggers tr ON tr.work_type_id = wt.id "
+        "JOIN curie.coworker_team_members m ON m.team_id = wt.team_id "
+        "WHERE m.agent_id = :id AND tr.trigger_kind = 'ci_workflow' AND tr.enabled",
         {"id": case.factory},
     )
     assert dict(workflow) == {
@@ -760,8 +783,8 @@ def test_always_allow_sets_only_this_workflow_to_the_required_level(
         "updated_by_login": GRACE.login,
     }
     (default_after,) = _rows(
-        "SELECT default_level, updated_by_id FROM curie.factory_autonomy_policies "
-        "WHERE agent_id = :id",
+        "SELECT t.default_autonomy_level FROM curie.coworker_teams t "
+        "JOIN curie.coworker_team_members m ON m.team_id = t.id WHERE m.agent_id = :id",
         {"id": case.factory},
     )
     assert default_after == default_before
@@ -846,7 +869,10 @@ def test_a_workflow_that_left_the_policy_is_not_offered_always(
     case = _case()
     view = _pending(case, SHARED)
     tr._exec(
-        "DELETE FROM curie.factory_autonomy_workflows WHERE agent_id = :id", {"id": case.factory}
+        "DELETE FROM curie.coworker_work_type_triggers "
+        "WHERE team_id IN (SELECT team_id FROM curie.coworker_team_members WHERE agent_id = :id) "
+        "AND trigger_kind = 'ci_workflow'",
+        {"id": case.factory},
     )
     applied = _apply(case, _decision(view, "always"))
     assert applied.result == DecisionRefused(reason="choice_not_offered")
@@ -980,7 +1006,10 @@ def test_a_failure_after_the_policy_write_leaves_nothing_and_a_retry_applies_onc
     async def crash(session: Any, changed: fd.DecisionView) -> None:
         # The policy write and the continuation are in this transaction already.
         version = await session.scalar(
-            text("SELECT version FROM curie.factory_autonomy_policies WHERE agent_id = :id"),
+            text(
+                "SELECT t.policy_version FROM curie.coworker_teams t "
+                "JOIN curie.coworker_team_members m ON m.team_id = t.id WHERE m.agent_id = :id"
+            ),
             {"id": case.factory},
         )
         assert version == bumped

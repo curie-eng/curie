@@ -477,8 +477,11 @@ def _requests(job: Job) -> list[uuid.UUID]:
 
 def _override(site: Site) -> dict[str, Any]:
     (row,) = _rows(
-        "SELECT override_level, updated_by_id, updated_by_login "
-        "FROM curie.factory_autonomy_workflows WHERE agent_id = :id",
+        "SELECT wt.autonomy_override AS override_level, wt.updated_by_id, wt.updated_by_login "
+        "FROM curie.coworker_work_types wt "
+        "JOIN curie.coworker_work_type_triggers tr ON tr.work_type_id = wt.id "
+        "JOIN curie.coworker_team_members m ON m.team_id = wt.team_id "
+        "WHERE m.agent_id = :id AND tr.trigger_kind = 'ci_workflow' AND tr.enabled",
         {"id": site.agent_id},
     )
     return dict(row)

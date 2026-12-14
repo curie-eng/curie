@@ -54,6 +54,9 @@ from curie_api.github_app import (
 )
 from curie_api.main import create_app
 from curie_api.models import (
+    DEFAULT_TENANT_ID,
+    CoworkerTeam,
+    CoworkerWorkType,
     ExecutionRequest,
     FactoryQuestionRound,
     FactoryWorkItemDecision,
@@ -2252,12 +2255,14 @@ def test_list_and_detail_show_original_admission_and_enrolled_workflow(
         await session.commit()
 
     with_session(readmit_scheduled)
+    # origin_workflow_id is always the scheduled wrapper id (ADR 0307); the
+    # enrolled child workflow 7 no longer wins over its wrapper 9.
     expected = [
         ("ci_signal", 7),
         ("ci_signal", 7),
         ("selected", None),
         ("ci_signal", 9),
-        ("ci_signal", 7),
+        ("ci_signal", 9),
         ("unknown", None),
     ]
     response = stack.get("/work-items", headers=auth_headers)
@@ -2268,6 +2273,75 @@ def test_list_and_detail_show_original_admission_and_enrolled_workflow(
         assert detail.status_code == 200, detail.text
         for result in (listed[str(item.work_item_id)], detail.json()):
             assert (result["origin"], result["origin_workflow_id"]) == (origin, workflow)
+
+
+def test_list_and_detail_show_stamped_team_and_work_type(
+    stack: TestClient, auth_headers: dict[str, str]
+) -> None:
+    agent = _agent(stack, auth_headers)
+    stamped = _admit(_facts(agent["agent_id"]))
+    plain = _admit(_facts(agent["agent_id"], issue_number=2601))
+    team_id = uuid.uuid4()
+    work_type_id = uuid.uuid4()
+
+    async def stamp(session: AsyncSession) -> None:
+        item = await session.get(WorkItem, stamped.work_item_id)
+        assert item is not None
+        tenant_id = item.tenant_id or DEFAULT_TENANT_ID
+        session.add(
+            CoworkerTeam(
+                id=team_id,
+                tenant_id=tenant_id,
+                slug="team-stamped",
+                name="Stamped team",
+                description="",
+                memory_scope_key=f"team:{team_id}",
+                default_autonomy_level=2,
+                default_question_policy="",
+                version=1,
+                policy_version=1,
+            )
+        )
+        await session.flush()
+        session.add(
+            CoworkerWorkType(
+                id=work_type_id,
+                team_id=team_id,
+                tenant_id=tenant_id,
+                slug="bug-fix",
+                name="Bug fix",
+                objective="Fix the bug",
+                acceptable_result="Bug fixed",
+                admission_mode="allow",
+                admission_rule="Labelled issues only",
+                autonomy_override=None,
+                question_policy=None,
+            )
+        )
+        item.team_id = team_id
+        item.work_type_id = work_type_id
+        item.work_type_source = "admitted"
+        item.autonomy_level_at_intake = 3
+        await session.commit()
+
+    with_session(stamp)
+    listed = stack.get("/work-items", headers=auth_headers).json()["items"]
+    by_id = {entry["id"]: entry for entry in listed}
+    detail = stack.get(f"/work-items/{stamped.work_item_id}", headers=auth_headers)
+    assert detail.status_code == 200, detail.text
+    for result in (by_id[str(stamped.work_item_id)], detail.json()):
+        assert result["team_id"] == str(team_id)
+        assert result["work_type"] == {
+            "id": str(work_type_id),
+            "slug": "bug-fix",
+            "name": "Bug fix",
+            "source": "admitted",
+        }
+        assert result["autonomy_level_at_intake"] == 3
+    untouched = by_id[str(plain.work_item_id)]
+    assert untouched["team_id"] is None
+    assert untouched["work_type"] is None
+    assert untouched["autonomy_level_at_intake"] is None
 
 
 def test_detail_decision_url_tracks_github_delivery(
