@@ -4,6 +4,8 @@ Date: 2026-10-05
 
 Status: Accepted
 
+**Partially amended by [ADR 0308](0308-admission-outcomes-are-visible-without-exposing-operator-details.md)** for decisions 1.3, 6.2 and 6.3. A measured environment failure is a visible hold; unreadable evidence is unknown.
+
 **Partially amended by [ADR 0277](0277-factory-triage-publishes-tickets-before-implementation-admission.md)**
 (back-link added under [ADR 0045](0045-the-status-line-is-the-mutable-part-of-an-immutable-adr.md)):
 Adds tracker-result completion and explicitly permits the initial-release use of
