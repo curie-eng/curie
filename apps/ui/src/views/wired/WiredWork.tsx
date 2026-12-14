@@ -5,7 +5,7 @@ import { Card, Chip, EmptyState, Notice } from "../../primitives";
 import { listWorkItems, type WorkItemOutcome } from "../../api/client";
 import { FactoryDetail } from "./FactoryDetail";
 import { OriginChip, REFETCH_MS, issueRef } from "./factoryParts";
-import { NotAvailableYet, StatusBreakdown, TriggerBreakdown, WorkTypesCard } from "./WorkBreakdown";
+import { NotAvailableYet, StatusBreakdown, TriggerBreakdown, WorkTypeBreakdown, WorkTypesCard, isTyped } from "./WorkBreakdown";
 import { useFactoryAgent } from "./useFactoryAgent";
 import { WORK_STATUSES, isDimmed, sourceText, workOutcome, workStatus } from "./workStatus";
 
@@ -26,6 +26,9 @@ export function WiredWork() {
     refetchInterval: REFETCH_MS,
   });
   const items = useMemo(() => [...(list.data?.items ?? [])].sort(byNewest), [list.data]);
+  const typed = useMemo(() => items.filter(isTyped), [items]);
+  const untyped = useMemo(() => items.filter((i) => !isTyped(i)), [items]);
+  const selected = items.find((i) => i.id === selectedId) ?? null;
 
   return (
     <div>
@@ -90,14 +93,23 @@ export function WiredWork() {
                 }}
               >
                 <Board items={items} selectedId={selectedId} onSelect={setSelectedId} />
-                {selectedId ? <FactoryDetail key={selectedId} id={selectedId} /> : null}
+                {selectedId ? (
+                  <div style={{ display: "grid", gap: 12, alignContent: "start" }}>
+                    {selected ? <IntakeDetail item={selected} /> : null}
+                    <FactoryDetail key={selectedId} id={selectedId} />
+                  </div>
+                ) : null}
               </div>
               <div
                 style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(240px, 1fr))", gap: 12, marginTop: 16 }}
               >
-                <StatusBreakdown items={items} />
-                <TriggerBreakdown items={items} />
-                <WorkTypesCard />
+                {typed.length > 0 ? <WorkTypeBreakdown items={typed} /> : <WorkTypesCard />}
+                {untyped.length > 0 ? (
+                  <>
+                    <StatusBreakdown items={untyped} untypedOnly={typed.length > 0} />
+                    <TriggerBreakdown items={untyped} untypedOnly={typed.length > 0} />
+                  </>
+                ) : null}
               </div>
               <NotAvailableYet />
             </>
@@ -179,8 +191,59 @@ function WorkCard({ item, selected, onSelect }: { item: WorkItemOutcome; selecte
         <div style={{ display: "flex", gap: 6, flexWrap: "wrap", marginTop: 8 }}>
           <OriginChip item={item} />
           {outcome ? <Chip color={C.text}>{outcome}</Chip> : null}
+          <WorkTypeChips item={item} />
         </div>
       </Card>
     </div>
+  );
+}
+
+// The work type the API stamped on the item. A derived type was inferred from
+// the item's history when types were introduced, not decided at admission, and
+// is marked so it is not read as an admission decision.
+function WorkTypeChips({ item }: { item: Pick<WorkItemOutcome, "work_type"> }) {
+  if (!item.work_type) return null;
+  return (
+    <>
+      <span data-testid="work-type-chip">
+        <Chip>{item.work_type.name}</Chip>
+      </span>
+      {item.work_type.source === "derived_backfill" ? (
+        <span data-testid="work-type-derived" title="Derived from the item's history, not stamped at admission">
+          <Chip color={C.muted}>derived</Chip>
+        </span>
+      ) : null}
+    </>
+  );
+}
+
+// What the API recorded when the item was taken on. Items admitted before work
+// types existed carry neither value and say so.
+function IntakeDetail({ item }: { item: WorkItemOutcome }) {
+  const level = item.autonomy_level_at_intake;
+  return (
+    <Card style={{ padding: "12px 18px" }}>
+      <div data-testid="work-intake" style={{ display: "grid", gap: 6, fontSize: 12, color: C.text2 }}>
+        <div style={{ display: "flex", gap: 10 }}>
+          <span style={{ width: 130, color: C.muted }}>Work type</span>
+          <span data-testid="work-intake-type">
+            {item.work_type ? (
+              <>
+                {item.work_type.name}
+                {item.work_type.source === "derived_backfill" ? <span style={{ color: C.muted }}> (derived from history)</span> : null}
+              </>
+            ) : (
+              <span style={{ color: C.muted }}>Not recorded</span>
+            )}
+          </span>
+        </div>
+        <div style={{ display: "flex", gap: 10 }}>
+          <span style={{ width: 130, color: C.muted }}>Autonomy at intake</span>
+          <span data-testid="work-intake-level">
+            {level == null ? <span style={{ color: C.muted }}>Not recorded</span> : `Level ${level}`}
+          </span>
+        </div>
+      </div>
+    </Card>
   );
 }

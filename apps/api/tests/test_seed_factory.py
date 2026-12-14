@@ -60,6 +60,9 @@ def test_factory_seed_exposes_console_facts(isolated_migration_db: Any, capsys: 
                 "running_work_item_id",
                 "waiting_work_item_id",
                 "expired_work_item_id",
+                "typed_work_item_id",
+                "derived_work_item_id",
+                "untyped_work_item_id",
             )
         }
         states = {key: items[ids[f"{key}_work_item_id"]]["state"] for key in SEEDED_STATES}
@@ -84,6 +87,22 @@ def test_factory_seed_exposes_console_facts(isolated_migration_db: Any, capsys: 
             "expired",
         ):
             assert items[ids[f"{key}_work_item_id"]]["waiting_on_people"] is False, key
+        typed = items[ids["typed_work_item_id"]]
+        assert typed["work_type"] == {
+            "id": ids["work_type_id"],
+            "slug": "selected-issue",
+            "name": ids["work_type_name"],
+            "source": "admitted",
+        }
+        assert typed["autonomy_level_at_intake"] == 1
+        assert typed["team_id"] is not None
+        derived = items[ids["derived_work_item_id"]]
+        assert derived["work_type"]["id"] == ids["work_type_id"]
+        assert derived["work_type"]["source"] == "derived_backfill"
+        assert derived["team_id"] == typed["team_id"]
+        untyped = [item for item in items.values() if item["work_type"] is None]
+        assert len(untyped) == len(items) - 2
+        assert ids["untyped_work_item_id"] in {item["id"] for item in untyped}
         assert items[ids["selected_work_item_id"]]["origin"] == "selected"
         assert items[ids["selected_work_item_id"]]["state"] == "awaiting_approval"
         assert items[ids["scheduled_work_item_id"]]["origin"] == "ci_signal"

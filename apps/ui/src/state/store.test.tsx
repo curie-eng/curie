@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { act, render, screen } from "@testing-library/react";
-import { StoreProvider, useStore } from "./store";
+import { StoreProvider, initialState, reducer, useStore } from "./store";
 import type { Action } from "./types";
 
 afterEach(() => {
@@ -124,5 +124,16 @@ describe("StoreProvider ephemeral state isolation", () => {
     });
     expect(screen.getByTestId("core")).toHaveTextContent("overview:dev:true");
     expect(coreRenders).toBe(coreAfterFire + 1);
+  });
+});
+
+describe("shared views restored from history", () => {
+  it("go and locate carry Work and Team setup, and Settings paths still win", () => {
+    const base = initialState();
+    for (const nav of ["work", "team"] as const) {
+      expect(reducer(base, { type: "go", nav }).nav).toBe(nav);
+      expect(reducer(base, { type: "locate", pathname: "/", nav }).nav).toBe(nav);
+      expect(reducer(base, { type: "locate", pathname: "/settings", nav }).nav).toBe("settings");
+    }
   });
 });
