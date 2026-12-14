@@ -21,6 +21,7 @@ from collections.abc import Mapping
 from typing import Any
 
 from curie_internal.turn_correlation import TURN_ID_HEADER
+from opentelemetry.context import Context
 
 from .usage_report import _USAGE_KEYS, _WIRE_KEYS, _count, _parse_model_usage
 
@@ -36,6 +37,7 @@ class TurnCorrelation:
 
     def __init__(self) -> None:
         self.turn_id: str | None = None
+        self.trace_context: Context | None = None
         # Absolute per-model totals already handed to the worker. The SDK's
         # model_usage on a long-lived session is a running total.
         self._cumulative: dict[str, dict[str, int]] = {}
@@ -48,6 +50,7 @@ class TurnCorrelation:
         """Adopt the turn the worker named, or clear it when the headers omit one."""
 
         self.turn_id = None
+        self.trace_context = None
         self._seen_messages = set()
         self._observed = dict.fromkeys(_WIRE_KEYS, 0)
         self._observed_model = None
@@ -137,6 +140,7 @@ class TurnCorrelation:
         if self._usage is None and any(self._observed.values()):
             self._store(self._observed_model, self._observed)
         self.turn_id = None
+        self.trace_context = None
         self._seen_messages = set()
         self._observed = dict.fromkeys(_WIRE_KEYS, 0)
         self._observed_model = None

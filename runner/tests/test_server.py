@@ -160,7 +160,7 @@ def test_event_header_uses_explicit_parent_and_missing_or_malformed_is_safe_root
             inherited = await client.post(
                 "/v1/event",
                 json=_EVENT_FRAME,
-                headers={"traceparent": traceparent},
+                headers={"traceparent": traceparent, "tracestate": "vendor=value"},
             )
             assert inherited.status == 200
             missing = await client.post("/v1/event", json=_EVENT_FRAME)
@@ -181,6 +181,7 @@ def test_event_header_uses_explicit_parent_and_missing_or_malformed_is_safe_root
     assert missing.context is not None
     assert malformed.context is not None
     assert inherited.context.trace_id == int(trace_id, 16)
+    assert inherited.context.trace_state.get("vendor") == "value"
     assert inherited.parent is not None
     assert inherited.parent.span_id == int(parent_span_id, 16)
     assert missing.parent is None
