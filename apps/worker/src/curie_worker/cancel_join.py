@@ -13,8 +13,9 @@ async def join_cancelled(task: asyncio.Task[Any]) -> asyncio.CancelledError | No
     cancellation aimed at the waiting task is not: it is returned so the caller
     can finish its cleanup and then re-raise it, instead of losing it. A bare
     ``suppress(CancelledError)`` around the await cannot tell the two apart, so
-    a task cancelled while it released its lock went on running as if it had
-    never been cancelled.
+    a task cancelled while it stopped a helper (a lock renewer, a route
+    keepalive, a lease heartbeat, a sweep) went on running as if it had never
+    been cancelled.
     """
 
     current = asyncio.current_task()
