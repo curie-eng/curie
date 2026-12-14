@@ -13,16 +13,17 @@ async def get_publication(
     session: AsyncSession,
     publication_id: uuid.UUID,
     *,
-    tenant_id: uuid.UUID | None = None,
+    tenant_id: uuid.UUID | None,
 ) -> Publication | None:
+    tid = tenant_id
     stmt = (
         select(Publication)
         .options(selectinload(Publication.lineage))
         .where(Publication.id == publication_id)
     )
-    if tenant_id is not None:
+    if tid is not None:
         stmt = stmt.join(Deployment, Publication.deployment_id == Deployment.id).where(
-            Deployment.tenant_id == tenant_id
+            Deployment.tenant_id == tid
         )
     publication: Publication | None = await session.scalar(stmt)
     return publication
@@ -43,16 +44,17 @@ async def list_publications(
     session: AsyncSession,
     *,
     limit: int = 100,
-    tenant_id: uuid.UUID | None = None,
+    tenant_id: uuid.UUID | None,
 ) -> list[Publication]:
+    tid = tenant_id
     stmt = (
         select(Publication)
         .options(selectinload(Publication.lineage))
         .order_by(Publication.created_at.desc())
     )
-    if tenant_id is not None:
+    if tid is not None:
         stmt = stmt.join(Deployment, Publication.deployment_id == Deployment.id).where(
-            Deployment.tenant_id == tenant_id
+            Deployment.tenant_id == tid
         )
     result = await session.scalars(stmt.limit(limit))
     return list(result)

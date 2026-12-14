@@ -66,7 +66,13 @@ from ..approval_teams import (
     team_restriction,
 )
 from ..approvers import ApproverSetSelector, IdpTeamApprovers, card_on_requesting_surface
-from ..auth import CallerTenantDep, require_administrator, require_api_key, require_platform_key
+from ..auth import (
+    CallerTenantDep,
+    require_administrator,
+    require_api_key,
+    require_non_principal_administrator,
+    require_platform_key,
+)
 from ..authorizer import AuthzDecision, authorize_approval
 from ..config import get_settings
 from ..connector_decisions import requested_proof
@@ -287,7 +293,7 @@ def _expired(approval: Approval) -> bool:
     "",
     response_model=ApprovalCreateOut,
     status_code=status.HTTP_201_CREATED,
-    dependencies=[Depends(require_api_key)],
+    dependencies=[Depends(require_api_key), Depends(require_non_principal_administrator)],
 )
 async def create_approval(
     data: ApprovalRequestBody,
@@ -312,7 +318,7 @@ async def create_approval(
     # so a dynamic request or any carried ticket never creates here.
     try:
         agent = None if data.agent_id is None else await crud_agents.get_agent(
-            session, data.agent_id
+            session, data.agent_id, tenant_id=None
         )
         if requested_proof(agent, data) is not None:
             raise HTTPException(status.HTTP_403_FORBIDDEN, "identity_policy")
@@ -346,7 +352,7 @@ async def create_approval(
         # commits, so a registration landing since the first check is judged.
         locked_route = await approver_tickets.locked_tool_route(session, data)
         locked_agent = None if data.agent_id is None else await crud_agents.get_agent(
-            session, data.agent_id,
+            session, data.agent_id, tenant_id=None,
         )
         if requested_proof(locked_agent, data) is not None:
             raise HTTPException(status.HTTP_403_FORBIDDEN, "identity_policy")
@@ -545,6 +551,7 @@ async def _admit_adapter_answer(session: AsyncSession, approval: Approval, sende
             approval.reply_adapter,
             approval.reply_channel,
             agent_id=approval.agent_id,
+            tenant_id=None,
         )
     except crud_channels.AmbiguousRoute:
         # The served check matched the asking route exactly, so this cannot
@@ -642,7 +649,9 @@ async def resolve_approval(
     The winner's response is sent only after the resume turn is enqueued.
     """
 
-    approval = await crud_approvals.get_approval(session, approval_id)
+    approval = await crud_approvals.get_approval(
+        session, approval_id, tenant_id=principal.tenant_id
+    )
     if approval is None:
         raise _approval_not_found()
     # An adapter may resolve only approvals it serves (ADR-0154), by the same
@@ -654,7 +663,7 @@ async def resolve_approval(
         raise _approval_not_found()
     stored_parent = approval_trace_context(approval)
     agent = (
-        await crud_agents.get_agent(session, approval.agent_id)
+        await crud_agents.get_agent(session, approval.agent_id, tenant_id=principal.tenant_id)
         if approval.agent_id is not None else None
     )
     metric_agent = agent_metric_label(agent.name if agent is not None else None)
@@ -991,7 +1000,9 @@ async def resolve_approval(
             note=data.note,
         )
     if claimed is None:
-        current = await crud_approvals.get_approval(session, approval_id)
+        current = await crud_approvals.get_approval(
+            session, approval_id, tenant_id=principal.tenant_id
+        )
         if current is None:
             raise _approval_not_found()
         if current.status == ApprovalStatus.expired:

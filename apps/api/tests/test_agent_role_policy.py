@@ -414,6 +414,7 @@ def test_corrupted_stored_state_refuses_before_cas_without_repair(
                         AgentAccessPolicyWrite(
                             invocation_team_id=None, approver_team_id=None, expected_version=0
                         ),
+                        tenant_id=None,
                     )
             else:
                 with refused(service, "invalid_role_policy_state"):
@@ -462,6 +463,7 @@ def test_wrong_tenant_policy_is_found_and_refused_even_when_sql_null(
                         AgentAccessPolicyWrite(
                             invocation_team_id=None, approver_team_id=None, expected_version=0
                         ),
+                        tenant_id=None,
                     )
             else:
                 with refused(service, "invalid_role_policy_state"):
@@ -554,6 +556,7 @@ def test_maximum_counter_is_readable_and_refuses_increment_after_cas(
                             approver_team_id=None,
                             expected_version=expected,
                         ),
+                        tenant_id=None,
                     )
             else:
                 with refused(
@@ -643,6 +646,7 @@ def test_legacy_direct_guard_rejects_either_migrated_role_before_cas_or_teams(
                         approver_team_id=before["approver_team_id"],
                         expected_version=0 if stale else 1,
                     ),
+                    tenant_id=None,
                 )
             assert s.in_transaction() and s.is_active
             await s.commit()
@@ -703,6 +707,7 @@ def test_unmigrated_legacy_write_preserves_role_json_and_historical_commit(
                     approver_team_id=None,
                     expected_version=1,
                 ),
+                tenant_id=None,
             )
             assert result.version == 2
         async with f() as observer:
@@ -792,6 +797,7 @@ def test_legacy_preflush_preserves_caller_work_through_guard_and_actual_write_fa
                             AgentAccessPolicyWrite(
                                 invocation_team_id=None, approver_team_id=None, expected_version=1
                             ),
+                            tenant_id=None,
                         )
                     assert observed[0] == "flush"
                     assert s.in_transaction() and s.is_active
@@ -852,6 +858,7 @@ def test_stale_orm_policy_is_reloaded_before_migration_guard(clean_db: None) -> 
                     AgentAccessPolicyWrite(
                         invocation_team_id=None, approver_team_id=None, expected_version=1
                     ),
+                    tenant_id=None,
                 )
             await stale.rollback()
 
@@ -970,6 +977,7 @@ def test_legacy_preflush_failure_remains_caller_owned_and_writes_no_policy(clean
                     AgentAccessPolicyWrite(
                         invocation_team_id=None, approver_team_id=None, expected_version=0
                     ),
+                    tenant_id=None,
                 )
             assert not s.is_active and s.in_transaction()
             await s.rollback()

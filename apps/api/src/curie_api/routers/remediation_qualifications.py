@@ -137,6 +137,7 @@ async def put_remediation_qualification(
     session: SessionDep,
     store: StoreDep,
     principal: OperatorDep,
+    tenant_id: CallerTenantDep,
 ) -> JSONResponse:
     """Record a qualification of one action declaration, recorded by the operator principal.
 
@@ -158,6 +159,7 @@ async def put_remediation_qualification(
             evidence=body.evidence,
             worst_case=body.worst_case,
             principal=principal,
+            tenant_id=tenant_id,
         )
     except QualificationRefused as error:
         await session.rollback()
@@ -178,6 +180,7 @@ async def start_remediation_verifier_run(
     session: SessionDep,
     store: StoreDep,
     principal: OperatorDep,
+    tenant_id: CallerTenantDep,
 ) -> JSONResponse:
     """Start a verifier evaluation of the declared verifier for a qualification.
 
@@ -196,6 +199,7 @@ async def start_remediation_verifier_run(
             action=body.action,
             target=body.target,
             principal=principal,
+            tenant_id=tenant_id,
         )
     except QualificationRefused as error:
         await session.rollback()

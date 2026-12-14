@@ -211,7 +211,9 @@ def test_sweeper_batches_agent_lookups_once_per_page(
     batch_calls: list[list[uuid.UUID]] = []
     recorded_lifecycle_agents: list[str] = []
 
-    async def fail_single_get(_session: Any, _agent_id: uuid.UUID) -> Any:
+    async def fail_single_get(
+        _session: Any, _agent_id: uuid.UUID, *, tenant_id: uuid.UUID | None
+    ) -> Any:
         raise AssertionError("sweeper must not call crud_agents.get_agent per approval")
 
     async def fake_get_agents_by_ids(

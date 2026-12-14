@@ -402,7 +402,9 @@ def test_process_push_releases_read_transaction_before_clone_s3_and_eval(
     session = _TxSession()
     observed_tx: dict[str, bool] = {}
 
-    async def fake_get_agents(sess: Any, _full_name: str) -> list[Agent]:
+    async def fake_get_agents(
+        sess: Any, _full_name: str, *, tenant_id: uuid.UUID | None
+    ) -> list[Agent]:
         sess.begin_read()
         return [agent]
 
@@ -514,7 +516,9 @@ def test_process_push_releases_read_transaction_before_prod_store_get(
     session = _TxSession()
     tx_during_store_get: list[bool] = []
 
-    async def fake_get_agents(sess: Any, _full_name: str) -> list[Agent]:
+    async def fake_get_agents(
+        sess: Any, _full_name: str, *, tenant_id: uuid.UUID | None
+    ) -> list[Agent]:
         sess.begin_read()
         return [agent]
 

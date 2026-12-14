@@ -311,7 +311,7 @@ async def _receiving(
 
     try:
         binding = await crud_channels.binding_for_route(
-            session, "slack", data.channel_identity, data.channel
+            session, "slack", data.channel_identity, data.channel, tenant_id=None
         )
     except crud_channels.AmbiguousRoute:
         return _refused("binding_ambiguous")

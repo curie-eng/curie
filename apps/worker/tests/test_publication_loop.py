@@ -5848,7 +5848,7 @@ async def test_ended_owner_recovers_pushed_merge_through_real_publication_api(
     now = datetime.now(UTC)
     sessions = async_sessionmaker(engine, expire_on_commit=False)
     async with sessions.begin() as session:
-        original = await get_publication(session, original_id)
+        original = await get_publication(session, original_id, tenant_id=None)
         assert original is not None and original.lineage is not None
         lineage = original.lineage
         forge.seed_commit(lineage.base_sha, parents=[], message="Base")
@@ -6016,7 +6016,7 @@ async def test_ended_owner_recovers_pushed_merge_through_real_publication_api(
     }
     assert responses["lineage"].status_code == 200, responses["lineage"].text
     async with sessions() as session:
-        stored = await get_publication(session, repair_id)
+        stored = await get_publication(session, repair_id, tenant_id=None)
         assert stored is not None and stored.lineage is not None
         assert stored.status == "succeeded" and stored.patch_bytes is None
         assert stored.expected_merge_sha == stored.lineage.head_sha == merge
