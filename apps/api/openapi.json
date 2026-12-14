@@ -43210,7 +43210,7 @@
     },
     "/v1/connector-proofs/approval-grant-status": {
       "post": {
-        "description": "Report a grant transition of the approved request this connector's ticket created.\n\nAuthenticated with the registration's proxy assertion; the body repeats the\nticket's tenant, agent and connector and names its nonce. Display-only: a\nreply wire 1.6 binding is queued one status update, and an identical repeat\nof the latest report queues nothing more. A request that is not approved\nis 409 with its ``status``.",
+        "description": "Report a grant transition of the approved request this connector's ticket created.\n\nAuthenticated with the registration's proxy assertion; the body repeats the\nticket's tenant, agent and connector and names its nonce. Display-only: a\nreply wire 1.6 binding is queued one status update, and a report identical\nto any earlier report of the approval is already recorded and queues\nnothing more. A request that is not approved\nis 409 with its ``status``.",
         "operationId": "report_approval_grant_status_v1_connector_proofs_approval_grant_status_post",
         "requestBody": {
           "content": {
