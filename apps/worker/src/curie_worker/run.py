@@ -43,6 +43,7 @@ from .action_executor_loop import ActionExecutorLoop
 from .actions import ActionClient, ActionRecorder
 from .approval_cards import ApprovalCardStore
 from .approval_reminders import deliver_reminder
+from .approval_status_delivery import ApprovalStatusDeliveryLoop, PostgresApprovalStatusStore
 from .approvals import ApprovalClient
 from .attachment_access_client import AttachmentAccessClient
 from .attachments import (
@@ -204,6 +205,11 @@ class Runtime:
     # one thread message per remediation stage, beside the card loop and outside
     # the consumer, the thread lock and the markers.
     remediation_receipts: RemediationReceiptLoop | None = None
+    # Always built by ``build``. Delivers reply wire 1.6 approval status
+    # updates from the API's outbox (ADR 0309), outside the consumer, the
+    # thread lock and the markers. Optional only so a Runtime constructed in
+    # tests need not name it.
+    approval_status: ApprovalStatusDeliveryLoop | None = None
     # None unless factory Slack progress is on (#5414): posts each factory
     # run's owed progress to its agent's Slack destination, outside the
     # consumer, the thread lock and the markers.
@@ -1315,6 +1321,14 @@ def build(
         approval_reference_reader=approval_client,
         remediation_cards=_build_remediation_cards(config, engine, sink, card_store),
         remediation_receipts=_build_remediation_receipts(config, engine, sink),
+        approval_status=ApprovalStatusDeliveryLoop(
+            store=PostgresApprovalStatusStore(
+                engine, schema=config.db_schema, lease_owner=config.consumer_name
+            ),
+            # Its own observed sink, as the receipt loop has.
+            replies=ObservedReplySink(sink),
+            notice_refs=card_store,
+        ),
         factory_slack_progress=_build_factory_slack_progress(config, engine, sink, eval_http),
         factory_credit=FactoryCreditLoop(engine, config),
         provider_probe=ProviderProbeLoop(engine, config, async_redis),
@@ -2170,6 +2184,10 @@ async def _run_runtime(rt: Runtime, config: WorkerConfig, resources: WorkerResou
     if getattr(rt, "remediation_receipts", None) is not None:
         tasks.append(
             launch("remediation-receipts", lambda: rt.remediation_receipts.run_forever(shutdown))  # type: ignore[union-attr]
+        )
+    if getattr(rt, "approval_status", None) is not None:
+        tasks.append(
+            launch("approval-status", lambda: rt.approval_status.run_forever(shutdown))  # type: ignore[union-attr]
         )
     if getattr(rt, "factory_slack_progress", None) is not None:
         tasks.append(

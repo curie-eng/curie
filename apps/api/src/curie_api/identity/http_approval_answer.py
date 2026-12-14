@@ -43,6 +43,7 @@ from curie_api import (
 )
 from curie_api.approval_auth import AuthenticatedApprovalPrincipal
 from curie_api.approval_selection import SelectionRefused
+from curie_api.approval_status_outbox import approver_display_name, enqueue_approval_status
 from curie_api.approval_teams import (
     authenticated_actor_evidence,
     team_restriction,
@@ -1434,6 +1435,12 @@ async def answer_listed_http_approval(
                 evidence={"authenticated_actor": authenticated_actor_evidence(principal),
                           **approvals_crud.connector_decision_evidence(row)},
             ))
+            await enqueue_approval_status(
+                writer, row.id, approval_state=decision,
+                approver_display_name=await approver_display_name(
+                    writer, principal_id=principal.principal_id, tenant_id=principal.tenant_id,
+                ),
+            )
             await writer.commit()
     return row
 
@@ -1733,6 +1740,19 @@ async def _decide(
                        else {"selection": composition.selection_evidence}),
                 },
             ))
+            await enqueue_approval_status(
+                writer, locked.id,
+                approval_state=(
+                    "approved" if answer.decision == ApprovalStatus.approved else "rejected"
+                ),
+                # The approver the identity runtime verified, not the adapter
+                # that relayed the answer.
+                approver_display_name=await approver_display_name(
+                    writer,
+                    principal_id=composition.applications["approver"].principal_id,
+                    tenant_id=actor.registration.tenant_id,
+                ),
+            )
             await writer.flush()
             await writer.commit()
     return locked

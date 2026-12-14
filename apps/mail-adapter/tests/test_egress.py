@@ -35,6 +35,7 @@ from _support import (
     seed_historical_reply,
     spawn_adapter,
     stop,
+    target,
     turn_status,
     update,
     wait_for_healthz,
@@ -1035,3 +1036,34 @@ def test_a_card_edit_never_replaces_or_clears_the_buffered_reply(
     ((_in_reply_to, text),) = mail.replies
     assert text.startswith("the answer")
     assert "Running the suite" not in text
+
+
+def test_an_approval_status_update_never_replaces_or_clears_the_buffered_reply(
+    mail: MailState, adapter: MailAdapter, egress_url: str
+) -> None:
+    """ADR 0309: a reply wire 1.6 status-only update is acknowledged and is never answer text."""
+    seed(mail, adapter)
+    post_event(egress_url, update("the answer", reply_ref="msg-1"))
+
+    status, body = post_event(
+        egress_url,
+        {
+            "version": "1.6",
+            "event": "reply.update",
+            "target": target(),
+            "delivery_id": "00000000-0000-4000-8000-000000000061",
+            "approval_status": {
+                "approval_id": "5f0c2a8e-1d7b-4c3e-9a61-2b7f0d4e8c19",
+                "approval_state": "approved",
+                "approver_display_name": "Ada Example",
+                "sequence": 2,
+            },
+        },
+    )
+    post_event(egress_url, completed("ev-1"))
+
+    assert status == 200
+    assert body == {"ref": None}
+    ((_in_reply_to, text),) = mail.replies
+    assert text.startswith("the answer")
+    assert "approved" not in text and "Ada Example" not in text

@@ -430,8 +430,8 @@ def test_upgrade_0212_to_0214_validates_constraints_and_downgrades_cleanly(
             constraint="factory_scheduled_items_terminal_ck",
         )
 
-    # Re-upgrading back to head succeeds and preserves all original rows.
-    command.upgrade(cfg, "head")
+    # Re-upgrading back to 0214 succeeds and preserves all original rows.
+    command.upgrade(cfg, REV_VALIDATE)
     assert stamped_revision() == REV_VALIDATE
     assert _existing_new_tables() == set(NEW_TABLES)
     assert _work_item_constraint_validity() == {name: True for name in WORK_ITEM_CONSTRAINTS}

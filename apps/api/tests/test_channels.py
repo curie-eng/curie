@@ -2027,3 +2027,43 @@ def test_a_body_within_the_bound_still_needs_a_credential(
     resp = channels_client.post("/channels/turns", json=body)
     assert resp.status_code == 401, resp.text
     assert resp.json()["detail"] == AUTH_DETAIL
+
+
+def test_reply_wire_1_6_is_stored_and_unknown_versions_are_refused(
+    channels_client: TestClient, auth_headers: dict[str, str], clean_db: None
+) -> None:
+    """ADR 0309: a binding opts into reply wire 1.6 like 1.5, and only the wires
+    the platform speaks are accepted."""
+
+    agent_id = _bind(
+        channels_client,
+        auth_headers,
+        name="wire-16-agent",
+        channel={**_email_channel("wire16@example.test"), "reply_wire_version": "1.6"},
+    )
+
+    async def stored() -> Any:
+        engine = create_async_engine(get_settings().database_url)
+        try:
+            async with engine.connect() as conn:
+                return await conn.scalar(
+                    sql_text(
+                        "SELECT reply_wire_version FROM curie.agent_channels "
+                        "WHERE agent_id = :aid"
+                    ),
+                    {"aid": agent_id},
+                )
+        finally:
+            await engine.dispose()
+
+    assert asyncio.run(stored()) == "1.6"
+    for version in ("1.7", "1.4"):
+        refused = _create_agent(
+            channels_client,
+            auth_headers,
+            name=f"wire-refused-{version.replace('.', '-')}",
+            channel={
+                **_email_channel(f"wire{version}@example.test"), "reply_wire_version": version,
+            },
+        )
+        assert refused.status_code == 422, (version, refused.text)

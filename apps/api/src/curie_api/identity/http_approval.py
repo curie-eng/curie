@@ -22,6 +22,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from curie_api import approver_dm, approver_tickets, deploy, identity_fence, principal_authority
+from curie_api.approval_status_outbox import enqueue_approval_status
 from curie_api.config import get_settings
 from curie_api.connector_decisions import (
     DecisionIdentity,
@@ -392,6 +393,7 @@ async def expire_http_approval(
                 authorizer="HttpApprovalExpiry", authorized=True,
                 reason=f"approval expired at {row.expires_at}", evidence=None,
             ))
+            await enqueue_approval_status(writer, row.id, approval_state="expired")
             await writer.flush()
             await writer.commit()
     return row
