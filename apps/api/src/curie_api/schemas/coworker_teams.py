@@ -22,6 +22,8 @@ from .factory_autonomy import (
 )
 
 MAX_VERSION = 2_147_483_647
+# UUIDs arrive as JSON strings; strict mode would require UUID instances.
+JsonUuid = Annotated[uuid.UUID, Field(strict=False)]
 ExpectedVersion = Annotated[int, Field(ge=1, le=MAX_VERSION)]
 Slug = Annotated[
     str,
@@ -64,9 +66,9 @@ class CoworkerTeamCreateIn(_In):
     slug: Slug
     name: Name
     description: Description = ""
-    owner_principal_ids: list[uuid.UUID] = Field(default_factory=list)
+    owner_principal_ids: list[JsonUuid] = Field(default_factory=list)
     scopes: list[CoworkerTeamScopeIn] = Field(default_factory=list)
-    member_agent_ids: list[uuid.UUID] = Field(default_factory=list)
+    member_agent_ids: list[JsonUuid] = Field(default_factory=list)
     default_autonomy_level: Level = 2
     default_question_policy: QuestionPolicy = ""
 
@@ -75,9 +77,9 @@ class CoworkerTeamPatchIn(_In):
     expected_version: ExpectedVersion
     name: Name | None = None
     description: Description | None = None
-    owner_principal_ids: list[uuid.UUID] | None = None
+    owner_principal_ids: list[JsonUuid] | None = None
     scopes: list[CoworkerTeamScopeIn] | None = None
-    member_agent_ids: list[uuid.UUID] | None = None
+    member_agent_ids: list[JsonUuid] | None = None
     default_autonomy_level: Level | None = None
     default_question_policy: QuestionPolicy | None = None
 
