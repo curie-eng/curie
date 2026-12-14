@@ -19,6 +19,7 @@ dependencies = [
     # The static-pool shell wire contract (protocol constants only).
     "curie-shell-supervisor",
     "curie-telemetry",
+    "curie-telemetry-schema",
     "curie-channel-protocol",
     "curie-channel-gateway",
     "plugin-format",
