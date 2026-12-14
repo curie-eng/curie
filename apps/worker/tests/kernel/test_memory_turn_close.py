@@ -160,11 +160,60 @@ def test_turn_is_closed_when_the_turn_is_cancelled(make_harness) -> None:
                 await _wait_until(lambda: h.runner.turn_active, "the turn to be live")
                 assert binding.minted and not binding.closed
                 task.cancel()
-                await asyncio.gather(task, return_exceptions=True)
+                await asyncio.wait_for(asyncio.gather(task, return_exceptions=True), 10)
             finally:
                 hold.set()
+                await asyncio.wait_for(asyncio.gather(task, return_exceptions=True), 10)
+
+            await _wait_until(
+                lambda: binding.closed == binding.minted, "the cancelled turn to be closed"
+            )
+
+    asyncio.run(go())
+
+
+def test_turn_is_closed_when_cancelled_as_the_thread_lock_is_released(
+    make_harness, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # #6266: the kernel releases the thread lock right after the runner turn
+    # opens. A cancellation that lands while the lock stops its renewer must
+    # still end the turn, not be lost so the turn streams on. The renewer is
+    # parked while it is being cancelled, which fixes that order.
+    async def go() -> None:
+        binding = _ClosingBinding()
+        async with make_harness(binding=binding) as h:
+            stopping = asyncio.Event()
+            proceed = asyncio.Event()
+
+            async def parked_renewer(lease: Any) -> None:
+                try:
+                    await asyncio.Event().wait()
+                except asyncio.CancelledError:
+                    stopping.set()
+                    await proceed.wait()
+                    raise
+
+            monkeypatch.setattr(h.kernel._lock, "_renew_until_lost", parked_renewer)
+            hold = asyncio.Event()
+            h.runner.hold = hold
+            h.runner.default_script = [TextDelta(text="working")]
+            h.runner.tail = [Final(text="done", status=SessionStatus.DONE)]
+            task = asyncio.create_task(
+                h.kernel.process_event(_as(_qevent("long one", thread="th-tc-4b"), "U0ALICE01"))
+            )
+            try:
+                await asyncio.wait_for(stopping.wait(), 5)
+                task.cancel()
+                proceed.set()
+                await asyncio.wait_for(asyncio.gather(task, return_exceptions=True), 5)
+                assert task.cancelled(), "the cancellation was lost and the turn went on"
+            finally:
+                proceed.set()
+                hold.set()
+                task.cancel()
                 await asyncio.gather(task, return_exceptions=True)
 
+            assert binding.minted, "no credential was minted"
             await _wait_until(
                 lambda: binding.closed == binding.minted, "the cancelled turn to be closed"
             )
