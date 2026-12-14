@@ -231,7 +231,7 @@
     },
     "RepoRunnerProbe": {
       "additionalProperties": false,
-      "description": "One operator-declared command probe of a repository runner (#6236).\n\n``command`` is a bounded argv executed without a shell in the selected\ncredential-free runner; a blank argument beyond the executable stays valid,\nmatching the api's build-probe contract.",
+      "description": "One operator-declared command probe of a repository runner (#6236).\n\n``command`` is a bounded argv executed without a shell in the selected\ncredential-free runner; a blank argument beyond the executable stays valid,\nmatching the api's build-probe contract. ``public_safe`` is the operator's\npublication authorization for the probe ID (#6236 decision 5): omitted is\nfalse, validated as a boolean only, and carried current-valued with the\nprobe ID through the selected-runner binding metadata. A false value is\ncarried by omission.",
       "properties": {
         "command": {
           "items": {
@@ -249,6 +249,11 @@
           "pattern": "\\S",
           "title": "Name",
           "type": "string"
+        },
+        "public_safe": {
+          "default": false,
+          "title": "Public Safe",
+          "type": "boolean"
         }
       },
       "required": [

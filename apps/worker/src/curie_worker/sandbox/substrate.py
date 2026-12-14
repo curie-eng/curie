@@ -2370,7 +2370,8 @@ class SandboxSubstrate:
         if found is None:
             return ()
         return tuple(
-            DeclaredProbe(probe.name, tuple(probe.command)) for probe in found[1].probes
+            DeclaredProbe(probe.name, tuple(probe.command), probe.public_safe)
+            for probe in found[1].probes
         )
 
     def inspect_tools(
@@ -2395,7 +2396,10 @@ class SandboxSubstrate:
         probes = (
             ()
             if runner is None
-            else tuple(DeclaredProbe(probe.name, tuple(probe.command)) for probe in runner.probes)
+            else tuple(
+                DeclaredProbe(probe.name, tuple(probe.command), probe.public_safe)
+                for probe in runner.probes
+            )
         )
         return replace(selection, declared_digests=declared, probes=probes), bool(
             runner is not None and runner.docker and runner.daemon is not None

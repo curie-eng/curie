@@ -107,7 +107,11 @@ class RepoRunnerProbe(_Model):
 
     ``command`` is a bounded argv executed without a shell in the selected
     credential-free runner; a blank argument beyond the executable stays valid,
-    matching the api's build-probe contract.
+    matching the api's build-probe contract. ``public_safe`` is the operator's
+    publication authorization for the probe ID (#6236 decision 5): omitted is
+    false, validated as a boolean only, and carried current-valued with the
+    probe ID through the selected-runner binding metadata. A false value is
+    carried by omission.
     """
 
     name: Annotated[ProbeName, AfterValidator(_probe_name_without_nul)]
@@ -117,6 +121,7 @@ class RepoRunnerProbe(_Model):
         AfterValidator(_probe_executable),
         AfterValidator(_probe_transport_safe),
     ]
+    public_safe: StrictBool = Field(default=False, exclude_if=lambda value: not value)
 
 
 class RepoRunnerPool(_Model):

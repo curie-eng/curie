@@ -128,9 +128,16 @@ for doc in docs:
                 # #6236: the operator-declared probes reach the worker
                 # observation input verbatim, and carrying them
                 # changes nothing about the repository binding image identity.
+                # #6236 decision 5: the operator-owned publicSafe flag rides
+                # the probe ID into the worker input as public_safe (snake_case
+                # binding metadata); name and argv stay verbatim.
                 digest = lambda c: "sha256:" + c * 64
                 if pools["acme-corp/api"].get("probes") != [
-                    {"name": "check", "command": ["check", "", "--version"]}
+                    {
+                        "name": "check",
+                        "command": ["check", "", "--version"],
+                        "public_safe": True,
+                    }
                 ]:
                     fail("repository runner probes must reach CURIE_REPO_RUNNER_POOLS verbatim")
                 if (pools["acme-corp/api"]["digests"], pools["acme-corp/api"]["base"]) != (
@@ -218,7 +225,9 @@ if mode == "tools":
         "image": "registry.example.com/acme/runner@" + digest("a"), "base": digest("d"),
         "platform_digests": {"linux/amd64": digest("b"), "linux/arm64": digest("c")},
         "dockerfile": "Dockerfile.runner",
-        "probes": [{"name": "check", "command": ["check", "", "--version"]}],
+        # #6236 decision 5: the api runner definition receives the operator
+        # publication flag from CURIE_FORGES as snake_case public_safe.
+        "probes": [{"name": "check", "command": ["check", "", "--version"], "public_safe": True}],
     }
     if repo.get("runner") != expected_runner:
         fail("runner fields, platform keys or probe argv changed in CURIE_FORGES")
@@ -308,7 +317,7 @@ repo["runner"] = {
     "image": "registry.example.com/acme/runner@" + digest("a"), "base": digest("d"),
     "platformDigests": {"linux/amd64": digest("b"), "linux/arm64": digest("c")},
     "dockerfile": "Dockerfile.runner",
-    "probes": [{"name": "check", "command": ["check", "", "--version"]}],
+    "probes": [{"name": "check", "command": ["check", "", "--version"], "publicSafe": True}],
 }
 repo["docker"] = {"enabled": True, "egressAllowlist": [
     {"cidr": "203.0.113.0/24", "ports": [{"protocol": "TCP", "port": 443}]},
@@ -352,6 +361,38 @@ refused "dash-initial probe executable" "dash" render -f "$WORK/tools.yaml" \
   --set-json "$PREFIX.runner.probes=[{\"name\":\"check\",\"command\":[\"--\",\"true\"]}]"
 refused "duplicate probe names" "unique names" render -f "$WORK/tools.yaml" \
   --set-json "$PREFIX.runner.probes=[{\"name\":\"check\",\"command\":[\"check\"]},{\"name\":\"check\",\"command\":[\"check\"]}]"
+# #6236 decision 5: the operator-owned publicSafe flag validates as a boolean
+# only; a ticket or facts request can never set or override it, and a
+# malformed value never reaches the worker's binding input.
+refused "a string publicSafe flag" "publicSafe" render -f "$WORK/tools.yaml" \
+  --set-json "$PREFIX.runner.probes=[{\"name\":\"check\",\"command\":[\"check\"],\"publicSafe\":\"yes\"}]"
+refused "an integer publicSafe flag" "publicSafe" render -f "$WORK/tools.yaml" \
+  --set-json "$PREFIX.runner.probes=[{\"name\":\"check\",\"command\":[\"check\"],\"publicSafe\":1}]"
+refused "a null publicSafe flag" "publicSafe" render -f "$WORK/tools.yaml" \
+  --set-json "$PREFIX.runner.probes=[{\"name\":\"check\",\"command\":[\"check\"],\"publicSafe\":null}]"
+# An explicit false and an omitted flag are both carried by omission, so the
+# worker's default false is the current value every reader of the binding
+# metadata sees: a later change to false removes public_safe from the render.
+pool_probes() {
+  render "$@" | python3 -c '
+import json, sys, yaml
+docs = [d for d in yaml.safe_load_all(sys.stdin.read()) if d]
+worker = next(d for d in docs if d.get("kind") == "Deployment" and d["metadata"]["name"].endswith("-curie-worker"))
+env = {e["name"]: e.get("value") for c in worker["spec"]["template"]["spec"]["containers"] for e in c.get("env") or []}
+print(json.dumps(json.loads(env["CURIE_REPO_RUNNER_POOLS"])["acme-corp/api"]["probes"], sort_keys=True))
+'
+}
+rendered=$(pool_probes -f "$WORK/tools.yaml" --set-json "$PREFIX.runner.probes=[{\"name\":\"check\",\"command\":[\"check\"],\"publicSafe\":false}]")
+if [[ "$rendered" != '[{"command": ["check"], "name": "check"}]' ]]; then
+  echo "FAIL: publicSafe false must stay omitted from the worker binding input, got $rendered" >&2
+  exit 1
+fi
+omitted=$(pool_probes -f "$WORK/tools.yaml" --set-json "$PREFIX.runner.probes=[{\"name\":\"check\",\"command\":[\"check\"]}]")
+if [[ "$omitted" != '[{"command": ["check"], "name": "check"}]' ]]; then
+  echo "FAIL: an omitted publicSafe must stay omitted from the worker binding input, got $omitted" >&2
+  exit 1
+fi
+echo "  ok: publicSafe validates as a boolean; false and omitted stay omitted from the binding input"
 # The api's build-probe contract stays compatible: names may contain spaces
 # and arguments may be blank beyond the executable.
 render -f "$WORK/tools.yaml" --set-json "$PREFIX.runner.probes=[{\"name\":\"cargo clippy\",\"command\":[\"cargo\",\"\",\"--version\"]}]" >/dev/null

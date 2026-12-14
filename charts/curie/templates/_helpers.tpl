@@ -2331,10 +2331,16 @@ true
        unique non-blank names of at most 63 characters, and argv of 1 to 16
        arguments of at most 256 characters each with a non-blank executable
        (values.schema.json) and no dollar sign -- the credential-free probe
-       transport executes argv literally and never expands variables. */ -}}
+       transport executes argv literally and never expands variables.
+       #6236 decision 5: the optional operator-owned publicSafe flag is
+       validated as a boolean and carried with the probe ID to the worker as
+       public_safe (the binding input is snake_case); an omitted or false
+       value is carried by omission, so the worker's default false is what a
+       publication reader sees for it. */ -}}
 {{- $probes := get . "probes" | default list -}}
 {{- if gt (len $probes) 8 -}}{{ fail (printf "%s.probes must declare at most 8 probes" $source) }}{{ end -}}
 {{- $probeNames := dict -}}
+{{- $declaredProbes := list -}}
 {{- range $probe := $probes -}}
 {{- if not (kindIs "map" $probe) }}{{ fail (printf "%s.probes entries must be objects with a name and a command" $source) }}{{ end -}}
 {{- $probeName := get $probe "name" | default "" | toString -}}
@@ -2351,10 +2357,16 @@ true
 {{- if regexMatch "\\x00" $argument }}{{ fail (printf "%s.probes arguments must not contain NUL" $source) }}{{ end -}}
 {{- if regexMatch "\\$" $argument }}{{ fail (printf "%s.probes arguments must not contain a dollar sign: the credential-free probe transport executes argv literally and never expands variables" $source) }}{{ end -}}
 {{- end -}}
+{{- $probeOut := dict "name" $probeName "command" $probeCommand -}}
+{{- if hasKey $probe "publicSafe" -}}
+{{- if not (kindIs "bool" (get $probe "publicSafe")) }}{{ fail (printf "%s.probes publicSafe must be a boolean: it is operator-owned publication authorization for the probe ID and a ticket or facts request can never set it" $source) }}{{ end -}}
+{{- if get $probe "publicSafe" }}{{ $_ := set $probeOut "public_safe" true }}{{ end -}}
+{{- end -}}
+{{- $declaredProbes = append $declaredProbes $probeOut -}}
 {{- end -}}
 {{- $descriptor := dict "path" $path "agent" $agent "prefix" $prefix "template" $template "pool" $pool "image" $image "digests" (list $index $amd64 $arm64) "base" $base "docker" $dockerOn "egress" $egress "source" $source -}}
-{{- if gt (len $probes) 0 -}}
-{{- $_ := set $descriptor "probes" $probes -}}
+{{- if gt (len $declaredProbes) 0 -}}
+{{- $_ := set $descriptor "probes" $declaredProbes -}}
 {{- end -}}
 {{- if and $dockerOn $root.Values.worker.deploy -}}
 {{- $_ := set $descriptor "daemon" (include "curie.factory.dockerConfig" $root | fromJson) -}}

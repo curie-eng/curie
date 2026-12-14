@@ -1309,6 +1309,14 @@ def pool_entry(probes: Any) -> dict[str, Any]:
         [{"name": f"probe-{index}", "command": ["true"]} for index in range(8)],
         [{"name": "probe", "command": ["x" * 256]}],
         [{"name": "probe", "command": ["x"] * 16}],
+        # #6236 decision 5: the operator-owned publication flag is optional,
+        # an omitted value is false, and an explicit true survives validation.
+        [{"name": "cargo-clippy", "command": ["cargo", "clippy"], "public_safe": True}],
+        [{"name": "cargo-clippy", "command": ["cargo", "clippy"], "public_safe": False}],
+        [
+            {"name": "cargo-clippy", "command": ["cargo", "clippy"], "public_safe": True},
+            {"name": "pnpm-test", "command": ["pnpm", "test"]},
+        ],
     ],
 )
 def test_worker_input_accepts_bounded_operator_probe_definitions(probes: Any) -> None:
@@ -1317,6 +1325,9 @@ def test_worker_input_accepts_bounded_operator_probe_definitions(probes: Any) ->
     pools = parse_repo_runner_pools(json.dumps({"acme-corp/api": pool_entry(probes)}))
     entry = pools.root["acme-corp/api"]
     assert [probe.name for probe in entry.probes] == [probe["name"] for probe in probes]
+    assert [probe.public_safe for probe in entry.probes] == [
+        bool(probe.get("public_safe", False)) for probe in probes
+    ]
 
 
 @pytest.mark.parametrize(
@@ -1338,6 +1349,13 @@ def test_worker_input_accepts_bounded_operator_probe_definitions(probes: Any) ->
         [{"name": "probe", "command": ["x"]}, {"name": "probe", "command": ["y"]}],
         [{"name": "probe", "command": [1]}],
         ["not-a-map"],
+        # #6236 decision 5: the publication flag validates as a boolean only.
+        [{"name": "probe", "command": ["true"], "public_safe": "true"}],
+        [{"name": "probe", "command": ["true"], "public_safe": "yes"}],
+        [{"name": "probe", "command": ["true"], "public_safe": 1}],
+        [{"name": "probe", "command": ["true"], "public_safe": 0}],
+        [{"name": "probe", "command": ["true"], "public_safe": None}],
+        [{"name": "probe", "command": ["true"], "public_safe": []}],
     ],
 )
 def test_worker_input_rejects_invalid_or_unbounded_probe_definitions(probes: Any) -> None:
@@ -1448,7 +1466,12 @@ def test_changed_probe_argv_invalidates_prior_probe_results(observation_world: A
     client = ProbeClient()
 
     def entry(command: list[str]) -> Any:
-        return repo_runner_entry([{"name": "cargo-clippy", "command": command}])
+        # #6236 decision 5: the flag rides the probe ID through the changed
+        # validation and propagation path while the invalidation semantics it
+        # preserves stay the asserted behavior.
+        return repo_runner_entry(
+            [{"name": "cargo-clippy", "command": command, "public_safe": True}]
+        )
 
     loop = observer(world, client)
     now = datetime.now(UTC)
@@ -1502,7 +1525,9 @@ def test_reselected_pool_and_platform_invalidate_prior_probe_results(
 
     def entry(pool: str, digests: str) -> Any:
         return repo_runner_entry(
-            [{"name": "cargo-clippy", "command": ["cargo", "clippy"]}], pool=pool, digests=digests
+            [{"name": "cargo-clippy", "command": ["cargo", "clippy"], "public_safe": True}],
+            pool=pool,
+            digests=digests,
         )
 
     loop = observer(world, client)
@@ -1721,5 +1746,119 @@ def test_absent_probe_ids_are_never_inferred_from_the_catalog(observation_world:
         rows = await observation_rows(world)
         assert probe_rows(rows) == {}
         assert {row["state"] for row in rows} == {"present", "absent"}
+
+    asyncio.run(check())
+
+
+def substrate_with_pools(pools: dict[str, Any]) -> Any:
+    from curie_worker.sandbox import SandboxSubstrate, SubstrateConfig
+
+    return SandboxSubstrate(
+        ProbeClient(),
+        None,
+        SubstrateConfig(
+            namespace="acme",
+            warm_pool=POOL,
+            platform_runner_digest="sha256:" + "a" * 64,
+            repo_runner_pools=pools,
+        ),
+    )
+
+
+def test_public_safe_travels_with_the_probe_id_through_binding_metadata() -> None:
+    """#6236 decision 5: the current flag value rides the probe ID on every
+    observation path, so a publication reader can never see a stale one."""
+
+    try:
+        from curie_worker.sandbox.tool_probe import DeclaredProbe
+    except ImportError:
+        pytest.fail("the selected-runner observer carries no operator-declared command probes")
+
+    substrate = substrate_with_pools(
+        {
+            "acme-corp/api": repo_runner_entry(
+                [
+                    {"name": "cargo-clippy", "command": ["cargo", "clippy"], "public_safe": True},
+                    {"name": "pnpm-test", "command": ["pnpm", "test"]},
+                ]
+            )
+        }
+    )
+    expected = [("cargo-clippy", True), ("pnpm-test", False)]
+    # The config lookup the observer uses when the pool cannot be inspected.
+    carried = substrate.declared_repo_probes("acme-corp/api")
+    assert [(probe.name, probe.public_safe) for probe in carried] == expected
+    assert all(isinstance(probe, DeclaredProbe) for probe in carried)
+    # The selected-runner path carries the same current value per probe ID.
+    selection, _ = substrate.inspect_tools(
+        workspace_repo="acme-corp/api", agent_name="acme", selector_env={}
+    )
+    assert [(probe.name, probe.public_safe) for probe in selection.probes] == expected
+
+
+def test_public_safe_change_is_read_from_the_current_definition() -> None:
+    """A later change to false prevents future publication: the carried value
+    follows the current validated definition, never a stored or stale one."""
+
+    from dataclasses import replace
+
+    def entry(public_safe: bool) -> Any:
+        return repo_runner_entry(
+            [{"name": "cargo-clippy", "command": ["cargo", "clippy"], "public_safe": public_safe}]
+        )
+
+    substrate = substrate_with_pools({"acme-corp/api": entry(True)})
+    first = substrate.declared_repo_probes("acme-corp/api")
+    selection, _ = substrate.inspect_tools(
+        workspace_repo="acme-corp/api", agent_name="acme", selector_env={}
+    )
+    assert first[0].public_safe is True
+    assert selection.probes[0].public_safe is True
+
+    substrate._config = replace(
+        substrate._config, repo_runner_pools={"acme-corp/api": entry(False)}
+    )
+    second = substrate.declared_repo_probes("acme-corp/api")
+    reselected, _ = substrate.inspect_tools(
+        workspace_repo="acme-corp/api", agent_name="acme", selector_env={}
+    )
+    assert second[0].public_safe is False
+    assert reselected.probes[0].public_safe is False
+    # The flag is publication metadata, not execution input: the probe argv
+    # the claim would execute is unchanged by the flip.
+    assert reselected.probes[0].command == selection.probes[0].command
+
+
+def test_public_safe_flag_changes_no_observation_semantics(observation_world: Any) -> None:
+    """#6236 decision 5: the flag authorizes publishing the ID only. Setting it
+    changes neither the probe execution result nor the stored facts: the rows
+    stay one bounded outcome per probe ID, with no command details, and the
+    fixed PATH catalog is untouched."""
+
+    from dataclasses import replace
+
+    world = observation_world
+    client = ProbeClient()
+    entry = repo_runner_entry(
+        [{"name": "cargo-clippy", "command": ["cargo", "clippy", SENTINEL], "public_safe": True}]
+    )
+    loop = observer(world, client)
+    loop._substrate._config = replace(
+        loop._substrate._config, repo_runner_pools={world.repository: entry}
+    )
+
+    async def check() -> None:
+        await loop.tick()
+        rows = await observation_rows(world)
+        outcomes = probe_rows(rows)
+        assert set(outcomes) == {"probe:cargo-clippy"}
+        clippy = outcomes["probe:cargo-clippy"]
+        assert (clippy["state"], clippy["reason"]) == ("pass", None)
+        assert {row["state"] for row in rows if row["item"] in CATALOG} == {"present", "absent"}
+        assert set(row["item"] for row in rows) == set(CATALOG) | {"probe:cargo-clippy"}
+        assert SENTINEL not in str(rows)
+        assert IMAGE not in str(rows)
+        assert POOL not in str(rows)
+        assert "public_safe" not in str(rows)
 
     asyncio.run(check())

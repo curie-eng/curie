@@ -73,10 +73,16 @@ class DeclaredProbe:
 
     ``command`` is an argv, never a shell string: the transport executes it
     through ``exec "$@"`` so no argument is re-parsed as shell source.
+    ``public_safe`` is the operator's publication authorization for the probe
+    ID (#6236 decision 5), carried current-valued with the ID through the
+    selected-runner binding metadata. It is metadata, never execution input:
+    no script, digest or stored fact reads it, so changing it changes neither
+    the probe execution result nor an observation's identity.
     """
 
     name: str
     command: tuple[str, ...]
+    public_safe: bool = False
 
 
 @dataclass(frozen=True)
