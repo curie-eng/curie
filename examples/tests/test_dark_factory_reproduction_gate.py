@@ -102,13 +102,16 @@ class Session:
     def event(self, event: str, tool: str, inputs: dict, **extra: object) -> dict:
         return self.raw(json.dumps(self.payload(event, tool, inputs, **extra)).encode())
 
-    def run(self, command: str) -> dict:
+    def run(self, command: str, cwd: Path | None = None) -> dict:
+        where = cwd if cwd is not None else self.cwd
         self.serial += 1
         call = f"call-{self.serial}"
-        pre = self.event("PreToolUse", "Bash", {"command": command}, tool_use_id=call)
+        pre = self.event(
+            "PreToolUse", "Bash", {"command": command}, tool_use_id=call, cwd=str(where)
+        )
         assert not denied(pre), pre
         done = subprocess.run(
-            command, shell=True, cwd=self.cwd, env=self.env, capture_output=True, text=True
+            command, shell=True, cwd=where, env=self.env, capture_output=True, text=True
         )
         # The SDK Bash response has stdout/stderr/interrupted; failed calls expose
         # an Exit code prefix. See https://code.claude.com/docs/en/hooks#posttooluse-input
@@ -119,10 +122,16 @@ class Session:
                 "Bash",
                 {"command": command},
                 tool_use_id=call,
+                cwd=str(where),
                 error=f"Exit code {done.returncode}\n" + done.stdout + done.stderr,
             )
         return self.event(
-            "PostToolUse", "Bash", {"command": command}, tool_use_id=call, tool_response=response
+            "PostToolUse",
+            "Bash",
+            {"command": command},
+            tool_use_id=call,
+            cwd=str(where),
+            tool_response=response,
         )
 
     def ask(self) -> dict:
@@ -412,7 +421,16 @@ def test_lock_is_held_through_check_and_save(session: Session) -> None:
     assert not denied(session.ask())
 
 
-def test_mounted_checkout_ownership_still_records(session: Session, tmp_path: Path) -> None:
+def different_owner_git(tmp_path: Path) -> tuple[Path, Path, dict[str, str]]:
+    """A git wrapper running the real different-owner trust check.
+
+    Git's ownership tests use this switch to exercise the real check:
+    https://github.com/git/git/blob/v2.39.5/t/t0033-safe-directory.sh
+    The wrapper appends each invocation's arguments to git-invocations.log, so
+    the tests can inspect the exact trust the hook asked Git for. The returned
+    control environment applies the same protection without the wrapper, for a
+    probe that must stay out of the log.
+    """
     real_git = shutil.which("git")
     assert real_git is not None
     bin_dir = tmp_path / "bin"
@@ -421,20 +439,193 @@ def test_mounted_checkout_ownership_still_records(session: Session, tmp_path: Pa
     home.mkdir()
     global_config = tmp_path / "gitconfig"
     global_config.touch()
+    log = tmp_path / "git-invocations.log"
     launcher = bin_dir / "git"
-    # Git's ownership tests use this switch to exercise the real trust check:
-    # https://github.com/git/git/blob/v2.39.5/t/t0033-safe-directory.sh
     launcher.write_text(
         "#!/bin/sh\n"
+        f"printf '%s\\n' \"$@\" >> {shlex.quote(str(log))}\n"
         f"HOME={shlex.quote(str(home))} "
         f"GIT_CONFIG_GLOBAL={shlex.quote(str(global_config))} "
         "GIT_CONFIG_NOSYSTEM=1 GIT_TEST_ASSUME_DIFFERENT_OWNER=1 exec "
         f'{shlex.quote(real_git)} "$@"\n'
     )
     launcher.chmod(0o755)
-    session.env.update(PATH=str(bin_dir) + os.pathsep + session.env["PATH"])
+    control = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
+    control.update(
+        HOME=str(home),
+        GIT_CONFIG_GLOBAL=str(global_config),
+        GIT_CONFIG_NOSYSTEM="1",
+        GIT_TEST_ASSUME_DIFFERENT_OWNER="1",
+    )
+    return launcher, global_config, control
+
+
+def logged_trust_roots(tmp_path: Path) -> list[str]:
+    """The safe.directory value of every git invocation the wrapper logged."""
+    lines = (tmp_path / "git-invocations.log").read_text().splitlines()
+    assert lines, "no git invocation was logged"
+    return [
+        line.removeprefix("safe.directory=")
+        for line in lines
+        if line.startswith("safe.directory=")
+    ]
+
+
+def test_mounted_checkout_ownership_still_records(session: Session, tmp_path: Path) -> None:
+    launcher, global_config, control = different_owner_git(tmp_path)
+    session.env.update(PATH=str(launcher.parent) + os.pathsep + session.env["PATH"])
     session.run("echo probe")
     assert not denied(session.ask())
+    # The failure this ticket fixes: the old resolution scoped Git's trust to the
+    # nested cwd, but Git's different-owner protection wants the repository root.
+    # Run that old command shape directly -- outside the wrapper's log, so the
+    # log below holds only the hook's own git calls -- and show it fail.
+    sub = session.cwd / "pkg"
+    sub.mkdir()
+    old = subprocess.run(
+        [
+            "git",
+            "--no-optional-locks",
+            "-c",
+            f"safe.directory={sub}",
+            "-C",
+            str(sub),
+            "rev-parse",
+            "--show-toplevel",
+        ],
+        env=control,
+        capture_output=True,
+        text=True,
+    )
+    assert old.returncode == 128, old.stderr
+    # An ordinary pwd reported from the subdirectory is admitted and recorded
+    # under the same checkout state as a root-cwd call.
+    session.run("pwd", cwd=sub)
+    state = session.state()
+    assert [entry["command"] for entry in state["runs"]] == ["echo probe", "pwd"]
+    assert all(entry["revision"] == session.revision for entry in state["runs"])
+    assert all(entry["clean"] for entry in state["runs"])
+    assert state["workspace"] == str(session.cwd)
+    assert not (sub / ".curie").exists()
+    assert not denied(session.ask())
+    # The hook trusted the exact checkout root: no wildcard, no other path, and
+    # no write to the global configuration.
+    roots = logged_trust_roots(tmp_path)
+    assert roots and set(roots) == {str(session.cwd)}
+    assert global_config.read_text() == ""
+
+
+def test_a_linked_worktree_nested_cwd_records_in_the_worktree_root(
+    session: Session, tmp_path: Path
+) -> None:
+    launcher, global_config, _control = different_owner_git(tmp_path)
+    session.env.update(PATH=str(launcher.parent) + os.pathsep + session.env["PATH"])
+    linked = tmp_path / "linked"
+    session.git("worktree", "add", str(linked), "-b", "linked-branch")
+    nested = linked / "inner"
+    nested.mkdir()
+    session.run("pwd", cwd=nested)
+    state = json.loads(next((linked / STATE).glob("*.json")).read_text())
+    assert [entry["command"] for entry in state["runs"]] == ["pwd"]
+    assert state["workspace"] == str(linked)
+    assert all(entry["revision"] == session.revision for entry in state["runs"])
+    assert not (nested / ".curie").exists()
+    assert not (session.cwd / STATE).exists()
+    # Trusting the main checkout's root does not cover a linked worktree under
+    # different-owner protection; the hook must trust the worktree root exactly.
+    roots = logged_trust_roots(tmp_path)
+    assert roots and set(roots) == {str(linked)}
+    assert global_config.read_text() == ""
+
+
+def test_a_cwd_outside_any_checkout_is_refused_with_a_bounded_reason(
+    session: Session, tmp_path: Path
+) -> None:
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    refusal = session.event(
+        "PreToolUse", "Bash", {"command": "pwd"}, cwd=str(outside), tool_use_id="outside"
+    )
+    assert denied(refusal)
+    text = reason(refusal)
+    assert "outside a git checkout" in text
+    assert str(outside) not in text
+
+
+def test_a_symlinked_git_marker_is_refused_with_a_bounded_reason(
+    session: Session, tmp_path: Path
+) -> None:
+    trap = tmp_path / "trap"
+    trap.mkdir()
+    (trap / ".git").symlink_to(session.cwd / ".git")
+    refusal = session.event(
+        "PreToolUse", "Bash", {"command": "pwd"}, cwd=str(trap), tool_use_id="trap"
+    )
+    assert denied(refusal)
+    text = reason(refusal)
+    assert "symlink" in text
+    assert str(trap) not in text and str(session.cwd) not in text
+
+
+@pytest.mark.parametrize(
+    "content", ["not a gitdir link\n", "", "gitdir: \n", "gitdir: one\ngitdir: two\n"]
+)
+def test_a_malformed_worktree_git_link_fails_closed(
+    session: Session, tmp_path: Path, content: str
+) -> None:
+    # File readers fail closed on malformed required input, alongside the valid
+    # linked-worktree case above.
+    trap = tmp_path / "malformed"
+    trap.mkdir()
+    (trap / ".git").write_text(content)
+    refusal = session.event(
+        "PreToolUse", "Bash", {"command": "pwd"}, cwd=str(trap), tool_use_id="malformed"
+    )
+    assert denied(refusal)
+    text = reason(refusal)
+    assert "git link" in text
+    assert str(trap) not in text
+
+
+def test_a_worktree_git_link_naming_no_git_directory_fails_closed(
+    session: Session, tmp_path: Path
+) -> None:
+    trap = tmp_path / "missing"
+    trap.mkdir()
+    (trap / ".git").write_text(f"gitdir: {tmp_path / 'absent'}\n")
+    refusal = session.event(
+        "PreToolUse", "Bash", {"command": "pwd"}, cwd=str(trap), tool_use_id="missing"
+    )
+    assert denied(refusal)
+    text = reason(refusal)
+    assert "git link" in text
+    assert str(trap) not in text
+
+
+def test_an_oversized_worktree_git_link_fails_closed(session: Session, tmp_path: Path) -> None:
+    trap = tmp_path / "huge"
+    trap.mkdir()
+    (trap / ".git").write_text("gitdir: " + "x" * 4096 + "\n")
+    refusal = session.event(
+        "PreToolUse", "Bash", {"command": "pwd"}, cwd=str(trap), tool_use_id="huge"
+    )
+    assert denied(refusal)
+    text = reason(refusal)
+    assert "too large" in text
+    assert str(trap) not in text
+
+
+def test_a_mismatched_repository_root_is_refused_with_a_bounded_reason(
+    session: Session, tmp_path: Path
+) -> None:
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    session.git("config", "core.worktree", str(elsewhere))
+    refusal = session.event("PreToolUse", "Bash", {"command": "pwd"}, tool_use_id="mismatch")
+    assert denied(refusal)
+    text = reason(refusal)
+    assert "different working tree" in text
+    assert str(elsewhere) not in text and str(session.cwd) not in text
 
 
 @pytest.mark.parametrize("raw", [b"", b"{", b"\xff", b"null", b'{"cwd":"\\ud800"}'])

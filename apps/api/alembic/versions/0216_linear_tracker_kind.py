@@ -19,8 +19,8 @@ Downgrade refuses while a ``linear`` surface carries a trigger label or a
 status row carries a ``comment_ref``, naming which, since the narrower checks
 cannot hold them. Otherwise it restores both checks and drops the column.
 
-Revision ID: 0215
-Revises: 0214
+Revision ID: 0216
+Revises: 0215
 """
 
 from collections.abc import Sequence
@@ -28,8 +28,8 @@ from collections.abc import Sequence
 import sqlalchemy as sa
 from alembic import op
 
-revision: str = "0215"
-down_revision: str = "0214"
+revision: str = "0216"
+down_revision: str = "0215"
 branch_labels: str | Sequence[str] | None = None
 depends_on: str | Sequence[str] | None = None
 
@@ -75,9 +75,9 @@ def downgrade() -> None:
     ).scalar_one()
     if labelled or referenced:
         raise RuntimeError(
-            "cannot downgrade below 0215: "
+            "cannot downgrade below 0216: "
             f"{labelled} linear surface(s) carry a trigger label and {referenced} factory"
-            " status comment(s) are recorded by a text id, which the pre-0215 checks cannot"
+            " status comment(s) are recorded by a text id, which the pre-0216 checks cannot"
             " hold. Remove the linear bindings and their status rows first. Nothing was"
             " changed."
         )

@@ -29,6 +29,7 @@ import {
   type ChannelBinding,
 } from "../../api/client";
 import { buildBundleZipFromFiles, nextVersionLabel } from "../../api/bundle";
+import { formatBundleFileText } from "./bundleFileText";
 
 function isSkillFile(path: string): boolean {
   return path.endsWith("/SKILL.md") || path === "SKILL.md";
@@ -69,7 +70,7 @@ function FileView({ path, content }: { path: string; content: string }) {
           whiteSpace: "pre",
         }}
       >
-        {content}
+        {formatBundleFileText(content)}
       </pre>
     </div>
   );

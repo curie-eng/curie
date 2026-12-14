@@ -1,4 +1,4 @@
-"""Migration 0215: the ``linear`` trigger label surface and text status comment ids.
+"""Migration 0216: the ``linear`` trigger label surface and text status comment ids.
 
 Every test runs on a private database (``isolated_migration_db``), never the
 shared one, per apps/api/CLAUDE.md.
@@ -20,8 +20,8 @@ from _migration_support import (
 from alembic import command
 from sqlalchemy.exc import IntegrityError
 
-BELOW = "0214"
-REVISION = "0215"
+BELOW = "0215"
+REVISION = "0216"
 LABEL = "factory"
 
 
@@ -61,7 +61,7 @@ def _check(name: str) -> str:
     return str(row[0])
 
 
-def test_0215_admits_a_linear_label_and_refuses_a_downgrade_that_would_drop_it(
+def test_0216_admits_a_linear_label_and_refuses_a_downgrade_that_would_drop_it(
     isolated_migration_db: IsolatedMigrationDb,
 ) -> None:
     isolated_migration_db.at(BELOW)

@@ -24,6 +24,116 @@
       "title": "Action",
       "type": "object"
     },
+    "ApprovalStatusUpdate": {
+      "additionalProperties": false,
+      "description": "An approval's structured state, display only (ADR 0309, reply wire 1.6).\n\n``sequence`` starts at 1 for the pending pause notice and grows by one per\ndurable transition of the approval, so an adapter orders updates per\n``approval_id`` and ignores any whose ``sequence`` it has already seen.\n``grant_state`` is set only alongside ``approval_state=\"approved\"``.\n``approver_display_name`` is the resolved approver's display name on\n``approved`` and ``rejected``, and None otherwise; it is never an internal\nprincipal id or an email address. No field carries authority.",
+      "properties": {
+        "approval_id": {
+          "title": "Approval Id",
+          "type": "string"
+        },
+        "approval_state": {
+          "enum": [
+            "pending",
+            "approved",
+            "rejected",
+            "withdrawn",
+            "expired"
+          ],
+          "title": "Approval State",
+          "type": "string"
+        },
+        "approver_display_name": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Approver Display Name"
+        },
+        "duration": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Duration"
+        },
+        "grant_state": {
+          "anyOf": [
+            {
+              "enum": [
+                "applied",
+                "revoked",
+                "expired",
+                "failed"
+              ],
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Grant State"
+        },
+        "level": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Level"
+        },
+        "request_id": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Request Id"
+        },
+        "resource": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Resource"
+        },
+        "sequence": {
+          "title": "Sequence",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "approval_id",
+        "approval_state",
+        "sequence"
+      ],
+      "title": "ApprovalStatusUpdate",
+      "type": "object"
+    },
     "ChannelCapabilities": {
       "additionalProperties": false,
       "properties": {
@@ -692,6 +802,18 @@
       "additionalProperties": false,
       "description": "The turn's reply, edited in place where the channel supports it.\n\n``text`` is a streamed or final reply. ``message`` plus ``settled`` is the\nother form: an already-posted platform message being settled (an approval\ncard that expired or was resolved). ``progress`` is the third, 1.1 only: an\nedit of the progress card ``target.reply_ref`` names, carrying none of the\nanswer fields. ``message_mode`` replace is the fourth, 1.3 only: ``message``\nreplaces the posted message ``target.reply_ref`` names.",
       "properties": {
+        "approval_status": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ApprovalStatusUpdate"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Reply wire 1.6. The approval's structured state: pending at sequence 1 on the pause notice, or a later transition on a status-only update that carries a delivery_id and no answer fields."
+        },
         "delivery_id": {
           "anyOf": [
             {
@@ -833,7 +955,8 @@
             "1.2",
             "1.3",
             "1.4",
-            "1.5"
+            "1.5",
+            "1.6"
           ],
           "title": "Version",
           "type": "string"

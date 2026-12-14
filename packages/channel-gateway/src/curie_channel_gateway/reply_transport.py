@@ -178,14 +178,25 @@ class HttpReplyAdapter:
             await session.close()
 
     def accepts_pending_approval_id(self, kind: str, route: ReplyRoute) -> bool:
-        """True when this binding declared reply wire 1.5.
+        """True when this binding declared reply wire 1.5 or 1.6.
 
         A missing declaration is a legacy binding. Its closed model must not
         see pending_approval_id.
         """
 
         del kind
-        return getattr(route, "reply_wire_version", None) == "1.5"
+        return getattr(route, "reply_wire_version", None) in ("1.5", "1.6")
+
+    def accepts_approval_status(self, kind: str, route: ReplyRoute) -> bool:
+        """True when this binding declared reply wire 1.6 (ADR 0309).
+
+        Only such a binding receives approval_status, on its pause notice and
+        as status-only updates. Every other binding's closed model must not
+        see the field.
+        """
+
+        del kind
+        return getattr(route, "reply_wire_version", None) == "1.6"
 
     def credentials_for(self, route: ReplyRoute) -> tuple[str, str]:
         """The (endpoint, secret) pair, or raise having sent nothing."""
@@ -252,7 +263,20 @@ class HttpReplyAdapter:
                         "egress credential to the redirect target"
                     )
                 status = response.status
-                payload = await read_capped_ack(response, endpoint)
+                try:
+                    payload = await read_capped_ack(response, endpoint)
+                except (OversizedAdapterResponseError, aiohttp.ClientError, TimeoutError):
+                    if status < 400:
+                        raise
+                    # The status already refused the delivery; an error body
+                    # that is too large, broken or never finishes arriving must
+                    # not turn that refusal into a transient fault.
+                    rejected = RejectedAdapterResponseError(
+                        f"adapter endpoint {redacted_endpoint(endpoint)} answered "
+                        f"{status}; the delivery failed"
+                    )
+                    rejected.status = status
+                    raise rejected from None
         except UNREACHABLE_REPLY_ERRORS as exc:
             if best_effort_unreachable:
                 logger.warning(
@@ -266,12 +290,14 @@ class HttpReplyAdapter:
             error = reply_error_from(
                 status, payload, provider_outcomes=isinstance(event, TurnCompleted)
             )
-            if error is not None:
-                raise error
-            raise RejectedAdapterResponseError(
-                f"adapter endpoint {redacted_endpoint(endpoint)} answered "
-                f"{status}; the delivery failed"
-            )
+            if error is None:
+                error = RejectedAdapterResponseError(
+                    f"adapter endpoint {redacted_endpoint(endpoint)} answered "
+                    f"{status}; the delivery failed"
+                )
+            if isinstance(error, RejectedAdapterResponseError):
+                error.status = status
+            raise error
         return ReplyAck(ref=reply_ref_from(payload))
 
 

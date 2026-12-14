@@ -133,13 +133,17 @@ def test_reply_wire_1_5_rejects_a_non_text_update() -> None:
     assert plain.text_mode == "plain"
 
 
-def test_the_wire_has_five_versions_and_1_0_stays_the_default() -> None:
-    assert get_args(reply_wire.ReplyWireVersion) == ("1.0", "1.1", "1.2", "1.3", "1.4", "1.5")
+def test_the_wire_has_seven_versions_and_1_0_stays_the_default() -> None:
+    assert get_args(reply_wire.ReplyWireVersion) == (
+        "1.0", "1.1", "1.2", "1.3", "1.4", "1.5", "1.6",
+    )
     assert REPLY_WIRE_VERSION == "1.0"
     assert reply_wire.PROGRESS_REPLY_WIRE_VERSION == "1.1"
     assert reply_wire.VERBATIM_REPLY_WIRE_VERSION == "1.2"
     assert reply_wire.SCOPED_REPLY_WIRE_VERSION == "1.3"
     assert reply_wire.PLAIN_REPLY_WIRE_VERSION == "1.4"
+    assert reply_wire.PENDING_APPROVAL_REPLY_WIRE_VERSION == "1.5"
+    assert reply_wire.APPROVAL_STATUS_REPLY_WIRE_VERSION == "1.6"
 
 
 @pytest.mark.parametrize(
@@ -173,7 +177,7 @@ def test_the_schema_says_which_events_have_a_1_1_form() -> None:
         assert defs[name]["properties"]["version"]["const"] == "1.0", name
     for name in ("ReplyUpdate", "ReplyPost"):
         versions = (
-            ["1.0", "1.1", "1.2", "1.3", "1.4", "1.5"]
+            ["1.0", "1.1", "1.2", "1.3", "1.4", "1.5", "1.6"]
             if name == "ReplyUpdate"
             else ["1.0", "1.1", "1.3", "1.4"]
         )

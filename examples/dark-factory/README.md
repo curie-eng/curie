@@ -251,9 +251,10 @@ under `.curie/factory-investigation`, which the hook lists in the repository's
 fingerprint.
 
 Both reviewers declare the `opus` alias. The runner resolves it to
-`claude-opus-5-5` for a direct Anthropic credential or
-`openai/gpt-6.1-sol` for an OpenRouter credential, using the same
-credential as the main loop. Pin a reviewer model with
+`claude-opus-5-5` for a direct Anthropic credential, `openai/gpt-6.1-sol` for
+an OpenRouter credential, or, for any other credential, the agent's own model
+when one is set and `claude-opus-5-5` otherwise, using the same credential as
+the main loop. Pin a reviewer model with
 `curie cluster overrides dark-factory --reviewer-model <provider-model-id>`;
 `--clear-reviewer-model` restores the credential default without changing the
 bundle. The local overrides command accepts the same flags.

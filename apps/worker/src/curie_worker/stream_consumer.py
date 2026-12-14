@@ -13,7 +13,6 @@ per-message business logic and passes them in.
 from __future__ import annotations
 
 import asyncio
-import contextlib
 import logging
 import time
 from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine
@@ -37,6 +36,7 @@ from redis.exceptions import (
 )
 
 from .broker import StreamBroker
+from .cancel_join import join_cancelled
 from .consumer_liveness import ConsumerLivenessStore
 from .delivery_lease import (
     DeliveryLease,
@@ -1041,8 +1041,7 @@ class StreamConsumer:
             # than consulting a lease we have already finished with.
             self._held_leases.pop(entry_id, None)
             heartbeat.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await heartbeat
+            cancelled_while_stopping = await join_cancelled(heartbeat)
             try:
                 await self._leases.release(
                     spec.stream,
@@ -1061,6 +1060,9 @@ class StreamConsumer:
                     entry_id,
                     exc_info=True,
                 )
+            finally:
+                if cancelled_while_stopping is not None:
+                    raise cancelled_while_stopping
 
     async def _heartbeat_lease(
         self, lease: DeliveryLease, entry_id: str, fields: dict[str, str]

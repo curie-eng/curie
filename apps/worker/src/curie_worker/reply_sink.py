@@ -83,7 +83,8 @@ class TargetRoute(BaseModel):
     endpoint: str | None = None
     adapter: str | None = None
     # The binding's declared reply wire. None keeps the previous bodies.
-    # "1.5" opts the binding into pending_approval_id on pause notices.
+    # "1.5" opts the binding into pending_approval_id on pause notices, and
+    # "1.6" adds approval_status (ADR 0309).
     # Excluded from the persisted completion route: that proof is exactly
     # endpoint and adapter, and a sweeper emits turn.completed, not a pause.
     reply_wire_version: str | None = Field(default=None, exclude=True)
@@ -142,6 +143,14 @@ class ObservedReplySink:
         """The wrapped sink's declaration, or false when it has none."""
 
         check = getattr(self._sink, "accepts_pending_approval_id", None)
+        if check is None:
+            return False
+        return bool(check(kind, route))
+
+    def accepts_approval_status(self, kind: str, route: TargetRoute) -> bool:
+        """The wrapped sink's reply wire 1.6 declaration, or false when it has none."""
+
+        check = getattr(self._sink, "accepts_approval_status", None)
         if check is None:
             return False
         return bool(check(kind, route))
@@ -384,6 +393,21 @@ class ReplySinkRouter:
         else:
             sink = self._adapters.get(kind, self._default)
         check = getattr(sink, "accepts_pending_approval_id", None)
+        if check is None or sink is None:
+            return False
+        return bool(check(kind, route))
+
+    def accepts_approval_status(self, kind: str, route: TargetRoute) -> bool:
+        """Whether the adapter for this kind declared reply wire 1.6 for this route.
+
+        The relay and any sink without the declaration never receive
+        approval_status: the pause omits it and a status-only update is dropped.
+        """
+
+        if route.adapter == CLUSTER_MESSAGE_ADAPTER:
+            return False
+        sink = self._adapters.get(kind, self._default)
+        check = getattr(sink, "accepts_approval_status", None)
         if check is None or sink is None:
             return False
         return bool(check(kind, route))

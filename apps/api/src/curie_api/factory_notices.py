@@ -861,12 +861,16 @@ def status_body(
             if current else "Curie · starting"
         )
     parts: list[str] = [context_line] if context_line else []
-    if result is None and awaiting_answer and not final and answer_text is not None:
-        visible.append(answer_text.rstrip("\n"))
-    if result is not None and awaiting_answer and not final:
-        visible.append(result.rstrip("\n"))
-    elif result is not None:
-        parts.append((displayed_result or "").strip())
+    awaiting_ask = awaiting_answer and not final
+    ask_source = result if result is not None else answer_text
+    if awaiting_ask and ask_source is not None:
+        ask, _, rest = ask_source.rstrip("\n").partition("\n")
+        visible.append(ask)
+        if rest:
+            parts.append(rest)
+    if result is not None:
+        if not awaiting_ask:
+            parts.append((displayed_result or "").strip())
     elif lead_line:
         parts.append(lead_line)
     if result is None and live_summary is not None:

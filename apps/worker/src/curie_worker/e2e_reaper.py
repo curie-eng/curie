@@ -45,7 +45,6 @@ from __future__ import annotations
 import asyncio
 import base64
 import binascii
-import contextlib
 import logging
 import uuid
 from collections.abc import Awaitable, Callable, Sequence
@@ -79,6 +78,7 @@ from curie_e2e_connector.registry import (
 )
 from curie_telemetry import record_metric
 
+from .cancel_join import join_cancelled
 from .workitem_dispatch import WorkItemConflict
 
 logger = logging.getLogger(__name__)
@@ -411,8 +411,9 @@ class E2EReaperLoop:
                     break
                 if stopping.done():
                     sweeping.cancel()
-                    with contextlib.suppress(asyncio.CancelledError):
-                        await sweeping
+                    cancelled = await join_cancelled(sweeping)
+                    if cancelled is not None:
+                        raise cancelled
                     return
                 # Keep the gauge reported, stale rather than absent.
                 self._record_last_success()
