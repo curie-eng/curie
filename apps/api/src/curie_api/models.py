@@ -547,7 +547,8 @@ class AgentChannel(Base):
         String(MAX_TRIGGER_LABEL_LENGTH), default=None
     )
     # NULL keeps pause notices on the previous reply wire. "1.5" opts this
-    # binding into pending_approval_id. Migration 0210.
+    # binding into pending_approval_id (migration 0210); "1.6" adds structured
+    # approval_status updates (ADR 0309, migration 0215).
     reply_wire_version: Mapped[str | None] = mapped_column(String(8), default=None)
 
     agent: Mapped[Agent] = relationship(back_populates="channels")
@@ -6115,6 +6116,70 @@ class RemediationReceiptPost(Base):
         DateTime(timezone=True), nullable=True
     )
     created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+
+
+class ApprovalStatusOutbox(Base):
+    """One approval status transition owed to a reply wire 1.6 binding (ADR 0309).
+
+    Written by ``approval_status_outbox.enqueue_approval_status`` in the same
+    transaction that commits the transition, and delivered by the worker's
+    approval status loop to the approval's stored reply route. ``delivery_id``
+    is minted once per transition and ``sequence`` grows by one per transition
+    of the approval, starting at 2 (the pause notice is sequence 1 and is sent
+    by the worker itself). A redelivery reuses both. ``payload`` is the
+    ``ApprovalStatusUpdate`` body, display only. The row is terminal once it is
+    ``delivered``, ``failed`` (retries exhausted or refused) or ``dropped`` (the
+    binding left reply wire 1.6, or its adapter does not model it).
+    """
+
+    __tablename__ = "approval_status_outbox"
+    __table_args__ = (
+        UniqueConstraint("approval_id", "sequence", name="approval_status_outbox_sequence_key"),
+        CheckConstraint("sequence >= 2", name="approval_status_outbox_sequence_ck"),
+        CheckConstraint(
+            "status IN ('pending', 'delivered', 'failed', 'dropped')",
+            name="approval_status_outbox_status_ck",
+        ),
+        CheckConstraint(
+            "attempts >= 0 AND attempts <= 5", name="approval_status_outbox_attempts_ck"
+        ),
+        CheckConstraint(
+            "(status = 'pending') = (terminal_at IS NULL)",
+            name="approval_status_outbox_terminal_ck",
+        ),
+        Index(
+            "ix_approval_status_outbox_due",
+            "next_attempt_at",
+            postgresql_where=text("status = 'pending'"),
+        ),
+    )
+
+    delivery_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True)
+    approval_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey(f"{SCHEMA}.approvals.id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    sequence: Mapped[int] = mapped_column(Integer, nullable=False)
+    payload: Mapped[dict[str, Any]] = mapped_column(JSONB, nullable=False)
+    status: Mapped[str] = mapped_column(Text, nullable=False, server_default="pending")
+    attempts: Mapped[int] = mapped_column(SmallInteger, nullable=False, server_default="0")
+    next_attempt_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+    lease_owner: Mapped[str | None] = mapped_column(Text, nullable=True)
+    lease_expires_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    last_error: Mapped[str | None] = mapped_column(Text, nullable=True)
+    terminal_reason: Mapped[str | None] = mapped_column(Text, nullable=True)
+    terminal_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+    updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, server_default=func.now()
     )
 

@@ -15,9 +15,11 @@ from channel_protocol import (
     scoped_conversation_id,
 )
 from channel_protocol.reply import (
+    APPROVAL_STATUS_REPLY_WIRE_VERSION,
     PENDING_APPROVAL_REPLY_WIRE_VERSION,
     PLAIN_REPLY_WIRE_VERSION,
     REPLY_WIRE_VERSION,
+    ApprovalStatusUpdate,
     NavAffordance,
     PlainNotice,
     ReplyAck,
@@ -293,6 +295,7 @@ async def _reply_for(
     plain_text: bool = False,
     plain_notice: PlainNotice | None = None,
     pending_approval_id: str | None = None,
+    approval_status: ApprovalStatusUpdate | None = None,
 ) -> ReplyAck:
     """Deliver platform-authored text for this turn, adopting any minted ref.
 
@@ -331,6 +334,7 @@ async def _reply_for(
         plain_text=plain_text,
         plain_notice=plain_notice,
         pending_approval_id=pending_approval_id,
+        approval_status=approval_status,
     )
     self._adopt_ref(qevent, ack)
     return ack
@@ -499,6 +503,19 @@ async def _drop_sibling_turn(
     await self._complete(qevent, route, "dropped", telemetry_outcome="interrupted", lease=lease)
 
 
+def _accepts_approval_status(self: Kernel, kind: str, route: TargetRoute) -> bool:
+    """Whether this route's adapter declared reply wire 1.6 (ADR 0309).
+
+    A sink without the declaration, or a binding on an earlier wire, never
+    receives approval_status: its closed reply model rejects the field.
+    """
+
+    check = getattr(self._sink, "accepts_approval_status", None)
+    if check is None:
+        return False
+    return bool(check(kind, route))
+
+
 def _accepts_pending_approval_id(self: Kernel, kind: str, route: TargetRoute) -> bool:
     """Whether this route's adapter declared support for the pause approval id.
 
@@ -522,6 +539,7 @@ async def _reply(
     plain_text: bool = False,
     plain_notice: PlainNotice | None = None,
     pending_approval_id: str | None = None,
+    approval_status: ApprovalStatusUpdate | None = None,
 ) -> ReplyAck:
     """One ``reply.update`` carrying platform-authored text."""
     # Adapters on wire 1.4 and earlier use closed models. Omit the id unless
@@ -530,8 +548,14 @@ async def _reply(
         self, target.kind, route,
     ):
         pending_approval_id = None
+    if approval_status is not None and (
+        pending_approval_id is None or not _accepts_approval_status(self, target.kind, route)
+    ):
+        approval_status = None
     version: ReplyWireVersion
-    if pending_approval_id is not None:
+    if approval_status is not None:
+        version = APPROVAL_STATUS_REPLY_WIRE_VERSION
+    elif pending_approval_id is not None:
         version = PENDING_APPROVAL_REPLY_WIRE_VERSION
     elif plain_text:
         version = PLAIN_REPLY_WIRE_VERSION
@@ -546,6 +570,7 @@ async def _reply(
             text_mode="plain" if plain_text else None,
             plain_notice=plain_notice,
             pending_approval_id=pending_approval_id,
+            approval_status=approval_status,
         ),
         route=route,
         best_effort_unreachable=best_effort_unreachable,

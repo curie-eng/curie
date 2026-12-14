@@ -462,8 +462,9 @@ class ChannelBindingOut(BaseModel):
     allowed_callers: list[str] | None = None
     allowed_approvers: list[str] | None = None
     trigger_label: str | None = None
-    # NULL is the previous reply wire. "1.5" asks for pending_approval_id.
-    # Absent on the wire when unset, so a legacy read stays the previous shape.
+    # NULL is the previous reply wire. "1.5" asks for pending_approval_id, and
+    # "1.6" adds structured approval_status updates (ADR 0309). Absent on the
+    # wire when unset, so a legacy read stays the previous shape.
     reply_wire_version: str | None = Field(
         default=None, exclude_if=lambda value: value is None
     )

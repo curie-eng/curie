@@ -60,6 +60,7 @@ from ..approval_auth import (
     require_adapter_principal,
 )
 from ..approval_selection import canonical_route
+from ..approval_status_outbox import approver_display_name
 from ..approval_teams import (
     approval_team_decision,
     authenticated_actor_evidence,
@@ -983,6 +984,7 @@ async def resolve_approval(
             await _audit("denied", authorized=False, reason=decision.reason)
             raise HTTPException(status.HTTP_403_FORBIDDEN, decision.reason)
 
+    display_name = await approver_display_name(session, principal)
     with operation_span(
         "curie.approval.resolve",
         kind=SpanKind.INTERNAL,
@@ -998,6 +1000,7 @@ async def resolve_approval(
             decision=data.decision,
             resolved_by=principal.subject,
             note=data.note,
+            approver_display_name=display_name,
         )
     if claimed is None:
         current = await crud_approvals.get_approval(

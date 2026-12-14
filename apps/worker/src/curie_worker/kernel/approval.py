@@ -23,6 +23,7 @@ from channel_protocol import (
 from channel_protocol.reply import (
     PLAIN_REPLY_WIRE_VERSION,
     REPLY_WIRE_VERSION,
+    ApprovalStatusUpdate,
     PlainNotice,
     ReplyAck,
     ReplyPost,
@@ -1335,6 +1336,11 @@ async def _pause_for_approval(
             plain_text=safe_notice is not None,
             plain_notice=safe_notice,
             pending_approval_id=created.id,
+            # Reply wire 1.6 (ADR 0309 decision 4.1): the pause is the
+            # approval's first transition. Dropped unless the route declares 1.6.
+            approval_status=ApprovalStatusUpdate(
+                approval_id=created.id, approval_state="pending", sequence=1
+            ),
         )
     except Exception as exc:  # noqa: BLE001 - the approval is already durable
         logger.warning("pending notice delivery failed for approval %s: %s", created.id, exc)

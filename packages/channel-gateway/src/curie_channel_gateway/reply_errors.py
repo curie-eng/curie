@@ -24,7 +24,13 @@ class RejectedAdapterResponseError(RuntimeError):
     re-leaks the endpoint's path and query -- exactly what redaction here exists
     to prevent. The aiohttp exception is never constructed, never chained, and
     never reaches a log.
+
+    ``status`` is the HTTP status the adapter answered, when the sender knows
+    it, so a caller with a retry budget can tell a refusal no retry changes (a
+    4xx other than 408 or 429) from a transient failure.
     """
+
+    status: int | None = None
 
 
 class DeletedReplyTargetError(RejectedAdapterResponseError):
