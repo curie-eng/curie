@@ -77,6 +77,53 @@ def test_status_first_line_and_details(
         assert result in (before if awaiting and not final else inside)
 
 
+def test_awaiting_answer_keeps_only_the_ask_line_above_the_fold() -> None:
+    ask = "Questions asked (round 1 of 3). Answer in a plain comment on this ticket."
+    usage = "Usage: 12 turns, 3 minutes."
+    evidence = "### Additional run evidence\n\nPlatform verification observations: none."
+    result = f"{ask}\n{usage}\n\n{evidence}\n"
+    body = status_body(
+        request_id=REQUEST,
+        card_url=None,
+        pill_label="WAITING ON ANSWERS",
+        phase_view=None,
+        result=result,
+        final=False,
+        pr_url=None,
+        awaiting_answer=True,
+    )
+    before, details = body.split("<details><summary>Details</summary>", 1)
+    inside = details.split("</details>", 1)[0]
+    assert before.strip() == f"Curie · needs an answer\n\n{ask}"
+    assert usage not in before
+    assert "Additional run evidence" not in before
+    assert usage in inside
+    assert evidence in inside
+    assert "Status: WAITING ON ANSWERS" in inside
+    assert FINAL_MARKER not in body
+
+
+def test_awaiting_answer_text_keeps_only_its_first_line_above_the_fold() -> None:
+    answer = "Which branch should this target?\nThe second line of the ask.\nThird line."
+    body = status_body(
+        request_id=REQUEST,
+        card_url=None,
+        pill_label="WAITING ON ANSWERS",
+        phase_view=None,
+        result=None,
+        final=False,
+        pr_url=None,
+        awaiting_answer=True,
+        answer_text=answer,
+    )
+    before, details = body.split("<details><summary>Details</summary>", 1)
+    inside = details.split("</details>", 1)[0]
+    assert before.strip() == "Curie · needs an answer\n\nWhich branch should this target?"
+    assert "The second line of the ask." in inside
+    assert "Third line." in inside
+    assert "Status: WAITING ON ANSWERS" in inside
+
+
 def _view(round_label: str | None = "round 1 of 3") -> PhaseView:
     return PhaseView(
         phases=(
