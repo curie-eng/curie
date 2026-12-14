@@ -123,10 +123,10 @@ describe("the Work and Team setup views are navigable", () => {
     expect(s.factoryTab).toBe("work-items");
   });
 
-  it("a saved entry naming team renders the Team setup placeholder with only Team setup current", async () => {
+  it("a saved entry naming team renders the Team setup page with only Team setup current", async () => {
     window.history.replaceState({ nav: "team" }, "", "/");
     renderApp();
-    expect(await screen.findByText("Team setup is coming")).toBeInTheDocument();
+    expect(await screen.findByTestId("team-setup")).toBeInTheDocument();
     const nav = screen.getByRole("navigation");
     await waitFor(() => expect(within(nav).getByText("Team setup").closest("button")).toHaveAttribute("aria-current", "page"));
     expect(within(nav).getByText("Work").closest("button")).not.toHaveAttribute("aria-current", "page");
