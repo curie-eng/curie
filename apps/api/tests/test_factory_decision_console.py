@@ -131,7 +131,12 @@ class Stack:
 def _cleanup() -> int:
     owned = "SELECT id FROM curie.tenants WHERE deployment_id LIKE :mark"
     mark = {"mark": f"{pe.MARK}%"}
-    for table in ("identity_links", "identity_audit_events", "identity_namespaces"):
+    for table in (
+        "coworker_teams",
+        "identity_links",
+        "identity_audit_events",
+        "identity_namespaces",
+    ):
         pe.rows(f"DELETE FROM curie.{table} WHERE tenant_id IN ({owned})", mark)
     return pe.cleanup_owned()
 
@@ -366,11 +371,18 @@ def _snapshot(stack: Stack, case: Case) -> tuple[Any, ...]:
             {"id": case.work_item_id},
         ),
         pe.rows(
-            "SELECT * FROM curie.factory_autonomy_policies WHERE agent_id = :id",
+            "SELECT t.* FROM curie.coworker_teams t "
+            "JOIN curie.coworker_team_members m ON m.team_id = t.id "
+            "WHERE m.agent_id = :id ORDER BY t.id",
             {"id": stack.agent_id},
         ),
         pe.rows(
-            "SELECT * FROM curie.factory_autonomy_workflows WHERE agent_id = :id",
+            "SELECT wt.id, wt.slug, wt.autonomy_override, wt.updated_by_id, wt.updated_by_login, "
+            "tr.trigger_kind, tr.workflow_id, tr.enabled "
+            "FROM curie.coworker_work_types wt "
+            "JOIN curie.coworker_team_members m ON m.team_id = wt.team_id "
+            "LEFT JOIN curie.coworker_work_type_triggers tr ON tr.work_type_id = wt.id "
+            "WHERE m.agent_id = :id ORDER BY wt.slug, tr.trigger_kind, tr.workflow_id",
             {"id": stack.agent_id},
         ),
     )
@@ -577,7 +589,7 @@ def test_always_allow_sets_only_that_workflows_level_and_reads_back(stack: Stack
     assert workflow["override"] == 4
     assert workflow["effective"] == {"level": 4, "source": "override"}
     assert workflow["updated_by"] == {"id": str(SENDER_ID), "login": SENDER}
-    assert after["default"] == before["default"]
+    assert after["default"]["level"] == before["default"]["level"]
     assert after["version"] == before["version"] + 1
     assert _autonomy(stack, other) == other_before
 

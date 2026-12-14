@@ -27,6 +27,7 @@ from typing import Any
 
 import pytest
 from curie_api.config import Settings, get_settings
+from curie_api.coworker_policy import AdmissionSignal
 from curie_api.forges.types import GITHUB, RepositoryRef, TrackerIssueRef
 from curie_api.main import create_app
 from curie_api.models import DEFAULT_EXECUTION_DEADLINE_SECONDS, MIN_EXECUTION_DEADLINE_SECONDS
@@ -183,6 +184,7 @@ async def _admit_case(name: str, *, deadline: int | None = DEADLINE_SECONDS) -> 
                 objective="Publish the admitted work item",
                 requester="U0REQUEST1",
                 request_id=uuid.uuid4(),
+                admission_signal=AdmissionSignal("manual_api"),
             )
             admitted = await admit(session, facts)
             await session.commit()

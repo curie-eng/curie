@@ -1602,6 +1602,36 @@ export const commandManifest = {
           ]
         },
         {
+          "name": "coworker-teams",
+          "subcommands": [
+            {
+              "name": "backfill",
+              "args": [
+                {
+                  "id": "batch_size",
+                  "long": "batch-size",
+                  "positional": false
+                },
+                {
+                  "id": "dry_run",
+                  "long": "dry-run",
+                  "positional": false
+                },
+                {
+                  "id": "api_url",
+                  "long": "api-url",
+                  "positional": false
+                },
+                {
+                  "id": "api_key",
+                  "long": "api-key",
+                  "positional": false
+                }
+              ]
+            }
+          ]
+        },
+        {
           "name": "approvals",
           "args": [
             {
@@ -5743,6 +5773,46 @@ export const commandManifest = {
                 {
                   "id": "run_id",
                   "positional": true
+                },
+                {
+                  "id": "api_url",
+                  "long": "api-url",
+                  "positional": false
+                },
+                {
+                  "id": "api_key",
+                  "long": "api-key",
+                  "positional": false
+                },
+                {
+                  "id": "namespace",
+                  "long": "namespace",
+                  "positional": false
+                },
+                {
+                  "id": "release",
+                  "long": "release",
+                  "positional": false
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "name": "coworker-teams",
+          "subcommands": [
+            {
+              "name": "backfill",
+              "args": [
+                {
+                  "id": "batch_size",
+                  "long": "batch-size",
+                  "positional": false
+                },
+                {
+                  "id": "dry_run",
+                  "long": "dry-run",
+                  "positional": false
                 },
                 {
                   "id": "api_url",

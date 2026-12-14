@@ -148,6 +148,12 @@
       "version": "1.0"
     },
     {
+      "result": "CoworkerTeamsBackfillOutput",
+      "kind": "CliOutput",
+      "schema": "coworker-teams-backfill.schema.json",
+      "version": "1.0"
+    },
+    {
       "result": "DarkFactoryRenderOutput",
       "kind": "CliOutput",
       "schema": "dark-factory-render.schema.json",

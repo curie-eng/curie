@@ -43,7 +43,8 @@ use curie::api::{
 use curie::channel_token::ChannelTokenOutput;
 use curie::commands::{
     AccessPolicyOutput, ActionsOutput, ApprovalsOutput, BudgetOutput, CallersOutput,
-    ChannelsOutput, CodingInstructionsOutput, DeleteOutput, DirectoryOutput, FactoryAutonomyOutput,
+    ChannelsOutput, CodingInstructionsOutput, CoworkerTeamsBackfillOutput,
+    CoworkerTeamsBackfillSummary, DeleteOutput, DirectoryOutput, FactoryAutonomyOutput,
     FactoryProgressOutput, HookFireOutput, HookOutput, KillOutput, MemoryChannel, MemoryOutput,
     MemoryRulesOutput, OverridesOutput, PublicationPolicyOutput, ResetThreadOutput, ResumeOutput,
     SchedulesOutput, SkillApprovalsOutput, SubscriptionOutput, SubscriptionVerb, VersionsOutput,
@@ -1257,6 +1258,24 @@ fn registry() -> BTreeMap<&'static str, Vec<VariantJson>> {
                 fail_forward: None,
                 compatibility: None,
             },
+        ],
+    );
+
+    m.insert(
+        "CoworkerTeamsBackfillOutput",
+        samples![
+            "DryRun" => CoworkerTeamsBackfillOutput::DryRun(plan()),
+            "Done" => CoworkerTeamsBackfillOutput::Done(CoworkerTeamsBackfillSummary {
+                batches: 2,
+                teams_created: 1,
+                work_types_created: 2,
+                legacy_policies_reconciled: 1,
+                work_items_updated: 10,
+                work_items_untyped: 2,
+                skipped_no_team: 1,
+                skipped_deleted_work_type: 1,
+                remaining: 0,
+            }),
         ],
     );
 
