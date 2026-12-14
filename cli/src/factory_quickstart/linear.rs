@@ -509,10 +509,11 @@ async fn check_start_account(linear: &Linear, account: &str, factory_user: &str)
         ));
     }
     let what = format!("--start-account {account}");
-    let user = match linear
-        .query(&what, USER_QUERY, json!({"id": account}))
-        .await?
-    {
+    let variables = serde_json::Value::Object(serde_json::Map::from_iter([(
+        "id".to_string(),
+        serde_json::Value::from(account),
+    )]));
+    let user = match linear.query(&what, USER_QUERY, variables).await? {
         Answer::Data(data) => data,
         Answer::Errors(summary) => {
             return Err(usage(
