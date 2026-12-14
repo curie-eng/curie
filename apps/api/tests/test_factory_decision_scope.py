@@ -34,14 +34,16 @@ from typing import Any
 
 import httpx
 import pytest
+from sqlalchemy import update
 from sqlalchemy.exc import OperationalError
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import factory_run_support as tr
-from curie_api import factory_autonomy_store, factory_questions
+from curie_api import coworker_policy, coworker_team_store, factory_questions
 from curie_api import factory_decisions as fd
 from curie_api.factory_autonomy import (
+    PILOT_CI_OVERRIDE,
     AutonomyLevel,
     BoundWorkflow,
     Decision,
@@ -52,6 +54,7 @@ from curie_api.forges.config import ForgesConfig
 from curie_api.forges.errors import Unavailable
 from curie_api.forges.github.base_files import GitHubBaseFiles, github_base_files_at
 from curie_api.forges.types import Actor, RepositoryRef, TrackerIssueRef
+from curie_api.models import WorkItem
 from curie_api.routers import work_item_issue
 from curie_api.workitems import lifecycle
 from forge_fakes.github import (
@@ -150,7 +153,9 @@ def _repository(work_item_id: uuid.UUID) -> tuple[uuid.UUID, RepositoryRef, Trac
     return row["agent_id"], repository, issue, row["code_host_installation_id"]
 
 
-def _enroll(client: Any, factory: uuid.UUID, workflow: BoundWorkflow) -> None:
+def _enroll(
+    client: Any, factory: uuid.UUID, workflow: BoundWorkflow
+) -> tuple[uuid.UUID, uuid.UUID]:
     # The fixture's forges config names the GitHub stand-in but binds no
     # repository (webhook intake needs none); enrollment refuses an unbound
     # repository, so enroll against the same config plus the binding of the
@@ -165,11 +170,15 @@ def _enroll(client: Any, factory: uuid.UUID, workflow: BoundWorkflow) -> None:
         )
     )
 
-    async def go() -> None:
+    async def go() -> tuple[uuid.UUID, uuid.UUID]:
         async with client.app.state.sessionmaker.begin() as session:
             await enroll_workflow_in(session, factory, workflow, ADMIN, forges)
+            team = await coworker_team_store.read_team_for_agent_in(session, factory)
+            assert team is not None and team.seeded_ci_work_type_id is not None
+            return team.id, team.seeded_ci_work_type_id
 
-    client.portal.call(go)
+    result: tuple[uuid.UUID, uuid.UUID] = client.portal.call(go)
+    return result
 
 
 def _govern(
@@ -177,7 +186,22 @@ def _govern(
 ) -> tuple[uuid.UUID, fd.GovernedItem, fd.InMemoryGovernedWorkItems, DictFiles, Opener]:
     factory, repository, issue, installation = _repository(work_item_id)
     workflow = BoundWorkflow(repository=repository, workflow_id=WORKFLOW_ID)
-    _enroll(client, factory, workflow)
+    team_id, ci_work_type_id = _enroll(client, factory, workflow)
+
+    async def stamp() -> None:
+        async with client.app.state.sessionmaker.begin() as session:
+            await session.execute(
+                update(WorkItem)
+                .where(WorkItem.id == work_item_id)
+                .values(
+                    team_id=team_id,
+                    work_type_id=ci_work_type_id,
+                    work_type_source="admitted",
+                    autonomy_level_at_intake=int(PILOT_CI_OVERRIDE),
+                )
+            )
+
+    client.portal.call(stamp)
     item = fd.GovernedItem(
         work_item_id=work_item_id,
         factory=factory,
@@ -291,13 +315,13 @@ def test_not_governed_is_409_and_nothing_else_is_read(
     gov = _governed(admitted, monkeypatch, 7302)
     gov.governed.items.clear()
     resolved: list[Any] = []
-    real_resolve = factory_autonomy_store.PostgresPolicySettings.resolve
+    real_resolve = coworker_policy.resolve_work_type_policy_in
 
-    async def spy(self: Any, factory: uuid.UUID, workflow: BoundWorkflow) -> Any:
-        resolved.append(factory)
-        return await real_resolve(self, factory, workflow)
+    async def spy(*args: Any, **kwargs: Any) -> Any:
+        resolved.append(kwargs["agent_id"])
+        return await real_resolve(*args, **kwargs)
 
-    monkeypatch.setattr(factory_autonomy_store.PostgresPolicySettings, "resolve", spy)
+    monkeypatch.setattr(coworker_policy, "resolve_work_type_policy_in", spy)
     refused = _scope(gov.job, _body(CONTRACT))
     assert (refused.status_code, _code(refused)) == (409, "not_governed")
     assert gov.opener.opened == [] and gov.files.reads == []
@@ -308,7 +332,7 @@ def test_not_governed_is_409_and_nothing_else_is_read(
     gov.governed.add(gov.item)
     assert _scope(gov.job, _body(CONTRACT)).status_code == 200
     assert gov.opener.opened == [(gov.item.repository, BASE_SHA)]
-    assert resolved == [gov.factory]
+    assert set(resolved) == {gov.factory}
 
 
 def test_a_scope_the_policy_admits_proceeds_with_no_row(
@@ -320,7 +344,7 @@ def test_a_scope_the_policy_admits_proceeds_with_no_row(
     assert response.json() == {
         "outcome": "proceed",
         "reason": "policy",
-        "effective": {"level": 3, "source": "override", "version": 1},
+        "effective": {"level": 3, "source": "override", "version": 2},
     }
     assert gov.opener.opened == [(gov.item.repository, BASE_SHA)]
     assert _decisions(gov.job.work_item_id) == []
@@ -350,7 +374,7 @@ def test_a_scope_above_the_level_records_exactly_one_decision(
     assert (row["effective_level"], row["effective_source"], row["offered_policy_version"]) == (
         3,
         "override",
-        1,
+        2,
     )
     assert (row["base_sha"], row["workflow_id"], row["repo_project_id"]) == (
         BASE_SHA,
@@ -598,11 +622,11 @@ def test_a_policy_store_failure_is_503_and_writes_nothing_then_a_retry_asks(
 ) -> None:
     gov = _governed(admitted, monkeypatch, 7317)
 
-    async def down(self: Any, factory: uuid.UUID, workflow: BoundWorkflow) -> Any:
+    async def down(*_args: Any, **_kwargs: Any) -> Any:
         raise OperationalError("SELECT 1", {}, ConnectionError("database restarting"))
 
     with monkeypatch.context() as patched:
-        patched.setattr(factory_autonomy_store.PostgresPolicySettings, "resolve", down)
+        patched.setattr(coworker_policy, "resolve_work_type_policy_in", down)
         refused = _scope(gov.job, _body(CONTRACT))
     assert (refused.status_code, _code(refused)) == (503, "policy_unavailable")
     assert _decisions(gov.job.work_item_id) == []
@@ -613,6 +637,13 @@ def test_a_policy_store_failure_is_503_and_writes_nothing_then_a_retry_asks(
 
 def test_an_unenrolled_workflow_is_refused(admitted: Any, monkeypatch: pytest.MonkeyPatch) -> None:
     gov = _governed(admitted, monkeypatch, 7318)
+    tr._exec(
+        "UPDATE curie.work_items "
+        "SET team_id = NULL, work_type_id = NULL, "
+        "work_type_source = NULL, autonomy_level_at_intake = NULL "
+        "WHERE id = :id",
+        {"id": gov.job.work_item_id},
+    )
     other = BoundWorkflow(repository=gov.item.repository, workflow_id=WORKFLOW_ID + 1)
     gov.governed.add(dataclasses.replace(gov.item, workflow=other))
     refused = _scope(gov.job, _body(CONTRACT))

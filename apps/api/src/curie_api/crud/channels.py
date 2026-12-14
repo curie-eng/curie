@@ -15,6 +15,7 @@ from curie_api.schemas.channels import (
     ChannelBindingWrite,
 )
 
+from .. import coworker_team_store
 from ..models import Agent, AgentChannel
 
 
@@ -82,6 +83,11 @@ async def lock_agent_bindings(session: AsyncSession, agent_id: uuid.UUID) -> lis
     that would close it -- it is accepted, not overlooked.
     """
 
+    await session.execute(
+        select(Agent.id)
+        .where(Agent.id == agent_id)
+        .with_for_update(read=True, key_share=True)
+    )
     result = await session.scalars(
         select(AgentChannel)
         .where(AgentChannel.agent_id == agent_id)
@@ -376,6 +382,18 @@ async def binding_for_route(
     return matches[0] if matches else None
 
 
+async def ensure_tracker_binding_team_in(
+    session: AsyncSession, agent_id: uuid.UUID, kind: str, address: str
+) -> None:
+    """Provision a default co-worker team or append scope when gaining a tracker binding."""
+
+    if kind not in TRACKER_SURFACE_KINDS:
+        return
+    ensured = await coworker_team_store.ensure_default_team_in(session, agent_id)
+    if not ensured.created:
+        await coworker_team_store.add_binding_scope_in(session, agent_id, kind, address)
+
+
 async def update_channel_binding(
     session: AsyncSession, binding: AgentChannel, channel: ChannelBindingPatch
 ) -> AgentChannel:
@@ -430,6 +448,7 @@ async def update_channel_binding(
         binding.endpoint = None
     binding.generation += 1
     await session.flush()
+    await ensure_tracker_binding_team_in(session, binding.agent_id, binding.kind, binding.address)
     return binding
 
 
@@ -456,6 +475,7 @@ async def add_channel_binding(
     )
     session.add(binding)
     await session.flush()
+    await ensure_tracker_binding_team_in(session, agent_id, channel.kind, channel.address)
     return binding
 
 
