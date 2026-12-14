@@ -25,10 +25,18 @@ from typing import Any
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from .approval_status_outbox import GrantTransitionState, enqueue_approval_status
+from .approval_status_outbox import (
+    GrantTransitionState,
+    approver_display_name,
+    enqueue_approval_status,
+)
 from .connector_withdrawal import ConnectorApprovalRefused, correlated_approval, require_bound
+from .crud.approvals import RECOVERY_AUDIT_ACTION
+from .identity.http_approval import verified_capsule
+from .identity.http_invocation import HttpInvocationRuntime
 from .models import (
     Approval,
+    ApprovalAuditEntry,
     ApprovalStatus,
     ApprovalStatusOutbox,
     HostedConnectorRegistration,
@@ -50,10 +58,53 @@ class GrantStatusReport:
     delivery_id: uuid.UUID | None
 
 
+async def _verified_approver(
+    session: AsyncSession,
+    row: Approval,
+    registration: HostedConnectorRegistration,
+    runtime: HttpInvocationRuntime | None,
+) -> dict[str, Any]:
+    """The principal the approving answer verified, as ``approver_display_name`` takes it.
+
+    The same principal #6277's approved transition named, read back from the
+    approval itself, so the name holds whether or not the binding was on reply
+    wire 1.6 when it was approved: the approver principal sealed into a
+    selected row's identity capsule, else the console principal the approving
+    audit entry records. Neither is None, which resolves no name.
+    """
+    if row.identity_context is not None:
+        capsule = None if runtime is None else verified_capsule(runtime, row)
+        if capsule is None or capsule.actor_principal is None or capsule.actor_scope is None:
+            return {"principal_id": None, "tenant_id": None}
+        return {
+            "principal_id": uuid.UUID(capsule.actor_principal.principal_id),
+            "tenant_id": capsule.actor_scope.tenant_id,
+        }
+    evidence = await session.scalar(
+        select(ApprovalAuditEntry.evidence)
+        .where(
+            ApprovalAuditEntry.approval_id == row.id,
+            ApprovalAuditEntry.action.in_(("resolved", RECOVERY_AUDIT_ACTION)),
+            ApprovalAuditEntry.decision == ApprovalStatus.approved.value,
+            ApprovalAuditEntry.authorized.is_(True),
+        )
+        .order_by(ApprovalAuditEntry.created_at.desc())
+        .limit(1)
+    )
+    actor = (evidence or {}).get("authenticated_actor") or {}
+    principal_id = actor.get("principal_id") if actor.get("kind") == "console" else None
+    return {
+        "principal_id": None if principal_id is None else uuid.UUID(principal_id),
+        "tenant_id": registration.tenant_id,
+    }
+
+
 async def report_grant_status(
     session: AsyncSession,
     registration: HostedConnectorRegistration,
     request: ApprovalGrantStatusRequest,
+    *,
+    runtime: HttpInvocationRuntime | None,
 ) -> GrantStatusReport:
     """Queue the reported grant transition inside the caller's open transaction.
 
@@ -97,16 +148,8 @@ async def report_grant_status(
             recorded.payload.get(name) == getattr(request, name) for name in _DETAILS
         ):
             return GrantStatusReport(row.id, request.grant_state, True, recorded.delivery_id)
-    # The name the approved update showed, from the resolution row #6277 wrote;
-    # None when the binding opted into 1.6 after the approval resolved.
-    resolved_name = next(
-        (
-            recorded.payload.get("approver_display_name")
-            for recorded in earlier
-            if recorded.payload.get("approval_state") == "approved"
-            and recorded.payload.get("grant_state") is None
-        ),
-        None,
+    resolved_name = await approver_display_name(
+        session, **await _verified_approver(session, row, registration, runtime)
     )
 
     delivery_id = await enqueue_approval_status(
@@ -138,12 +181,19 @@ async def record_grant_status(
     require_bound(registration, request)
     try:
         async with state.sessionmaker() as session, session.begin():
-            return await report_grant_status(session, registration, request)
+            return await report_grant_status(
+                session, registration, request, runtime=_identity_runtime(state),
+            )
     except ConnectorApprovalRefused:
         raise
     except Exception as error:  # noqa: BLE001 - SQL and provider details never cross.
         logger.warning("grant status report unavailable (%s)", type(error).__name__)
         raise ConnectorApprovalRefused(503, "authority_unavailable") from None
+
+
+def _identity_runtime(state: Any) -> HttpInvocationRuntime | None:
+    runtime = getattr(state, "http_identity_runtime", None)
+    return runtime if type(runtime) is HttpInvocationRuntime else None
 
 
 __all__ = ["GrantStatusReport", "record_grant_status", "report_grant_status"]

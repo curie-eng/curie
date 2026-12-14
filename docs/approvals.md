@@ -811,8 +811,10 @@ report of the approval (same `grant_state`, `request_id`, `resource`, `level` an
 `duration`) is recognised as already recorded and answers `200` with `queued` true and
 queues nothing more, so a retry after a lost response is safe even when a later
 transition was reported in between. A connector distinguishes a genuinely new transition
-with the same state by its `request_id`. Grant updates carry the approver display name
-the approved update showed, when one was resolved. Only a binding on reply wire 1.6
+with the same state by its `request_id`. Grant updates carry the display name of the
+approver the approving answer verified, read from the approval itself, so it is present
+even when the binding moved to reply wire 1.6 after the approval; it is null when no
+name resolves. Only a binding on reply wire 1.6
 receives updates. The worker delivers each one to the approval's stored reply route, even
 after the turn that asked for the approval has completed, retrying with the same
 `delivery_id` and `sequence`. Every response carries `Cache-Control: no-store`.

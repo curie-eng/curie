@@ -339,6 +339,36 @@ def test_a_grant_update_carries_the_resolved_approver_display_name(
         )
 
 
+@pytest.mark.parametrize("wire", ["1.5", None], ids=["approved-on-1.5", "approved-on-null"])
+def test_a_grant_update_names_the_approver_of_an_approval_resolved_before_the_opt_in(
+    withdrawal_case: SimpleNamespace,
+    wire: str | None,
+) -> None:
+    case = withdrawal_case
+    row, _ = _two_requests(case, 2)
+    _opt_in(row, wire)
+    updated = sql_rows(
+        "UPDATE curie.principals SET display_name = 'Ada Example' "
+        "WHERE tenant_id = :tenant AND idp_subject = :subject RETURNING id",
+        {"tenant": uuid.UUID(case.scope["tenant"]), "subject": APPROVER_A},
+    )
+    assert len(updated) == 1, updated
+    answered = dm_answer(case, row["id"], NATIVE_A, channel=DM_CHANNEL)
+    assert answered.status_code == 200, answered.text
+    # Approved on an older wire: no approved update, so nothing to copy a name from.
+    assert _outbox(row) == []
+    _opt_in(row, "1.6")
+
+    applied = report(case, row, "applied", **DETAILS)
+
+    assert applied.status_code == 200, applied.text
+    assert applied.json()["queued"] is True
+    [written] = _outbox(row)
+    assert written["payload"] == _payload(
+        row, 2, grant_state="applied", approver_display_name="Ada Example", **DETAILS
+    )
+
+
 def test_a_grant_report_from_another_tenant_or_agent_is_404_and_writes_nothing(
     withdrawal_case: SimpleNamespace,
 ) -> None:

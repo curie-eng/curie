@@ -318,6 +318,7 @@ async def connector_transition(
                     nonce=seed.nonce,
                     grant_state="applied",
                 ),
+                runtime=None,
             )
             assert report.queued
     rows = await outbox(engine, seed.approval_id)
