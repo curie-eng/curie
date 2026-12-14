@@ -52,7 +52,10 @@ from .http_invocation import HttpInvocationRuntime, current_http_approval_caller
 Role = Literal["invocation", "approver"]
 
 _MICROS_MAX = 9_007_199_254_740_991
-_RESUMABLE = (ApprovalStatus.approved, ApprovalStatus.rejected, ApprovalStatus.expired)
+_RESUMABLE = (
+    ApprovalStatus.approved, ApprovalStatus.rejected, ApprovalStatus.expired,
+    ApprovalStatus.withdrawn,
+)
 
 
 @dataclass(frozen=True)

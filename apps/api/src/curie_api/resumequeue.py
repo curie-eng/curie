@@ -245,6 +245,23 @@ def build_expiry_resume_turn(approval: Approval) -> QueuedTurn:
     return _build_turn(approval, author="system", text=text)
 
 
+def build_withdrawal_resume_turn(approval: Approval) -> QueuedTurn:
+    """The turn that ends a suspended session whose request was WITHDRAWN.
+
+    The issuing connector reported that its requester withdrew the request, so
+    nobody decided it. Like the expiry turn it is platform-authored, carries no
+    resolver and no note, and keeps the shared ``resume_event_id`` so the
+    worker's done-marker absorbs a redelivery of the finished turn.
+    """
+
+    text = (
+        f"[approval withdrawn] The request \"{approval.summary}\" was withdrawn by "
+        "its requester before anyone approved or rejected it. Do not perform the "
+        "gated action. Acknowledge the withdrawal and stop."
+    )
+    return _build_turn(approval, author="system", text=text)
+
+
 def resume_turn_for(approval: Approval, *, include_note: bool = True) -> QueuedTurn:
     """The resume turn owed for a resolved-or-expired approval, by status.
 
@@ -261,6 +278,8 @@ def resume_turn_for(approval: Approval, *, include_note: bool = True) -> QueuedT
 
     if approval.status == ApprovalStatus.expired:
         return build_expiry_resume_turn(approval)
+    if approval.status == ApprovalStatus.withdrawn:
+        return build_withdrawal_resume_turn(approval)
     if approval.status in (ApprovalStatus.approved, ApprovalStatus.rejected):
         return build_resume_turn(approval, include_note=include_note)
     raise ValueError(

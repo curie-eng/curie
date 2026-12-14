@@ -21,7 +21,7 @@ from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
 from fastapi.responses import JSONResponse
 from sqlalchemy.exc import IntegrityError
 
-from .. import connector_attachment_uploads, connector_redemption
+from .. import connector_attachment_uploads, connector_redemption, connector_withdrawal
 from ..__main__ import TLS_LISTENER_SCOPE_KEY
 from ..auth import require_internal_worker_token
 from ..config import Settings, get_settings
@@ -49,6 +49,8 @@ from ..schemas.connectors import (
     ApprovalGrantRegistration,
     ApprovalRedemptionRequest,
     ApprovalRedemptionResponse,
+    ApprovalWithdrawalRequest,
+    ApprovalWithdrawalResponse,
     PeerExchangeRequest,
     WorkloadExchangeRequest,
     WorkloadExchangeResponse,
@@ -505,6 +507,40 @@ async def redeem_approval_proof(
         await session.rollback()
         raise _refused("authority_unavailable") from None
     return ApprovalRedemptionResponse(approval_token=token)
+
+
+@router.post("/approval-withdrawal", response_model=ApprovalWithdrawalResponse)
+async def withdraw_approval(
+    data: ApprovalWithdrawalRequest,
+    proxy: ProxyAuthDep,
+    request: Request,
+    response: Response,
+) -> ApprovalWithdrawalResponse:
+    """Settle the pending approval this connector's preparation ticket created.
+
+    Authenticated with the registration's proxy assertion. The body repeats the
+    ticket's tenant, agent and connector and names its nonce. An identical retry
+    after a lost response answers the same committed withdrawal again. Another
+    terminal outcome is 409 with its ``status``; nothing is ever overwritten.
+    """
+    response.headers["Cache-Control"] = "no-store"
+    try:
+        withdrawal = await connector_withdrawal.withdraw_connector_approval(
+            request.app.state, proxy.registration, data,
+        )
+    except connector_withdrawal.WithdrawalRefused as refused:
+        detail: str | dict[str, str] = refused.code
+        if refused.status is not None:
+            detail = {"code": refused.code, "status": refused.status}
+        raise HTTPException(
+            status_code=refused.http_status, detail=detail,
+            headers={"Cache-Control": "no-store"},
+        ) from None
+    approval = withdrawal.approval
+    if withdrawal.settled:
+        await connector_withdrawal.publish_withdrawal_wake(request.app.state, approval)
+    assert approval.resolved_at is not None
+    return ApprovalWithdrawalResponse(status="withdrawn", resolved_at=approval.resolved_at)
 
 
 @internal_router.post("/approval-grants", response_model=ApprovalGrantRegistered)

@@ -2390,7 +2390,8 @@
               "pending",
               "approved",
               "rejected",
-              "expired"
+              "expired",
+              "withdrawn"
             ],
             "title": "Status",
             "type": "string"
@@ -2724,7 +2725,8 @@
               "pending",
               "approved",
               "rejected",
-              "expired"
+              "expired",
+              "withdrawn"
             ],
             "title": "Status",
             "type": "string"
@@ -2809,7 +2811,8 @@
               "pending",
               "approved",
               "rejected",
-              "expired"
+              "expired",
+              "withdrawn"
             ],
             "title": "Status",
             "type": "string"
@@ -4240,6 +4243,62 @@
           "address"
         ],
         "title": "ApprovalTargetOut",
+        "type": "object"
+      },
+      "ApprovalWithdrawalRequest": {
+        "additionalProperties": false,
+        "description": "The exact request a connector issued, named by its own preparation ticket.\n\n``tenant_id``, ``agent_id`` and ``connector`` repeat the ticket's signed\nclaims and must equal the authenticated registration's; ``nonce`` is the\nticket's single-use nonce, which the approval stored at creation. Nothing\nhere selects by resource, message text or recency (#6310).",
+        "properties": {
+          "agent_id": {
+            "format": "uuid",
+            "title": "Agent Id",
+            "type": "string"
+          },
+          "connector": {
+            "maxLength": 63,
+            "minLength": 1,
+            "title": "Connector",
+            "type": "string"
+          },
+          "nonce": {
+            "pattern": "^[A-Za-z0-9_-]{43}$",
+            "title": "Nonce",
+            "type": "string"
+          },
+          "tenant_id": {
+            "format": "uuid",
+            "title": "Tenant Id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "tenant_id",
+          "agent_id",
+          "connector",
+          "nonce"
+        ],
+        "title": "ApprovalWithdrawalRequest",
+        "type": "object"
+      },
+      "ApprovalWithdrawalResponse": {
+        "description": "The request's terminal state after a withdrawal.\n\n``withdrawn`` is the only success state, whether this call or an earlier\nidentical one settled it.",
+        "properties": {
+          "resolved_at": {
+            "format": "date-time",
+            "title": "Resolved At",
+            "type": "string"
+          },
+          "status": {
+            "const": "withdrawn",
+            "title": "Status",
+            "type": "string"
+          }
+        },
+        "required": [
+          "status",
+          "resolved_at"
+        ],
+        "title": "ApprovalWithdrawalResponse",
         "type": "object"
       },
       "ApproverTicketCeiling": {
@@ -43054,6 +43113,48 @@
           }
         },
         "summary": "Redeem Approval Proof",
+        "tags": [
+          "connector proofs"
+        ]
+      }
+    },
+    "/v1/connector-proofs/approval-withdrawal": {
+      "post": {
+        "description": "Settle the pending approval this connector's preparation ticket created.\n\nAuthenticated with the registration's proxy assertion. The body repeats the\nticket's tenant, agent and connector and names its nonce. An identical retry\nafter a lost response answers the same committed withdrawal again. Another\nterminal outcome is 409 with its ``status``; nothing is ever overwritten.",
+        "operationId": "withdraw_approval_v1_connector_proofs_approval_withdrawal_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ApprovalWithdrawalRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApprovalWithdrawalResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Withdraw Approval",
         "tags": [
           "connector proofs"
         ]

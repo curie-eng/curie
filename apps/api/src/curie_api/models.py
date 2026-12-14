@@ -114,6 +114,9 @@ class ApprovalStatus(enum.StrEnum):
     approved = "approved"
     rejected = "rejected"
     expired = "expired"
+    # The issuing connector reported its requester withdrew the request before
+    # any decision: neither an approver's answer nor a deadline lapse.
+    withdrawn = "withdrawn"
 
 
 class ActionStatus(enum.StrEnum):

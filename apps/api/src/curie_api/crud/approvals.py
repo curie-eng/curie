@@ -350,7 +350,7 @@ async def approval_display_requester(session: AsyncSession, approval: Approval) 
             != route_identity(current.reply_kind, current.reply_adapter)
         ):
             return None
-        if prior.status == ApprovalStatus.expired:
+        if prior.status in {ApprovalStatus.expired, ApprovalStatus.withdrawn}:
             expected_actor = "system"
         elif prior.status in {ApprovalStatus.approved, ApprovalStatus.rejected}:
             if not prior.resolved_by:
@@ -843,6 +843,7 @@ _RESUMABLE_STATUSES = (
     ApprovalStatus.approved,
     ApprovalStatus.rejected,
     ApprovalStatus.expired,
+    ApprovalStatus.withdrawn,
 )
 
 

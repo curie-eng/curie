@@ -5,6 +5,7 @@ from __future__ import annotations
 import re
 import uuid
 from datetime import datetime
+from typing import Literal
 from urllib.parse import urlsplit
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
@@ -209,3 +210,31 @@ class ApprovalRedemptionRequest(BaseModel):
 
 class ApprovalRedemptionResponse(BaseModel):
     approval_token: str
+
+
+class ApprovalWithdrawalRequest(BaseModel):
+    """The exact request a connector issued, named by its own preparation ticket.
+
+    ``tenant_id``, ``agent_id`` and ``connector`` repeat the ticket's signed
+    claims and must equal the authenticated registration's; ``nonce`` is the
+    ticket's single-use nonce, which the approval stored at creation. Nothing
+    here selects by resource, message text or recency (#6310).
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    tenant_id: uuid.UUID
+    agent_id: uuid.UUID
+    connector: str = Field(min_length=1, max_length=63)
+    nonce: str = Field(pattern=r"^[A-Za-z0-9_-]{43}$")
+
+
+class ApprovalWithdrawalResponse(BaseModel):
+    """The request's terminal state after a withdrawal.
+
+    ``withdrawn`` is the only success state, whether this call or an earlier
+    identical one settled it.
+    """
+
+    status: Literal["withdrawn"]
+    resolved_at: datetime

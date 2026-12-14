@@ -651,6 +651,85 @@ matching acknowledgement and turning the requester identity flag off while a sig
 registered, so an older API fails closed. Downgrading below 0202 is refused while any
 flagged approval or signer registration exists; roll the application forward instead.
 
+## Withdrawing a request from its connector
+
+A requester can withdraw a request inside the connector that prepared it after Curie
+already posted the approval card. The connector reports that withdrawal to Curie, and the
+approval settles as `withdrawn`: a terminal outcome distinct from an approver's
+rejection and from a deadline's expiry. It works for any approval created from a
+connector ticket: a selector ticket on a dynamic route, or a `cat2` source ticket on an
+explicit-users route. Reply wire 1.6 is not needed.
+
+### The signed request
+
+```http
+POST /v1/connector-proofs/approval-withdrawal
+X-Curie-Connector-Proxy-Auth: <the registration's proxy assertion>
+Content-Type: application/json
+
+{
+  "tenant_id": "<the ticket's tenant_id>",
+  "agent_id": "<the ticket's agent_id>",
+  "connector": "<the ticket's connector>",
+  "nonce": "<the ticket's nonce>"
+}
+```
+
+The route accepts only HTTPS and only the hosted connector registration's proxy
+assertion ([ADR 0297](adr/0297-connectors-verify-the-caller-and-the-human-decision.md)),
+the same `X-Curie-Connector-Proxy-Auth` the exchange and redemption routes take, signed
+with the key registered at `PUT /agents/{agent_id}/connectors/{connector}/proxy-key`.
+Cleartext HTTP is refused `403 https_required`, and a missing, malformed, expired or
+unverifiable assertion `401 invalid_proxy_auth`, before the body is read. The body is
+closed: an unknown field is `422`.
+
+### Exact correlation
+
+The four body fields repeat claims the connector signed into its preparation ticket
+before any approval or card existed. `tenant_id`, `agent_id` and `connector` must equal
+the authenticated registration's own tenant, owning agent and connector name, or the
+request is refused `403 binding_mismatch`. The approval is the one row of that agent
+whose stored ticket nonce and connector name match: `selection_nonce` beside
+`selection_connector` on a dynamic row, or the nonce and connector in the source
+provenance of a source-ticket row. A nonce is single use per agent, so it names exactly
+one request. Curie never selects by resource, summary text or the latest card, and a
+request that matches nothing is `404 approval_not_found`. A registration cannot withdraw
+another connector's or another agent's request.
+
+### Outcomes and retries
+
+| Response | Meaning |
+| --- | --- |
+| `200 {"status": "withdrawn", "resolved_at": ...}` | The request is withdrawn. |
+| `409 {"detail": {"code": "approval_settled", "status": "<status>"}}` | Another outcome already won: `approved`, `rejected` or `expired`. Nothing changed. |
+| `403`, `404`, `422` | Refused as above. Nothing changed. |
+| `503 authority_unavailable` | Curie could not verify or write the row. Nothing changed; retry. |
+
+Withdrawal, an approver's answer and the deadline serialize on the approval row, so
+exactly one wins and a settled outcome is never overwritten. A request whose deadline
+has passed reports `expired` even before the expiry sweep records it. Retrying after a
+lost response is safe: an identical request for an already withdrawn approval answers
+`200` with the original `resolved_at` and changes nothing. Every response carries
+`Cache-Control: no-store`.
+
+### What withdrawal does
+
+The withdrawing transaction records the status, clears reminders, and appends one
+`withdrawn` audit entry whose actor is the connector's URN. It names no resolver: the
+requester is never recorded as an approver. Approval identity checks for selected
+approvals are kept, and a sealed approval is resealed in the same commit.
+
+The card stops working at once. Approving or rejecting it, from Slack, email, the CLI or
+the console, is refused `409` with "the request was withdrawn by its requester and can no
+longer be resolved", and no grant can be registered or redeemed, because only an
+approved request carries one.
+
+The suspended session receives one platform-authored turn that begins `[approval
+withdrawn]`, tells the model not to perform the gated action, and carries no grant. It
+uses the same resume event as an answer or an expiry, so a redelivery of the finished turn
+is absorbed. If the API stops between the commit and that wake, the resume reconciler
+publishes it once after the restart; a connector retry never publishes a second wake.
+
 ## Delivering the card to the selected approver's DM (ADR 0272)
 
 A dynamic route can send its one card to the selected approver's Slack DM instead of a
