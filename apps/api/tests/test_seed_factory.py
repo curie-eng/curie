@@ -74,10 +74,16 @@ def test_factory_seed_exposes_console_facts(isolated_migration_db: Any, capsys: 
         assert [r["terminal_cause"] for r in questions["requests"]] == ["questions_asked"]
         assert questions["pr"] is None
         assert questions["waiting_on_people"] is True
-        for key in ("published", "failed", "cancelled", "running", "queued"):
-            seeded = ids.get(f"{key}_work_item_id")
-            if seeded:
-                assert items[seeded]["waiting_on_people"] is False
+        for key in (
+            "scheduled",
+            "published",
+            "failed",
+            "cancelled",
+            "running",
+            "waiting",
+            "expired",
+        ):
+            assert items[ids[f"{key}_work_item_id"]]["waiting_on_people"] is False, key
         assert items[ids["selected_work_item_id"]]["origin"] == "selected"
         assert items[ids["selected_work_item_id"]]["state"] == "awaiting_approval"
         assert items[ids["scheduled_work_item_id"]]["origin"] == "ci_signal"

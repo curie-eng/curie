@@ -61,7 +61,7 @@ export function isDimmed(item: Pick<WorkItemOutcome, "state">): boolean {
   return STATE_ROWS[item.state].dimmed === true;
 }
 
-export type TriggerId = "ci_signal" | "selected" | "unknown";
+export type TriggerId = WorkItemOutcome["origin"];
 
 const TRIGGER_LABELS: Record<TriggerId, string> = {
   ci_signal: "CI signal",
@@ -86,7 +86,7 @@ export function countByStatus(items: WorkItemOutcome[]): Counts<WorkStatusId> {
 }
 
 export function countByTrigger(items: WorkItemOutcome[]): Counts<TriggerId> {
-  return (["ci_signal", "selected", "unknown"] as const)
+  return (Object.keys(TRIGGER_LABELS) as TriggerId[])
     .map((key) => ({ key, count: items.filter((i) => i.origin === key).length }))
     .filter((row) => row.count > 0);
 }

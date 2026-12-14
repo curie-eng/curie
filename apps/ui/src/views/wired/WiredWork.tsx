@@ -171,6 +171,11 @@ function WorkCard({ item, selected, onSelect }: { item: WorkItemOutcome; selecte
         <div style={{ fontFamily: C.mono, fontSize: 11, color: C.link }}>{ref}</div>
         <div style={{ fontSize: 13, fontWeight: 600, color: C.text, margin: "4px 0", overflowWrap: "anywhere" }}>{item.title ?? ref}</div>
         <div style={{ fontSize: 11, color: C.muted, overflowWrap: "anywhere" }}>{sourceText(item)}</div>
+        {workStatus(item) === "queued" || workStatus(item) === "working" ? null : (
+          <div data-testid="work-card-cause" style={{ fontSize: 11, color: C.text2, marginTop: 4, overflowWrap: "anywhere" }}>
+            {item.actionable_cause}
+          </div>
+        )}
         <div style={{ display: "flex", gap: 6, flexWrap: "wrap", marginTop: 8 }}>
           <OriginChip item={item} />
           {outcome ? <Chip color={C.text}>{outcome}</Chip> : null}
