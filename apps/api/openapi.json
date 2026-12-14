@@ -23085,6 +23085,10 @@
             "format": "date-time",
             "title": "Updated At",
             "type": "string"
+          },
+          "waiting_on_people": {
+            "title": "Waiting On People",
+            "type": "boolean"
           }
         },
         "required": [
@@ -23110,7 +23114,8 @@
           "coding_instructions",
           "memory_rules",
           "automatic_retries_used",
-          "automatic_retry_limit"
+          "automatic_retry_limit",
+          "waiting_on_people"
         ],
         "title": "WorkItemOutcomeOut",
         "type": "object"

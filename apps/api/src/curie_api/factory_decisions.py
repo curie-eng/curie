@@ -121,6 +121,7 @@ __all__ = [
     "mark_github_attempted",
     "mark_github_posted",
     "outstanding_decision_asked_by",
+    "outstanding_decisions_asked_by",
     "parse_reply",
     "patch_sha256",
     "permitted_by",
@@ -498,19 +499,29 @@ async def request_asked_decision(session: AsyncSession, request_id: uuid.UUID) -
     )
 
 
-async def outstanding_decision_asked_by(session: AsyncSession, request_id: uuid.UUID) -> bool:
-    """Whether ``request_id`` asked a decision that is still outstanding."""
+async def outstanding_decisions_asked_by(
+    session: AsyncSession, request_ids: Sequence[uuid.UUID]
+) -> set[uuid.UUID]:
+    """The subset of ``request_ids`` that asked a still-outstanding decision."""
 
-    return bool(
-        await session.scalar(
-            select(
-                exists().where(
-                    FactoryWorkItemDecision.asking_request_id == request_id,
+    if not request_ids:
+        return set()
+    return set(
+        (
+            await session.scalars(
+                select(FactoryWorkItemDecision.asking_request_id).where(
+                    FactoryWorkItemDecision.asking_request_id.in_(request_ids),
                     FactoryWorkItemDecision.state == OUTSTANDING,
                 )
             )
-        )
+        ).all()
     )
+
+
+async def outstanding_decision_asked_by(session: AsyncSession, request_id: uuid.UUID) -> bool:
+    """Whether ``request_id`` asked a decision that is still outstanding."""
+
+    return request_id in await outstanding_decisions_asked_by(session, [request_id])
 
 
 async def has_outstanding_decision(session: AsyncSession, work_item_id: uuid.UUID) -> bool:

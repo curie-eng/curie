@@ -323,4 +323,7 @@ read verbatim from its `Status:` line. **Do not hand-edit it.** Run
 | 0304 | [A factory ask is addressed to a person](0304-a-factory-ask-is-addressed-to-a-person.md) | Accepted |
 | 0305 | [Operator installed HTTP source proof verifiers](0305-operator-installed-http-source-proof-verifiers.md) | Accepted |
 | 0306 | [HTTP approvers need no invocation access](0306-http-approvers-need-no-invocation-access.md) | Accepted |
+| 0307 | [Co-worker teams and work types](0307-coworker-teams-and-work-types.md) | Accepted |
+| 0308 | [Admission outcomes are visible without exposing operator details](0308-admission-outcomes-are-visible-without-exposing-operator-details.md) | Accepted |
+| 0309 | [Structured approval and grant status on the reply wire](0309-structured-approval-and-grant-status-on-reply-wire.md) | Accepted |
 <!-- END GENERATED: adr-index -->
