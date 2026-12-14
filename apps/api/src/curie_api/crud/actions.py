@@ -9,7 +9,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from curie_api.schemas.actions import ActionComplete, ActionRecord
 
-from ..models import ActionAuditEntry, ActionStatus, AgentAction
+from ..models import ActionAuditEntry, ActionStatus, Agent, AgentAction
 
 
 async def create_action(session: AsyncSession, data: ActionRecord) -> AgentAction:
@@ -38,8 +38,20 @@ async def create_action(session: AsyncSession, data: ActionRecord) -> AgentActio
     return action
 
 
-async def get_action(session: AsyncSession, action_id: uuid.UUID) -> AgentAction | None:
-    return await session.get(AgentAction, action_id)
+async def get_action(
+    session: AsyncSession,
+    action_id: uuid.UUID,
+    *,
+    tenant_id: uuid.UUID | None = None,
+) -> AgentAction | None:
+    if tenant_id is None:
+        return await session.get(AgentAction, action_id)
+    action: AgentAction | None = await session.scalar(
+        select(AgentAction)
+        .join(Agent, AgentAction.agent_id == Agent.id)
+        .where(AgentAction.id == action_id, Agent.tenant_id == tenant_id)
+    )
+    return action
 
 
 async def get_action_by_dedupe_key(session: AsyncSession, key: str) -> AgentAction | None:
@@ -53,10 +65,15 @@ async def list_actions(
     conversation_id: str | None = None,
     agent_id: uuid.UUID | None = None,
     limit: int = 50,
+    tenant_id: uuid.UUID | None = None,
 ) -> list[AgentAction]:
     """A conversation's actions, oldest first -- the order a receipt lists them."""
 
     query = select(AgentAction)
+    if tenant_id is not None:
+        query = query.join(Agent, AgentAction.agent_id == Agent.id).where(
+            Agent.tenant_id == tenant_id
+        )
     if conversation_id is not None:
         query = query.where(AgentAction.conversation_id == conversation_id)
     if agent_id is not None:

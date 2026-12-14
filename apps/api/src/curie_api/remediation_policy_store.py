@@ -65,9 +65,21 @@ def _snapshot(row: RemediationPolicyGeneration) -> PolicyGeneration:
     )
 
 
-async def read_policy(session: AsyncSession, agent_id: uuid.UUID, hook: str) -> PolicyGeneration:
+async def read_policy(
+    session: AsyncSession,
+    agent_id: uuid.UUID,
+    hook: str,
+    *,
+    tenant_id: uuid.UUID | None = None,
+) -> PolicyGeneration:
     """The current generation, or a refusal. @spec AUTOMATED-REMEDIATION-3."""
-    if await session.get(Agent, agent_id) is None:
+    if tenant_id is None:
+        agent = await session.get(Agent, agent_id)
+    else:
+        agent = await session.scalar(
+            select(Agent).where(Agent.id == agent_id, Agent.tenant_id == tenant_id)
+        )
+    if agent is None:
         raise PolicyRefused("agent_not_found", status_code=404)
     current = await session.get(RemediationPolicy, (agent_id, hook))
     if current is None:

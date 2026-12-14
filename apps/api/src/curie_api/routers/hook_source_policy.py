@@ -36,7 +36,7 @@ from fastapi.responses import JSONResponse
 from sqlalchemy.ext.asyncio import AsyncEngine
 
 from .. import hook_source_signing
-from ..auth import require_api_key
+from ..auth import CallerTenantDep, require_administrator
 from ..config import get_settings
 from ..hook_source_admin import SourceAdminError, SourceAdminService, policy_out
 from ..hook_source_broker import ProvisionedSourceAuthority, admin_slot, source_activation
@@ -53,7 +53,7 @@ from ..hook_source_policy_schemas import (
 from ..protected_runtime_files import RuntimeFilesInvalid, load_administration
 
 router = APIRouter(
-    prefix="/agents", tags=["hook-source-policy"], dependencies=[Depends(require_api_key)]
+    prefix="/agents", tags=["hook-source-policy"], dependencies=[Depends(require_administrator)]
 )
 
 _NO_STORE = {"Cache-Control": "no-store"}
@@ -142,7 +142,9 @@ async def _mutate(
     response_model=HookSourcePolicyOut,
     responses=_READ_REFUSALS,
 )
-async def get_source_policy(agent_id: AgentPath, hook: HookPath, request: Request) -> JSONResponse:
+async def get_source_policy(
+    agent_id: AgentPath, hook: HookPath, request: Request, tenant_id: CallerTenantDep
+) -> JSONResponse:
     """Committed source policy and its publication activation.
 
     \f
@@ -152,7 +154,7 @@ async def get_source_policy(agent_id: AgentPath, hook: HookPath, request: Reques
     try:
         gate, engine = _stores(request)
         body = await SourceAdminService(gate, engine).read_policy(
-            agent_id, hook, lambda policy: source_activation(policy, directory)
+            agent_id, hook, lambda policy: source_activation(policy, directory), tenant_id=tenant_id
         )
     except SourceAdminError as error:
         return _refusal(error)
@@ -256,7 +258,9 @@ async def rotate_source_policy(
     response_model=HookSourceSecretOut,
     responses=_REFUSALS,
 )
-async def get_source_secret(agent_id: AgentPath, hook: HookPath, request: Request) -> JSONResponse:
+async def get_source_secret(
+    agent_id: AgentPath, hook: HookPath, request: Request, tenant_id: CallerTenantDep
+) -> JSONResponse:
     """The scoped source key of an active protected source; writes nothing.
 
     Served only when one reader session, after the gate is released, shows the
@@ -269,7 +273,7 @@ async def get_source_secret(agent_id: AgentPath, hook: HookPath, request: Reques
     try:
         gate, engine = _stores(request)
         policy = await SourceAdminService(gate, engine).refuse_secret(
-            agent_id, hook, lambda row: source_activation(row, directory)
+            agent_id, hook, lambda row: source_activation(row, directory), tenant_id=tenant_id
         )
         body = HookSourceSecretOut(
             agent_id=str(policy.agent_id),

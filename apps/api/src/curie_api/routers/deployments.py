@@ -10,13 +10,13 @@ from curie_api.crud import versions as crud_versions
 from curie_api.schemas.deployments import DeploymentCreate, DeploymentOut
 
 from .. import approver_tickets, deploy
-from ..auth import require_api_key
+from ..auth import CallerTenantDep, require_administrator
 from ..deps import SessionDep, StoreDep
 
 router = APIRouter(
     prefix="/deployments",
     tags=["deployments"],
-    dependencies=[Depends(require_api_key)],
+    dependencies=[Depends(require_administrator)],
 )
 
 
@@ -65,17 +65,19 @@ async def create_deployment(
 
 @router.get("", response_model=list[DeploymentOut])
 async def list_deployments(
-    session: SessionDep, agent_id: uuid.UUID | None = None
+    session: SessionDep,
+    tenant_id: CallerTenantDep,
+    agent_id: uuid.UUID | None = None,
 ) -> list[DeploymentOut]:
-    deployments = await crud_deployments.list_deployments(session, agent_id)
+    deployments = await crud_deployments.list_deployments(session, agent_id, tenant_id=tenant_id)
     return [DeploymentOut.model_validate(d) for d in deployments]
 
 
 @router.get("/{deployment_id}", response_model=DeploymentOut)
 async def get_deployment(
-    deployment_id: uuid.UUID, session: SessionDep
+    deployment_id: uuid.UUID, session: SessionDep, tenant_id: CallerTenantDep
 ) -> DeploymentOut:
-    deployment = await crud_deployments.get_deployment(session, deployment_id)
+    deployment = await crud_deployments.get_deployment(session, deployment_id, tenant_id=tenant_id)
     if deployment is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "deployment not found")
     return DeploymentOut.model_validate(deployment)

@@ -10,7 +10,7 @@ import uuid
 from fastapi import APIRouter, Depends, HTTPException, status
 
 from .. import agent_access
-from ..auth import require_api_key
+from ..auth import CallerTenantDep, require_administrator
 from ..crud import agents as crud_agents
 from ..deps import SessionDep
 from ..schemas.agent_access import AgentAccessPolicyOut, AgentAccessPolicyWrite
@@ -18,13 +18,15 @@ from ..schemas.agent_access import AgentAccessPolicyOut, AgentAccessPolicyWrite
 router = APIRouter(
     prefix="/agents",
     tags=["agents"],
-    dependencies=[Depends(require_api_key)],
+    dependencies=[Depends(require_administrator)],
 )
 
 
 @router.get("/{agent_id}/access-policy", response_model=AgentAccessPolicyOut)
-async def get_agent_access_policy(agent_id: uuid.UUID, session: SessionDep) -> AgentAccessPolicyOut:
-    agent = await crud_agents.get_agent(session, agent_id)
+async def get_agent_access_policy(
+    agent_id: uuid.UUID, session: SessionDep, tenant_id: CallerTenantDep
+) -> AgentAccessPolicyOut:
+    agent = await crud_agents.get_agent(session, agent_id, tenant_id=tenant_id)
     if agent is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "agent not found")
     return await agent_access.read_policy(session, agent)

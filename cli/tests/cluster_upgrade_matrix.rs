@@ -700,7 +700,7 @@ fn cluster_upgrade_matrix_every_listed_shard_id_resolves() {
     let manifest = String::from_utf8_lossy(&listed.stdout).to_string();
     for line in manifest.lines().filter(|l| !l.trim().is_empty()) {
         let id = line.split_whitespace().next().unwrap();
-        let output = run_script(&["--shard", id, "--self-test"], &[]);
+        let output = run_script(&["--shard", id, "--resolve-shard"], &[]);
         let text = format!(
             "{}{}",
             String::from_utf8_lossy(&output.stdout),

@@ -430,6 +430,7 @@ class WorkItemOutcomeOut(BaseModel):
     # The factory decision this work item waits on, else its latest resolved
     # one (ADR 0299). Null on the list route and when it never asked one.
     decision: WorkItemDecisionOut | None = None
+    waiting_on_people: bool
 
 
 class WorkItemOutcomeList(BaseModel):

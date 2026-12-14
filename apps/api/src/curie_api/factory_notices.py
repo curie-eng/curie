@@ -31,6 +31,7 @@ import math
 import re
 import time
 import uuid
+from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
@@ -936,25 +937,56 @@ def is_waiting_on_answers(
     )
 
 
+async def outstanding_question_rounds(
+    session: AsyncSession,
+    requests: Sequence[tuple[uuid.UUID, uuid.UUID]],
+) -> set[uuid.UUID]:
+    """Return the subset of ``work_item_id``s whose paired ``request_id`` is
+    either the work item's current outstanding round or asked a factory
+    decision that still waits for its answer (ADR 0299)."""
+
+    if not requests:
+        return set()
+    by_item = dict(requests)
+    found = (
+        await session.execute(
+            select(
+                FactoryQuestionRound.work_item_id,
+                FactoryQuestionRound.asking_request_id,
+            ).where(
+                FactoryQuestionRound.work_item_id.in_(by_item),
+                FactoryQuestionRound.state == OUTSTANDING,
+            )
+        )
+    ).all()
+    outstanding_items = {
+        work_item_id
+        for work_item_id, asking_request_id in found
+        if by_item.get(work_item_id) == asking_request_id
+    }
+    remaining = [
+        (work_item_id, request_id)
+        for work_item_id, request_id in requests
+        if work_item_id not in outstanding_items
+    ]
+    if not remaining:
+        return outstanding_items
+    decision_requests = await factory_decisions.outstanding_decisions_asked_by(
+        session, [request_id for _, request_id in remaining]
+    )
+    outstanding_items.update(
+        work_item_id for work_item_id, request_id in remaining if request_id in decision_requests
+    )
+    return outstanding_items
+
+
 async def question_round_outstanding(
     session: AsyncSession, work_item_id: uuid.UUID, request_id: uuid.UUID
 ) -> bool:
     """Whether ``request_id`` is the work item's current outstanding round, or
     asked a factory decision that still waits for its answer (ADR 0299)."""
 
-    found = (
-        await session.execute(
-            select(
-                FactoryQuestionRound.state,
-                FactoryQuestionRound.asking_request_id,
-            ).where(FactoryQuestionRound.work_item_id == work_item_id)
-        )
-    ).one_or_none()
-    if found is not None:
-        state, asking_request_id = found
-        if state == OUTSTANDING and asking_request_id == request_id:
-            return True
-    return await factory_decisions.outstanding_decision_asked_by(session, request_id)
+    return work_item_id in await outstanding_question_rounds(session, [(work_item_id, request_id)])
 
 
 @dataclass(frozen=True)

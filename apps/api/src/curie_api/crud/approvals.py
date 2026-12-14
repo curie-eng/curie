@@ -139,8 +139,20 @@ async def create_approval(
     return approval
 
 
-async def get_approval(session: AsyncSession, approval_id: uuid.UUID) -> Approval | None:
-    return await session.get(Approval, approval_id)
+async def get_approval(
+    session: AsyncSession,
+    approval_id: uuid.UUID,
+    *,
+    tenant_id: uuid.UUID | None = None,
+) -> Approval | None:
+    if tenant_id is None:
+        return await session.get(Approval, approval_id)
+    approval: Approval | None = await session.scalar(
+        select(Approval)
+        .join(Agent, Approval.agent_id == Agent.id)
+        .where(Approval.id == approval_id, Agent.tenant_id == tenant_id)
+    )
+    return approval
 
 
 class ConnectorDecision(NamedTuple):
@@ -528,12 +540,15 @@ async def list_approvals(
     conversation_id: str | None = None,
     limit: int = 50,
     served_by: frozenset[uuid.UUID] | None = None,
+    tenant_id: uuid.UUID | None = None,
 ) -> list[Approval]:
     """Newest first. ``served_by`` (an adapter principal's bindings) narrows the
     result to approvals that adapter serves, BEFORE ``limit`` applies, so an
     adapter never gets a short page because unserved rows took the slots."""
 
     stmt = select(Approval).order_by(Approval.created_at.desc())
+    if tenant_id is not None:
+        stmt = stmt.join(Agent, Approval.agent_id == Agent.id).where(Agent.tenant_id == tenant_id)
     if status is not None:
         stmt = stmt.where(Approval.status == status)
     if agent_id is not None:

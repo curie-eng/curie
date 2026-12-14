@@ -838,12 +838,17 @@ async def _publication_owns_terminus(
     )
 
 
-async def lock_work_item(session: AsyncSession, work_item_id: uuid.UUID) -> WorkItem | None:
+async def lock_work_item(
+    session: AsyncSession,
+    work_item_id: uuid.UUID,
+    *,
+    tenant_id: uuid.UUID | None = None,
+) -> WorkItem | None:
+    query = select(WorkItem).where(WorkItem.id == work_item_id)
+    if tenant_id is not None:
+        query = query.where(WorkItem.tenant_id == tenant_id)
     row: WorkItem | None = await session.scalar(
-        select(WorkItem)
-        .where(WorkItem.id == work_item_id)
-        .with_for_update()
-        .execution_options(populate_existing=True)
+        query.with_for_update().execution_options(populate_existing=True)
     )
     return row
 

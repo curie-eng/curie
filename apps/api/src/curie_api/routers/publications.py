@@ -50,7 +50,8 @@ from .. import (
     requester_instruction_context,
 )
 from ..auth import (
-    require_api_key,
+    CallerTenantDep,
+    require_administrator,
     require_internal_worker_token,
 )
 from ..config import get_settings
@@ -216,7 +217,7 @@ async def _work_item_policy(
 router = APIRouter(
     prefix="/publications",
     tags=["publications"],
-    dependencies=[Depends(require_api_key)],
+    dependencies=[Depends(require_administrator)],
 )
 internal_router = APIRouter(prefix="/v1/internal/publications", tags=["internal-publications"])
 
@@ -1092,14 +1093,22 @@ async def _replay_held_review_feedback(request: Request, lineage: ThreadPublicat
 
 
 @router.get("", response_model=list[PublicationOut])
-async def list_publications(session: SessionDep, limit: int = 100) -> list[PublicationOut]:
-    rows = await crud_publication_queries.list_publications(session, limit=min(max(limit, 1), 200))
+async def list_publications(
+    session: SessionDep, tenant_id: CallerTenantDep, limit: int = 100
+) -> list[PublicationOut]:
+    rows = await crud_publication_queries.list_publications(
+        session, limit=min(max(limit, 1), 200), tenant_id=tenant_id
+    )
     return [PublicationOut.model_validate(row) for row in rows]
 
 
 @router.get("/{publication_id}", response_model=PublicationOut)
-async def get_publication(publication_id: uuid.UUID, session: SessionDep) -> PublicationOut:
-    publication = await crud_publication_queries.get_publication(session, publication_id)
+async def get_publication(
+    publication_id: uuid.UUID, session: SessionDep, tenant_id: CallerTenantDep
+) -> PublicationOut:
+    publication = await crud_publication_queries.get_publication(
+        session, publication_id, tenant_id=tenant_id
+    )
     if publication is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "publication not found")
     return PublicationOut.model_validate(publication)

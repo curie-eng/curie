@@ -16,7 +16,7 @@ from curie_api.crud import versions as crud_versions
 from curie_api.schemas.versions import BundleOut
 
 from .. import approver_tickets, bundles, deploy
-from ..auth import require_api_key
+from ..auth import CallerTenantDep, require_administrator
 from ..config import get_settings
 from ..deps import SessionDep, StoreDep
 from ..models import AgentVersion
@@ -29,7 +29,7 @@ _UPLOAD_READ_CHUNK_BYTES = 1024 * 1024
 router = APIRouter(
     prefix="/agents/{agent_id}/versions/{version_id}/bundle",
     tags=["bundles"],
-    dependencies=[Depends(require_api_key)],
+    dependencies=[Depends(require_administrator)],
 )
 
 # Stored key extension -> content type, longest suffix first.
@@ -41,9 +41,13 @@ _CONTENT_TYPES = (
 
 
 async def _load_version(
-    session: SessionDep, agent_id: uuid.UUID, version_id: uuid.UUID
+    session: SessionDep,
+    agent_id: uuid.UUID,
+    version_id: uuid.UUID,
+    *,
+    tenant_id: uuid.UUID | None = None,
 ) -> AgentVersion:
-    version = await crud_versions.get_version(session, version_id)
+    version = await crud_versions.get_version(session, version_id, tenant_id=tenant_id)
     if version is None or version.agent_id != agent_id:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "version not found")
     return version
@@ -171,8 +175,9 @@ async def download_bundle(
     version_id: uuid.UUID,
     session: SessionDep,
     store: StoreDep,
+    tenant_id: CallerTenantDep,
 ) -> Response:
-    version = await _load_version(session, agent_id, version_id)
+    version = await _load_version(session, agent_id, version_id, tenant_id=tenant_id)
     if version.bundle_ref is None:
         raise HTTPException(
             status.HTTP_404_NOT_FOUND, "no bundle stored for this version"
