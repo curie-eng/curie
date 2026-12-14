@@ -46,7 +46,7 @@ from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import timedelta
-from typing import Any, Final, Protocol
+from typing import Final, Protocol
 
 from channel_protocol.reply import (
     APPROVAL_STATUS_REPLY_WIRE_VERSION,
@@ -300,14 +300,37 @@ class PostgresApprovalStatusStore:
             ).scalar_one_or_none()
             yield wire
 
-    async def _settle(self, work: ApprovalStatusWork, assignments: str, **params: Any) -> None:
+    async def _settle(
+        self,
+        work: ApprovalStatusWork,
+        *,
+        status: str,
+        reason: str | None = None,
+        error: str | None = None,
+        wait: timedelta | None = None,
+    ) -> None:
+        """Release the lease with the row's outcome; refuses a lease it lost.
+
+        ``status`` stays ``pending`` for a retry, with ``wait`` before the next
+        attempt. A drop keeps the last recorded error.
+        """
+
         async with self._engine.begin() as connection:
             settled = (
                 await connection.execute(
                     text(
                         f"""
                         UPDATE {self._outbox}
-                           SET {assignments},
+                           SET status = CAST(:status AS text),
+                               terminal_at = CASE WHEN CAST(:status AS text) = 'pending'
+                                                  THEN NULL ELSE now() END,
+                               terminal_reason = CAST(:reason AS text),
+                               last_error = CASE WHEN CAST(:status AS text) = 'dropped'
+                                                 THEN last_error
+                                                 ELSE CAST(:error AS text) END,
+                               next_attempt_at = CASE
+                                   WHEN CAST(:wait AS interval) IS NULL THEN next_attempt_at
+                                   ELSE now() + CAST(:wait AS interval) END,
                                lease_owner = NULL,
                                lease_expires_at = NULL,
                                updated_at = now()
@@ -317,24 +340,24 @@ class PostgresApprovalStatusStore:
                      RETURNING delivery_id
                         """
                     ),
-                    {"delivery_id": work.delivery_id, "owner": self._lease_owner, **params},
+                    {
+                        "delivery_id": work.delivery_id,
+                        "owner": self._lease_owner,
+                        "status": status,
+                        "reason": reason,
+                        "error": None if error is None else error[:2000],
+                        "wait": wait,
+                    },
                 )
             ).scalar_one_or_none()
         if settled is None:
             raise ApprovalStatusDeliveryError("approval status lease was lost before settling")
 
     async def mark_delivered(self, work: ApprovalStatusWork) -> None:
-        await self._settle(
-            work,
-            "status = 'delivered', terminal_at = now(), last_error = NULL",
-        )
+        await self._settle(work, status="delivered")
 
     async def mark_dropped(self, work: ApprovalStatusWork, *, reason: str) -> None:
-        await self._settle(
-            work,
-            "status = 'dropped', terminal_at = now(), terminal_reason = :reason",
-            reason=reason,
-        )
+        await self._settle(work, status="dropped", reason=reason)
 
     async def record_failure(
         self, work: ApprovalStatusWork, *, error: str, refused: bool
@@ -342,20 +365,18 @@ class PostgresApprovalStatusStore:
         """Settle one failed attempt (counted at claim); returns the row's status afterwards."""
 
         attempts = work.attempts
-        terminal = refused or attempts >= MAX_ATTEMPTS
-        if terminal:
+        if refused or attempts >= MAX_ATTEMPTS:
             await self._settle(
                 work,
-                "status = 'failed', terminal_at = now(), terminal_reason = :reason, "
-                "last_error = :error",
+                status="failed",
                 reason=FAILED_REFUSED if refused else FAILED_RETRY_LIMIT,
-                error=error[:2000],
+                error=error,
             )
             return "failed"
         await self._settle(
             work,
-            "last_error = :error, next_attempt_at = now() + :wait",
-            error=error[:2000],
+            status="pending",
+            error=error,
             wait=backoff(attempts, base_seconds=self._backoff_base),
         )
         return "pending"
