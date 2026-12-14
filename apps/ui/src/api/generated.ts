@@ -8433,7 +8433,7 @@ export interface components {
             /** Kind */
             kind: string;
             /** Reply Wire Version */
-            reply_wire_version?: "1.5" | null;
+            reply_wire_version?: ("1.5" | "1.6") | null;
             /** Trigger Label */
             trigger_label?: string | null;
         };

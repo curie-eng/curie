@@ -6313,7 +6313,10 @@
           "reply_wire_version": {
             "anyOf": [
               {
-                "const": "1.5",
+                "enum": [
+                  "1.5",
+                  "1.6"
+                ],
                 "type": "string"
               },
               {
