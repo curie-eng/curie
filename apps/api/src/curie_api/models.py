@@ -7079,3 +7079,54 @@ class FactoryAutonomyWorkflow(Base):
     updated_by_id: Mapped[str] = mapped_column(Text)
     updated_by_login: Mapped[str] = mapped_column(Text)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+
+class ChannelTurn(Base):
+    """One ordinary Slack or mail turn, keyed by the id connectors receive.
+
+    Token columns are counts. Prices stay with the consumer. ``segments`` is
+    the per-segment detail a resume sums into those columns. ``event_id`` is
+    the originating queue event, so an approval resume finds this row from
+    the approval's ``dedupe_key``.
+    """
+
+    __tablename__ = "channel_turns"
+    __table_args__ = (
+        CheckConstraint("surface IN ('slack', 'email')", name="channel_turns_surface_ck"),
+        CheckConstraint(
+            "outcome IS NULL OR char_length(outcome) BETWEEN 1 AND 64",
+            name="channel_turns_outcome_ck",
+        ),
+        CheckConstraint(
+            "model_id IS NULL OR char_length(model_id) BETWEEN 1 AND 256",
+            name="channel_turns_model_ck",
+        ),
+        CheckConstraint("char_length(event_id) BETWEEN 1 AND 512", name="channel_turns_event_ck"),
+        CheckConstraint("input_tokens >= 0", name="channel_turns_input_tokens_ck"),
+        CheckConstraint("output_tokens >= 0", name="channel_turns_output_tokens_ck"),
+        CheckConstraint("cached_input_tokens >= 0", name="channel_turns_cached_input_tokens_ck"),
+        CheckConstraint("cache_write_tokens >= 0", name="channel_turns_cache_write_tokens_ck"),
+        UniqueConstraint("agent_id", "event_id", name="uq_channel_turns_agent_event"),
+        {"schema": SCHEMA},
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    agent_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey(f"{SCHEMA}.agents.id", ondelete="CASCADE"),
+    )
+    surface: Mapped[str] = mapped_column(Text)
+    event_id: Mapped[str] = mapped_column(Text)
+    started_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now()
+    )
+    replied_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), default=None)
+    ended_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), default=None)
+    outcome: Mapped[str | None] = mapped_column(Text, default=None)
+    model_id: Mapped[str | None] = mapped_column(Text, default=None)
+    input_tokens: Mapped[int] = mapped_column(BigInteger, server_default="0", default=0)
+    output_tokens: Mapped[int] = mapped_column(BigInteger, server_default="0", default=0)
+    cached_input_tokens: Mapped[int] = mapped_column(BigInteger, server_default="0", default=0)
+    cache_write_tokens: Mapped[int] = mapped_column(BigInteger, server_default="0", default=0)
+    segments: Mapped[list[dict[str, Any]]] = mapped_column(
+        JSONB, server_default=text("'[]'::jsonb"), default=list
+    )

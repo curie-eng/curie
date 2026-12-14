@@ -31,6 +31,7 @@ from typing import IO, Any, Literal, TypeVar
 import aiohttp
 from aci_protocol import Event, Final, Interrupt, OutboundEvent, parse_ndjson_line
 from aiohttp.helpers import sentinel
+from curie_internal.turn_correlation import TURN_USAGE_FRAME
 from curie_telemetry import inject_trace_context, operation_span, record_metric
 from opentelemetry.trace import SpanKind, StatusCode
 from pydantic import ValidationError
@@ -53,6 +54,9 @@ _DEFAULT_INTERRUPT_TIMEOUT_S = 5.0
 _MIN_REQUEST_TIMEOUT_S = 0.05
 _POST_FINAL_CLEANUP_TIMEOUT_S = 1.0
 _POST_FINAL_DISCARD_CHUNK_BYTES = 64 * 1024
+# The post-final usage line is one small JSON object. A longer line is not that
+# frame, so the discard path never retains more than this of an unfinished line.
+_USAGE_LINE_CAP_BYTES = 8 * 1024
 _TURN_EPOCH_HEADER = "X-Curie-Turn-Epoch"
 _CAPACITY_ADMISSION_HEADER = "X-Curie-Capacity-Admission"
 _FINAL_ANSWER_HEADER = "X-Curie-Final-Answer"
@@ -328,6 +332,7 @@ class TurnStream:
         self._response = response
         self.turn_epoch = turn_epoch
         self.verbatim_answer = verbatim_answer
+        self.channel_usage: dict[str, Any] | None = None
         # ADR 0270 decision 3: set by the kernel when the requester token
         # window, not the configured bound, set this stream's deadline.
         self.requester_window_bound = False
@@ -444,19 +449,66 @@ class TurnStream:
         fixed-size chunks and given its own short bound rather than the normal
         600-second stream timeout. Once a valid Final was observed, cleanup is
         best-effort and cannot turn that successful result into a retry.
+        The usage line is copied only while it stays within
+        ``_USAGE_LINE_CAP_BYTES``. Anything longer is dropped a chunk at a time
+        so a large tail cannot be aggregated into one string.
         """
         if not self._saw_final or self._response.content.at_eof():
             return
+        pending = ""
+        skipping = False
         try:
             async with asyncio.timeout(_POST_FINAL_CLEANUP_TIMEOUT_S):
                 while not self._response.content.at_eof():
                     chunk = await self._response.content.read(_POST_FINAL_DISCARD_CHUNK_BYTES)
                     if not chunk:
                         break
+                    if self.channel_usage is not None:
+                        continue
+                    text = chunk.decode("utf-8", errors="replace")
+                    while text and self.channel_usage is None:
+                        if skipping:
+                            newline = text.find("\n")
+                            if newline < 0:
+                                text = ""
+                                break
+                            skipping = False
+                            text = text[newline + 1 :]
+                            continue
+                        newline = text.find("\n")
+                        if newline < 0:
+                            if len(pending) + len(text) > _USAGE_LINE_CAP_BYTES:
+                                pending = ""
+                                skipping = True
+                                text = ""
+                            else:
+                                pending += text
+                                text = ""
+                            break
+                        line = pending + text[:newline]
+                        text = text[newline + 1 :]
+                        pending = ""
+                        if len(line) <= _USAGE_LINE_CAP_BYTES:
+                            self._take_usage_line(line)
+            if pending and not skipping and self.channel_usage is None:
+                self._take_usage_line(pending)
         except TimeoutError:
             return
         except Exception:  # noqa: BLE001 - post-Final cleanup is best-effort
             return
+
+    def _take_usage_line(self, line: str) -> None:
+        """Keep the one non-ACI usage line the runner writes after the final."""
+
+        text = line.strip()
+        if not text or self.channel_usage is not None:
+            return
+        try:
+            body = json.loads(text)
+        except ValueError:
+            return
+        if isinstance(body, dict) and body.get("type") == TURN_USAGE_FRAME:
+            self.channel_usage = body
 
     def close(self) -> None:
         self._response.release()
@@ -641,6 +693,7 @@ class RunnerClient:
         remaining_s: float | None = None,
         capacity_admission: bool = False,
         progress: Mapping[str, str] | None = None,
+        turn_correlation: Mapping[str, str] | None = None,
     ) -> TurnStream:
         """Open a turn. Capacity turns need a separate post-lock grant.
 
@@ -668,6 +721,8 @@ class RunnerClient:
                 request_headers[_CAPACITY_ADMISSION_HEADER] = "wait"
             if progress:
                 request_headers.update(progress)
+            if turn_correlation:
+                request_headers.update(turn_correlation)
             resp = await self._session.post(
                 f"{base_url}/v1/event",
                 json=event.model_dump(mode="json"),
