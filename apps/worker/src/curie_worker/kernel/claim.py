@@ -45,6 +45,7 @@ from ..binding import (
     boot_token_facts,
     caller_requester_facts,
 )
+from ..cancel_join import join_cancelled
 from ..capacity_wait import (
     CapacityWaitExpired,
     CapacityWaitRefused,
@@ -2098,5 +2099,6 @@ async def _keep_route_alive(self: Kernel, thread_key: str, claim_name: str) -> A
         yield
     finally:
         task.cancel()
-        with contextlib.suppress(asyncio.CancelledError):
-            await task
+        cancelled = await join_cancelled(task)
+        if cancelled is not None:
+            raise cancelled
