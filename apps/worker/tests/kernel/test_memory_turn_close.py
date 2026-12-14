@@ -173,30 +173,51 @@ def test_turn_is_closed_when_the_turn_is_cancelled(make_harness) -> None:
     asyncio.run(go())
 
 
-def test_a_harness_starts_from_a_clean_stream_and_consumer_group(
-    names: dict[str, str], sync_redis: Any, make_harness
-) -> None:
-    # #6266: a test killed before its teardown leaves its stream, consumer group
-    # and pending entry behind. The next kernel built on the same names must
-    # start from none of it, so a hung test cannot turn into a failure of the
-    # tests that follow it. The leftovers are planted here, under this test's own
-    # names, because that is where an earlier run's would sit.
-    stream, group = names["stream"], names["group"]
+@pytest.fixture
+def predecessor_leftovers(
+    sync_redis: Any, monkeypatch: pytest.MonkeyPatch
+) -> dict[str, str]:
+    """What a test killed before its teardown leaves under the names this test gets.
+
+    Runs before ``names``, and fixes the token ``names`` draws so that the stream
+    and group it hands out are the ones the dead predecessor used.
+    """
+
+    token = uuid.uuid4()
+    real_uuid4 = uuid.uuid4
+
+    def draw_once() -> uuid.UUID:
+        monkeypatch.setattr(uuid, "uuid4", real_uuid4)
+        return token
+
+    monkeypatch.setattr(uuid, "uuid4", draw_once)
+    stream, group = f"test:curie:runs:{token.hex}", f"g-{token.hex}"
     sync_redis.xadd(stream, {"left": "over"})
     sync_redis.xgroup_create(stream, group, id="0")
     claimed = sync_redis.xreadgroup(group, "dead-consumer", {stream: ">"}, count=1)
     assert claimed, "the planted entry was not delivered to the dead consumer"
     sync_redis.xadd(f"{stream}:dead", {"left": "over"})
-    sync_redis.set(f"{names['prefix']}:left-over", "1")
+    leftover_key = f"test:curie:worker:{token.hex}:left-over"
+    sync_redis.set(leftover_key, "1")
+    return {"stream": stream, "group": group, "key": leftover_key}
+
+
+def test_a_test_starts_from_a_clean_stream_and_consumer_group(
+    predecessor_leftovers: dict[str, str], names: dict[str, str], make_harness
+) -> None:
+    # #6266: one hung or killed test must not turn into failures of the tests
+    # after it. ``names`` is what every kernel test builds its harness on.
+    assert names["stream"] == predecessor_leftovers["stream"], "names did not reuse the token"
+    assert names["group"] == predecessor_leftovers["group"]
 
     async def go() -> None:
         async with make_harness() as h:
-            assert await h.async_redis.exists(stream) == 0, "the earlier stream survived"
-            assert await h.async_redis.exists(f"{stream}:dead") == 0
-            assert await h.async_redis.exists(f"{names['prefix']}:left-over") == 0
+            assert await h.async_redis.exists(names["stream"]) == 0, "the earlier stream survived"
+            assert await h.async_redis.exists(f"{names['stream']}:dead") == 0
+            assert await h.async_redis.exists(predecessor_leftovers["key"]) == 0
             # No group, so no pending entry and no dead consumer to inherit.
             with pytest.raises(ResponseError, match="NOGROUP"):
-                await h.async_redis.xpending(stream, group)
+                await h.async_redis.xpending(names["stream"], names["group"])
 
     asyncio.run(go())
 
