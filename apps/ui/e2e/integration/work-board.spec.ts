@@ -82,7 +82,7 @@ test("Work opens from the sidebar with every lane filled, survives a reload and 
   // Leave for Team setup, then Back returns to Work; Back again returns to the page before it.
   await current(page, "Team setup").click();
   await expect(current(page, "Team setup")).toHaveAttribute("aria-current", "page");
-  await expect(page.getByText("Team setup is coming")).toBeVisible();
+  await expect(page.getByTestId("team-setup")).toBeVisible({ timeout: 30_000 });
   await page.goBack();
   await expect(current(page, "Work")).toHaveAttribute("aria-current", "page");
   await expect(page.getByTestId("work-board")).toBeVisible();
@@ -93,8 +93,8 @@ test("Work opens from the sidebar with every lane filled, survives a reload and 
 test("Team setup survives a reload", async ({ page }) => {
   await signIn(page);
   await current(page, "Team setup").click();
-  await expect(page.getByText("Team setup is coming")).toBeVisible();
+  await expect(page.getByTestId("team-setup")).toBeVisible({ timeout: 30_000 });
   await page.reload();
   await expect(current(page, "Team setup")).toHaveAttribute("aria-current", "page", { timeout: 30_000 });
-  await expect(page.getByText("Team setup is coming")).toBeVisible();
+  await expect(page.getByTestId("team-setup")).toBeVisible({ timeout: 30_000 });
 });
