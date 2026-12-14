@@ -1,7 +1,7 @@
 ---
 seam: Forge tracker and code host
 kind: CLEAN
-impls: GitHub and GitLab pairs, Jira tracker, Bitbucket Cloud and Data Center code hosts, and in-memory pairs
+impls: GitHub and GitLab pairs, Jira and Linear trackers, Bitbucket Cloud and Data Center code hosts, and in-memory pairs
 grade: not separately graded
 vision_row: null
 epics: ["#3831"]
@@ -13,7 +13,7 @@ order: 26
 > Part of the Curie swappable seam catalog. See the [seam index](../../interfaces.md).
 
 <!-- BEGIN GENERATED: header (curie dev docs-lint) -->
-> **Kind:** CLEAN &nbsp;·&nbsp; **Implementations today:** GitHub and GitLab pairs, Jira tracker, Bitbucket Cloud and Data Center code hosts, and in-memory pairs &nbsp;·&nbsp; **Swap-readiness grade:** not separately graded
+> **Kind:** CLEAN &nbsp;·&nbsp; **Implementations today:** GitHub and GitLab pairs, Jira and Linear trackers, Bitbucket Cloud and Data Center code hosts, and in-memory pairs &nbsp;·&nbsp; **Swap-readiness grade:** not separately graded
 <!-- END GENERATED: header -->
 
 **Kind legend:** CLEAN = a real `Protocol` or typed port class. SOFT = swap through config or wire without a code interface. NONE = not built yet.
@@ -70,7 +70,7 @@ marked and described:
    checks write access to its own repository. A tracker-only kind checks the
    binding's allowlist or group.
 5. `read_ticket` returns the ticket as markdown for the sandbox. Nothing is
-   stored. The Jira and GitLab trackers cap the comments they read and keep
+   stored. The Jira, Linear and GitLab trackers cap the comments they read and keep
    the newest ones, rendered oldest first after a line saying earlier comments
    were not read, so a recent answer to the factory's questions is read.
 6. `ticket_labels` returns the issue's current labels and component names,
@@ -82,8 +82,8 @@ marked and described:
 9. `publication_references` returns every scope-qualified text by which an
    earlier factory publication body in a repository names exactly this issue:
    GitHub's closing reference, GitLab's `Closes #<iid>` only in the issue's own
-   project, and Jira's reference for the current key and every key the issue
-   held before a move. An unreadable answer raises `Unavailable`.
+   project, and the Jira and Linear references for the current key and every
+   key the issue held before a move. An unreadable answer raises `Unavailable`.
 10. `issue_url` gives the issue's web URL, which work item links come from.
     It makes no request and raises `NotFound` for an issue outside the tracker.
 11. Optional: `link_pull_request`, `dependencies` and `in_group` (group start
@@ -189,7 +189,7 @@ binding that does not meet it. The rules:
 1. GitHub and GitLab are native forges. A native tracker pairs only with its
    own forge, because its write check says nothing about a repository on
    another forge.
-2. Jira is a tracker-only kind and pairs with any code host.
+2. Jira and Linear are tracker-only kinds and pair with any code host.
 3. Bitbucket Cloud and Bitbucket Data Center are code-host-only kinds.
 4. On a native pairing the code host must support `user_can_write`, since
    the native tracker admits on that same forge's write check.
@@ -204,9 +204,11 @@ write access, it decides alone and the allowlist is not consulted.
 A tracker issue is a `TrackerIssueRef`
 (`apps/api/src/curie_api/forges/types.py::TrackerIssueRef`) keyed by tracker
 kind, host, scope id and issue id. The scope is the repository id on GitHub,
-the project id on GitLab and the site on Jira. A Jira key is carried as
-`display_key` and takes no part in equality, because it changes when the
-issue moves. A repository is a `RepositoryRef`
+the project id on GitLab, the site on Jira and the workspace (organization)
+id on Linear. A Jira key or a Linear identifier such as `ENG-123` is carried
+as `display_key` and takes no part in equality, because it changes when the
+issue moves; tracker intake refreshes the stored key when a replayed notice
+reports a new one. A repository is a `RepositoryRef`
 (`apps/api/src/curie_api/forges/types.py::RepositoryRef`) keyed by kind, host
 and immutable project id; its path is for display.
 
@@ -272,8 +274,10 @@ and one entry in `HARNESSES` in
 for an adapter. The Jira Cloud tracker registered this way as the
 `jira-github` harness
 (`apps/api/tests/forge_fakes/contract_harness.py::JiraGitHubHarness`), paired
-with the GitHub code host. Its kind must already be named in the pairing
-rules; GitLab, Jira and both Bitbucket kinds are.
+with the GitHub code host, and the Linear tracker as the `linear-github`
+harness (`apps/api/tests/forge_fakes/contract_harness.py::LinearGitHubHarness`).
+Its kind must already be named in the pairing rules; GitLab, Jira, Linear and
+both Bitbucket kinds are.
 
 ## Implementations today
 
@@ -281,8 +285,8 @@ rules; GitLab, Jira and both Bitbucket kinds are.
    `InMemoryMarkedComments` in `apps/api/src/curie_api/forges/memory.py`, real
    implementations over dict state. The suite runs them as two pairs: a
    native pair with every operation supported, and a tracker-only pair that
-   declares the optional operations no-op or unsupported, the shape a Jira and
-   Bitbucket binding has.
+   declares the optional operations no-op or unsupported, the shape a Jira,
+   Linear and Bitbucket binding has.
 2. **GitHub:** `GitHubTracker`
    (`apps/api/src/curie_api/forges/github/tracker.py::GitHubTracker`) and
    `GitHubCodeHost`
@@ -314,6 +318,19 @@ rules; GitLab, Jira and both Bitbucket kinds are.
    and `write_repository` scopes held only by the API, polls issues, keeps
    marked comments in issue and merge request notes, and supports
    `ci_diagnostics` and `rerun_failed`.
+7. **Linear:** `LinearTracker`
+   (`apps/api/src/curie_api/forges/linear/tracker.py::LinearTracker`) in
+   `apps/api/src/curie_api/forges/linear/`, a tracker-only kind paired with a
+   separately configured code host. It reaches Linear's GraphQL API with a
+   personal API key held only by the API and sent as the raw `Authorization`
+   header, checks once per key that the key's user is the configured mention
+   and its organization the binding's scope, and attributes a selection to
+   the user who added the trigger label in the issue's history, following
+   every page and failing closed on missing or ambiguous evidence. Its status
+   comment ends with a code span carrying the marker and a digest of the
+   body, and only comments by the factory user count. Each pull request is
+   linked back with an attachment. `dependencies` and `in_group` are
+   unsupported. Live qualification against a real workspace is pending.
 
 ## Known leakage
 
@@ -335,4 +352,4 @@ rules; GitLab, Jira and both Bitbucket kinds are.
 ## Cross-links
 
 1. **Related seam:** [publication-lineage-authority](../publication-lineage-authority/INTERFACE.md). The worker's publication path reaches CodeHost through internal API endpoints, with a separate GitHub authority branch.
-2. **Related seam:** [channel-ingress](../channel-ingress/INTERFACE.md). Acknowledge-only GitHub, GitLab and Jira reply adapters sit there; factory status comments go through `MarkedComments`.
+2. **Related seam:** [channel-ingress](../channel-ingress/INTERFACE.md). Acknowledge-only GitHub, GitLab, Jira and Linear reply adapters sit there; factory status comments go through `MarkedComments`.

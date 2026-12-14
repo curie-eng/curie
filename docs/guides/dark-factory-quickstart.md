@@ -115,6 +115,7 @@ user with Developer access or higher in a file outside the repository. It needs
 | GitHub | Use the same repository as the PR. An authorized human will add the `curie-factory` label. |
 | Jira Cloud | Prepare a [Jira factory account and token file](factory-jira-github-quickstart.md#prepare-the-repository-jira-account-and-tools) plus an authorized human's Jira `accountId`. |
 | GitLab | Use the same project as the merge request. An authorized human will add the `curie-factory` label. |
+| Linear (unreleased) | Follow the [Linear and GitHub walkthrough](factory-linear-github-quickstart.md): a Linear factory user's API key file plus an authorized human's Linear user id. |
 
 ## Start the factory
 

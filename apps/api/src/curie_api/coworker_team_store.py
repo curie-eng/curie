@@ -1860,10 +1860,11 @@ async def add_binding_scope_in(
 
 
 def scope_for_binding(kind: str, address: str) -> ScopeSpec | None:
-    """The team scope a channel binding seeds, or None for kinds outside github, gitlab, jira."""
+    """The team scope a channel binding seeds, or None for a kind that is not a
+    tracker surface (github, gitlab, jira, linear)."""
     if kind in ("github", "gitlab"):
         resource_kind: ScopeKind = "repository"
-    elif kind == "jira":
+    elif kind in ("jira", "linear"):
         resource_kind = "tracker"
     else:
         return None

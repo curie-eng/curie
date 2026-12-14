@@ -807,8 +807,9 @@ print(json.dumps(graph))
         // HTTP answer policy versioning requires 0211.
         // Channel turn records require 0212.
         // Co-worker teams and work types (ADR 0307) require 0213 and 0214.
-        assert_eq!(candidate.schema_min, "0214");
-        assert_eq!(candidate.schema_head, "0214");
+        // The Linear tracker kind requires 0215.
+        assert_eq!(candidate.schema_min, "0215");
+        assert_eq!(candidate.schema_head, "0215");
         assert_eq!(
             candidate.schema_head.as_str(),
             catalog().revisions.last().unwrap()
@@ -904,7 +905,8 @@ print(json.dumps(graph))
         assert!(!live_in_window("0211", &current));
         assert!(!live_in_window("0212", &current));
         assert!(!live_in_window("0213", &current));
-        assert!(live_in_window("0214", &current));
+        assert!(!live_in_window("0214", &current));
+        assert!(live_in_window("0215", &current));
         assert!(!live_in_window("0075", &current));
         assert!(!live_in_window("0076", &current));
         let retained = window_for("0.12.0").expect("published foundation remains catalogued");

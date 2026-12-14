@@ -8418,7 +8418,7 @@ export interface components {
          *
          *     The `AgentCreate.channel` value and the `POST /agents/{id}/channels` body.
          *     `trigger_label` (#4361, #4397 decision 10) is the label that starts factory
-         *     work through a tracker surface (`github`, `gitlab`, `jira`); omitted, the
+         *     work through a tracker surface (`github`, `gitlab`, `jira`, `linear`); omitted, the
          *     surface serves the configured tracker label. It is set only when a binding
          *     is added: `ChannelBindingPatch` has no such field, so a move keeps the
          *     stored label and changing it is a remove and an add.

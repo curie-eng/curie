@@ -121,6 +121,7 @@ mod factory_quickstart_forges;
 mod factory_quickstart_gitlab;
 mod factory_quickstart_gitlab_fixture;
 mod factory_quickstart_jira;
+mod factory_quickstart_linear;
 mod factory_quickstart_output;
 mod factory_review_install;
 mod factory_toolchain;

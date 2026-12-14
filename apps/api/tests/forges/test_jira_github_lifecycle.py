@@ -650,6 +650,22 @@ def _record_pull_request(
     install.client.portal.call(advance)
 
 
+def _finish_no_change(client: TestClient, request_id: uuid.UUID, epoch: int) -> httpx.Response:
+    """The worker ends a revision that found nothing to change."""
+
+    return client.post(
+        f"/v1/internal/work-items/requests/{request_id}/finish",
+        headers=WORKER,
+        json={
+            "runtime_epoch": epoch,
+            "outcome": "failed",
+            "cause": "no_pull_request",
+            "retry_safety": "uncertain",
+            "detail": "No changes needed: the open pull request already covers this request.",
+        },
+    )
+
+
 # --- the review ---------------------------------------------------------------------------
 
 
@@ -812,14 +828,35 @@ def test_jira_github_lifecycle(install: Install, initial_label: bool) -> None:
     assert _state_labels(install, issue) == {"curie-factory:pr-open"}
     assert len(jira.issue(issue.id).remote_links) == 1
 
+    #    An authorized mention admits a revision answering on the issue; its
+    #    run finds nothing to change and completes on the open pull request.
+    mention_id = jira.add_comment(
+        issue.id,
+        install.starter,
+        jira_fake.adf_mention(
+            jira_fake.BOT_ACCOUNT_ID, jira_fake.BOT_NAME, after=" is the quoted case covered?"
+        ),
+    )
+    _reconcile()
+    rows = _requests(item["id"])
+    assert len(rows) == 2
+    asked = rows[1]
+    assert (
+        asked["objective"].splitlines()[0] == f"{install.browse(key)}?focusedCommentId={mention_id}"
+    )
+    finished = _finish_no_change(install.client, asked["id"], _start(install.client, asked["id"]))
+    assert finished.status_code == 200, finished.text
+    settled = _requests(item["id"])[1]
+    assert (settled["status"], settled["terminal_cause"]) == ("completed", "completed")
+
     # 6. A GitHub writer's review comment admits a revision on the same
     #    WorkItem, whose reply route is still the jira surface.
     reviewed = _review(install, pr)
     assert reviewed.status_code == 200, reviewed.text
     assert reviewed.json()["status"] == "factory_admitted", reviewed.text
     rows = _requests(item["id"])
-    assert len(rows) == 2
-    revision = rows[1]
+    assert len(rows) == 3
+    revision = rows[2]
     assert (revision["reply_kind"], revision["reply_address"]) == ("jira", BINDING)
     # A submitted review is answered in the pull request conversation (#5794).
     assert revision["reply_target_kind"] == "pull_request"
@@ -827,7 +864,7 @@ def test_jira_github_lifecycle(install: Install, initial_label: bool) -> None:
     # The sweep replays the admitted label event: no second WorkItem, no new run.
     _reconcile()
     assert len(_work_items(issue.id)) == 1
-    assert len(_requests(item["id"])) == 2
+    assert len(_requests(item["id"])) == 3
 
     # 7. Removing the label cancels the WorkItem.
     jira.remove_label(issue.id, LABEL, install.starter)

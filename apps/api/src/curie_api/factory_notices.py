@@ -1444,6 +1444,7 @@ async def _write_back(session: AsyncSession, claim: _StatusClaim, *, owner: str)
         )
         .values(
             comment_id=row.comment_id,
+            comment_ref=row.comment_ref,
             comment_list=row.comment_list,
             posted_at=row.posted_at,
             rendered_digest=row.rendered_digest,
@@ -1619,6 +1620,7 @@ async def _sync_port_comment(tracker: Tracker, code_host: CodeHost, claim: _Stat
         return 0
     except Unauthorized:
         row.comment_id = None
+        row.comment_ref = None
         row.posted_at = None
         row.rendered_digest = None
         row.refusal = "comment_refused"
@@ -1626,9 +1628,13 @@ async def _sync_port_comment(tracker: Tracker, code_host: CodeHost, claim: _Stat
         return 0
     except ForgeError:
         return 0
-    if row.comment_id is None:
+    if row.comment_id is None and row.comment_ref is None:
         row.posted_at = now
-    row.comment_id = int(result.comment.id)
+    comment_id = result.comment.id
+    if comment_id.isascii() and comment_id.isdigit():
+        row.comment_id, row.comment_ref = int(comment_id), None
+    else:
+        row.comment_id, row.comment_ref = None, comment_id
     row.rendered_digest = None
     if link and not already:
         assert pr is not None

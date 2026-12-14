@@ -21,9 +21,13 @@ agent identifier, and CLI example name. Existing commands and paths keep working
 | GitHub | GitHub | [GitHub](guides/dark-factory-quickstart.md#what-you-need) |
 | GitLab | GitLab | [GitLab, including self-managed](guides/factory-gitlab-quickstart.md) |
 | Jira Cloud | GitHub | [Jira Cloud with GitHub](guides/factory-jira-github-quickstart.md) |
+| Linear (unreleased) | GitHub | [Linear with GitHub](guides/factory-linear-github-quickstart.md) |
 
 Bitbucket Cloud and Data Center adapters ship, but their combined Jira Cloud
-quickstart is unavailable. Jira Cloud with GitLab also has no supported
+quickstart is unavailable. The Linear tracker is on the development branch;
+beside GitLab or Bitbucket it is configured through the chart values in the
+[Linear reference](guides/factory-quickstart-reference.md#linear), and live
+qualification against a real Linear workspace is pending. Jira Cloud with GitLab also has no supported
 installation path. See [integration limits](capabilities.md).
 
 For a larger repository or production deployment, use the
@@ -42,7 +46,7 @@ their limits.
 | Cluster | Kubernetes with `kubectl` and Helm; Docker and kind v0.24+ are needed only if quickstart must create a local cluster. Review the selected context before installing. For a local kind trial, allocate at least 16 GiB to Docker Desktop; larger repositories may need more. See [local capacity and recovery](guides/factory-quickstart-reference.md#local-kind-capacity-and-recovery). |
 | Model | An Anthropic or OpenRouter credential, with available provider credit. Implementation and review use separately configured models. |
 | Repository | A small repository with an initial commit and a bounded issue. GitHub and Jira Cloud with GitHub need a GitHub App installed on the repository. GitLab needs an active token with `api` and `write_repository` scopes and Developer access or higher. |
-| Tracker authority | GitHub requires a permitted user with repository write or admin access; GitLab requires Developer access or higher. Jira Cloud requires an explicit account or group allowed to start work, plus the factory account's project permissions. |
+| Tracker authority | GitHub requires a permitted user with repository write or admin access; GitLab requires Developer access or higher. Jira Cloud requires an explicit account or group allowed to start work, plus the factory account's project permissions. Linear requires an explicit allowlist of Linear users allowed to start work. |
 | Task | Clear acceptance criteria and documented checks. A small repository is the first trial; Curie-sized builds need additional disk, memory, registry access, and CI configuration. |
 | Toolchains | The stock layer supplies Python 3.13, Node 22, uv, Rust, and pnpm 9. Locked dependency fetching is restricted to the bundle's supported uv, Cargo, and pnpm commands and operator-approved registry routes. Other toolchains require a custom layer. |
 | Result | A pull request or merge request with verification information, or a classified failure/clarification request. Model review and passing checks do not certify correctness or merge the PR. |

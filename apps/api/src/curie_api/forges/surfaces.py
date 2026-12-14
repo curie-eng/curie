@@ -1,4 +1,4 @@
-"""Tracker surfaces: what a ``github=``, ``gitlab=`` or ``jira=`` binding serves,
+"""Tracker surfaces: what a ``github=``, ``gitlab=``, ``jira=`` or ``linear=`` binding serves,
 and the label that starts factory work through it (#4361, #4397 decisions 3
 and 10).
 
@@ -12,9 +12,10 @@ its tracker when it has none.
 GitHub needs no configured binding: a ``github=owner/name`` surface alone makes
 its agent serve the repository (ADR 0214), and the one GitHub tracker serves it.
 A GitLab project path is served by the binding whose GitLab tracker lists it,
-and a Jira surface names a binding with a Jira Cloud tracker. In a build that
-installs neither kind no such tracker can be configured, so every ``gitlab=``
-and ``jira=`` surface is unconfigured.
+a Jira surface names a binding with a Jira Cloud tracker, and a Linear surface
+names a binding with a Linear tracker. In a build that installs none of these
+kinds no such tracker can be configured, so every ``gitlab=``, ``jira=`` and
+``linear=`` surface is unconfigured.
 """
 
 from __future__ import annotations
@@ -38,6 +39,7 @@ _TRACKER_KIND = {
     "github": types.GITHUB,
     "gitlab": types.GITLAB,
     "jira": types.JIRA_CLOUD,
+    "linear": types.LINEAR,
 }
 TRACKER_SURFACE_KINDS = frozenset(_TRACKER_KIND)
 # A tracker kind -> the surface kind that names its locations (#4358 plan D14).
@@ -48,6 +50,7 @@ _ADDRESSED_BY: dict[str, Literal["repository", "binding"]] = {
     "github": "repository",
     "gitlab": "repository",
     "jira": "binding",
+    "linear": "binding",
 }
 
 
@@ -90,7 +93,7 @@ def resolve_surface(registry: ForgeRegistry, kind: str, address: str) -> Surface
 
     ``github`` always resolves, with the configured GitHub tracker (None when the
     install configures none, so a non-factory install still binds repositories).
-    ``gitlab`` and ``jira`` resolve only to a configured binding, and are
+    ``gitlab``, ``jira`` and ``linear`` resolve only to a configured binding, and are
     refused ``SurfaceUnconfigured`` otherwise.
 
     Raises:
@@ -109,15 +112,14 @@ def resolve_surface(registry: ForgeRegistry, kind: str, address: str) -> Surface
         tracker = config.tracker(binding.tracker)
         if tracker.kind != tracker_kind:
             continue
-        if kind == "jira" and binding.name == address:
+        if _ADDRESSED_BY[kind] == "binding" and binding.name == address:
             return SurfaceTarget(tracker, binding.name, address)
         if kind == "gitlab" and any(repo.path == address for repo in binding.repos):
             return SurfaceTarget(tracker, binding.name, address)
-    reason = (
-        "names no configured binding with a Jira Cloud tracker"
-        if kind == "jira"
-        else "is not a project any configured GitLab tracker binding lists"
-    )
+    reason = {
+        "jira": "names no configured binding with a Jira Cloud tracker",
+        "linear": "names no configured binding with a Linear tracker",
+    }.get(kind, "is not a project any configured GitLab tracker binding lists")
     raise SurfaceUnconfigured(kind, address, reason)
 
 
@@ -147,7 +149,7 @@ def surface_location(
     """The surface kind and address an issue's replies and surfaces live on.
 
     A repository-addressed kind (GitHub, GitLab) is located by the repository
-    the issue lives in, ``repository_path``; a binding-addressed kind (Jira) by
+    the issue lives in, ``repository_path``; a binding-addressed kind (Jira, Linear) by
     the config binding serving the issue's tracker scope.
 
     Raises:

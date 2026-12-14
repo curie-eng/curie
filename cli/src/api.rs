@@ -1934,7 +1934,8 @@ pub struct WorkItemRetry {
 
 /// `WorkItemTrackerOut`: the tracker issue that keys the work item (ADR 0197).
 /// `scope_id` and `issue_id` are the tracker's immutable ids as text;
-/// `display_key` (a Jira key) is display only; `url` is the tracker's own link.
+/// `display_key` (a Jira or Linear key) is display only; `url` is the
+/// tracker's own link.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WorkItemTracker {
     pub kind: String,

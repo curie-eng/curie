@@ -117,7 +117,7 @@ impl ChannelChange {
 
 /// The surface kinds a trigger label may sit on: every tracker surface
 /// (#4361, #4397 decision 10). The API states the same set.
-pub(crate) const TRIGGER_LABEL_KINDS: [&str; 3] = ["github", "gitlab", "jira"];
+pub(crate) const TRIGGER_LABEL_KINDS: [&str; 4] = ["github", "gitlab", "jira", "linear"];
 
 /// The label families a trigger label may not start with: the factory's state
 /// labels, `base:` labels and `repo:` labels, which the API also refuses.

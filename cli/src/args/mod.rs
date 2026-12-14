@@ -1631,11 +1631,13 @@ pub(crate) enum FactoryAction {
         /// jira-cloud.
         #[arg(long, value_enum, value_name = "KIND", default_value = "github")]
         code_host: curie::factory_quickstart::CodeHostKind,
-        /// Tracker the factory takes issues from: github, gitlab, or
-        /// jira-cloud with --code-host github, bitbucket-cloud or bitbucket-dc.
+        /// Tracker the factory takes issues from: github, gitlab, jira-cloud
+        /// with --code-host github, bitbucket-cloud or bitbucket-dc, or linear
+        /// with --code-host github.
         #[arg(long, value_enum, value_name = "KIND", default_value = "github")]
         tracker: curie::factory_quickstart::TrackerKind,
-        /// Base URL of a non-GitHub forge. Refused for github.
+        /// Base URL of a non-GitHub forge. For linear, the GraphQL endpoint,
+        /// default https://api.linear.app/graphql. Refused for github.
         #[arg(long, value_name = "URL")]
         forge_url: Option<String>,
         /// File holding a non-GitHub forge's access token. The path is passed
@@ -1654,8 +1656,8 @@ pub(crate) enum FactoryAction {
         /// github.
         #[arg(long, value_name = "EMAIL")]
         forge_username: Option<String>,
-        /// Jira accountId allowed to start work (repeatable). Refused for
-        /// github.
+        /// Jira accountId or Linear user id allowed to start work
+        /// (repeatable). Refused for github.
         #[arg(long = "start-account", value_name = "ACCOUNT")]
         start_accounts: Vec<String>,
         /// Jira groupId whose members may start work. Refused for github.

@@ -29,7 +29,7 @@ use anyhow::Result;
 use serde_json::{json, Value};
 
 use super::instance::{self, Credential, ObjectWrite, Observation};
-use super::jira_cloud::{self, preflight_site, JiraPlan, JiraSite};
+use super::jira_cloud::{self, preflight_site, JiraSite, TrackerPlan};
 use super::native::{self, NativeInstall};
 use super::{
     agent_settings, bitbucket_cloud, bitbucket_dc, bundle_dir, bundle_line, check_credit,
@@ -69,7 +69,7 @@ struct Plan {
     /// The resolved entries: a recorded one as recorded.
     entries: NativeForgeEntries,
     /// The Jira tracker and binding, resolved and checked.
-    jira: JiraPlan,
+    jira: TrackerPlan,
     /// The code host is the release's own, kept as recorded.
     code_host_recorded: bool,
     /// The Bitbucket token Secrets to create: name and key.
@@ -428,7 +428,7 @@ struct ReleaseView<'a> {
 struct ReleaseCheck {
     /// The resolved entries: a recorded one as recorded.
     entries: NativeForgeEntries,
-    jira: JiraPlan,
+    jira: TrackerPlan,
     code_host_recorded: bool,
     secret_creates: Vec<(String, String)>,
     trust_target: Option<(String, String, bool)>,
@@ -471,13 +471,14 @@ async fn check_release(
         code_host,
         &forge.review_accounts,
     );
-    let jira = jira_cloud::new_jira_plan(
+    let jira = jira_cloud::new_tracker_plan(
+        super::BindingTracker::Jira,
         tracker,
         planned_binding,
         site.egress.clone(),
         site.flags.token_file.clone(),
     );
-    let mut jira = jira_cloud::resolve_jira_site(jira, values, site.flags.url_flag, release)?;
+    let mut jira = jira_cloud::resolve_tracker(jira, values, site.flags.url_flag, release)?;
     jira_cloud::check_recorded(&jira, release)?;
     let trust_target = forge
         .ca_file

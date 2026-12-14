@@ -48,6 +48,12 @@ path = "tests/factory_preparation_install.rs"
 name = "curie_skills_install"
 path = "tests/curie_skills_install.rs"
 
+# The #6111 acceptance receipt runs `cargo test --test
+# factory_quickstart_forges`; the file also stays a module of integration.
+[[test]]
+name = "factory_quickstart_forges"
+path = "tests/factory_quickstart_forges.rs"
+
 [dependencies]
 curie-aci-protocol = { path = "../packages/aci-protocol/generated/rust" }
 anstream = "1"

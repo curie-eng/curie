@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import re
 
-from .forges.types import PullRequestRef, ReplyTarget
+from .forges.types import LINEAR, PullRequestRef, ReplyTarget
 from .models import ExecutionRequest, WorkItem
 
 
@@ -61,20 +61,32 @@ def _first_line(objective: str | None) -> str | None:
     return objective.split("\n", 1)[0]
 
 
-def is_issue_follow_up(objective: str | None, *, issue_link: str, comment_prefix: str) -> bool:
+_UUID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
+
+
+def _is_comment_id(kind: str, text: str) -> bool:
+    """A comment id as tracker ``kind`` writes it: a Linear UUID, else a
+    positive 64-bit integer."""
+
+    if kind == LINEAR:
+        return _UUID.fullmatch(text) is not None
+    return re.fullmatch(r"[1-9][0-9]{0,18}", text) is not None and int(text) <= 2**63 - 1
+
+
+def is_issue_follow_up(
+    objective: str | None, *, issue_link: str, comment_prefix: str, kind: str
+) -> bool:
     """Whether ``objective`` opens with a comment on the issue at ``issue_link``.
 
-    ``comment_prefix`` is the tracker's comment fragment (`forges.trackers.comment_prefix`).
-    The comment id is a positive 64-bit integer.
+    ``comment_prefix`` is the tracker's comment fragment (`forges.trackers.comment_prefix`)
+    and ``kind`` the tracker kind, which fixes how its comment ids are written.
     """
 
     line = _first_line(objective)
     if line is None:
         return False
-    match = re.fullmatch(
-        rf"{re.escape(issue_link)}{re.escape(comment_prefix)}([1-9][0-9]{{0,18}})", line
-    )
-    return match is not None and int(match.group(1)) <= 2**63 - 1
+    head = f"{issue_link}{comment_prefix}"
+    return line.startswith(head) and _is_comment_id(kind, line[len(head) :])
 
 
 def is_relabel_objective(objective: str | None, *, issue_link: str, comment_prefix: str) -> bool:

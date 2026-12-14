@@ -21,6 +21,8 @@ This guide uses the latest released CLI and factory runner by default. See the
 | GitLab issues and GitLab merge requests | [Complete GitLab walkthrough](factory-gitlab-quickstart.md), including local cluster, credentials and first issue |
 | Jira Cloud issues and GitHub pull requests | [Complete Jira Cloud and GitHub walkthrough](factory-jira-github-quickstart.md), including the GitHub App and start authority |
 | Jira Cloud issues and Bitbucket Cloud or Data Center pull requests | [Bitbucket quickstart](#run-quickstart-for-bitbucket), with the Jira factory account from [Jira Cloud](#jira-cloud) and the [Bitbucket configuration](#bitbucket-cloud-and-data-center) limits |
+| Linear issues and GitHub pull requests | [Linear and GitHub walkthrough](factory-linear-github-quickstart.md), unreleased; live qualification against a real Linear workspace is pending |
+| Linear issues and GitLab or Bitbucket pull requests | [Linear](#linear), a configuration reference; quickstart does not configure these pairings |
 
 The walkthrough on this page uses **GitHub issues and GitHub pull requests**.
 The [GitLab](#gitlab) and [Jira Cloud](#jira-cloud) sections farther down are
@@ -406,6 +408,8 @@ Quickstart writes the factory's forge settings for you. These flags select them:
 1. `--code-host <kind>` and `--tracker <kind>` choose where the factory publishes
    and where it takes issues. Both default to `github`. `--tracker jira-cloud`
    with `--code-host github` is installed; see [Jira Cloud](#jira-cloud).
+   `--tracker linear` with `--code-host github` is installed and refused
+   beside any other code host; see [Linear](#linear).
    `--code-host gitlab --tracker gitlab` is installed; see [GitLab](#gitlab).
    `--code-host bitbucket-cloud` or `bitbucket-dc` with `--tracker
    jira-cloud` is installed; see
@@ -417,7 +421,8 @@ Quickstart writes the factory's forge settings for you. These flags select them:
    `github`, which authenticates with the App.
 3. `--forge-username`, `--start-account` (repeatable) and `--start-group` are
    the Jira Cloud flags: the email the token belongs to, and who may start
-   work. Each is refused for `github`.
+   work. Linear takes only `--start-account`, with Linear user ids. Each is
+   refused for `github`.
 4. `--tracker-url` and `--tracker-token-file` are the Jira site URL and token
    file beside a Bitbucket code host, whose own URL and token are
    `--forge-url` and `--token-file`. Beside GitHub, Jira takes `--forge-url`
@@ -510,8 +515,8 @@ separate from expiry. See [Replace a static token](#replace-a-static-token).
 
 ## Replace a static token
 
-This applies to a GitLab, Bitbucket Cloud, Bitbucket Data Center or Jira Cloud
-static token. Curie never mints or rotates a static token. The operator
+This applies to a GitLab, Bitbucket Cloud, Bitbucket Data Center, Jira Cloud
+or Linear static token. Curie never mints or rotates a static token. The operator
 replaces it, and the running API picks the new value up without a restart.
 GitHub App keys and OAuth client secrets are not covered by this procedure.
 
@@ -716,6 +721,132 @@ In Jira, add the label `curie-factory` to an issue as a start account. The
 tracker polls every 45 seconds by default. Removing the label, or moving the
 issue to a done status, cancels the run. The factory never changes the
 issue's workflow status.
+
+## Linear
+
+The factory can take its issues from a Linear workspace while a configured
+code host keeps Git, pull requests, review, CI and merges. Linear is a tracker
+only; it is never a code host. Linear gets one status comment from the factory
+user, edited in place as the run moves, a state label, and an attachment that
+links the pull request. The pull request body carries
+`Linear: <KEY> <issue URL>`. Native Linear blocking relations are not read, so
+a binding on a Linear workspace cannot gate work on dependencies.
+
+Live qualification against a real Linear workspace is pending. The adapter is
+tested offline against a GraphQL fake built from Linear's published schema.
+
+### The factory user and its key
+
+Create a dedicated Linear user for the factory, then, signed in as that user,
+create a [personal API key](https://linear.app/docs/api-and-webhooks) in
+Settings, Security and access. Curie sends the key as the `Authorization`
+header exactly as Linear documents it for personal keys
+([GraphQL API](https://linear.app/developers/graphql)), with no `Bearer`
+prefix and no username. Write the key to a file; it goes in a Secret only the
+API mounts, as for the other static tokens.
+
+Give the key Read and Write. The factory posts its status comment and edits
+it in place, adds and removes the state labels, and attaches the pull request
+link. Linear documents its OAuth comment-creation scope as not allowing
+comment edits ([OAuth scopes](https://linear.app/developers/oauth-2-0-authentication)),
+so do not rely on Create comments alone.
+
+Limit the key to the teams the factory should serve. The factory sees every
+issue the key can read that carries the trigger label. It creates a missing
+state label on the issue's team the first time it needs one; where your
+workspace restricts label creation, create the `curie-factory:` state labels
+yourself.
+
+Linear documents that a key can be revoked and does not document an expiry,
+so `curie cluster status` reads the key's expiry as `unknown`. A revoked key
+reads `rejected` and stops intake for that tracker only. To rotate, create a
+new key and follow [Replace a static token](#replace-a-static-token), then
+revoke the old key in Linear. Give the replacement key access to every team the
+old one could read: while a running issue is on a team the key cannot see,
+intake for that binding defers rather than cancel the run.
+
+### Run quickstart
+
+`curie factory quickstart --tracker linear --code-host github` configures a
+Linear tracker beside the GitHub code host; the
+[Linear and GitHub walkthrough](factory-linear-github-quickstart.md) runs it end
+to end. It takes `--token-file`, the file holding the factory user's key, and
+one `--start-account` per person allowed to start work. `--forge-url` defaults
+to `https://api.linear.app/graphql`. On the finishing pass, before any cluster
+mutation, it authenticates with the key, reads the factory user (`mention`),
+the workspace id (`trackerScopeId`) and URL key (`workspaceUrlKey`), and
+refuses a start account that is the factory user, an app user, inactive or
+unreadable. It writes the tracker and binding below and binds the agent to
+`linear=<binding>`. A recorded Linear tracker and binding are reused as they
+are, and one that differs from what the run would write is refused rather
+than rewritten. A GitLab or Bitbucket code host is refused; write those values
+by hand.
+
+### Who may start work
+
+Start authority is an allowlist of Linear user ids. Linear has no group the
+adapter reads, so a group grant is refused. A label starts work only when the
+issue's history shows it was added by an allowlisted person; an app user,
+an integration or the factory user itself never starts work. An issue created
+with the label starts work when its creator is allowlisted. Removing the label,
+completing or canceling the issue, or archiving or deleting it cancels the run.
+
+### The chart values
+
+The identifiers below are examples. The tracker's `mention` is the factory
+user's Linear id, `workspaceUrlKey` is the workspace part of its URLs (`acme`
+in `https://linear.app/acme`), and the binding's `trackerScopeId` is the
+workspace (organization) id, a lowercase UUID. Curie checks once per key that
+the key's user is `mention` and its organization is `trackerScopeId`, and
+fails closed otherwise. Issue links are
+`https://linear.app/<workspaceUrlKey>/issue/<KEY>`. The recorded key and link
+follow the issue while it is open and labelled; once it is completed or
+canceled they keep the identifier it had then, which Linear redirects to the
+issue if it moves later.
+
+```yaml
+factory:
+  trackers:
+    - name: linear-00000000
+      kind: linear
+      host: linear.app
+      apiUrl: https://api.linear.app/graphql
+      label: curie-factory
+      mention: 00000000-0000-0000-0000-000000000001
+      workspaceUrlKey: acme
+      credential:
+        type: static_token
+        existingSecret: curie-linear-00000000-token
+        existingSecretKey: token
+      egress:
+        - cidr: 192.0.2.20/32
+          ports: [{protocol: TCP, port: 443}]
+          host: api.linear.app
+  bindings:
+    - name: linear-00000000-00000000-0000-0000-0000-000000000000
+      tracker: linear-00000000
+      trackerScopeId: 00000000-0000-0000-0000-000000000000
+      repos:
+        - alias: widgets
+          codeHost: github
+          projectId: "123456789"
+          path: acme/widgets
+      defaultRepo: widgets
+      startAuthority:
+        type: allowlist
+        accounts: ["00000000-0000-0000-0000-000000000002"]
+```
+
+Bind the agent to the binding with the `linear` surface, `linear=<binding>`.
+One binding serves one workspace. With more than one repository, an issue
+picks its repository with one `repo:<alias>` label, else `defaultRepo`;
+components are not read.
+
+When an issue moves to another team, Linear gives it a new identifier and keeps
+the old one as a previous identifier. The factory keys the work on the issue's
+stable id, so the run continues, the stored key and link follow the new
+identifier, and the pull request references cover every identifier the issue
+has held.
 
 ## GitLab
 

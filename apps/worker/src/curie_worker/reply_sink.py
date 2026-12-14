@@ -57,7 +57,7 @@ logger = logging.getLogger(__name__)
 
 SLACK_KIND = "slack"
 # Tracker surface kinds: the platform's tracker writer answers them (#4358 plan D9).
-TRACKER_KINDS = ("github", "gitlab", "jira")
+TRACKER_KINDS = ("github", "gitlab", "jira", "linear")
 
 # This platform-owned adapter is selected by the disconnected ``cluster
 # message`` reply handle. It is deliberately not configurable: allowing an
@@ -151,7 +151,7 @@ class TrackerReplySink:
     """Acks every tracker-bound event locally and makes no network call.
 
     A factory turn bound to a tracker surface (a GitHub or GitLab repository, a
-    Jira binding) answers on its tracker only through the platform's one
+    Jira or Linear binding) answers on its tracker only through the platform's one
     tracker writer -- the api factory notice / publication path
     (#2924/#2798, #4358). Streamed model text is therefore acknowledged and not
     posted. That keeps exactly one tracker response per request and never

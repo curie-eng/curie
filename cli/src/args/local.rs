@@ -831,7 +831,7 @@ pub(crate) enum LocalAction {
         #[arg(long)]
         adapter: Option<String>,
         /// The label that starts factory work through the added tracker
-        /// surface (github, gitlab or jira), so two agents can share one
+        /// surface (github, gitlab, jira or linear), so two agents can share one
         /// location. Without it the surface serves the configured tracker
         /// label. Set only when a surface is added.
         #[arg(long, value_name = "LABEL", requires = "add")]

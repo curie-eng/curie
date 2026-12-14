@@ -6,13 +6,13 @@
 //! `--tracker-token-file`. Beside GitHub, the GitHub flow runs as before and
 //! this module adds to it: [`check`] refuses unusable flags before any
 //! read, [`preflight`] validates the token, site, cloud id, start authority
-//! and the bound repositories' ids, and its [`JiraPlan`] becomes one
-//! `JiraTracker` action that writes the `factory.trackers` and
+//! and the bound repositories' ids, and its [`TrackerPlan`] becomes one
+//! `Tracker` action that writes the `factory.trackers` and
 //! `factory.bindings` entries and the token Secret, while the agent binds
 //! `jira=<binding>` instead of one `github=<repo>` per repository.
 //!
 //! A site is a tracker instance: its identity is (`jira_cloud`, site host)
-//! (#4620). [`resolve_jira_site`] finds a recorded site by that identity, whatever its
+//! (#4620). [`resolve_tracker`] finds a recorded site by that identity, whatever its
 //! name, and keeps its entry, binding and credential Secret as recorded;
 //! [`verify_secret`] checks that Secret holds this run's token. A new site
 //! gets derived names (`super::forge_entry_name`) and its own Secret.
@@ -34,17 +34,21 @@ use anyhow::Result;
 use serde_json::{json, Value};
 
 use super::instance::{self, ObjectWrite, Observation, SecretUse};
-use super::{CodeHostKind, EgressEntry, ForgeFlags};
+use super::{BindingTracker, CodeHostKind, EgressEntry, ForgeFlags};
 use crate::exit::CliError;
 use crate::ops::CommonOpts;
 
 /// The tracker kind this module writes.
 pub const TRACKER_KIND: &str = "jira_cloud";
 
-/// What the Jira half of a quickstart writes. Carries no token: the token is
-/// read again from `token_file` when the Secret is created.
+/// What the tracker half of a GitHub or Bitbucket quickstart writes: a
+/// binding-scoped tracker (Jira Cloud, or Linear beside GitHub) and its
+/// binding. Carries no token: the token is read again from `token_file` when
+/// the Secret is created.
 #[derive(Debug, Clone)]
-pub struct JiraPlan {
+pub struct TrackerPlan {
+    /// Which tracker the entries are for.
+    pub kind: BindingTracker,
     /// The `factory.trackers[]` entry this run would write. For a recorded
     /// site it carries the recorded name, credential Secret and label, so it
     /// compares field by field with `recorded_tracker`.
@@ -66,6 +70,13 @@ pub struct JiraPlan {
     pub secret: SecretUse,
     /// What the run read before its first write, read again before it.
     pub observation: Observation,
+}
+
+impl TrackerPlan {
+    /// The surface an agent is bound to this plan's binding through.
+    pub fn surface(&self) -> super::TrackerSurface {
+        super::TrackerSurface::new(self.kind, self.binding_name.clone())
+    }
 }
 
 /// The two `--forge-url` forms: a site root, or the scoped API gateway that
@@ -390,16 +401,18 @@ pub(super) fn tracker_value(
     })
 }
 
-/// The plan for a new site's `tracker` and `binding`, before [`resolve_jira_site`].
-pub(super) fn new_jira_plan(
+/// The plan for a new site's `tracker` and `binding`, before [`resolve_tracker`].
+pub(super) fn new_tracker_plan(
+    kind: BindingTracker,
     tracker: Value,
     binding: Value,
     egress: Vec<EgressEntry>,
     token_file: PathBuf,
-) -> JiraPlan {
+) -> TrackerPlan {
     let (secret_name, secret_key) = instance::credential_ref(&tracker);
     let binding_name = binding["name"].as_str().unwrap_or_default().to_string();
-    JiraPlan {
+    TrackerPlan {
+        kind,
         tracker,
         binding,
         egress,
@@ -424,12 +437,12 @@ pub(super) fn new_jira_plan(
 /// [`described`]) whose site host is still a placeholder has no identity to
 /// find or to conflict with, so it is described as planned and never
 /// refused. Pure.
-pub(super) fn resolve_jira_site(
-    mut plan: JiraPlan,
+pub(super) fn resolve_tracker(
+    mut plan: TrackerPlan,
     values: &Value,
     url_flag: &str,
     release: &str,
-) -> Result<JiraPlan> {
+) -> Result<TrackerPlan> {
     let host = plan.tracker["host"].as_str().unwrap_or_default();
     if host.starts_with('<') && host.ends_with('>') {
         return Ok(plan);
@@ -481,9 +494,9 @@ pub(super) fn resolve_jira_site(
 /// release's GitHub code host (#4620): the recorded entry of that identity
 /// (kind `github` and its host) under its recorded name, whatever it is, or
 /// the entry the GitHub intake plans when none is recorded. Run before
-/// [`resolve_jira_site`], so an equivalent recorded binding compares equal
+/// [`resolve_tracker`], so an equivalent recorded binding compares equal
 /// and every refusal stays before any write.
-pub(super) fn bind_github_code_host(mut plan: JiraPlan, values: &Value) -> JiraPlan {
+pub(super) fn bind_github_code_host(mut plan: TrackerPlan, values: &Value) -> TrackerPlan {
     let code_host = crate::factory_intake::github_code_host_name(values);
     if let Some(repos) = plan.binding.get_mut("repos").and_then(Value::as_array_mut) {
         for repo in repos {
@@ -499,12 +512,12 @@ pub(super) fn bind_github_code_host(mut plan: JiraPlan, values: &Value) -> JiraP
 /// quickstart left it with the same token. What it read is added to
 /// `observation`, which becomes the plan's.
 pub(super) async fn verify_secret(
-    mut plan: JiraPlan,
+    mut plan: TrackerPlan,
     common: &CommonOpts,
     token_flag: &str,
     mut observation: Observation,
-) -> Result<JiraPlan> {
-    let token = read_token(&plan.token_file)?;
+) -> Result<TrackerPlan> {
+    let token = read_token(&plan.token_file, plan.kind)?;
     let entry = plan.tracker["name"]
         .as_str()
         .unwrap_or_default()
@@ -545,7 +558,7 @@ pub(super) fn described(
     forge: &ForgeFlags,
     repos: &[String],
     release: &str,
-) -> Result<(JiraPlan, Vec<String>)> {
+) -> Result<(TrackerPlan, Vec<String>)> {
     let flags = flags(forge)?;
     let api = &flags.url.api_url;
     let mut reads = vec![
@@ -602,25 +615,32 @@ pub(super) fn described(
         binding["name"] = json!(format!("{name}-{cloud_id}"));
     }
     Ok((
-        new_jira_plan(tracker, binding, Vec::new(), flags.token_file),
+        new_tracker_plan(
+            BindingTracker::Jira,
+            tracker,
+            binding,
+            Vec::new(),
+            flags.token_file,
+        ),
         reads,
     ))
 }
 
 /// The token in `path`, trimmed. Refused when unreadable or empty; the
 /// message names the flag and the path, never the contents.
-pub(crate) fn read_token(path: &Path) -> Result<String> {
+pub(crate) fn read_token(path: &Path, kind: BindingTracker) -> Result<String> {
+    let credential = kind.credential();
     let raw = std::fs::read_to_string(path).map_err(|error| {
         usage(
             format!("cannot read --token-file {}: {error}", path.display()),
-            "pass a readable file holding the Jira API token",
+            format!("pass a readable file holding the {credential}"),
         )
     })?;
     let token = raw.trim();
     if token.is_empty() {
         return Err(usage(
             format!("--token-file {} is empty", path.display()),
-            "write the Jira API token to the file and rerun",
+            format!("write the {credential} to the file and rerun"),
         ));
     }
     Ok(token.to_string())
@@ -628,11 +648,11 @@ pub(crate) fn read_token(path: &Path) -> Result<String> {
 
 /// The Secret the plan creates, `None` when it reuses one. The token is read
 /// from its file here and goes only into the manifest.
-pub(super) fn secret_write(plan: &JiraPlan, common: &CommonOpts) -> Result<Option<ObjectWrite>> {
+pub(super) fn secret_write(plan: &TrackerPlan, common: &CommonOpts) -> Result<Option<ObjectWrite>> {
     if plan.secret == SecretUse::Reuse {
         return Ok(None);
     }
-    let token = read_token(&plan.token_file)?;
+    let token = read_token(&plan.token_file, plan.kind)?;
     Ok(Some(ObjectWrite::create(instance::token_secret(
         &common.namespace,
         &common.release,
@@ -690,7 +710,7 @@ mod tests {
                               "existingSecret": "curie-jira-token", "existingSecretKey": "operator-key"}})
     }
 
-    fn planned_jira_site_fixture() -> JiraPlan {
+    fn planned_jira_site_fixture() -> TrackerPlan {
         let tracker = tracker_value(
             "acme",
             "acme.atlassian.net",
@@ -708,12 +728,18 @@ mod tests {
             &[("acme/widgets".into(), "7".into())],
             &start,
         );
-        new_jira_plan(tracker, binding, Vec::new(), PathBuf::from("/never-read"))
+        new_tracker_plan(
+            BindingTracker::Jira,
+            tracker,
+            binding,
+            Vec::new(),
+            PathBuf::from("/never-read"),
+        )
     }
 
     #[test]
     fn a_new_site_takes_derived_names() {
-        let plan = resolve_jira_site(
+        let plan = resolve_tracker(
             planned_jira_site_fixture(),
             &Value::Null,
             "--forge-url",
@@ -738,7 +764,7 @@ mod tests {
         let binding = json!({"name": "operator-jira-binding", "tracker": "operator-jira-site", "trackerScopeId": "cloud-1"});
         let values = json!({"factory": {"trackers": [recorded], "bindings": [binding]}});
         let plan =
-            resolve_jira_site(planned_jira_site_fixture(), &values, "--forge-url", "acme").unwrap();
+            resolve_tracker(planned_jira_site_fixture(), &values, "--forge-url", "acme").unwrap();
         assert_eq!(plan.tracker["name"], json!("operator-jira-site"));
         assert_eq!(plan.tracker["label"], json!("operator-label"));
         assert_eq!(
@@ -750,7 +776,7 @@ mod tests {
         assert_eq!(plan.recorded_binding, Some(binding));
     }
 
-    fn binding_code_hosts(plan: &JiraPlan) -> Vec<Value> {
+    fn binding_code_hosts(plan: &TrackerPlan) -> Vec<Value> {
         plan.binding["repos"]
             .as_array()
             .unwrap()
@@ -769,7 +795,7 @@ mod tests {
             "operator-github"
         );
         // A new site binds its repositories to the recorded GitHub entry.
-        let first = resolve_jira_site(
+        let first = resolve_tracker(
             bind_github_code_host(planned_jira_site_fixture(), &values),
             &values,
             "--forge-url",
@@ -785,7 +811,7 @@ mod tests {
             "trackers": [first.tracker.clone()],
             "bindings": [first.binding.clone()],
         }});
-        let rerun = resolve_jira_site(
+        let rerun = resolve_tracker(
             bind_github_code_host(planned_jira_site_fixture(), &written),
             &written,
             "--forge-url",
@@ -797,8 +823,7 @@ mod tests {
         check_recorded(&rerun, "acme").unwrap();
         // The planned name in place of the recorded one would be refused.
         let unbound =
-            resolve_jira_site(planned_jira_site_fixture(), &written, "--forge-url", "acme")
-                .unwrap();
+            resolve_tracker(planned_jira_site_fixture(), &written, "--forge-url", "acme").unwrap();
         let text = format!("{:#}", check_recorded(&unbound, "acme").unwrap_err());
         assert!(text.contains("repos"), "{text}");
     }
@@ -832,7 +857,7 @@ mod tests {
             recorded_jira_site_fixture(&name, "https://acme.atlassian.net"),
         ]}});
         let described_tracker = planned.tracker.clone();
-        let plan = resolve_jira_site(
+        let plan = resolve_tracker(
             bind_github_code_host(planned, &values),
             &values,
             "--forge-url",
@@ -851,7 +876,7 @@ mod tests {
         plan.tracker["apiUrl"] = json!("https://acme.atlassian.net/ex/jira/cloud-1");
         let text = format!(
             "{:#}",
-            resolve_jira_site(plan, &values, "--forge-url", "acme").unwrap_err()
+            resolve_tracker(plan, &values, "--forge-url", "acme").unwrap_err()
         );
         assert!(
             text.contains("api identity") && text.contains("--forge-url"),

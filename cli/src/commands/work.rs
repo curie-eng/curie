@@ -517,8 +517,8 @@ pub enum WorkItemsOutput {
     DryRun(crate::ui::DryRunPlan),
 }
 
-/// How an operator names the issue: the tracker's display key (a Jira key)
-/// when it has one, else `<repository path>#<issue id>`.
+/// How an operator names the issue: the tracker's display key (a Jira or
+/// Linear key) when it has one, else `<repository path>#<issue id>`.
 pub(super) fn work_item_issue_label(item: &crate::api::WorkItemOutcome) -> String {
     item.tracker
         .display_key

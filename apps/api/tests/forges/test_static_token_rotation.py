@@ -55,6 +55,7 @@ from forge_fakes import bitbucket_cloud as cloud_fake
 from forge_fakes import bitbucket_dc as dc_fake
 from forge_fakes import gitlab as gitlab_fake
 from forge_fakes import jira as jira_fake
+from forge_fakes import linear as linear_fake
 from forge_fakes.projected_volume import BROKEN, ProjectedVolume
 from pydantic import ValidationError
 
@@ -291,12 +292,38 @@ def _jira() -> Forge:
     )
 
 
+def _linear() -> Forge:
+    fake = linear_fake.LinearFake()
+    issue = fake.seed_issue("Widget parser drops the last field", "Two fields, not three.")
+    binding = BindingConfig.model_validate(linear_fake.linear_binding())
+
+    def entry(token_file: str) -> dict[str, Any]:
+        return linear_fake.linear_tracker_entry(token_file=token_file)
+
+    return Forge(
+        entry=entry,
+        section="trackers",
+        fake=fake,
+        inner=lambda: httpx.ASGITransport(app=fake.app),
+        register=fake.accept_key,
+        seen=lambda: [request.authorization for request in fake.requests],
+        # A Linear personal API key is the whole Authorization header value
+        # (https://linear.app/developers/graphql, "Personal API keys").
+        expected=lambda token: token,
+        build=lambda registry, client: registry.binding_tracker(
+            linear_fake.TRACKER_NAME
+        ).for_binding(client, binding),
+        read=lambda tracker: tracker.ticket_labels(fake.ref(issue)),
+    )
+
+
 HTTP_FORGES: dict[str, Callable[[], Forge]] = {
     "gitlab-tracker": lambda: _gitlab("tracker"),
     "gitlab-code-host": lambda: _gitlab("code_host"),
     "bitbucket-cloud": _cloud,
     "bitbucket-dc": _dc,
     "jira-cloud": _jira,
+    "linear": _linear,
 }
 
 

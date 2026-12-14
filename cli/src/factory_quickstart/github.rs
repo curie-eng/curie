@@ -323,18 +323,21 @@ pub(super) async fn quickstart(opts: QuickstartOpts) -> Result<QuickstartOutput>
             }
         }
     }
-    // The Install path's Jira preflight follows its App preflight, before any
-    // cluster call, so a refused token or start authority mutates nothing.
-    // The add agent path runs it once the recorded App is read, below.
-    let jira_tracker = opts.forge.tracker == TrackerKind::JiraCloud;
-    let mut jira = None;
-    let mut jira_reads = Vec::new();
-    if jira_tracker && opts.dry_run {
-        let (described, reads) = jira_cloud::described(&opts.forge, &opts.repos, &opts.release)?;
-        jira = Some(described);
-        jira_reads = reads;
-    } else if let (true, Some(app)) = (jira_tracker, &app) {
-        jira = Some(jira_cloud::preflight(&opts.forge, &opts.repos, app, &opts.release).await?);
+    // The Install path's Jira or Linear preflight follows its App preflight,
+    // before any cluster call, so a refused token or start authority mutates
+    // nothing. The add agent path runs it once the recorded App is read, below.
+    let binding_tracker = BindingTracker::of(opts.forge.tracker);
+    let mut tracker = None;
+    let mut tracker_reads = Vec::new();
+    if let (Some(kind), true) = (binding_tracker, opts.dry_run) {
+        let (described, reads) = match kind {
+            BindingTracker::Jira => jira_cloud::described(&opts.forge, &opts.repos, &opts.release)?,
+            BindingTracker::Linear => linear::described(&opts.forge, &opts.repos, &opts.release)?,
+        };
+        tracker = Some(described);
+        tracker_reads = reads;
+    } else if let (Some(kind), Some(app)) = (binding_tracker, &app) {
+        tracker = Some(tracker_preflight(kind, &opts, app).await?);
     }
     // Confirm before pin or helm. A non-terminal refusal here never reads the
     // release, and a declined prompt never installs.
@@ -435,28 +438,28 @@ pub(super) async fn quickstart(opts: QuickstartOpts) -> Result<QuickstartOutput>
         explicit_credential_absent,
     )
     .await?;
-    // The add agent path authenticates as the recorded App. A Jira agent
-    // needs it now, for the repository ids its binding records.
-    if let (true, true, None, Some(recorded)) = (jira_tracker, add_agent, &jira, &recorded) {
+    // The add agent path authenticates as the recorded App. A Jira or
+    // Linear agent needs it now, for the repository ids its binding records.
+    if let (Some(kind), true, None, Some(recorded)) =
+        (binding_tracker, add_agent, &tracker, &recorded)
+    {
         let recorded_app = recorded_app(&common, recorded, &opts.repos).await?;
-        jira = Some(
-            jira_cloud::preflight(&opts.forge, &opts.repos, &recorded_app, &opts.release).await?,
-        );
+        tracker = Some(tracker_preflight(kind, &opts, &recorded_app).await?);
         app = Some(recorded_app);
     }
     // #4620: the site is found on the release by its identity, its Secret
-    // checked against the token, and the document the Jira write would
+    // checked against the token, and the document the tracker write would
     // apply checked against the release, on both paths before any write: on
     // the install path before `cluster up` and the GitHub intake. What was
     // read, with the serving Helm revision, is fenced on at every release
     // write that follows (see `execute`).
-    let mut jira_observation = None;
-    if let Some(plan) = jira.take() {
+    let mut tracker_observation = None;
+    if let Some(plan) = tracker.take() {
         let values = snapshot
             .as_ref()
             .map_or(&serde_json::Value::Null, |snapshot| &snapshot.values);
         let plan = jira_cloud::bind_github_code_host(plan, values);
-        let mut plan = jira_cloud::resolve_jira_site(plan, values, "--forge-url", &opts.release)?;
+        let mut plan = jira_cloud::resolve_tracker(plan, values, "--forge-url", &opts.release)?;
         if !opts.dry_run {
             let document = crate::factory_intake::forge_entries_values(values, &plan)?;
             crate::factory_intake::refuse_planned_factory(values, &document)?;
@@ -465,7 +468,7 @@ pub(super) async fn quickstart(opts: QuickstartOpts) -> Result<QuickstartOutput>
             // Without a targeted context the cluster does not exist yet, so
             // there is no Secret to read; the release `cluster up` creates
             // is adopted after it.
-            jira_observation = Some(if targeted.is_some() {
+            tracker_observation = Some(if targeted.is_some() {
                 plan =
                     jira_cloud::verify_secret(plan, &common, "--token-file", observation).await?;
                 plan.observation.clone()
@@ -473,11 +476,12 @@ pub(super) async fn quickstart(opts: QuickstartOpts) -> Result<QuickstartOutput>
                 observation
             });
         }
-        jira = Some(plan);
+        tracker = Some(plan);
     }
-    let install_label = if jira_tracker {
-        jira.as_ref()
-            .and_then(|jira| jira.tracker.get("label"))
+    let install_label = if binding_tracker.is_some() {
+        tracker
+            .as_ref()
+            .and_then(|plan| plan.tracker.get("label"))
             .and_then(|label| label.as_str())
             .map(str::to_string)
     } else {
@@ -517,7 +521,7 @@ pub(super) async fn quickstart(opts: QuickstartOpts) -> Result<QuickstartOutput>
         recorded: recorded.clone(),
         bindings,
         runner_image,
-        jira,
+        tracker,
     })?;
     if let Some(candidate) = &opts.candidate {
         let commit = &candidate.commit;
@@ -545,16 +549,16 @@ pub(super) async fn quickstart(opts: QuickstartOpts) -> Result<QuickstartOutput>
         if let Some(note) = assumed {
             lines.insert(2, note);
         }
-        // The Jira reads the preflight would make, ahead of the line that
+        // The tracker reads the preflight would make, ahead of the line that
         // writes what they find.
         if let Some(at) = planned.actions.iter().find_map(|action| match action {
-            Action::JiraTracker(jira) => {
-                let line = jira_tracker_line(jira);
+            Action::Tracker(plan) => {
+                let line = tracker_line(plan);
                 lines.iter().position(|planned| *planned == line)
             }
             _ => None,
         }) {
-            lines.splice(at..at, jira_reads);
+            lines.splice(at..at, tracker_reads);
         }
         if let (Some(candidate), Some(published)) = (&opts.candidate, published_candidate) {
             lines.insert(
@@ -606,9 +610,26 @@ pub(super) async fn quickstart(opts: QuickstartOpts) -> Result<QuickstartOutput>
         install_label,
         rendered_image,
         published_candidate,
-        jira_observation,
+        tracker_observation,
     )
     .await
+}
+
+/// The Jira or Linear preflight of the GitHub flow, authenticated as `app`
+/// for the bound repositories' ids.
+async fn tracker_preflight(
+    kind: BindingTracker,
+    opts: &QuickstartOpts,
+    app: &crate::factory_toolchain::AppPreflight,
+) -> Result<TrackerPlan> {
+    match kind {
+        BindingTracker::Jira => {
+            jira_cloud::preflight(&opts.forge, &opts.repos, app, &opts.release).await
+        }
+        BindingTracker::Linear => {
+            linear::preflight(&opts.forge, &opts.repos, app, &opts.release).await
+        }
+    }
 }
 
 /// Render the published bundle for `agent` and refuse a layer built on
@@ -660,11 +681,11 @@ fn app_bool(app: &serde_json::Value, key: &str) -> bool {
 
 pub(super) fn initial_binding(
     repos: &[String],
-    jira_binding: Option<&str>,
+    tracker_binding: Option<&TrackerSurface>,
     label: Option<&str>,
 ) -> ChannelBindingWrite {
-    let (kind, address) = match jira_binding {
-        Some(binding) => ("jira", binding),
+    let (kind, address) = match tracker_binding {
+        Some(surface) => (surface.kind.surface(), surface.binding.as_str()),
         None => (
             "github",
             repos.first().map(String::as_str).unwrap_or_default(),
@@ -682,15 +703,15 @@ async fn execute(
     install_label: Option<String>,
     mut rendered_image: Option<String>,
     published_candidate: Option<&crate::examples::PublishedStockRunner>,
-    jira_observation: Option<Observation>,
+    tracker_observation: Option<Observation>,
 ) -> Result<QuickstartOutput> {
-    // A Jira run's observation guards every release write until its Jira
-    // entries are written: read again right before `cluster up` and the
-    // intake (and, inside the intake child, before its first write and its
-    // helm upgrade), whose revisions are then adopted, fenced by the Jira write
-    // itself, and read again before the first later write when an
-    // equivalent recorded site needs no Jira write at all.
-    let mut jira_fence = jira_observation;
+    // A Jira or Linear run's observation guards every release write until its
+    // tracker entries are written: read again right before `cluster up` and
+    // the intake (and, inside the intake child, before its first write and
+    // its helm upgrade), whose revisions are then adopted, fenced by the
+    // tracker write itself, and read again before the first later write when
+    // an equivalent recorded tracker needs no write at all.
+    let mut tracker_fence = tracker_observation;
     crate::ui::ui().note(&format!("Kubernetes context: {}", planned.context));
     if planned.cluster_up == ClusterUpStep::Skipped {
         crate::ui::ui().note("release already at the target chart and values; skipping cluster up");
@@ -724,9 +745,9 @@ async fn execute(
             }
         }
         match action {
-            Action::External { .. } | Action::JiraTracker(_) | Action::Register { .. } => {}
+            Action::External { .. } | Action::Tracker(_) | Action::Register { .. } => {}
             Action::Cluster { .. } | Action::Intake(_) => {
-                if let Some(observation) = &jira_fence {
+                if let Some(observation) = &tracker_fence {
                     observation.recheck().await?;
                 }
             }
@@ -734,7 +755,7 @@ async fn execute(
             | Action::RunnerEnv { .. }
             | Action::TriggerLabel { .. }
             | Action::Deploy { .. } => {
-                if let Some(observation) = jira_fence.take() {
+                if let Some(observation) = tracker_fence.take() {
                     observation.recheck().await?;
                 }
             }
@@ -744,9 +765,9 @@ async fn execute(
                 run_install_action(action, prompted_model.as_ref(), None).await?;
             }
             Action::Cluster { .. } => {
-                let mark = jira_fence.as_ref().map(|_| ReleaseWriteMark::fresh());
+                let mark = tracker_fence.as_ref().map(|_| ReleaseWriteMark::fresh());
                 run_install_action(action, prompted_model.as_ref(), mark.as_ref()).await?;
-                if let (Some(observation), Some(mark)) = (&mut jira_fence, &mark) {
+                if let (Some(observation), Some(mark)) = (&mut tracker_fence, &mark) {
                     observation.adopt_own_release_write(mark).await?;
                 }
             }
@@ -794,11 +815,11 @@ async fn execute(
                 // The intake child reads the network and the release before
                 // it writes, so it rechecks this observation immediately
                 // before its first write and again before its helm upgrade.
-                let mark = jira_fence.as_ref().map(|_| ReleaseWriteMark::fresh());
+                let mark = tracker_fence.as_ref().map(|_| ReleaseWriteMark::fresh());
                 intake_json = run_self(
                     &args,
                     "Configuring factory intake",
-                    jira_fence.as_ref(),
+                    tracker_fence.as_ref(),
                     mark.as_ref(),
                 )
                 .await?;
@@ -814,15 +835,15 @@ async fn execute(
                         None,
                     ));
                 }
-                if let (Some(observation), Some(mark)) = (&mut jira_fence, &mark) {
+                if let (Some(observation), Some(mark)) = (&mut tracker_fence, &mark) {
                     observation.adopt_own_release_write(mark).await?;
                 }
             }
-            Action::JiraTracker(jira) => {
-                let observation = jira_fence
+            Action::Tracker(plan) => {
+                let observation = tracker_fence
                     .take()
-                    .unwrap_or_else(|| jira.observation.clone());
-                apply_jira_tracker(opts, jira, &observation).await?;
+                    .unwrap_or_else(|| plan.observation.clone());
+                apply_tracker(opts, plan, &observation).await?;
             }
             Action::ForgeEgress { agent } => {
                 let chart = opts.chart.clone();
@@ -877,7 +898,7 @@ async fn execute(
                 bundle,
                 runner_image,
                 bound,
-                jira_binding,
+                tracker_binding,
                 chart,
             } => {
                 let (dir, image) = match bundle {
@@ -908,14 +929,21 @@ async fn execute(
                         dry_run: false,
                     },
                     agent,
-                    initial_binding(repos, jira_binding.as_deref(), label.as_deref()),
+                    initial_binding(repos, tracker_binding.as_ref(), label.as_deref()),
                     repos.first().map(String::as_str),
                 )
                 .await?;
-                // A label-less Jira rerun keeps the surface the agent holds.
-                let kept_jira: Option<Option<String>> = jira_binding
-                    .as_deref()
-                    .and_then(|binding| surface_to_keep(&held, "jira", binding, label.as_deref()));
+                // A label-less Jira or Linear rerun keeps the surface the agent
+                // holds.
+                let kept_tracker: Option<Option<String>> =
+                    tracker_binding.as_ref().and_then(|surface| {
+                        surface_to_keep(
+                            &held,
+                            surface.kind.surface(),
+                            &surface.binding,
+                            label.as_deref(),
+                        )
+                    });
                 // A new agent is `approve`. The bundle upload refuses a tracker
                 // result until publication policy is `auto`, so the settings
                 // land before that upload.
@@ -930,7 +958,7 @@ async fn execute(
                 ) {
                     run_self(&args, step, None, None).await?;
                 }
-                // `deploy_args` puts the deploy first, then the Jira binding or
+                // `deploy_args` puts the deploy first, then the tracker binding or
                 // one GitHub binding per repository.
                 for (index, args) in deploy_args(
                     context,
@@ -941,17 +969,19 @@ async fn execute(
                     label.as_deref(),
                     &dir,
                     bound,
-                    jira_binding.as_deref(),
+                    tracker_binding.as_ref(),
                     chart.as_deref(),
                 )
                 .into_iter()
                 .enumerate()
                 {
-                    if index > 0 && kept_jira.is_some() {
+                    if let (true, Some(surface), Some(_)) =
+                        (index > 0, tracker_binding, &kept_tracker)
+                    {
                         crate::ui::ui().note(&kept_surface_line(
                             agent,
-                            "jira",
-                            jira_binding.as_deref().unwrap_or_default(),
+                            surface.kind.surface(),
+                            &surface.binding,
                         ));
                         continue;
                     }
@@ -959,8 +989,8 @@ async fn execute(
                         "Deploying dark factory".to_string()
                     } else if index == 0 {
                         format!("Deploying {agent}")
-                    } else if jira_binding.is_some() {
-                        "Binding the Jira tracker".to_string()
+                    } else if let Some(surface) = tracker_binding {
+                        format!("Binding the {} tracker", surface.kind.title())
                     } else {
                         "Binding GitHub repository".to_string()
                     };
@@ -974,10 +1004,10 @@ async fn execute(
                         context: context.clone(),
                         agent: agent.clone(),
                         repos: repos.clone(),
-                        trigger_label: label.clone().or_else(|| kept_jira.clone().flatten()),
+                        trigger_label: label.clone().or_else(|| kept_tracker.clone().flatten()),
                         effective_label: label
                             .clone()
-                            .or_else(|| kept_jira.clone().flatten())
+                            .or_else(|| kept_tracker.clone().flatten())
                             .or(install_label)
                             .unwrap_or_default(),
                         bundle: match bundle {
@@ -1015,8 +1045,8 @@ async fn execute(
                         .unwrap_or_default(),
                     effective_label: label
                         .clone()
-                        .or_else(|| kept_jira.clone().flatten())
-                        .or_else(|| jira_binding.as_ref().and(install_label))
+                        .or_else(|| kept_tracker.clone().flatten())
+                        .or_else(|| tracker_binding.as_ref().and(install_label))
                         .unwrap_or_else(|| github_label.clone()),
                     label: github_label,
                     label_inferred: app_bool(&github_app, "label_inferred"),
@@ -1084,7 +1114,8 @@ pub fn intake_args(context: &str, intake: &FactoryIntakeOpts, image: &str) -> Ve
 /// binding per repository, carrying `--label` when set, so the one agent
 /// serves each. A repository in `bound` already carries this agent's binding
 /// under the requested label and gets no `surfaces --add`. With
-/// `jira_binding` the agent is bound once through that Jira binding instead,
+/// `tracker_binding` the agent is bound once through that Jira or Linear
+/// binding instead,
 /// which names every repository. `chart` is the operator's `--chart`, passed
 /// on so the deploy writes connector Secrets with the chart the release runs
 /// rather than resolving the released one; `None` leaves the default.
@@ -1098,7 +1129,7 @@ pub fn deploy_args(
     label: Option<&str>,
     bundle: &Path,
     bound: &[String],
-    jira_binding: Option<&str>,
+    tracker_binding: Option<&TrackerSurface>,
     chart: Option<&str>,
 ) -> Vec<Vec<String>> {
     let first = repos.first().cloned().unwrap_or_default();
@@ -1123,8 +1154,8 @@ pub fn deploy_args(
     if let Some(chart) = chart {
         argvs[0].extend(["--chart".into(), chart.into()]);
     }
-    let surfaces: Vec<String> = match jira_binding {
-        Some(binding) => vec![format!("jira={binding}")],
+    let surfaces: Vec<String> = match tracker_binding {
+        Some(surface) => vec![surface.spec()],
         None => repos
             .iter()
             .filter(|repo| !bound.contains(repo))
@@ -1143,13 +1174,14 @@ pub fn deploy_args(
     argvs
 }
 
-/// Write the Jira tracker and binding entries on the release and, for a new
+/// Write the Jira or Linear tracker and binding entries on the release and,
+/// for a new
 /// site, its token Secret, once the planned entries pass the factory check
 /// and the observed objects are unchanged. The token is read from its file
 /// here and goes only to `kubectl create` on stdin.
-async fn apply_jira_tracker(
+async fn apply_tracker(
     opts: &QuickstartOpts,
-    jira: &JiraPlan,
+    plan: &TrackerPlan,
     observation: &Observation,
 ) -> Result<()> {
     let common = CommonOpts {
@@ -1157,17 +1189,21 @@ async fn apply_jira_tracker(
         release: opts.release.clone(),
         dry_run: false,
     };
-    let writes: Vec<ObjectWrite> = jira_cloud::secret_write(jira, &common)?
+    let writes: Vec<ObjectWrite> = jira_cloud::secret_write(plan, &common)?
         .into_iter()
         .collect();
     crate::factory_intake::apply_forge_entries(
         &common,
         &opts.chart,
-        &format!("the Jira tracker and binding `{}`", jira.binding_name),
+        &format!(
+            "the {} tracker and binding `{}`",
+            plan.kind.title(),
+            plan.binding_name
+        ),
         observation,
         &writes,
         |recorded| {
-            let mut values = crate::factory_intake::forge_entries_values(recorded, jira)?;
+            let mut values = crate::factory_intake::forge_entries_values(recorded, plan)?;
             values["agentSandbox"] = serde_json::json!({
                 "runnerEnv": {
                     &opts.agent: {"CLAUDE_CODE_MAX_OUTPUT_TOKENS": "16000"}

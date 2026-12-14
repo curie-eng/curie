@@ -4102,7 +4102,7 @@
             },
             {
               "global": false,
-              "help": "The label that starts factory work through the added tracker surface (github, gitlab or jira), so two agents can share one location. Without it the surface serves the configured tracker label. Set only when a surface is added",
+              "help": "The label that starts factory work through the added tracker surface (github, gitlab, jira or linear), so two agents can share one location. Without it the surface serves the configured tracker label. Set only when a surface is added",
               "id": "label",
               "long": "label",
               "positional": false,
@@ -8124,7 +8124,7 @@
             },
             {
               "global": false,
-              "help": "The label that starts factory work through the added tracker surface (github, gitlab or jira), so two agents can share one location. Without it the surface serves the configured tracker label. Set only when a surface is added",
+              "help": "The label that starts factory work through the added tracker surface (github, gitlab, jira or linear), so two agents can share one location. Without it the surface serves the configured tracker label. Set only when a surface is added",
               "id": "label",
               "long": "label",
               "positional": false,
@@ -11741,20 +11741,21 @@
                 "github"
               ],
               "global": false,
-              "help": "Tracker the factory takes issues from: github, gitlab, or jira-cloud with --code-host github, bitbucket-cloud or bitbucket-dc",
+              "help": "Tracker the factory takes issues from: github, gitlab, jira-cloud with --code-host github, bitbucket-cloud or bitbucket-dc, or linear with --code-host github",
               "id": "tracker",
               "long": "tracker",
               "positional": false,
               "possible_values": [
                 "github",
                 "gitlab",
-                "jira-cloud"
+                "jira-cloud",
+                "linear"
               ],
               "required": false
             },
             {
               "global": false,
-              "help": "Base URL of a non-GitHub forge. Refused for github",
+              "help": "Base URL of a non-GitHub forge. For linear, the GraphQL endpoint, default https://api.linear.app/graphql. Refused for github",
               "id": "forge_url",
               "long": "forge-url",
               "positional": false,
@@ -11794,7 +11795,7 @@
             },
             {
               "global": false,
-              "help": "Jira accountId allowed to start work (repeatable). Refused for github",
+              "help": "Jira accountId or Linear user id allowed to start work (repeatable). Refused for github",
               "id": "start_accounts",
               "long": "start-account",
               "positional": false,
