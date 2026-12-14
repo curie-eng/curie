@@ -19,6 +19,7 @@ from time import time_ns
 from typing import Any
 
 import httpx
+from curie_telemetry_schema import SpanAttributeKey
 
 from .models import EvalCaseResult, EvalOutcome, EvalRunResult
 
@@ -134,10 +135,10 @@ class LangfuseEvalRecorder:
         attributes = [
             {"key": key, "value": {"stringValue": value}}
             for key, value in (
-                ("langfuse.trace.name", name),
+                (SpanAttributeKey.TRACE_NAME.value, name),
                 ("langfuse.trace.metadata", json.dumps(metadata)),
                 ("langfuse.trace.output", output),
-                ("langfuse.observation.output", output),
+                (SpanAttributeKey.OBSERVATION_OUTPUT.value, output),
             )
         ]
         attributes.append(
