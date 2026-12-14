@@ -698,17 +698,185 @@ def test_admit_work_item_non_admission_conflict_does_not_end_item(
     assert number is not None
     resume()
 
+    observed: list[Any] = []
+    original_admit = workitem_dispatch.admit
+
+    async def spy_admit(session: Any, facts: Any) -> Any:
+        result = await original_admit(session, facts)
+        observed.append(result)
+        return result
+
+    monkeypatch.setattr(workitem_dispatch, "admit", spy_admit)
+
     # Real `workitem_dispatch.admit` returns `repository_not_allowed` (a
-    # non-admission conflict), which must leave the issue open and item active.
+    # non-admission conflict) when `poll_scheduled` runs directly; the spy
+    # proves `admit` actually executed and returned that conflict.
     monkeypatch.setenv("GITHUB_REPO_ALLOWLIST", json.dumps(["acme-corp/other-repo"]))
     get_settings.cache_clear()
-    _pass()
 
+    async def drive_scheduled() -> None:
+        settings = get_settings()
+        api = factory_tracker(forges_registry(settings)).config.api_url.rstrip("/")
+        engine = create_async_engine(settings.database_url)
+        try:
+            sessions = async_sessionmaker(engine, expire_on_commit=False)
+            async with httpx.AsyncClient() as http:
+                await factory_scheduled_intake.poll_scheduled(
+                    sessions,
+                    settings,
+                    http,
+                    repo=REPO,
+                    api=api,
+                    token="installation-token",
+                    installation_id=INSTALLATION_ID,
+                    repository={"id": REPO_ID, "full_name": REPO, "default_branch": "main"},
+                )
+        finally:
+            await engine.dispose()
+
+    asyncio.run(drive_scheduled())
+
+    assert observed == [workitem_dispatch.DispatchConflict(code="repository_not_allowed")]
     [still_open] = _items()
     assert still_open["terminal_reason"] is None
     assert still_open["work_item_id"] is None
     assert scheduled_real_policy.github.issues[number].state == "open"
     assert _work_items() == []
+
+
+def test_observe_runs_and_apply_decision_always_do_not_deadlock(
+    scheduled_real_policy: Scheduled,
+) -> None:
+    # Breaks if `factory_decisions.apply_decision("always")` locks
+    # `coworker_teams FOR UPDATE` before `governed.recheck` locks
+    # `factory_scheduled_items FOR UPDATE`: while `_observe_runs` holds the
+    # scheduled item lock and asks for `coworker_teams FOR SHARE`, the two
+    # transactions deadlock (40P01) on the opposite order.
+    from curie_api import coworker_policy, factory_decisions
+    from curie_api.factory_autonomy_store import PostgresPolicySettings
+
+    agent_id = _agent_id()
+    _seed_enrolled_team(agent_id, ci_override=int(AutonomyLevel.GUIDED))
+    first_run = next(_RUNS)
+    scheduled_real_policy.runs.answer(first_run, (admission(first_run),))
+    _pass()
+
+    [item] = _items()
+    work_item_id = item["work_item_id"]
+    assert work_item_id is not None
+
+    async def go() -> factory_decisions.ApplyOutcome:
+        engine = create_async_engine(get_settings().database_url)
+        maker = async_sessionmaker(engine, expire_on_commit=False)
+        governed = factory_decisions.ScheduledGovernedWorkItems()
+        try:
+            async with maker.begin() as session:
+                governed_item = await governed.lookup(session, work_item_id)
+                assert governed_item is not None
+                effective = await PostgresPolicySettings(maker).resolve_in(
+                    session, agent_id, _workflow()
+                )
+                proposed = await factory_decisions.propose_scope(
+                    session,
+                    request_id=item["request_id"],
+                    item=governed_item,
+                    classification=factory_decisions.ScopeClassification(
+                        category="shared_contract",
+                        required_level=AutonomyLevel.AUTONOMOUS,
+                        evidence=("services/api/contract.py: shared service contract",),
+                    ),
+                    effective=effective,
+                    patch=(
+                        b"diff --git a/services/api/contract.py b/services/api/contract.py\n"
+                        b"index 1111111..2222222 100644\n"
+                        b"--- a/services/api/contract.py\n"
+                        b"+++ b/services/api/contract.py\n"
+                        b"@@ -1 +1 @@\n"
+                        b"-old\n"
+                        b"+new\n"
+                    ),
+                    base_sha=HEAD,
+                )
+                assert isinstance(proposed, factory_decisions.DecisionPending)
+                decision_view = proposed.view
+                assert "always" in decision_view.offered
+
+            observer_locked_item = asyncio.Event()
+            second_run = next(_RUNS)
+            newer = admission(second_run)
+
+            async def run_observer() -> None:
+                async with maker() as session:
+                    holder_pid = await session.scalar(text("SELECT pg_backend_pid()"))
+                    assert isinstance(holder_pid, int)
+                    await session.scalar(
+                        text("SELECT id FROM curie.agents WHERE id = :a FOR KEY SHARE"),
+                        {"a": agent_id},
+                    )
+                    await factory_scheduled_intake.ScheduledItems.lock(session, [newer])
+                    observer_locked_item.set()
+                    deadline = time.monotonic() + 10.0
+                    while time.monotonic() < deadline:
+                        async with engine.connect() as probe:
+                            waiting = int(
+                                await probe.scalar(
+                                    text(
+                                        "SELECT count(*) FROM pg_stat_activity"
+                                        " WHERE datname = current_database()"
+                                        " AND pid <> :pid"
+                                        " AND wait_event_type = 'Lock'"
+                                        " AND state = 'active'"
+                                    ),
+                                    {"pid": holder_pid},
+                                )
+                                or 0
+                            )
+                        if waiting:
+                            break
+                    assert waiting >= 1, "apply_decision did not wait on scheduled item lock"
+                    current = await PostgresPolicySettings(maker).resolve_in(
+                        session, agent_id, _workflow()
+                    )
+                    in_decision = await coworker_policy.resolve_admission_in(
+                        session, agent_id, _expected_signal()
+                    )
+                    assert isinstance(in_decision, coworker_policy.AdmissionGranted)
+                    admit = factory_scheduled_intake.ScheduledItems(
+                        maker,
+                        agent_id=agent_id,
+                        binding_id=item["binding_id"],
+                        policy=current,
+                        wrapper_created_at=datetime.now(UTC),
+                    )
+                    await admit.write(session, newer)
+                    await session.commit()
+
+            async def run_apply() -> factory_decisions.ApplyOutcome:
+                await observer_locked_item.wait()
+                return await factory_decisions.apply_decision(
+                    maker,
+                    factory_decisions.Decision(
+                        work_item_id=work_item_id,
+                        question_id=decision_view.id,
+                        question_version=decision_view.question_version,
+                        choice="always",
+                        displayed_level=AutonomyLevel.AUTONOMOUS,
+                        actor=_ACTOR,
+                        receipt=factory_decisions.DecisionReceipt(
+                            surface="console", source_id="race-observe-vs-always"
+                        ),
+                    ),
+                    governed=governed,
+                )
+
+            _obs, applied = await asyncio.gather(run_observer(), run_apply())
+            return applied
+        finally:
+            await engine.dispose()
+
+    applied = asyncio.run(go())
+    assert isinstance(applied.result, factory_decisions.AlwaysAllowed), applied.result
+    assert applied.result.policy_version == 2
 
 
 def test_observe_runs_locks_scheduled_item_before_team_for_share(
