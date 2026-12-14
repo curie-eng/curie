@@ -1,4 +1,4 @@
-"""The one factory autonomy settings operation, on Postgres (ADR 0299).
+"""The factory autonomy settings projection over co-worker teams (ADR 0307).
 
 ``compare_and_set_in`` is the settings change itself and runs inside the
 caller's transaction, as do ``enroll_workflow_in`` and the readback
@@ -7,35 +7,22 @@ transaction and under the lock it holds, the version that change answered,
 so a response never reports a later write. ``PostgresPolicySettings``
 implements the frozen ``PolicySettings`` protocol on top of them, plus
 enrollment and the readback, each in a transaction of its own.
-The settings routes call these, and so will the decision surfaces that write
-"always allow", committing the change with their own decision record.
 
-Every factory has one policy version. A change to the default, to a workflow
-override, or an enrollment bumps it by one. A factory with no row reads the
-initial default at version 0, and its first write inserts the row.
+Every co-worker team carries a single ``policy_version``. A change to the
+default autonomy level, to a work type's override, or to an enrolled CI
+workflow trigger bumps it by one. A factory agent with no team reads the
+initial default at version 0, and its first write creates its default team
+via ``ensure_default_team_in``; a concurrent first writer that loses the
+membership race reads the winner's team under ``FOR UPDATE`` and answers
+``PolicyConflict``. A write equal to the stored value at the expected
+version changes nothing and keeps the version.
 
-Every write holds the agent row ``FOR KEY SHARE`` (the order agent deletion
-takes), then the policy row ``FOR UPDATE``, checks the expected version,
-writes and bumps, all in one transaction. When there is no row yet, the first
-writer inserts it with ``INSERT ... ON CONFLICT DO NOTHING``; a writer that
-loses that insert waits for the winner, then reads it ``FOR UPDATE`` and sees
-the bumped version. Two writers holding the same version therefore produce
-exactly one change; the other gets ``PolicyConflict`` with nothing written.
-A write equal to the stored value at the expected version changes nothing and
-keeps the version.
-
-Replaying a change that already committed, with the version it was sent with,
-answers ``PolicyConflict``: the change itself bumped the version. A caller
-that needs replay safety commits the change in the same transaction as its
-own idempotency record and checks that record first.
-
-Enrollment is the only way a workflow enters the policy, and only an explicit
-administrative call makes it: a factory has at most one enrolled CI workflow
-(the pilot), and its repository must be listed by a binding of the
-deployment's forges config. Bindings do not name the agent that serves them,
-so only the deployment binding is checked. ``resolve`` and a workflow change
-on a workflow that was never enrolled raise ``WorkflowNotEnrolled``, so work
-admitted any other way never consults this policy.
+Enrollment through this legacy surface enforces the single-pilot rule: an
+agent's team may enroll at most one enabled CI workflow here (raising
+``PilotWorkflowAlreadyEnrolled`` if a different CI workflow trigger is
+already enabled), and its repository must be listed by a binding of the
+deployment's forges config. ``resolve`` and a workflow change on a workflow
+that is not enrolled raise ``WorkflowNotEnrolled``.
 """
 
 from __future__ import annotations
@@ -43,13 +30,12 @@ from __future__ import annotations
 import uuid
 from dataclasses import dataclass
 from datetime import datetime
-from typing import Any, Final, Literal
+from typing import Final, Literal
 
-from sqlalchemy import Row, func, select, update
-from sqlalchemy.dialects.postgresql import insert
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from . import coworker_team_store
+from . import coworker_policy, coworker_team_store
 from .factory_autonomy import (
     INITIAL_FACTORY_LEVEL,
     PILOT_CI_OVERRIDE,
@@ -58,15 +44,14 @@ from .factory_autonomy import (
     EffectivePolicy,
     FactoryDefault,
     PolicyConflict,
-    PolicySource,
     PolicyUpdated,
     WorkflowOverride,
     WorkflowSetting,
 )
 from .factory_autonomy_levels import MAX_WORKFLOW_ID
 from .forges.config import ForgesConfig
-from .forges.types import Actor, RepositoryRef
-from .models import Agent, FactoryAutonomyPolicy, FactoryAutonomyWorkflow
+from .forges.types import Actor
+from .models import Agent
 
 INHERIT: Final[Literal["inherit"]] = "inherit"
 
@@ -143,31 +128,94 @@ def _require_identity(workflow: BoundWorkflow) -> None:
         raise ValueError(f"workflow_id must be an integer from 1 to {MAX_WORKFLOW_ID}")
 
 
-def _workflow_key(factory: uuid.UUID, workflow: BoundWorkflow) -> tuple[Any, ...]:
-    repository = workflow.repository
+def _same_workflow(left: BoundWorkflow, right: BoundWorkflow) -> bool:
     return (
-        FactoryAutonomyWorkflow.agent_id == factory,
-        FactoryAutonomyWorkflow.repo_kind == repository.kind,
-        FactoryAutonomyWorkflow.repo_host == repository.host,
-        FactoryAutonomyWorkflow.repo_project_id == repository.project_id,
-        FactoryAutonomyWorkflow.workflow_id == workflow.workflow_id,
+        left.repository.kind,
+        left.repository.host,
+        left.repository.project_id,
+        left.workflow_id,
+    ) == (
+        right.repository.kind,
+        right.repository.host,
+        right.repository.project_id,
+        right.workflow_id,
     )
 
 
-def _same_workflow(row: FactoryAutonomyWorkflow, workflow: BoundWorkflow) -> bool:
-    repository = workflow.repository
-    return (row.repo_kind, row.repo_host, row.repo_project_id, row.workflow_id) == (
-        repository.kind,
-        repository.host,
-        repository.project_id,
-        workflow.workflow_id,
+def _enabled_ci_triggers(
+    team: coworker_team_store.TeamReadback,
+) -> list[
+    tuple[
+        coworker_team_store.WorkTypeReadback,
+        coworker_team_store.TriggerReadback,
+        BoundWorkflow,
+    ]
+]:
+    entries: list[
+        tuple[
+            coworker_team_store.WorkTypeReadback,
+            coworker_team_store.TriggerReadback,
+            BoundWorkflow,
+        ]
+    ] = []
+    for work_type in team.work_types:
+        for trigger in work_type.triggers:
+            workflow = trigger.workflow
+            if trigger.trigger_kind == "ci_workflow" and trigger.enabled and workflow is not None:
+                entries.append((work_type, trigger, workflow))
+    entries.sort(
+        key=lambda item: (
+            item[2].repository.kind,
+            item[2].repository.host,
+            item[2].repository.project_id,
+            item[2].workflow_id,
+        )
     )
+    return entries
 
 
-def _effective(default_level: int, override_level: int | None, version: int) -> EffectivePolicy:
-    source: PolicySource = "default" if override_level is None else "override"
-    level = default_level if override_level is None else override_level
-    return EffectivePolicy(level=AutonomyLevel(level), version=version, source=source)
+def _matching_ci_work_type(
+    team: coworker_team_store.TeamReadback, workflow: BoundWorkflow
+) -> coworker_team_store.WorkTypeReadback | None:
+    for work_type, _trigger, stored in _enabled_ci_triggers(team):
+        if _same_workflow(stored, workflow):
+            return work_type
+    return None
+
+
+def _workflow_actor(
+    work_type: coworker_team_store.WorkTypeReadback,
+    team: coworker_team_store.TeamReadback,
+) -> Actor:
+    actor = work_type.updated_by or team.updated_by
+    if actor is not None:
+        return actor
+    return Actor(id="system", login="system")
+
+
+def _project_team(factory: uuid.UUID, team: coworker_team_store.TeamReadback) -> PolicyReadback:
+    return PolicyReadback(
+        factory=factory,
+        version=team.policy_version,
+        default=DefaultReadback(
+            level=team.default_autonomy_level,
+            updated_by=team.updated_by,
+            updated_at=team.updated_at,
+        ),
+        workflows=tuple(
+            WorkflowReadback(
+                workflow=workflow,
+                override=(
+                    INHERIT if work_type.autonomy_override is None else work_type.autonomy_override
+                ),
+                effective=work_type.effective,
+                enrolled_at=trigger.created_at,
+                updated_by=_workflow_actor(work_type, team),
+                updated_at=work_type.updated_at or team.updated_at or trigger.created_at,
+            )
+            for work_type, trigger, workflow in _enabled_ci_triggers(team)
+        ),
+    )
 
 
 async def _lock_factory(session: AsyncSession, factory: uuid.UUID) -> None:
@@ -176,56 +224,6 @@ async def _lock_factory(session: AsyncSession, factory: uuid.UUID) -> None:
     )
     if found is None:
         raise FactoryNotFound(str(factory))
-
-
-async def _policy_for_update(
-    session: AsyncSession, factory: uuid.UUID
-) -> Row[tuple[int, int]] | None:
-    result = await session.execute(
-        select(FactoryAutonomyPolicy.version, FactoryAutonomyPolicy.default_level)
-        .where(FactoryAutonomyPolicy.agent_id == factory)
-        .with_for_update()
-    )
-    return result.one_or_none()
-
-
-async def _insert_policy(
-    session: AsyncSession,
-    factory: uuid.UUID,
-    default_level: AutonomyLevel,
-    actor: Actor | None,
-) -> bool:
-    """Insert the factory's first policy row at version 1; False when one exists."""
-
-    values: dict[str, Any] = {
-        "agent_id": factory,
-        "default_level": int(default_level),
-        "version": 1,
-    }
-    if actor is not None:
-        values |= {
-            "updated_by_id": actor.id,
-            "updated_by_login": actor.login,
-            "updated_at": func.now(),
-        }
-    inserted = await session.scalar(
-        insert(FactoryAutonomyPolicy)
-        .values(**values)
-        .on_conflict_do_nothing(index_elements=[FactoryAutonomyPolicy.agent_id])
-        .returning(FactoryAutonomyPolicy.version)
-    )
-    return inserted is not None
-
-
-async def _bump(session: AsyncSession, factory: uuid.UUID, **values: Any) -> int:
-    version = await session.scalar(
-        update(FactoryAutonomyPolicy)
-        .where(FactoryAutonomyPolicy.agent_id == factory)
-        .values(version=FactoryAutonomyPolicy.version + 1, **values)
-        .returning(FactoryAutonomyPolicy.version)
-    )
-    assert version is not None  # the caller holds the row FOR UPDATE
-    return int(version)
 
 
 async def compare_and_set_in(
@@ -239,7 +237,7 @@ async def compare_and_set_in(
 
     It never commits or rolls back: the caller's transaction decides, so a
     decision surface can commit a policy change together with its own record.
-    The policy row stays locked until then. A conflict or an unchanged value
+    The team row stays locked until then. A conflict or an unchanged value
     writes nothing.
 
     Replaying a change that already committed, with the version it was sent
@@ -268,29 +266,23 @@ async def _set_default(
     actor: Actor,
 ) -> PolicyUpdated | PolicyConflict:
     await _lock_factory(session, factory)
-    policy = await _policy_for_update(session, factory)
-    current_version = 0 if policy is None else policy.version
-    if current_version != expected_version:
-        return PolicyConflict(current_version=current_version)
-    current_level = INITIAL_FACTORY_LEVEL if policy is None else policy.default_level
-    if current_level == level:
-        return PolicyUpdated(version=current_version)
-    if policy is None:
-        if await _insert_policy(session, factory, level, actor):
+    team_id = await coworker_team_store.lock_team_for_agent_in(session, factory, share=False)
+    if team_id is None:
+        if expected_version != 0:
+            return PolicyConflict(current_version=0)
+        ensured = await coworker_team_store.ensure_default_team_in(
+            session,
+            factory,
+            coworker_team_store.DefaultTeamSeed(default_level=level, actor=actor),
+        )
+        if ensured.created:
             return PolicyUpdated(version=1)
-        # Another first write committed after our read, so ours is stale.
-        raced = await _policy_for_update(session, factory)
-        assert raced is not None
-        return PolicyConflict(current_version=raced.version)
-    version = await _bump(
-        session,
-        factory,
-        default_level=int(level),
-        updated_by_id=actor.id,
-        updated_by_login=actor.login,
-        updated_at=func.now(),
+        await coworker_team_store.lock_team_in(session, ensured.team_id, share=False)
+        winner = await coworker_team_store.read_team_in(session, ensured.team_id)
+        return PolicyConflict(current_version=winner.policy_version)
+    return await coworker_team_store.set_default_autonomy_in(
+        session, team_id, level, expected_version, actor
     )
-    return PolicyUpdated(version=version)
 
 
 async def _set_override(
@@ -302,39 +294,20 @@ async def _set_override(
     actor: Actor,
 ) -> PolicyUpdated | PolicyConflict:
     await _lock_factory(session, factory)
-    policy = await _policy_for_update(session, factory)
-    stored = (
-        None
-        if policy is None
-        else (
-            await session.execute(
-                select(FactoryAutonomyWorkflow.override_level).where(
-                    *_workflow_key(factory, workflow)
-                )
-            )
-        ).one_or_none()
-    )
-    if policy is None or stored is None:
+    team_id = await coworker_team_store.lock_team_for_agent_in(session, factory, share=False)
+    if team_id is None:
         raise WorkflowNotEnrolled(f"{workflow!r} is not enrolled in factory {factory}")
-    if policy.version != expected_version:
-        return PolicyConflict(current_version=policy.version)
-    if stored.override_level == override:
-        return PolicyUpdated(version=policy.version)
-    await session.execute(
-        update(FactoryAutonomyWorkflow)
-        .where(*_workflow_key(factory, workflow))
-        .values(
-            override_level=None if override is None else int(override),
-            updated_by_id=actor.id,
-            updated_by_login=actor.login,
-            updated_at=func.now(),
-        )
+    team = await coworker_team_store.read_team_in(session, team_id)
+    work_type = _matching_ci_work_type(team, workflow)
+    if work_type is None:
+        raise WorkflowNotEnrolled(f"{workflow!r} is not enrolled in factory {factory}")
+    return await coworker_team_store.set_work_type_autonomy_in(
+        session, team_id, work_type.id, override, expected_version, actor
     )
-    return PolicyUpdated(version=await _bump(session, factory))
 
 
 class PostgresPolicySettings:
-    """``PolicySettings`` on the two policy tables, plus enrollment and readback."""
+    """``PolicySettings`` projected over co-worker teams, plus enrollment and readback."""
 
     def __init__(self, sessions: async_sessionmaker[AsyncSession]) -> None:
         self._sessions = sessions
@@ -342,38 +315,29 @@ class PostgresPolicySettings:
     async def resolve_in(
         self, session: AsyncSession, factory: uuid.UUID, workflow: BoundWorkflow
     ) -> EffectivePolicy:
-        readback = await read_policy_in(session, factory)
-        for entry in readback.workflows:
-            stored, requested = entry.workflow, workflow
-            if (
-                stored.workflow_id == requested.workflow_id
-                and stored.repository.kind == requested.repository.kind
-                and stored.repository.host == requested.repository.host
-                and stored.repository.project_id == requested.repository.project_id
-            ):
-                return entry.effective
-        raise WorkflowNotEnrolled(f"{workflow!r} is not enrolled in factory {factory}")
+        policy = await coworker_policy.resolve_work_type_policy_in(
+            session,
+            agent_id=factory,
+            work_type_id=None,
+            workflow=workflow,
+            lock="share",
+        )
+        if policy is None:
+            raise WorkflowNotEnrolled(f"{workflow!r} is not enrolled in factory {factory}")
+        return policy.effective
 
     async def resolve(self, factory: uuid.UUID, workflow: BoundWorkflow) -> EffectivePolicy:
         async with self._sessions() as session:
-            row = (
-                await session.execute(
-                    select(
-                        FactoryAutonomyPolicy.default_level,
-                        FactoryAutonomyPolicy.version,
-                        FactoryAutonomyWorkflow.override_level,
-                    )
-                    .join(
-                        FactoryAutonomyWorkflow,
-                        FactoryAutonomyWorkflow.agent_id == FactoryAutonomyPolicy.agent_id,
-                    )
-                    .where(*_workflow_key(factory, workflow))
-                )
-            ).one_or_none()
-        if row is None:
+            policy = await coworker_policy.resolve_work_type_policy_in(
+                session,
+                agent_id=factory,
+                work_type_id=None,
+                workflow=workflow,
+                lock="none",
+            )
+        if policy is None:
             raise WorkflowNotEnrolled(f"{workflow!r} is not enrolled in factory {factory}")
-        default_level, version, override_level = row
-        return _effective(default_level, override_level, version)
+        return policy.effective
 
     async def compare_and_set(
         self,
@@ -415,7 +379,7 @@ async def enroll_workflow_in(
 ) -> Enrollment:
     """Enroll the factory's one pilot CI workflow at the pilot override, once.
 
-    Runs inside the caller's open transaction and never commits; the policy
+    Runs inside the caller's open transaction and never commits; the team
     row stays locked ``FOR UPDATE`` until the caller's transaction ends.
     Refuses a repository no binding of ``forges`` lists
     (``RepositoryNotBound``) and a second, different workflow while one is
@@ -430,51 +394,37 @@ async def enroll_workflow_in(
     if not coworker_team_store.repository_bound(forges, workflow.repository):
         raise coworker_team_store.RepositoryNotBound(repr(workflow.repository))
     await _lock_factory(session, factory)
-    policy = await _policy_for_update(session, factory)
-    created_policy = policy is None and await _insert_policy(
-        session, factory, INITIAL_FACTORY_LEVEL, None
-    )
-    if created_policy:
-        version = 1
-    else:
-        # Either it existed, or a concurrent first write committed it.
-        policy = policy or await _policy_for_update(session, factory)
-        assert policy is not None
-        version = policy.version
-    enrolled = (
-        (
-            await session.execute(
-                select(FactoryAutonomyWorkflow).where(FactoryAutonomyWorkflow.agent_id == factory)
-            )
+    team_id = await coworker_team_store.lock_team_for_agent_in(session, factory, share=False)
+    if team_id is None:
+        ensured = await coworker_team_store.ensure_default_team_in(
+            session,
+            factory,
+            coworker_team_store.DefaultTeamSeed(
+                default_level=INITIAL_FACTORY_LEVEL,
+                policy_version=1,
+                ci_workflow=workflow,
+                ci_override=PILOT_CI_OVERRIDE,
+                actor=actor,
+            ),
         )
-        .scalars()
-        .all()
-    )
-    if any(_same_workflow(row, workflow) for row in enrolled):
-        return Enrollment(enrolled=False, version=version)
-    if enrolled:
+        if ensured.created:
+            return Enrollment(enrolled=True, version=1)
+        team_id = ensured.team_id
+        await coworker_team_store.lock_team_in(session, team_id, share=False)
+    team = await coworker_team_store.read_team_in(session, team_id)
+    enabled = _enabled_ci_triggers(team)
+    if any(_same_workflow(stored, workflow) for _wt, _trigger, stored in enabled):
+        return Enrollment(enrolled=False, version=team.policy_version)
+    if enabled:
         raise PilotWorkflowAlreadyEnrolled(str(factory))
-    repository = workflow.repository
-    await session.execute(
-        insert(FactoryAutonomyWorkflow).values(
-            agent_id=factory,
-            repo_kind=repository.kind,
-            repo_host=repository.host,
-            repo_project_id=repository.project_id,
-            repo_path=repository.path,
-            workflow_id=workflow.workflow_id,
-            override_level=int(PILOT_CI_OVERRIDE),
-            updated_by_id=actor.id,
-            updated_by_login=actor.login,
-        )
+    written = await coworker_team_store.enroll_ci_workflow_in(
+        session, team_id, workflow, PILOT_CI_OVERRIDE, actor, forges
     )
-    if not created_policy:
-        version = await _bump(session, factory)
-    return Enrollment(enrolled=True, version=version)
+    return Enrollment(enrolled=written.changed, version=written.team.policy_version)
 
 
 def _initial_readback(factory: uuid.UUID) -> PolicyReadback:
-    """What a factory with no policy row reads: the initial default at version 0."""
+    """What a factory with no team reads: the initial default at version 0."""
 
     return PolicyReadback(
         factory=factory,
@@ -487,76 +437,18 @@ def _initial_readback(factory: uuid.UUID) -> PolicyReadback:
 async def read_policy_in(session: AsyncSession, factory: uuid.UUID) -> PolicyReadback:
     """The factory's version, default and every enrolled workflow, as one snapshot.
 
-    Runs inside the caller's open transaction. The policy row is read ``FOR
-    SHARE``, so no write lands between it and the workflow rows; a caller
+    Runs inside the caller's open transaction. The team row is read ``FOR
+    SHARE``, so no write lands between it and its work types; a caller
     that already holds it ``FOR UPDATE`` reads its own uncommitted change.
     """
 
-    exists = await session.scalar(select(Agent.id).where(Agent.id == factory))
-    if exists is None:
-        raise FactoryNotFound(str(factory))
-    policy = (
-        await session.execute(
-            select(FactoryAutonomyPolicy)
-            .where(FactoryAutonomyPolicy.agent_id == factory)
-            .with_for_update(read=True)
-            .execution_options(populate_existing=True)
-        )
-    ).scalar_one_or_none()
-    if policy is None:
+    try:
+        team = await coworker_team_store.read_team_for_agent_in(session, factory)
+    except coworker_team_store.AgentNotFound:
+        raise FactoryNotFound(str(factory)) from None
+    if team is None:
         return _initial_readback(factory)
-    rows = (
-        (
-            await session.execute(
-                select(FactoryAutonomyWorkflow)
-                .where(FactoryAutonomyWorkflow.agent_id == factory)
-                .order_by(
-                    FactoryAutonomyWorkflow.repo_kind,
-                    FactoryAutonomyWorkflow.repo_host,
-                    FactoryAutonomyWorkflow.repo_project_id,
-                    FactoryAutonomyWorkflow.workflow_id,
-                )
-                .execution_options(populate_existing=True)
-            )
-        )
-        .scalars()
-        .all()
-    )
-    default_by = (
-        None
-        if policy.updated_by_id is None or policy.updated_by_login is None
-        else Actor(id=policy.updated_by_id, login=policy.updated_by_login)
-    )
-    return PolicyReadback(
-        factory=factory,
-        version=policy.version,
-        default=DefaultReadback(
-            level=AutonomyLevel(policy.default_level),
-            updated_by=default_by,
-            updated_at=policy.updated_at,
-        ),
-        workflows=tuple(
-            WorkflowReadback(
-                workflow=BoundWorkflow(
-                    repository=RepositoryRef(
-                        kind=row.repo_kind,
-                        host=row.repo_host,
-                        project_id=row.repo_project_id,
-                        path=row.repo_path,
-                    ),
-                    workflow_id=row.workflow_id,
-                ),
-                override=(
-                    INHERIT if row.override_level is None else AutonomyLevel(row.override_level)
-                ),
-                effective=_effective(policy.default_level, row.override_level, policy.version),
-                enrolled_at=row.enrolled_at,
-                updated_by=Actor(id=row.updated_by_id, login=row.updated_by_login),
-                updated_at=row.updated_at,
-            )
-            for row in rows
-        ),
-    )
+    return _project_team(factory, team)
 
 
 async def readback_at_in(session: AsyncSession, factory: uuid.UUID, version: int) -> PolicyReadback:

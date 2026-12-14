@@ -504,6 +504,13 @@ async def create_publication(
 
     if record_scope is not None:
         await record_scope(deployment.agent_id, workspace_conversation_id)
+    conversations = fence_key_forms(workspace_conversation_id)
+    locked_scope_policy = await factory_publication_scope.lock_scope_policy(
+        session,
+        agent_id=deployment.agent_id,
+        conversations=conversations,
+        request_id=data.work_item_request_id,
+    )
     owned_request = await _refuse_fenced_work_item(
         session,
         agent_id=deployment.agent_id,
@@ -520,9 +527,10 @@ async def create_publication(
         session,
         request=owned_request,
         agent_id=deployment.agent_id,
-        conversations=fence_key_forms(workspace_conversation_id),
+        conversations=conversations,
         base_sha=data.base_sha,
         patch=patch,
+        locked_policy=locked_scope_policy,
     )
     lineage = await select_thread_publication_lineage(
         session,
