@@ -579,7 +579,39 @@ describe("WiredAgentDetail — bundle tree (item 4)", () => {
     // SKILL.md is still present so the existing edit/deploy path is not lost.
     expect(screen.getAllByText("skills/deal-desk/SKILL.md").length).toBeGreaterThan(0);
   });
+
+  it("pretty-prints the bundle manifest stored as one line of JSON", async () => {
+    renderDetail();
+    expect(await screen.findByTestId("agent-detail-name")).toBeInTheDocument();
+
+    await userEvent.click(await findFileTab(".claude-plugin/plugin.json"));
+    expect(screen.getByTestId("file-view").textContent).toBe(
+      '{\n  "name": "deal-desk",\n  "version": "v0.1.0"\n}',
+    );
+  });
+
+  it("renders bundle text that is not valid JSON unchanged", async () => {
+    const raw = '{"name": "broken",\n  "version": ';
+    vi.mocked(getVersionFiles).mockResolvedValue({
+      files: [
+        { path: "skills/deal-desk/SKILL.md", content: "---\nname: deal-desk\ndescription: d\n---\n# body" },
+        { path: "evals/notes.json", content: raw },
+      ],
+    });
+    renderDetail();
+    expect(await screen.findByTestId("agent-detail-name")).toBeInTheDocument();
+
+    await userEvent.click(await findFileTab("evals/notes.json"));
+    expect(screen.getByTestId("file-view").textContent).toBe(raw);
+  });
 });
+
+async function findFileTab(path: string): Promise<HTMLElement> {
+  const tabs = await screen.findAllByTestId("file-tab");
+  const tab = tabs.find((t) => t.textContent === path);
+  if (!tab) throw new Error(`no file tab for ${path}`);
+  return tab;
+}
 
 describe("WiredAgentDetail — promote-to-prod (item 6)", () => {
   it("promotes the dev-active version to prod on confirm, then refreshes", async () => {
