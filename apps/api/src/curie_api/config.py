@@ -792,6 +792,11 @@ class Settings(BaseSettings):
     # boot refuses it (#3725). enabled is the off-switch, not this field.
     resume_reconciler_interval_seconds: int = Field(default=30, gt=0)
     resume_reconciler_grace_seconds: int = 900
+    # An owed wake resolved longer ago than this is settled without a wake
+    # (#6310): past the worker's done-marker retention (``idempotency_ttl_s``,
+    # one day) a replay of a turn that ran and lost its mark would run again.
+    # Keep it at or below that retention and above the grace.
+    resume_reconciler_max_age_seconds: int = Field(default=86400, gt=0)
     resume_reconciler_batch_limit: int = 100
 
     # Dead-lettered resume backstop (#532): each reconciler pass first scans the

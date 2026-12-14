@@ -286,6 +286,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         app.state.resume_queue,
         interval_seconds=settings.resume_reconciler_interval_seconds,
         grace_seconds=settings.resume_reconciler_grace_seconds,
+        max_age_seconds=settings.resume_reconciler_max_age_seconds,
         batch_limit=settings.resume_reconciler_batch_limit,
         dead_letter_scan_limit=settings.resume_dead_letter_scan_limit,
         identity_runtime=identity_runtime(app.state),

@@ -1111,6 +1111,8 @@ class MailAdapter:
         ref = self.state.approval_ref_for(approval_id) or ref
         if settled.decision is None:
             text = "This approval expired before anyone answered it."
+        elif settled.decision == "withdrawn":
+            text = "This request was withdrawn by its requester before anyone answered it."
         else:
             text = f"This request was {settled.decision}"
             if settled.resolver:

@@ -31,6 +31,7 @@ const STATUS_FILTERS: [string, string][] = [
   ["approved", "Approved"],
   ["rejected", "Rejected"],
   ["expired", "Expired"],
+  ["withdrawn", "Withdrawn"],
   ["all", "All"],
 ];
 
@@ -43,6 +44,7 @@ function statusColor(status: string): string {
     case "rejected":
       return C.failure;
     case "expired":
+    case "withdrawn":
       return C.mutedStatus;
     default:
       return C.mutedStatus;

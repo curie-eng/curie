@@ -490,6 +490,32 @@ def expired_approval_card(
     )
 
 
+def withdrawn_approval_card(
+    *, summary: str, requested_by: str = ""
+) -> tuple[str, list[dict[str, Any]]]:
+    """The approval card rebuilt in its WITHDRAWN form (#6310).
+
+    The requester withdrew the request through its connector, so nobody
+    decided it and no resolver is named. Like the expired form, the actions
+    block is dropped and a line states why the card can no longer be answered.
+    """
+
+    from curie_channel_gateway.slack.approval_actions import (
+        settled_approval_card,
+        settled_card_header,
+    )
+
+    return settled_approval_card(
+        summary=_truncate(_approval_summary(summary), _APPROVAL_SUMMARY_MAX),
+        requested_by=requested_by,
+        verdict=(
+            "This request was withdrawn by its requester and can no longer be"
+            " approved or rejected."
+        ),
+        header=settled_card_header("withdrawn"),
+    )
+
+
 # --- Deliberate progress (ADR-0130) -----------------------------------------------
 
 # Every block of a card, and every block of a milestone, starts with its prefix.

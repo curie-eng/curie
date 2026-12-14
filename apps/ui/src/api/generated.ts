@@ -3976,6 +3976,31 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/connector-proofs/approval-withdrawal": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Withdraw Approval
+         * @description Settle the pending approval this connector's preparation ticket created.
+         *
+         *     Authenticated with the registration's proxy assertion. The body repeats the
+         *     ticket's tenant, agent and connector and names its nonce. An identical retry
+         *     after a lost response answers the same committed withdrawal again. Another
+         *     terminal outcome is 409 with its ``status``; nothing is ever overwritten.
+         */
+        post: operations["withdraw_approval_v1_connector_proofs_approval_withdrawal_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/connector-proofs/exchange": {
         parameters: {
             query?: never;
@@ -6779,7 +6804,7 @@ export interface components {
              * Status
              * @enum {string}
              */
-            status: "pending" | "approved" | "rejected" | "expired";
+            status: "pending" | "approved" | "rejected" | "expired" | "withdrawn";
         };
         /**
          * ApprovalCreateOut
@@ -6890,7 +6915,7 @@ export interface components {
              * Status
              * @enum {string}
              */
-            status: "pending" | "approved" | "rejected" | "expired";
+            status: "pending" | "approved" | "rejected" | "expired" | "withdrawn";
         };
         /**
          * ApprovalCreationResponseV2
@@ -6928,7 +6953,7 @@ export interface components {
              * Status
              * @enum {string}
              */
-            status: "pending" | "approved" | "rejected" | "expired";
+            status: "pending" | "approved" | "rejected" | "expired" | "withdrawn";
         };
         /**
          * ApprovalDmDeliveryV1
@@ -7504,6 +7529,50 @@ export interface components {
             address: string;
             /** Kind */
             kind: string;
+        };
+        /**
+         * ApprovalWithdrawalRequest
+         * @description The exact request a connector issued, named by its own preparation ticket.
+         *
+         *     ``tenant_id``, ``agent_id`` and ``connector`` repeat the ticket's signed
+         *     claims and must equal the authenticated registration's; ``nonce`` is the
+         *     ticket's single-use nonce, which the approval stored at creation. Nothing
+         *     here selects by resource, message text or recency (#6310).
+         */
+        ApprovalWithdrawalRequest: {
+            /**
+             * Agent Id
+             * Format: uuid
+             */
+            agent_id: string;
+            /** Connector */
+            connector: string;
+            /** Nonce */
+            nonce: string;
+            /**
+             * Tenant Id
+             * Format: uuid
+             */
+            tenant_id: string;
+        };
+        /**
+         * ApprovalWithdrawalResponse
+         * @description The request's terminal state after a withdrawal.
+         *
+         *     ``withdrawn`` is the only success state, whether this call or an earlier
+         *     identical one settled it.
+         */
+        ApprovalWithdrawalResponse: {
+            /**
+             * Resolved At
+             * Format: date-time
+             */
+            resolved_at: string;
+            /**
+             * Status
+             * @constant
+             */
+            status: "withdrawn";
         };
         /**
          * ApproverTicketCeiling
@@ -25527,6 +25596,39 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["ApprovalRedemptionResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    withdraw_approval_v1_connector_proofs_approval_withdrawal_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ApprovalWithdrawalRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApprovalWithdrawalResponse"];
                 };
             };
             /** @description Validation Error */
