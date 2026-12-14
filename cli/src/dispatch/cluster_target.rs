@@ -27,6 +27,7 @@ impl ClusterTargetSources {
                 | "remediation-policy"
                 | "remediation"
                 | "remediation-qualification"
+                | "coworker-teams"
         ) {
             let Some((_, leaf_matches)) = action_matches.subcommand() else {
                 return Self::default();
@@ -178,6 +179,10 @@ pub(crate) fn cluster_action_target(action: &ClusterAction) -> (Option<&str>, Op
             (Some(conn.namespace.as_str()), Some(conn.release.as_str()))
         }
         ClusterAction::RemediationQualification { verb } => {
+            let conn = verb.conn();
+            (Some(conn.namespace.as_str()), Some(conn.release.as_str()))
+        }
+        ClusterAction::CoworkerTeams { verb } => {
             let conn = verb.conn();
             (Some(conn.namespace.as_str()), Some(conn.release.as_str()))
         }
@@ -352,6 +357,11 @@ pub(crate) fn retarget_cluster_action(
             replace(&mut conn.release, &release);
         }
         ClusterAction::RemediationQualification { verb } => {
+            let conn = verb.conn_mut();
+            replace(&mut conn.namespace, &namespace);
+            replace(&mut conn.release, &release);
+        }
+        ClusterAction::CoworkerTeams { verb } => {
             let conn = verb.conn_mut();
             replace(&mut conn.namespace, &namespace);
             replace(&mut conn.release, &release);

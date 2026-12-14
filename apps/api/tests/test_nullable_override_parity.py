@@ -103,6 +103,7 @@ KNOWN_BODY_MODULES = frozenset(
         "curie_api.schemas.connectors",
         "curie_api.schemas.console",
         "curie_api.schemas.control",
+        "curie_api.schemas.coworker_teams",
         "curie_api.schemas.deployments",
         "curie_api.schemas.evals",
         "curie_api.schemas.factory_autonomy",
