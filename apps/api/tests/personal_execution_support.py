@@ -310,6 +310,10 @@ def move_agent_to_tenant(agent_id: UUID, tenant_id: UUID) -> None:
     """Re-home an agent the API created, with every row the write path scopes."""
 
     async def body(session: AsyncSession) -> None:
+        await session.execute(
+            text("DELETE FROM curie.coworker_team_members WHERE agent_id = :agent"),
+            {"agent": agent_id},
+        )
         for table, column in (
             ("agents", "id"),
             ("agent_channels", "agent_id"),
