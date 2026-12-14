@@ -340,6 +340,29 @@ def test_a_ref_less_post_is_acked_with_the_reply_owner_it_landed_on(
     assert post_event(url, reply_post("A note from the platform."))[1] == {"ref": "msg-1"}
 
 
+def test_a_withdrawal_sends_its_follow_up_and_reopens_the_asking_reply(
+    mail: MailState, ingress: IngressState, approvals_adapter: MailAdapter, url: str
+) -> None:
+    """#6310: a withdrawn card is settled like any other outcome. The follow-up
+    names no resolver, a late answer is not resolved, and the resumed turn's
+    reply reaches the asking message."""
+
+    reference = _ask(mail, approvals_adapter, url)
+
+    assert post_event(url, settled_card(CARD_REF, decision="withdrawn"))[0] == 200
+    assert mail.replies_to("msg-1")[-1] == (
+        "This request was withdrawn by its requester before anyone answered it."
+    )
+
+    _reply(mail, approvals_adapter, "msg-2", "APPROVE", reference=reference)
+    assert ingress.resolves == []
+
+    status, ack = post_event(url, update("Stopped.", reply_ref=None))
+    assert (status, ack) == (200, {"ref": "msg-1"})
+    assert post_event(url, completed("ev-2", reply_ref=ack["ref"]))[0] == 200
+    assert mail.replies_to("msg-1")[-1].startswith("Stopped.")
+
+
 def test_concurrent_settlements_send_one_follow_up(
     mail: MailState, approvals_adapter: MailAdapter, url: str
 ) -> None:

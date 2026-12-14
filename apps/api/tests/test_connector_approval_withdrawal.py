@@ -15,6 +15,7 @@ import base64
 import json
 import uuid
 from concurrent.futures import ThreadPoolExecutor
+from datetime import timedelta
 from types import SimpleNamespace
 from typing import Any
 
@@ -402,6 +403,41 @@ def test_concurrent_expiry_and_withdrawal_keep_the_expiry(
     assert again.json() == {"detail": {"code": "approval_settled", "status": "expired"}}
 
 
+def test_a_deadline_that_passes_during_the_lock_wait_keeps_the_expiry(
+    withdrawal_case: SimpleNamespace, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The deadline is judged on the clock read once the row lock is held.
+
+    The row is still pending and before its deadline when the withdrawal
+    locates it. The lock wait (a concurrent writer holding the row) ends after
+    the deadline, so the withdrawal must report the expiry and change nothing.
+    """
+    from curie_api import connector_withdrawal
+
+    case = withdrawal_case
+    waiting, other = _two_requests(case, 2)
+    deadline = approval_row(waiting["id"])["expires_at"]
+    clock = [deadline - timedelta(seconds=1)]
+    locked = connector_withdrawal._locked
+
+    async def lock_after_the_deadline(*args: Any, **kwargs: Any) -> Any:
+        row = await locked(*args, **kwargs)
+        clock[0] = deadline + timedelta(seconds=1)
+        return row
+
+    monkeypatch.setattr(connector_withdrawal, "_now", lambda: clock[0])
+    monkeypatch.setattr(connector_withdrawal, "_locked", lock_after_the_deadline)
+
+    response = withdraw(case, waiting)
+
+    assert response.status_code == 409, response.text
+    assert response.json() == {"detail": {"code": "approval_settled", "status": "expired"}}
+    still_pending(waiting["id"])
+    assert actions(waiting["id"], "withdrawn") == []
+    no_wake(case, waiting["id"])
+    still_pending(other["id"])
+
+
 def test_the_request_body_is_closed() -> None:
     from curie_api.schemas.connectors import ApprovalWithdrawalRequest
 
@@ -515,6 +551,55 @@ def test_a_withdrawal_wake_lost_to_a_restart_reaches_the_turn_once(
         QueuedTurn.model_validate_json(fields["payload"]).event_id != resume_event_id(row["id"])
         for _, fields in case.valkey.xrange(case.stream) if "payload" in fields
     )
+
+
+def test_a_wake_appended_before_a_restart_lost_its_mark_is_one_event(
+    withdrawal_case: SimpleNamespace, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """#6310: the wake reached the stream, then the process died before ``resumed_at``.
+
+    The reconciler cannot tell that wake from a lost one, so after the restart
+    it appends the withdrawal turn again, as it does for an answer or an expiry
+    in the same window. Both copies carry the one deterministic resume event id
+    for this approval, which is what the worker claims and marks done, so the
+    suspended turn runs once (``apps/worker/tests/test_connector_withdrawal_resume.py``
+    delivers both copies). The owed resume is then settled and nothing more is
+    appended.
+    """
+    from curie_api import connector_withdrawal
+
+    case = withdrawal_case
+    row, other = _two_requests(case, 2)
+
+    async def died_before_the_mark(*_: Any, **__: Any) -> None:
+        raise ConnectionError("process stopped before resumed_at committed")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(
+            connector_withdrawal.approvals_crud, "mark_approval_resumed", died_before_the_mark,
+        )
+        response = withdraw(case, row)
+    assert response.status_code == 200, response.text
+    first = published(case, row["id"])
+    assert rows(row["dedupe_key"])[0]["resumed_at"] is None
+
+    passes: list[int] = []
+
+    async def restarted(stores: SimpleNamespace) -> None:
+        reconciler = ResumeReconciler(
+            stores.factory, stores.queue, interval_seconds=1, grace_seconds=0, batch_limit=10,
+        )
+        passes.append(await reconciler.reconcile_once())
+        passes.append(await reconciler.reconcile_once())
+
+    entries = with_stores(case, restarted)
+    assert passes == [1, 0]
+    assert len(entries) == 1, entries
+    copies = [QueuedTurn.model_validate_json(f["payload"]) for f in (first, entries[0][1])]
+    assert {turn.event_id for turn in copies} == {resume_event_id(row["id"])}
+    assert all(turn.text.startswith("[approval withdrawn]") for turn in copies)
+    assert rows(row["dedupe_key"])[0]["resumed_at"] is not None
+    no_wake(case, other["id"])
 
 
 def _resume_context_for(case: SimpleNamespace, row: dict[str, Any], token: str) -> Any:

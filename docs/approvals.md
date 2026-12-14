@@ -722,13 +722,18 @@ approvals are kept, and a sealed approval is resealed in the same commit.
 The card stops working at once. Approving or rejecting it, from Slack, email, the CLI or
 the console, is refused `409` with "the request was withdrawn by its requester and can no
 longer be resolved", and no grant can be registered or redeemed, because only an
-approved request carries one.
+approved request carries one. When the session resumes, the worker settles the posted
+card in its withdrawn form: a Slack card is headed `Withdrawn`, loses its buttons and names
+no resolver, and an email card gets one follow-up saying the requester withdrew it.
 
 The suspended session receives one platform-authored turn that begins `[approval
 withdrawn]`, tells the model not to perform the gated action, and carries no grant. It
-uses the same resume event as an answer or an expiry, so a redelivery of the finished turn
-is absorbed. If the API stops between the commit and that wake, the resume reconciler
-publishes it once after the restart; a connector retry never publishes a second wake.
+uses the same resume event id as an answer or an expiry, which the worker claims and marks
+done, so the turn runs once. If the API stops between the commit and that wake, the resume
+reconciler publishes it after the restart. If the API stops after the wake reached the
+stream but before it was recorded, the reconciler appends a second copy, exactly as it
+does for an answer or an expiry in that window; the copy carries the same event id and
+runs nothing. A connector retry never publishes a wake.
 
 ## Delivering the card to the selected approver's DM (ADR 0272)
 

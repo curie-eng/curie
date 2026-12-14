@@ -66,6 +66,8 @@ def test_the_withdrawal_resume_ends_the_turn_once_without_escalation(make_harnes
             resume = _resume_turn(
                 _withdrawal_text(), thread=thread, approval_id="appr-1", author="system",
             )
+            # The API commits the withdrawn row before it publishes the wake.
+            reader.resolve("appr-1")
 
             await h.kernel.process_event(resume)
 
@@ -75,8 +77,18 @@ def test_the_withdrawal_resume_ends_the_turn_once_without_escalation(make_harnes
             assert h.sink.last_text == "Acknowledged the withdrawal."
             assert h.runner.opened.count(resume.text) == 1
             assert await h.kernel._markers.is_terminal(resume.event_id)
-            # Nobody decided, so the card is never stamped approved or expired.
-            assert h.sink.card_updates == []
+
+            # The copy a restarted API re-appends (same event id) runs nothing.
+            await h.kernel.process_event(resume.model_copy())
+            assert [c.outcome for c in h.sink.completions] == outcomes
+            assert h.runner.opened.count(resume.text) == 1
+            # The posted card settles in its withdrawn form: buttons gone, no resolver.
+            assert len(h.sink.card_updates) == 1
+            _channel, _ts, message, _endpoint, settled = h.sink.card_updates[0]
+            assert message.text == "Refund order 42"
+            assert settled is not None
+            assert (settled.decision, settled.resolver, settled.note) == ("withdrawn", None, None)
+            assert not await h.async_redis.exists(h.config.approval_card_key("appr-1"))
 
     asyncio.run(go())
 

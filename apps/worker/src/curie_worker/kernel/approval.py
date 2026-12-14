@@ -351,11 +351,13 @@ def _settled_outcome(
 ) -> tuple[SettledOutcome, datetime | None] | None:
     """A resolved record's outcome to stamp and its decision time (#1084).
 
-    None for any record that is not approved or rejected: a pending one has no
-    verdict, and an expiry names no decision, so its caller settles it apart.
+    None for any record that is not approved, rejected or withdrawn: a pending
+    one has no verdict, and an expiry names no decision, so its caller settles
+    it apart. A withdrawal (#6310) names no resolver: the requester withdrew it,
+    and nobody approved or rejected it.
     """
 
-    if record.status not in ("approved", "rejected"):
+    if record.status not in ("approved", "rejected", "withdrawn"):
         return None
     return (
         SettledOutcome(

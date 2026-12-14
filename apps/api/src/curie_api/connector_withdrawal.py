@@ -186,12 +186,13 @@ def settle_withdrawn(
 
 async def _withdraw_sealed(
     factory: Any, valkey: Any, runtime: HttpInvocationRuntime, approval_id: uuid.UUID,
-    registration: HostedConnectorRegistration, nonce: str, now: datetime,
+    registration: HostedConnectorRegistration, nonce: str,
 ) -> Withdrawal:
     """Status, seal and audit commit together under the identity writer."""
     async with identity_fence.mutation(factory, valkey) as writer:
         async with writer.begin():
             row = await _locked(writer, approval_id, registration, nonce)
+            now = _now()
             saved = verified_capsule(runtime, row)
             if saved is None:
                 raise WithdrawalRefused(503, "authority_unavailable")
@@ -215,12 +216,13 @@ async def _withdraw_sealed(
 
 async def _withdraw_legacy(
     factory: Any, runtime: HttpInvocationRuntime | None, approval_id: uuid.UUID,
-    registration: HostedConnectorRegistration, nonce: str, now: datetime,
+    registration: HostedConnectorRegistration, nonce: str,
 ) -> Withdrawal:
     """An unsealed row, classified under the identity reader lock it commits in."""
     async with factory() as session, session.begin():
         await identity_fence.lock_identity_reader(session)
         row = await _locked(session, approval_id, registration, nonce)
+        now = _now()
         if row.identity_context is not None:
             # Sealed since it was located: the sealing owner must change it.
             raise WithdrawalRefused(503, "authority_unavailable")
@@ -264,14 +266,13 @@ async def _withdraw(
                 select(Approval.identity_context.is_not(None)).where(Approval.id == approval_id)
             )
         )
-    now = _now()
     if sealed:
         if type(runtime) is not HttpInvocationRuntime:
             raise WithdrawalRefused(503, "authority_unavailable")
         return await _withdraw_sealed(
-            factory, state.valkey, runtime, approval_id, registration, request.nonce, now,
+            factory, state.valkey, runtime, approval_id, registration, request.nonce,
         )
-    return await _withdraw_legacy(factory, runtime, approval_id, registration, request.nonce, now)
+    return await _withdraw_legacy(factory, runtime, approval_id, registration, request.nonce)
 
 
 async def publish_withdrawal_wake(state: Any, approval: Approval) -> None:
