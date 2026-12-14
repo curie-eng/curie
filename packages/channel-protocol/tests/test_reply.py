@@ -346,3 +346,237 @@ def test_the_reply_models_are_exported_in_the_committed_schema() -> None:
         "TurnCompleted",
     ):
         assert name in defs, f"{name} is missing from the exported channel-protocol schema"
+
+
+# --- reply wire 1.6: structured approval_status (ADR 0309) ----------------------
+
+_APPROVAL = "5f0c2a8e-1d7b-4c3e-9a61-2b7f0d4e8c19"
+_DELIVERY = "00000000-0000-4000-8000-000000000016"
+
+
+def _status(**overrides: object) -> dict[str, object]:
+    base: dict[str, object] = {
+        "approval_id": _APPROVAL,
+        "approval_state": "pending",
+        "sequence": 1,
+    }
+    base.update(overrides)
+    return base
+
+
+def _body(**fields: object) -> dict[str, object]:
+    body: dict[str, object] = {
+        "version": "1.6",
+        "event": "reply.update",
+        "target": _target().model_dump(),
+    }
+    body.update(fields)
+    return body
+
+
+def _refusal(body: dict[str, object]) -> list[str]:
+    with pytest.raises(ValidationError) as caught:
+        _EVENTS.validate_python(body)
+    return [error["type"] for error in caught.value.errors()]
+
+
+def test_approval_status_wire_version_is_1_6() -> None:
+    from channel_protocol.reply import APPROVAL_STATUS_REPLY_WIRE_VERSION
+
+    assert APPROVAL_STATUS_REPLY_WIRE_VERSION == "1.6"
+
+
+def test_approval_status_update_models_every_adr_field() -> None:
+    from channel_protocol.reply import ApprovalStatusUpdate
+
+    assert list(ApprovalStatusUpdate.model_fields) == [
+        "approval_id",
+        "request_id",
+        "approval_state",
+        "grant_state",
+        "approver_display_name",
+        "resource",
+        "level",
+        "duration",
+        "sequence",
+    ]
+
+
+def test_approval_status_pause_notice_round_trips() -> None:
+    event = _EVENTS.validate_python(
+        _body(text="Awaiting approval.", pending_approval_id=_APPROVAL, approval_status=_status())
+    )
+    assert isinstance(event, ReplyUpdate)
+    assert event.approval_status is not None
+    assert event.approval_status.approval_state == "pending"
+    assert _round_trip(event) == event
+    assert "delivery_id" not in json.loads(event.model_dump_json())
+
+
+def test_approval_status_pause_notice_accepts_a_plain_notice() -> None:
+    # The plain_notice and text_mode gates extend to 1.6.
+    event = _EVENTS.validate_python(
+        _body(
+            text="Approval requested from an approver.",
+            text_mode="plain",
+            plain_notice={"before": "Approval requested from an approver."},
+            pending_approval_id=_APPROVAL,
+            approval_status=_status(),
+        )
+    )
+    assert isinstance(event, ReplyUpdate)
+    assert event.text_mode == "plain"
+
+
+def test_approval_status_only_update_round_trips_with_no_answer_fields() -> None:
+    event = _EVENTS.validate_python(
+        _body(
+            delivery_id=_DELIVERY,
+            approval_status=_status(
+                approval_state="approved", approver_display_name="Ada Example", sequence=2
+            ),
+        )
+    )
+    wire = json.loads(event.model_dump_json())
+    assert wire["approval_status"]["approval_state"] == "approved"
+    # The 1.0 answer fields stay null, as on a 1.1 progress body; every newer
+    # answer field is omitted.
+    assert wire["text"] is None and wire["message"] is None
+    assert not {"pending_approval_id", "text_mode", "plain_notice", "progress"} & set(wire)
+    assert _round_trip(event) == event
+
+
+def test_approval_status_grant_state_rides_only_on_approved() -> None:
+    event = _EVENTS.validate_python(
+        _body(
+            delivery_id=_DELIVERY,
+            approval_status=_status(approval_state="approved", grant_state="applied", sequence=3),
+        )
+    )
+    assert isinstance(event, ReplyUpdate)
+    for state in ("pending", "rejected", "withdrawn", "expired"):
+        assert "approval_status_shape" in _refusal(
+            _body(
+                delivery_id=_DELIVERY,
+                approval_status=_status(approval_state=state, grant_state="applied", sequence=2),
+            )
+        ), state
+
+
+@pytest.mark.parametrize(
+    ("fields", "code"),
+    [
+        pytest.param(
+            {"delivery_id": _DELIVERY, "approval_status": _status(sequence=0)},
+            "approval_status_shape",
+            id="sequence-zero",
+        ),
+        pytest.param(
+            {
+                "text": "x",
+                "pending_approval_id": _APPROVAL,
+                "delivery_id": _DELIVERY,
+                "approval_status": _status(),
+            },
+            "approval_status_shape",
+            id="pause-notice-with-delivery-id",
+        ),
+        pytest.param(
+            {"text": "x", "pending_approval_id": _APPROVAL,
+             "approval_status": _status(approval_state="approved")},
+            "approval_status_shape",
+            id="pause-notice-not-pending",
+        ),
+        pytest.param(
+            {"text": "x", "approval_status": _status()},
+            "approval_status_shape",
+            id="pause-notice-without-pending-approval-id",
+        ),
+        pytest.param(
+            {"text": "", "pending_approval_id": _APPROVAL, "approval_status": _status()},
+            "approval_status_shape",
+            id="pause-notice-empty-text",
+        ),
+        pytest.param(
+            {"text": "x", "text_mode": "verbatim", "pending_approval_id": _APPROVAL,
+             "approval_status": _status()},
+            "approval_status_shape",
+            id="pause-notice-verbatim",
+        ),
+        pytest.param(
+            {"approval_status": _status(approval_state="expired", sequence=2)},
+            "approval_status_shape",
+            id="status-only-without-delivery-id",
+        ),
+        pytest.param({"text": "x"}, "reply_wire_version", id="1-6-without-approval-status"),
+    ],
+)
+def test_approval_status_shape_refusals(fields: dict[str, object], code: str) -> None:
+    assert code in _refusal(_body(**fields))
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [
+        {"text": "Approved."},
+        {"message": {"version": "1.0", "text": "x"}},
+        {"settled": {"requested_by": "U1"}},
+        {"nav": {"label": "Back", "command": "/back"}},
+        {"text_mode": "plain"},
+        {"plain_notice": {"before": "x"}},
+        {"pending_approval_id": _APPROVAL},
+        {"message_mode": "replace"},
+    ],
+    ids=lambda extra: next(iter(extra)),
+)
+def test_approval_status_only_update_is_never_an_answer(extra: dict[str, object]) -> None:
+    body = _body(
+        delivery_id=_DELIVERY,
+        approval_status=_status(approval_state="rejected", sequence=2),
+        **extra,
+    )
+    assert "approval_status_not_an_answer" in _refusal(body)
+
+
+@pytest.mark.parametrize("version", ["1.0", "1.4", "1.5"])
+def test_approval_status_requires_reply_wire_1_6(version: str) -> None:
+    body = _body(text="Awaiting approval.", approval_status=_status())
+    body["version"] = version
+    if version == "1.5":
+        body["pending_approval_id"] = _APPROVAL
+    if version == "1.4":
+        body["text_mode"] = "plain"
+    assert "reply_wire_version" in _refusal(body)
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        {"event": "turn.status", "status": ""},
+        {"event": "reply.post", "message": {"version": "1.0", "text": "x"}, "requested_by": "U1"},
+        {"event": "turn.completed", "event_id": "evt-1", "outcome": "delivered"},
+    ],
+    ids=lambda body: body["event"],
+)
+def test_approval_status_wire_is_refused_on_every_other_event(body: dict[str, object]) -> None:
+    assert _refusal({"version": "1.6", "target": _target().model_dump(), **body}) == [
+        "reply_wire_version"
+    ]
+
+
+def test_approval_status_absent_keeps_the_1_5_pause_body_byte_identical() -> None:
+    # A 1.5 binding's pause notice serializes exactly as before 1.6 existed:
+    # the new key is omitted, never sent as null.
+    event = ReplyUpdate(
+        version="1.5",
+        event="reply.update",
+        target=_target(),
+        text="Awaiting approval.",
+        pending_approval_id=_APPROVAL,
+    )
+    assert event.model_dump_json() == (
+        '{"version":"1.5","target":{"kind":"email","address":"agent@example.test",'
+        '"conversation_id":"thread-9","reply_ref":"msg_abc123"},"event":"reply.update",'
+        '"text":"Awaiting approval.","message":null,"settled":null,"nav":null,'
+        f'"pending_approval_id":"{_APPROVAL}"}}'
+    )
