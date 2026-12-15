@@ -68,7 +68,7 @@ See [installation details](factory-quickstart-reference.md#install-curie).
 
 ## Prepare an isolated trial
 
-Enter a model key and use the documented default models for its provider:
+Enter a model key and use the models this guide selects for its provider:
 
 ```bash
 read -r -s -p "Model API key: " CURIE_CREDENTIALS
@@ -76,7 +76,7 @@ printf '\n'
 export CURIE_CREDENTIALS
 case "$CURIE_CREDENTIALS" in
   sk-ant-*) CURIE_MODEL=claude-sonnet-5-5; CURIE_REVIEWER_MODEL=claude-opus-5-5 ;;
-  sk-or-*) CURIE_MODEL=z-ai/glm-5.3-flash; CURIE_REVIEWER_MODEL=openai/gpt-6.1-sol ;;
+  sk-or-*) CURIE_MODEL=deepseek/deepseek-v4.1-flash-1214; CURIE_REVIEWER_MODEL=openai/gpt-6.2-sol ;;
   *) printf 'Use an Anthropic or OpenRouter key.\n'; false ;;
 esac
 ```
