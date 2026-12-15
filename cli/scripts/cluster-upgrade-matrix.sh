@@ -61,6 +61,10 @@ MIGRATION_CRASH_WATCH_SECONDS="${CURIE_MIGRATION_CRASH_WATCH_SECONDS:-240}"
 # How long the by-name interruption polls for the Job's NotFound confirmation
 # before it refuses the retry (#5895). Also overridable for focused checks.
 MIGRATION_CRASH_GONE_SECONDS="${CURIE_MIGRATION_CRASH_GONE_SECONDS:-30}"
+# How long the first upgrade gets to exit on its own after the crash. CI
+# measured 89-119s; the bound only turns a hang into a failure inside the
+# 45 minute shard budget and is never a kill-and-retry trigger.
+MIGRATION_CRASH_EXIT_SECONDS="${CURIE_MIGRATION_CRASH_EXIT_SECONDS:-900}"
 KUBECTL_CONTEXT_ARGS=()
 HELM_CONTEXT_ARGS=()
 APPLY_KILL_PID=""
@@ -541,17 +545,19 @@ run_self_test() {
         /migration_crash_interrupt_once "\$pid"/ { interrupt=NR }
         /capture_hook_startup_evidence/ { if (interrupt && !refused) evidence=NR }
         /not observed running/ { if (evidence) refused=NR }
-        /SECONDS \+ 120/ { if (refused) bound=NR }
-        /terminate_tree "\$pid"/ { if (bound) kill=NR }
-        /recover_killed_upgrade_ownership/ { if (kill) owner=NR }
-        /recover_helm_lock/ { if (owner) lock=NR }
-        /migration-crash-retry/ { if (lock) retry=NR }
+        /SECONDS \+ MIGRATION_CRASH_EXIT_SECONDS/ { if (refused) bound=NR }
+        /terminate_tree "\$pid"/ { if (bound && !hung) stop=NR }
+        /still running/ { if (stop) hung=NR }
+        /recover_killed_upgrade_ownership|recover_helm_lock|kill -9/ { recovered=1 }
+        /wait "\$pid"/ { if (hung) waited=NR }
+        /migration-crash-first/ { if (waited) first=NR }
+        /migration-crash-retry/ { if (first) retry=NR }
         /migration_crash_retry_receipt/ { if (retry) receipt=NR }
-        END { exit receipt ? 0 : 1 }
+        END { exit (receipt && !recovered) ? 0 : 1 }
     '; then
-        log "migration-crash bounds the interrupted upgrade wait and requires the retry receipt"
+        log "migration-crash waits for the interrupted upgrade to exit on its own and requires the retry receipt"
     else
-        log "self-test: migration-crash must watch only a Running schema-migrate Job via migration_crash_interrupt_once, retain startup evidence when none is observed, wait at most 120s for the interrupted upgrade, terminate it and recover ownership and the helm lock before retrying, and require the retry receipt"
+        log "self-test: migration-crash must watch only a Running schema-migrate Job via migration_crash_interrupt_once, retain startup evidence when none is observed, let the interrupted upgrade exit on its own (a hang past MIGRATION_CRASH_EXIT_SECONDS fails the scenario with no retry and no kill recovery), keep its output, and require the retry receipt"
         failed=1
     fi
     if awk '/^interrupt_observed_schema_migrate\(\)/,/^}/' "$script_path" | awk '
@@ -1404,8 +1410,23 @@ exit 0
 EOF
         cat >"$crash_bin/curie" <<'EOF'
 #!/bin/bash
+state="$CURIE_CRASH_STATE"
 printf '%s\n' "$*" >>"$CURIE_CRASH_INVOKES"
-cat "$CURIE_CRASH_STATE/upgrade.json"
+if [[ -f "$state/no-deployed" ]]; then
+    # What Helm 3.16 leaves when SIGTERM lands after it superseded the old
+    # revision but before it recorded the new one deployed.
+    printf '%s\n' '{"error":"release t2590 has no deployed revision; its newest, revision 2, is failed. Roll back to a known-good revision with `curie cluster rollback --revision N`","fix":null}'
+    exit 1
+fi
+if [[ -f "$state/slow-upgrade" && "$(wc -l <"$CURIE_CRASH_INVOKES")" -eq 1 ]]; then
+    # A healthy upgrade that finishes on its own once the harness clock passes
+    # CURIE_CRASH_SLOW_SECONDS. A signal before then is the harness killing it.
+    trap 'touch "$state/no-deployed" "$state/signalled"; exit 143' TERM INT
+    while (( $(wc -l <"$state/clock" 2>/dev/null || echo 0) < CURIE_CRASH_SLOW_SECONDS )); do
+        sleep 0.01
+    done
+fi
+cat "$state/upgrade.json"
 EOF
         chmod +x "$crash_bin/kubectl" "$crash_bin/helm" "$crash_bin/docker" \
             "$crash_bin/kind" "$crash_bin/curie"
@@ -1587,7 +1608,9 @@ PY
             : >"$CURIE_CRASH_DELETED"
             : >"$CURIE_CRASH_INVOKES"
             : >"$CURIE_CRASH_LOG"
-            rm -f "$crash_state/ns-gone" "$crash_state/delete-fail" "$crash_state/lookup-fail"
+            rm -f "$crash_state/ns-gone" "$crash_state/delete-fail" "$crash_state/lookup-fail" \
+                "$crash_state/slow-upgrade" "$crash_state/no-deployed" "$crash_state/signalled" \
+                "$crash_state/clock"
             EXCLUSIVE_KIND_TAG=""
             cp "$crash_state/upgrade-success.json" "$crash_state/upgrade.json"
         }
@@ -1751,6 +1774,72 @@ PY
             log "migration-crash interrupts one running Job and takes the retry receipt"
         else
             log "self-test: migration-crash must interrupt exactly one running Job once, retry twice, and take the receipt"
+            failed=1
+        fi
+        # The Job delete is the only injected crash. Helm ends its hook wait on
+        # the Deleted event and the upgrade finishes on its own, measured at
+        # 89-119s on CI. One that needs 150s on the harness clock must still
+        # be left to finish: a signal in Helm's commit window leaves no
+        # deployed revision and the retry refuses.
+        crash_reset
+        cp "$crash_state/jobs-pods-full.json" "$crash_state/jobs-pods.json"
+        cp "$crash_state/pods-running.json" "$crash_state/pods.json"
+        cp "$crash_state/api-pods-match.json" "$crash_state/api-pods.json"
+        cp "$crash_state/worker-pods-match.json" "$crash_state/worker-pods.json"
+        touch "$crash_state/slow-upgrade"
+        crash_ev="$crash_probe/ev-slow"
+        rm -rf "$crash_ev"
+        mkdir -p "$crash_ev"
+        EVIDENCE_DIR="$crash_ev"
+        crash_rc=0
+        (
+            export CURIE_CRASH_SLOW_SECONDS=150
+            # One harness second per poll, counted where the stub can read it.
+            sleep() {
+                SECONDS=$((SECONDS + 1))
+                printf '.\n' >>"$crash_state/clock"
+                command sleep 0.01
+            }
+            run_migration_crash
+        ) >"$crash_probe/slow.out" 2>"$crash_probe/slow.err" || crash_rc=$?
+        if (( crash_rc == 0 )) \
+            && ! [[ -e "$crash_state/signalled" ]] \
+            && [[ "$(wc -l <"$CURIE_CRASH_INVOKES")" -eq 2 ]] \
+            && [[ -f "$crash_ev/migration-crash-first.json" ]] \
+            && grep -q 'exited on its own with 0' "$crash_probe/slow.err"; then
+            log "migration-crash leaves a slow first upgrade to finish on its own"
+        else
+            log "self-test: migration-crash must not signal a first upgrade that finishes on its own after 150s (rc=$crash_rc signalled=$([[ -e "$crash_state/signalled" ]] && echo yes || echo no)): $(tail -n 3 "$crash_probe/slow.err" | tr '\n' ' ')"
+            failed=1
+        fi
+        # A first upgrade still running at the deadline hung: the scenario
+        # fails with evidence and never retries over whatever the stop left.
+        crash_reset
+        cp "$crash_state/jobs-pods-full.json" "$crash_state/jobs-pods.json"
+        cp "$crash_state/pods-running.json" "$crash_state/pods.json"
+        touch "$crash_state/slow-upgrade"
+        crash_ev="$crash_probe/ev-hung"
+        rm -rf "$crash_ev"
+        mkdir -p "$crash_ev"
+        EVIDENCE_DIR="$crash_ev"
+        crash_rc=0
+        (
+            export CURIE_CRASH_SLOW_SECONDS=100000
+            MIGRATION_CRASH_EXIT_SECONDS=200
+            sleep() {
+                SECONDS=$((SECONDS + 1))
+                printf '.\n' >>"$crash_state/clock"
+                command sleep 0.01
+            }
+            run_migration_crash
+        ) >"$crash_probe/hung.out" 2>"$crash_probe/hung.err" || crash_rc=$?
+        if (( crash_rc != 0 )) \
+            && grep -q 'still running 200s after the crash' "$crash_probe/hung.err" \
+            && [[ "$(wc -l <"$CURIE_CRASH_INVOKES")" -eq 1 ]] \
+            && [[ -f "$crash_ev/migration-crash-hung.txt" ]]; then
+            log "migration-crash fails a hung first upgrade without retrying"
+        else
+            log "self-test: migration-crash must fail a first upgrade still running at its deadline, keep evidence, and not retry (rc=$crash_rc)"
             failed=1
         fi
         # A created (never running) Job is not crash proof: no interruption,
@@ -3507,29 +3596,24 @@ run_migration_crash() {
         kubectl_ns get jobs,pods -o wide >"$EVIDENCE_DIR/migration-crash-timeout.txt" 2>&1 || true
         die "schema-migrate Job was not observed running; refusing a no-op retry as crash proof"
     fi
-    # helm blocks ~900s on the deleted hook Job. Give the interrupted upgrade
-    # 120s to fail on its own, then kill it and recover what the kill leaves.
-    local exit_deadline=$((SECONDS + 120))
+    # The Job delete is the whole injected crash. Helm ends a hook wait on the
+    # Job's Deleted event, so the upgrade carries on and exits by itself. A
+    # signal would land in whatever phase it had reached, and one in Helm's
+    # commit window leaves no deployed revision. Never signal it; a first
+    # upgrade still running at the deadline hung, which fails the scenario.
+    local exit_deadline=$((SECONDS + MIGRATION_CRASH_EXIT_SECONDS))
     while (( SECONDS < exit_deadline )) && kill -0 "$pid" 2>/dev/null; do
         sleep 1
     done
     if kill -0 "$pid" 2>/dev/null; then
+        kubectl_ns get jobs,pods -o wide >"$EVIDENCE_DIR/migration-crash-hung.txt" 2>&1 || true
+        helm_ns history "$RELEASE" >>"$EVIDENCE_DIR/migration-crash-hung.txt" 2>&1 || true
         terminate_tree "$pid"
-        local kill_deadline=$((SECONDS + 30))
-        while (( SECONDS < kill_deadline )) && kill -0 "$pid" 2>/dev/null; do
-            sleep 1
-        done
-        if kill -0 "$pid" 2>/dev/null; then
-            kill -9 "$pid" 2>/dev/null || true
-        fi
-        wait "$pid" || status=$?
-        log "first migration-crash upgrade terminated after 120s (exit $status); recovering ownership and helm lock"
-        recover_killed_upgrade_ownership
-        recover_helm_lock
-    else
-        wait "$pid" || status=$?
-        log "first migration-crash upgrade exited on its own with $status"
+        die "first migration-crash upgrade still running ${MIGRATION_CRASH_EXIT_SECONDS}s after the crash; refusing to kill it into an arbitrary phase and retry"
     fi
+    wait "$pid" || status=$?
+    record_upgrade_json "migration-crash-first"
+    log "first migration-crash upgrade exited on its own with $status"
     log "first migration-crash upgrade exited $status; retrying"
     set +e
     cluster_upgrade "0.10.0" "$CHART_0100" --forward-only
