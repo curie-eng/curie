@@ -24,7 +24,14 @@ Schema: https://github.com/linear/linear/blob/master/packages/sdk/src/schema.gra
 (``Issue.comments``, ``Comment.id/body/createdAt/user``,
 ``Mutation.commentCreate(input: CommentCreateInput!)`` and
 ``Mutation.commentUpdate(id: String!, input: CommentUpdateInput!)``, each
-answering a ``CommentPayload { success comment }``).
+answering a ``CommentPayload { success comment }``, and
+``Mutation.commentDelete(id: String!)`` answering a ``DeletePayload``).
+
+Linear stores a comment body as its own document and answers the markdown it
+rendered back, so a write counts only when the body it answers still ends in
+this marker and digest. Otherwise the next lookup could not find the comment
+and the next status would post a second one: an unconfirmed new comment is
+deleted and the write raises `Unavailable`.
 """
 
 from __future__ import annotations
@@ -59,12 +66,17 @@ query CurieComments($id: String!, $first: Int, $after: String) {
 """
 COMMENT_CREATE = """
 mutation CurieCommentCreate($input: CommentCreateInput!) {
-  commentCreate(input: $input) { success comment { id createdAt } }
+  commentCreate(input: $input) { success comment { id createdAt body } }
 }
 """
 COMMENT_UPDATE = """
 mutation CurieCommentUpdate($id: String!, $input: CommentUpdateInput!) {
-  commentUpdate(id: $id, input: $input) { success comment { id createdAt } }
+  commentUpdate(id: $id, input: $input) { success comment { id createdAt body } }
+}
+"""
+COMMENT_DELETE = """
+mutation CurieCommentDelete($id: String!) {
+  commentDelete(id: $id) { success }
 }
 """
 
@@ -104,6 +116,15 @@ def parse(text: str) -> tuple[str, str, str] | None:
     if matched is None:
         return None
     return matched.group(1), matched.group(2), head.rstrip()
+
+
+def _keeps(comment: Any, marker: str, body: str) -> bool:
+    """Whether the body Linear answered for a written comment still ends in
+    ``marker`` and the digest of ``body``."""
+
+    text = comment.get("body") if isinstance(comment, dict) else None
+    parsed = parse(text) if isinstance(text, str) else None
+    return parsed is not None and parsed[:2] == (marker, digest(body))
 
 
 def linear_time(value: Any) -> datetime | None:
@@ -180,6 +201,8 @@ class LinearMarkedComments:
             written = payload.get("comment")
             if not isinstance(written, dict) or written.get("id") != comment.id:
                 raise Unavailable("comment_update")
+            if not _keeps(written, marker, body):
+                raise Unavailable("comment_update")
             return UpsertResult(
                 comment=MarkedComment(
                     id=comment.id, target=target, body=body, created_at=comment.created_at
@@ -195,6 +218,11 @@ class LinearMarkedComments:
         created = payload.get("comment")
         comment_id = created.get("id") if isinstance(created, dict) else None
         if not isinstance(comment_id, str) or not comment_id:
+            raise Unavailable("comment_create")
+        if not _keeps(created, marker, body):
+            await self._transport.mutate(
+                COMMENT_DELETE, {"id": comment_id}, field="commentDelete", what="comment_delete"
+            )
             raise Unavailable("comment_create")
         return UpsertResult(
             comment=MarkedComment(

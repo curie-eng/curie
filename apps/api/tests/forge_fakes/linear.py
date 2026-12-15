@@ -15,7 +15,7 @@ completedAt canceledAt creator team labels history comments
 previousIdentifiers``), ``IssueHistory`` (``id createdAt actorId actor
 botActor addedLabelIds removedLabelIds toStateId``), ``Comment`` (``id body
 createdAt user botActor``), ``User`` (``id displayName app url``), and the
-``commentCreate``, ``commentUpdate``, ``issueAddLabel``, ``issueRemoveLabel``,
+``commentCreate``, ``commentUpdate``, ``commentDelete``, ``issueAddLabel``, ``issueRemoveLabel``,
 ``issueLabelCreate`` and ``attachmentCreate`` mutations with their
 ``success`` payloads. Connections page Relay style with ``first``/``after``
 and ``pageInfo { hasNextPage endCursor }``
@@ -95,6 +95,7 @@ WRITES = frozenset(
     {
         "CurieCommentCreate",
         "CurieCommentUpdate",
+        "CurieCommentDelete",
         "CurieAddLabel",
         "CurieRemoveLabel",
         "CurieCreateLabel",
@@ -255,6 +256,7 @@ class LinearFake:
         self.writes = 0
         self.keys: set[str] = {token}
         self.forbid_writes = False
+        self.rewrite_comment: Callable[[str], str] | None = None
         self.bot = self.add_user(bot_id, BOT_NAME, username=BOT_USERNAME, app=False)
         self.creator = self.add_user(linear_id("user", 1), "Ada Creator")
         self._ids = itertools.count(1)
@@ -751,17 +753,37 @@ class LinearFake:
         ]
         return {"issueLabels": self._page(nodes, variables)}
 
+    def _stored(self, body: str) -> str:
+        """The body Linear keeps for a written one: as given, unless a test
+        set `rewrite_comment` to stand for Linear rendering it differently."""
+
+        return body if self.rewrite_comment is None else self.rewrite_comment(body)
+
     def _op_CurieCommentCreate(self, variables: dict[str, Any]) -> dict[str, Any]:  # noqa: N802
         given = variables["input"]
         issue = self._visible(given.get("issueId"))
-        comment_id = self.add_comment(issue, self.bot, str(given["body"]))
+        comment_id = self.add_comment(issue, self.bot, self._stored(str(given["body"])))
         comment = next(c for c in issue.comments if c.id == comment_id)
         return {
             "commentCreate": {
                 "success": True,
-                "comment": {"id": comment.id, "createdAt": linear_time(comment.created_ms)},
+                "comment": {
+                    "id": comment.id,
+                    "createdAt": linear_time(comment.created_ms),
+                    "body": comment.body,
+                },
             }
         }
+
+    def _op_CurieCommentDelete(self, variables: dict[str, Any]) -> dict[str, Any]:  # noqa: N802
+        for issue in self.issues.values():
+            for comment in issue.comments:
+                if comment.id == variables.get("id"):
+                    if comment.user is not self.bot:
+                        raise _Refused("Only the author can delete a comment")
+                    issue.comments.remove(comment)
+                    return {"commentDelete": {"success": True}}
+        raise _Refused("Entity not found: Comment")
 
     def _op_CurieCommentUpdate(self, variables: dict[str, Any]) -> dict[str, Any]:  # noqa: N802
         for issue in self.issues.values():
@@ -769,13 +791,14 @@ class LinearFake:
                 if comment.id == variables.get("id"):
                     if comment.user is not self.bot:
                         raise _Refused("Only the author can edit a comment")
-                    comment.body = str(variables["input"]["body"])
+                    comment.body = self._stored(str(variables["input"]["body"]))
                     return {
                         "commentUpdate": {
                             "success": True,
                             "comment": {
                                 "id": comment.id,
                                 "createdAt": linear_time(comment.created_ms),
+                                "body": comment.body,
                             },
                         }
                     }

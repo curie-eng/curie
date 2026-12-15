@@ -88,6 +88,45 @@ async def test_a_linear_status_comment_drops_core_html_comments(fake: LinearFake
     assert again.written is False
 
 
+def _drop_marker_line(body: str) -> str:
+    """Linear keeping a body without its last paragraph, the marker line."""
+
+    return body.rstrip().rpartition("\n")[0]
+
+
+@pytest.mark.anyio
+async def test_a_new_linear_comment_that_loses_its_marker_is_deleted_and_refused(
+    fake: LinearFake,
+) -> None:
+    issue = fake.seed_issue("Ticket")
+    target = ReplyTarget.on_issue(fake.ref(issue))
+    comments = _tracker(fake).marked_comments
+    fake.rewrite_comment = _drop_marker_line
+
+    for _attempt in range(2):
+        with pytest.raises(Unavailable):
+            await comments.upsert_marked(target, MARKER, "Queued.")
+        assert fake.own_comments(issue) == []
+
+    fake.rewrite_comment = None
+    created = await comments.upsert_marked(target, MARKER, "Queued.")
+    assert created.written is True
+    (own,) = fake.own_comments(issue)
+    assert own.id == created.comment.id
+
+
+@pytest.mark.anyio
+async def test_an_edit_that_loses_the_linear_marker_is_refused(fake: LinearFake) -> None:
+    issue = fake.seed_issue("Ticket")
+    target = ReplyTarget.on_issue(fake.ref(issue))
+    comments = _tracker(fake).marked_comments
+    await comments.upsert_marked(target, MARKER, "Queued.")
+    fake.rewrite_comment = _drop_marker_line
+
+    with pytest.raises(Unavailable):
+        await comments.upsert_marked(target, MARKER, "Running.")
+
+
 @pytest.mark.anyio
 async def test_a_person_who_pastes_the_linear_marker_is_never_edited(fake: LinearFake) -> None:
     issue = fake.seed_issue("Ticket")
