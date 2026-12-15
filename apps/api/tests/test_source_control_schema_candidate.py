@@ -84,7 +84,8 @@ def test_candidate_requires_deploy_notices_after_ledger_schema(resource: str) ->
     # Channel turn records require 0212.
     # Co-worker teams and work types (ADR 0307) require 0213 and 0214.
     # Reply wire 1.6 opt-in and the approval status outbox (ADR 0309) require 0215.
-    assert window == {"schema_min": "0215", "schema_head": "0215"}
+    # The Linear tracker kind and text status comment ids require 0216.
+    assert window == {"schema_min": "0216", "schema_head": "0216"}
 
 
 @pytest.mark.parametrize("field", ["cargo", "chart", "app"])
@@ -115,7 +116,7 @@ def test_new_candidate_has_its_own_window_and_append_only_revision() -> None:
     assert data["windows"].get("0.14.2") == {"schema_min": "0123", "schema_head": "0123"}
     assert data["windows"].get("0.14.3") == {"schema_min": "0140", "schema_head": "0140"}
     assert data["windows"].get("0.14.4") == {"schema_min": "0140", "schema_head": "0140"}
-    assert data["revisions"][-89:] == [
+    assert data["revisions"][-90:] == [
         "0098",
         "0099",
         "0100",
@@ -205,6 +206,7 @@ def test_new_candidate_has_its_own_window_and_append_only_revision() -> None:
         "0213",
         "0214",
         "0215",
+        "0216",
     ]
     kinds = json.loads((ROOT / "apps/api/src/curie_api/revision_kinds.json").read_text())
     assert kinds["0102"] == "expand"
@@ -327,7 +329,7 @@ def test_released_0076_startup_refuses_without_migrating_then_candidate_starts(
                 pass
         assert current_revision() == "0100"
         command.upgrade(alembic_config(), load_window().schema_head)
-        assert current_revision() == "0215"
+        assert current_revision() == "0216"
         with TestClient(create_app()) as client:
             response = client.get("/health")
             assert response.status_code == 200
@@ -368,7 +370,7 @@ def test_both_train_heads_upgrade_without_losing_existing_rows(
 
     command.upgrade(alembic_config(), "head")
 
-    assert current_revision() == "0215"
+    assert current_revision() == "0216"
     assert sql_dicts("SELECT name FROM curie.agents WHERE id = :id", {"id": agent_id}) == [
         {"name": "acme-retained"}
     ]

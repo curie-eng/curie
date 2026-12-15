@@ -35,6 +35,7 @@ COVERED = frozenset(
         "memory",
         "memory-minimal",
         "jira-github",
+        "linear-github",
         "memory-tracker+bitbucket-cloud",
         "memory-tracker+bitbucket-dc",
         "gitlab",

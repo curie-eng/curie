@@ -39,6 +39,10 @@ def test_a_native_tracker_is_refused_with_another_forge(tracker: str, code_host:
         (types.JIRA_CLOUD, types.GITLAB),
         (types.JIRA_CLOUD, types.BITBUCKET_CLOUD),
         (types.JIRA_CLOUD, types.BITBUCKET_DC),
+        (types.LINEAR, types.GITHUB),
+        (types.LINEAR, types.GITLAB),
+        (types.LINEAR, types.BITBUCKET_CLOUD),
+        (types.LINEAR, types.BITBUCKET_DC),
     ],
 )
 def test_allowed_pairings_are_accepted(tracker: str, code_host: str) -> None:
@@ -52,6 +56,9 @@ def test_allowed_pairings_are_accepted(tracker: str, code_host: str) -> None:
     [
         (types.BITBUCKET_CLOUD, types.BITBUCKET_CLOUD),
         (types.JIRA_CLOUD, types.JIRA_CLOUD),
+        (types.LINEAR, types.LINEAR),
+        (types.GITHUB, types.LINEAR),
+        (types.LINEAR, types.JIRA_CLOUD),
         ("svn", types.GITHUB),
     ],
 )
@@ -103,3 +110,20 @@ def test_an_undeclared_operation_is_refused() -> None:
 
 def test_the_default_in_memory_pair_is_valid() -> None:
     validate_pairing(InMemoryTracker(), InMemoryCodeHost())
+
+
+def test_the_linear_tracker_declaration_passes_a_tracker_only_pairing() -> None:
+    import httpx
+    from curie_api.forges.linear.tracker import LinearTracker
+    from forge_fakes.linear import BINDING_NAME, TRACKER_NAME, linear_registry
+
+    registry = linear_registry()
+    tracker = registry.binding_tracker(TRACKER_NAME).for_binding(
+        httpx.AsyncClient(), registry.binding(BINDING_NAME)
+    )
+    assert isinstance(tracker, LinearTracker)
+    required = validate_pairing(tracker, InMemoryCodeHost())
+    assert Operation.USER_CAN_WRITE not in required.code_host
+    assert tracker.capabilities[Operation.DEPENDENCIES] is Support.UNSUPPORTED
+    assert tracker.capabilities[Operation.GROUP_MEMBERSHIP] is Support.UNSUPPORTED
+    assert tracker.capabilities[Operation.LINK_PULL_REQUEST] is Support.SUPPORTED

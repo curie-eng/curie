@@ -14,7 +14,9 @@ registry from the install's `ForgesConfig`, over the Jira fake
 (`forge_fakes/jira.py`) through ASGI; the code host is the real GitHub adapter
 over `GitHubRepositoryFake`, and a second code host is the real Bitbucket Data
 Center adapter over `BitbucketDcFake`. The pass gets that one HTTP client, Postgres is
-real, and the App's installation mint is `fake_installation_tokens`.
+real, and the App's installation mint is `fake_installation_tokens` The Linear
+cases at the end run the same pass over the real Linear adapter and the Linear
+GraphQL fake (`forge_fakes/linear.py`).
 Placeholder identifiers only.
 """
 
@@ -41,6 +43,7 @@ from curie_api.main import create_app
 from fastapi.testclient import TestClient
 from forge_fakes import bitbucket_dc
 from forge_fakes import jira as jira_fake
+from forge_fakes import linear as linear_fake
 from forge_fakes.github import (
     INSTALLATION_ID,
     REPO,
@@ -2221,3 +2224,393 @@ def test_missing_status_comment_does_not_undo_cancellation(
     reads = len(intake.jira.requests)
     intake.client.portal.call(sync_status)
     assert len(intake.jira.requests) == reads
+
+# --- Linear (#6111) -----------------------------------------------------------------
+
+LINEAR_STARTER_ID = "00000000-0000-4000-8000-000000000a11"
+LINEAR_OUTSIDER_ID = "00000000-0000-4000-8000-000000000a22"
+LINEAR_BINDING = linear_fake.BINDING_NAME
+
+
+class _LinearByHost(httpx.AsyncBaseTransport):
+    """The Linear endpoint to the Linear fake, every other host to the GitHub fake."""
+
+    def __init__(self, linear: linear_fake.LinearFake, github: _GitHub) -> None:
+        self._linear = httpx.ASGITransport(app=linear.app)
+        self._github = httpx.MockTransport(github.handle)
+
+    async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+        if request.url.netloc.decode() == linear_fake.API_HOST:
+            return await self._linear.handle_async_request(request)
+        return await self._github.handle_async_request(request)
+
+
+def _linear_document(**binding: Any) -> dict[str, Any]:
+    document = forges_document()
+    document["trackers"].append(linear_fake.linear_tracker_entry())
+    entry = linear_fake.linear_binding(accounts=(LINEAR_STARTER_ID,), **binding)
+    entry["repos"][0].update({"project_id": str(REPO_ID), "path": REPO, "code_host": "github"})
+    document["bindings"] = [entry]
+    return document
+
+
+@dataclass
+class LinearIntake:
+    client: TestClient
+    linear: linear_fake.LinearFake
+    github: _GitHub
+    starter: linear_fake.LinearUser
+    outsider: linear_fake.LinearUser
+    due: dict[str, float] = field(default_factory=dict)
+    clock: float = 10_000.0
+
+    def transport(self) -> httpx.AsyncBaseTransport:
+        return _LinearByHost(self.linear, self.github)
+
+    def agent(self) -> uuid.UUID:
+        created = self.client.post(
+            "/agents",
+            headers={"X-API-Key": get_settings().api_key},
+            json={
+                "name": f"acme-linear-{uuid.uuid4().hex[:8]}",
+                "repo_full_name": REPO,
+                "channel": {"kind": "linear", "address": LINEAR_BINDING},
+            },
+        )
+        assert created.status_code == 201, created.text
+        return uuid.UUID(created.json()["id"])
+
+    def run(self, *, advance: float) -> None:
+        from curie_api import factory_tracker_intake
+
+        self.clock += advance
+
+        async def go() -> None:
+            engine = create_async_engine(get_settings().database_url)
+            try:
+                maker = async_sessionmaker(engine, expire_on_commit=False)
+                async with httpx.AsyncClient(transport=self.transport()) as client:
+                    await factory_tracker_intake.poll_trackers(
+                        maker, get_settings(), client, due=self.due, clock=self.clock
+                    )
+            finally:
+                await engine.dispose()
+
+        asyncio.run(go())
+
+    def poll(self) -> None:
+        self.run(advance=60.0)
+
+    def sweep(self) -> None:
+        self.run(advance=SWEEP + 60.0)
+
+
+@pytest.fixture
+def linear_intake(
+    make_intake: Callable[[dict[str, Any]], Intake],
+) -> LinearIntake:
+    built = make_intake(_linear_document())
+    linear = linear_fake.LinearFake(page_cap=2)
+    return LinearIntake(
+        client=built.client,
+        linear=linear,
+        github=built.github,
+        starter=linear.add_user(LINEAR_STARTER_ID, "Ada Starter"),
+        outsider=linear.add_user(LINEAR_OUTSIDER_ID, "Oscar Outsider"),
+    )
+
+
+def _linear_items(issue: linear_fake.LinearIssue) -> list[dict[str, Any]]:
+    return _rows(
+        "SELECT id, agent_id, tracker_host, tracker_scope_id, tracker_display_key, "
+        "repository_project_id, repository_path, trigger_label, cancelled_at "
+        "FROM curie.work_items WHERE tracker_kind = 'linear' AND tracker_issue_id = :id",
+        {"id": issue.id},
+    )
+
+
+def _linear_cursor() -> str | None:
+    rows = _rows(
+        "SELECT etags FROM curie.factory_poll_cursors WHERE tracker_kind = 'linear' "
+        "AND tracker_host = :host AND tracker_scope_id = :scope",
+        {"host": linear_fake.WEB_HOST, "scope": linear_fake.ORG_ID},
+    )
+    if not rows:
+        return None
+    value = (rows[0]["etags"] or {}).get(f"marked:{LABEL}")
+    return None if value is None else str(value)
+
+
+def _linear_issue(intake: LinearIntake, title: str = "Widget parser drops the last field") -> Any:
+    return intake.linear.seed_issue(title, "Parsing a three-field line yields two fields.")
+
+
+def test_a_linear_selection_admits_one_work_item_across_pages_and_replays(
+    linear_intake: LinearIntake,
+) -> None:
+    intake = linear_intake
+    agent = intake.agent()
+    issues = [_linear_issue(intake, f"Ticket {n}") for n in range(3)]
+    events = [intake.linear.add_label(issue, LABEL, intake.starter) for issue in issues]
+    intake.linear.repeat_next_issue_listing(issues[0])
+
+    intake.poll()
+
+    for issue, event in zip(issues, events, strict=True):
+        [item] = _linear_items(issue)
+        assert item["agent_id"] == agent
+        assert (item["tracker_host"], item["tracker_scope_id"]) == (
+            linear_fake.WEB_HOST,
+            linear_fake.ORG_ID,
+        )
+        assert item["tracker_display_key"] == issue.identifier
+        assert (item["repository_project_id"], item["repository_path"]) == (str(REPO_ID), REPO)
+        assert item["trigger_label"] == LABEL
+        [request] = _requests(item["id"])
+        assert request["objective"].splitlines()[0] == (
+            f"https://{linear_fake.WEB_HOST}/{linear_fake.URL_KEY}/issue/{issue.identifier}"
+        )
+        assert request["requester"] == f"linear:{LINEAR_STARTER_ID}:Ada Starter"
+        assert (request["reply_kind"], request["reply_address"]) == ("linear", LINEAR_BINDING)
+        assert request["reply_conversation_id"] == f"issue-{issue.id}"
+        assert event
+    saved = _linear_cursor()
+    assert saved is not None
+    # Admission writes nothing on Linear: the status comment is the sync's.
+    assert intake.linear.writes == 0
+
+    intake.poll()
+    intake.sweep()
+    intake.sweep()
+
+    for issue in issues:
+        [item] = _linear_items(issue)
+        assert len(_requests(item["id"])) == 1
+
+
+def test_a_moved_linear_issue_keeps_one_work_item_and_a_current_link(
+    linear_intake: LinearIntake,
+) -> None:
+    intake = linear_intake
+    intake.agent()
+    issue = _linear_issue(intake)
+    intake.linear.add_label(issue, LABEL, intake.starter)
+    intake.poll()
+    [before] = _linear_items(issue)
+    assert before["tracker_display_key"] == "ENG-1"
+
+    intake.linear.move_issue(issue, linear_fake.OTHER_TEAM_KEY)
+    intake.sweep()
+
+    [after] = _linear_items(issue)
+    assert after["id"] == before["id"]
+    assert after["tracker_display_key"] == "OPS-1"
+    assert len(_requests(after["id"])) == 1
+
+    intake.linear.remove_label(issue, LABEL, intake.starter)
+    intake.poll()
+    intake.linear.advance(5)
+    intake.linear.add_label(issue, LABEL, intake.starter)
+    intake.poll()
+    [again] = _linear_items(issue)
+    assert again["id"] == before["id"]
+    rows = _requests(again["id"])
+    assert len(rows) == 2
+    assert rows[-1]["objective"].splitlines()[0] == (
+        f"https://{linear_fake.WEB_HOST}/{linear_fake.URL_KEY}/issue/OPS-1"
+    )
+
+
+@pytest.mark.parametrize("who", ["outsider", "factory", "app", "bot_actor"])
+def test_a_linear_selection_without_start_authority_admits_nothing(
+    linear_intake: LinearIntake, who: str
+) -> None:
+    intake = linear_intake
+    intake.agent()
+    issue = _linear_issue(intake)
+    if who == "outsider":
+        intake.linear.add_label(issue, LABEL, intake.outsider)
+    elif who == "factory":
+        intake.linear.add_label(issue, LABEL, intake.linear.bot)
+    elif who == "app":
+        app = intake.linear.add_user("00000000-0000-4000-8000-000000000a33", "Zap", app=True)
+        intake.linear.add_label(issue, LABEL, app)
+    else:
+        intake.linear.add_label(issue, LABEL, None, bot_actor={"type": "workflow"})
+
+    intake.poll()
+    intake.sweep()
+
+    assert _linear_items(issue) == []
+    # Liveness: the allowlisted person's label on the same issue admits.
+    intake.linear.remove_label(issue, LABEL, intake.starter)
+    intake.linear.advance(5)
+    intake.linear.add_label(issue, LABEL, intake.starter)
+    intake.poll()
+    assert len(_linear_items(issue)) == 1
+
+
+def test_a_linear_issue_created_by_an_outsider_with_the_label_admits_nothing(
+    linear_intake: LinearIntake,
+) -> None:
+    intake = linear_intake
+    intake.agent()
+    refused = intake.linear.seed_issue("Refused", creator=intake.outsider, labels=(LABEL,))
+    allowed = intake.linear.seed_issue("Allowed", creator=intake.starter, labels=(LABEL,))
+    intake.poll()
+    assert _linear_items(refused) == []
+    assert len(_linear_items(allowed)) == 1
+
+
+@pytest.mark.parametrize(
+    "mode", ["errors", "ratelimited", "unauthorized", "missing_cursor", "partial", "http500"]
+)
+def test_an_incomplete_linear_read_admits_nothing_and_keeps_the_cursor(
+    linear_intake: LinearIntake, mode: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    intake = linear_intake
+    intake.agent()
+    first = _linear_issue(intake)
+    intake.linear.add_label(first, LABEL, intake.starter)
+    intake.poll()
+    saved = _linear_cursor()
+    assert saved is not None and len(_linear_items(first)) == 1
+
+    second = _linear_issue(intake, "Widget parser drops a quoted field")
+    intake.linear.advance(5)
+    intake.linear.add_label(second, LABEL, intake.starter)
+    intake.linear.fail_next_page(mode=mode)
+    with caplog.at_level(logging.DEBUG):
+        intake.poll()
+    assert _linear_items(second) == []
+    assert _linear_cursor() == saved
+    assert linear_fake.TOKEN not in caplog.text
+
+    intake.poll()
+    assert len(_linear_items(second)) == 1
+    assert _linear_cursor() != saved
+    assert len(_requests(_linear_items(first)[0]["id"])) == 1
+
+
+def test_removing_the_linear_label_cancels_the_work_item(linear_intake: LinearIntake) -> None:
+    intake = linear_intake
+    intake.agent()
+    issue = _linear_issue(intake)
+    intake.linear.add_label(issue, LABEL, intake.starter)
+    intake.poll()
+    [item] = _linear_items(issue)
+    intake.poll()
+    assert _linear_items(issue)[0]["cancelled_at"] is None
+
+    intake.linear.remove_label(issue, LABEL, intake.starter)
+    intake.poll()
+
+    [cancelled] = _linear_items(issue)
+    assert cancelled["cancelled_at"] is not None
+    assert all(r["status"] not in {"waiting", "running"} for r in _requests(item["id"]))
+
+
+def test_the_linear_status_comment_is_posted_and_recorded_by_its_text_id(
+    linear_intake: LinearIntake, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from curie_api import factory_notices
+
+    intake = linear_intake
+    intake.agent()
+    issue = _linear_issue(intake)
+    intake.linear.add_label(issue, LABEL, intake.starter)
+    intake.poll()
+    [item] = _linear_items(issue)
+    original = httpx.AsyncClient
+
+    def external_client(**kwargs: Any) -> httpx.AsyncClient:
+        kwargs.setdefault("transport", intake.transport())
+        return original(**kwargs)
+
+    monkeypatch.setattr(factory_notices.httpx, "AsyncClient", external_client)
+
+    async def sync_status() -> None:
+        await factory_notices.sync_status_comments(
+            intake.client.app.state.sessionmaker, get_settings(), owner="linear-status", limit=50
+        )
+
+    intake.client.portal.call(sync_status)
+    intake.client.portal.call(sync_status)
+
+    [own] = intake.linear.own_comments(issue)
+    [notice] = _rows(
+        "SELECT comment_id, comment_ref, posted_at, refused_at "
+        "FROM curie.factory_terminal_notices WHERE work_item_id = :id",
+        {"id": item["id"]},
+    )
+    assert (notice["comment_id"], notice["comment_ref"]) == (None, own.id)
+    assert notice["posted_at"] is not None and notice["refused_at"] is None
+
+
+def test_a_linear_label_an_outsider_swaps_before_admission_admits_nothing(
+    linear_intake: LinearIntake,
+) -> None:
+    intake = linear_intake
+    intake.agent()
+    issue = _linear_issue(intake)
+    intake.linear.add_label(issue, LABEL, intake.starter)
+    intake.linear.replace_label(issue, LABEL, intake.outsider, team_id=linear_fake.TEAM_ID)
+
+    intake.poll()
+    intake.sweep()
+
+    assert _linear_items(issue) == []
+    intake.linear.remove_label(issue, LABEL, intake.starter)
+    intake.linear.advance(5)
+    intake.linear.add_label(issue, LABEL, intake.starter)
+    intake.poll()
+    assert len(_linear_items(issue)) == 1
+
+
+def test_a_linear_history_missing_label_ids_never_credits_the_creator(
+    linear_intake: LinearIntake,
+) -> None:
+    intake = linear_intake
+    intake.agent()
+    issue = intake.linear.seed_issue("Created without the label", creator=intake.starter)
+    intake.linear.add_label(issue, LABEL, intake.outsider)
+    intake.linear.omit_history_field("addedLabelIds")
+
+    intake.poll()
+    intake.sweep()
+
+    assert _linear_items(issue) == []
+    assert _linear_cursor() is None
+    intake.linear.complete_history()
+    intake.poll()
+    assert _linear_items(issue) == []
+    assert _linear_cursor() is not None
+    allowed = intake.linear.seed_issue("Created with the label", creator=intake.starter)
+    intake.linear.add_label(allowed, LABEL, intake.starter)
+    intake.poll()
+    assert len(_linear_items(allowed)) == 1
+
+
+def test_a_running_linear_issue_the_key_cannot_see_is_not_cancelled(
+    linear_intake: LinearIntake,
+) -> None:
+    intake = linear_intake
+    intake.agent()
+    issue = _linear_issue(intake)
+    intake.linear.add_label(issue, LABEL, intake.starter)
+    intake.poll()
+    [item] = _linear_items(issue)
+
+    intake.linear.restrict_key(linear_fake.TOKEN, frozenset({linear_fake.OTHER_TEAM_ID}))
+    intake.poll()
+    assert _linear_items(issue)[0]["cancelled_at"] is None
+    assert any(r["status"] == "waiting" for r in _requests(item["id"]))
+
+    intake.linear.restrict_key(
+        linear_fake.TOKEN, frozenset({linear_fake.TEAM_ID, linear_fake.OTHER_TEAM_ID})
+    )
+    intake.poll()
+    assert _linear_items(issue)[0]["cancelled_at"] is None
+    intake.linear.archive(issue)
+    intake.poll()
+    assert _linear_items(issue)[0]["cancelled_at"] is not None

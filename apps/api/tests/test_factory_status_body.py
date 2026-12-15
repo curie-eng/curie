@@ -26,6 +26,8 @@ from curie_api.forges.github.marked_comments import (
 )
 from curie_api.forges.types import (
     GITHUB,
+    JIRA_CLOUD,
+    LINEAR,
     PullRequestRef,
     ReplyTarget,
     RepositoryRef,
@@ -776,6 +778,8 @@ _RELABEL_URL = "https://github.com/acme-corp/acme-bot/issues/7"
 _GITHUB_PREFIX = "#issuecomment-"
 _JIRA_URL = "https://acme.atlassian.example/browse/PROJ-7"
 _JIRA_PREFIX = "?focusedCommentId="
+_LINEAR_URL = "https://linear.example/acme/issue/ENG-7"
+_LINEAR_COMMENT = "3f1c9a52-6b7d-4e0a-9c21-5d8e7f6a4b30"
 
 
 @pytest.mark.parametrize(
@@ -816,17 +820,19 @@ def test_anything_but_the_bare_issue_url_is_not_a_relabel_objective(
 
 
 @pytest.mark.parametrize(
-    ("link", "prefix"),
-    [(_RELABEL_URL, _GITHUB_PREFIX), (_JIRA_URL, _JIRA_PREFIX)],
+    ("link", "prefix", "kind"),
+    [(_RELABEL_URL, _GITHUB_PREFIX, GITHUB), (_JIRA_URL, _JIRA_PREFIX, JIRA_CLOUD)],
     ids=["github", "jira_cloud"],
 )
-def test_a_follow_up_is_the_issue_link_with_a_comment_id(link: str, prefix: str) -> None:
-    assert is_issue_follow_up(f"{link}{prefix}10100", issue_link=link, comment_prefix=prefix)
-    assert is_issue_follow_up(
-        f"{link}{prefix}10100\n\nA maintainer asked again.", issue_link=link, comment_prefix=prefix
-    )
+def test_a_follow_up_is_the_issue_link_with_a_comment_id(link: str, prefix: str, kind: str) -> None:
+    def follow_up(objective: str) -> bool:
+        return is_issue_follow_up(objective, issue_link=link, comment_prefix=prefix, kind=kind)
+
+    assert follow_up(f"{link}{prefix}10100")
+    assert follow_up(f"{link}{prefix}10100\n\nA maintainer asked again.")
     # The bare link is a relabel, not a follow-up, on every tracker.
-    assert not is_issue_follow_up(link, issue_link=link, comment_prefix=prefix)
+    assert not follow_up(link)
+    assert not follow_up(f"{link}{prefix}{_LINEAR_COMMENT}")
     assert is_relabel_objective(link, issue_link=link, comment_prefix=prefix)
     assert not is_relabel_objective(f"{link}{prefix}10100", issue_link=link, comment_prefix=prefix)
 
@@ -843,7 +849,32 @@ def test_a_follow_up_is_the_issue_link_with_a_comment_id(link: str, prefix: str)
     ],
 )
 def test_a_jira_follow_up_names_this_issue_and_a_valid_comment_id(objective: str | None) -> None:
-    assert not is_issue_follow_up(objective, issue_link=_JIRA_URL, comment_prefix=_JIRA_PREFIX)
+    assert not is_issue_follow_up(
+        objective, issue_link=_JIRA_URL, comment_prefix=_JIRA_PREFIX, kind=JIRA_CLOUD
+    )
+
+
+@pytest.mark.parametrize(
+    ("objective", "expected"),
+    [
+        (f"{_LINEAR_URL}{_JIRA_PREFIX}{_LINEAR_COMMENT}", True),
+        (f"{_LINEAR_URL}{_JIRA_PREFIX}{_LINEAR_COMMENT}\n\nAsked again.", True),
+        (f"{_LINEAR_URL}{_JIRA_PREFIX}10100", False),
+        (f"{_LINEAR_URL}{_JIRA_PREFIX}{_LINEAR_COMMENT}x", False),
+        (f"{_LINEAR_URL}{_JIRA_PREFIX}{_LINEAR_COMMENT.upper()}", False),
+        (f"{_LINEAR_URL}#issuecomment-{_LINEAR_COMMENT}", False),
+        (_LINEAR_URL, False),
+    ],
+)
+def test_a_linear_follow_up_names_this_issue_and_a_uuid_comment_id(
+    objective: str, expected: bool
+) -> None:
+    assert (
+        is_issue_follow_up(
+            objective, issue_link=_LINEAR_URL, comment_prefix=_JIRA_PREFIX, kind=LINEAR
+        )
+        is expected
+    )
 
 
 def test_github_follow_up_recognition_is_unchanged() -> None:
@@ -851,11 +882,13 @@ def test_github_follow_up_recognition_is_unchanged() -> None:
         f"{_RELABEL_URL}#issuecomment-{2**63 - 1}",
         issue_link=_RELABEL_URL,
         comment_prefix=_GITHUB_PREFIX,
+        kind=GITHUB,
     )
     assert not is_issue_follow_up(
         f"{_RELABEL_URL}#issuecomment-{2**63}",
         issue_link=_RELABEL_URL,
         comment_prefix=_GITHUB_PREFIX,
+        kind=GITHUB,
     )
 
 

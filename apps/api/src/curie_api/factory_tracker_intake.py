@@ -119,6 +119,7 @@ from .forges.trackers import (
 )
 from .forges.types import (
     GITHUB,
+    LINEAR,
     Disposition,
     MarkedNotice,
     ReplyTarget,
@@ -740,6 +741,16 @@ async def _admit(
         return
     surface = matches[0]
     existing = await work_item_for(session, issue)
+    if (
+        existing is not None
+        and issue.kind == LINEAR
+        and issue.display_key is not None
+        and existing.tracker_display_key != issue.display_key
+    ):
+        # A moved issue keeps its stable id but answers a new key; the stored
+        # key is what links and the issue read render.
+        existing.tracker_display_key = issue.display_key
+        await session.flush()
     ticket = await tracker.ticket_labels(issue)
     refusal = label_refusal(
         label=label,

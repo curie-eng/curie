@@ -5,7 +5,8 @@ against. A native tracker (GitHub, GitLab) is bound to its own single
 repository on the same forge and admits by that forge's write check. A Jira
 binding lists repositories by alias on any code host, picks one per ticket
 (`curie_api.forges.resolution`), and admits by an allowlist of Jira accounts
-or a Jira group.
+or a Jira group. A Linear binding does the same with an allowlist of Linear
+user ids only: Linear has no group the adapter reads.
 
 The model is pure: it validates shape and references and reads nothing. Every
 refusal is a ``ValueError`` raised from a validator, so loading a bad config
@@ -15,6 +16,7 @@ fails with a ``pydantic.ValidationError`` naming the offending entry.
 from __future__ import annotations
 
 import re
+import uuid
 from collections import Counter
 from collections.abc import Callable, Iterable
 from pathlib import Path
@@ -47,7 +49,7 @@ from curie_api.github_review_events import valid_github_login
 # The kinds a deployment may configure. The in-memory kinds are test adapters
 # and are not configurable. `test_config_model` pins these to `types`.
 CodeHostKind = Literal["github", "gitlab", "bitbucket_cloud", "bitbucket_dc"]
-TrackerKind = Literal["github", "gitlab", "jira_cloud"]
+TrackerKind = Literal["github", "gitlab", "jira_cloud", "linear"]
 
 # A config name or repository alias. An alias appears in a `repo:<alias>`
 # label, so it carries no whitespace and no colon.
@@ -55,6 +57,8 @@ _NAME = re.compile(r"[a-z0-9](?:[a-z0-9._-]{0,62}[a-z0-9])?")
 _HOST = re.compile(r"[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?(?::[0-9]{1,5})?")
 _LOOPBACK = frozenset({"localhost", "127.0.0.1"})
 MAX_LABEL_LENGTH = 50
+# A Linear workspace's URL key, the path segment after the web host.
+_URL_KEY = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9_-]{0,62}[A-Za-z0-9])?")
 
 
 class _Model(BaseModel):
@@ -103,6 +107,15 @@ def _api_url(value: str) -> str:
             " credentials, query or fragment"
         )
     return url
+
+
+def linear_id(value: str) -> bool:
+    """Whether ``value`` is a Linear id as the API writes one: a lowercase UUID."""
+
+    try:
+        return str(uuid.UUID(value)) == value
+    except ValueError:
+        return False
 
 
 def _duplicates(values: Iterable[str]) -> list[str]:
@@ -413,7 +426,11 @@ class CodeHostConfig(_Model):
 
 class TrackerConfig(_Model):
     """One tracker connection and its intake: the label that marks a ticket, the
-    account a mention must name, and how often it is polled (ADR 0197 intake 1)."""
+    account a mention must name, and how often it is polled (ADR 0197 intake 1).
+
+    ``workspace_url_key`` is set on a ``linear`` entry only: the workspace's URL
+    key, which issue links are built under with no request.
+    """
 
     name: str
     kind: TrackerKind
@@ -423,6 +440,7 @@ class TrackerConfig(_Model):
     label: str
     mention: str
     poll_interval_s: float = Field(default=45.0, gt=0, allow_inf_nan=False)
+    workspace_url_key: str | None = None
 
     @field_validator("name")
     @classmethod
@@ -464,10 +482,18 @@ class TrackerConfig(_Model):
         _check_credential(self.kind, self.credential)
         if self.kind == types.GITHUB:
             valid_mention = valid_github_login(self.mention)
+        elif self.kind == types.LINEAR:
+            valid_mention = linear_id(self.mention)
         else:
             valid_mention = bool(self.mention) and not any(c.isspace() for c in self.mention)
         if not valid_mention:
             raise ValueError(f"mention {self.mention!r} is not a {self.kind} account")
+        if self.kind == types.LINEAR:
+            _check_linear_tracker(self)
+        elif self.workspace_url_key is not None:
+            raise ValueError(
+                f"tracker {self.name!r}: workspace_url_key is for a linear tracker only"
+            )
         return self
 
     # Declared last, so it wraps every check above (see `_masking`).
@@ -626,7 +652,7 @@ class BindingConfig(_Model):
 
     ``tracker_scope_id`` is the immutable scope the tracker's issue ids are
     unique within (ADR 0197 identity 1): the repository id on GitHub, the
-    project id on GitLab, the site id on Jira.
+    project id on GitLab, the site id on Jira, the workspace id on Linear.
 
     ``review_feedback_allowlist`` is keyed by code host name: the code-host
     account ids whose review feedback is acted on when that code host cannot
@@ -846,6 +872,46 @@ def _check_one_github_app(
                 )
 
 
+def _check_linear_tracker(tracker: TrackerConfig) -> None:
+    """A Linear tracker authenticates with a personal API key alone, sent as it
+    is (https://linear.app/developers/graphql, "Personal API keys"), and links
+    issues under its workspace URL key."""
+
+    label = f"tracker {tracker.name!r}"
+    credential = tracker.credential
+    if not isinstance(credential, StaticTokenCredentialConfig):
+        raise ValueError(f"{label}: a linear tracker takes a static_token credential")
+    if credential.username is not None:
+        raise ValueError(
+            f"{label}: a linear static_token credential takes no username; the API key"
+            " alone is the Authorization header"
+        )
+    if tracker.workspace_url_key is None or not _URL_KEY.fullmatch(tracker.workspace_url_key):
+        raise ValueError(
+            f"{label}: a linear tracker needs workspace_url_key, the workspace's URL key"
+            " (acme in https://linear.app/acme)"
+        )
+
+
+def _check_linear_binding(binding: BindingConfig) -> None:
+    """A Linear binding is scoped by its workspace id and admits by an allowlist
+    of Linear user ids; Linear has no group or component the adapter reads.
+    The allowlist's ids are compared with the history entry's ``actorId``."""
+
+    label = f"binding {binding.name!r}"
+    if not linear_id(binding.tracker_scope_id):
+        raise ValueError(
+            f"{label}: tracker_scope_id must be the Linear workspace id, a lowercase UUID"
+        )
+    if isinstance(binding.start_authority, GroupAuthority):
+        raise ValueError(
+            f"{label}: a linear tracker has no groups; start authority must be an allowlist"
+            " of Linear user ids"
+        )
+    if binding.components:
+        raise ValueError(f"{label}: a linear tracker has no component map")
+
+
 def _check_binding(
     binding: BindingConfig, tracker: TrackerConfig, code_hosts: dict[str, CodeHostConfig]
 ) -> None:
@@ -878,6 +944,8 @@ def _check_binding(
         )
     if any(not ids or not all(ids) for ids in binding.review_feedback_allowlist.values()):
         raise ValueError(f"{label} review_feedback_allowlist entries must name account ids")
+    if tracker.kind == types.LINEAR:
+        _check_linear_binding(binding)
     if tracker.native:
         _check_native(binding, tracker)
     elif binding.default_repo is None:

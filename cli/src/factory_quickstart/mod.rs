@@ -27,6 +27,7 @@ mod gitlab;
 mod instance;
 mod jira_bitbucket;
 mod jira_cloud;
+mod linear;
 mod native;
 
 pub use github::{deploy_args, intake_args, registration_steps, RerunTarget};
@@ -36,7 +37,8 @@ pub use instance::{
     normalized_api_url, ObjectWrite, Observation, SecretUse, MANAGED_BY, MANAGED_BY_LABEL,
     RELEASE_LABEL,
 };
-pub use jira_cloud::{preflight as jira_preflight, JiraPlan};
+pub use jira_cloud::{preflight as jira_preflight, TrackerPlan};
+pub use linear::{preflight as linear_preflight, DEFAULT_API_URL as LINEAR_DEFAULT_API_URL};
 
 /// `list` of the recorded values with `entry` put in by identity (#4620):
 /// the same-named entry of the same identity is replaced, a new name is
@@ -245,6 +247,80 @@ pub enum TrackerKind {
     Github,
     Gitlab,
     JiraCloud,
+    Linear,
+}
+
+/// A tracker reached through one configured binding rather than per
+/// repository: an agent is bound to it with one `<surface>=<binding>`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BindingTracker {
+    Jira,
+    Linear,
+}
+
+impl BindingTracker {
+    /// The `--tracker` this flag set selects, when it is binding scoped.
+    pub fn of(tracker: TrackerKind) -> Option<Self> {
+        match tracker {
+            TrackerKind::JiraCloud => Some(Self::Jira),
+            TrackerKind::Linear => Some(Self::Linear),
+            TrackerKind::Github | TrackerKind::Gitlab => None,
+        }
+    }
+
+    /// The agent surface kind that names a binding of this tracker.
+    pub fn surface(self) -> &'static str {
+        match self {
+            Self::Jira => "jira",
+            Self::Linear => "linear",
+        }
+    }
+
+    /// The tracker's short name in messages.
+    pub fn title(self) -> &'static str {
+        match self {
+            Self::Jira => "Jira",
+            Self::Linear => "Linear",
+        }
+    }
+
+    /// The credential `--token-file` holds.
+    pub fn credential(self) -> &'static str {
+        match self {
+            Self::Jira => "Jira API token",
+            Self::Linear => "Linear API key",
+        }
+    }
+
+    /// The product name in plan lines.
+    pub fn product(self) -> &'static str {
+        match self {
+            Self::Jira => "Jira Cloud",
+            Self::Linear => "Linear",
+        }
+    }
+}
+
+/// The tracker binding an agent is bound through instead of one GitHub
+/// surface per repository.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TrackerSurface {
+    pub kind: BindingTracker,
+    pub binding: String,
+}
+
+impl TrackerSurface {
+    pub fn new(kind: BindingTracker, binding: impl Into<String>) -> Self {
+        Self {
+            kind,
+            binding: binding.into(),
+        }
+    }
+
+    /// `<surface>=<binding>`, as `cluster surfaces --add` takes it.
+    pub fn spec(&self) -> String {
+        format!("{}={}", self.kind.surface(), self.binding)
+    }
 }
 
 /// The forge selection and the flags only a non-GitHub forge reads. GitHub
@@ -260,7 +336,7 @@ pub struct ForgeFlags {
     pub review_accounts: Vec<String>,
     /// The account a Jira token authenticates as (`--forge-username`).
     pub forge_username: Option<String>,
-    /// Jira accounts allowed to start work (`--start-account`).
+    /// Jira or Linear accounts allowed to start work (`--start-account`).
     pub start_accounts: Vec<String>,
     /// The Jira group allowed to start work (`--start-group`).
     pub start_group: Option<String>,
@@ -426,6 +502,8 @@ pub fn check_candidate_forge(forge: &ForgeFlags, candidate: Option<&str>) -> Res
 /// GitHub refuses the non-GitHub flags; any other kind is routed to its module.
 pub fn select_forge(forge: &ForgeFlags) -> Result<()> {
     match (forge.code_host, forge.tracker) {
+        (CodeHostKind::Github, TrackerKind::Linear) => linear::check(forge),
+        (code_host, TrackerKind::Linear) => Err(linear::pairing_refusal(code_host)),
         (CodeHostKind::Github, TrackerKind::Github) => {
             let shared = [
                 ("--forge-url", forge.forge_url.is_some()),
@@ -496,9 +574,10 @@ pub struct PlanInput {
     pub bindings: Vec<AgentBinding>,
     /// The operator bundle's locked runner image; `None` is the platform runner.
     pub runner_image: Option<String>,
-    /// The Jira tracker this agent is bound through (`--tracker jira-cloud`);
-    /// `None` binds each repository's GitHub surface.
-    pub jira: Option<JiraPlan>,
+    /// The Jira or Linear tracker this agent is bound through (`--tracker
+    /// jira-cloud` or `--tracker linear`); `None` binds each repository's
+    /// GitHub surface.
+    pub tracker: Option<TrackerPlan>,
 }
 
 /// What the plan knows about the release `cluster up` would install (#4626).
@@ -573,8 +652,9 @@ pub enum Action {
         rerun_flags: Vec<String>,
     },
     Intake(Box<FactoryIntakeOpts>),
-    /// Apply the Jira token Secret and write the Jira tracker and binding.
-    JiraTracker(Box<JiraPlan>),
+    /// Apply the tracker token Secret and write the Jira or Linear tracker
+    /// and binding.
+    Tracker(Box<TrackerPlan>),
     /// Enroll an added agent for forge egress (`bind_forge_egress`).
     ForgeEgress {
         agent: String,
@@ -605,9 +685,9 @@ pub enum Action {
         /// Repositories this agent already holds under the requested effective
         /// label. Their `surfaces --add` is skipped so a rerun is idempotent.
         bound: Vec<String>,
-        /// The Jira binding the agent is bound through instead of one GitHub
-        /// surface per repository.
-        jira_binding: Option<String>,
+        /// The Jira or Linear binding the agent is bound through instead of
+        /// one GitHub surface per repository.
+        tracker_binding: Option<TrackerSurface>,
         /// The operator's `--chart`, passed on to `cluster deploy`; `None`
         /// lets it resolve its default chart.
         chart: Option<String>,
@@ -1461,12 +1541,12 @@ pub fn quickstart_plan(input: &PlanInput) -> Result<Planned> {
         (false, Some(_)) => QuickstartPath::AddAgent,
         (false, None) => QuickstartPath::Register,
     };
-    // A recorded Jira tracker and binding serve every Jira agent on their
-    // site, so on either path one that differs from this run is refused
+    // A recorded Jira or Linear tracker and binding serve every agent bound
+    // to them, so on either path one that differs from this run is refused
     // before any mutation (#4620), and the entries are written only when the
     // release lacks one.
-    let write_jira = match &input.jira {
-        Some(jira) => jira_cloud::check_recorded(jira, &input.release)?,
+    let write_tracker = match &input.tracker {
+        Some(tracker) => jira_cloud::check_recorded(tracker, &input.release)?,
         None => false,
     };
     // #4362 decision 5, in order, before any mutation.
@@ -1474,9 +1554,9 @@ pub fn quickstart_plan(input: &PlanInput) -> Result<Planned> {
         refuse_install_flags(input.model_explicit, input.org.as_deref())?;
         check_recorded_allowlist(input, recorded)?;
     }
-    // A Jira agent holds no GitHub surface, so the GitHub binding rules do
-    // not apply to it.
-    if input.jira.is_none() {
+    // A Jira or Linear agent holds no GitHub surface, so the GitHub binding
+    // rules do not apply to it.
+    if input.tracker.is_none() {
         check_bindings(input)?;
     }
     if let (QuickstartPath::Install, Some(recorded)) = (path, &input.recorded) {
@@ -1517,26 +1597,27 @@ pub fn quickstart_plan(input: &PlanInput) -> Result<Planned> {
         runner_image: bundle.as_ref().and(input.runner_image.clone()),
         bundle,
         // Empty when no release serves yet, so a fresh install still binds.
-        bound: if input.jira.is_some() {
+        bound: if input.tracker.is_some() {
             Vec::new()
         } else {
             already_bound(input)
         },
-        jira_binding: input.jira.as_ref().map(|jira| jira.binding_name.clone()),
+        tracker_binding: input.tracker.as_ref().map(TrackerPlan::surface),
         chart: input.chart_explicit.then(|| input.chart.clone()),
     };
-    let jira = input
-        .jira
+    let tracker = input
+        .tracker
         .as_ref()
-        .filter(|_| write_jira)
-        .map(|jira| Action::JiraTracker(Box::new(jira.clone())));
+        .filter(|_| write_tracker)
+        .map(|tracker| Action::Tracker(Box::new(tracker.clone())));
     match path {
         QuickstartPath::Install => {
             actions.push(Action::Intake(Box::new(github::finish_intake_opts(
                 input, &context,
             ))));
-            // The intake writes the GitHub entries whole, so Jira's follow.
-            actions.extend(jira);
+            // The intake writes the GitHub entries whole, so the tracker's
+            // follow.
+            actions.extend(tracker);
             // The intake creates the install label; an agent label is ours.
             if let Some(label) = &input.label {
                 actions.push(Action::TriggerLabel {
@@ -1551,7 +1632,7 @@ pub fn quickstart_plan(input: &PlanInput) -> Result<Planned> {
         }
         QuickstartPath::AddAgent => {
             let install = input.recorded.as_ref().map(|r| r.install_label.clone());
-            actions.extend(jira);
+            actions.extend(tracker);
             actions.push(Action::ForgeEgress {
                 agent: input.agent.clone(),
             });
@@ -1697,8 +1778,8 @@ pub fn describe(planned: &Planned) -> Vec<String> {
                     intake_runner_clause(opts)
                 ));
             }
-            Action::JiraTracker(jira) => {
-                lines.push(jira_tracker_line(jira));
+            Action::Tracker(tracker) => {
+                lines.push(tracker_line(tracker));
             }
             Action::ForgeEgress { agent } => {
                 lines.push(forge_egress_line(agent));
@@ -1727,13 +1808,13 @@ pub fn describe(planned: &Planned) -> Vec<String> {
                 bundle,
                 runner_image,
                 bound,
-                jira_binding,
+                tracker_binding,
                 chart,
             } => {
                 lines.push(bundle_line(bundle.as_deref(), runner_image.as_deref()));
                 lines.push(initial_agent_line(
                     agent,
-                    &github::initial_binding(repos, jira_binding.as_deref(), label.as_deref()),
+                    &github::initial_binding(repos, tracker_binding.as_ref(), label.as_deref()),
                 ));
                 let dir = match bundle {
                     None => bundle_dir(namespace, release, agent),
@@ -1761,7 +1842,7 @@ pub fn describe(planned: &Planned) -> Vec<String> {
                     label.as_deref(),
                     &dir,
                     bound,
-                    jira_binding.as_deref(),
+                    tracker_binding.as_ref(),
                     chart.as_deref(),
                 ) {
                     lines.push(format!("curie {}", args.join(" ")));
@@ -2058,11 +2139,13 @@ async fn run_install_action(
     }
 }
 
-/// The plan line for the Jira tracker action.
-pub fn jira_tracker_line(jira: &JiraPlan) -> String {
+/// The plan line for the tracker action.
+pub fn tracker_line(plan: &TrackerPlan) -> String {
     format!(
-        "Write the Jira Cloud tracker and binding `{}` and Secret {}",
-        jira.binding_name, jira.secret_name
+        "Write the {} tracker and binding `{}` and Secret {}",
+        plan.kind.product(),
+        plan.binding_name,
+        plan.secret_name
     )
 }
 
@@ -2305,7 +2388,8 @@ async fn release_matches_quickstart_target(
 
 /// Runs the quickstart for the selected forge: GitLab as both code host and
 /// tracker, a Bitbucket code host with the Jira Cloud tracker, or GitHub with
-/// a GitHub or Jira Cloud tracker composed into the GitHub flow. The selection is checked again here so a caller that skipped
+/// a GitHub, Jira Cloud or Linear tracker composed into the GitHub flow. The
+/// selection is checked again here so a caller that skipped
 /// [`select_forge`] still cannot run the flow for a kind this build does not
 /// install.
 pub async fn quickstart(opts: QuickstartOpts) -> Result<QuickstartOutput> {
@@ -2906,7 +2990,7 @@ mod tests {
             recorded: None,
             bindings: Vec::new(),
             runner_image: None,
-            jira: None,
+            tracker: None,
         }
     }
 

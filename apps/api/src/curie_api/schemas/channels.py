@@ -79,6 +79,14 @@ def _jira_shape_error(value: str) -> str:
     )
 
 
+def _linear_shape_error(value: str) -> str:
+    return (
+        f"linear binding {value!r} is not a binding name: a linear surface names the "
+        "configured binding whose Linear workspace it serves, 1 to 64 lowercase letters, "
+        "digits, '.', '_' or '-' (e.g. acme-linear)."
+    )
+
+
 # Channel kind -> the address shape that kind requires, paired with the message
 # a violation earns (ADR-0096, #1459).
 #
@@ -96,13 +104,14 @@ def _jira_shape_error(value: str) -> str:
 #
 # The tracker surfaces that name a configured location get a shape here too
 # (#4397 decision 3): a `gitlab` project path nests to any depth, and a `jira`
-# surface names a configured binding. Whether the location is configured is
+# or `linear` surface names a configured binding. Whether the location is configured is
 # the forge registry's answer (`forges.surfaces.resolve_surface`), asked by the
 # binding write after the shape passes.
 _CHANNEL_ADDRESS_SHAPES: dict[str, tuple[Callable[[str], bool], Callable[[str], str]]] = {
     "slack": (lambda address: SLACK_CHANNEL_ID.match(address) is not None, _slack_shape_error),
     "gitlab": (lambda address: valid_repository_path("gitlab", address), _gitlab_shape_error),
     "jira": (valid_config_name, _jira_shape_error),
+    "linear": (valid_config_name, _linear_shape_error),
 }
 
 
@@ -166,7 +175,7 @@ def validate_channel_binding(kind: str, address: str) -> str:
 # The surface kinds a trigger label may sit on: every tracker surface (#4361,
 # #4397 decision 10). `models.TRIGGER_LABEL_CHECK` states the same set at the
 # database.
-TRIGGER_LABEL_KINDS = frozenset({"github", "gitlab", "jira"})
+TRIGGER_LABEL_KINDS = frozenset({"github", "gitlab", "jira", "linear"})
 
 
 def reserved_label_prefixes() -> tuple[str, ...]:
@@ -590,7 +599,7 @@ class ChannelBindingWrite(ChannelRouteWrite):
 
     The `AgentCreate.channel` value and the `POST /agents/{id}/channels` body.
     `trigger_label` (#4361, #4397 decision 10) is the label that starts factory
-    work through a tracker surface (`github`, `gitlab`, `jira`); omitted, the
+    work through a tracker surface (`github`, `gitlab`, `jira`, `linear`); omitted, the
     surface serves the configured tracker label. It is set only when a binding
     is added: `ChannelBindingPatch` has no such field, so a move keeps the
     stored label and changing it is a remove and an add.

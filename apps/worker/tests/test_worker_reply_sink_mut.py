@@ -207,7 +207,7 @@ def _adapter(
 
 def test_kind_constants_are_exact() -> None:
     assert SLACK_KIND == "slack"
-    assert TRACKER_KINDS == ("github", "gitlab", "jira")
+    assert TRACKER_KINDS == ("github", "gitlab", "jira", "linear")
     assert CLUSTER_MESSAGE_ADAPTER == "curie-cluster-message"
 
 

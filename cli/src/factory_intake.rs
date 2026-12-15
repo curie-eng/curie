@@ -558,16 +558,16 @@ pub fn intake_commands(
     cmds
 }
 
-/// The values document a Jira quickstart applies with `--reuse-values -f`:
-/// the release's `factory.trackers` and `factory.bindings` with the Jira
-/// entries put in, each found by identity (see
+/// The values document a Jira or Linear quickstart applies with
+/// `--reuse-values -f`: the release's `factory.trackers` and
+/// `factory.bindings` with the tracker's entries put in, each found by identity (see
 /// [`crate::factory_quickstart::put_forge_entry`]). An entry the release
 /// records is written back as recorded. Helm replaces a list whole, so each
 /// is written complete. The token is not here; it lives only in the Secret
 /// the tracker names.
 pub fn forge_entries_values(
     recorded: &serde_json::Value,
-    plan: &crate::factory_quickstart::JiraPlan,
+    plan: &crate::factory_quickstart::TrackerPlan,
 ) -> Result<serde_json::Value> {
     let tracker = plan.recorded_tracker.as_ref().unwrap_or(&plan.tracker);
     let binding = plan.recorded_binding.as_ref().unwrap_or(&plan.binding);

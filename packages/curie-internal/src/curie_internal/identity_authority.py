@@ -20,7 +20,9 @@ from curie_internal.identity_context import (
 )
 
 Stage = Literal["prepare", "claim_or_resume", "start", "steer"]
-BUILTIN_CHANNEL_KINDS = frozenset({"slack", "email", "discord", "github", "gitlab", "jira"})
+BUILTIN_CHANNEL_KINDS = frozenset(
+    {"slack", "email", "discord", "github", "gitlab", "jira", "linear"}
+)
 
 # How long the dispatcher receiver and the worker turn-authority client wait for
 # the API's current-authority answer. The API derives its composition deadline

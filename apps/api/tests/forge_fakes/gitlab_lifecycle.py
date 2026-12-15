@@ -1165,7 +1165,10 @@ def run_issue_mention_links_the_note(install: GitLabInstall) -> None:
     link = install.issue_url(iid)
     assert rows[1]["objective"].splitlines()[0] == f"{link}#note_{note_id}"
     assert is_issue_follow_up(
-        rows[1]["objective"], issue_link=link, comment_prefix=comment_prefix(types.GITLAB)
+        rows[1]["objective"],
+        issue_link=link,
+        comment_prefix=comment_prefix(types.GITLAB),
+        kind=types.GITLAB,
     )
 
 

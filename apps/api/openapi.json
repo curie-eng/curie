@@ -6466,7 +6466,7 @@
       },
       "ChannelBindingWrite": {
         "additionalProperties": false,
-        "description": "The WRITE side of a binding: the route plus its optional trigger label.\n\nThe `AgentCreate.channel` value and the `POST /agents/{id}/channels` body.\n`trigger_label` (#4361, #4397 decision 10) is the label that starts factory\nwork through a tracker surface (`github`, `gitlab`, `jira`); omitted, the\nsurface serves the configured tracker label. It is set only when a binding\nis added: `ChannelBindingPatch` has no such field, so a move keeps the\nstored label and changing it is a remove and an add.",
+        "description": "The WRITE side of a binding: the route plus its optional trigger label.\n\nThe `AgentCreate.channel` value and the `POST /agents/{id}/channels` body.\n`trigger_label` (#4361, #4397 decision 10) is the label that starts factory\nwork through a tracker surface (`github`, `gitlab`, `jira`, `linear`); omitted, the\nsurface serves the configured tracker label. It is set only when a binding\nis added: `ChannelBindingPatch` has no such field, so a move keeps the\nstored label and changing it is a remove and an add.",
         "properties": {
           "adapter": {
             "anyOf": [

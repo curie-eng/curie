@@ -24,6 +24,7 @@ from .errors import Unavailable
 GITHUB = "github"
 GITLAB = "gitlab"
 JIRA_CLOUD = "jira_cloud"
+LINEAR = "linear"
 BITBUCKET_CLOUD = "bitbucket_cloud"
 BITBUCKET_DC = "bitbucket_dc"
 # The in-memory adapters in `curie_api.forges.memory`. `MEMORY` is a native

@@ -253,7 +253,7 @@ async def refuse_routeless_pair_sharing(
     first's committed row. The caller holds it to its commit. Raises
     `RoutelessPairShared`.
 
-    A tracker surface (`github`, `gitlab`, `jira`) is exempt (#4361 decision
+    A tracker surface (`github`, `gitlab`, `jira`, `linear`) is exempt (#4361 decision
     6): its work routes by the WorkItem's agent, never by the pair alone, and
     `refuse_label_overlap`, which every write path runs for it, already
     refuses two surfaces on one location with the same effective label, the

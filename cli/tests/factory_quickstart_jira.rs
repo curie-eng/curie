@@ -32,10 +32,10 @@ use std::process::{Command, Stdio};
 use curie::factory_intake::forge_entries_values;
 use curie::factory_quickstart::{
     deploy_args, describe, forge_binding_name, forge_entry_name, forge_secret_name, jira_preflight,
-    quickstart_plan, Action, CodeHostKind, EgressEntry, EgressPort, ForgeFlags, JiraPlan,
-    Observation, PlanInput, RecordedIntake, ReleaseRead, SecretUse, TrackerKind, DEFAULT_AGENT,
-    DEFAULT_BUDGET_USD, DEFAULT_DEADLINE_SECONDS, DEFAULT_KIND_NAME, DEFAULT_MODEL,
-    DEFAULT_OUTPUT_TOKENS_PER_RUN,
+    quickstart_plan, Action, BindingTracker, CodeHostKind, EgressEntry, EgressPort, ForgeFlags,
+    Observation, PlanInput, RecordedIntake, ReleaseRead, SecretUse, TrackerKind, TrackerPlan,
+    TrackerSurface, DEFAULT_AGENT, DEFAULT_BUDGET_USD, DEFAULT_DEADLINE_SECONDS, DEFAULT_KIND_NAME,
+    DEFAULT_MODEL, DEFAULT_OUTPUT_TOKENS_PER_RUN,
 };
 use curie::factory_toolchain::{preflight, preflight_with_pem, AppPreflight};
 use serde_json::{json, Value};
@@ -177,7 +177,7 @@ fn jira(tenant_cloud: &'static str) -> MockServer {
 
 /// The GitHub App stand-in. `/repos/acme/widgets` is a PRIVATE repository: it
 /// answers 404 unless the request carries the installation token (r1 F7).
-fn github() -> MockServer {
+pub(crate) fn github() -> MockServer {
     serve(|req| {
         let path = req.path.split('?').next().unwrap();
         let installation = req.header("authorization") == Some("Bearer ghs_fixture");
@@ -213,7 +213,7 @@ fn github() -> MockServer {
     })
 }
 
-fn generate_pem(path: &Path) {
+pub(crate) fn generate_pem(path: &Path) {
     let output = Command::new("openssl")
         .args(["genrsa", "2048"])
         .output()
@@ -247,7 +247,7 @@ impl Drop for EnvVar {
 
 /// Which App the GitHub half authenticated as before the Jira preflight.
 #[derive(Clone, Copy)]
-enum AppPath {
+pub(crate) enum AppPath {
     /// Install path: `factory_toolchain::preflight` from `--private-key-file`.
     Install,
     /// AddAgent path: `github::recorded_app`, which is `preflight_with_pem`
@@ -256,7 +256,7 @@ enum AppPath {
 }
 
 /// The `AppPreflight` the GitHub flow builds. The caller holds `ENV_LOCK`.
-async fn app(github: &MockServer, dir: &Path, path: AppPath) -> AppPreflight {
+pub(crate) async fn app(github: &MockServer, dir: &Path, path: AppPath) -> AppPreflight {
     let _api = EnvVar::set("CURIE_GITHUB_API_URL", &github.base_url);
     let pem_path = dir.join("app.pem");
     generate_pem(&pem_path);
@@ -317,8 +317,8 @@ fn assert_no_token(text: &str, what: &str) {
     );
 }
 
-fn assert_plan_has_no_token(plan: &JiraPlan) {
-    assert_no_token(&format!("{plan:?}"), "the JiraPlan");
+fn assert_plan_has_no_token(plan: &TrackerPlan) {
+    assert_no_token(&format!("{plan:?}"), "the TrackerPlan");
     assert_no_token(&plan.tracker.to_string(), "the tracker value");
     assert_no_token(&plan.binding.to_string(), "the binding value");
 }
@@ -675,9 +675,10 @@ fn fixture_egress() -> Vec<EgressEntry> {
     }]
 }
 
-fn fixture_plan() -> JiraPlan {
+fn fixture_plan() -> TrackerPlan {
     let egress = fixture_egress();
-    JiraPlan {
+    TrackerPlan {
+        kind: BindingTracker::Jira,
         tracker: json!({
             "name": BINDING,
             "kind": "jira_cloud",
@@ -737,7 +738,7 @@ fn input() -> PlanInput {
         recorded: None,
         bindings: Vec::new(),
         runner_image: None,
-        jira: Some(fixture_plan()),
+        tracker: Some(fixture_plan()),
     }
 }
 
@@ -763,7 +764,7 @@ fn add_agent_input() -> PlanInput {
 /// `input` with the release recording `tracker` and `binding` for the
 /// plan's site, found by identity, and its Secret holding the token.
 fn on_jira_release(mut input: PlanInput, tracker: Value, binding: Value) -> PlanInput {
-    let jira = input.jira.as_mut().unwrap();
+    let jira = input.tracker.as_mut().unwrap();
     jira.recorded_tracker = Some(tracker);
     jira.recorded_binding = Some(binding);
     jira.secret = SecretUse::Reuse;
@@ -802,7 +803,7 @@ fn jira_add_agent_preserves_an_identical_recorded_tracker_and_binding() {
     assert_eq!(
         action_names(&planned.actions),
         ["egress", "label", "runner-env", "deploy"],
-        "no JiraTracker write: other agents' intake is not rewritten"
+        "no Tracker write: other agents' intake is not rewritten"
     );
     assert_eq!(deploy_binding(&planned.actions).as_deref(), Some(BINDING));
 }
@@ -812,7 +813,7 @@ fn jira_add_agent_writes_the_entry_the_release_lacks() {
     pinned_tmpdir();
     let plan = fixture_plan();
     let mut input = add_agent_input();
-    let jira = input.jira.as_mut().unwrap();
+    let jira = input.tracker.as_mut().unwrap();
     jira.recorded_tracker = Some(plan.tracker.clone());
     jira.secret = SecretUse::Reuse;
     let planned = quickstart_plan(&input).unwrap();
@@ -884,7 +885,7 @@ fn jira_add_agent_preserves_an_equivalent_recorded_entry() {
     plan.binding["startAuthority"] =
         json!({"type": "allowlist", "accounts": [STARTER, SECOND_STARTER]});
     let mut input = add_agent_input();
-    input.jira = Some(plan.clone());
+    input.tracker = Some(plan.clone());
     let mut tracker = plan.tracker.clone();
     tracker["pollIntervalS"] = json!(45);
     let mut binding = plan.binding.clone();
@@ -900,7 +901,7 @@ fn jira_add_agent_preserves_an_equivalent_recorded_entry() {
 
     // A real difference beside them is still refused.
     tracker["pollIntervalS"] = json!(60);
-    input.jira.as_mut().unwrap().recorded_tracker = Some(tracker);
+    input.tracker.as_mut().unwrap().recorded_tracker = Some(tracker);
     let text = usage_refusal(&input);
     assert!(text.contains("its pollIntervalS is 60"), "{text}");
     assert!(
@@ -990,7 +991,7 @@ fn action_names(actions: &[Action]) -> Vec<&'static str> {
             Action::Cluster { .. } => "cluster",
             Action::Register { .. } => "register",
             Action::Intake(_) => "intake",
-            Action::JiraTracker(_) => "jira",
+            Action::Tracker(_) => "jira",
             Action::ForgeEgress { .. } => "egress",
             Action::RunnerEnv { .. } => "runner-env",
             Action::TriggerLabel { .. } => "label",
@@ -1001,7 +1002,13 @@ fn action_names(actions: &[Action]) -> Vec<&'static str> {
 
 fn deploy_binding(actions: &[Action]) -> Option<String> {
     actions.iter().find_map(|action| match action {
-        Action::Deploy { jira_binding, .. } => Some(jira_binding.clone()),
+        Action::Deploy {
+            tracker_binding, ..
+        } => Some(
+            tracker_binding
+                .as_ref()
+                .map(|surface| surface.binding.clone()),
+        ),
         _ => None,
     })?
 }
@@ -1023,10 +1030,10 @@ fn jira_tracker_action_follows_intake_on_install_and_leads_add_agent() {
     );
     assert_eq!(deploy_binding(&install.actions).as_deref(), Some(BINDING));
     let carried = install.actions.iter().find_map(|action| match action {
-        Action::JiraTracker(plan) => Some(plan.clone()),
+        Action::Tracker(plan) => Some(plan.clone()),
         _ => None,
     });
-    let carried = carried.expect("one JiraTracker action");
+    let carried = carried.expect("one Tracker action");
     assert_eq!(carried.tracker, fixture_plan().tracker);
     assert_eq!(carried.binding, fixture_plan().binding);
 
@@ -1037,9 +1044,9 @@ fn jira_tracker_action_follows_intake_on_install_and_leads_add_agent() {
     );
     assert_eq!(deploy_binding(&add.actions).as_deref(), Some(BINDING));
 
-    // Liveness of the GitHub plan: no Jira plan, no JiraTracker, github= bind.
+    // Liveness of the GitHub plan: no Jira plan, no Tracker, github= bind.
     let mut github = install_input();
-    github.jira = None;
+    github.tracker = None;
     let plain = quickstart_plan(&github).unwrap();
     assert!(!action_names(&plain.actions).contains(&"jira"));
     assert_eq!(deploy_binding(&plain.actions), None);
@@ -1064,7 +1071,7 @@ fn an_explicit_chart_reaches_the_cluster_deploy_argv() {
     for jira in [true, false] {
         for mut input in [install_input(), add_agent_input()] {
             if !jira {
-                input.jira = None;
+                input.tracker = None;
             }
             input.chart = "/tmp/extracted/curie".into();
             input.chart_explicit = true;
@@ -1082,7 +1089,8 @@ fn an_explicit_chart_reaches_the_cluster_deploy_argv() {
                 None,
                 Path::new("/bundle"),
                 &[],
-                jira.then_some(BINDING),
+                jira.then(|| TrackerSurface::new(BindingTracker::Jira, BINDING))
+                    .as_ref(),
                 Some("/tmp/extracted/curie"),
             );
             assert_eq!(argvs[0][1], "deploy");
@@ -1100,7 +1108,7 @@ fn without_an_explicit_chart_the_deploy_argv_is_unchanged() {
     for jira in [true, false] {
         for mut input in [install_input(), add_agent_input()] {
             if !jira {
-                input.jira = None;
+                input.tracker = None;
             }
             input.chart = "/tmp/extracted/curie".into();
             let line = deploy_line(&input);
@@ -1130,7 +1138,7 @@ fn jira_deploy_binds_one_jira_surface_instead_of_each_github_repository() {
             label,
             bundle,
             &[],
-            Some(BINDING),
+            Some(&TrackerSurface::new(BindingTracker::Jira, BINDING)),
             None,
         );
         assert_eq!(argvs[0][1], "deploy", "{argvs:?}");

@@ -100,6 +100,7 @@ def test_surface_kind_is_the_inverse_of_the_tracker_kind_map() -> None:
         types.GITHUB: "github",
         types.GITLAB: "gitlab",
         types.JIRA_CLOUD: "jira",
+        types.LINEAR: "linear",
     }
 
 

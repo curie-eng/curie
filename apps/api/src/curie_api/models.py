@@ -419,9 +419,11 @@ class Agent(Base):
 
 
 # The surface kinds a trigger label may sit on: every tracker surface (#4361,
-# #4397 decision 10). Migration 0105 freezes the same rule.
-TRIGGER_LABEL_KINDS = ("github", "gitlab", "jira")
-TRIGGER_LABEL_CHECK = "trigger_label IS NULL OR kind IN ('github', 'gitlab', 'jira')"
+# #4397 decision 10). Migration 0216 freezes the same rule.
+TRIGGER_LABEL_KINDS = ("github", "gitlab", "jira", "linear")
+TRIGGER_LABEL_CHECK = (
+    "trigger_label IS NULL OR kind IN ('github', 'gitlab', 'jira', 'linear')"
+)
 MAX_TRIGGER_LABEL_LENGTH = 50
 
 
@@ -2475,6 +2477,14 @@ class FactoryScheduledSignal(Base):
     )
 
 
+# A posted status comment has exactly one id: an integer ``comment_id``, or a
+# ``comment_ref`` for a tracker whose ids are text. Migration 0216 freezes it.
+FACTORY_STATUS_COMMENT_CHECK = (
+    "((comment_id IS NULL AND comment_ref IS NULL) = (posted_at IS NULL)) "
+    "AND (comment_id IS NULL OR comment_ref IS NULL)"
+)
+
+
 class FactoryStatusComment(Base):
     """One bot-authored GitHub status comment per factory execution request.
 
@@ -2498,10 +2508,7 @@ class FactoryStatusComment(Base):
             "posted_at IS NULL OR refused_at IS NULL",
             name="factory_terminal_notices_one_outcome_ck",
         ),
-        CheckConstraint(
-            "(comment_id IS NULL) = (posted_at IS NULL)",
-            name="factory_terminal_notices_comment_ck",
-        ),
+        CheckConstraint(FACTORY_STATUS_COMMENT_CHECK, name="factory_terminal_notices_comment_ck"),
         CheckConstraint(
             "(refusal IS NULL) = (refused_at IS NULL)",
             name="factory_terminal_notices_refusal_ck",
@@ -2577,6 +2584,9 @@ class FactoryStatusComment(Base):
         DateTime(timezone=True), default=None
     )
     comment_id: Mapped[int | None] = mapped_column(BigInteger, default=None)
+    # The posted comment's id when the tracker's ids are not integers (Linear's
+    # are UUIDs). At most one of ``comment_id`` and ``comment_ref`` is set.
+    comment_ref: Mapped[str | None] = mapped_column(Text, default=None)
     # Which GitHub comment list ``comment_id`` lives in: issue or PR review.
     comment_list: Mapped[str | None] = mapped_column(Text, default=None)
     rendered_digest: Mapped[str | None] = mapped_column(Text, default=None)

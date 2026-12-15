@@ -49,7 +49,7 @@ fn base() -> PlanInput {
         recorded: None,
         bindings: Vec::new(),
         runner_image: None,
-        jira: None,
+        tracker: None,
     }
 }
 
@@ -331,4 +331,164 @@ fn factory_quickstart_default_github_invocation_still_plans() {
     let explicit = quickstart(&["--json", "--code-host", "github", "--tracker", "github"]);
     assert_eq!(explicit.code, 0, "{}", explicit.all());
     assert_eq!(explicit.stdout, run.stdout);
+}
+
+// ---------------------------------------------------------------------------
+// Linear beside GitHub (#6111 AC 4): flag checks and the dry-run plan. The
+// preflight against a GraphQL stand-in is in `factory_quickstart_linear.rs`.
+// ---------------------------------------------------------------------------
+
+const LINEAR_STARTER: &str = "00000000-0000-4000-8000-0000000000a1";
+
+/// `--tracker linear --code-host github` with every flag a dry run needs.
+fn linear_args() -> Vec<&'static str> {
+    vec![
+        "--json",
+        "--tracker",
+        "linear",
+        "--code-host",
+        "github",
+        "--token-file",
+        "/keys/linear-key",
+        "--start-account",
+        LINEAR_STARTER,
+        "--app-id",
+        "12345",
+        "--private-key-file",
+        "/keys/app.pem",
+    ]
+}
+
+/// The `--json` error object of a refused run, after checking the exit code.
+fn linear_refusal(run: &Run, code: i32) -> serde_json::Value {
+    assert_eq!(run.code, code, "{}", run.all());
+    let error: serde_json::Value =
+        serde_json::from_str(run.stdout.trim()).expect("one --json error object");
+    assert!(error["error"].is_string(), "{error}");
+    assert!(error["fix"].is_string(), "{error}");
+    error
+}
+
+#[test]
+fn factory_quickstart_linear_dry_run_plans_the_linear_binding() {
+    let run = quickstart(&linear_args());
+    assert_eq!(run.code, 0, "{}", run.all());
+    let body: serde_json::Value = serde_json::from_str(&run.stdout).expect("one plan object");
+    let lines: Vec<&str> = body["plan"]
+        .as_array()
+        .expect("plan lines")
+        .iter()
+        .map(|line| line.as_str().unwrap())
+        .collect();
+    assert!(
+        lines
+            .iter()
+            .any(|line| line.starts_with("Write the Linear tracker and binding `linear-")),
+        "{lines:#?}"
+    );
+    assert!(
+        lines
+            .iter()
+            .any(|line| line.contains("https://api.linear.app/graphql")),
+        "the default endpoint is read: {lines:#?}"
+    );
+    assert!(
+        lines
+            .iter()
+            .any(|line| line.contains("cluster surfaces") && line.contains("--add linear=")),
+        "{lines:#?}"
+    );
+    assert!(
+        lines
+            .iter()
+            .all(|line| !line.contains("github=acme/widgets")),
+        "{lines:#?}"
+    );
+}
+
+#[test]
+fn factory_quickstart_linear_with_a_non_github_code_host_is_a_pairing_refusal() {
+    for kind in ["gitlab", "bitbucket-cloud", "bitbucket-dc"] {
+        let mut args = linear_args();
+        let at = args.iter().position(|arg| *arg == "github").unwrap();
+        args[at] = kind;
+        let error = linear_refusal(&quickstart(&args), 2);
+        let text = error["error"].as_str().unwrap();
+        assert!(
+            text.contains("--tracker linear pairs only with --code-host github"),
+            "{kind}: {error}"
+        );
+        assert!(text.contains(kind), "{kind}: {error}");
+    }
+    // Liveness: factory_quickstart_linear_dry_run_plans_the_linear_binding.
+    assert_eq!(quickstart(&linear_args()).code, 0);
+}
+
+#[test]
+fn factory_quickstart_linear_refuses_unusable_start_and_credential_flags() {
+    let without = |flag: &str| {
+        let mut args = linear_args();
+        let at = args.iter().position(|arg| *arg == flag).unwrap();
+        args.drain(at..at + 2);
+        args
+    };
+    let with = |extra: &[&'static str]| {
+        let mut args = linear_args();
+        args.extend_from_slice(extra);
+        args
+    };
+    let replaced = |value: &'static str| {
+        let mut args = without("--start-account");
+        args.extend(["--start-account", value]);
+        args
+    };
+    let cases: Vec<(&str, Vec<&str>, &str)> = vec![
+        (
+            "no start account",
+            without("--start-account"),
+            "--start-account",
+        ),
+        ("an empty start account", replaced(" "), "--start-account"),
+        (
+            "a start account that is not a Linear id",
+            replaced("starter@example.com"),
+            "not a Linear user id",
+        ),
+        (
+            "a start group",
+            with(&["--start-group", "00000000-0000-4000-8000-00000000f00d"]),
+            "--start-group",
+        ),
+        ("no key file", without("--token-file"), "--token-file"),
+        (
+            "a username",
+            with(&["--forge-username", "bot@example.com"]),
+            "--forge-username",
+        ),
+        (
+            "a review account",
+            with(&["--review-account", "reviewer"]),
+            "--review-account",
+        ),
+        (
+            "plain http to a remote endpoint",
+            with(&["--forge-url", "http://linear.example.com/graphql"]),
+            "https",
+        ),
+    ];
+    for (case, args, named) in cases {
+        let error = linear_refusal(&quickstart(&args), 2);
+        assert!(
+            error["error"].as_str().unwrap().contains(named),
+            "{case}: {error}"
+        );
+    }
+    // Liveness: the same flags with a loopback endpoint and two accounts plan.
+    let run = quickstart(&with(&[
+        "--forge-url",
+        "http://127.0.0.1:9/graphql",
+        "--start-account",
+        "00000000-0000-4000-8000-0000000000A2",
+    ]));
+    assert_eq!(run.code, 0, "{}", run.all());
 }

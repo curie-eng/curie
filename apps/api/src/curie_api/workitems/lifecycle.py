@@ -1330,7 +1330,7 @@ async def _unchanged_follow_up(
         return False
     prefix = comment_prefix(work_item.tracker_kind)
     follow_up = request.reply_target_kind != "issue" or is_issue_follow_up(
-        request.objective, issue_link=link, comment_prefix=prefix
+        request.objective, issue_link=link, comment_prefix=prefix, kind=work_item.tracker_kind
     )
     if not follow_up and not is_relabel_objective(
         request.objective, issue_link=link, comment_prefix=prefix

@@ -29,6 +29,7 @@ from _migration_support import (
     stamped_revision,
 )
 from alembic import command
+from alembic.script import ScriptDirectory
 from curie_api.config import get_settings
 from curie_api.models import (
     CoworkerTeam,
@@ -430,9 +431,9 @@ def test_upgrade_0212_to_0214_validates_constraints_and_downgrades_cleanly(
             constraint="factory_scheduled_items_terminal_ck",
         )
 
-    # Re-upgrading back to 0214 succeeds and preserves all original rows.
-    command.upgrade(cfg, REV_VALIDATE)
-    assert stamped_revision() == REV_VALIDATE
+    # Re-upgrading back to head succeeds and preserves all original rows.
+    command.upgrade(cfg, "head")
+    assert stamped_revision() == ScriptDirectory.from_config(cfg).get_current_head()
     assert _existing_new_tables() == set(NEW_TABLES)
     assert _work_item_constraint_validity() == {name: True for name in WORK_ITEM_CONSTRAINTS}
     assert _scheduled_item_terminal_ck_valid() is True

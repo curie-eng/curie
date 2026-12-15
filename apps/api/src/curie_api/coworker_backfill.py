@@ -31,7 +31,7 @@ from .models import (
     WorkItem,
 )
 
-_FACTORY_CHANNEL_KINDS: Final = ("github", "jira", "gitlab")
+_FACTORY_CHANNEL_KINDS: Final = ("github", "jira", "gitlab", "linear")
 _SEEDED_WORK_TYPES_PER_TEAM: Final = 2
 _MAX_BATCH_SIZE: Final = 2000
 _RECONCILE_BATCH_SIZE: Final = 500
