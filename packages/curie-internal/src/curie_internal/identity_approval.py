@@ -120,7 +120,7 @@ class ApprovalCreationResponseV1(ApprovalWireModel):
     schema_version: codec.Version
     request_id: codec.CanonicalUUID
     id: codec.CanonicalUUID
-    status: Literal["pending", "approved", "rejected", "expired"]
+    status: Literal["pending", "approved", "rejected", "expired", "withdrawn"]
     duplicate: bool
     requested_by: codec.Identifier | None
 
@@ -157,7 +157,7 @@ class ApprovalCardRegistrationResponseV1(ApprovalWireModel):
     schema_version: codec.Version
     request_id: codec.CanonicalUUID
     approval_id: codec.CanonicalUUID
-    status: Literal["pending", "approved", "rejected", "expired"]
+    status: Literal["pending", "approved", "rejected", "expired", "withdrawn"]
     card_channel: str | None
     duplicate: bool
 
@@ -196,7 +196,7 @@ class ApprovalCreationResponseV2(ApprovalWireModel):
     schema_version: Annotated[Literal[2], BeforeValidator(_version_two)]
     request_id: codec.CanonicalUUID
     id: codec.CanonicalUUID
-    status: Literal["pending", "approved", "rejected", "expired"]
+    status: Literal["pending", "approved", "rejected", "expired", "withdrawn"]
     duplicate: bool
     requested_by: codec.Identifier | None
     granted_tool: codec.Identifier
@@ -264,7 +264,7 @@ class ApprovalContinuityV1(ApprovalWireModel):
     outcome: Literal["resolved", "inactive", "unresolved"]
     canonical: codec.ContextCanonicalV1 | None
     principal: codec.ContextPrincipalV1 | None
-    status: Literal["pending", "approved", "rejected", "expired"]
+    status: Literal["pending", "approved", "rejected", "expired", "withdrawn"]
     decision_actor: Literal["operator", "oidc"] | None = Field(
         default=None, exclude_if=lambda value: value is None,
     )
@@ -291,7 +291,7 @@ class ApprovalContinuityV1(ApprovalWireModel):
         elif self.canonical is None:
             raise ValueError("invalid_approval_association")
         actor_names = tuple(name for name in type(self).model_fields if name.startswith("actor_"))
-        if self.status in {"pending", "expired"}:
+        if self.status in {"pending", "expired", "withdrawn"}:
             if self.decision_actor is not None or any(
                 getattr(self, name) is not None for name in actor_names
             ):
@@ -325,7 +325,7 @@ class ResumeContextV1(ApprovalContinuityV1):
     """@spec HTTP-APPROVAL-CONTINUITY-6."""
 
     purpose: Literal["resume"]
-    status: Literal["approved", "rejected", "expired"]
+    status: Literal["approved", "rejected", "expired", "withdrawn"]
     event_id: codec.Identifier
     payload_sha256: codec.Digest
 

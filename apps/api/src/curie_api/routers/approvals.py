@@ -60,6 +60,7 @@ from ..approval_auth import (
     require_adapter_principal,
 )
 from ..approval_selection import canonical_route
+from ..approval_status_outbox import approver_display_name
 from ..approval_teams import (
     approval_team_decision,
     authenticated_actor_evidence,
@@ -286,6 +287,19 @@ def _expired(approval: Approval) -> bool:
 
     return approval.expires_at is not None and approval.expires_at <= datetime.now(UTC).replace(
         tzinfo=None
+    )
+
+
+def _withdrawn_conflict() -> HTTPException:
+    """A withdrawn request is settled with no resolver to name (#6310).
+
+    409, not 410: a stale card's click reads as settled and retires its buttons,
+    while 410 would render as an expiry.
+    """
+
+    return HTTPException(
+        status.HTTP_409_CONFLICT,
+        "the request was withdrawn by its requester and can no longer be resolved",
     )
 
 
@@ -730,6 +744,8 @@ async def resolve_approval(
                 raise HTTPException(
                     status.HTTP_410_GONE, "approval expired and can no longer be resolved",
                 ) from None
+            if settled.status == ApprovalStatus.withdrawn:
+                raise _withdrawn_conflict() from None
             raise HTTPException(
                 status.HTTP_409_CONFLICT,
                 f"already resolved by {settled.resolved_by} ({settled.status})",
@@ -983,6 +999,9 @@ async def resolve_approval(
             await _audit("denied", authorized=False, reason=decision.reason)
             raise HTTPException(status.HTTP_403_FORBIDDEN, decision.reason)
 
+    display_name = await approver_display_name(
+        session, principal_id=principal.principal_id, tenant_id=principal.tenant_id
+    )
     with operation_span(
         "curie.approval.resolve",
         kind=SpanKind.INTERNAL,
@@ -998,6 +1017,7 @@ async def resolve_approval(
             decision=data.decision,
             resolved_by=principal.subject,
             note=data.note,
+            approver_display_name=display_name,
         )
     if claimed is None:
         current = await crud_approvals.get_approval(
@@ -1010,6 +1030,11 @@ async def resolve_approval(
                 status.HTTP_410_GONE,
                 "approval expired and can no longer be resolved",
             )
+        if current.status == ApprovalStatus.withdrawn:
+            await _audit(
+                "race_lost", authorized=True, reason="withdrawn by its issuing connector",
+            )
+            raise _withdrawn_conflict()
         await _audit(
             "race_lost",
             authorized=True,

@@ -656,3 +656,68 @@ def test_expired_replay(stack: TestClient, monkeypatch: pytest.MonkeyPatch) -> N
     assert status == 409, body
     assert body["detail"] == "conversation has no selected repository workspace", body
     assert unchanged, "a refused replay changed durable rows"
+
+
+def test_an_auto_publication_whose_outbox_write_waits_past_its_lease_is_refused(
+    stack: TestClient,
+) -> None:
+    """ADR 0174 with ADR 0309: the lease is rechecked after the automatic
+    decision's outbox write, so a lock wait on that write that outlasts the lease
+    refuses the proposal and commits nothing."""
+
+    import threading
+
+    client = stack
+    case = _case("auto-outbox-wait")
+    _sql_running(case, "running")
+    _sql(
+        "UPDATE curie.agents SET publication_policy = 'auto', "
+        "publication_policy_version = publication_policy_version + 1 WHERE id = :id",
+        {"id": case.agent_id},
+    )
+    # The reply route the approval will store, opted into reply wire 1.6.
+    _sql(
+        "UPDATE curie.agent_channels SET reply_wire_version = '1.6' WHERE agent_id = :id",
+        {"id": case.agent_id},
+    )
+    lease_seconds = 3
+    _sql(
+        "UPDATE curie.execution_requests SET runtime_heartbeat_expires_at = "
+        "clock_timestamp() + make_interval(secs => :lease) WHERE id = :id",
+        {"id": case.request_id, "lease": lease_seconds},
+    )
+    locked = threading.Event()
+    never = threading.Event()
+
+    def hold_outbox_until_the_lease_expires() -> None:
+        async def run() -> None:
+            engine = create_async_engine(get_settings().database_url, poolclass=NullPool)
+            try:
+                async with engine.connect() as connection:
+                    await connection.execute(
+                        text("LOCK TABLE curie.approval_status_outbox IN SHARE MODE")
+                    )
+                    locked.set()
+                    await asyncio.to_thread(never.wait, lease_seconds + 1)
+                    await connection.rollback()
+            finally:
+                await engine.dispose()
+
+        asyncio.run(run())
+
+    holder = threading.Thread(target=hold_outbox_until_the_lease_expires)
+    holder.start()
+    try:
+        assert locked.wait(30)
+        before = _snapshot()
+        started = time.monotonic()
+        response = client.post(PUBLICATIONS, json=case.payload, headers=WORKER_HEADERS)
+        waited = time.monotonic() - started
+    finally:
+        holder.join(60)
+    # Positive control: the request really waited on the outbox write.
+    assert waited >= lease_seconds, waited
+    assert response.status_code == 409, response.text
+    assert response.json()["detail"]["code"] == EXPIRED, response.text
+    assert _snapshot() == before
+    assert _rows("SELECT count(*) AS n FROM curie.approval_status_outbox") == [{"n": 0}]

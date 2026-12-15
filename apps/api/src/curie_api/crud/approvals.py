@@ -23,6 +23,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.sql.elements import ColumnElement
 
 from ..approval_schedule import resolve_route_schedule
+from ..approval_status_outbox import enqueue_approval_status
 from ..approver_dm import dm_route
 from ..approvers import card_on_requesting_surface
 from ..connector_decisions import DecisionIdentity, DecisionRequest, SourceAcknowledgement
@@ -350,7 +351,7 @@ async def approval_display_requester(session: AsyncSession, approval: Approval) 
             != route_identity(current.reply_kind, current.reply_adapter)
         ):
             return None
-        if prior.status == ApprovalStatus.expired:
+        if prior.status in {ApprovalStatus.expired, ApprovalStatus.withdrawn}:
             expected_actor = "system"
         elif prior.status in {ApprovalStatus.approved, ApprovalStatus.rejected}:
             if not prior.resolved_by:
@@ -622,12 +623,15 @@ async def claim_approval_resolution(
     decision: str,
     resolved_by: str,
     note: str | None,
+    approver_display_name: str | None,
 ) -> Approval | None:
     """The resolve-once compare-and-set: exactly one resolver wins.
 
     A conditional UPDATE guarded on ``status = 'pending'`` claims the record;
     concurrent attempts see zero rows updated and get None back (the router
-    tells them who won). This is the claim-race primitive of ADR-0010.
+    tells them who won). This is the claim-race primitive of ADR-0010. The
+    winner's reply wire 1.6 status update (ADR 0309) is recorded in the same
+    transaction, carrying ``approver_display_name``.
     """
 
     values: dict[str, Any] = {
@@ -682,6 +686,13 @@ async def claim_approval_resolution(
         if changed.scalar_one_or_none() is None:
             await session.rollback()
             return None
+    if claimed is not None:
+        await enqueue_approval_status(
+            session,
+            approval_id,
+            approval_state="approved" if decision == ApprovalStatus.approved else "rejected",
+            approver_display_name=approver_display_name,
+        )
     await session.commit()
     if claimed is None:
         return None
@@ -764,6 +775,8 @@ async def expire_approval(session: AsyncSession, approval_id: uuid.UUID) -> Appr
                 terminal_at=func.now(),
             )
         )
+    if claimed is not None:
+        await enqueue_approval_status(session, approval_id, approval_state="expired")
     await session.commit()
     if claimed is None:
         return None
@@ -843,6 +856,7 @@ _RESUMABLE_STATUSES = (
     ApprovalStatus.approved,
     ApprovalStatus.rejected,
     ApprovalStatus.expired,
+    ApprovalStatus.withdrawn,
 )
 
 
@@ -1148,6 +1162,8 @@ async def recover_approval_atomic(
                     "the approval's publication is no longer pending at the "
                     "version this recovery read; nothing was changed"
                 )
+        # An administrative recovery names no verified approver.
+        await enqueue_approval_status(session, approval_id, approval_state="rejected")
         entry = ApprovalAuditEntry(
             approval_id=approval_id,
             action=RECOVERY_AUDIT_ACTION,

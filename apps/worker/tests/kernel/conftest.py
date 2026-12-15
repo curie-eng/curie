@@ -360,7 +360,13 @@ class FakeSink:
         """Test doubles declare 1.5 unless a case pins the previous wire."""
 
         del kind, route
-        return self.reply_wire_version == "1.5"
+        return self.reply_wire_version in ("1.5", "1.6")
+
+    def accepts_approval_status(self, kind: str, route: TargetRoute) -> bool:
+        """Only a double pinned to reply wire 1.6 models approval_status."""
+
+        del kind, route
+        return self.reply_wire_version == "1.6"
 
     def edits_in_place(self, kind: str, route: TargetRoute) -> bool:
         """Slack edits in place; HTTP and relay adapters buffer per delivery."""

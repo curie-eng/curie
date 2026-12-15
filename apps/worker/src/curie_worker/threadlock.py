@@ -25,12 +25,14 @@ import asyncio
 import time
 import uuid
 from collections.abc import AsyncIterator
-from contextlib import asynccontextmanager, suppress
+from contextlib import asynccontextmanager
 from typing import Protocol
 
 from curie_telemetry import operation_span, record_metric
 from opentelemetry.trace import SpanKind, StatusCode
 from redis.asyncio import Redis
+
+from .cancel_join import join_cancelled
 
 # ASCII RS: consumer names are hostname-pid and do not contain this.
 _OWNER_SEP = "\x1e"
@@ -313,19 +315,24 @@ class ThreadLock:
             raise
         finally:
             renewer.cancel()
-            with suppress(asyncio.CancelledError):
-                await renewer
-            if body_failed:
-                await self.release(key, token)
-            elif lease.lost:
-                await self.release(key, token)
-                raise LockLeaseLost(key)
-            else:
-                try:
-                    released = await self._release_owned(key, token)
-                except Exception as exc:
-                    lease.mark_lost()
-                    raise LockLeaseLost(key) from exc
-                if not released:
-                    lease.mark_lost()
+            cancelled_while_stopping = await join_cancelled(renewer)
+            try:
+                if body_failed:
+                    await self.release(key, token)
+                elif lease.lost:
+                    await self.release(key, token)
                     raise LockLeaseLost(key)
+                else:
+                    try:
+                        released = await self._release_owned(key, token)
+                    except Exception as exc:
+                        lease.mark_lost()
+                        raise LockLeaseLost(key) from exc
+                    if not released:
+                        lease.mark_lost()
+                        raise LockLeaseLost(key)
+            finally:
+                # The lock is released first, then the cancellation that
+                # arrived while the renewer was stopping goes on its way.
+                if cancelled_while_stopping is not None:
+                    raise cancelled_while_stopping

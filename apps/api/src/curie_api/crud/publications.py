@@ -14,6 +14,7 @@ from curie_api.schemas.channels import BUILTIN_CLUSTER_MESSAGE_ADAPTER
 from curie_api.schemas.publications import PublicationCreate
 
 from .. import factory_decisions, factory_publication_scope
+from ..approval_status_outbox import enqueue_approval_status
 from ..config import get_settings
 from ..factory_conflict_authority import (
     ConflictAuthorityMismatch,
@@ -852,15 +853,23 @@ async def create_publication(
                 },
             )
         )
-    if owned_request is not None:
-        # Lock waits above can outlast the lease, so recheck the database
-        # clock last. The request row stays locked FOR UPDATE since the fence.
-        try:
-            await _require_new_publication_runtime(session, owned_request)
-        except PublicationAuthorityExpired:
-            await session.rollback()
-            raise
     try:
+        if auto:
+            # Created already decided: the decision is the approval's first
+            # owed status update on a reply wire 1.6 route (ADR 0309). Its
+            # flush is the first write a racing delivery can collide on, so it
+            # sits under the same replay arbitration as the commit.
+            await session.flush()
+            await enqueue_approval_status(session, approval.id, approval_state="approved")
+        if owned_request is not None:
+            # Lock waits above, the writes just made included, can outlast the
+            # lease, so recheck the database clock last, right before commit.
+            # The request row stays locked FOR UPDATE since the fence.
+            try:
+                await _require_new_publication_runtime(session, owned_request)
+            except PublicationAuthorityExpired:
+                await session.rollback()
+                raise
         await session.commit()
     except IntegrityError as exc:
         # The dedupe key and active-revision indexes arbitrate deliveries that

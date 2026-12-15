@@ -185,7 +185,7 @@ PROGRESS_TOKEN_ENV = BootEnv.env_key("progress_token")
 ISSUE_READ_URL_ENV = BootEnv.env_key("issue_read_url")
 ISSUE_READ_TOKEN_ENV = BootEnv.env_key("issue_read_token")
 # ADR-0076 Stone 3 (#889, epic #512): the resolved terminal decision
-# ('approved'/'rejected'/'expired') of the approval this resume boot is
+# ('approved'/'rejected'/'expired'/'withdrawn') of the approval this resume boot is
 # resuming from, so the runner can stamp it on the turn's OTel span and close
 # the "did an approval get requested" gap ADR-0038 named open. Also an
 # authority-free FACT, like RESUMED_KIND_ENV -- confers nothing.
@@ -866,7 +866,7 @@ def _approval_decision_from_row(row: Mapping[Any, Any], agent_id: uuid.UUID) -> 
     # Literal status compare: the worker must not import the API's
     # ApprovalStatus.
     status: str = row["status"]
-    if status not in ("approved", "rejected", "expired"):
+    if status not in ("approved", "rejected", "expired", "withdrawn"):
         return None
     return status
 

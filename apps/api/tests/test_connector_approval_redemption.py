@@ -619,3 +619,53 @@ def test_redemption_takes_the_approval_lock_before_the_redemption_lock(
     run(body)
     assert outcome["second_lock"] is True
     assert outcome["token"] == _stored(ctx).assertion  # type: ignore[union-attr]
+
+
+def test_withdrawal_route_shares_the_redemption_proxy_authentication(
+    approved: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#6310: withdrawal takes only the registered proxy assertion, over HTTPS.
+
+    The approved row is never named by a ticket, so no proxy can withdraw it,
+    and a foreign registration cannot speak for another connector. Each
+    refusal leaves the approved decision and its registered grant untouched.
+    """
+    ctx = approved
+    proxy_key = Ed25519PrivateKey.generate()
+    raw = proxy_key.public_key().public_bytes(Encoding.Raw, PublicFormat.Raw)
+    _set_registration(
+        ctx, proxy_public_key=base64.urlsafe_b64encode(raw).rstrip(b"=").decode("ascii"),
+    )
+    grant = _grant(ctx.agent)
+    assert _register(ctx, grant) is True
+
+    def auth(connector_id: UUID) -> dict[str, str]:
+        return {
+            "X-Curie-Connector-Proxy-Auth": _sign_proxy_auth(
+                proxy_key, issuer=INSTALLATION_ISSUER,
+                tenant_id=str(ctx.tenant_id), connector_id=str(connector_id),
+            )
+        }
+
+    client = ctx.case.client
+    path = "/v1/connector-proofs/approval-withdrawal"
+    body = {
+        "tenant_id": str(ctx.tenant_id), "agent_id": str(ctx.agent_id),
+        "connector": "acme", "nonce": "B" * 43,
+    }
+    refusals = [
+        (client.post(f"http://testserver{path}", json=body, headers=auth(ctx.acme.id)), 403,
+         "https_required"),
+        (client.post(f"https://testserver{path}", json=body), 401, "invalid_proxy_auth"),
+        # ``other`` has no proxy key: its assertion cannot authenticate.
+        (client.post(f"https://testserver{path}", json=body, headers=auth(ctx.other.id)), 401,
+         "invalid_proxy_auth"),
+        (client.post(f"https://testserver{path}", json=body, headers=auth(ctx.acme.id)), 404,
+         "approval_not_found"),
+    ]
+    for response, code, detail in refusals:
+        assert (response.status_code, response.json()) == (code, {"detail": detail})
+        stored = _stored(ctx)
+        assert stored is not None and stored.redeemed_at is None
+    assert rows(ctx.case.request["approval"]["dedupe_key"])[0]["status"] == "approved"
+    assert _redeem(ctx, grant)

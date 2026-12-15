@@ -263,6 +263,13 @@ class EgressHandler(BaseHTTPRequestHandler):
             # turn has no card to edit, and appending a status line would put it
             # into the answer. Checked first, so it never reaches record_text.
             return 200, None
+        if isinstance(event, ReplyUpdate) and event.approval_status is not None and (
+            event.delivery_id is not None
+        ):
+            # A reply wire 1.6 status-only update (ADR 0309) is never answer
+            # text: email has no status badge to update, so it is acknowledged
+            # and changes nothing.
+            return 200, None
         if isinstance(event, ReplyUpdate):
             reply_ref = event.target.reply_ref or ""
             if event.settled is not None and reply_ref.startswith(APPROVAL_CARD_REF_PREFIX):

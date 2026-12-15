@@ -161,6 +161,7 @@ _SETTLED_CARD_HEADERS = {
     "approved": "Approved",
     "rejected": "Rejected",
     "expired": "Expired",
+    "withdrawn": "Withdrawn",
 }
 
 _APPROVAL_ACTION_IDS = frozenset(
