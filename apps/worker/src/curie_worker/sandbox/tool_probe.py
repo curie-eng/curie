@@ -137,7 +137,7 @@ def probe_script(probes: Sequence[DeclaredProbe] = ()) -> str:
         return script
     script += (
         "; probe_one() { probe_index=$1; shift; "
-        "case \\$1 in -*) printf 'probe-%s=%s\\n' \"\\$probe_index\" 127; return; esac; "
+        "case $1 in -*) printf 'probe-%s=%s\\n' \"$probe_index\" 127; return; esac; "
         '( exec "$@" ) </dev/null >/dev/null 2>&1; '
         "printf 'probe-%s=%s\\n' \"$probe_index\" \"$?\"; }; "
     )

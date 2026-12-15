@@ -1192,6 +1192,49 @@ def test_probe_script_executes_declared_probes_and_records_exact_argv(tmp_path: 
     assert "pwned-marker" not in result.stdout
 
 
+def test_probe_script_dash_initial_executable_guard_returns_without_exec(
+    tmp_path: Any,
+) -> None:
+    """The dash-initial guard itself records 127; the command never runs.
+
+    ``-dash-recorder`` exists and is executable on PATH, so an unguarded
+    ``exec "$@"`` would run it and record its success as a false pass
+    (observed on this sandbox's dash: exec of a PATH dash-initial name runs
+    the command and returns its 0). Only the guard's early return can
+    record 127 while leaving the recorder's marker absent, so 127 plus no
+    marker proves the guard branch executed rather than exec failing.
+    """
+
+    import subprocess
+
+    marker = tmp_path / "dash-marker"
+    dash_recorder = tmp_path / "-dash-recorder"
+    dash_recorder.write_text(f"#!/bin/sh\nprintf 'ran' > '{marker}'\nexit 0\n")
+    dash_recorder.chmod(0o755)
+    uname = tmp_path / "uname"
+    uname.write_text(
+        "#!/bin/sh\ncase $1 in -s) printf 'Linux\\n';; -m) printf 'x86_64\\n';; *) exit 1;; esac\n"
+    )
+    uname.chmod(0o755)
+
+    probes = declared_probes(("dash-guard", ("-dash-recorder",)))
+    result = subprocess.run(
+        ["/bin/sh", "-c", probe_script_for(probes)],
+        env={"PATH": str(tmp_path)},
+        cwd=tmp_path,
+        text=True,
+        capture_output=True,
+        check=True,
+    )
+    lines = result.stdout.splitlines()
+    assert lines[:2] == ["platform_os=Linux", "platform_arch=x86_64"]
+    assert lines[2 : 2 + len(CATALOG)] == [f"{name}=0" for name in CATALOG]
+    # The guard records the dash-initial executable as missing (127) and
+    # returns before exec: the on-PATH command never ran.
+    assert lines[2 + len(CATALOG) :] == ["probe-0=127"]
+    assert not marker.exists()
+
+
 def test_probe_script_without_probes_stays_the_catalog_script() -> None:
     probes = declared_probes(
         ("cargo-clippy", ("cargo", "clippy", "--version")), ("pnpm-test", ("pnpm", "test"))
