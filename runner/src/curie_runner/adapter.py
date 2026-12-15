@@ -716,11 +716,18 @@ def build_options(
         credential = sdk_env.get(
             "CLAUDE_CODE_OAUTH_TOKEN", os.environ.get("CLAUDE_CODE_OAUTH_TOKEN", "")
         ) or sdk_env.get("ANTHROPIC_API_KEY", os.environ.get("ANTHROPIC_API_KEY", ""))
-        sdk_env[_SDK_REVIEWER_MODEL_ENV] = (
-            reviewer_model
-            if reviewer_model is not None
-            else ("claude-opus-5-5" if credential.startswith("sk-ant-") else "openai/gpt-6.1-sol")
-        )
+        # An explicit reviewer model always wins. The OpenRouter prefix keeps its
+        # documented default. Any other credential reviews on the session's own
+        # model, the one model the configured endpoint is known to serve.
+        if reviewer_model is not None:
+            default_reviewer = reviewer_model
+        elif credential.startswith("sk-ant-"):
+            default_reviewer = "claude-opus-5-5"
+        elif credential.startswith("sk-or-"):
+            default_reviewer = "openai/gpt-6.1-sol"
+        else:
+            default_reviewer = model or "claude-opus-5-5"
+        sdk_env[_SDK_REVIEWER_MODEL_ENV] = default_reviewer
     title_model = sdk_env.get(_SDK_TITLE_MODEL_ENV, os.environ.get(_SDK_TITLE_MODEL_ENV, ""))
     if not title_model.strip():
         sdk_env[_SDK_DISABLE_TERMINAL_TITLE_ENV] = "1"

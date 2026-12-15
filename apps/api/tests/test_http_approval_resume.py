@@ -509,3 +509,71 @@ def test_the_resume_script_refuses_before_any_mutation(valkey: redis.Redis, chan
         assert valkey.exists(case.stream) == 0
     finally:
         valkey.delete(case.stream, case.fence, f"{case.fence}:extra")
+
+
+def withdraw_committed(case: SimpleNamespace, row: dict[str, Any]) -> dict[str, Any]:
+    """#6310: a committed withdrawal whose wake never reached the stream.
+
+    Stands in for the connector withdrawal commit (status, seal and audit, no
+    resolver) followed by a process stop before its publish: ``resumed_at`` NULL.
+    """
+    # Already in the past, so a zero grace reconciler owes it at once.
+    resolved_at = datetime.now(UTC).replace(tzinfo=None) - timedelta(seconds=1)
+
+    async def settle(factory: async_sessionmaker[AsyncSession]) -> None:
+        async with factory() as session:
+            await session.execute(
+                text(f'UPDATE "{SCHEMA}".approvals SET status=\'withdrawn\', '
+                     "next_remind_at=NULL, resolved_at=:at WHERE id=:id"),
+                {"at": resolved_at, "id": row["id"]},
+            )
+            await session.commit()
+
+    run(settle)
+    settled = rows(row["dedupe_key"])[0]
+    module, ring, capsule = opened(case, row)
+    data = capsule.model_dump(mode="json")
+    data.update(
+        status="withdrawn",
+        approval_record_sha256=digest(canonical({key: settled[key] for key in RECORD_FIELDS})),
+    )
+    token = module.seal_approval_context(module.ApprovalContextV1.model_validate(data), ring)
+
+    async def seal(factory: async_sessionmaker[AsyncSession]) -> None:
+        async with factory() as session:
+            await session.execute(
+                text(f'UPDATE "{SCHEMA}".approvals SET identity_context=:token WHERE id=:id'),
+                {"token": token, "id": row["id"]},
+            )
+            await session.commit()
+
+    run(seal)
+    return rows(row["dedupe_key"])[0]
+
+
+def test_a_withdrawn_row_owed_a_wake_is_published_once_after_a_restart(
+    creation_case: SimpleNamespace,
+) -> None:
+    """#6310: the reconciler converges a lost withdrawal wake on the selected publisher.
+
+    A fresh process's reconciler publishes one withdrawal turn sealed for the
+    original invoker, marks it delivered, and a second pass finds nothing owed.
+    """
+    case = creation_case
+    row = withdraw_committed(case, created(case))
+    assert (row["status"], row["resumed_at"], row["resolved_by"]) == ("withdrawn", None, None)
+    passes: list[int] = []
+
+    async def body(stores: SimpleNamespace) -> None:
+        reconciler = ResumeReconciler(
+            stores.factory, stores.queue, interval_seconds=1, grace_seconds=0, batch_limit=10,
+        )
+        passes.append(await reconciler.reconcile_once())
+        passes.append(await reconciler.reconcile_once())
+
+    entries = with_stores(case, body)
+    assert passes == [1, 0]
+    published = rows(row["dedupe_key"])[0]
+    turn, _ = assert_published(case, entries, published, status="withdrawn")
+    assert turn.text.startswith("[approval withdrawn]") and turn.author == "system"
+    assert published["resumed_at"] is not None

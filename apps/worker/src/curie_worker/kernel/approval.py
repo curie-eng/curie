@@ -23,6 +23,7 @@ from channel_protocol import (
 from channel_protocol.reply import (
     PLAIN_REPLY_WIRE_VERSION,
     REPLY_WIRE_VERSION,
+    ApprovalStatusUpdate,
     PlainNotice,
     ReplyAck,
     ReplyPost,
@@ -351,11 +352,13 @@ def _settled_outcome(
 ) -> tuple[SettledOutcome, datetime | None] | None:
     """A resolved record's outcome to stamp and its decision time (#1084).
 
-    None for any record that is not approved or rejected: a pending one has no
-    verdict, and an expiry names no decision, so its caller settles it apart.
+    None for any record that is not approved, rejected or withdrawn: a pending
+    one has no verdict, and an expiry names no decision, so its caller settles
+    it apart. A withdrawal (#6310) names no resolver: the requester withdrew it,
+    and nobody approved or rejected it.
     """
 
-    if record.status not in ("approved", "rejected"):
+    if record.status not in ("approved", "rejected", "withdrawn"):
         return None
     return (
         SettledOutcome(
@@ -1335,6 +1338,21 @@ async def _pause_for_approval(
             plain_text=safe_notice is not None,
             plain_notice=safe_notice,
             pending_approval_id=created.id,
+            # Reply wire 1.6 (ADR 0309 decision 4.1): the pause is the
+            # approval's first transition. Dropped unless the route declares 1.6.
+            # Never claimed for a row created already decided (a publication
+            # under automatic policy), whose decision the API's outbox reports,
+            # nor when the binding moved since the turn was queued: the approval
+            # stores the queued route, and its later updates go only there.
+            approval_status=(
+                ApprovalStatusUpdate(
+                    approval_id=created.id, approval_state="pending", sequence=1
+                )
+                if created.status == "pending"
+                and route.endpoint == handle.endpoint
+                and route.adapter == handle.adapter
+                else None
+            ),
         )
     except Exception as exc:  # noqa: BLE001 - the approval is already durable
         logger.warning("pending notice delivery failed for approval %s: %s", created.id, exc)

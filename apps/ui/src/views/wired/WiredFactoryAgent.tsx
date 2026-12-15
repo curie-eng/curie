@@ -5,6 +5,7 @@ import { useStore } from "../../state/store";
 import { useWired } from "../../state/wired";
 import { useAgentVersions, useVersionFiles } from "../../api/hooks";
 import { isSkillPath, isSubagentPath, readFrontMatter } from "./bundleFrontMatter";
+import { formatBundleFileText } from "./bundleFileText";
 
 // Factory > Agent (#6203): what the factory agent is made of. Read-only: the
 // model and reviewer model of the agent, and the files of its deployed bundle.
@@ -153,7 +154,7 @@ function FileText({ path, text }: { path: string; text: string }) {
           whiteSpace: "pre",
         }}
       >
-        {text}
+        {formatBundleFileText(text)}
       </pre>
     </div>
   );

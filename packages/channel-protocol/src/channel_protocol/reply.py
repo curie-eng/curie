@@ -62,10 +62,20 @@ ADR-0227):
   carry ``pending_approval_id``. A plain notice on this wire still uses
   ``text_mode: "plain"``. The field is correlation only.
 
+- **1.6** (``APPROVAL_STATUS_REPLY_WIRE_VERSION``, ADR 0309) is a
+  ``reply.update`` carrying structured ``approval_status``, in one of two forms.
+  The pause notice is a 1.5 text update whose ``approval_status`` is
+  ``pending`` at ``sequence`` 1 and names the same approval as
+  ``pending_approval_id``; it carries no ``delivery_id``. The status-only
+  update carries a ``delivery_id`` and an ``approval_status`` at ``sequence``
+  2 or later and none of the answer fields, so an adapter that switches on
+  ``approval_status`` first never mistakes it for answer text.
+
 The version is ``"1.1"`` when the body carries ``delivery_id`` without
 ``text_mode``, ``"1.2"`` for verbatim updates, ``"1.3"`` for a replace
 edit or a private post, ``"1.4"`` for plain-text updates or posts, and
-``"1.5"`` for a text update that names a pending approval.
+``"1.5"`` for a text update that names a pending approval, and ``"1.6"`` for
+a body carrying ``approval_status``.
 A body carrying ``progress`` carries
 ``delivery_id``, except 1.3 and 1.4 bodies, which are refused for their own
 shapes before that rule. ``turn.status`` and ``turn.completed`` have no 1.1 field and are
@@ -83,8 +93,9 @@ platform message (ADR-0130 section 3).
 
 Each of those cross-field rules refuses with its own error type, never a bare
 ``value_error``: ``reply_wire_version``, ``progress_delivery_id``,
-``progress_not_an_answer``, ``progress_not_actionable``, ``replace_shape`` and
-``audience_shape``, plus ``progress_terminal`` from ``channel_protocol.progress``.
+``progress_not_an_answer``, ``progress_not_actionable``, ``replace_shape``,
+``audience_shape``, ``approval_status_shape`` and
+``approval_status_not_an_answer``, plus ``progress_terminal`` from ``channel_protocol.progress``.
 The type is stable for
 a decoder in any language to match on, and it keeps the error list
 JSON-serializable. A ``value_error`` carries the raised exception object in its
@@ -99,6 +110,7 @@ from pydantic import (
     ConfigDict,
     Field,
     SerializerFunctionWrapHandler,
+    StrictInt,
     StringConstraints,
     model_serializer,
     model_validator,
@@ -108,13 +120,14 @@ from pydantic_core import PydanticCustomError
 from .models import OutboundMessage
 from .progress import ProgressCard, ProgressMilestone
 
-ReplyWireVersion = Literal["1.0", "1.1", "1.2", "1.3", "1.4", "1.5"]
+ReplyWireVersion = Literal["1.0", "1.1", "1.2", "1.3", "1.4", "1.5", "1.6"]
 REPLY_WIRE_VERSION: Literal["1.0"] = "1.0"
 PROGRESS_REPLY_WIRE_VERSION: Literal["1.1"] = "1.1"
 VERBATIM_REPLY_WIRE_VERSION: Literal["1.2"] = "1.2"
 SCOPED_REPLY_WIRE_VERSION: Literal["1.3"] = "1.3"
 PLAIN_REPLY_WIRE_VERSION: Literal["1.4"] = "1.4"
 PENDING_APPROVAL_REPLY_WIRE_VERSION: Literal["1.5"] = "1.5"
+APPROVAL_STATUS_REPLY_WIRE_VERSION: Literal["1.6"] = "1.6"
 _STRICT = ConfigDict(extra="forbid")
 
 DeliveryId = Annotated[
@@ -128,7 +141,14 @@ DeliveryId = Annotated[
 # even when its value is null.
 _OPTIONAL_WIRE_FIELDS = (
     "delivery_id", "progress", "text_mode", "message_mode", "audience_user", "plain_notice",
-    "pending_approval_id",
+    "pending_approval_id", "approval_status",
+)
+# The reply wire 1.0 answer fields a 1.6 status-only update leaves out of its body
+# entirely (ADR 0309 status-only form), where every other update serializes them as null.
+_STATUS_ONLY_ABSENT_FIELDS = ("text", "message", "settled", "nav")
+_STATUS_ONLY_FORBIDDEN_FIELDS = (
+    *_STATUS_ONLY_ABSENT_FIELDS, "progress", "text_mode", "plain_notice",
+    "pending_approval_id", "message_mode",
 )
 _DELIVERY_ID_DESCRIPTION = (
     "Reply wire 1.1. The platform-minted idempotency key of this one post or edit; "
@@ -184,11 +204,73 @@ class SettledOutcome(BaseModel):
     note: str | None = None
 
 
+class ApprovalStatusUpdate(BaseModel):
+    """An approval's structured state, display only (ADR 0309, reply wire 1.6).
+
+    ``sequence`` starts at 1 for the pending pause notice and grows by one per
+    durable transition of the approval, so an adapter orders updates per
+    ``approval_id`` and ignores any whose ``sequence`` it has already seen.
+    ``grant_state`` is set only alongside ``approval_state="approved"``.
+    ``approver_display_name`` is the resolved approver's display name on
+    ``approved`` and ``rejected``, and None otherwise; it is never an internal
+    principal id or an email address. No field carries authority.
+    """
+
+    model_config = _STRICT
+
+    approval_id: str
+    request_id: str | None = None
+    approval_state: Literal["pending", "approved", "rejected", "withdrawn", "expired"]
+    grant_state: Literal["applied", "revoked", "expired", "failed"] | None = None
+    approver_display_name: str | None = None
+    resource: str | None = None
+    level: str | None = None
+    duration: str | None = None
+    # Strict: a JSON true or "1" is not a sequence.
+    sequence: StrictInt
+
+    @model_validator(mode="after")
+    def _state_combination(self) -> Self:
+        if self.sequence < 1:
+            raise PydanticCustomError(
+                "approval_status_shape", "approval_status sequence starts at 1"
+            )
+        if self.grant_state is not None and self.approval_state != "approved":
+            raise PydanticCustomError(
+                "approval_status_shape",
+                "grant_state is set only when approval_state is approved",
+            )
+        if self.approver_display_name is not None and self.approval_state not in (
+            "approved", "rejected",
+        ):
+            raise PydanticCustomError(
+                "approval_status_shape",
+                "approver_display_name is set only when approval_state is approved or rejected",
+            )
+        return self
+
+
 class _ReplyEventBase(BaseModel):
     model_config = _STRICT
 
     version: ReplyWireVersion
     target: ReplyTarget
+
+
+def _refuse_approval_status_wire(data: Any) -> Any:
+    """Refuse a reply wire 1.6 claim on an event that has no 1.6 form (ADR 0309).
+
+    Runs before field validation, so the refusal names the rule
+    (``reply_wire_version``) rather than the version literal it would otherwise
+    fail.
+    """
+
+    if isinstance(data, dict) and data.get("version") == APPROVAL_STATUS_REPLY_WIRE_VERSION:
+        raise PydanticCustomError(
+            "reply_wire_version",
+            "reply wire 1.6 is a reply.update carrying approval_status",
+        )
+    return data
 
 
 class _DeliveredEvent(_ReplyEventBase):
@@ -210,10 +292,17 @@ class _DeliveredEvent(_ReplyEventBase):
         """Refuse a plain-text body with conflicting content."""
         raise NotImplementedError
 
+    def _require_approval_status_shape(self) -> None:
+        """Refuse a 1.6 body that is neither a pause notice nor a status-only update."""
+        raise NotImplementedError
+
     @model_validator(mode="after")
     def _version_names_the_wire_the_body_uses(self) -> Self:
         # 1.3 does not require delivery_id. Its shape errors win over the 1.1
         # progress rules and over the 1.2 text_mode rule, which run later.
+        if self.version == APPROVAL_STATUS_REPLY_WIRE_VERSION:
+            self._require_approval_status_shape()
+            return self
         if self.version == PLAIN_REPLY_WIRE_VERSION:
             self._require_plain_shape()
             return self
@@ -279,6 +368,12 @@ class _DeliveredEvent(_ReplyEventBase):
         for name in _OPTIONAL_WIRE_FIELDS:
             if getattr(self, name, None) is None:
                 body.pop(name, None)
+        if (
+            getattr(self, "approval_status", None) is not None
+            and getattr(self, "delivery_id", None) is not None
+        ):
+            for name in _STATUS_ONLY_ABSENT_FIELDS:
+                body.pop(name, None)
         return body
 
 
@@ -288,6 +383,8 @@ class TurnStatus(_ReplyEventBase):
     version: Literal["1.0"]
     event: Literal["turn.status"]
     status: str
+
+    _no_approval_status_wire = model_validator(mode="before")(_refuse_approval_status_wire)
 
 
 class PlainNotice(BaseModel):
@@ -351,6 +448,71 @@ class ReplyUpdate(_DeliveredEvent):
             "or text_mode, and message.interaction is absent."
         ),
     )
+    approval_status: ApprovalStatusUpdate | None = Field(
+        default=None,
+        description=(
+            "Reply wire 1.6. The approval's structured state: pending at sequence 1 "
+            "on the pause notice, or a later transition on a status-only update that "
+            "carries a delivery_id and no answer fields."
+        ),
+    )
+
+    def _require_approval_status_shape(self) -> None:
+        status = self.approval_status
+        if status is None:
+            raise PydanticCustomError(
+                "reply_wire_version", "a reply wire 1.6 update carries approval_status"
+            )
+        if self.delivery_id is not None:
+            # Status-only: a later transition, never answer text.
+            if status.sequence < 2:
+                raise PydanticCustomError(
+                    "approval_status_shape",
+                    "a status-only update carries a sequence of 2 or more; "
+                    "the sequence 1 pause notice carries no delivery_id",
+                )
+            # Present at all, even as an explicit null, is refused.
+            if self.model_fields_set.intersection(_STATUS_ONLY_FORBIDDEN_FIELDS):
+                raise PydanticCustomError(
+                    "approval_status_not_an_answer",
+                    "a status-only update carries no text, message, settled, nav, "
+                    "progress, text_mode, plain_notice, pending_approval_id or message_mode",
+                )
+            return
+        # Pause notice: the 1.5 text update, naming the pending approval.
+        if (
+            status.approval_state != "pending"
+            or status.sequence != 1
+            or status.grant_state is not None
+            or self.pending_approval_id != status.approval_id
+            or not self.text
+            or self.text_mode == "verbatim"
+            or any(
+                value is not None
+                for value in (
+                    self.message, self.settled, self.nav, self.progress, self.message_mode,
+                )
+            )
+        ):
+            raise PydanticCustomError(
+                "approval_status_shape",
+                "a pause notice is nonempty text naming its pending approval at sequence 1, "
+                "with no delivery_id, message, settled, nav, progress or message_mode",
+            )
+        if self.text_mode == "plain":
+            self._require_plain_shape()
+
+    @model_validator(mode="after")
+    def _approval_status_needs_its_wire(self) -> Self:
+        # Present at all, even as an explicit null, needs the 1.6 wire.
+        if (
+            "approval_status" in self.model_fields_set
+            and self.version != APPROVAL_STATUS_REPLY_WIRE_VERSION
+        ):
+            raise PydanticCustomError(
+                "reply_wire_version", "approval_status requires reply wire 1.6"
+            )
+        return self
 
     def _require_plain_shape(self) -> None:
         if (
@@ -415,7 +577,9 @@ class ReplyUpdate(_DeliveredEvent):
     @model_validator(mode="after")
     def _verbatim_is_text_only(self) -> Self:
         if self.plain_notice is not None and self.version not in (
-            PLAIN_REPLY_WIRE_VERSION, PENDING_APPROVAL_REPLY_WIRE_VERSION,
+            PLAIN_REPLY_WIRE_VERSION,
+            PENDING_APPROVAL_REPLY_WIRE_VERSION,
+            APPROVAL_STATUS_REPLY_WIRE_VERSION,
         ):
             raise PydanticCustomError("reply_wire_version", "plain notice requires reply wire 1.4")
         if self.version == VERBATIM_REPLY_WIRE_VERSION:
@@ -439,7 +603,11 @@ class ReplyUpdate(_DeliveredEvent):
         elif self.text_mode == "verbatim" or (
             self.text_mode == "plain"
             and self.version
-            not in (PLAIN_REPLY_WIRE_VERSION, PENDING_APPROVAL_REPLY_WIRE_VERSION)
+            not in (
+                PLAIN_REPLY_WIRE_VERSION,
+                PENDING_APPROVAL_REPLY_WIRE_VERSION,
+                APPROVAL_STATUS_REPLY_WIRE_VERSION,
+            )
         ):
             raise PydanticCustomError(
                 "reply_wire_version", "text_mode verbatim requires reply wire 1.2"
@@ -457,6 +625,8 @@ class ReplyPost(_DeliveredEvent):
 
     version: Literal["1.0", "1.1", "1.3", "1.4"]
     event: Literal["reply.post"]
+
+    _no_approval_status_wire = model_validator(mode="before")(_refuse_approval_status_wire)
     message: OutboundMessage
     requested_by: str
     delivery_id: DeliveryId | None = Field(default=None, description=_DELIVERY_ID_DESCRIPTION)
@@ -539,6 +709,8 @@ class TurnCompleted(_ReplyEventBase):
     event: Literal["turn.completed"]
     event_id: str
     outcome: Literal["delivered", "dropped", "escalated", "awaiting-approval"]
+
+    _no_approval_status_wire = model_validator(mode="before")(_refuse_approval_status_wire)
 
 
 ReplyEvent = Annotated[

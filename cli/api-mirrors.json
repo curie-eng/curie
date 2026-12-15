@@ -252,7 +252,7 @@
       "omissions": [
         {
           "field": "reply_wire_version",
-          "why": "The reply wire 1.5 opt-in is set on the binding API. The CLI does not display or send it yet."
+          "why": "The reply wire 1.5 and 1.6 opt-ins are set on the binding API. The CLI does not display or send them yet."
         }
       ]
     },
@@ -846,7 +846,7 @@
       "omissions": [
         {
           "field": "reply_wire_version",
-          "why": "The reply wire 1.5 opt-in is set on the binding API. No CLI verb sends it yet."
+          "why": "The reply wire 1.5 and 1.6 opt-ins are set on the binding API. No CLI verb sends them yet."
         }
       ]
     },

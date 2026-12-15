@@ -3953,6 +3953,33 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/connector-proofs/approval-grant-status": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Report Approval Grant Status
+         * @description Report a grant transition of the approved request this connector's ticket created.
+         *
+         *     Authenticated with the registration's proxy assertion; the body repeats the
+         *     ticket's tenant, agent and connector and names its nonce. Display-only: a
+         *     reply wire 1.6 binding is queued one status update, and a report identical
+         *     to any earlier report of the approval is already recorded and queues
+         *     nothing more. A request that is not approved
+         *     is 409 with its ``status``.
+         */
+        post: operations["report_approval_grant_status_v1_connector_proofs_approval_grant_status_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/connector-proofs/approval-redemption": {
         parameters: {
             query?: never;
@@ -3970,6 +3997,31 @@ export interface paths {
          *     retry before the assertion expires returns the original bytes.
          */
         post: operations["redeem_approval_proof_v1_connector_proofs_approval_redemption_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/connector-proofs/approval-withdrawal": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Withdraw Approval
+         * @description Settle the pending approval this connector's preparation ticket created.
+         *
+         *     Authenticated with the registration's proxy assertion. The body repeats the
+         *     ticket's tenant, agent and connector and names its nonce. An identical retry
+         *     after a lost response answers the same committed withdrawal again. Another
+         *     terminal outcome is 409 with its ``status``; nothing is ever overwritten.
+         */
+        post: operations["withdraw_approval_v1_connector_proofs_approval_withdrawal_post"];
         delete?: never;
         options?: never;
         head?: never;
@@ -6779,7 +6831,7 @@ export interface components {
              * Status
              * @enum {string}
              */
-            status: "pending" | "approved" | "rejected" | "expired";
+            status: "pending" | "approved" | "rejected" | "expired" | "withdrawn";
         };
         /**
          * ApprovalCreateOut
@@ -6890,7 +6942,7 @@ export interface components {
              * Status
              * @enum {string}
              */
-            status: "pending" | "approved" | "rejected" | "expired";
+            status: "pending" | "approved" | "rejected" | "expired" | "withdrawn";
         };
         /**
          * ApprovalCreationResponseV2
@@ -6928,7 +6980,7 @@ export interface components {
              * Status
              * @enum {string}
              */
-            status: "pending" | "approved" | "rejected" | "expired";
+            status: "pending" | "approved" | "rejected" | "expired" | "withdrawn";
         };
         /**
          * ApprovalDmDeliveryV1
@@ -7042,6 +7094,66 @@ export interface components {
             approval_id: string;
             /** Grant */
             grant: string;
+        };
+        /**
+         * ApprovalGrantStatusRequest
+         * @description A grant transition of an approved request, reported by its issuing connector.
+         *
+         *     The ticket identity names the approval exactly as a withdrawal does
+         *     (ADR 0309 decision 5.2). ``grant_state`` and the optional details are
+         *     display-only: they are relayed to a reply wire 1.6 binding and carry no
+         *     authority, grant no access and change no approval.
+         */
+        ApprovalGrantStatusRequest: {
+            /**
+             * Agent Id
+             * Format: uuid
+             */
+            agent_id: string;
+            /** Connector */
+            connector: string;
+            /** Duration */
+            duration?: string | null;
+            /**
+             * Grant State
+             * @enum {string}
+             */
+            grant_state: "applied" | "revoked" | "expired" | "failed";
+            /** Level */
+            level?: string | null;
+            /** Nonce */
+            nonce: string;
+            /** Request Id */
+            request_id?: string | null;
+            /** Resource */
+            resource?: string | null;
+            /**
+             * Tenant Id
+             * Format: uuid
+             */
+            tenant_id: string;
+        };
+        /**
+         * ApprovalGrantStatusResponse
+         * @description The approval's state and the reported grant transition.
+         *
+         *     ``queued`` is True when the approval's originating binding is on reply
+         *     wire 1.6 and an update is owed for this report, whether this call or an
+         *     identical earlier report wrote it.
+         */
+        ApprovalGrantStatusResponse: {
+            /**
+             * Approval State
+             * @constant
+             */
+            approval_state: "approved";
+            /**
+             * Grant State
+             * @enum {string}
+             */
+            grant_state: "applied" | "revoked" | "expired" | "failed";
+            /** Queued */
+            queued: boolean;
         };
         /**
          * ApprovalIdentityFactsOut
@@ -7504,6 +7616,50 @@ export interface components {
             address: string;
             /** Kind */
             kind: string;
+        };
+        /**
+         * ApprovalWithdrawalRequest
+         * @description The exact request a connector issued, named by its own preparation ticket.
+         *
+         *     ``tenant_id``, ``agent_id`` and ``connector`` repeat the ticket's signed
+         *     claims and must equal the authenticated registration's; ``nonce`` is the
+         *     ticket's single-use nonce, which the approval stored at creation. Nothing
+         *     here selects by resource, message text or recency (#6310).
+         */
+        ApprovalWithdrawalRequest: {
+            /**
+             * Agent Id
+             * Format: uuid
+             */
+            agent_id: string;
+            /** Connector */
+            connector: string;
+            /** Nonce */
+            nonce: string;
+            /**
+             * Tenant Id
+             * Format: uuid
+             */
+            tenant_id: string;
+        };
+        /**
+         * ApprovalWithdrawalResponse
+         * @description The request's terminal state after a withdrawal.
+         *
+         *     ``withdrawn`` is the only success state, whether this call or an earlier
+         *     identical one settled it.
+         */
+        ApprovalWithdrawalResponse: {
+            /**
+             * Resolved At
+             * Format: date-time
+             */
+            resolved_at: string;
+            /**
+             * Status
+             * @constant
+             */
+            status: "withdrawn";
         };
         /**
          * ApproverTicketCeiling
@@ -8433,7 +8589,7 @@ export interface components {
             /** Kind */
             kind: string;
             /** Reply Wire Version */
-            reply_wire_version?: "1.5" | null;
+            reply_wire_version?: ("1.5" | "1.6") | null;
             /** Trigger Label */
             trigger_label?: string | null;
         };
@@ -25507,6 +25663,39 @@ export interface operations {
             };
         };
     };
+    report_approval_grant_status_v1_connector_proofs_approval_grant_status_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ApprovalGrantStatusRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApprovalGrantStatusResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     redeem_approval_proof_v1_connector_proofs_approval_redemption_post: {
         parameters: {
             query?: never;
@@ -25527,6 +25716,39 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["ApprovalRedemptionResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    withdraw_approval_v1_connector_proofs_approval_withdrawal_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ApprovalWithdrawalRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApprovalWithdrawalResponse"];
                 };
             };
             /** @description Validation Error */

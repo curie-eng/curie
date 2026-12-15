@@ -55,7 +55,13 @@ def test_competing_sweepers_claim_each_due_value_once_and_restart_from_now(clean
 
 @pytest.mark.parametrize(
     "status,expired",
-    [("approved", False), ("rejected", False), ("expired", False), ("pending", True)],
+    [
+        ("approved", False),
+        ("rejected", False),
+        ("expired", False),
+        ("withdrawn", False),
+        ("pending", True),
+    ],
 )
 def test_terminal_and_expired_approvals_are_not_claimed(clean_db, status, expired) -> None:
     seed(expired=expired, status=status)

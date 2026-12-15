@@ -67,3 +67,25 @@ def test_disabled_reconciler_still_boots_with_the_default_interval(
 
     assert settings.resume_reconciler_enabled is False
     assert settings.resume_reconciler_interval_seconds == 30
+
+
+def test_an_owed_wake_horizon_at_or_below_the_grace_is_refused() -> None:
+    """#6310: a max age within the grace would settle every owed wake before it was due."""
+    from curie_api.resumereconciler import ResumeReconciler
+
+    for max_age in (900, 60):
+        with pytest.raises(ValueError, match="max age must exceed its grace"):
+            ResumeReconciler(
+                None,  # type: ignore[arg-type]
+                None,  # type: ignore[arg-type]
+                interval_seconds=30, grace_seconds=900, batch_limit=10,
+                max_age_seconds=max_age,
+            )
+
+
+def test_the_owed_wake_horizon_defaults_to_one_day() -> None:
+    from curie_api.resumereconciler import DEFAULT_MAX_AGE_SECONDS
+
+    settings = Settings(_env_file=None)
+
+    assert settings.resume_reconciler_max_age_seconds == DEFAULT_MAX_AGE_SECONDS == 86400

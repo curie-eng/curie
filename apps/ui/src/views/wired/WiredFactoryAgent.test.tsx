@@ -69,7 +69,7 @@ describe("Factory Agent tab", () => {
     const groups = screen.getAllByTestId("factory-agent-group").map((g) => g.firstElementChild?.textContent);
     expect(groups).toEqual([".claude-plugin/", "agents/", "skills/"]);
     expect(screen.getByTestId("factory-agent-path")).toHaveTextContent(".claude-plugin/plugin.json");
-    expect(screen.getByTestId("factory-agent-text")).toHaveTextContent('{"name":"x"}');
+    expect(screen.getByTestId("factory-agent-text").textContent).toBe('{\n  "name": "x"\n}');
     expect(screen.queryByText(/not deployed/)).toBeNull();
   });
 
@@ -112,6 +112,14 @@ describe("Factory Agent tab", () => {
     renderTab();
     await screen.findByTestId("factory-agent-text");
     expect(screen.getAllByText("front matter not readable")).toHaveLength(2);
-    expect(screen.getByTestId("factory-agent-text")).toHaveTextContent("no front matter here");
+    expect(screen.getByTestId("factory-agent-text").textContent).toBe("no front matter here");
+  });
+
+  it("shows a non-JSON Markdown file's stored text byte for byte", async () => {
+    const body = "---\nname: x\n---\n\n  indented   body\n";
+    serve([{ path: "agents/x.md", content: body }]);
+    renderTab();
+    await screen.findByTestId("factory-agent-text");
+    expect(screen.getByTestId("factory-agent-text").textContent).toBe(body);
   });
 });
