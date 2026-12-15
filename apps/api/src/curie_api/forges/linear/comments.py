@@ -30,24 +30,30 @@ answering a ``CommentPayload { success comment }``, and
 Linear stores a comment body as its own document and answers the markdown it
 rendered back, so a write counts only when the body it answers still ends in
 this marker and digest. Otherwise the next lookup could not find the comment
-and the next status would post a second one: an unconfirmed new comment is
-deleted and the write raises `Unavailable`.
+and the next status would post a second one. An unconfirmed edit puts the
+previous body back, an unconfirmed new comment is deleted, and a comment whose
+restore is unconfirmed too is deleted; the write then raises `Unavailable`, so
+the next status finds the comment or creates exactly one. A cleanup that fails
+is logged and the write still raises `Unavailable`.
 """
 
 from __future__ import annotations
 
 import hashlib
+import logging
 import re
 from collections.abc import Mapping
 from datetime import datetime
 from typing import Any
 
 from curie_api.forges.capabilities import MARKED_COMMENT_OPERATIONS, Operation, Support
-from curie_api.forges.errors import NotFound, Unavailable
+from curie_api.forges.errors import ForgeError, NotFound, Unavailable
 from curie_api.forges.jira_cloud.adf import without_html_comments
 from curie_api.forges.linear.identity import IdentityCache, verify_identity
 from curie_api.forges.linear.transport import LinearTransport
 from curie_api.forges.types import LINEAR, MarkedComment, ReplyTarget, UpsertResult
+
+logger = logging.getLogger(__name__)
 
 BODY_LIMIT = 30_000
 TRUNCATION_NOTE = "_Status truncated to fit the comment limit._"
@@ -118,13 +124,13 @@ def parse(text: str) -> tuple[str, str, str] | None:
     return matched.group(1), matched.group(2), head.rstrip()
 
 
-def _keeps(comment: Any, marker: str, body: str) -> bool:
+def _keeps(comment: Any, marker: str, stamp: str) -> bool:
     """Whether the body Linear answered for a written comment still ends in
-    ``marker`` and the digest of ``body``."""
+    ``marker`` and the digest ``stamp``."""
 
     text = comment.get("body") if isinstance(comment, dict) else None
     parsed = parse(text) if isinstance(text, str) else None
-    return parsed is not None and parsed[:2] == (marker, digest(body))
+    return parsed is not None and parsed[:2] == (marker, stamp)
 
 
 def linear_time(value: Any) -> datetime | None:
@@ -201,7 +207,8 @@ class LinearMarkedComments:
             written = payload.get("comment")
             if not isinstance(written, dict) or written.get("id") != comment.id:
                 raise Unavailable("comment_update")
-            if not _keeps(written, marker, body):
+            if not _keeps(written, marker, digest(body)):
+                await self._restore(comment, marker, stored)
                 raise Unavailable("comment_update")
             return UpsertResult(
                 comment=MarkedComment(
@@ -219,10 +226,8 @@ class LinearMarkedComments:
         comment_id = created.get("id") if isinstance(created, dict) else None
         if not isinstance(comment_id, str) or not comment_id:
             raise Unavailable("comment_create")
-        if not _keeps(created, marker, body):
-            await self._transport.mutate(
-                COMMENT_DELETE, {"id": comment_id}, field="commentDelete", what="comment_delete"
-            )
+        if not _keeps(created, marker, digest(body)):
+            await self._discard(comment_id)
             raise Unavailable("comment_create")
         return UpsertResult(
             comment=MarkedComment(
@@ -233,6 +238,40 @@ class LinearMarkedComments:
             ),
             written=True,
         )
+
+    async def _restore(self, comment: MarkedComment, marker: str, stamp: str) -> None:
+        """Put back the marked body an unconfirmed edit replaced, so the next
+        lookup finds the comment; delete it when that is unconfirmed too."""
+
+        try:
+            payload = await self._transport.mutate(
+                COMMENT_UPDATE,
+                {"id": comment.id, "input": {"body": f"{comment.body}\n\n`{marker} {stamp}`"}},
+                field="commentUpdate",
+                what="comment_update",
+            )
+            if _keeps(payload.get("comment"), marker, stamp):
+                return
+        except ForgeError as error:
+            logger.warning(
+                "linear status comment restore failed",
+                extra={"linear_comment_id": comment.id, "error": type(error).__name__},
+            )
+        await self._discard(comment.id)
+
+    async def _discard(self, comment_id: str) -> None:
+        """Delete a status comment whose marker Linear did not keep; a failed
+        delete is logged, never raised over the write's own failure."""
+
+        try:
+            await self._transport.mutate(
+                COMMENT_DELETE, {"id": comment_id}, field="commentDelete", what="comment_delete"
+            )
+        except ForgeError as error:
+            logger.warning(
+                "linear status comment delete failed",
+                extra={"linear_comment_id": comment_id, "error": type(error).__name__},
+            )
 
     async def _find(self, target: ReplyTarget, marker: str) -> tuple[MarkedComment, str] | None:
         """Our own comment carrying ``marker`` and its stored digest, from a

@@ -115,8 +115,41 @@ async def test_a_new_linear_comment_that_loses_its_marker_is_deleted_and_refused
     assert own.id == created.comment.id
 
 
+def _drop_marker_line_once(fake: LinearFake) -> None:
+    """Linear dropping the marker line from the next stored body only."""
+
+    def rewrite(body: str) -> str:
+        fake.rewrite_comment = None
+        return _drop_marker_line(body)
+
+    fake.rewrite_comment = rewrite
+
+
 @pytest.mark.anyio
-async def test_an_edit_that_loses_the_linear_marker_is_refused(fake: LinearFake) -> None:
+async def test_an_edit_that_loses_the_linear_marker_restores_the_previous_body(
+    fake: LinearFake,
+) -> None:
+    issue = fake.seed_issue("Ticket")
+    target = ReplyTarget.on_issue(fake.ref(issue))
+    comments = _tracker(fake).marked_comments
+    created = await comments.upsert_marked(target, MARKER, "Queued.")
+    _drop_marker_line_once(fake)
+
+    with pytest.raises(Unavailable):
+        await comments.upsert_marked(target, MARKER, "Running.")
+
+    found = await comments.find_marked(target, MARKER)
+    assert found is not None and found.id == created.comment.id and found.body == "Queued."
+    edited = await comments.upsert_marked(target, MARKER, "Running.")
+    assert edited.written is True and edited.comment.id == created.comment.id
+    (own,) = fake.own_comments(issue)
+    assert own.id == created.comment.id and own.body.startswith("Running.")
+
+
+@pytest.mark.anyio
+async def test_a_linear_comment_whose_restore_also_loses_the_marker_is_deleted(
+    fake: LinearFake,
+) -> None:
     issue = fake.seed_issue("Ticket")
     target = ReplyTarget.on_issue(fake.ref(issue))
     comments = _tracker(fake).marked_comments
@@ -125,6 +158,24 @@ async def test_an_edit_that_loses_the_linear_marker_is_refused(fake: LinearFake)
 
     with pytest.raises(Unavailable):
         await comments.upsert_marked(target, MARKER, "Running.")
+    assert fake.own_comments(issue) == []
+
+    fake.rewrite_comment = None
+    await comments.upsert_marked(target, MARKER, "Running.")
+    (own,) = fake.own_comments(issue)
+    assert own.body.startswith("Running.")
+
+
+@pytest.mark.anyio
+async def test_a_failed_cleanup_delete_keeps_the_linear_write_failure(fake: LinearFake) -> None:
+    issue = fake.seed_issue("Ticket")
+    target = ReplyTarget.on_issue(fake.ref(issue))
+    fake.rewrite_comment = _drop_marker_line
+    fake.fail_next_page(mode="unauthorized", operations=frozenset({"CurieCommentDelete"}))
+
+    with pytest.raises(Unavailable, match="comment_create"):
+        await _tracker(fake).marked_comments.upsert_marked(target, MARKER, "Queued.")
+    assert [r.operation for r in fake.requests][-1] == "CurieCommentDelete"
 
 
 @pytest.mark.anyio
