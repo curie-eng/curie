@@ -400,6 +400,9 @@ class Settings(BaseSettings):
     # brand the app. Overridable via ORG_NAME for a white-labeled deployment.
     org_name: str = "Curie"
 
+    # Runner template's model when an agent has no per-agent override.
+    default_model: str = Field(default="", validation_alias="CURIE_DEFAULT_MODEL")
+
     # Level for this service's own loggers (#1270). The API has no entry point
     # of its own -- uvicorn imports the app -- and uvicorn configures only its
     # own three loggers with no root entry, so without this every

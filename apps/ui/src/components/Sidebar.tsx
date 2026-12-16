@@ -4,29 +4,24 @@ import { hoverBg } from "../lib/style";
 import { useStore } from "../state/store";
 import { useWired } from "../state/wired";
 import type { Nav } from "../state/types";
+import { useOptionalTeam } from "../state/team";
 
 const ITEMS: [Nav, string][] = [
   ["overview", "Overview"],
-  ["agents", "Agents"],
-  ["factory", "Coworker"],
   ["work", "Work"],
-  ["team", "Team setup"],
-  ["memory", "Memory"],
-  ["evals", "Evals"],
   ["observability", "Approvals"],
-  ["versions", "Versions"],
+  ["autonomy", "Autonomy"],
+  ["co-workers", "Co-workers"],
+  ["team", "Team setup"],
   ["connections", "Connections"],
+  ["memory", "Memory"],
   ["settings", "Settings"],
 ];
 
 export function Sidebar() {
   const { state, dispatch } = useStore();
   const wired = useWired();
-  // The only real count is the agent list; evals/connections have no backend
-  // count yet, so no fictional badges leak.
-  const badges: Partial<Record<Nav, string | number>> = {
-    agents: wired.agents.length || undefined,
-  };
+  const selection = useOptionalTeam();
   return (
     <div
       className="app-sidebar"
@@ -91,10 +86,28 @@ export function Sidebar() {
         <span style={{ color: C.muted, fontSize: 11 }}>⌄</span>
       </button>
 
+      {selection ? (
+        <div style={{ padding: "0 8px 14px" }}>
+          <label htmlFor="team-switcher" style={{ display: "block", fontSize: 11, color: C.muted, marginBottom: 6 }}>AI co-worker team</label>
+          <select
+            id="team-switcher"
+            aria-label="AI co-worker team"
+            aria-invalid={Boolean(selection.error)}
+            value={selection.selectedId ?? ""}
+            onChange={(event) => selection.select(event.target.value)}
+            style={{ width: "100%", background: C.card, border: "1px solid " + C.border, borderRadius: 7, color: C.text, padding: "8px" }}
+          >
+            {selection.teams.length === 0 ? <option value="">{selection.error ? "Could not load teams" : selection.loading ? "Loading teams…" : "No teams yet"}</option> : null}
+            {selection.teams.map((team) => <option key={team.id} value={team.id}>{team.name}</option>)}
+          </select>
+          {selection.error ? <div role="alert" style={{ color: C.destructive, fontSize: 11, marginTop: 6 }}>Could not load teams. Try reloading.</div> : null}
+        </div>
+      ) : null}
       <nav className="app-nav" style={{ display: "flex", flexDirection: "column", gap: 2 }}>
         {ITEMS.map(([id, label]) => {
-          const active = state.nav === id && !state.agentDetail;
-          const badge = badges[id];
+          const active = (state.nav === id ||
+            (id === "work" && ["factory", "work-items"].includes(state.nav)) ||
+            (id === "co-workers" && ["agents", "versions", "cost"].includes(state.nav))) && !state.agentDetail;
           return (
             <button
               key={id}
@@ -134,23 +147,6 @@ export function Sidebar() {
                 />
               ) : null}
               <span style={{ flex: 1 }}>{label}</span>
-              {badge ? (
-                <span
-                  style={{
-                    fontSize: 11,
-                    fontFamily: C.mono,
-                    color: C.muted,
-                    background: C.card,
-                    border: "1px solid " + C.border,
-                    borderRadius: 20,
-                    padding: "0px 7px",
-                    minWidth: 20,
-                    textAlign: "center",
-                  }}
-                >
-                  {badge}
-                </span>
-              ) : null}
             </button>
           );
         })}

@@ -1,3 +1,4 @@
+import { openAgentDirectory, openApprovals } from "./support/consoleNavigation";
 import { test, expect, type Page, type Route } from "@playwright/test";
 import { SESSION_EXPIRES_AT } from "./support/consoleSession";
 
@@ -156,6 +157,7 @@ test("T13: a bad code shows the server's refusal and stays on the login screen",
 test("T14: a good code enters the console, posting only the code", async ({ page }) => {
   const h = await stubConsole(page, { signedIn: false });
   await page.route(/\/api\/agents(\?.*)?$/, (route) => json(route, 200, []));
+  await page.route(/\/api\/coworker-teams(?:\?.*)?$/, (route) => json(route, 200, { items: [] }));
   await recordApi(page, h);
 
   await page.goto("/?api=1");
@@ -230,9 +232,8 @@ function approval() {
 const approvalsRefresh = (page: Page) =>
   page.getByTestId("approvals-status-filter").locator("..").getByRole("button", { name: "Refresh" });
 
-async function openApprovals(page: Page) {
-  await page.getByRole("navigation").getByText("Approvals", { exact: true }).click();
-  await page.locator(".app-main").getByRole("button", { name: "Approvals", exact: true }).click();
+async function openApprovalsTab(page: Page) {
+  await openApprovals(page);
 }
 
 test("T16: a session that expires mid-use returns to login, then a new code resumes work", async ({ page }) => {
@@ -250,7 +251,7 @@ test("T16: a session that expires mid-use returns to login, then a new code resu
   await recordApi(page, h);
 
   await page.goto("/?api=1");
-  await openApprovals(page);
+  await openApprovalsTab(page);
   await expect(page.getByTestId("approval-summary")).toContainText("Refund $4,200 to ACME Corp");
   const okBefore = approvalStatuses.length;
   expect(approvalStatuses).not.toContain(401);
@@ -274,7 +275,7 @@ test("T16: a session that expires mid-use returns to login, then a new code resu
   await signInWith(page, "second-code-example");
   await expect(page.getByRole("navigation")).toBeVisible();
   expect(h.exchanges()).toHaveLength(1);
-  await openApprovals(page);
+  await openApprovalsTab(page);
   await expect(page.getByTestId("approval-summary")).toContainText("Refund $4,200 to ACME Corp");
   await approvalsRefresh(page).click();
   await expect.poll(() => approvalStatuses.length).toBeGreaterThan(okBefore + 2);
@@ -347,7 +348,7 @@ test("T22: a state read refused for the session shows an honest notice and keeps
   await recordApi(page, h);
 
   await page.goto("/?api=1");
-  await page.getByRole("navigation").getByText("Agents", { exact: true }).click();
+  await openAgentDirectory(page);
   await page.getByTestId("agent-card-name").click();
 
   await expect(page.getByTestId("state-unavailable")).toBeVisible();

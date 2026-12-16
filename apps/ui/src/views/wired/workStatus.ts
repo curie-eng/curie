@@ -10,7 +10,7 @@ export type WorkStatusId = "queued" | "working" | "waiting-on-people" | "complet
 export const WORK_STATUSES: { id: WorkStatusId; label: string }[] = [
   { id: "queued", label: "Queued" },
   { id: "working", label: "Working" },
-  { id: "waiting-on-people", label: "Waiting on people" },
+  { id: "waiting-on-people", label: "Needs human input" },
   { id: "completed", label: "Completed" },
 ];
 
@@ -44,16 +44,15 @@ export const STATE_ROWS: Record<WorkItemState, StateRow> = {
   cancelled: { status: "completed", outcome: () => "Cancelled", dimmed: true },
 };
 
-// Waiting on people is an approval the run waits on, or a question round the
-// API reports as outstanding. The API derives the second; the console reads it.
+// Terminal outcomes are complete even if an older row still has a waiting flag.
 export function workStatus(item: Pick<WorkItemOutcome, "state" | "waiting_on_people">): WorkStatusId {
+  if (["completed_unpublished", "published", "failed", "expired", "cancelled"].includes(item.state)) return "completed";
   if (item.state === "awaiting_approval" || item.waiting_on_people) return "waiting-on-people";
   return STATE_ROWS[item.state].status;
 }
 
-// The outcome headline, or null while the item is not Completed.
+// Terminal outcomes remain visible even when their item needs human input.
 export function workOutcome(item: WorkItemOutcome): string | null {
-  if (workStatus(item) !== "completed") return null;
   return STATE_ROWS[item.state].outcome?.(item) ?? null;
 }
 

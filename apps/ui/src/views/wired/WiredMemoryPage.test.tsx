@@ -34,6 +34,7 @@ vi.mock("../../api/client", async (importOriginal) => {
     removeMemoryRule: vi.fn(),
   };
 });
+vi.mock("./WiredAgentState", () => ({ WiredAgentState: ({ agentId }: { agentId: string }) => <div data-testid="durable-state-stub">{agentId}</div> }));
 
 const VECTOR = JSON.parse(
   readFileSync(join(process.cwd(), "../../tests/vectors/memory-rules-responses.json"), "utf8"),
@@ -53,12 +54,12 @@ const list = (...rules: MemoryRule[]): MemoryRules => ({
   in_force_limit: 16,
 });
 
-function renderPage() {
+function renderPage(agentId?: string) {
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   return render(
     <QueryClientProvider client={client}>
       <StoreProvider>
-        <WiredMemoryPage />
+        <WiredMemoryPage agentId={agentId} />
       </StoreProvider>
     </QueryClientProvider>,
   );
@@ -137,6 +138,18 @@ describe("WiredMemoryPage decision rights", () => {
 });
 
 describe("WiredMemoryPage layout (#5800)", () => {
+  it("scopes the co-worker memory tab and exposes durable state", async () => {
+    vi.mocked(listMemoryRules).mockResolvedValue(list());
+    renderPage("ag-2");
+    expect(screen.queryByRole("heading", { name: "Co-worker memory" })).toBeNull();
+    expect(screen.queryByTestId("team-eyebrow")).toBeNull();
+    expect(screen.queryByTestId("memory-agent-select")).toBeNull();
+    await screen.findByRole("button", { name: "Learned rules" });
+    expect(listMemoryRules).toHaveBeenCalledWith("ag-2");
+    await userEvent.click(screen.getByRole("button", { name: "Durable state" }));
+    expect(screen.getByTestId("durable-state-stub")).toHaveTextContent("ag-2");
+  });
+
   it("opens on Learned rules with the heading, agent selector and sub-tabs", async () => {
     vi.mocked(listMemoryRules).mockResolvedValue(list(PROPOSED, ACCEPTED));
     renderPage();

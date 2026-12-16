@@ -10,10 +10,22 @@ import {
   CoworkerTeamConflictError,
   CoworkerTeamRefusalError,
   createCoworkerTeam,
+  createAgent,
+  createVersion,
+  uploadBundle,
   getAgents,
+  getConfig,
   getConsoleSession,
+  getVersionFiles,
   listCoworkerTeams,
+  listDeployments,
+  listVersions,
   patchCoworkerTeam,
+  patchAgentChannel,
+  addAgentSurface,
+  deleteAgent,
+  removeAgentSurface,
+  updateAgent,
   type AgentOut,
   type CoworkerTeam,
 } from "../../api/client";
@@ -26,9 +38,20 @@ vi.mock("../../api/client", async (importOriginal) => {
     getAgents: vi.fn(),
     getConfig: vi.fn().mockResolvedValue({}),
     getConsoleSession: vi.fn(),
+    getVersionFiles: vi.fn().mockResolvedValue({ files: [] }),
     listCoworkerTeams: vi.fn(),
+    listDeployments: vi.fn().mockResolvedValue([]),
+    listVersions: vi.fn().mockResolvedValue([]),
     createCoworkerTeam: vi.fn(),
+    createAgent: vi.fn(),
+    createVersion: vi.fn(),
+    uploadBundle: vi.fn(),
     patchCoworkerTeam: vi.fn(),
+    patchAgentChannel: vi.fn(),
+    addAgentSurface: vi.fn(),
+    deleteAgent: vi.fn(),
+    removeAgentSurface: vi.fn(),
+    updateAgent: vi.fn(),
   };
 });
 
@@ -42,8 +65,16 @@ vi.mock("./WiredTeamWorkSetup", () => ({
   },
 }));
 vi.mock("./WiredFactoryAgent", () => ({
-  WiredFactoryAgent: ({ agentId }: { agentId: string }) => <div data-testid="factory-agent-stub">{agentId}</div>,
+  WiredFactoryAgent: ({ agentId, initialPath, initialCaseId, showSummary }: { agentId: string; initialPath?: string | null; initialCaseId?: string | null; showSummary?: boolean }) => <div data-testid="factory-agent-stub">{`${agentId} ${initialPath ?? "all files"} ${initialCaseId ?? ""} ${showSummary ? "summary" : "files only"}`}</div>,
 }));
+vi.mock("./WiredAgentDetail", () => ({ WiredAgentDetail: ({ agentIdOverride, variant }: { agentIdOverride: string; variant: string }) => <div data-testid="bundle-editor-stub">{`${agentIdOverride} ${variant}`}</div> }));
+vi.mock("./WiredAgentFactoryProgress", () => ({ WiredAgentFactoryProgress: ({ agentId, channel }: { agentId: string; channel: string | null }) => <div data-testid="progress-channel-stub">{`${agentId} ${channel ?? "none"}`}</div> }));
+vi.mock("./WiredThreadReset", () => ({ WiredThreadReset: ({ agentId }: { agentId: string }) => <div data-testid="thread-reset-stub">{agentId}</div> }));
+vi.mock("./WiredMemoryPage", () => ({ WiredMemoryPage: ({ agentId }: { agentId: string }) => <div data-testid="coworker-memory-stub">{agentId}</div> }));
+vi.mock("./WiredAgentBehaviorPacks", () => ({ WiredAgentBehaviorPacks: ({ agentId }: { agentId: string }) => <div data-testid="behavior-packs-stub">{agentId}</div> }));
+vi.mock("./WiredVersions", () => ({ VersionsTable: ({ agentId }: { agentId: string }) => <div data-testid="versions-stub">{agentId}</div> }));
+vi.mock("./WiredFactoryOnItsOwn", () => ({ WiredFactoryOnItsOwn: ({ agentId }: { agentId: string }) => <div data-testid="schedules-stub">{agentId}</div> }));
+vi.mock("./WiredEvals", () => ({ EvalResultsMatrix: ({ suite }: { suite: string }) => <div data-testid="results-stub">{suite}</div> }));
 
 const team = (over: Partial<CoworkerTeam> = {}): CoworkerTeam =>
   ({
@@ -79,7 +110,7 @@ function serve(teams: CoworkerTeam[], agents: AgentOut[] = [agent("ag-1", "build
   vi.mocked(getConsoleSession).mockResolvedValue({ kind: "operator", subject: "op", principal: null } as never);
 }
 
-function renderPage() {
+function renderPage(mode: "setup" | "coworkers" | "autonomy" = "setup") {
   const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   const Wrapper = ({ children }: PropsWithChildren) => (
     <QueryClientProvider client={queryClient}>
@@ -88,13 +119,19 @@ function renderPage() {
       </StoreProvider>
     </QueryClientProvider>
   );
-  return render(<WiredTeamSetup />, { wrapper: Wrapper });
+  return render(<WiredTeamSetup mode={mode} />, { wrapper: Wrapper });
+}
+
+async function openScopeEditor() {
+  await screen.findByTestId("team-scope");
+  await userEvent.setup().click(screen.getByRole("button", { name: "Edit team scope →" }));
 }
 
 const conflictAt = (current: CoworkerTeam) =>
   new CoworkerTeamConflictError({ detail: { code: "team_version_conflict", current_version: current.version, current } });
 
 beforeEach(() => {
+  window.history.replaceState(null, "", "/");
   vi.clearAllMocks();
   workSetupProps = null;
 });
@@ -108,7 +145,12 @@ describe("Team setup shell", () => {
       }),
     ]);
     renderPage();
-    expect(await screen.findByTestId("team-scope")).toBeInTheDocument();
+    await openScopeEditor();
+    expect(screen.getByTestId("team-scope")).toBeInTheDocument();
+    expect(screen.getByRole("heading", { name: "Team scope" })).toBeInTheDocument();
+    expect(screen.getByText("GitHub Issues · acme/widgets")).toBeInTheDocument();
+    expect(screen.getByRole("heading", { name: "Work sources and communication" })).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Routing" })).toBeNull();
     expect(screen.getByTestId("team-name")).toHaveValue("Alpha");
     expect(screen.getByTestId("team-slug")).toHaveTextContent("alpha-1234");
     expect(screen.getByTestId("team-memory-scope")).toHaveTextContent("team:team-1");
@@ -125,6 +167,7 @@ describe("Team setup shell", () => {
     renderPage();
     await screen.findByTestId("team-scope");
     await user.selectOptions(screen.getByTestId("team-select"), "team-2");
+    await openScopeEditor();
     expect(screen.getByTestId("team-name")).toHaveValue("Beta");
   });
 
@@ -138,6 +181,7 @@ describe("Team setup shell", () => {
     expect(within(form).getByLabelText("Slug (fixed after create)")).toHaveValue("new-crew");
     await user.click(screen.getByTestId("team-create-submit"));
     expect(createCoworkerTeam).toHaveBeenCalledWith({ name: "New crew", slug: "new-crew" });
+    await openScopeEditor();
     expect(await screen.findByTestId("team-name")).toHaveValue("New crew");
   });
 
@@ -157,6 +201,45 @@ describe("Team setup shell", () => {
 });
 
 describe("Scope tab", () => {
+  it("creates an agent and assigns it to the selected team", async () => {
+    const user = userEvent.setup();
+    serve([team()]);
+    vi.mocked(createAgent).mockResolvedValue(agent("ag-new", "co-worker"));
+    vi.mocked(createVersion).mockResolvedValue({ id: "ver-new", version_label: "v0.1.0" } as never);
+    vi.mocked(uploadBundle).mockResolvedValue({} as never);
+    vi.mocked(patchCoworkerTeam).mockResolvedValue(team({ version: 2, members: [
+      { agent_id: "ag-1", agent_name: "builder", assigned_at: "2026-12-01T00:00:00Z" },
+      { agent_id: "ag-new", agent_name: "co-worker", assigned_at: "2026-12-01T00:00:00Z" },
+    ] }));
+    renderPage();
+    await screen.findByTestId("team-members");
+    await user.click(screen.getByRole("button", { name: "Create co-worker" }));
+    expect(screen.getByRole("heading", { name: "Create co-worker" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /Team co-worker/ })).toHaveAttribute("aria-pressed", "true");
+    await user.click(screen.getByRole("button", { name: /SRE triage/ }));
+    expect((screen.getByTestId("skill-editor") as HTMLTextAreaElement).value).toContain("Investigates and routes production incidents");
+    await user.type(screen.getByTestId("agent-channel"), "C0123ABCD");
+    await user.click(screen.getByRole("button", { name: "Deploy" }));
+    await waitFor(() => expect(patchCoworkerTeam).toHaveBeenCalledWith("team-1", { expected_version: 1, member_agent_ids: ["ag-1", "ag-new"] }));
+    expect(screen.queryByRole("heading", { name: "Create co-worker" })).toBeNull();
+  });
+
+  it("assigns and unassigns co-workers from team scope with version checks", async () => {
+    const user = userEvent.setup();
+    serve([team()]);
+    vi.mocked(patchCoworkerTeam).mockResolvedValueOnce(team({ version: 2, members: [
+      { agent_id: "ag-1", agent_name: "builder", assigned_at: "2026-12-01T00:00:00Z" },
+      { agent_id: "ag-2", agent_name: "tester", assigned_at: "2026-12-01T00:00:00Z" },
+    ] })).mockResolvedValueOnce(team({ version: 3 }));
+    renderPage();
+    await screen.findByTestId("team-members");
+    await user.selectOptions(screen.getByTestId("team-member-select"), "ag-2");
+    await user.click(screen.getByTestId("team-member-assign"));
+    await waitFor(() => expect(patchCoworkerTeam).toHaveBeenCalledWith("team-1", { expected_version: 1, member_agent_ids: ["ag-1", "ag-2"] }));
+    await user.click(within(screen.getByTestId("team-members")).getAllByRole("button", { name: "Unassign" })[1]);
+    await waitFor(() => expect(patchCoworkerTeam).toHaveBeenCalledWith("team-1", { expected_version: 2, member_agent_ids: ["ag-1"] }));
+  });
+
   it("adds a repository and a tracker and saves them against the loaded version", async () => {
     const user = userEvent.setup();
     serve([team()]);
@@ -169,7 +252,7 @@ describe("Scope tab", () => {
     });
     vi.mocked(patchCoworkerTeam).mockResolvedValue(saved);
     renderPage();
-    await screen.findByTestId("team-scope");
+    await openScopeEditor();
 
     await user.type(screen.getByTestId("scope-provider"), "github");
     await user.type(screen.getByTestId("scope-external-id"), "acme/widgets");
@@ -192,6 +275,8 @@ describe("Scope tab", () => {
       ],
     });
     await waitFor(() => expect(screen.getByTestId("team-version")).toHaveTextContent("Version 2"));
+    expect(screen.getAllByText("Widgets board")).toHaveLength(2);
+    expect(screen.queryByText("GitHub Issues · acme/widgets")).toBeNull();
     expect(screen.queryByTestId("team-conflict-banner")).toBeNull();
   });
 
@@ -199,7 +284,7 @@ describe("Scope tab", () => {
     const user = userEvent.setup();
     serve([team()]);
     renderPage();
-    await screen.findByTestId("team-scope");
+    await openScopeEditor();
     expect(screen.getByTestId("team-scope-save")).toBeDisabled();
     await user.type(screen.getByTestId("team-name"), "!");
     expect(screen.getByTestId("team-scope-save")).toBeEnabled();
@@ -213,6 +298,7 @@ describe("Scope tab", () => {
     ] })]);
     vi.mocked(patchCoworkerTeam).mockResolvedValue(team({ version: 2 }));
     renderPage();
+    await openScopeEditor();
     const owners = await screen.findAllByTestId("team-owner");
     expect(owners).toHaveLength(2);
     expect(owners[1]).toHaveTextContent("kim@example.com");
@@ -231,6 +317,7 @@ describe("Scope tab", () => {
     } as never);
     vi.mocked(patchCoworkerTeam).mockResolvedValue(team({ version: 2 }));
     renderPage();
+    await openScopeEditor();
     await user.click(await screen.findByTestId("team-owner-add-me"));
     await user.click(screen.getByTestId("team-scope-save"));
     expect(patchCoworkerTeam).toHaveBeenCalledWith("team-1", { expected_version: 1, owner_principal_ids: ["p-me"] });
@@ -239,7 +326,7 @@ describe("Scope tab", () => {
   it("does not offer owner add for an operator session", async () => {
     serve([team({ owners: [] })]);
     renderPage();
-    await screen.findByTestId("team-scope");
+    await openScopeEditor();
     await waitFor(() => expect(getConsoleSession).toHaveBeenCalled());
     expect(screen.queryByTestId("team-owner-add-me")).toBeNull();
   });
@@ -251,7 +338,7 @@ describe("Scope tab", () => {
       conflictAt(team({ version: 3, name: "Alpha renamed elsewhere", description: "Changed out of band" })),
     );
     renderPage();
-    await screen.findByTestId("team-scope");
+    await openScopeEditor();
     await user.type(screen.getByTestId("team-name"), " mine");
     await user.click(screen.getByTestId("team-scope-save"));
 
@@ -278,7 +365,7 @@ describe("Scope tab", () => {
       .spyOn(globalThis, "fetch")
       .mockResolvedValue(new Response(JSON.stringify(body), { status: 409, headers: { "Content-Type": "application/json" } }));
     renderPage();
-    await screen.findByTestId("team-scope");
+    await openScopeEditor();
     await user.type(screen.getByTestId("team-name"), "!");
     await user.click(screen.getByTestId("team-scope-save"));
 
@@ -297,7 +384,7 @@ describe("Scope tab", () => {
       new CoworkerTeamRefusalError(404, { detail: { code: "principal_not_found", message: "Owner not found." } }),
     );
     renderPage();
-    await screen.findByTestId("team-scope");
+    await openScopeEditor();
     await user.type(screen.getByTestId("team-name"), "x");
     await user.click(screen.getByTestId("team-scope-save"));
     expect(await screen.findByTestId("team-scope-error")).toHaveTextContent("Owner not found.");
@@ -306,13 +393,60 @@ describe("Scope tab", () => {
   });
 });
 
-describe("Work setup tab", () => {
+describe("Routing within Scope", () => {
+  it("shows editable routes and an add form in one pane, without Slack", async () => {
+    serve([team()], [{ ...agent("ag-1", "builder"), factory_slack_channel: "C0EXAMPLE1", channels: [
+      { kind: "github", address: "acme/widgets", adapter: "github-app" },
+      { kind: "slack", address: "C0EXAMPLE1", adapter: "default" },
+    ] } as AgentOut]);
+    renderPage();
+    await screen.findByTestId("team-scope");
+    expect(screen.queryByRole("button", { name: "Routing" })).toBeNull();
+    expect(screen.getByTestId("team-routing")).toBeInTheDocument();
+    expect(screen.getByRole("heading", { name: "Routing" })).toBeInTheDocument();
+    expect(screen.getByTestId("routing-row")).toHaveTextContent("GitHub");
+    expect(screen.getByRole("textbox", { name: "builder github address" })).toHaveValue("acme/widgets");
+    expect(screen.queryByRole("combobox", { name: "builder github co-worker" })).toBeNull();
+    expect(screen.getByRole("heading", { name: "Add route" })).toBeInTheDocument();
+    expect(screen.getByRole("combobox", { name: "New route co-worker" })).toBeInTheDocument();
+    expect(screen.queryByText("C0EXAMPLE1")).toBeNull();
+    expect(screen.queryByTestId("progress-channel-stub")).toBeNull();
+  });
+
+  it("edits and adds routes through the existing agent binding API", async () => {
+    const user = userEvent.setup();
+    const binding = { kind: "github", address: "acme/widgets", adapter: "github-app" };
+    serve([team()], [{ ...agent("ag-1", "builder"), channels: [binding] } as AgentOut]);
+    vi.mocked(patchAgentChannel).mockResolvedValue(agent("ag-1", "builder"));
+    vi.mocked(addAgentSurface).mockResolvedValue(agent("ag-1", "builder"));
+    renderPage();
+    await screen.findByTestId("team-routing");
+    await user.clear(screen.getByRole("textbox", { name: "builder github address" }));
+    await user.type(screen.getByRole("textbox", { name: "builder github address" }), "acme/next");
+    await user.click(within(screen.getByTestId("routing-row")).getByRole("button", { name: "Save" }));
+    await waitFor(() => expect(patchAgentChannel).toHaveBeenCalledWith("ag-1", binding, { kind: "github", address: "acme/next" }));
+    await user.selectOptions(screen.getByRole("combobox", { name: "New route source" }), "jira");
+    await user.type(screen.getByRole("textbox", { name: "New route address" }), "WID");
+    await user.selectOptions(screen.getByRole("combobox", { name: "New route co-worker" }), "ag-1");
+    await user.type(screen.getByRole("textbox", { name: "New route endpoint" }), "https://example.test/reply");
+    await user.type(screen.getByRole("textbox", { name: "New route adapter" }), "jira-app");
+    await user.click(screen.getByRole("button", { name: "Add route" }));
+    await waitFor(() => expect(addAgentSurface).toHaveBeenCalledWith("ag-1", { kind: "jira", address: "WID", endpoint: "https://example.test/reply", adapter: "jira-app" }));
+    expect(removeAgentSurface).not.toHaveBeenCalled();
+    vi.mocked(removeAgentSurface).mockResolvedValue();
+    await user.click(within(screen.getByTestId("routing-row")).getByRole("button", { name: "Remove" }));
+    await waitFor(() => expect(removeAgentSurface).toHaveBeenCalledWith("ag-1", binding));
+  });
+
+});
+
+describe("Work types tab", () => {
   it("mounts the Work setup editor with the selected team", async () => {
     const user = userEvent.setup();
     serve([team()]);
     renderPage();
     await screen.findByTestId("team-scope");
-    await user.click(screen.getByRole("button", { name: "Work setup" }));
+    await user.click(screen.getByRole("button", { name: "Work types" }));
     expect(await screen.findByTestId("work-setup-stub")).toHaveTextContent("work setup for Alpha v1");
   });
 
@@ -321,7 +455,7 @@ describe("Work setup tab", () => {
     serve([team()]);
     renderPage();
     await screen.findByTestId("team-scope");
-    await user.click(screen.getByRole("button", { name: "Work setup" }));
+    await user.click(screen.getByRole("button", { name: "Work types" }));
     await screen.findByTestId("work-setup-stub");
     workSetupProps!.onConflict(conflictAt(team({ version: 4, name: "Alpha current" })));
     expect(await screen.findByTestId("team-conflict-banner")).toBeInTheDocument();
@@ -333,7 +467,7 @@ describe("Work setup tab", () => {
     serve([team()]);
     renderPage();
     await screen.findByTestId("team-scope");
-    await user.click(screen.getByRole("button", { name: "Work setup" }));
+    await user.click(screen.getByRole("button", { name: "Work types" }));
     await screen.findByTestId("work-setup-stub");
     workSetupProps!.onConflict(conflictAt(team({ version: 4 })));
     await screen.findByTestId("team-conflict-banner");
@@ -343,60 +477,175 @@ describe("Work setup tab", () => {
   });
 });
 
-describe("Co-workers tab", () => {
-  async function openTab(user: ReturnType<typeof userEvent.setup>) {
-    await screen.findByTestId("team-scope");
-    await user.click(screen.getByRole("button", { name: "Co-workers" }));
+describe("Co-workers page", () => {
+  it("does not infer unassigned co-workers when teams fail to load", async () => {
+    serve([team()]);
+    vi.mocked(listCoworkerTeams).mockRejectedValue(new Error("Team service unavailable"));
+    renderPage("coworkers");
+    expect(await screen.findByText(/Could not load teams: Team service unavailable/)).toBeInTheDocument();
+    expect(screen.queryByRole("tab", { name: /Unassigned/ })).toBeNull();
+  });
+
+  it("does not show an empty unassigned list when agents fail to load", async () => {
+    serve([team()]);
+    vi.mocked(getAgents).mockRejectedValue(new Error("Agent service unavailable"));
+    renderPage("coworkers");
+    expect(await screen.findByText(/Could not load co-workers: Error: Agent service unavailable/)).toBeInTheDocument();
+    expect(screen.queryByTestId("unassigned-coworkers")).toBeNull();
+  });
+
+  it("opens schedules and the eval results matrix from the co-worker detail", async () => {
+    const user = userEvent.setup();
+    serve([team()]);
+    renderPage("coworkers");
+    await user.click(await screen.findByRole("button", { name: "Open builder" }));
+    await user.click(screen.getByRole("button", { name: "Schedules" }));
+    expect(screen.getByTestId("schedules-stub")).toHaveTextContent("ag-1");
+    await user.click(screen.getByRole("button", { name: "Evals" }));
+    await user.click(screen.getByRole("button", { name: "Results" }));
+    expect(screen.getByTestId("results-stub")).toHaveTextContent("default");
+    expect(screen.queryByText("Shared results")).toBeNull();
+  });
+
+  it("requires confirmation before deleting an agent", async () => {
+    const user = userEvent.setup();
+    serve([team()]);
+    vi.mocked(deleteAgent).mockResolvedValue();
+    renderPage("coworkers");
+    await user.click(await screen.findByRole("button", { name: "Open builder" }));
+    await user.click(screen.getByRole("button", { name: "Delete co-worker" }));
+    expect(deleteAgent).not.toHaveBeenCalled();
+    await user.click(screen.getByRole("button", { name: "Confirm delete co-worker" }));
+    await waitFor(() => expect(deleteAgent).toHaveBeenCalledWith("ag-1"));
+  });
+
+  it("keeps skill deployment, thread reset, behavior and versions reachable", async () => {
+    const user = userEvent.setup();
+    serve([team()]);
+    renderPage("coworkers");
+    await user.click(await screen.findByRole("button", { name: "Open builder" }));
+    await user.click(screen.getByRole("button", { name: "Agent logic" }));
+    await user.click(screen.getByRole("button", { name: "View full deployed bundle →" }));
+    expect(screen.getByTestId("factory-agent-stub")).toHaveTextContent("files only");
+    await user.click(screen.getByRole("button", { name: "Edit skills and deploy new version →" }));
+    expect(screen.getByTestId("bundle-editor-stub")).toHaveTextContent("ag-1 bundle");
+    await user.click(screen.getByRole("button", { name: "← Agent logic" }));
+    await user.click(screen.getByRole("button", { name: "Configure behavior packs →" }));
+    expect(screen.getByTestId("behavior-packs-stub")).toHaveTextContent("ag-1");
+    await user.click(screen.getByRole("button", { name: "← Agent logic" }));
+    await user.click(screen.getByRole("button", { name: "Memory" }));
+    expect(screen.getByTestId("coworker-memory-stub")).toHaveTextContent("ag-1");
+    await user.click(screen.getByRole("button", { name: "Sandbox" }));
+    expect(screen.getByTestId("thread-reset-stub")).toHaveTextContent("ag-1");
+    await user.click(screen.getByRole("button", { name: "Versions" }));
+    expect(screen.getByTestId("versions-stub")).toHaveTextContent("ag-1");
+    await user.click(screen.getByRole("button", { name: "Communication" }));
+    expect(screen.getByRole("heading", { name: "External identities" })).toBeInTheDocument();
+    expect(screen.queryByTestId("bundle-editor-stub")).toBeNull();
+  });
+
+  it("shows stored external identity bindings and a separate progress channel", async () => {
+    const user = userEvent.setup();
+    serve([team()], [{ ...agent("ag-1", "builder"), channels: [
+      { kind: "github", address: "acme/widgets", adapter: "github-app" },
+      { kind: "slack", address: "C0EXAMPLE1", adapter: "default" },
+    ] } as AgentOut]);
+    renderPage("coworkers");
+    await user.click(await screen.findByRole("button", { name: "Open builder" }));
+    expect(screen.getByRole("button", { name: "Copy co-worker ID" })).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "Communication" }));
+    expect(screen.getByRole("heading", { name: "External identities" })).toBeInTheDocument();
+    expect(screen.getByRole("heading", { name: "Progress channel" })).toBeInTheDocument();
+    expect(screen.getByText("C0EXAMPLE1")).toBeInTheDocument();
+    expect(screen.getByText("default")).toBeInTheDocument();
+    expect(screen.queryByText("acme/widgets")).toBeNull();
+    expect(screen.queryByTestId("bundle-editor-stub")).toBeNull();
+    expect(screen.getByTestId("progress-channel-stub")).toHaveTextContent("ag-1 none");
+    expect(screen.getByTestId("coworker-detail")).not.toHaveTextContent("display name unavailable");
+    expect(screen.getByTestId("coworker-detail")).not.toHaveTextContent("Bot ID");
+    expect(screen.queryByRole("heading", { name: "Purpose routing" })).toBeNull();
+    expect(screen.queryByRole("heading", { name: "Surfaces and progress" })).toBeNull();
+  });
+
+  it("shows the runner default when the agent has no model override", async () => {
+    const user = userEvent.setup();
+    vi.mocked(getConfig).mockResolvedValue({ org_name: "Curie", default_model: "claude-sonnet-5-5" });
+    serve([team()], [{ ...agent("ag-1", "builder"), model: null }]);
+    renderPage("coworkers");
+    await user.click(await screen.findByRole("button", { name: "Open builder" }));
+    await user.click(screen.getByRole("button", { name: "Agent logic" }));
+    expect(screen.getByText("claude-sonnet-5-5 (platform default)")).toBeInTheDocument();
+    expect(screen.getByTestId("coworker-detail")).not.toHaveTextContent("Declared LLM");
+    vi.mocked(updateAgent).mockResolvedValue({ ...agent("ag-1", "builder"), model: "claude-opus-5-5", reviewer_model: "claude-sonnet-5-5" });
+    await user.click(screen.getByRole("button", { name: "Edit models →" }));
+    await user.type(screen.getByRole("textbox", { name: "Model override" }), "claude-opus-5-5");
+    await user.type(screen.getByRole("textbox", { name: "Reviewer model override" }), "claude-sonnet-5-5");
+    await user.click(screen.getByRole("button", { name: "Save models" }));
+    await waitFor(() => expect(updateAgent).toHaveBeenCalledWith("ag-1", { model: "claude-opus-5-5", reviewer_model: "claude-sonnet-5-5" }));
+    expect(await screen.findByText("claude-opus-5-5")).toBeInTheDocument();
+  });
+
+  it("shows the prototype columns without assignment actions and opens a co-worker", async () => {
+    const user = userEvent.setup();
+    serve([team()]);
+    renderPage("coworkers");
     await screen.findByTestId("team-coworkers");
-  }
-
-  it("lists the members and inspects one read-only with the sandbox note", async () => {
-    const user = userEvent.setup();
-    serve([team()]);
-    renderPage();
-    await openTab(user);
+    expect(screen.getByText("1 assigned to this team")).toBeInTheDocument();
+    expect(screen.getAllByRole("columnheader").map((cell) => cell.textContent)).toEqual(["Co-worker", "Purpose", "Deployed version", "Channels", "Details"]);
     expect(screen.getByTestId("team-member")).toHaveTextContent("builder");
-    await user.click(screen.getByRole("button", { name: "Inspect" }));
-    expect(screen.getByTestId("factory-agent-stub")).toHaveTextContent("ag-1");
-    expect(screen.getByTestId("team-member-sandbox")).toHaveTextContent("managed by deployment");
+    expect(screen.getByTestId("team-member")).not.toHaveTextContent("opus");
+    expect(screen.queryByText("Assign a co-worker")).toBeNull();
+    expect(screen.queryByRole("button", { name: "Unassign" })).toBeNull();
+    expect(screen.queryByRole("button", { name: /Agent directory|Version inventory|All agent costs/ })).toBeNull();
+    await user.click(screen.getByRole("button", { name: "Open builder" }));
+    expect(screen.getByTestId("coworker-detail")).toHaveTextContent("Current deployment");
+    expect(screen.getByText("ag-1")).toBeInTheDocument();
+    expect(screen.getByRole("heading", { name: "builder", level: 1 })).toBeInTheDocument();
+    expect(screen.queryByRole("heading", { name: "Co-workers", level: 1 })).toBeNull();
+    expect(screen.queryByText("Team setting")).toBeNull();
+    expect(screen.queryByText("Console record")).toBeNull();
+    await user.click(screen.getByRole("button", { name: "Inspect evals →" }));
+    expect(screen.getByTestId("coworker-detail")).toHaveTextContent("Evaluation suites");
+    await user.click(screen.getByRole("button", { name: "Agent logic" }));
+    expect(screen.getByTestId("coworker-detail")).toHaveTextContent("Model");
+    expect(screen.getByTestId("coworker-detail")).toHaveTextContent("opus");
+    expect(screen.getByTestId("coworker-detail")).toHaveTextContent("Reviewer model");
+    expect(screen.queryByTestId("factory-agent-stub")).toBeNull();
+    expect(screen.queryByText(/These files describe available roles/)).toBeNull();
+    expect(screen.queryByText(/Production view:/)).toBeNull();
+    await user.click(screen.getByRole("button", { name: "View full deployed bundle →" }));
+    expect(screen.getByTestId("coworker-bundle")).toHaveTextContent("deployed bundle");
+    expect(screen.getByTestId("factory-agent-stub")).toHaveTextContent("ag-1 all files");
+    await user.click(screen.getByRole("button", { name: "← Agent logic" }));
+    expect(screen.getByTestId("coworker-detail")).toHaveTextContent("Model");
+    await user.click(screen.getByRole("button", { name: "Sandbox" }));
+    expect(screen.getByTestId("coworker-detail")).toHaveTextContent("Not exposed by the current deployment API");
+    await user.click(screen.getByRole("button", { name: /All co-workers/ }));
+    expect(screen.getByTestId("team-coworkers")).toBeInTheDocument();
   });
 
-  it("assigns an unassigned agent and never offers one another team already holds", async () => {
-    const user = userEvent.setup();
-    serve([
-      team(),
-      team({ id: "team-2", slug: "beta-5678", name: "Beta", members: [{ agent_id: "ag-3", agent_name: "taken", assigned_at: "2026-12-01T00:00:00Z" }] }),
-    ]);
-    vi.mocked(patchCoworkerTeam).mockResolvedValue(team({ version: 2 }));
-    renderPage();
-    await openTab(user);
-    const select = screen.getByTestId("team-member-select");
-    const offered = within(select).getAllByRole("option").map((o) => o.textContent);
-    expect(offered).toEqual(["Choose a co-worker", "tester"]);
-    await user.selectOptions(select, "ag-2");
-    await user.click(screen.getByTestId("team-member-assign"));
-    expect(patchCoworkerTeam).toHaveBeenCalledWith("team-1", { expected_version: 1, member_agent_ids: ["ag-1", "ag-2"] });
-  });
-
-  it("unassigns a member by sending the remaining ids", async () => {
-    const user = userEvent.setup();
-    serve([team()]);
-    vi.mocked(patchCoworkerTeam).mockResolvedValue(team({ version: 2, members: [] }));
-    renderPage();
-    await openTab(user);
-    await user.click(screen.getByRole("button", { name: "Unassign" }));
-    expect(patchCoworkerTeam).toHaveBeenCalledWith("team-1", { expected_version: 1, member_agent_ids: [] });
-    expect(await screen.findByText("No co-worker is assigned to this team.")).toBeInTheDocument();
-  });
-
-  it("shows the conflict banner when a stale assignment is refused", async () => {
+  it("lists deployed eval suites and opens definitions and cases in the bundle", async () => {
     const user = userEvent.setup();
     serve([team()]);
-    vi.mocked(patchCoworkerTeam).mockRejectedValue(conflictAt(team({ version: 3, members: [] })));
-    renderPage();
-    await openTab(user);
-    await user.click(screen.getByRole("button", { name: "Unassign" }));
-    expect(await screen.findByTestId("team-conflict-banner")).toBeInTheDocument();
-    expect(screen.queryByTestId("team-member")).toBeNull();
+    vi.mocked(listVersions).mockResolvedValue([{ id: "v1", version_label: "1.0", created_at: "2026-12-01T00:00:00Z" }] as never);
+    vi.mocked(listDeployments).mockResolvedValue([{ id: "d1", version_id: "v1", status: "active" }] as never);
+    vi.mocked(getVersionFiles).mockResolvedValue({ files: [
+      { path: "evals/cases.json", content: JSON.stringify({ name: "Factory behavior", cases: [{ id: "reads-issue" }, { id: "stops-safely" }] }) },
+      { path: "evals/investigation-cases.json", content: JSON.stringify({ name: "Investigation classification", cases: [{ id: "reproduced" }] }) },
+      { path: "evals/invalid.json", content: "not json" },
+    ] } as never);
+    renderPage("coworkers");
+    await user.click(await screen.findByRole("button", { name: "Open builder" }));
+    await user.click(screen.getByRole("button", { name: "Evals" }));
+    expect(await screen.findByRole("button", { name: /Factory behavior.*2 cases/ })).toHaveAttribute("aria-pressed", "true");
+    expect(screen.getByRole("button", { name: /Investigation classification.*1 case/ })).toBeInTheDocument();
+    expect(screen.queryByText("Eval runs")).toBeNull();
+    await user.click(screen.getByRole("button", { name: /Investigation classification.*1 case/ }));
+    expect(screen.getByRole("button", { name: /Investigation classification.*1 case/ })).toHaveAttribute("aria-pressed", "true");
+    await user.click(screen.getByRole("button", { name: "View reproduced in deployed bundle" }));
+    expect(screen.getByTestId("factory-agent-stub")).toHaveTextContent("ag-1 evals/investigation-cases.json reproduced");
+    await user.click(screen.getByRole("button", { name: "← Evals" }));
+    await user.click(screen.getByRole("button", { name: "evals/investigation-cases.json →" }));
+    expect(screen.getByTestId("factory-agent-stub")).toHaveTextContent("ag-1 evals/investigation-cases.json");
   });
 });

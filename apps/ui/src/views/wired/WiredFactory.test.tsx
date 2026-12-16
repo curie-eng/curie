@@ -240,7 +240,7 @@ describe("WiredFactory (#6201)", () => {
       .getAllByRole("button")
       .map((button) => button.textContent?.trim());
     expect(labels).not.toContain("Work items");
-    expect(labels).toContain("Coworker");
+    expect(labels).toContain("Co-workers");
   });
 
   it("shows the title, subtitle and the three tabs", async () => {

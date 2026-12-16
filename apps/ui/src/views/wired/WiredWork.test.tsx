@@ -19,6 +19,9 @@ vi.mock("../../api/client", async (importOriginal) => {
     getWorkItemUsage: vi.fn(),
   };
 });
+vi.mock("./WorkItemDecisionCard", () => ({
+  WorkItemDecisionCard: ({ workItemId }: { workItemId: string }) => <div data-testid="work-decision">{workItemId}</div>,
+}));
 
 type State = WorkItemOutcome["state"];
 type WorkType = NonNullable<WorkItemOutcome["work_type"]>;
@@ -94,35 +97,82 @@ const lane = (id: string) => screen.getByTestId(`work-lane-${id}`);
 const count = (id: string) => screen.getByTestId(`work-count-${id}`).textContent;
 
 describe("WiredWork", () => {
+  it("shows a pending decision in the selected work item's detail", async () => {
+    const user = userEvent.setup();
+    const item = outcome("wi-1", "awaiting_approval");
+    serve([item]);
+    vi.mocked(getWorkItem).mockResolvedValue({ ...item, decision: { id: "decision-1", state: "outstanding" } } as WorkItemOutcome);
+    render(<WiredWork />, { wrapper: wrapper() });
+    await user.click(await screen.findByTestId("work-card"));
+    expect(await screen.findByTestId("work-decision")).toHaveTextContent("wi-1");
+  });
+
+  it("closes the filter menu when clicking outside or pressing Escape", async () => {
+    const user = userEvent.setup();
+    serve([outcome("wi-1", "queued")]);
+    render(<WiredWork />, { wrapper: wrapper() });
+    await screen.findByTestId("work-board");
+    const filters = screen.getByRole("button", { name: /^Filters/ });
+    await user.click(filters);
+    expect(screen.getByLabelText("Filter status")).toBeInTheDocument();
+    await user.click(screen.getByLabelText("Search work"));
+    expect(screen.queryByLabelText("Filter status")).not.toBeInTheDocument();
+    await user.click(filters);
+    await user.keyboard("{Escape}");
+    expect(screen.queryByLabelText("Filter status")).not.toBeInTheDocument();
+  });
+
+  it("toggles to a filterable list using the same live items", async () => {
+    const user = userEvent.setup();
+    serve([outcome("wi-1", "queued", typedExtra(ISSUE_TYPE)), outcome("wi-2", "published", typedExtra(CI_TYPE))]);
+    render(<WiredWork />, { wrapper: wrapper() });
+    await screen.findByTestId("work-board");
+    await user.click(screen.getByRole("button", { name: "List" }));
+    expect(screen.getAllByTestId("work-list")).toHaveLength(1);
+    await user.click(screen.getByRole("button", { name: /^Filters/ }));
+    await user.selectOptions(screen.getByLabelText("Filter work type"), "Selected issue");
+    expect(within(screen.getByTestId("work-list")).getByText("title-wi-1")).toBeInTheDocument();
+    expect(within(screen.getByTestId("work-list")).queryByText("title-wi-2")).toBeNull();
+    expect(screen.getByRole("button", { name: "Remove Work type: Selected issue filter" })).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "Remove Work type: Selected issue filter" }));
+    expect(within(screen.getByTestId("work-list")).getByText("title-wi-2")).toBeInTheDocument();
+  });
+
   it("lands each of the 11 states in exactly one lane, in four lanes", async () => {
     serve(ALL_STATES.map((s, i) => outcome(`wi-${i + 1}`, s)));
     render(<WiredWork />, { wrapper: wrapper() });
     await screen.findByTestId("work-board");
     const lanes = screen.getAllByTestId(/^work-lane-/).map((el) => el.getAttribute("aria-label"));
-    expect(lanes).toEqual(["Queued", "Working", "Waiting on people", "Completed"]);
+    expect(lanes).toEqual(["Queued", "Working", "Needs human input", "Completed"]);
     expect(screen.getAllByTestId("work-card")).toHaveLength(11);
     expect([count("queued"), count("working"), count("waiting-on-people"), count("completed")]).toEqual(["2", "3", "1", "5"]);
-    expect(within(lane("completed")).getAllByTestId("work-card").map((c) => c.getAttribute("data-state")).sort()).toEqual(
-      ["cancelled", "completed_unpublished", "expired", "failed", "published"],
+    expect(within(lane("waiting-on-people")).getAllByTestId("work-card").map((c) => c.getAttribute("data-state")).sort()).toEqual(
+      ["awaiting_approval"],
     );
   });
 
-  it("shows an item the API reports as waiting_on_people in Waiting on people", async () => {
-    serve([outcome("wi-1", "completed_unpublished", { waiting_on_people: true }), outcome("wi-2", "completed_unpublished")]);
+  it("keeps only unanswered items in Needs human input and terminal states in Completed", async () => {
+    serve([outcome("wi-1", "running", { waiting_on_people: true }), outcome("wi-2", "completed_unpublished"), outcome("wi-3", "failed"), outcome("wi-4", "expired")]);
     render(<WiredWork />, { wrapper: wrapper() });
     await screen.findByTestId("work-board");
     expect(within(lane("waiting-on-people")).getAllByTestId("work-card")).toHaveLength(1);
     expect(within(lane("waiting-on-people")).getByText("title-wi-1")).toBeInTheDocument();
-    expect(within(lane("completed")).getByText("title-wi-2")).toBeInTheDocument();
-    expect(within(lane("completed")).getByText("Completed without a pull request")).toBeInTheDocument();
+    expect(within(lane("completed")).getByText("completed_unpublished")).toBeInTheDocument();
+    expect(within(lane("completed")).getAllByTestId("work-card")).toHaveLength(3);
+    const failed = within(lane("completed")).getAllByTestId("work-card").find((card) => card.getAttribute("data-state") === "failed");
+    expect(failed).toBeDefined();
+    expect(within(failed!).getByText("failed", { exact: true })).toBeInTheDocument();
+    expect(within(failed!).queryByText("Failed", { exact: true })).toBeNull();
+    await userEvent.click(screen.getByRole("button", { name: "List" }));
+    expect(within(screen.getByTestId("work-list")).getByText("Completed without a pull request")).toBeInTheDocument();
   });
 
-  it("shows a cancelled item as Completed with the outcome Cancelled", async () => {
+  it("shows a cancelled item as Completed with one raw state pill", async () => {
     serve([outcome("wi-1", "cancelled")]);
     render(<WiredWork />, { wrapper: wrapper() });
     await screen.findByTestId("work-board");
     const card = within(lane("completed")).getByTestId("work-card");
-    expect(within(card).getByText("Cancelled")).toBeInTheDocument();
+    expect(within(card).getByText("cancelled")).toBeInTheDocument();
     expect(card).toHaveStyle({ opacity: "0.6" });
   });
 
@@ -134,15 +184,14 @@ describe("WiredWork", () => {
     expect(within(card).getByText(["acme/app", "1"].join("\u0023"))).toBeInTheDocument();
     expect(within(card).getByText("title-wi-1")).toBeInTheDocument();
     expect(within(card).getByText("github · acme/app")).toBeInTheDocument();
-    expect(within(card).getByText("Pull request #5001 opened")).toBeInTheDocument();
+    expect(within(card).getByRole("link", { name: "PR #5001" })).toHaveAttribute("href", "https://example.test/pull/5001");
   });
 
-  it("shows the API sentence on Waiting and Completed cards, not on queued or working ones", async () => {
+  it("shows the API sentence on Needs human input cards, not on queued or working ones", async () => {
     serve([outcome("wi-1", "queued"), outcome("wi-2", "running"), outcome("wi-3", "failed"), outcome("wi-4", "awaiting_approval")]);
     render(<WiredWork />, { wrapper: wrapper() });
     await screen.findByTestId("work-board");
-    expect(within(lane("completed")).getByTestId("work-card-cause")).toHaveTextContent("cause-failed");
-    expect(within(lane("waiting-on-people")).getByTestId("work-card-cause")).toHaveTextContent("cause-awaiting_approval");
+    expect(within(lane("waiting-on-people")).getAllByTestId("work-card-cause").map((el) => el.textContent)).toEqual(["cause-awaiting_approval"]);
     expect(within(lane("queued")).queryByTestId("work-card-cause")).toBeNull();
     expect(within(lane("working")).queryByTestId("work-card-cause")).toBeNull();
   });
@@ -168,7 +217,7 @@ describe("WiredWork", () => {
     expect(within(lane("queued")).queryAllByTestId("work-card")).toHaveLength(0);
   });
 
-  it("computes the breakdowns from the list and shows the not-recorded and not-available cards", async () => {
+  it("does not show the old breakdown section below the board", async () => {
     serve([
       outcome("wi-1", "queued", { origin: "ci_signal" }),
       outcome("wi-2", "queued"),
@@ -176,13 +225,11 @@ describe("WiredWork", () => {
     ]);
     render(<WiredWork />, { wrapper: wrapper() });
     await screen.findByTestId("work-board");
-    const trigger = screen.getByTestId("work-breakdown-trigger");
-    expect(within(trigger).getByText("CI signal").nextSibling?.nextSibling).toHaveTextContent("1");
-    expect(within(trigger).getByText("Labelled").nextSibling?.nextSibling).toHaveTextContent("2");
-    const status = screen.getByTestId("work-breakdown-status");
-    expect(within(status).getByText("Queued").nextSibling?.nextSibling).toHaveTextContent("2");
-    expect(screen.getByTestId("work-types-card")).toHaveTextContent("Work types: not recorded");
-    expect(screen.getByTestId("work-not-available")).toHaveTextContent("Not available yet");
+    expect(screen.queryByTestId("work-breakdown-trigger")).not.toBeInTheDocument();
+    expect(screen.queryByTestId("work-breakdown-status")).not.toBeInTheDocument();
+    expect(screen.queryByTestId("work-breakdown-type")).not.toBeInTheDocument();
+    expect(screen.queryByTestId("work-types-card")).not.toBeInTheDocument();
+    expect(screen.queryByTestId("work-not-available")).not.toBeInTheDocument();
   });
 
   it("opens the read-only detail panel for a card", async () => {
@@ -206,61 +253,12 @@ describe("WiredWork", () => {
   });
 
   describe("work types", () => {
-    const rowCount = (testId: string, label: string) =>
-      within(screen.getByTestId(testId)).getByText(label).nextSibling?.nextSibling?.textContent;
-
-    it("typed items only: counts by work type and renders neither untyped breakdown", async () => {
-      serve([
-        outcome("wi-1", "queued", typedExtra(ISSUE_TYPE)),
-        outcome("wi-2", "running", typedExtra(ISSUE_TYPE)),
-        outcome("wi-3", "failed", typedExtra(CI_TYPE)),
-      ]);
+    it("shows a recorded type on the card without a breakdown below the board", async () => {
+      serve([outcome("wi-1", "queued", typedExtra(ISSUE_TYPE))]);
       render(<WiredWork />, { wrapper: wrapper() });
       await screen.findByTestId("work-board");
-      expect(rowCount("work-breakdown-type", "Selected issue")).toBe("2");
-      expect(rowCount("work-breakdown-type", "Scheduled CI repair")).toBe("1");
-      expect(screen.queryByTestId("work-breakdown-trigger")).not.toBeInTheDocument();
-      expect(screen.queryByTestId("work-breakdown-status")).not.toBeInTheDocument();
-      expect(screen.queryByTestId("work-types-card")).not.toBeInTheDocument();
       expect(within(lane("queued")).getByTestId("work-type-chip")).toHaveTextContent("Selected issue");
-    });
-
-    it("mixed cohort: by work type counts typed items, trigger and status cover only the untyped ones", async () => {
-      serve([
-        outcome("wi-1", "queued", typedExtra(ISSUE_TYPE)),
-        outcome("wi-2", "queued", { ...typedExtra(CI_TYPE), origin: "ci_signal" }),
-        outcome("wi-3", "running"),
-        outcome("wi-4", "running", { work_type: null }),
-        outcome("wi-5", "failed", { origin: "ci_signal" }),
-      ]);
-      render(<WiredWork />, { wrapper: wrapper() });
-      await screen.findByTestId("work-board");
-      const byType = screen.getByTestId("work-breakdown-type");
-      expect(within(byType).getAllByText(/^(Selected issue|Scheduled CI repair)$/)).toHaveLength(2);
-      expect(rowCount("work-breakdown-type", "Selected issue")).toBe("1");
-      expect(rowCount("work-breakdown-type", "Scheduled CI repair")).toBe("1");
-
-      const status = screen.getByTestId("work-breakdown-status");
-      expect(within(status).getByText("Queued").nextSibling?.nextSibling).toHaveTextContent("0");
-      expect(rowCount("work-breakdown-status", "Working")).toBe("2");
-      expect(rowCount("work-breakdown-status", "Completed")).toBe("1");
-      const trigger = screen.getByTestId("work-breakdown-trigger");
-      expect(rowCount("work-breakdown-trigger", "Labelled")).toBe("2");
-      expect(rowCount("work-breakdown-trigger", "CI signal")).toBe("1");
-      expect(within(trigger).queryByText("Not recorded")).not.toBeInTheDocument();
-      expect(screen.getByText("By trigger (no work type)")).toBeInTheDocument();
-      expect(screen.queryByTestId("work-types-card")).not.toBeInTheDocument();
-    });
-
-    it("untyped items only: no by-type card and the not-recorded card stays", async () => {
-      serve([outcome("wi-1", "queued"), outcome("wi-2", "running", { work_type: null })]);
-      render(<WiredWork />, { wrapper: wrapper() });
-      await screen.findByTestId("work-board");
       expect(screen.queryByTestId("work-breakdown-type")).not.toBeInTheDocument();
-      expect(screen.queryByTestId("work-type-chip")).not.toBeInTheDocument();
-      expect(screen.getByTestId("work-types-card")).toHaveTextContent("Work types: not recorded");
-      expect(rowCount("work-breakdown-status", "Queued")).toBe("1");
-      expect(screen.getByText("By trigger")).toBeInTheDocument();
     });
 
     it("marks a derived type on the card and in the detail", async () => {

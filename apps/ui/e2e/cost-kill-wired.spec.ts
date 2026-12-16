@@ -1,5 +1,7 @@
+import { openAllAgentCosts } from "./support/consoleNavigation";
 import { test, expect, type Page } from "@playwright/test";
 import { stubConsoleSession } from "./support/consoleSession";
+import { stubCoworkerTeam } from "./support/coworkerTeam";
 
 // Wired Cost view + kill switch (L1) in the stackless suite: the app runs in
 // ?api=1 mode with the L1 endpoints stubbed via route interception (mutable
@@ -13,7 +15,7 @@ test.beforeEach(async ({ page }) => {
 const AGENT = { id: "a1", name: "deal-desk", channels: [{ kind: "slack", address: "#revenue-ops" }], created_at: "2026-07-01T00:00:00Z" };
 
 interface StubState {
-  cost: { start: string; end: string; total_usd: number; points: { ts: string; value: number }[] };
+  cost: { start: string; end: string; total_usd: number; cost_known?: boolean; points: { ts: string; value: number }[] };
   budget: { max_usd_per_day: number | null; max_output_tokens_per_run: number | null };
   killed: boolean;
   budgetPutStatus: number; // 200 or 422
@@ -68,8 +70,7 @@ async function stubL1(page: Page, override: Partial<StubState> = {}) {
 
 async function openCost(page: Page) {
   await page.goto("/?state=3&api=1");
-  await page.getByRole("navigation").getByText("Approvals", { exact: true }).click();
-  await page.locator(".app-main").getByRole("button", { name: "Cost", exact: true }).click();
+  await openAllAgentCosts(page);
 }
 
 test("Cost view renders total, chart, and budget from the API", async ({ page }) => {
@@ -82,11 +83,64 @@ test("Cost view renders total, chart, and budget from the API", async ({ page })
   await expect(budget).toContainText("4096");
 });
 
+test("a co-worker's Cost tab uses that agent's cost and budget endpoints", async ({ page }) => {
+  await stubL1(page);
+  await stubCoworkerTeam(page, AGENT);
+  await page.goto("/?api=1");
+  await page.getByRole("navigation").getByRole("button", { name: "Co-workers" }).click();
+  await page.getByRole("button", { name: "Open deal-desk" }).click();
+  await page.locator(".app-main").getByRole("button", { name: "Cost", exact: true }).click();
+  await expect(page.getByTestId("cost-agent-select")).toHaveCount(0);
+  await expect(page.getByTestId("cost-total")).toHaveText("$12.34");
+  await expect(page.getByTestId("budget-display")).toContainText("$25");
+  await expect(page.getByTestId("kill-panel")).toHaveAttribute("data-killed", "false");
+});
+
 test("Cost view shows an honest empty state for a zero series", async ({ page }) => {
   await stubL1(page, { cost: { start: "s", end: "e", total_usd: 0, points: [{ ts: "2026-07-05", value: 0 }] } });
   await openCost(page);
   await expect(page.getByTestId("cost-total")).toHaveText("$0.00");
   await expect(page.getByText(/No spend recorded/)).toBeVisible();
+});
+
+test("unpriced usage is not shown as zero cost", async ({ page }) => {
+  await stubL1(page, { cost: { start: "s", end: "e", total_usd: 0, cost_known: false, points: [{ ts: "2026-07-05", value: 0 }] } });
+  await openCost(page);
+  await expect(page.getByTestId("cost-unknown")).toHaveText("Cost unavailable");
+  await expect(page.getByText(/model price was unavailable/)).toBeVisible();
+  await expect(page.getByTestId("cost-total")).toHaveCount(0);
+});
+
+test("cost can request a wider period and refresh from the API", async ({ page }) => {
+  const requests: string[] = [];
+  page.on("request", (request) => {
+    if (/\/api\/agents\/a1\/cost(?:\?|$)/.test(request.url())) requests.push(request.url());
+  });
+  await stubL1(page);
+  await openCost(page);
+  await expect(page.getByTestId("cost-total")).toHaveText("$12.34");
+  await page.getByLabel("Cost period").selectOption("30");
+  await expect.poll(() => requests.length).toBeGreaterThanOrEqual(2);
+  const start = new URL(requests.at(-1)!).searchParams.get("start");
+  expect(start).not.toBeNull();
+  expect((Date.now() - Date.parse(start!)) / 86_400_000).toBeGreaterThan(29);
+  expect((Date.now() - Date.parse(start!)) / 86_400_000).toBeLessThan(31);
+  await page.getByRole("button", { name: "Refresh cost" }).click();
+  await expect.poll(() => requests.length).toBeGreaterThanOrEqual(3);
+});
+
+test("Refresh cost shows progress until the refetch completes", async ({ page }) => {
+  await stubL1(page);
+  await openCost(page);
+  await expect(page.getByTestId("cost-total")).toHaveText("$12.34");
+  await page.route("**/api/agents/*/cost*", async (route) => {
+    await new Promise((resolve) => setTimeout(resolve, 400));
+    await route.fulfill(json(200, { start: "2026-06-28", end: "2026-07-05", total_usd: 14.56, points: [] }));
+  });
+  await page.getByRole("button", { name: "Refresh cost" }).click();
+  await expect(page.getByRole("button", { name: "Refreshing…" })).toBeDisabled();
+  await expect(page.getByTestId("cost-total")).toHaveText("$14.56");
+  await expect(page.getByRole("button", { name: "Refresh cost" })).toBeEnabled();
 });
 
 test("budget edit round-trips to the API", async ({ page }) => {

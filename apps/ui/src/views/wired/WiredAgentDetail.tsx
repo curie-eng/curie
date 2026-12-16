@@ -91,15 +91,17 @@ type ChannelRowState = {
   dirty: boolean;
 };
 
+const TEAM_SCOPE_BINDING_KINDS = new Set(["github", "gitlab", "jira"]);
+
 // The wired agent-detail surface (FX2 headline). Opens from the Agents list:
 // loads the agent's active version, shows its bundle's skills, lets you edit each
 // skills/*/SKILL.md in the same editor as the create modal, and ships a new
 // version via the create-path sequence (POST version + PUT bundle + activate
 // deployment) carrying the edited content — nothing else in the bundle is lost.
-export function WiredAgentDetail() {
+export function WiredAgentDetail({ agentIdOverride = null, variant = "full" }: { agentIdOverride?: string | null; variant?: "full" | "bundle" | "communication" | "routing" } = {}) {
   const { state, dispatch } = useStore();
   const { agents, refetch } = useWired();
-  const agentId = state.agentDetail;
+  const agentId = agentIdOverride ?? state.agentDetail;
   const agent = agents.find((a) => a.id === agentId) ?? null;
 
   const versions = useAgentVersions(agentId);
@@ -265,6 +267,7 @@ export function WiredAgentDetail() {
     const endpoint = newSurfaceEndpoint.trim();
     const adapter = newSurfaceAdapter.trim();
     const needsRoute = kind !== "slack";
+    if ((variant === "communication" && TEAM_SCOPE_BINDING_KINDS.has(kind)) || (variant === "routing" && !TEAM_SCOPE_BINDING_KINDS.has(kind))) return;
     if (!agent || surfaceBusy || !kind || !address || (needsRoute && (!endpoint || !adapter))) return;
     setSurfaceBusy(true);
     setSurfaceError(null);
@@ -378,7 +381,7 @@ export function WiredAgentDetail() {
     }
   };
 
-  const backLink = (
+  const backLink = variant === "full" ? (
     <button
       type="button"
       onClick={back}
@@ -386,7 +389,7 @@ export function WiredAgentDetail() {
     >
       ← Agents
     </button>
-  );
+  ) : null;
 
   if (!agent) {
     return (
@@ -397,10 +400,13 @@ export function WiredAgentDetail() {
     );
   }
 
+  const teamScopeKind = variant === "communication" && TEAM_SCOPE_BINDING_KINDS.has(newSurfaceKind.trim().toLowerCase());
+
   return (
     <div data-testid="agent-detail">
       {backLink}
-      <div style={{ display: "flex", alignItems: "center", gap: 12, marginBottom: 18 }}>
+      {variant !== "bundle" ? <div style={{ display: "flex", alignItems: "center", gap: 12, marginBottom: 18 }}>
+        {variant === "full" ? <>
         <Dot color={C.brand} size={10} />
         <h1 style={{ fontSize: 22, fontWeight: 500, margin: 0, fontFamily: C.mono }} data-testid="agent-detail-name">
           {agent.name}
@@ -410,8 +416,13 @@ export function WiredAgentDetail() {
             active {activeVersion.version_label}
           </Chip>
         ) : null}
-        <div style={{ marginLeft: "auto", display: "flex", flexDirection: "column", alignItems: "flex-end", gap: 4 }}>
+        </> : null}
+        <div style={{ marginLeft: variant === "full" ? "auto" : 0, display: "flex", flexDirection: "column", alignItems: variant === "full" ? "flex-end" : "flex-start", gap: 4 }}>
+          {variant === "communication" && !agent.channels.some((binding) => !TEAM_SCOPE_BINDING_KINDS.has(binding.kind)) ? <span style={{ color: C.muted, fontSize: 12 }}>No communication surfaces are bound to this co-worker.</span> : null}
+          {variant === "routing" && !agent.channels.some((binding) => TEAM_SCOPE_BINDING_KINDS.has(binding.kind)) ? <span style={{ color: C.muted, fontSize: 12 }}>No version control or tracker bindings are assigned to this co-worker.</span> : null}
           {(agent.channels ?? []).map((binding, rowIndex) => {
+            if (variant === "communication" && TEAM_SCOPE_BINDING_KINDS.has(binding.kind)) return null;
+            if (variant === "routing" && !TEAM_SCOPE_BINDING_KINDS.has(binding.kind)) return null;
             // The row's own `selector` (rebased on every successful save) is
             // this row's source of truth once the component has mounted;
             // `binding` from the just-rendered `agent.channels` is only the
@@ -428,14 +439,14 @@ export function WiredAgentDetail() {
             const looksOff = effective.kind === "slack" && trimmed !== "" && !SLACK_ADDRESS_RE.test(trimmed);
             const saving = row?.saving ?? false;
             const error = row?.error ?? null;
-            const identity = channelNamedIdentity(effective);
+            const identity = variant === "communication" ? effective.adapter ?? (effective.kind === "slack" ? "default" : null) : channelNamedIdentity(effective);
             return (
               <div key={rowIndex} style={{ display: "flex", flexDirection: "column", alignItems: "flex-end", gap: 4 }}>
                 <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
                   <span style={{ fontSize: 11, color: C.muted, fontFamily: C.mono }}>{effective.kind}</span>
                   {identity ? (
                     <span data-testid="channel-identity" style={{ fontSize: 11, color: C.muted, fontFamily: C.mono }}>
-                      ({identity})
+                      ({variant === "communication" ? `identity: ${identity}` : identity})
                     </span>
                   ) : null}
                   <input
@@ -502,13 +513,13 @@ export function WiredAgentDetail() {
             );
           })}
           <div style={{ display: "flex", alignItems: "center", gap: 6, marginTop: 6 }}>
-            <input
+            {variant === "routing" ? <select data-testid="surface-kind-new" aria-label="Source type" value={newSurfaceKind} onChange={(e) => setNewSurfaceKind(e.target.value)} style={{ background: C.input, border: "1px solid " + C.borderStrong, borderRadius: 7, padding: "5px 9px", color: C.text, fontFamily: C.mono, fontSize: 12.5 }}><option value="">Source type</option><option value="github">GitHub</option><option value="gitlab">GitLab</option><option value="jira">Jira</option></select> : <input
               data-testid="surface-kind-new"
               value={newSurfaceKind}
               onChange={(e) => setNewSurfaceKind(e.target.value)}
               placeholder="kind"
               style={{ background: C.input, border: "1px solid " + C.borderStrong, borderRadius: 7, padding: "5px 9px", color: C.text, fontFamily: C.mono, fontSize: 12.5, width: 80 }}
-            />
+            />}
             <input
               data-testid="surface-address-new"
               value={newSurfaceAddress}
@@ -541,6 +552,8 @@ export function WiredAgentDetail() {
               testId="surface-add"
               disabled={
                 surfaceBusy ||
+                teamScopeKind ||
+                (variant === "routing" && !TEAM_SCOPE_BINDING_KINDS.has(newSurfaceKind.trim())) ||
                 !newSurfaceKind.trim() ||
                 !newSurfaceAddress.trim() ||
                 (newSurfaceKind.trim() !== "slack" && (!newSurfaceEndpoint.trim() || !newSurfaceAdapter.trim()))
@@ -548,12 +561,13 @@ export function WiredAgentDetail() {
               onClick={() => void addSurface()}
             />
           </div>
+          {teamScopeKind ? <div style={{ color: C.muted, fontSize: 11 }}>Repository and tracker scopes belong in Team setup.</div> : null}
           {surfaceError ? (
             <div data-testid="surface-error" style={{ fontSize: 11, color: C.destructive, maxWidth: 360, textAlign: "right", lineHeight: 1.4 }}>
               Could not update surfaces: {surfaceError}
             </div>
           ) : null}
-          <div style={{ display: "flex", alignItems: "center", gap: 6, marginTop: 6 }}>
+          {variant === "full" ? <div style={{ display: "flex", alignItems: "center", gap: 6, marginTop: 6 }}>
             <span style={{ fontSize: 11, color: C.muted, fontFamily: C.mono }}>model</span>
             <input
               data-testid="model-input"
@@ -582,25 +596,26 @@ export function WiredAgentDetail() {
               disabled={savingModel}
               onClick={() => void saveModel()}
             />
-          </div>
-          {modelError ? (
+          </div> : null}
+          {variant === "full" && modelError ? (
             <div data-testid="model-error" style={{ fontSize: 11, color: C.destructive, maxWidth: 280, textAlign: "right", lineHeight: 1.4 }}>
               Could not update model: {modelError}
             </div>
-          ) : (
+          ) : variant === "full" ? (
             <div style={{ fontSize: 10.5, color: C.muted, maxWidth: 280, textAlign: "right", lineHeight: 1.4 }}>
               Sets CURIE_MODEL at boot; blank uses the platform default.
             </div>
-          )}
-          <WiredAgentFactoryProgress
+          ) : null}
+          {variant === "full" ? <WiredAgentFactoryProgress
             agentId={agent.id}
             channel={agent.factory_slack_channel ?? null}
             channels={agent.channels ?? []}
             onSaved={refetch}
-          />
+          /> : null}
         </div>
-      </div>
+      </div> : null}
 
+      {variant === "full" || variant === "bundle" ? <>
       {devActiveVersionId ? (
         <div style={{ display: "flex", alignItems: "center", gap: 10, marginBottom: 16 }}>
           {confirmingPromote ? (
@@ -769,31 +784,33 @@ export function WiredAgentDetail() {
         </div>
       )}
 
-      {agentId ? (
+      </> : null}
+
+      {variant === "full" && agentId ? (
         <div style={{ marginTop: 16 }}>
           <WiredFactoryAutonomy key={agentId} agentId={agentId} />
         </div>
       ) : null}
 
-      {agentId ? (
+      {variant === "full" && agentId ? (
         <div style={{ marginTop: 16 }}>
           <WiredAgentMemory agentId={agentId} />
         </div>
       ) : null}
 
-      {agentId ? (
+      {variant === "full" && agentId ? (
         <div style={{ marginTop: 16 }}>
           <WiredAgentState agentId={agentId} />
         </div>
       ) : null}
 
-      {agentId ? (
+      {variant === "full" && agentId ? (
         <div style={{ marginTop: 16 }}>
           <WiredThreadReset agentId={agentId} agentName={agent.name} />
         </div>
       ) : null}
 
-      {agentId ? (
+      {variant === "full" && agentId ? (
         <div style={{ marginTop: 16 }}>
           <WiredAgentBehaviorPacks agentId={agentId} />
         </div>

@@ -8,7 +8,7 @@ import type { components } from "./generated";
 
 type Schemas = components["schemas"];
 
-// Open (unauthenticated) app config: the configurable org/workspace name.
+// Open (unauthenticated) app config: the org name and runner default model.
 export type AppConfig = Schemas["AppConfig"];
 
 // A channel-neutral binding: an agent binds one or more channels (ADR-0118),

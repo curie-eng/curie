@@ -1,5 +1,5 @@
 import type { ReactNode } from "react";
-import { useQuery } from "@tanstack/react-query";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { C } from "../../tokens";
 import { Card, Notice } from "../../primitives";
 import {
@@ -11,9 +11,10 @@ import {
   type WorkItemUsage,
 } from "../../api/client";
 import { ExtLink, REFETCH_MS, STAGE_COLOR, StatePill, issueRef } from "./factoryParts";
+import { WorkItemDecisionCard } from "./WorkItemDecisionCard";
 
-// The Factory detail panel (#4102 Decision 8). Read-only: no action buttons
-// (Decision 2). The detail and its usage refetch every 15 seconds (Decision 9).
+// Work detail and usage refetch every 15 seconds while active. Decisions can be
+// answered from the selected item, using the existing versioned decision card.
 
 type Found<T> = { value: T | null; notFound: boolean };
 
@@ -40,6 +41,7 @@ function isTerminalDetail(data: Found<WorkItemOutcome> | undefined): boolean {
 }
 
 export function FactoryDetail({ id }: { id: string }) {
+  const queryClient = useQueryClient();
   const detail = useQuery({
     queryKey: ["factory", "workItem", id],
     queryFn: () => orNotFound(() => getWorkItem(id)),
@@ -59,7 +61,14 @@ export function FactoryDetail({ id }: { id: string }) {
       {detail.isPending ? <Notice>Loading work item…</Notice> : null}
       {detail.error ? <Notice>{`Could not load work item: ${String(detail.error)}`}</Notice> : null}
       {detail.data?.notFound ? <Notice>This work item no longer exists.</Notice> : null}
-      {item ? <DetailBody item={item} usage={usage} /> : null}
+      {item ? <>
+        {item.decision ? <WorkItemDecisionCard key={item.decision.id} agentId={item.agent_id} workItemId={item.id} decision={item.decision} onChanged={() => {
+          void queryClient.invalidateQueries({ queryKey: ["factory", "workItem", id] });
+          void queryClient.invalidateQueries({ queryKey: ["work", "items"] });
+          void queryClient.invalidateQueries({ queryKey: ["factory", "workItems"] });
+        }} /> : null}
+        <DetailBody item={item} usage={usage} />
+      </> : null}
     </Card>
   );
 }

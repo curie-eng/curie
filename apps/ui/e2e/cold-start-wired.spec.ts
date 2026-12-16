@@ -1,4 +1,6 @@
+import { openAgentDirectory, openApprovals, openVersionInventory } from "./support/consoleNavigation";
 import { test, expect, type Page } from "@playwright/test";
+import JSZip from "jszip";
 import { stubConsoleSession } from "./support/consoleSession";
 
 // The cold-start loop (H2 backend-driven shell), stackless via route stubs:
@@ -29,6 +31,7 @@ const SUMMARY = {
 // `posted` records the raw create bodies so a test can assert exactly what the UI
 // sent (e.g. the channel is trimmed before it hits the backend).
 async function stubBackend(page: Page) {
+  await page.route(/\/api\/coworker-teams(?:\?.*)?$/, (route) => route.fulfill(json(200, { items: [] })));
   const agents: {
     id: string;
     name: string;
@@ -82,7 +85,7 @@ test("create-agent -> the real agent appears in the list with its channel, hones
   await stubBackend(page);
   await page.goto("/?api=1");
 
-  await page.getByRole("button", { name: /New agent/ }).first().click();
+  await page.getByRole("button", { name: /Create co-worker/ }).first().click();
   await page.getByTestId("agent-name").fill("support-bot");
   await page.getByTestId("agent-channel").fill("C01SUPPORT");
   await page.getByRole("button", { name: "Deploy" }).click();
@@ -95,16 +98,42 @@ test("create-agent -> the real agent appears in the list with its channel, hones
   await expect(page.getByText(/replied to its first ping in 42ms/)).toHaveCount(0);
 
   // the real agent now shows in the Agents list with its channel id
-  await page.getByRole("navigation").getByText("Agents", { exact: true }).click();
+  await openAgentDirectory(page);
   const nameCell = page.getByTestId("agent-card-name").filter({ hasText: "support-bot" });
   await expect(nameCell).toBeVisible();
   await expect(page.getByText("C01SUPPORT").first()).toBeVisible();
 });
 
+test("template selection changes the editor and the uploaded co-worker bundle", async ({ page }) => {
+  await stubBackend(page);
+  let uploadedSkill: string | null = null;
+  await page.route("**/api/agents/*/versions/*/bundle", async (route) => {
+    const bytes = route.request().postDataBuffer();
+    if (bytes) {
+      const zip = await JSZip.loadAsync(bytes);
+      uploadedSkill = await zip.file("skills/metrics-worker/SKILL.md")?.async("string") ?? null;
+    }
+    await route.fulfill(json(201, { version_id: "v1", bundle_ref: "bundles/ag-1/v1.zip", bundle_sha256: "abc", size_bytes: 123 }));
+  });
+  await page.goto("/?api=1");
+  await page.getByRole("button", { name: "Create co-worker" }).first().click();
+  const sre = page.getByRole("button", { name: /SRE triage/ });
+  await sre.click();
+  await expect(sre).toHaveAttribute("aria-pressed", "true");
+  await expect(page.getByTestId("skill-editor")).toHaveValue(/Investigates and routes production incidents/);
+  await page.getByRole("button", { name: /Analytics Q&A/ }).click();
+  await expect(page.getByTestId("skill-editor")).toHaveValue(/Answers questions using trusted metrics/);
+  await page.getByTestId("agent-name").fill("metrics-worker");
+  await page.getByTestId("agent-channel").fill("C0EXAMPLE1");
+  await page.getByRole("button", { name: "Deploy" }).click();
+  await expect(page.getByTestId("deployed-panel")).toBeVisible();
+  expect(uploadedSkill).toContain("Answers questions using trusted metrics");
+});
+
 test("a channel that is not an ID warns but still deploys (CLI synthetic channels)", async ({ page }) => {
   await stubBackend(page);
   await page.goto("/?api=1");
-  await page.getByRole("button", { name: /New agent/ }).first().click();
+  await page.getByRole("button", { name: /Create co-worker/ }).first().click();
   await page.getByTestId("agent-name").fill("cli-bot");
   await page.getByTestId("agent-channel").fill("#not-an-id");
   // soft warning, not a block
@@ -116,7 +145,7 @@ test("a channel that is not an ID warns but still deploys (CLI synthetic channel
 test("a blank channel keeps Deploy disabled so no unreachable agent is created", async ({ page }) => {
   const { posted } = await stubBackend(page);
   await page.goto("/?api=1");
-  await page.getByRole("button", { name: /New agent/ }).first().click();
+  await page.getByRole("button", { name: /Create co-worker/ }).first().click();
   await page.getByTestId("agent-name").fill("no-channel-bot");
   // Channel left empty: a blank channel can never match a Slack mention, so the
   // success panel must not claim a deploy that will silently drop every message.
@@ -127,7 +156,7 @@ test("a blank channel keeps Deploy disabled so no unreachable agent is created",
 test("a channel copied with surrounding spaces is trimmed before it is stored", async ({ page }) => {
   const { posted } = await stubBackend(page);
   await page.goto("/?api=1");
-  await page.getByRole("button", { name: /New agent/ }).first().click();
+  await page.getByRole("button", { name: /Create co-worker/ }).first().click();
   await page.getByTestId("agent-name").fill("trim-bot");
   await page.getByTestId("agent-channel").fill("  C01SPACED  ");
   await page.getByRole("button", { name: "Deploy" }).click();
@@ -142,8 +171,12 @@ test("a channel copied with surrounding spaces is trimmed before it is stored", 
 test("no fixture agent (deal-desk) leaks anywhere in wired mode", async ({ page }) => {
   await stubBackend(page);
   await page.goto("/?api=1");
-  for (const nav of ["Overview", "Agents", "Evals", "Versions", "Connections", "Approvals"]) {
-    await page.getByRole("navigation").getByText(nav, { exact: true }).click();
+  for (const nav of ["Overview", "Work", "Autonomy", "Co-workers", "Team setup", "Connections", "Memory", "Settings"]) {
+    await page.getByRole("navigation").getByRole("button", { name: nav, exact: true }).click();
+    await expect(page.getByText("deal-desk")).toHaveCount(0);
+  }
+  for (const open of [openAgentDirectory, openVersionInventory, openApprovals]) {
+    await open(page);
     await expect(page.getByText("deal-desk")).toHaveCount(0);
   }
 });

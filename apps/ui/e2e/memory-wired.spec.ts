@@ -1,5 +1,7 @@
+import { openApprovals } from "./support/consoleNavigation";
 import { test, expect, type Page } from "@playwright/test";
 import { stubConsoleSession } from "./support/consoleSession";
+import { stubCoworkerTeam } from "./support/coworkerTeam";
 
 // The Memory page (#5800) in the stackless suite: the learned rules routes and
 // the facts route are stubbed with real-shaped answers (the shapes recorded in
@@ -61,6 +63,7 @@ function proposed(n: number, text: string): Rule {
 
 async function stubApi(page: Page, rules: Rule[]) {
   const posts: { action: string; body: unknown }[] = [];
+  await stubCoworkerTeam(page, AGENT);
   await page.route(/\/api\/agents(\?.*)?$/, (route) =>
     route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify([AGENT]) }),
   );
@@ -123,8 +126,10 @@ async function stubApi(page: Page, rules: Rule[]) {
 
 async function openMemory(page: Page) {
   await page.goto("/?api=1");
-  await page.getByRole("navigation").getByText("Memory", { exact: true }).click();
-  await expect(page.getByRole("heading", { name: "Memory", level: 1 })).toBeVisible();
+  await page.getByRole("navigation").getByRole("button", { name: "Co-workers" }).click();
+  await page.getByRole("button", { name: /^(Open|Inspect) deal-desk$/ }).click();
+  await page.locator(".app-main").getByRole("button", { name: "Memory", exact: true }).click();
+  await expect(page.getByRole("group", { name: "Memory sections" })).toBeVisible();
 }
 
 test("Memory page shows the design, accepts a proposed rule and removes it again", async ({ page }) => {
@@ -252,9 +257,10 @@ for (const [width, height] of [
 test("Approvals no longer has a Memory tab", async ({ page }) => {
   await stubApi(page, []);
   await page.goto("/?api=1");
-  await page.getByRole("navigation").getByText("Approvals", { exact: true }).click();
-  await expect(page.locator(".app-main").getByRole("button", { name: "Cost", exact: true })).toBeVisible();
-  // The sidebar's own Memory item stays; the Approvals page tabs are Approvals and Cost.
+  await openApprovals(page);
+  await expect(page.getByRole("heading", { name: "Approvals" })).toBeVisible();
+  // The sidebar's own Memory item stays; agent memory and cost are under Co-workers.
   await expect(page.getByRole("navigation").getByRole("button", { name: "Memory" })).toHaveCount(1);
   await expect(page.locator(".app-main").getByRole("button", { name: "Memory", exact: true })).toHaveCount(0);
+  await expect(page.locator(".app-main").getByRole("button", { name: "Cost", exact: true })).toHaveCount(0);
 });

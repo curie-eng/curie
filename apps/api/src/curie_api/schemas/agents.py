@@ -30,9 +30,10 @@ from .common import (
 
 
 class AppConfig(BaseModel):
-    """Open app-level config the UI reads before auth (org/workspace name)."""
+    """Open app-level config the UI reads before auth."""
 
     org_name: str
+    default_model: str | None = None
 
 
 class LoadPackConfig(BaseModel):

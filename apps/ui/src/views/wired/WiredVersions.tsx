@@ -3,7 +3,7 @@ import { C } from "../../tokens";
 import { Button, Card, SectionTitle, Chip, CliHint, Dot, Modal, Notice, cliCommand } from "../../primitives";
 import { useStore } from "../../state/store";
 import { useAgents, useAgentVersions } from "../../api/hooks";
-import { ComingSoon } from "./WiredStubs";
+import { ComingSoon } from "./ComingSoon";
 import { createDeployment, type DeploymentOut, type Environment, type VersionOut } from "../../api/client";
 
 export interface Row {
@@ -50,7 +50,7 @@ interface RollbackTarget {
   environment: Environment;
 }
 
-function VersionsTable({ agentId }: { agentId: string }) {
+export function VersionsTable({ agentId }: { agentId: string }) {
   const { state } = useStore();
   const { versions, deployments, activeVersionId, loading, error, reload } = useAgentVersions(agentId);
   const [target, setTarget] = useState<RollbackTarget | null>(null);

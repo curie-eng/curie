@@ -18,7 +18,7 @@ export function WiredAgents() {
   async function onDelete(id: string, name: string) {
     if (deletingId) return;
     // Native confirm is an acceptable guard for this destructive action.
-    if (!window.confirm(`Delete agent "${name}"? This removes its versions and deployment history.`)) return;
+    if (!window.confirm(`Delete co-worker "${name}"? This removes its versions and deployment history.`)) return;
     setDeletingId(id);
     try {
       await deleteAgent(id);
@@ -31,8 +31,8 @@ export function WiredAgents() {
     }
   }
 
-  if (loading) return <Notice>Loading agents…</Notice>;
-  if (error) return <Notice>{`Could not load agents: ${error}`}</Notice>;
+  if (loading) return <Notice>Loading co-workers…</Notice>;
+  if (error) return <Notice>{`Could not load co-workers: ${error}`}</Notice>;
 
   // Env-gating is best-effort: hide agents deployed exclusively to the other
   // env, but never gate (and never error the view out) while deployments are
@@ -44,11 +44,11 @@ export function WiredAgents() {
   if (agents.length === 0) {
     return (
       <div>
-        <SectionTitle title="Agents" />
+        <SectionTitle title="Co-workers" />
         <EmptyState
-          title="Create your first agent"
+          title="Create your first co-worker"
           sub="Write a skill.md in the browser, pick a channel, and deploy it to Slack in seconds."
-          ctaLabel="New agent"
+          ctaLabel="Create co-worker"
           onCta={() => dispatch({ type: "openModal", modal: "new-agent" })}
         />
       </div>
@@ -59,15 +59,15 @@ export function WiredAgents() {
     <div>
       <div style={{ display: "flex", alignItems: "center", marginBottom: 20 }}>
         <div>
-          <SectionTitle title="Agents" />
+          <SectionTitle title="Co-workers" />
         </div>
         <div style={{ marginLeft: "auto", display: "flex", alignItems: "center", gap: 8 }}>
           <CliHint command={cliCommand("init")} />
-          <Button label="New agent" variant="primary" icon="+" onClick={() => dispatch({ type: "openModal", modal: "new-agent" })} />
+          <Button label="Create co-worker" variant="primary" icon="+" onClick={() => dispatch({ type: "openModal", modal: "new-agent" })} />
         </div>
       </div>
       {shown.length === 0 ? (
-        <Notice>{`No agents deployed to ${state.env} yet.`}</Notice>
+        <Notice>{`No co-workers deployed to ${state.env} yet.`}</Notice>
       ) : (
       <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fill,minmax(320px,1fr))", gap: 16 }}>
         {shown.map((a) => (
@@ -136,7 +136,7 @@ export function WiredAgents() {
                 type="button"
                 data-testid="delete-agent"
                 aria-label={`Delete ${a.name}`}
-                title="Delete agent"
+                title="Delete co-worker"
                 disabled={deletingId === a.id}
                 onClick={() => onDelete(a.id, a.name)}
                 style={{

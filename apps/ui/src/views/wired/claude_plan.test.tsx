@@ -376,7 +376,7 @@ describe("claude_plan one write at a time", () => {
   // Workspace unmounts the form. Coming back must still be the same write.
   async function leaveAndReturn() {
     await act(async () => {
-      screen.getByRole("button", { name: "Workspace" }).click();
+      screen.getByRole("button", { name: "Organization" }).click();
     });
     expect(screen.queryByTestId("claude-plan-status")).toBeNull();
     await act(async () => {
@@ -526,7 +526,7 @@ describe("claude_plan one write at a time", () => {
     await userEvent.type(tokenBox(), SENTINEL);
     await userEvent.click(screen.getByTestId("claude-plan-write"));
     expect(calls("PUT", enrollmentPath)).toHaveLength(1);
-    await userEvent.click(screen.getByRole("button", { name: "Workspace" }));
+    await userEvent.click(screen.getByRole("button", { name: "Organization" }));
     await waitFor(() => expect(queryClient.getQueryData(["personal-claude-enrollment", "principal:principal:p1"])).toBeUndefined());
     await userEvent.click(screen.getByRole("button", { name: "Claude plan" }));
     await waitFor(() => expect(reads).toBe(2));
