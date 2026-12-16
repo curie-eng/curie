@@ -58,6 +58,7 @@ async function stub(
   );
   await page.route((u) => u.pathname === "/api/console/sign-in-methods", (route) => json(route, 200, { oidc: true }));
   await page.route((u) => u.pathname === "/api/agents", (route) => json(route, 200, []));
+  await page.route((u) => u.pathname === "/api/coworker-teams", (route) => json(route, 200, { items: [] }));
   await page.route((u) => u.pathname === "/api/config", (route) => json(route, 200, { org_name: "Globex Corporation" }));
   await page.route(
     (u) => u.pathname === ENROLLMENT,
@@ -192,22 +193,22 @@ test.describe("claude_plan", () => {
     await expect(page.getByTestId("claude-plan-status")).toBeVisible();
 
     await openAgentDirectory(page);
-    await expect(page.getByRole("heading", { name: "Co-workers", exact: true })).toBeVisible();
+    await expect(page.getByText("Create your first co-worker")).toBeVisible();
     await page.goBack();
-    await expect(page.getByRole("heading", { name: "Co-workers", exact: true })).toBeVisible();
+    await expect(page.getByRole("heading", { name: "Unassigned co-workers" })).toBeVisible();
     await page.goBack();
     await expect(page).toHaveURL(/\/settings\/claude-plan\?api=1$/);
     await expect(page.getByTestId("claude-plan-status")).toBeVisible();
     await page.goForward();
-    await expect(page.getByRole("heading", { name: "Co-workers", exact: true })).toBeVisible();
+    await expect(page.getByRole("heading", { name: "Unassigned co-workers" })).toBeVisible();
     await page.goForward();
-    await expect(page.getByRole("heading", { name: "Co-workers", exact: true })).toBeVisible();
+    await expect(page.getByText("Create your first co-worker")).toBeVisible();
     await expect(page).toHaveURL(/\/(?:\?api=1)?$/);
 
     await page.reload();
-    await expect(page.getByRole("heading", { name: "Co-workers", exact: true })).toBeVisible();
+    await expect(page.getByText("Create your first co-worker")).toBeVisible();
     await page.goBack();
-    await expect(page.getByRole("heading", { name: "Co-workers", exact: true })).toBeVisible();
+    await expect(page.getByRole("heading", { name: "Unassigned co-workers" })).toBeVisible();
   });
 
   test("claude_plan a pending connect stays blocked after Workspace and back", async ({ page }) => {
