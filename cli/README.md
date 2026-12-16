@@ -518,8 +518,10 @@ checked.
 
 Wraps `compose.dev.yaml` via Docker Compose, so a `message` walks the real
 queue -> worker -> sandboxed runner -> reply path on one machine, no Slack and
-no Kubernetes. `curie local up` uses the `full` compose profile by default.
-`curie local up --minimal` uses the smaller `core` profile. The compose API is
+no Kubernetes. `curie local up` uses the `core` and `ui` compose profiles by
+default (skipping ClickHouse, Langfuse, and the OTel Collector). Pass
+`--minimal` to omit `curie-ui` and `--observability` to add ClickHouse,
+Langfuse, and the OTel Collector (both flags compose freely). The compose API is
 published on host port `28000`. Add `curie local up --slack` to also start
 the optional Slack dispatcher. A bundle whose hosted connector declares
 `secret_files` needs Docker Engine 26.0 or later (Engine API 1.45) and Docker
@@ -536,7 +538,7 @@ socket mount refers to the daemon host's socket.
 
 | Command | What it does |
 |---|---|
-| `curie local up` | Bring the compose stack up (`docker compose --profile full up -d --wait` by default, `docker compose --profile core up -d --wait` with `--minimal`) and print URLs.<br>• `--project` / `COMPOSE_PROJECT_NAME` and repeated `-f` / `COMPOSE_FILE` select an isolated stack; a custom project requires ordered files (candidate compose.dev.yaml then override) and matching host endpoints, otherwise usage exit 2 (#2780).<br>• `--slack` appends `--profile slack`.<br>• `--build` builds the stack's images from the source checkout as `:dev` and runs those instead of the published ones; it needs a compose file that substitutes the image tags, so a release-channel `curie` must pass `-f compose.dev.yaml` or it refuses before building anything (#1926).<br>• `--local-model [<id>]` adds the `local-model` profile and routes runners at the compose Ollama (default `qwen3:4b`). Same pre-provisioning rule as `skill up`: the ~8.9 GB image and the model must already be cached or `up` refuses before starting anything; `--pull-model` accepts the download for that run (ADR 0093, #1183).<br>• `--env-file <PATH>` reads the model credential from a bundle `.env` as a last resort (precedence: shell env > file; only `CURIE_CREDENTIALS`/`CLAUDE_CODE_OAUTH_TOKEN`/`ANTHROPIC_API_KEY`, and the value never reaches argv or logs), so the stack boots live with no `set -a; source .env` step (#749). |
+| `curie local up` | Bring the compose stack up (`--profile core --profile ui` by default; `--minimal` omits `ui`; `--observability` adds `observability`; both compose cleanly) and print URLs.<br>• `--project` / `COMPOSE_PROJECT_NAME` and repeated `-f` / `COMPOSE_FILE` select an isolated stack; a custom project requires ordered files (candidate compose.dev.yaml then override) and matching host endpoints, otherwise usage exit 2 (#2780).<br>• `--observability` starts ClickHouse, Langfuse, and the OTel Collector.<br>• `--slack` appends `--profile slack`.<br>• `--build` builds the stack's images from the source checkout as `:dev` and runs those instead of the published ones; it needs a compose file that substitutes the image tags, so a release-channel `curie` must pass `-f compose.dev.yaml` or it refuses before building anything (#1926).<br>• `--local-model [<id>]` adds the `local-model` profile and routes runners at the compose Ollama (default `qwen3:4b`). Same pre-provisioning rule as `skill up`: the ~8.9 GB image and the model must already be cached or `up` refuses before starting anything; `--pull-model` accepts the download for that run (ADR 0093, #1183).<br>• `--env-file <PATH>` reads the model credential from a bundle `.env` as a last resort (precedence: shell env > file; only `CURIE_CREDENTIALS`/`CLAUDE_CODE_OAUTH_TOKEN`/`ANTHROPIC_API_KEY`, and the value never reaches argv or logs), so the stack boots live with no `set -a; source .env` step (#749). |
 | `curie local down` | Stop the compose stack (`docker compose down`), keeping volumes. |
 | `curie local status` | Show the compose stack's service status (`docker compose ps`). |
 | `curie local observability` | Print the local platform's observability surfaces: Curie Console, Langfuse UI (traces / cost / evals), and the Curie API base. URLs are printed only; pass `--open` to also open the browsable ones (Console, Langfuse) in a browser. `--json` never opens a browser. |

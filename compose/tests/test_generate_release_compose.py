@@ -275,9 +275,11 @@ def test_invariants_preserved_from_dev():
     out = generate(DEV_TEXT, OTEL_TEXT, version="9.9.9")
 
     assert "x-core-profiles: &core_profiles [core, full]" in out
-    assert "x-full-profiles: &full_profiles [full]" in out
+    assert "x-ui-profiles: &ui_profiles [ui, full]" in out
+    assert "x-observability-profiles: &observability_profiles [observability, full]" in out
     assert out.count("profiles: *core_profiles") == 10
-    assert out.count("profiles: *full_profiles") == 6
+    assert out.count("profiles: *ui_profiles") == 1
+    assert out.count("profiles: *observability_profiles") == 5
 
     # No service is added or dropped by the transforms.
     assert service_names(out) == service_names(DEV_TEXT)
@@ -983,7 +985,13 @@ def assert_init_containers_adopted(compose_text, label):
     services = doc["services"]
 
     combos = []
-    for base in ({"core"}, {"full"}):
+    for base in (
+        {"core"},
+        {"core", "ui"},
+        {"core", "observability"},
+        {"core", "ui", "observability"},
+        {"full"},
+    ):
         for with_model in (False, True):
             for with_slack in (False, True):
                 combo = set(base)
@@ -1247,4 +1255,46 @@ def test_every_database_url_uses_the_local_install_password():
     assert not wrong, f"DATABASE_URLs not using {LOCAL_PG_PASSWORD_REF}: {wrong}"
     assert "postgres:postgres@" not in DEV_TEXT, (
         "a literal postgres:postgres@ credential remains in compose.dev.yaml"
+    )
+
+
+@pytest.mark.parametrize("label_index", [0, 1], ids=["dev", "release"])
+def test_ui_profile_is_decoupled_from_observability(label_index):
+    label, doc = compose_docs()[label_index]
+    services = doc["services"]
+
+    def active_for(selected: set[str]) -> set[str]:
+        return {
+            name
+            for name, spec in services.items()
+            if not spec.get("profiles") or (set(spec["profiles"]) & selected)
+        }
+
+    core_plus_ui = active_for({"core", "ui"})
+    assert "curie-ui" in core_plus_ui, f"{label}: curie-ui missing from core+ui"
+    for obs in (
+        "clickhouse",
+        "langfuse-web",
+        "langfuse-worker",
+        "otel-collector",
+        "otel-collector-perms",
+    ):
+        assert obs not in core_plus_ui, f"{label}: {obs} leaked into core+ui"
+        assert obs in active_for({"observability"}), f"{label}: {obs} missing from observability"
+        assert obs in active_for({"full"}), f"{label}: {obs} missing from full"
+
+    assert active_for({"core", "ui", "observability"}) == active_for({"full"})
+
+
+def test_api_langfuse_host_uses_unset_only_default():
+    doc = yaml.safe_load(DEV_TEXT)
+    assert service_env(doc, "curie-api")["LANGFUSE_HOST"] == "${LANGFUSE_HOST-http://langfuse-web:3000}"
+
+
+@pytest.mark.parametrize("label_index", [0, 1], ids=["dev", "release"])
+def test_ui_restarts_when_api_recreates(label_index):
+    label, doc = compose_docs()[label_index]
+    dep = doc["services"]["curie-ui"]["depends_on"]["curie-api"]
+    assert dep.get("restart") is True, (
+        f"{label}: curie-ui must restart when curie-api is recreated so nginx re-resolves its IP"
     )

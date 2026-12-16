@@ -10,6 +10,7 @@ pub(super) async fn run(action: LocalAction) -> Result<()> {
             files,
             dry_run,
             minimal,
+            observability,
             model,
             local_model,
             pull_model,
@@ -20,6 +21,7 @@ pub(super) async fn run(action: LocalAction) -> Result<()> {
             curie::personal_mode::refuse_personal_mode()?;
             let mut opts = bind_local_opts(project, files, dry_run, build).await?;
             opts.minimal = minimal;
+            opts.observability = observability;
             opts.local_model = local_model;
             opts.pull_model = pull_model;
             opts.slack = slack;
@@ -33,6 +35,7 @@ pub(super) async fn run(action: LocalAction) -> Result<()> {
             files,
             dry_run,
             minimal,
+            observability,
             model,
             local_model,
             slack,
@@ -41,6 +44,7 @@ pub(super) async fn run(action: LocalAction) -> Result<()> {
             curie::personal_mode::refuse_personal_mode()?;
             let mut opts = bind_local_opts(project, files, dry_run, false).await?;
             opts.minimal = minimal;
+            opts.observability = observability;
             opts.local_model = local_model;
             opts.slack = slack;
             opts.model_mode = local::model_mode_from_env();
@@ -83,6 +87,7 @@ pub(super) async fn run(action: LocalAction) -> Result<()> {
             slack,
             disconnect,
             minimal,
+            observability,
             model,
             app_token,
             bot_token,
@@ -93,6 +98,7 @@ pub(super) async fn run(action: LocalAction) -> Result<()> {
             comms::require_provider(slack)?;
             let mut model_opts = bind_local_opts(project, files, dry_run, false).await?;
             model_opts.minimal = minimal;
+            model_opts.observability = observability;
             model_opts.slack = true;
             model_opts.model_mode = local::model_mode_from_env();
             // #749: fall back to Slack tokens persisted via `curie secrets
@@ -128,6 +134,7 @@ pub(super) async fn run(action: LocalAction) -> Result<()> {
                     model_credentials,
                     model,
                     minimal,
+                    observability,
                     stack_image_env: model_opts.stack_image_env,
                     stack_secret_env,
                 })

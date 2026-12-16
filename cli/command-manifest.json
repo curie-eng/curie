@@ -991,7 +991,7 @@
           ]
         },
         {
-          "about": "Bring the dev stack up (`core` with `--minimal`, else `full`) and print URLs. Add `--slack` for the optional dispatcher",
+          "about": "Bring the dev stack up (`core` + `ui` by default; `--minimal` omits `ui`; `--observability` adds ClickHouse/Langfuse/OTel) and print URLs. Add `--slack` for the optional dispatcher",
           "args": [
             {
               "env": "COMPOSE_PROJECT_NAME",
@@ -1025,9 +1025,21 @@
             },
             {
               "global": false,
-              "help": "Bring up only the 7 core services (skip Langfuse/ClickHouse/OTel/UI)",
+              "help": "Omit the web console (`ui` profile). Combines with `--observability`",
               "id": "minimal",
               "long": "minimal",
+              "positional": false,
+              "possible_values": [
+                "true",
+                "false"
+              ],
+              "required": false
+            },
+            {
+              "global": false,
+              "help": "Also start the optional observability stack (ClickHouse, Langfuse, and OTel Collector)",
+              "id": "observability",
+              "long": "observability",
               "positional": false,
               "possible_values": [
                 "true",
@@ -1101,7 +1113,7 @@
             }
           ],
           "hidden": false,
-          "long_about": "Bring the dev stack up (`core` with `--minimal`, else `full`) and print URLs. Add `--slack` for the optional dispatcher.\n\nModel parity with `curie skill up`: `local up` runs the real model when a model credential is present in the shell, and the offline fake model otherwise. Providers are first-class beyond Anthropic: an Anthropic key (`ANTHROPIC_API_KEY` / `CLAUDE_CODE_OAUTH_TOKEN`) OR the provider-agnostic `CURIE_CREDENTIALS` (with `ANTHROPIC_BASE_URL` for an OpenAI-compatible endpoint such as OpenRouter). Set `CURIE_FAKE_MODEL=1` to force the fake even with a credential; set `CURIE_FAKE_MODEL=0` (or provide a credential) to go live.",
+          "long_about": "Bring the dev stack up (`core` + `ui` by default; `--minimal` omits `ui`; `--observability` adds ClickHouse/Langfuse/OTel) and print URLs. Add `--slack` for the optional dispatcher.\n\nModel parity with `curie skill up`: `local up` runs the real model when a model credential is present in the shell, and the offline fake model otherwise. Providers are first-class beyond Anthropic: an Anthropic key (`ANTHROPIC_API_KEY` / `CLAUDE_CODE_OAUTH_TOKEN`) OR the provider-agnostic `CURIE_CREDENTIALS` (with `ANTHROPIC_BASE_URL` for an OpenAI-compatible endpoint such as OpenRouter). Set `CURIE_FAKE_MODEL=1` to force the fake even with a credential; set `CURIE_FAKE_MODEL=0` (or provide a credential) to go live.",
           "name": "up"
         },
         {
@@ -1146,9 +1158,21 @@
             },
             {
               "global": false,
-              "help": "Match how `local up` brought the stack up (core-only vs full)",
+              "help": "Match how `local up` brought the stack up (--minimal omits UI)",
               "id": "minimal",
               "long": "minimal",
+              "positional": false,
+              "possible_values": [
+                "true",
+                "false"
+              ],
+              "required": false
+            },
+            {
+              "global": false,
+              "help": "Match how `local up` brought the stack up (--observability, if used)",
+              "id": "observability",
+              "long": "observability",
               "positional": false,
               "possible_values": [
                 "true",
@@ -1328,9 +1352,21 @@
             },
             {
               "global": false,
-              "help": "The stack runs only the 7 core services (skip Langfuse/ClickHouse/OTel/UI). Must match how `local up` brought it up",
+              "help": "The stack omits the web console (`ui` profile). Must match how `local up` brought it up",
               "id": "minimal",
               "long": "minimal",
+              "positional": false,
+              "possible_values": [
+                "true",
+                "false"
+              ],
+              "required": false
+            },
+            {
+              "global": false,
+              "help": "The stack runs with the optional observability stack (ClickHouse/Langfuse/OTel). Must match how `local up` brought it up",
+              "id": "observability",
+              "long": "observability",
               "positional": false,
               "possible_values": [
                 "true",

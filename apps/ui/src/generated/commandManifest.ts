@@ -559,6 +559,11 @@ export const commandManifest = {
               "positional": false
             },
             {
+              "id": "observability",
+              "long": "observability",
+              "positional": false
+            },
+            {
               "id": "model",
               "long": "model",
               "positional": false
@@ -615,6 +620,11 @@ export const commandManifest = {
             {
               "id": "minimal",
               "long": "minimal",
+              "positional": false
+            },
+            {
+              "id": "observability",
+              "long": "observability",
               "positional": false
             },
             {
@@ -705,6 +715,11 @@ export const commandManifest = {
             {
               "id": "minimal",
               "long": "minimal",
+              "positional": false
+            },
+            {
+              "id": "observability",
+              "long": "observability",
               "positional": false
             },
             {
