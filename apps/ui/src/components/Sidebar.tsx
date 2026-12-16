@@ -22,11 +22,6 @@ export function Sidebar() {
   const { state, dispatch } = useStore();
   const wired = useWired();
   const selection = useOptionalTeam();
-  // The only real count is the agent list; evals/connections have no backend
-  // count yet, so no fictional badges leak.
-  const badges: Partial<Record<Nav, string | number>> = {
-    "co-workers": selection?.team?.members.length || undefined,
-  };
   return (
     <div
       className="app-sidebar"
@@ -113,7 +108,6 @@ export function Sidebar() {
           const active = (state.nav === id ||
             (id === "work" && ["factory", "work-items"].includes(state.nav)) ||
             (id === "co-workers" && ["agents", "versions", "cost"].includes(state.nav))) && !state.agentDetail;
-          const badge = badges[id];
           return (
             <button
               key={id}
@@ -153,23 +147,6 @@ export function Sidebar() {
                 />
               ) : null}
               <span style={{ flex: 1 }}>{label}</span>
-              {badge ? (
-                <span
-                  style={{
-                    fontSize: 11,
-                    fontFamily: C.mono,
-                    color: C.muted,
-                    background: C.card,
-                    border: "1px solid " + C.border,
-                    borderRadius: 20,
-                    padding: "0px 7px",
-                    minWidth: 20,
-                    textAlign: "center",
-                  }}
-                >
-                  {badge}
-                </span>
-              ) : null}
             </button>
           );
         })}

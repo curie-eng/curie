@@ -475,6 +475,22 @@ describe("Work types tab", () => {
 });
 
 describe("Co-workers page", () => {
+  it("does not infer unassigned co-workers when teams fail to load", async () => {
+    serve([team()]);
+    vi.mocked(listCoworkerTeams).mockRejectedValue(new Error("Team service unavailable"));
+    renderPage("coworkers");
+    expect(await screen.findByText(/Could not load teams: Team service unavailable/)).toBeInTheDocument();
+    expect(screen.queryByRole("tab", { name: /Unassigned/ })).toBeNull();
+  });
+
+  it("does not show an empty unassigned list when agents fail to load", async () => {
+    serve([team()]);
+    vi.mocked(getAgents).mockRejectedValue(new Error("Agent service unavailable"));
+    renderPage("coworkers");
+    expect(await screen.findByText(/Could not load co-workers: Error: Agent service unavailable/)).toBeInTheDocument();
+    expect(screen.queryByTestId("unassigned-coworkers")).toBeNull();
+  });
+
   it("opens schedules and the eval results matrix from the co-worker detail", async () => {
     const user = userEvent.setup();
     serve([team()]);

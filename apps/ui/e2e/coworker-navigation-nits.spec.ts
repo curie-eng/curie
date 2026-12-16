@@ -4,13 +4,14 @@ import { stubConsoleSession } from "./support/consoleSession";
 const AGENTS = [
   { id: "ag-1", name: "builder", channels: [{ kind: "slack", address: "C0123ABCD" }], created_at: "2026-12-01T00:00:00Z" },
   { id: "ag-2", name: "unassigned-worker", channels: [], created_at: "2026-12-01T00:00:00Z" },
+  { id: "ag-3", name: "operations-worker", channels: [], created_at: "2026-12-01T00:00:00Z" },
 ];
 const team = (id: string, name: string, members: { agent_id: string; agent_name: string }[]) => ({
   id, name, slug: name.toLowerCase().replaceAll(" ", "-"), description: "", version: 1, policy_version: 1,
   default_autonomy_level: 1, scopes: [], owners: [], members, work_types: [],
   answer_surfaces: ["console"], memory_scope_key: `team:${id}`,
 });
-const TEAMS = [team("team-1", "Software Development", [{ agent_id: "ag-1", agent_name: "builder" }]), team("team-2", "Product Operations", [])];
+const TEAMS = [team("team-1", "Software Development", [{ agent_id: "ag-1", agent_name: "builder" }]), team("team-2", "Product Operations", [{ agent_id: "ag-3", agent_name: "operations-worker" }])];
 const json = (status: number, body: unknown) => ({ status, contentType: "application/json", body: JSON.stringify(body) });
 
 async function stub(page: Page, options: { teams?: typeof TEAMS; teamError?: boolean } = {}) {
@@ -26,7 +27,11 @@ test("unassigned co-workers can be opened and managed without a directory shortc
   await stub(page);
   await page.goto("/?api=1");
   await page.getByRole("navigation").getByRole("button", { name: /^Co-workers/ }).click();
-  await expect(page.getByRole("heading", { name: "Other co-workers" })).toBeVisible();
+  await page.getByRole("tab", { name: "Unassigned 1" }).click();
+  await expect(page.getByRole("heading", { name: "Unassigned co-workers" })).toBeVisible();
+  await expect(page.getByTestId("section-eyebrow")).toHaveText("Installation · Co-workers");
+  await expect(page.getByTestId("team-eyebrow")).toHaveCount(0);
+  await expect(page.getByText("operations-worker")).toHaveCount(0);
   await page.getByRole("button", { name: "Open unassigned-worker" }).click();
   await expect(page.getByRole("heading", { name: "unassigned-worker", exact: true })).toBeVisible();
   await expect(page.getByText("Not assigned to a team")).toBeVisible();
@@ -35,13 +40,15 @@ test("unassigned co-workers can be opened and managed without a directory shortc
   await expect(page.getByTestId("coworker-detail")).toBeVisible();
   await page.getByRole("button", { name: "Cost", exact: true }).click();
   await expect(page.getByTestId("coworker-detail")).toBeVisible();
+  await page.getByRole("button", { name: "← All co-workers" }).click();
+  await expect(page.getByRole("tab", { name: "Unassigned 1" })).toHaveAttribute("aria-selected", "true");
 });
 
 test("agents remain reachable before the first team is created", async ({ page }) => {
   await stub(page, { teams: [] });
   await page.goto("/?api=1");
   await page.getByRole("navigation").getByRole("button", { name: /^Co-workers/ }).click();
-  await expect(page.getByRole("heading", { name: "Other co-workers" })).toBeVisible();
+  await expect(page.getByRole("heading", { name: "Unassigned co-workers" })).toBeVisible();
   await page.getByRole("button", { name: "Open unassigned-worker" }).click();
   await expect(page.getByRole("heading", { name: "unassigned-worker", exact: true })).toBeVisible();
   await expect(page.getByRole("button", { name: "Delete co-worker" })).toBeVisible();
@@ -66,14 +73,29 @@ test("team and co-worker selection survive reload and Back", async ({ page }) =>
   await page.getByLabel("AI co-worker team").selectOption("team-2");
   await expect(page).toHaveURL(/team=team-2/);
   await page.getByRole("navigation").getByRole("button", { name: /^Co-workers/ }).click();
-  await page.getByRole("button", { name: "Open builder" }).click();
-  await expect(page).toHaveURL(/coworker=ag-1/);
+  await page.getByRole("button", { name: "Open operations-worker" }).click();
+  await expect(page).toHaveURL(/coworker=ag-3/);
   await page.reload();
-  await expect(page.getByRole("heading", { name: "builder", exact: true })).toBeVisible();
+  await expect(page.getByRole("heading", { name: "operations-worker", exact: true })).toBeVisible();
   await expect(page.getByLabel("AI co-worker team")).toHaveValue("team-2");
   await page.goBack();
-  await expect(page.getByRole("heading", { name: "Other co-workers" })).toBeVisible();
+  await expect(page.getByRole("tab", { name: "This team 1" })).toHaveAttribute("aria-selected", "true");
   await expect(page.getByLabel("AI co-worker team")).toHaveValue("team-2");
+});
+
+test("Unassigned is installation-wide and survives reload and Back", async ({ page }) => {
+  await stub(page);
+  await page.goto("/?api=1");
+  await page.getByRole("navigation").getByRole("button", { name: /^Co-workers/ }).click();
+  await expect(page.getByRole("tab", { name: "This team 1" })).toHaveAttribute("aria-selected", "true");
+  await page.getByRole("tab", { name: "This team 1" }).focus();
+  await page.keyboard.press("ArrowRight");
+  await expect(page).toHaveURL(/coworkerScope=unassigned/);
+  await expect(page.getByText("operations-worker")).toHaveCount(0);
+  await page.reload();
+  await expect(page.getByRole("tab", { name: "Unassigned 1" })).toHaveAttribute("aria-selected", "true");
+  await page.goBack();
+  await expect(page.getByRole("tab", { name: "This team 1" })).toHaveAttribute("aria-selected", "true");
 });
 
 test("team API failure is shown as an error rather than an empty installation", async ({ page }) => {

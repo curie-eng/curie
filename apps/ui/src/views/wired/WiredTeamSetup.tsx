@@ -24,6 +24,7 @@ import { WiredTeamWorkSetup } from "./WiredTeamWorkSetup";
 import { useOptionalTeam } from "../../state/team";
 import { NewAgentModal } from "../../components/modals/NewAgentModal";
 import { trackerNames } from "./teamTrackers";
+import { unassignedCoworkers } from "./coworkerMembership";
 
 // Team setup edits scope, routes, membership, work types, triggers and policies.
 
@@ -116,7 +117,7 @@ export function WiredTeamSetup({ mode = "setup" }: { mode?: "setup" | "coworkers
 
   return (
     <div data-testid="team-setup">
-      {mode === "coworkers" ? !team ? <SectionTitle title="Co-workers" sub="Inspect co-workers assigned to this team." /> : null : <SectionTitle
+      {mode === "coworkers" ? teams.isLoading || teams.error ? <SectionTitle title="Co-workers" /> : null : <SectionTitle
         title={mode === "autonomy" ? "Autonomy" : "Team setup"}
         sub={mode === "autonomy" ? "Turn up or down how much this team may decide on its own, with a default and an override for each work type." : "Define the team's scope, work types, triggers, and policies."}
       />}
@@ -153,10 +154,10 @@ export function WiredTeamSetup({ mode = "setup" }: { mode?: "setup" | "coworkers
               ) : null}
               {mode === "setup" && tab !== "scope" ? <WiredTeamWorkSetup team={team} section={tab} onSaved={onSaved} onConflict={onConflict} /> : null}
               {mode === "autonomy" ? <WiredTeamWorkSetup team={team} section="autonomy" onSaved={onSaved} onConflict={onConflict} /> : null}
-              {mode === "coworkers" ? <CoWorkersPage team={team} /> : null}
+              {mode === "coworkers" ? <CoWorkersPage team={team} teams={list} /> : null}
             </>
           ) : (
-            mode === "coworkers" ? <CoWorkersPage team={null} /> : <Notice>{mode === "setup" ? "Create your first co-worker team using the form above." : "No co-worker team exists yet. Create one in Team setup."}</Notice>
+            mode === "coworkers" ? <CoWorkersPage team={null} teams={list} /> : <Notice>{mode === "setup" ? "Create your first co-worker team using the form above." : "No co-worker team exists yet. Create one in Team setup."}</Notice>
           )}
         </>
       ) : null}
@@ -599,34 +600,70 @@ function RoutingTab({ team }: { team: CoworkerTeam }) {
   </div>;
 }
 
-function CoWorkersPage({ team }: { team: CoworkerTeam | null }) {
-  const { agents } = useWired();
+type CoWorkerScope = "team" | "unassigned";
+const scopeFromUrl = (): CoWorkerScope => new URLSearchParams(window.location.search).get("coworkerScope") === "unassigned" ? "unassigned" : "team";
+
+function CoWorkersPage({ team, teams }: { team: CoworkerTeam | null; teams: CoworkerTeam[] }) {
+  const { agents, loading, error } = useWired();
   const [agentId, setAgentId] = useState<string | null>(() => new URLSearchParams(window.location.search).get("coworker"));
+  const [requestedScope, setRequestedScope] = useState<CoWorkerScope>(scopeFromUrl);
   useEffect(() => {
-    const onHistory = () => setAgentId(new URLSearchParams(window.location.search).get("coworker"));
+    const onHistory = () => {
+      setAgentId(new URLSearchParams(window.location.search).get("coworker"));
+      setRequestedScope(scopeFromUrl());
+    };
     window.addEventListener("popstate", onHistory);
     return () => window.removeEventListener("popstate", onHistory);
   }, []);
   useEffect(() => { setAgentId(new URLSearchParams(window.location.search).get("coworker")); }, [team?.id]);
+  const unassigned = unassignedCoworkers(agents, teams);
+  const unassignedIds = new Set(unassigned.map((agent) => agent.id));
+  const scope: CoWorkerScope = !team || requestedScope === "unassigned" || (agentId !== null && unassignedIds.has(agentId)) ? "unassigned" : "team";
   const navigate = (id: string | null) => {
     const url = new URL(window.location.href);
     if (id) url.searchParams.set("coworker", id);
-    else url.searchParams.delete("coworker");
+    else {
+      url.searchParams.delete("coworker");
+      if (scope === "unassigned") url.searchParams.set("coworkerScope", "unassigned");
+      setRequestedScope(scope);
+    }
     window.history.pushState({ ...window.history.state, nav: "co-workers" }, "", url);
     setAgentId(id);
   };
-  const active = agents.find((agent) => agent.id === agentId);
-  return active ? <CoWorkerDetails key={active.id} team={team} agentId={active.id} onBack={() => navigate(null)} /> : <>
-    <SectionTitle title="Co-workers" sub={team ? "Inspect co-workers assigned to this team and find others in this installation." : "Inspect co-workers in this installation. Create a team in Team setup to assign them."} />
-    <CoworkersTab team={team} onInspect={navigate} />
+  const selectScope = (next: CoWorkerScope) => {
+    const url = new URL(window.location.href);
+    if (next === "unassigned") url.searchParams.set("coworkerScope", next);
+    else url.searchParams.delete("coworkerScope");
+    url.searchParams.delete("coworker");
+    window.history.pushState({ ...window.history.state, nav: "co-workers" }, "", url);
+    setRequestedScope(next);
+    setAgentId(null);
+  };
+  const active = agents.find((agent) => agent.id === agentId && (scope === "unassigned" ? unassignedIds.has(agent.id) : team?.members.some((member) => member.agent_id === agent.id)));
+  return active ? <CoWorkerDetails key={active.id} team={scope === "team" ? team : null} agentId={active.id} onBack={() => navigate(null)} /> : <>
+    <SectionTitle title="Co-workers" sub={scope === "unassigned" ? "Co-workers with no membership in any team." : "Co-workers assigned to the selected team."} eyebrow={scope === "unassigned" ? "Installation · Co-workers" : undefined} />
+    <div role="tablist" aria-label="Co-worker scope" onKeyDown={(event) => {
+      if (!team || !["ArrowLeft", "ArrowRight", "Home", "End"].includes(event.key)) return;
+      event.preventDefault();
+      const next: CoWorkerScope = event.key === "Home" ? "team" : event.key === "End" ? "unassigned" : scope === "team" ? "unassigned" : "team";
+      selectScope(next);
+      document.getElementById(next === "team" ? "team-coworkers-tab" : "unassigned-coworkers-tab")?.focus();
+    }} style={{ display: "flex", gap: 4, width: "fit-content", border: `1px solid ${C.borderStrong}`, borderRadius: 9, padding: 4, background: C.sidebar, marginBottom: 18 }}>
+      {team ? <button id="team-coworkers-tab" type="button" role="tab" aria-selected={scope === "team"} aria-controls="team-coworkers" onClick={() => selectScope("team")} style={{ ...COWORKER_SCOPE_BUTTON, background: scope === "team" ? C.hover : "transparent", color: scope === "team" ? C.text : C.text2 }}>This team <span style={{ color: scope === "team" ? C.brand : C.muted, marginLeft: 6 }}>{loading ? "…" : team.members.length}</span></button> : null}
+      <button id="unassigned-coworkers-tab" type="button" role="tab" aria-selected={scope === "unassigned"} aria-controls="unassigned-coworkers" onClick={() => selectScope("unassigned")} style={{ ...COWORKER_SCOPE_BUTTON, background: scope === "unassigned" ? C.hover : "transparent", color: scope === "unassigned" ? C.text : C.text2 }}>Unassigned <span style={{ color: scope === "unassigned" ? C.brand : C.muted, marginLeft: 6 }}>{loading || error ? "…" : unassigned.length}</span></button>
+    </div>
+    {loading ? <Notice>Loading co-workers…</Notice> : error ? <Notice>{`Could not load co-workers: ${error}`}</Notice> : <CoworkersTab team={team} scope={scope} unassigned={unassigned} agents={agents} onInspect={navigate} />}
   </>;
 }
 
-const COWORKER_CELL: CSSProperties = { padding: "11px 9px", borderBottom: "1px solid " + C.border, verticalAlign: "top", fontSize: 12, color: C.text2 };
+const COWORKER_SCOPE_BUTTON: CSSProperties = { border: 0, borderRadius: 6, padding: "9px 15px", fontSize: 12, cursor: "pointer" };
 
-function useCoworkerSummary(member: CoworkerTeam["members"][number], agent: AgentOut | undefined) {
-  const { versions, deployments, activeVersionId, loading } = useAgentVersions(member.agent_id);
-  const bundle = useVersionFiles(member.agent_id, activeVersionId);
+const COWORKER_CELL: CSSProperties = { padding: "11px 9px", borderBottom: "1px solid " + C.border, verticalAlign: "top", fontSize: 12, color: C.text2 };
+type CoWorkerRowData = { id: string; name: string; agent: AgentOut | undefined };
+
+function useCoworkerSummary(agentId: string, agent: AgentOut | undefined) {
+  const { versions, deployments, activeVersionId, loading } = useAgentVersions(agentId);
+  const bundle = useVersionFiles(agentId, activeVersionId);
   const version = versions.find((row) => row.id === activeVersionId);
   const deployed = deployments.some((row) => row.status === "active" && row.version_id === activeVersionId);
   const purpose = bundleManifest(bundle.files ?? [])?.description;
@@ -638,10 +675,10 @@ function useCoworkerSummary(member: CoworkerTeam["members"][number], agent: Agen
   return { purpose: purpose ?? (bundle.loading ? "Loading purpose…" : "Purpose not declared in stored bundle"), versionLabel: loading ? "Loading…" : deployed ? version?.version_label ?? "Active version" : "No active deployment", channels: channels.length ? channels.join(" · ") : "No channels" };
 }
 
-function CoWorkerRow({ member, agent, onInspect }: { member: CoworkerTeam["members"][number]; agent: AgentOut | undefined; onInspect: () => void }) {
-  const summary = useCoworkerSummary(member, agent);
-  return <tr data-testid="team-member" tabIndex={0} role="button" aria-label={`Open ${member.agent_name}`} onClick={onInspect} onKeyDown={(event) => { if (event.key === "Enter" || event.key === " ") { event.preventDefault(); onInspect(); } }} style={{ cursor: "pointer" }} onMouseEnter={(event) => { event.currentTarget.style.background = C.hover; }} onMouseLeave={(event) => { event.currentTarget.style.background = "transparent"; }}>
-    <td style={COWORKER_CELL}><strong style={{ color: C.text, fontWeight: 600 }}>{member.agent_name}</strong></td>
+function CoWorkerRow({ row, onInspect, testId }: { row: CoWorkerRowData; onInspect: () => void; testId: string }) {
+  const summary = useCoworkerSummary(row.id, row.agent);
+  return <tr data-testid={testId} tabIndex={0} role="button" aria-label={`Open ${row.name}`} onClick={onInspect} onKeyDown={(event) => { if (event.key === "Enter" || event.key === " ") { event.preventDefault(); onInspect(); } }} style={{ cursor: "pointer" }} onMouseEnter={(event) => { event.currentTarget.style.background = C.hover; }} onMouseLeave={(event) => { event.currentTarget.style.background = "transparent"; }}>
+    <td style={COWORKER_CELL}><strong style={{ color: C.text, fontWeight: 600 }}>{row.name}</strong></td>
     <td style={COWORKER_CELL}><span title={summary.purpose} style={{ display: "-webkit-box", overflow: "hidden", WebkitLineClamp: 2, WebkitBoxOrient: "vertical" }}>{summary.purpose}</span></td>
     <td style={COWORKER_CELL}>{summary.versionLabel}</td>
     <td style={COWORKER_CELL}>{summary.channels}</td>
@@ -649,10 +686,10 @@ function CoWorkerRow({ member, agent, onInspect }: { member: CoworkerTeam["membe
   </tr>;
 }
 
-function CoWorkerMobileCard({ member, agent, onInspect }: { member: CoworkerTeam["members"][number]; agent: AgentOut | undefined; onInspect: () => void }) {
-  const summary = useCoworkerSummary(member, agent);
-  return <button type="button" className="coworker-mobile-card" aria-label={`Inspect ${member.agent_name}`} onClick={onInspect} style={{ display: "grid", gap: 8, textAlign: "left", width: "100%", background: C.darkest, color: C.text, border: `1px solid ${C.border}`, borderRadius: 8, padding: 12 }}>
-    <strong>{member.agent_name}</strong>
+function CoWorkerMobileCard({ row, onInspect }: { row: CoWorkerRowData; onInspect: () => void }) {
+  const summary = useCoworkerSummary(row.id, row.agent);
+  return <button type="button" className="coworker-mobile-card" aria-label={`Inspect ${row.name}`} onClick={onInspect} style={{ display: "grid", gap: 8, textAlign: "left", width: "100%", background: C.darkest, color: C.text, border: `1px solid ${C.border}`, borderRadius: 8, padding: 12 }}>
+    <strong>{row.name}</strong>
     <span style={{ color: C.text2, fontSize: 12 }}>{summary.purpose}</span>
     <span style={{ fontSize: 12 }}><span style={{ color: C.muted }}>Deployed version · </span>{summary.versionLabel}</span>
     <span style={{ fontSize: 12 }}><span style={{ color: C.muted }}>Channels · </span>{summary.channels}</span>
@@ -660,17 +697,25 @@ function CoWorkerMobileCard({ member, agent, onInspect }: { member: CoworkerTeam
   </button>;
 }
 
-function CoworkersTab({ team, onInspect }: { team: CoworkerTeam | null; onInspect: (agentId: string) => void }) {
-  const { agents } = useWired();
-  const memberIds = new Set(team?.members.map((member) => member.agent_id) ?? []);
-  const otherAgents = agents.filter((agent) => !memberIds.has(agent.id));
-  return (
-    <div data-testid="team-coworkers">
-      {team ? <div style={{ marginBottom: 10 }}><Chip color={C.brand}>{`${team.members.length} assigned to this team`}</Chip></div> : null}
-      {team ? <Card><h2 style={{ margin: "0 0 14px", fontSize: 15, fontWeight: 550 }}>Active co-workers</h2>
-        {team.members.length === 0 ? <Notice>No co-worker is assigned to this team.</Notice> : <><div className="coworker-desktop-table" style={{ overflowX: "auto" }}><table style={{ width: "100%", minWidth: 760, tableLayout: "fixed", borderCollapse: "collapse", fontSize: 12 }}><colgroup><col style={{ width: "17%" }} /><col style={{ width: "35%" }} /><col style={{ width: "16%" }} /><col style={{ width: "16%" }} /><col style={{ width: "16%" }} /></colgroup><thead><tr>{["Co-worker", "Purpose", "Deployed version", "Channels", "Details"].map((heading) => <th key={heading} scope="col" style={{ textAlign: "left", color: C.muted, fontWeight: 500, padding: 9, borderBottom: "1px solid " + C.border }}>{heading}</th>)}</tr></thead><tbody>{team.members.map((member) => <CoWorkerRow key={member.agent_id} member={member} agent={agents.find((agent) => agent.id === member.agent_id)} onInspect={() => onInspect(member.agent_id)} />)}</tbody></table></div><div className="coworker-mobile-cards">{team.members.map((member) => <CoWorkerMobileCard key={member.agent_id} member={member} agent={agents.find((agent) => agent.id === member.agent_id)} onInspect={() => onInspect(member.agent_id)} />)}</div></>}
-      </Card> : null}
-      {otherAgents.length ? <Card style={{ marginTop: 14 }}><h2 style={{ margin: "0 0 6px", fontSize: 15, fontWeight: 550 }}>Other co-workers</h2><p style={{ color: C.muted, fontSize: 12, margin: "0 0 12px" }}>Not assigned to the selected team. Open one to inspect or manage it.</p><div style={{ display: "grid", gap: 8 }}>{otherAgents.map((agent) => <button type="button" key={agent.id} aria-label={`Open ${agent.name}`} onClick={() => onInspect(agent.id)} style={{ border: `1px solid ${C.border}`, borderRadius: 7, padding: "10px 12px", background: C.darkest, color: C.text, textAlign: "left", cursor: "pointer" }}>{agent.name} <span style={{ color: C.link, float: "right" }}>Open details →</span></button>)}</div></Card> : null}
-    </div>
-  );
+function CoWorkerRows({ rows, onInspect, testId }: { rows: CoWorkerRowData[]; onInspect: (agentId: string) => void; testId: string }) {
+  return <>
+    <div className="coworker-desktop-table" style={{ overflowX: "auto" }}><table style={{ width: "100%", minWidth: 760, tableLayout: "fixed", borderCollapse: "collapse", fontSize: 12 }}><colgroup><col style={{ width: "17%" }} /><col style={{ width: "35%" }} /><col style={{ width: "16%" }} /><col style={{ width: "16%" }} /><col style={{ width: "16%" }} /></colgroup><thead><tr>{["Co-worker", "Purpose", "Deployed version", "Channels", "Details"].map((heading) => <th key={heading} scope="col" style={{ textAlign: "left", color: C.muted, fontWeight: 500, padding: 9, borderBottom: "1px solid " + C.border }}>{heading}</th>)}</tr></thead><tbody>{rows.map((row) => <CoWorkerRow key={row.id} row={row} testId={testId} onInspect={() => onInspect(row.id)} />)}</tbody></table></div>
+    <div className="coworker-mobile-cards">{rows.map((row) => <CoWorkerMobileCard key={row.id} row={row} onInspect={() => onInspect(row.id)} />)}</div>
+  </>;
+}
+
+function CoworkersTab({ team, scope, unassigned, agents, onInspect }: { team: CoworkerTeam | null; scope: CoWorkerScope; unassigned: AgentOut[]; agents: AgentOut[]; onInspect: (agentId: string) => void }) {
+  const rows: CoWorkerRowData[] = scope === "team" && team
+    ? team.members.map((member) => ({ id: member.agent_id, name: member.agent_name, agent: agents.find((agent) => agent.id === member.agent_id) }))
+    : unassigned.map((agent) => ({ id: agent.id, name: agent.name, agent }));
+  const isTeam = scope === "team";
+  return <div id={isTeam ? "team-coworkers" : "unassigned-coworkers"} role="tabpanel" aria-labelledby={isTeam ? "team-coworkers-tab" : "unassigned-coworkers-tab"} data-testid={isTeam ? "team-coworkers" : "unassigned-coworkers"}>
+    <div style={{ marginBottom: 10 }}><Chip color={C.brand}>{isTeam ? `${rows.length} assigned to this team` : `${rows.length} without a team`}</Chip></div>
+    <Card>
+      <h2 style={{ margin: "0 0 6px", fontSize: 15, fontWeight: 550 }}>{isTeam ? "Active co-workers" : "Unassigned co-workers"}</h2>
+      {!isTeam ? <p style={{ color: C.muted, fontSize: 12, margin: "0 0 14px" }}>These co-workers do not belong to the selected team or any other team.</p> : null}
+      {rows.length ? <CoWorkerRows rows={rows} onInspect={onInspect} testId={isTeam ? "team-member" : "unassigned-coworker"} /> : <Notice>{isTeam ? "No co-worker is assigned to this team." : "No unassigned co-workers."}</Notice>}
+    </Card>
+    {!isTeam ? <p style={{ color: C.muted, fontSize: 12, marginTop: 12 }}>Assign a co-worker to a team in Team setup. Co-workers assigned to another team appear with that team, not here.</p> : null}
+  </div>;
 }

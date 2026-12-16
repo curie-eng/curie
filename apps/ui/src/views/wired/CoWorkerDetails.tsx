@@ -179,19 +179,19 @@ export function CoWorkerDetails({ team, agentId, onBack }: { team: CoworkerTeam 
 
   if (behaviorOpen) return <div data-testid="coworker-behavior">
     <BundleLink onClick={() => setBehaviorOpen(false)}>← Agent logic</BundleLink>
-    <SectionTitle title={`${member?.agent_name ?? agent?.name ?? "Co-worker"} · behavior packs`} sub="Optional responses and messages configured for this co-worker." />
+    <SectionTitle title={`${member?.agent_name ?? agent?.name ?? "Co-worker"} · behavior packs`} sub="Optional responses and messages configured for this co-worker." eyebrow={team ? undefined : "Installation · Co-workers"} />
     <WiredAgentBehaviorPacks agentId={agentId} />
   </div>;
 
   if (bundleView) return <div data-testid="coworker-bundle">
     <button type="button" onClick={() => { setBundleView(null); setBundleEditing(false); }} style={{ display: "block", border: 0, padding: 0, marginBottom: 15, background: "none", color: C.link, fontSize: 12, cursor: "pointer" }}>{bundleView.from === "evals" ? "← Evals" : "← Agent logic"}</button>
-    <SectionTitle title={`${member?.agent_name ?? agent?.name ?? "Co-worker"} · deployed bundle`} sub={bundleEditing ? "Edit a skill and deploy it as a new version." : "Browse the files stored with the active agent version."} right={<DetailBadge tone={deployment ? "green" : "amber"}>{deployment ? `Deployed ${version?.version_label ?? "version"}` : "No active deployment"}</DetailBadge>} />
+    <SectionTitle title={`${member?.agent_name ?? agent?.name ?? "Co-worker"} · deployed bundle`} sub={bundleEditing ? "Edit a skill and deploy it as a new version." : "Browse the files stored with the active agent version."} eyebrow={team ? undefined : "Installation · Co-workers"} right={<DetailBadge tone={deployment ? "green" : "amber"}>{deployment ? `Deployed ${version?.version_label ?? "version"}` : "No active deployment"}</DetailBadge>} />
     {bundleEditing ? <><BundleLink onClick={() => setBundleEditing(false)}>← Browse files</BundleLink><WiredAgentDetail agentIdOverride={agentId} variant="bundle" /></> : <><div style={{ marginBottom: 12 }}><BundleLink onClick={() => setBundleEditing(true)}>Edit skills and deploy new version →</BundleLink></div><WiredFactoryAgent key={`${bundleView.path ?? "all"}:${bundleView.caseId ?? ""}`} agentId={agentId} initialPath={bundleView.path} initialCaseId={bundleView.caseId} showSummary={false} /></>}
   </div>;
 
   return <div data-testid="coworker-detail">
     <button type="button" onClick={onBack} style={{ display: "block", border: 0, padding: 0, marginBottom: 15, background: "none", color: C.link, fontSize: 12, cursor: "pointer" }}>← All co-workers</button>
-    <SectionTitle title={member?.agent_name ?? agent?.name ?? "Co-worker"} sub={member && team ? `A co-worker in the ${team.name} team.` : team ? "This co-worker is not assigned to the selected team." : "This co-worker has not been assigned to a team."} right={<DetailBadge tone={deployment ? "green" : "amber"}>{deployment ? `Deployed ${version?.version_label ?? "version"}` : "No active deployment"}</DetailBadge>} />
+    <SectionTitle title={member?.agent_name ?? agent?.name ?? "Co-worker"} sub={member && team ? `A co-worker in the ${team.name} team.` : team ? "This co-worker is not assigned to the selected team." : "This co-worker has not been assigned to a team."} eyebrow={team ? undefined : "Installation · Co-workers"} right={<DetailBadge tone={deployment ? "green" : "amber"}>{deployment ? `Deployed ${version?.version_label ?? "version"}` : "No active deployment"}</DetailBadge>} />
     <Tabs tabs={DETAIL_TABS} active={tab} onSelect={(next) => { setTab(next); setBundleView(null); setBehaviorOpen(false); }} />
     {sourceStatus ? <Notice>{sourceStatus}</Notice> : null}
     {tab === "overview" ? <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(320px, 1fr))", gap: 15 }}>
