@@ -67,7 +67,7 @@ test("phone layout exposes deployment and channels without horizontal scrolling"
   expect(await page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth)).toBeLessThanOrEqual(0);
 });
 
-test("team and co-worker selection survive reload and Back", async ({ page }) => {
+test("team and co-worker selection survive reload, Back, and Forward", async ({ page }) => {
   await stub(page);
   await page.goto("/?api=1");
   await page.getByLabel("AI co-worker team").selectOption("team-2");
@@ -81,6 +81,15 @@ test("team and co-worker selection survive reload and Back", async ({ page }) =>
   await page.goBack();
   await expect(page.getByRole("tab", { name: "This team 1" })).toHaveAttribute("aria-selected", "true");
   await expect(page.getByLabel("AI co-worker team")).toHaveValue("team-2");
+  await page.goBack();
+  await expect(page.getByLabel("AI co-worker team")).toHaveValue("team-2");
+  await page.goBack();
+  await expect(page.getByLabel("AI co-worker team")).toHaveValue("team-1");
+  await page.goForward();
+  await expect(page.getByLabel("AI co-worker team")).toHaveValue("team-2");
+  await page.goForward();
+  await page.goForward();
+  await expect(page.getByRole("heading", { name: "operations-worker", exact: true })).toBeVisible();
 });
 
 test("Unassigned is installation-wide and survives reload and Back", async ({ page }) => {
