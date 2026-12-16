@@ -100,6 +100,7 @@ test("the Work board shows four lanes with counts and cards", async ({ page }, t
   await openWork(page);
 
   await expect(page.getByTestId("work-board")).toBeVisible();
+  await expect(page.getByRole("button", { name: /Detailed work activity|Approvals →/ })).toHaveCount(0);
   const lanes = page.getByTestId(/^work-lane-/);
   await expect(lanes).toHaveCount(4);
   await expect(lanes.nth(0)).toHaveAttribute("aria-label", "Queued");

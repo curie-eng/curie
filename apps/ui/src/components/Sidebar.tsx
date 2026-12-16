@@ -9,6 +9,7 @@ import { useOptionalTeam } from "../state/team";
 const ITEMS: [Nav, string][] = [
   ["overview", "Overview"],
   ["work", "Work"],
+  ["observability", "Approvals"],
   ["autonomy", "Autonomy"],
   ["co-workers", "Co-workers"],
   ["team", "Team setup"],
@@ -108,7 +109,7 @@ export function Sidebar() {
       <nav className="app-nav" style={{ display: "flex", flexDirection: "column", gap: 2 }}>
         {ITEMS.map(([id, label]) => {
           const active = (state.nav === id ||
-            (id === "work" && ["factory", "work-items", "observability"].includes(state.nav)) ||
+            (id === "work" && ["factory", "work-items"].includes(state.nav)) ||
             (id === "co-workers" && ["agents", "versions", "cost"].includes(state.nav))) && !state.agentDetail;
           const badge = badges[id];
           return (

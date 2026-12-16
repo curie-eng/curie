@@ -4,7 +4,7 @@ async function selectPage(page: Page, name: string) {
   await page.getByRole("navigation").getByRole("button", { name, exact: true }).click();
 }
 
-async function openSavedView(page: Page, nav: "agents" | "versions" | "cost") {
+async function openSavedView(page: Page, nav: "agents" | "versions" | "cost" | "factory") {
   // The old views remain readable from saved history entries; the current
   // Co-workers page uses its own detail tabs and has no shortcut row.
   await page.evaluate((view) => {
@@ -30,10 +30,9 @@ export async function openAllAgentCosts(page: Page) {
 
 export async function openDetailedWork(page: Page) {
   await selectPage(page, "Work");
-  await page.getByRole("button", { name: /Detailed work activity/ }).click();
+  await openSavedView(page, "factory");
 }
 
 export async function openApprovals(page: Page) {
-  await selectPage(page, "Work");
-  await page.getByRole("button", { name: /Approvals/ }).click();
+  await selectPage(page, "Approvals");
 }

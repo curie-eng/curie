@@ -89,7 +89,7 @@ describe("the old Observability nav key", () => {
     expect(initialState().nav).toBe("observability");
     renderApp();
     const nav = await screen.findByRole("navigation");
-    await waitFor(() => expect(within(nav).queryByText("Approvals")).toBeNull());
+    await waitFor(() => expect(within(nav).getByText("Approvals").closest("button")).toHaveAttribute("aria-current", "page"));
     expect(await screen.findByText(/Review and resolve durable requests/)).toBeInTheDocument();
     expect(screen.queryByText(/OpenTelemetry traces/)).toBeNull();
   });

@@ -62,7 +62,7 @@ describe("sidebar navigation order", () => {
     renderChrome();
     const labels = within(screen.getByRole("navigation")).getAllByRole("button").map((b) => b.textContent ?? "");
     const at = (name: string) => labels.findIndex((l) => l.startsWith(name));
-    expect(labels).toEqual(["Overview", "Work", "Autonomy", "Co-workers", "Team setup", "Connections", "Memory", "Settings"]);
-    expect(at("Settings")).toBe(7);
+    expect(labels).toEqual(["Overview", "Work", "Approvals", "Autonomy", "Co-workers", "Team setup", "Connections", "Memory", "Settings"]);
+    expect(at("Settings")).toBe(8);
   });
 });
