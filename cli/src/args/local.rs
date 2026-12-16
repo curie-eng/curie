@@ -110,7 +110,7 @@ pub(crate) enum LocalAction {
         #[command(subcommand)]
         action: LocalConsoleAction,
     },
-    /// Bring the dev stack up (`core` with `--minimal`, else `full`) and print URLs. Add `--slack` for the optional dispatcher.
+    /// Bring the dev stack up (`core` + `ui` by default; `--minimal` omits `ui`; `--observability` adds ClickHouse/Langfuse/OTel) and print URLs. Add `--slack` for the optional dispatcher.
     ///
     /// Model parity with `curie skill up`: `local up` runs the real model when a
     /// model credential is present in the shell, and the offline fake model
@@ -130,9 +130,12 @@ pub(crate) enum LocalAction {
         /// Print the docker compose command and exit without executing.
         #[arg(long)]
         dry_run: bool,
-        /// Bring up only the 7 core services (skip Langfuse/ClickHouse/OTel/UI).
+        /// Omit the web console (`ui` profile). Combines with `--observability`.
         #[arg(long)]
         minimal: bool,
+        /// Also start the optional observability stack (ClickHouse, Langfuse, and OTel Collector).
+        #[arg(long)]
+        observability: bool,
         /// Model id, forwarded as CURIE_MODEL. Omit for the SDK default.
         /// Setting it makes token usage attributable in Langfuse traces.
         #[arg(long, conflicts_with = "local_model")]
@@ -206,9 +209,12 @@ pub(crate) enum LocalAction {
         /// Print the docker compose command and exit without executing.
         #[arg(long)]
         dry_run: bool,
-        /// Match how `local up` brought the stack up (core-only vs full).
+        /// Match how `local up` brought the stack up (--minimal omits UI).
         #[arg(long)]
         minimal: bool,
+        /// Match how `local up` brought the stack up (--observability, if used).
+        #[arg(long)]
+        observability: bool,
         /// Model id, forwarded as CURIE_MODEL. Omit for the SDK default.
         /// Match the explicit model used by `local up`.
         #[arg(long, conflicts_with = "local_model")]
@@ -272,9 +278,12 @@ pub(crate) enum LocalAction {
         /// Clear Slack from the local stack instead of connecting it.
         #[arg(long)]
         disconnect: bool,
-        /// The stack runs only the 7 core services (skip Langfuse/ClickHouse/OTel/UI). Must match how `local up` brought it up.
+        /// The stack omits the web console (`ui` profile). Must match how `local up` brought it up.
         #[arg(long)]
         minimal: bool,
+        /// The stack runs with the optional observability stack (ClickHouse/Langfuse/OTel). Must match how `local up` brought it up.
+        #[arg(long)]
+        observability: bool,
         /// Match the explicit model used by `local up`. Defaults from CURIE_MODEL.
         #[arg(long, env = "CURIE_MODEL")]
         model: Option<String>,

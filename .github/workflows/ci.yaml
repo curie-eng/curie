@@ -1933,10 +1933,9 @@ jobs:
           docker compose -f compose.release.yaml --profile full --profile slack config --services \
             | grep -qx curie-dispatcher \
             || { echo "curie-dispatcher must be present under the slack profile" >&2; exit 1; }
-      # `curie local up --minimal` selects the `core` profile and plain
-      # `curie local up` the `full` profile; assert the release stack renders
-      # exactly those service counts so a profile regression cannot silently
-      # start the wrong set.
+      # `curie local up --minimal` selects `core`, default `curie local up`
+      # selects `core` + `ui`, and `curie local up --observability` selects
+      # `full`; assert the release stack renders those exact service counts.
       - name: Core profile renders 10 services
         run: |
           services=$(docker compose -f compose.release.yaml --profile core config --services)
@@ -1944,6 +1943,16 @@ jobs:
           [ "$count" -eq 10 ] || { echo "core profile must render 10 services, got $count" >&2; exit 1; }
           printf '%s\n' "$services" | grep -qx curie-channel-gateway
           printf '%s\n' "$services" | grep -qx curie-gateway-replay-perms
+      - name: Default core+ui profiles render 11 services without observability
+        run: |
+          services=$(docker compose -f compose.release.yaml --profile core --profile ui config --services)
+          count=$(printf '%s\n' "$services" | wc -l)
+          [ "$count" -eq 11 ] || { echo "core+ui profiles must render 11 services, got $count" >&2; exit 1; }
+          printf '%s\n' "$services" | grep -qx curie-ui
+          if printf '%s\n' "$services" | grep -qx langfuse-web; then
+            echo "langfuse-web must not be present under core+ui" >&2
+            exit 1
+          fi
       - name: Full profile renders 16 services
         run: |
           count=$(docker compose -f compose.release.yaml --profile full config --services | wc -l)

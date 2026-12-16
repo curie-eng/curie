@@ -1794,6 +1794,38 @@ fn local_up_parses_minimal_flag() {
 }
 
 #[test]
+fn local_up_parses_observability_flag() {
+    let cli = try_parse_from(["curie", "local", "up", "--observability"])
+        .expect("local up --observability should parse");
+    match cli.command {
+        Some(Command::Local {
+            action: LocalAction::Up { observability, .. },
+        }) => assert!(observability),
+        _ => panic!("expected local up command"),
+    }
+}
+
+#[test]
+fn local_up_allows_minimal_with_observability() {
+    let cli = try_parse_from(["curie", "local", "up", "--minimal", "--observability"])
+        .expect("local up --minimal --observability should parse");
+    match cli.command {
+        Some(Command::Local {
+            action:
+                LocalAction::Up {
+                    minimal,
+                    observability,
+                    ..
+                },
+        }) => {
+            assert!(minimal);
+            assert!(observability);
+        }
+        _ => panic!("expected local up command"),
+    }
+}
+
+#[test]
 fn local_up_parses_slack_flag() {
     let cli =
         try_parse_from(["curie", "local", "up", "--slack"]).expect("local up --slack should parse");

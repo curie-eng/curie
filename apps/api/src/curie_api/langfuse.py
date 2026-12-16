@@ -303,6 +303,10 @@ class LangfuseTraceNotFound(LookupError):
     """No trace row is readable yet (the v4 counterpart of a trace-GET 404)."""
 
 
+class LangfuseUnavailableError(RuntimeError):
+    """Observability (Langfuse) is disabled (LANGFUSE_HOST is empty)."""
+
+
 class LangfuseClient:
     """Thin async client over Langfuse's public read API.
 
@@ -318,6 +322,11 @@ class LangfuseClient:
         self._v4 = settings.langfuse_api_version == "v4"
 
     async def _get(self, path: str, params: dict[str, Any]) -> dict[str, Any]:
+        if not self._base:
+            raise LangfuseUnavailableError(
+                "Observability (Langfuse) is disabled on this deployment; "
+                "start with --observability to enable traces, global metrics, and the eval matrix."
+            )
         resp = await self._client.get(
             f"{self._base}{path}", params=params, auth=self._auth
         )

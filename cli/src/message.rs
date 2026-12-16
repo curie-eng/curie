@@ -7957,6 +7957,7 @@ mod tests {
             model_credentials: Vec::new(),
             model: None,
             minimal: false,
+            observability: false,
             stack_image_env: Vec::new(),
             stack_secret_env: Vec::new(),
         }

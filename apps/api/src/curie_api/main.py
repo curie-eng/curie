@@ -28,6 +28,7 @@ from curie_telemetry import (
     record_metric,
 )
 from fastapi import FastAPI, HTTPException, Request
+from fastapi.responses import JSONResponse
 from opentelemetry.trace import SpanKind, StatusCode
 from sqlalchemy import literal, select
 from starlette.routing import Match
@@ -70,7 +71,7 @@ from .identity.http_transport import HttpIdentityClient
 from .identity_fence import IdentityFenceMiddleware
 from .k8s import build_lazy_pod_lister, build_lazy_pod_log_reader
 from .killswitch import KillSwitch
-from .langfuse import LangfuseClient
+from .langfuse import LangfuseClient, LangfuseUnavailableError
 from .lineage_reconciler import start_lineage_reconciler, start_rule_settlement
 from .models import Agent
 from .personal_custody_reconciler import start_personal_custody_reconciler
@@ -1047,6 +1048,12 @@ def create_app(
     app.add_middleware(ExpectedPrincipalMiddleware)
 
     app.add_middleware(HttpTelemetryMiddleware, application=app)
+
+    @app.exception_handler(LangfuseUnavailableError)
+    async def _langfuse_unavailable_handler(
+        _request: Request, exc: LangfuseUnavailableError
+    ) -> JSONResponse:
+        return JSONResponse(status_code=503, content={"detail": str(exc)})
 
     return app
 

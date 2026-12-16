@@ -282,14 +282,18 @@ Keep both files outside the checkout and delete them after teardown.
 
 ## The dev stack: compose.dev.yaml
 
-The compose stack now has two profiles. `full` brings up the whole backing
-stack (Postgres + Valkey + Langfuse v3 + ClickHouse + RustFS + OTel Collector).
-`core` brings up the smaller local product loop (Postgres + Valkey + RustFS +
-API + worker). Every backend integration test and UI E2E runs against `full`.
+The compose stack separates `core`, `ui`, `observability`, and `full` profiles.
+`core` brings up the minimal local product loop (Postgres + Valkey + RustFS +
+API + worker + channel gateway). `ui` adds `curie-ui` without the observability
+stack. `observability` adds Langfuse v3, ClickHouse, and the OTel Collector.
+`full` brings up all three (`core` + `ui` + `observability`). `curie local up`
+defaults to `core` + `ui`; `--minimal` omits `ui`, and `--observability` adds
+`observability` (both flags compose cleanly). Every backend integration test and UI E2E runs against `full`.
 
 ```bash
-docker compose --profile full -f compose.dev.yaml up -d   # full stack
-OTEL_EXPORTER_OTLP_ENDPOINT= docker compose --profile core -f compose.dev.yaml up -d   # 7-service minimal stack (no Langfuse/ClickHouse/OTel/UI); blank endpoint avoids a DNS retry against the absent otel-collector
+OTEL_EXPORTER_OTLP_ENDPOINT= LANGFUSE_HOST= docker compose --profile core --profile ui -f compose.dev.yaml up -d   # default lightweight stack (core + UI, no observability)
+docker compose --profile full -f compose.dev.yaml up -d   # full stack (with Langfuse/ClickHouse/OTel)
+OTEL_EXPORTER_OTLP_ENDPOINT= LANGFUSE_HOST= docker compose --profile core -f compose.dev.yaml up -d   # core-only minimal stack (no UI/Langfuse/ClickHouse/OTel)
 docker compose -f compose.dev.yaml ps        # check health
 docker compose -f compose.dev.yaml down      # stop, KEEP volumes (fast restart)
 docker compose -f compose.dev.yaml down -v   # stop and WIPE volumes (throwaway)
