@@ -124,7 +124,7 @@ test("template selection changes the editor and the uploaded co-worker bundle", 
   await page.getByRole("button", { name: /Analytics Q&A/ }).click();
   await expect(page.getByTestId("skill-editor")).toHaveValue(/Answers questions using trusted metrics/);
   await page.getByTestId("agent-name").fill("metrics-worker");
-  await page.getByTestId("agent-channel").fill("C01METRICS");
+  await page.getByTestId("agent-channel").fill("C0EXAMPLE1");
   await page.getByRole("button", { name: "Deploy" }).click();
   await expect(page.getByTestId("deployed-panel")).toBeVisible();
   expect(uploadedSkill).toContain("Answers questions using trusted metrics");

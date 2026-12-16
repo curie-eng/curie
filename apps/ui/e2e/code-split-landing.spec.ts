@@ -37,6 +37,9 @@ function htmlJsAssets(html: string): string[] {
 }
 
 async function stubShell(page: Page) {
+  await page.route(/\/api\/coworker-teams(?:\?.*)?$/, (route) =>
+    route.fulfill({ status: 200, contentType: "application/json", body: '{"items":[]}' }),
+  );
   await page.route("**/api/agents**", (route) => {
     if (route.request().method() === "GET") {
       return route.fulfill({ status: 200, contentType: "application/json", body: "[]" });
@@ -122,7 +125,7 @@ test("landing document defers agent administration and version inventory code", 
 
   const beforeAgents = requestedJs.length;
   await openAgentDirectory(page);
-  await expect(page.getByText("Create your first agent")).toBeVisible();
+  await expect(page.getByText("Create your first co-worker")).toBeVisible();
   await page.waitForLoadState("networkidle");
   const agentsChunks = jsAssetNames(requestedJs.slice(beforeAgents)).filter(
     (name) => !htmlChunks.includes(name),

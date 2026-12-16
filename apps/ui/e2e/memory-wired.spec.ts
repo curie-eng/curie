@@ -127,7 +127,7 @@ async function stubApi(page: Page, rules: Rule[]) {
 async function openMemory(page: Page) {
   await page.goto("/?api=1");
   await page.getByRole("navigation").getByRole("button", { name: "Co-workers" }).click();
-  await page.getByRole("button", { name: "Open deal-desk" }).click();
+  await page.getByRole("button", { name: /^(Open|Inspect) deal-desk$/ }).click();
   await page.locator(".app-main").getByRole("button", { name: "Memory", exact: true }).click();
   await expect(page.getByRole("group", { name: "Memory sections" })).toBeVisible();
 }

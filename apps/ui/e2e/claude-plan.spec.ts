@@ -177,11 +177,11 @@ test.describe("claude_plan", () => {
     await expect(page.getByText("Organization name")).toBeVisible();
 
     await page.getByRole("button", { name: "Claude plan" }).click();
-    await expect(page).toHaveURL(/\/settings\/claude-plan$/);
+    await expect(page).toHaveURL(/\/settings\/claude-plan(?:\?api=1)?$/);
     await expect(page.getByTestId("claude-plan-status")).toBeVisible();
 
     await page.getByRole("button", { name: "Overview" }).click();
-    await expect(page).toHaveURL(/\/$/);
+    await expect(page).toHaveURL(/\/(?:\?api=1)?$/);
     await page.goBack();
     await expect(page.getByTestId("claude-plan-status")).toBeVisible();
   });
@@ -192,7 +192,7 @@ test.describe("claude_plan", () => {
     await expect(page.getByTestId("claude-plan-status")).toBeVisible();
 
     await openAgentDirectory(page);
-    await expect(page.getByRole("heading", { name: "Agents", exact: true })).toBeVisible();
+    await expect(page.getByRole("heading", { name: "Co-workers", exact: true })).toBeVisible();
     await page.goBack();
     await expect(page.getByRole("heading", { name: "Co-workers", exact: true })).toBeVisible();
     await page.goBack();
@@ -201,11 +201,11 @@ test.describe("claude_plan", () => {
     await page.goForward();
     await expect(page.getByRole("heading", { name: "Co-workers", exact: true })).toBeVisible();
     await page.goForward();
-    await expect(page.getByRole("heading", { name: "Agents", exact: true })).toBeVisible();
-    await expect(page).toHaveURL(/\/$/);
+    await expect(page.getByRole("heading", { name: "Co-workers", exact: true })).toBeVisible();
+    await expect(page).toHaveURL(/\/(?:\?api=1)?$/);
 
     await page.reload();
-    await expect(page.getByRole("heading", { name: "Agents", exact: true })).toBeVisible();
+    await expect(page.getByRole("heading", { name: "Co-workers", exact: true })).toBeVisible();
     await page.goBack();
     await expect(page.getByRole("heading", { name: "Co-workers", exact: true })).toBeVisible();
   });

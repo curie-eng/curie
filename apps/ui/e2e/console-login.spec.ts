@@ -157,6 +157,7 @@ test("T13: a bad code shows the server's refusal and stays on the login screen",
 test("T14: a good code enters the console, posting only the code", async ({ page }) => {
   const h = await stubConsole(page, { signedIn: false });
   await page.route(/\/api\/agents(\?.*)?$/, (route) => json(route, 200, []));
+  await page.route(/\/api\/coworker-teams(?:\?.*)?$/, (route) => json(route, 200, { items: [] }));
   await recordApi(page, h);
 
   await page.goto("/?api=1");
