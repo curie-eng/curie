@@ -69,6 +69,15 @@ fn catalog_names() -> String {
 pub struct ProbeDecl {
     pub name: String,
     pub command: Vec<String>,
+    /// #6236 decision 5: the operator's publication authorization for this
+    /// probe ID. Omitted is false; validated as a boolean only. False is
+    /// carried by omission, and the flag is metadata, never build input.
+    #[serde(rename = "publicSafe", default, skip_serializing_if = "is_false")]
+    pub public_safe: bool,
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 /// The build input file (YAML or JSON): the inputs of a binding's `runner` block.
@@ -491,15 +500,30 @@ pub fn bake_definition(plan: &BakePlan) -> serde_json::Value {
 
 /// The content tag: `r-` plus 16 hex of the sha256 of every build input.
 /// Tool order in the input file is not an input; catalog order is.
+///
+/// `publicSafe` is publication metadata, not build or probe input, so the
+/// canonical probe list carries only each declared probe's name and argv.
+/// A declared Dockerfile still contributes its context digest, which covers
+/// every file Docker can read there (including the input file itself).
 pub fn input_tag(
     spec: &RepoRunnerSpec,
     dockerfile_digest: Option<&str>,
     base_digest: &str,
 ) -> String {
+    let probes: Vec<serde_json::Value> = spec
+        .probes
+        .iter()
+        .map(|probe| {
+            serde_json::json!({
+                "name": probe.name,
+                "command": probe.command,
+            })
+        })
+        .collect();
     let canonical = serde_json::json!({
         "catalog_version": CATALOG_VERSION,
         "entries": selected_entries(spec),
-        "probes": spec.probes,
+        "probes": probes,
         "dockerfile_digest": dockerfile_digest,
         "base_digest": base_digest,
         "catalog_dockerfile": catalog_dockerfile(spec),

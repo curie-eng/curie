@@ -68,10 +68,11 @@ fn spec(tools: &[&str]) -> RepoRunnerSpec {
 }
 
 fn probe(name: &str, command: &[&str]) -> ProbeDecl {
-    ProbeDecl {
-        name: name.to_string(),
-        command: command.iter().map(|c| c.to_string()).collect(),
-    }
+    serde_json::from_value(json!({
+        "name": name,
+        "command": command,
+    }))
+    .expect("probe JSON deserializes")
 }
 
 fn err_text<T>(result: anyhow::Result<T>) -> String {
@@ -303,6 +304,68 @@ fn spec_unknown_top_level_key_is_refused() {
         "probes:\n  - name: a\n    command: [a]\n    shell: true\n",
     ));
     assert!(msg.contains("shell"), "{msg}");
+}
+
+#[test]
+fn spec_probe_public_safe_is_an_optional_camel_case_boolean() {
+    // #6236 decision 5: omitted is false, explicit true and false are accepted,
+    // and false is carried by omission beside the probe ID.
+    let parsed = parse_spec(
+        "probes:\n  - name: clippy\n    command: [cargo, clippy]\n    publicSafe: true\n  - name: off\n    command: [off]\n    publicSafe: false\n  - name: omitted\n    command: [omitted]\n",
+    )
+    .expect("camelCase publicSafe parses");
+    assert_eq!(
+        serde_json::to_value(&parsed.probes).unwrap(),
+        json!([
+            {"name": "clippy", "command": ["cargo", "clippy"], "publicSafe": true},
+            {"name": "off", "command": ["off"]},
+            {"name": "omitted", "command": ["omitted"]},
+        ])
+    );
+
+    for invalid in ["\"yes\"", "1", "null", "[]", "{}"] {
+        let text = format!("probes:\n  - name: p\n    command: [p]\n    publicSafe: {invalid}\n");
+        let msg = err_text(parse_spec(&text));
+        assert!(
+            msg.contains("publicSafe") || msg.to_lowercase().contains("boolean"),
+            "invalid {invalid} must name the field or its boolean type: {msg}"
+        );
+    }
+
+    let snake = "probes:\n  - name: p\n    command: [p]\n    public_safe: true\n";
+    let msg = err_text(parse_spec(snake));
+    assert!(
+        msg.contains("public_safe"),
+        "snake_case must not be accepted in the chart-input shape: {msg}"
+    );
+}
+
+#[test]
+fn chart_runner_probe_schema_accepts_public_safe_and_refuses_snake_case() {
+    let values = load_json("charts/curie/values.schema.json");
+    let schema = json!({
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "definitions": values["definitions"].clone(),
+        "$ref": "#/definitions/runnerProbe",
+    });
+    let v = validator(&schema);
+    for accepted in [
+        json!({"name": "check", "command": ["check"]}),
+        json!({"name": "check", "command": ["check"], "publicSafe": true}),
+        json!({"name": "check", "command": ["check"], "publicSafe": false}),
+    ] {
+        let errors: Vec<String> = v.iter_errors(&accepted).map(|e| e.to_string()).collect();
+        assert!(errors.is_empty(), "{accepted}\n{errors:?}");
+    }
+    for refused in [
+        json!({"name": "check", "command": ["check"], "public_safe": true}),
+        json!({"name": "check", "command": ["check"], "publicSafe": "yes"}),
+        json!({"name": "check", "command": ["check"], "publicSafe": 1}),
+        json!({"name": "check", "command": ["check"], "publicSafe": null}),
+    ] {
+        let errors: Vec<String> = v.iter_errors(&refused).map(|e| e.to_string()).collect();
+        assert!(!errors.is_empty(), "{refused} must be refused");
+    }
 }
 
 fn write(path: &Path, body: &str) {
@@ -1064,6 +1127,62 @@ fn input_tag_is_stable_order_insensitive_and_input_sensitive() {
 }
 
 #[test]
+fn public_safe_changes_neither_tag_nor_probe_input() {
+    let base = digest('b');
+    let without = parse_spec("probes:\n  - name: tf\n    command: [terraform, version]\n")
+        .expect("baseline probe parses");
+    let with = parse_spec(
+        "probes:\n  - name: tf\n    command: [terraform, version]\n    publicSafe: true\n",
+    )
+    .expect("flagged probe parses");
+    assert_eq!(
+        input_tag(&without, None, &base),
+        input_tag(&with, None, &base),
+        "the publication flag is not image build input"
+    );
+    let df = digest('d');
+    assert_eq!(
+        input_tag(&without, Some(&df), &base),
+        input_tag(&with, Some(&df), &base),
+        "the publication flag is not image build input beside a Dockerfile digest"
+    );
+    assert_eq!(probe_runs(&without), probe_runs(&with));
+    let without_input = probe_input(&finalize_dockerfile(&without));
+    let with_input = probe_input(&finalize_dockerfile(&with));
+    assert_eq!(without_input, with_input);
+    assert!(!with_input.to_string().contains("publicSafe"));
+    assert!(!with_input.to_string().contains("public_safe"));
+}
+
+#[test]
+fn public_safe_custom_dockerfile_context_digest_still_covers_runner_yaml() {
+    use curie::connector_build::{source_digest_of, ConnectorBuildDecl};
+
+    let tmp = tempfile::tempdir().unwrap();
+    write(&tmp.path().join("Dockerfile"), GOOD_DOCKERFILE);
+    let spec_path = tmp.path().join("runner.yaml");
+    let decl = ConnectorBuildDecl {
+        context: ".".into(),
+        dockerfile: "Dockerfile".into(),
+        platforms: PLATFORMS.iter().map(|p| p.to_string()).collect(),
+    };
+    write(
+        &spec_path,
+        "tools: [uv]\nprobes:\n  - name: p\n    command: [p]\n",
+    );
+    let before = source_digest_of(tmp.path(), &decl).unwrap();
+    write(
+        &spec_path,
+        "tools: [uv]\nprobes:\n  - name: p\n    command: [p]\n    publicSafe: true\n",
+    );
+    let after = source_digest_of(tmp.path(), &decl).unwrap();
+    assert_ne!(
+        before, after,
+        "with a custom Dockerfile the build context still hashes runner.yaml because Docker can read it"
+    );
+}
+
+#[test]
 fn bare_digest_strips_the_repository_and_tag() {
     let d = digest('a');
     assert_eq!(bare_digest(&format!("ghcr.io/acme/runner@{d}")).unwrap(), d);
@@ -1187,6 +1306,11 @@ fn repository_runner_validator() -> jsonschema::Validator {
     validator(&schema)
 }
 
+fn repo_runner_build_validator() -> jsonschema::Validator {
+    let schema = load_json("cli/schema/repo-runner-build.schema.json");
+    validator(&schema)
+}
+
 fn output(dockerfile: Option<String>, probes: Vec<ProbeDecl>) -> RepoRunnerBuildOutput {
     RepoRunnerBuildOutput {
         runner: RunnerRecord {
@@ -1237,6 +1361,44 @@ fn receipt_runner_block_is_the_helm_repository_runner_shape() {
     );
     let errors: Vec<String> = v.iter_errors(runner).map(|e| e.to_string()).collect();
     assert!(errors.is_empty(), "{runner}\n{errors:?}");
+}
+
+#[test]
+fn receipt_carries_public_safe_with_the_probe_id_and_validates_both_schemas() {
+    let public: ProbeDecl = serde_json::from_str(
+        r#"{"name":"cargo-clippy","command":["cargo","clippy"],"publicSafe":true}"#,
+    )
+    .expect("camelCase publicSafe parses into a probe");
+    let private: ProbeDecl =
+        serde_json::from_str(r#"{"name":"private","command":["private"],"publicSafe":false}"#)
+            .expect("explicit false parses into a probe");
+    let omitted: ProbeDecl = serde_json::from_str(r#"{"name":"omitted","command":["omitted"]}"#)
+        .expect("omitted publicSafe parses into a probe");
+
+    let receipt = serde_json::to_value(output(
+        Some("ci/Dockerfile.runner".into()),
+        vec![public, private, omitted],
+    ))
+    .unwrap();
+    let runner = &receipt["runner"];
+    assert_eq!(
+        runner["probes"],
+        json!([
+            {"name": "cargo-clippy", "command": ["cargo", "clippy"], "publicSafe": true},
+            {"name": "private", "command": ["private"]},
+            {"name": "omitted", "command": ["omitted"]},
+        ])
+    );
+    let runner_errors: Vec<String> = repository_runner_validator()
+        .iter_errors(runner)
+        .map(|e| e.to_string())
+        .collect();
+    assert!(runner_errors.is_empty(), "{runner}\n{runner_errors:?}");
+    let receipt_errors: Vec<String> = repo_runner_build_validator()
+        .iter_errors(&receipt)
+        .map(|e| e.to_string())
+        .collect();
+    assert!(receipt_errors.is_empty(), "{receipt}\n{receipt_errors:?}");
 }
 
 // ---------------------------------------------------------------------------
