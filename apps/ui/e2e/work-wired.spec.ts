@@ -104,18 +104,18 @@ test("the Work board shows four lanes with counts and cards", async ({ page }, t
   await expect(lanes).toHaveCount(4);
   await expect(lanes.nth(0)).toHaveAttribute("aria-label", "Queued");
   await expect(lanes.nth(1)).toHaveAttribute("aria-label", "Working");
-  await expect(lanes.nth(2)).toHaveAttribute("aria-label", "Waiting on people");
+  await expect(lanes.nth(2)).toHaveAttribute("aria-label", "Needs human input");
   await expect(lanes.nth(3)).toHaveAttribute("aria-label", "Completed");
   await expect(page.getByTestId("work-count-queued")).toHaveText("1");
   await expect(page.getByTestId("work-count-working")).toHaveText("1");
-  await expect(page.getByTestId("work-count-waiting-on-people")).toHaveText("2");
-  await expect(page.getByTestId("work-count-completed")).toHaveText("3");
+  await expect(page.getByTestId("work-count-waiting-on-people")).toHaveText("3");
+  await expect(page.getByTestId("work-count-completed")).toHaveText("2");
 
   const completed = page.getByTestId("work-lane-completed");
   await expect(completed.getByText("Pull request #5001 opened")).toBeVisible();
-  await expect(completed.getByText("Failed", { exact: true })).toBeVisible();
+  await expect(page.getByTestId("work-lane-waiting-on-people").getByText("Failed", { exact: true })).toBeVisible();
   await expect(completed.getByText("Cancelled", { exact: true })).toBeVisible();
-  await expect(page.getByTestId("work-types-card")).toHaveText("Work types: not recorded");
+  await expect(page.getByTestId("work-types-card")).toHaveCount(0);
 
   const shot = testInfo.outputPath("work-board.png");
   await page.screenshot({ path: shot, fullPage: true });

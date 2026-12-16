@@ -18,6 +18,7 @@ const CRUMB: Record<Nav, string> = {
   work: "Work",
   autonomy: "Autonomy",
   "co-workers": "Co-workers",
+  cost: "Co-worker costs",
   team: "Team setup",
   communication: "Connections",
   memory: "Memory",

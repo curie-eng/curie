@@ -1,3 +1,4 @@
+import { openAgentDirectory, openApprovals, openVersionInventory } from "./support/consoleNavigation";
 import { test, expect, type Page } from "@playwright/test";
 import { stubConsoleSession } from "./support/consoleSession";
 
@@ -95,7 +96,7 @@ test("create-agent -> the real agent appears in the list with its channel, hones
   await expect(page.getByText(/replied to its first ping in 42ms/)).toHaveCount(0);
 
   // the real agent now shows in the Agents list with its channel id
-  await page.getByRole("navigation").getByText("Agents", { exact: true }).click();
+  await openAgentDirectory(page);
   const nameCell = page.getByTestId("agent-card-name").filter({ hasText: "support-bot" });
   await expect(nameCell).toBeVisible();
   await expect(page.getByText("C01SUPPORT").first()).toBeVisible();
@@ -142,8 +143,12 @@ test("a channel copied with surrounding spaces is trimmed before it is stored", 
 test("no fixture agent (deal-desk) leaks anywhere in wired mode", async ({ page }) => {
   await stubBackend(page);
   await page.goto("/?api=1");
-  for (const nav of ["Overview", "Agents", "Evals", "Versions", "Connections", "Approvals"]) {
-    await page.getByRole("navigation").getByText(nav, { exact: true }).click();
+  for (const nav of ["Overview", "Work", "Autonomy", "Co-workers", "Team setup", "Connections", "Memory", "Settings"]) {
+    await page.getByRole("navigation").getByRole("button", { name: nav, exact: true }).click();
+    await expect(page.getByText("deal-desk")).toHaveCount(0);
+  }
+  for (const open of [openAgentDirectory, openVersionInventory, openApprovals]) {
+    await open(page);
     await expect(page.getByText("deal-desk")).toHaveCount(0);
   }
 });

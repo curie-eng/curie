@@ -1,3 +1,4 @@
+import { openAgentDirectory } from "./support/consoleNavigation";
 import { test, expect, type Page } from "@playwright/test";
 import { SESSION_EXPIRES_AT, stubConsoleSession } from "./support/consoleSession";
 
@@ -96,7 +97,7 @@ test("open an agent, edit its skill, and deploy a new version", async ({ page })
   await stubAgentDetail(page, rec);
 
   await page.goto("/?api=1");
-  await page.getByRole("navigation").getByText("Agents", { exact: true }).click();
+  await openAgentDirectory(page);
 
   // Open the agent from the list.
   await page.getByTestId("agent-card-name").click();
@@ -153,7 +154,7 @@ test("a deploy keeps its starting principal after the console adopts another ses
 
   await page.goto("/?api=1");
   await expect(page.getByTestId("console-principal")).toHaveText(alice.display_name);
-  await page.getByRole("navigation").getByText("Agents", { exact: true }).click();
+  await openAgentDirectory(page);
   await page.getByTestId("agent-card-name").click();
   await page.getByTestId("skill-editor").fill(SKILL_V1 + "\nAuto-approve up to 20%.");
 
@@ -194,7 +195,7 @@ test("a two-binding agent renders both addresses", async ({ page }) => {
   await page.route("**/api/deployments*", (route) => json(route, 200, []));
 
   await page.goto("/?api=1");
-  await page.getByRole("navigation").getByText("Agents", { exact: true }).click();
+  await openAgentDirectory(page);
 
   await expect(page.getByText("C0EXAMPLE1").first()).toBeVisible();
   await expect(page.getByText("C0EXAMPLE2").first()).toBeVisible();
@@ -219,7 +220,7 @@ test("adding Discord implicitly opts the same agent into multiple surfaces", asy
   await page.route("**/api/agents", (route) => json(route, 200, [AGENT]));
 
   await page.goto("/?api=1");
-  await page.getByRole("navigation").getByText("Agents", { exact: true }).click();
+  await openAgentDirectory(page);
   await page.getByTestId("agent-card-name").click();
   await page.getByTestId("surface-kind-new").fill("discord");
   await page.getByTestId("surface-address-new").fill("111111111111111111");
@@ -251,7 +252,7 @@ test("an agent whose active version has no bundle shows an honest empty state", 
   await page.route("**/api/agents", (route) => json(route, 200, [AGENT]));
 
   await page.goto("/?api=1");
-  await page.getByRole("navigation").getByText("Agents", { exact: true }).click();
+  await openAgentDirectory(page);
   await page.getByTestId("agent-card-name").click();
 
   await expect(page.getByTestId("agent-detail-nobundle")).toBeVisible();

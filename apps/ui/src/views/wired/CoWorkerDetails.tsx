@@ -15,9 +15,10 @@ import { WiredMemoryPage } from "./WiredMemoryPage";
 import { WiredAgentFactoryProgress } from "./WiredAgentFactoryProgress";
 import { WiredFactoryOnItsOwn } from "./WiredFactoryOnItsOwn";
 import { EvalResultsMatrix } from "./WiredEvals";
+import { RealCost } from "../obs/RealCost";
 
-type DetailTab = "overview" | "agent-logic" | "evals" | "sandbox" | "communication" | "schedules" | "memory" | "versions";
-const DETAIL_TABS = [["overview", "Overview"], ["agent-logic", "Agent logic"], ["evals", "Evals"], ["sandbox", "Sandbox"], ["communication", "Communication"], ["schedules", "Schedules"], ["memory", "Memory"], ["versions", "Versions"]] as const;
+type DetailTab = "overview" | "agent-logic" | "evals" | "sandbox" | "communication" | "schedules" | "memory" | "versions" | "cost";
+const DETAIL_TABS = [["overview", "Overview"], ["agent-logic", "Agent logic"], ["evals", "Evals"], ["sandbox", "Sandbox"], ["communication", "Communication"], ["schedules", "Schedules"], ["memory", "Memory"], ["versions", "Versions"], ["cost", "Cost"]] as const;
 const EMPTY_FILES: BundleFile[] = [];
 
 export function bundleManifest(files: BundleFile[]): { name?: string; description?: string } | null {
@@ -285,5 +286,6 @@ export function CoWorkerDetails({ team, agentId, onBack }: { team: CoworkerTeam;
     {tab === "schedules" ? <div style={{ display: "grid", gap: 13 }}><p style={{ color: C.muted, fontSize: 12, margin: 0 }}>Watched CI workflows and scheduled tasks for this co-worker.</p><WiredFactoryOnItsOwn agentId={agentId} /></div> : null}
     {tab === "memory" ? <WiredMemoryPage agentId={agentId} /> : null}
     {tab === "versions" ? <VersionsTable agentId={agentId} /> : null}
+    {tab === "cost" ? <RealCost agentId={agentId} /> : null}
   </div>;
 }

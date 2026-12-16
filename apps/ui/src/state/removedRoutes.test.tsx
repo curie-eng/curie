@@ -9,7 +9,7 @@ import { getAgents, getConfig, getConsoleSession, listApprovals, listCoworkerTea
 import type { Nav } from "./types";
 
 // The Traces, Logs, Metrics and Usage views were removed from the console. The
-// old Observability page now opens as Approvals (Approvals and Cost tabs) under
+// old Observability page now opens as Approvals under
 // the same nav key, so a saved entry that named it lands there. Any other removed
 // route has no page and must land on Overview, never on a blank page or an error.
 
@@ -90,19 +90,19 @@ describe("the old Observability nav key", () => {
     renderApp();
     const nav = await screen.findByRole("navigation");
     await waitFor(() => expect(within(nav).queryByText("Approvals")).toBeNull());
-    expect(await screen.findByText(/Resolve durable approvals/)).toBeInTheDocument();
+    expect(await screen.findByText(/Review and resolve durable requests/)).toBeInTheDocument();
     expect(screen.queryByText(/OpenTelemetry traces/)).toBeNull();
   });
 
-  it("the page has only the Approvals and Cost tabs", async () => {
+  it("the page keeps approvals and does not expose agent cost at team level", async () => {
     window.history.replaceState({ nav: "observability" }, "", "/");
     renderApp();
-    await screen.findByText(/Resolve durable approvals/);
+    await screen.findByText(/Review and resolve durable requests/);
     const main = document.querySelector(".app-main") as HTMLElement;
     const tabs = within(main).getAllByRole("button").map((b) => b.textContent);
     for (const gone of ["Traces", "Metrics", "Logs", "Usage"]) expect(tabs).not.toContain(gone);
-    expect(tabs).toContain("Approvals");
-    expect(tabs).toContain("Cost");
+    expect(within(main).getByText("Approvals")).toBeInTheDocument();
+    expect(tabs).not.toContain("Cost");
   });
 });
 

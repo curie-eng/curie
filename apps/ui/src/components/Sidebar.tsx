@@ -107,7 +107,9 @@ export function Sidebar() {
       ) : null}
       <nav className="app-nav" style={{ display: "flex", flexDirection: "column", gap: 2 }}>
         {ITEMS.map(([id, label]) => {
-          const active = state.nav === id && !state.agentDetail;
+          const active = (state.nav === id ||
+            (id === "work" && ["factory", "work-items", "observability"].includes(state.nav)) ||
+            (id === "co-workers" && ["agents", "versions", "cost"].includes(state.nav))) && !state.agentDetail;
           const badge = badges[id];
           return (
             <button

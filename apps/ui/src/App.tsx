@@ -38,6 +38,9 @@ const WiredEvals = lazy(() =>
 const WiredVersions = lazy(() =>
   import("./views/wired/WiredVersions").then((m) => ({ default: m.WiredVersions })),
 );
+const RealCost = lazy(() =>
+  import("./views/obs/RealCost").then((m) => ({ default: m.RealCost })),
+);
 
 // The console is always backed by the live API. Each nav renders its
 // backend-driven view; views that are not wired yet render an honest
@@ -61,6 +64,8 @@ function Main() {
       return <WiredTeamSetup mode="autonomy" />;
     case "co-workers":
       return <WiredTeamSetup mode="coworkers" />;
+    case "cost":
+      return <><h1 style={{ fontSize: 23, margin: "0 0 18px" }}>Co-worker costs</h1><RealCost /></>;
     case "team":
       return <WiredTeamSetup />;
     case "memory":

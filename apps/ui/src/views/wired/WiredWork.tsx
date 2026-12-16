@@ -7,6 +7,7 @@ import { FactoryDetail } from "./FactoryDetail";
 import { ExtLink, OriginChip, REFETCH_MS, STAGE_COLOR, StatePill, issueRef } from "./factoryParts";
 import { useFactoryAgent } from "./useFactoryAgent";
 import { useOptionalTeam } from "../../state/team";
+import { useStore } from "../../state/store";
 import { WORK_STATUSES, isDimmed, sourceText, triggerLabel, workOutcome, workStatus } from "./workStatus";
 
 // Work: one board of an agent's work items in four statuses. Status and outcome
@@ -18,6 +19,7 @@ const FILTER_STYLE = { background: C.input, border: "1px solid " + C.border, bor
 const ALL = "all";
 
 export function WiredWork() {
+  const { dispatch } = useStore();
   const { agents, agentId, pick } = useFactoryAgent();
   const teamSelection = useOptionalTeam();
   const team = teamSelection?.team;
@@ -127,6 +129,10 @@ export function WiredWork() {
           <button type="button" aria-pressed={view === "board"} onClick={() => setView("board")} style={{ ...FILTER_STYLE, border: 0, color: view === "board" ? C.brand : C.muted, background: view === "board" ? C.input : "transparent" }}>Board</button>
           <button type="button" aria-pressed={view === "list"} onClick={() => setView("list")} style={{ ...FILTER_STYLE, border: 0, color: view === "list" ? C.brand : C.muted, background: view === "list" ? C.input : "transparent" }}>List</button>
         </div>
+      </div>
+      <div style={{ display: "flex", gap: 14, marginBottom: 14, fontSize: 12 }}>
+        <button type="button" onClick={() => dispatch({ type: "go", nav: "observability" })} style={{ border: 0, background: "none", padding: 0, color: C.link, cursor: "pointer" }}>Approvals →</button>
+        <button type="button" onClick={() => dispatch({ type: "go", nav: "factory" })} style={{ border: 0, background: "none", padding: 0, color: C.link, cursor: "pointer" }}>Detailed work activity →</button>
       </div>
       {activeFilters || search ? <div aria-label="Active filters" style={{ display: "flex", gap: 6, flexWrap: "wrap", alignItems: "center", marginBottom: 16 }}>
         {statusFilter !== ALL ? <FilterChip label={`Status: ${WORK_STATUSES.find((status) => status.id === statusFilter)?.label ?? statusFilter}`} onClear={() => setStatusFilter(ALL)} /> : null}

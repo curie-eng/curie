@@ -570,7 +570,7 @@ describe("Co-workers page", () => {
     serve([team()]);
     renderPage("coworkers");
     await screen.findByTestId("team-coworkers");
-    expect(screen.getByText("1 active")).toBeInTheDocument();
+    expect(screen.getByText("1 assigned to this team")).toBeInTheDocument();
     expect(screen.getAllByRole("columnheader").map((cell) => cell.textContent)).toEqual(["Co-worker", "Purpose", "Deployed agent", "Channels", "Sandbox"]);
     expect(screen.getByTestId("team-member")).toHaveTextContent("builder");
     expect(screen.getByTestId("team-member")).not.toHaveTextContent("opus");

@@ -8,6 +8,7 @@ export type Nav =
   | "work"
   | "autonomy"
   | "co-workers"
+  | "cost"
   | "team"
   | "communication"
   | "memory"

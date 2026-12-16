@@ -22,6 +22,7 @@ const SHARED_NAV = new Set<string>([
   "work",
   "autonomy",
   "co-workers",
+  "cost",
   "team",
   "communication",
   "memory",

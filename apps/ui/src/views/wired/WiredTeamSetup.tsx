@@ -116,10 +116,13 @@ export function WiredTeamSetup({ mode = "setup" }: { mode?: "setup" | "coworkers
 
   return (
     <div data-testid="team-setup">
-      {mode !== "coworkers" ? <SectionTitle
+      {mode === "coworkers" ? !team ? <>
+        <SectionTitle title="Co-workers" sub="Inspect agents assigned to this team and manage agents across the installation." />
+        <AgentAdministration />
+      </> : null : <SectionTitle
         title={mode === "autonomy" ? "Autonomy" : "Team setup"}
         sub={mode === "autonomy" ? "Turn up or down how much this team may decide on its own, with a default and an override for each work type." : "Define the team's scope, work types, triggers, and policies."}
-      /> : null}
+      />}
       {teams.isLoading ? <Notice>Loading teams…</Notice> : null}
       {teams.error ? <Notice>{`Could not load teams: ${failure(teams.error)}`}</Notice> : null}
       {!teams.isLoading && !teams.error ? (
@@ -162,6 +165,15 @@ export function WiredTeamSetup({ mode = "setup" }: { mode?: "setup" | "coworkers
       ) : null}
     </div>
   );
+}
+
+function AgentAdministration() {
+  const { dispatch } = useStore();
+  return <div style={{ display: "flex", gap: 9, flexWrap: "wrap", marginBottom: 16 }}>
+    <Button label="Agent directory →" size="sm" variant="secondary" onClick={() => dispatch({ type: "go", nav: "agents" })} />
+    <Button label="Version inventory →" size="sm" variant="secondary" onClick={() => dispatch({ type: "go", nav: "versions" })} />
+    <Button label="All agent costs →" size="sm" variant="secondary" onClick={() => dispatch({ type: "go", nav: "cost" })} />
+  </div>;
 }
 
 function TeamPicker({
@@ -602,7 +614,11 @@ function RoutingTab({ team }: { team: CoworkerTeam }) {
 function CoWorkersPage({ team }: { team: CoworkerTeam }) {
   const [agentId, setAgentId] = useState<string | null>(null);
   const active = team.members.find((member) => member.agent_id === agentId);
-  return active ? <CoWorkerDetails key={active.agent_id} team={team} agentId={active.agent_id} onBack={() => setAgentId(null)} /> : <CoworkersTab team={team} onInspect={setAgentId} />;
+  return active ? <CoWorkerDetails key={active.agent_id} team={team} agentId={active.agent_id} onBack={() => setAgentId(null)} /> : <>
+    <SectionTitle title="Co-workers" sub="Inspect agents assigned to this team and manage agents across the installation." />
+    <AgentAdministration />
+    <CoworkersTab team={team} onInspect={setAgentId} />
+  </>;
 }
 
 const COWORKER_CELL: CSSProperties = { padding: "11px 9px", borderBottom: "1px solid " + C.border, verticalAlign: "top", fontSize: 12, color: C.text2 };
@@ -631,7 +647,7 @@ function CoworkersTab({ team, onInspect }: { team: CoworkerTeam; onInspect: (age
   const { agents } = useWired();
   return (
     <div data-testid="team-coworkers">
-      <SectionTitle title="Co-workers" sub="The active AI workers assigned to this team. Open one to inspect its agent logic, communication, and sandbox." right={<Chip color={C.brand}>{`${team.members.length} active`}</Chip>} />
+      <div style={{ marginBottom: 10 }}><Chip color={C.brand}>{`${team.members.length} assigned to this team`}</Chip></div>
       <Card><h2 style={{ margin: "0 0 14px", fontSize: 15, fontWeight: 550 }}>Active co-workers</h2>
         {team.members.length === 0 ? <Notice>No co-worker is assigned to this team.</Notice> : <div style={{ overflowX: "auto" }}><table style={{ width: "100%", minWidth: 900, tableLayout: "fixed", borderCollapse: "collapse", fontSize: 12 }}><colgroup><col style={{ width: "17%" }} /><col style={{ width: "35%" }} /><col style={{ width: "16%" }} /><col style={{ width: "16%" }} /><col style={{ width: "16%" }} /></colgroup><thead><tr>{["Co-worker", "Purpose", "Deployed agent", "Channels", "Sandbox"].map((heading) => <th key={heading} scope="col" style={{ textAlign: "left", color: C.muted, fontWeight: 500, padding: 9, borderBottom: "1px solid " + C.border }}>{heading}</th>)}</tr></thead><tbody>{team.members.map((member) => <CoWorkerRow key={member.agent_id} member={member} agent={agents.find((agent) => agent.id === member.agent_id)} onInspect={() => onInspect(member.agent_id)} />)}</tbody></table></div>}
       </Card>

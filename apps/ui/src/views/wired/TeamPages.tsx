@@ -4,6 +4,7 @@ import { useStore } from "../../state/store";
 import { useOptionalTeam } from "../../state/team";
 import { WiredConnections } from "./WiredStubs";
 import { trackerNames } from "./teamTrackers";
+import { WiredOverview } from "./WiredOverview";
 
 export function TeamOverview() {
   const selection = useOptionalTeam();
@@ -13,11 +14,17 @@ export function TeamOverview() {
   const scopes = (kind: "repository") => team?.scopes.filter((scope) => scope.resource_kind === kind) ?? [];
   const ownerNames = team?.owners.map((owner) => owner.display_name || owner.email || owner.principal_id).join(", ");
   const go = (nav: "team" | "work" | "autonomy" | "co-workers") => dispatch({ type: "go", nav });
+  if (!team) {
+    return <>
+      {selection?.error ? <Notice>{`Could not load teams: ${selection.error}`}</Notice> : null}
+      {!selection?.loading && !selection?.error ? <Notice>No co-worker team yet. Create one in Team setup.</Notice> : null}
+      <WiredOverview />
+    </>;
+  }
   return <div>
     <SectionTitle title={team ? team.name : "Overview"} sub="A team of AI co-workers that finds, performs, and delivers work." />
     {selection?.loading ? <Notice>Loading team…</Notice> : null}
     {selection?.error ? <Notice>{`Could not load teams: ${selection.error}`}</Notice> : null}
-    {!selection?.loading && !selection?.error && !team ? <Notice>No co-worker team yet. Create one in Team setup.</Notice> : null}
     {team ? <>
       <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(180px, 1fr))", gap: 12, marginBottom: 16 }}>
         {[
