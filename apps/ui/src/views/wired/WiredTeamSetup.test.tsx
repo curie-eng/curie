@@ -576,6 +576,7 @@ describe("Co-workers page", () => {
     expect(screen.getByTestId("team-member")).not.toHaveTextContent("opus");
     expect(screen.queryByText("Assign a co-worker")).toBeNull();
     expect(screen.queryByRole("button", { name: "Unassign" })).toBeNull();
+    expect(screen.queryByRole("button", { name: /Agent directory|Version inventory|All agent costs/ })).toBeNull();
     await user.click(screen.getByRole("button", { name: "Open builder" }));
     expect(screen.getByTestId("coworker-detail")).toHaveTextContent("Current deployment");
     expect(screen.getByText("ag-1")).toBeInTheDocument();

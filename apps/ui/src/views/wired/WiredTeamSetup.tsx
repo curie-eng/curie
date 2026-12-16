@@ -116,10 +116,7 @@ export function WiredTeamSetup({ mode = "setup" }: { mode?: "setup" | "coworkers
 
   return (
     <div data-testid="team-setup">
-      {mode === "coworkers" ? !team ? <>
-        <SectionTitle title="Co-workers" sub="Inspect agents assigned to this team and manage agents across the installation." />
-        <AgentAdministration />
-      </> : null : <SectionTitle
+      {mode === "coworkers" ? !team ? <SectionTitle title="Co-workers" sub="Inspect agents assigned to this team." /> : null : <SectionTitle
         title={mode === "autonomy" ? "Autonomy" : "Team setup"}
         sub={mode === "autonomy" ? "Turn up or down how much this team may decide on its own, with a default and an override for each work type." : "Define the team's scope, work types, triggers, and policies."}
       />}
@@ -165,15 +162,6 @@ export function WiredTeamSetup({ mode = "setup" }: { mode?: "setup" | "coworkers
       ) : null}
     </div>
   );
-}
-
-function AgentAdministration() {
-  const { dispatch } = useStore();
-  return <div style={{ display: "flex", gap: 9, flexWrap: "wrap", marginBottom: 16 }}>
-    <Button label="Agent directory →" size="sm" variant="secondary" onClick={() => dispatch({ type: "go", nav: "agents" })} />
-    <Button label="Version inventory →" size="sm" variant="secondary" onClick={() => dispatch({ type: "go", nav: "versions" })} />
-    <Button label="All agent costs →" size="sm" variant="secondary" onClick={() => dispatch({ type: "go", nav: "cost" })} />
-  </div>;
 }
 
 function TeamPicker({
@@ -615,8 +603,7 @@ function CoWorkersPage({ team }: { team: CoworkerTeam }) {
   const [agentId, setAgentId] = useState<string | null>(null);
   const active = team.members.find((member) => member.agent_id === agentId);
   return active ? <CoWorkerDetails key={active.agent_id} team={team} agentId={active.agent_id} onBack={() => setAgentId(null)} /> : <>
-    <SectionTitle title="Co-workers" sub="Inspect agents assigned to this team and manage agents across the installation." />
-    <AgentAdministration />
+    <SectionTitle title="Co-workers" sub="Inspect agents assigned to this team." />
     <CoworkersTab team={team} onInspect={setAgentId} />
   </>;
 }
