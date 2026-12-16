@@ -124,7 +124,7 @@ test("open an agent, edit its skill, and deploy a new version", async ({ page })
   // Back returns to the Agents list it was opened from (not Overview).
   await page.getByRole("button", { name: "← Agents" }).click();
   await expect(page.getByTestId("agent-card-name")).toBeVisible();
-  await expect(page.getByRole("button", { name: "New agent" })).toBeVisible();
+  await expect(page.getByRole("button", { name: "Create co-worker" })).toBeVisible();
 });
 
 test("a deploy keeps its starting principal after the console adopts another session", async ({ page }) => {

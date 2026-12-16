@@ -215,6 +215,9 @@ describe("Scope tab", () => {
     await screen.findByTestId("team-members");
     await user.click(screen.getByRole("button", { name: "Create co-worker" }));
     expect(screen.getByRole("heading", { name: "Create co-worker" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /Team co-worker/ })).toHaveAttribute("aria-pressed", "true");
+    await user.click(screen.getByRole("button", { name: /SRE triage/ }));
+    expect((screen.getByTestId("skill-editor") as HTMLTextAreaElement).value).toContain("Investigates and routes production incidents");
     await user.type(screen.getByTestId("agent-channel"), "C0123ABCD");
     await user.click(screen.getByRole("button", { name: "Deploy" }));
     await waitFor(() => expect(patchCoworkerTeam).toHaveBeenCalledWith("team-1", { expected_version: 1, member_agent_ids: ["ag-1", "ag-new"] }));

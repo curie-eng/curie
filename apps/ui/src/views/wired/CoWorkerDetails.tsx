@@ -185,7 +185,7 @@ export function CoWorkerDetails({ team, agentId, onBack }: { team: CoworkerTeam 
 
   if (bundleView) return <div data-testid="coworker-bundle">
     <button type="button" onClick={() => { setBundleView(null); setBundleEditing(false); }} style={{ display: "block", border: 0, padding: 0, marginBottom: 15, background: "none", color: C.link, fontSize: 12, cursor: "pointer" }}>{bundleView.from === "evals" ? "← Evals" : "← Agent logic"}</button>
-    <SectionTitle title={`${member?.agent_name ?? agent?.name ?? "Co-worker"} · deployed bundle`} sub={bundleEditing ? "Edit a skill and deploy it as a new version." : "Browse the files stored with the active agent version."} eyebrow={team ? undefined : "Installation · Co-workers"} right={<DetailBadge tone={deployment ? "green" : "amber"}>{deployment ? `Deployed ${version?.version_label ?? "version"}` : "No active deployment"}</DetailBadge>} />
+    <SectionTitle title={`${member?.agent_name ?? agent?.name ?? "Co-worker"} · deployed bundle`} sub={bundleEditing ? "Edit a skill and deploy it as a new version." : "Browse the files stored with the active co-worker version."} eyebrow={team ? undefined : "Installation · Co-workers"} right={<DetailBadge tone={deployment ? "green" : "amber"}>{deployment ? `Deployed ${version?.version_label ?? "version"}` : "No active deployment"}</DetailBadge>} />
     {bundleEditing ? <><BundleLink onClick={() => setBundleEditing(false)}>← Browse files</BundleLink><WiredAgentDetail agentIdOverride={agentId} variant="bundle" /></> : <><div style={{ marginBottom: 12 }}><BundleLink onClick={() => setBundleEditing(true)}>Edit skills and deploy new version →</BundleLink></div><WiredFactoryAgent key={`${bundleView.path ?? "all"}:${bundleView.caseId ?? ""}`} agentId={agentId} initialPath={bundleView.path} initialCaseId={bundleView.caseId} showSummary={false} /></>}
   </div>;
 
@@ -197,7 +197,7 @@ export function CoWorkerDetails({ team, agentId, onBack }: { team: CoworkerTeam 
     {tab === "overview" ? <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(320px, 1fr))", gap: 15 }}>
       <DetailCard title="Current deployment">
         <Fact label="Status" value={<DetailBadge tone={deployment ? "green" : "amber"}>{deployment ? "Active" : "No active deployment"}</DetailBadge>} />
-        <Fact label="Agent version" value={deployment ? version?.version_label ?? "Version label unavailable" : "Not deployed"} />
+        <Fact label="Deployed version" value={deployment ? version?.version_label ?? "Version label unavailable" : "Not deployed"} />
         <Fact label="Team" value={member && team ? team.name : "Not assigned to a team"} />
         <Fact label="Co-worker ID" value={<span style={{ display: "inline-flex", alignItems: "center", gap: 8 }}><code style={{ fontFamily: C.mono, fontSize: 11 }}>{agentId}</code><button type="button" aria-label="Copy co-worker ID" title="Copy co-worker ID" onClick={() => { void navigator.clipboard.writeText(agentId).then(() => { setIdCopied(true); window.setTimeout(() => setIdCopied(false), 2000); }); }} style={{ border: 0, background: "none", color: C.link, cursor: "pointer", fontSize: 15, padding: 2 }}>⧉</button>{idCopied ? <span style={{ color: C.muted, fontSize: 11 }}>Copied</span> : null}</span>} />
         <div style={{ borderTop: `1px solid ${C.border}`, paddingTop: 12, marginTop: 10 }}>
@@ -234,7 +234,7 @@ export function CoWorkerDetails({ team, agentId, onBack }: { team: CoworkerTeam 
       <Tabs tabs={[["cases", "Cases"], ["results", "Results"]] as const} active={evalView} onSelect={setEvalView} />
       {evalView === "cases" ? <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(320px, 1fr))", gap: 15 }}>
       <DetailCard title="Evaluation suites">
-        <p style={{ color: C.text2, fontSize: 12, lineHeight: 1.55, margin: "0 0 13px" }}>Versioned with the deployed agent definition. Select a suite to inspect its cases.</p>
+        <p style={{ color: C.text2, fontSize: 12, lineHeight: 1.55, margin: "0 0 13px" }}>Versioned with the deployed co-worker definition. Select a suite to inspect its cases.</p>
         {evalSuites.length ? evalSuites.map((item) => <button key={item.path} type="button" aria-pressed={suite?.path === item.path} onClick={() => setSelectedSuitePath(item.path)} style={{ display: "block", width: "100%", textAlign: "left", background: C.input, border: `1px solid ${suite?.path === item.path ? C.brand : C.border}`, borderRadius: 9, color: C.text, padding: 13, marginTop: 9, cursor: "pointer" }}>
           <strong style={{ display: "block", fontSize: 12 }}>{item.name}</strong>
           <small style={{ display: "block", color: C.muted, fontSize: 11, marginTop: 5, lineHeight: 1.4 }}>{item.path} · {item.cases.length} {item.cases.length === 1 ? "case" : "cases"}</small>

@@ -7,16 +7,7 @@ import { useWired } from "../../state/wired";
 import { createAgent, createVersion, getExpectedPrincipal, uploadBundle, BundleValidationError, SLACK_ADDRESS_RE } from "../../api/client";
 import { buildBundleZip } from "../../api/bundle";
 
-// The classic create-agent modal: template picker + skill.md editor + Deploy.
-// In wired mode Deploy creates the agent + version via B1, packages the editor's
-// skill.md into a plugin bundle, and PUTs it to B2, surfacing validator errors
-// inline. Without wiring it runs the fixture 700ms deploy (the H1a behavior).
-const TEMPLATES: [string, string, boolean][] = [
-  ["Deal desk approvals", "revenue guardrails", true],
-  ["SRE triage", "incident routing", false],
-  ["Analytics Q&A", "ask your metrics", false],
-  ["Blank skill.md", "start empty", false],
-];
+// Template selection fills the same skill.md that is packaged and uploaded.
 
 const SKILL = `---
 name: deal-desk
@@ -52,6 +43,45 @@ Describe the work this co-worker owns and the result it should deliver.
 Describe how it should perform the work, which tools it may use, and when it should ask a person.
 `;
 
+const TEMPLATES = [
+  { id: "team", label: "Team co-worker", description: "define assigned work", skill: TEAM_SKILL },
+  { id: "deal-desk", label: "Deal desk approvals", description: "revenue guardrails", skill: SKILL },
+  { id: "sre", label: "SRE triage", description: "incident routing", skill: `---
+name: sre-triage
+description: Investigates and routes production incidents
+---
+
+# When to run
+Start when an incident or alert is assigned to this co-worker.
+
+# Instructions
+- Gather the alert, recent changes, and relevant logs.
+- Summarize the likely cause and impact with links to the evidence.
+- Ask a person before making a production change.
+` },
+  { id: "analytics", label: "Analytics Q&A", description: "ask your metrics", skill: `---
+name: analytics-qa
+description: Answers questions using trusted metrics
+---
+
+# When to run
+Start when a teammate asks a question about a metric.
+
+# Instructions
+- Identify the metric definition and time period before querying data.
+- Show the source and any assumptions with the answer.
+- Say when the data is unavailable instead of guessing.
+` },
+  { id: "blank", label: "Blank skill.md", description: "minimal starting point", skill: `---
+name: new-skill
+description: Describe what this co-worker does
+---
+
+# Instructions
+Describe the work and how to complete it.
+` },
+] as const;
+
 export function NewAgentModal({ onCreated, onClose }: { onCreated?: (agentId: string) => void; onClose?: () => void } = {}) {
   const { state, dispatch } = useStore();
   const wired = useWired();
@@ -59,6 +89,7 @@ export function NewAgentModal({ onCreated, onClose }: { onCreated?: (agentId: st
   const [channel, setChannel] = useState("");
   const [model, setModel] = useState("");
   const [skill, setSkill] = useState(onCreated ? TEAM_SKILL : SKILL);
+  const [selectedTemplate, setSelectedTemplate] = useState(onCreated ? "team" : "deal-desk");
   const modelValue = model.trim();
   const channelValue = channel.trim();
   // The worker resolves an agent's binding against the Slack channel ID, not the
@@ -122,7 +153,7 @@ export function NewAgentModal({ onCreated, onClose }: { onCreated?: (agentId: st
       }}
     >
       <div style={{ padding: "18px 24px", borderBottom: "1px solid " + C.border, display: "flex", alignItems: "center" }}>
-        <h2 style={{ fontSize: 18, fontWeight: 500, margin: 0 }}>{onCreated ? "Create co-worker" : "New agent"}</h2>
+        <h2 style={{ fontSize: 18, fontWeight: 500, margin: 0 }}>Create co-worker</h2>
         <button
           type="button"
           onClick={() => onClose ? onClose() : dispatch({ type: "closeModal" })}
@@ -198,27 +229,33 @@ export function NewAgentModal({ onCreated, onClose }: { onCreated?: (agentId: st
             }}
           />
           <div style={{ fontSize: 11, color: C.muted, marginBottom: 20, lineHeight: 1.5 }}>
-            Optional. Sets <span style={{ fontFamily: C.mono }}>CURIE_MODEL</span> for this agent at boot. Leave blank
+            Optional. Sets <span style={{ fontFamily: C.mono }}>CURIE_MODEL</span> for this co-worker at boot. Leave blank
             to use the platform default model.
           </div>
           <label style={{ fontSize: 13, fontWeight: 500, display: "block", marginBottom: 8 }}>Template</label>
           <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 8 }}>
-            {TEMPLATES.map((t, i) => (
+            {TEMPLATES.map((template) => (
               <button
-                key={i}
+                key={template.id}
                 type="button"
+                aria-pressed={selectedTemplate === template.id}
+                onClick={() => {
+                  setSelectedTemplate(template.id);
+                  setSkill(template.skill);
+                  dispatch({ type: "clearDeployErrors" });
+                }}
                 style={{
                   textAlign: "left",
                   padding: "10px 11px",
                   borderRadius: 9,
                   cursor: "pointer",
-                  background: t[2] ? "rgba(62,207,142,.08)" : C.input,
-                  border: "1px solid " + (t[2] ? C.brand : C.border),
+                  background: selectedTemplate === template.id ? C.hover : C.input,
+                  border: "1px solid " + (selectedTemplate === template.id ? C.brand : C.border),
                   color: C.text,
                 }}
               >
-                <div style={{ fontSize: 12.5, fontWeight: 500, marginBottom: 2 }}>{t[0]}</div>
-                <div style={{ fontSize: 11, color: C.muted }}>{t[1]}</div>
+                <div style={{ fontSize: 12.5, fontWeight: 500, marginBottom: 2 }}>{template.label}</div>
+                <div style={{ fontSize: 11, color: C.muted }}>{template.description}</div>
               </button>
             ))}
           </div>
@@ -229,6 +266,7 @@ export function NewAgentModal({ onCreated, onClose }: { onCreated?: (agentId: st
             value={skill}
             onChange={(next) => {
               setSkill(next);
+              setSelectedTemplate("");
               dispatch({ type: "clearDeployErrors" });
             }}
           />
