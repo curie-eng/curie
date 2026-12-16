@@ -37,16 +37,16 @@ export const STATE_ROWS: Record<WorkItemState, StateRow> = {
   cancellation_requested: { status: "working", outcome: null },
   publishing: { status: "working", outcome: null },
   awaiting_approval: { status: "waiting-on-people", outcome: null },
-  completed_unpublished: { status: "waiting-on-people", outcome: () => "Completed without a pull request" },
+  completed_unpublished: { status: "completed", outcome: () => "Completed without a pull request" },
   published: { status: "completed", outcome: publishedOutcome },
-  failed: { status: "waiting-on-people", outcome: () => "Failed" },
-  expired: { status: "waiting-on-people", outcome: () => "Expired" },
+  failed: { status: "completed", outcome: () => "Failed" },
+  expired: { status: "completed", outcome: () => "Expired" },
   cancelled: { status: "completed", outcome: () => "Cancelled", dimmed: true },
 };
 
-// Needs human input includes approval and outstanding questions, as well as
-// unsuccessful terminal attempts that need a person's attention.
+// Terminal outcomes are complete even if an older row still has a waiting flag.
 export function workStatus(item: Pick<WorkItemOutcome, "state" | "waiting_on_people">): WorkStatusId {
+  if (["completed_unpublished", "published", "failed", "expired", "cancelled"].includes(item.state)) return "completed";
   if (item.state === "awaiting_approval" || item.waiting_on_people) return "waiting-on-people";
   return STATE_ROWS[item.state].status;
 }

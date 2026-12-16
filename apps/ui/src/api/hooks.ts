@@ -120,13 +120,13 @@ export function useEvalMatrix(suite: string, versions = 5): Async<EvalMatrix> {
 }
 
 // Fetch the per-agent cost report (total + daily points).
-export function useCost(agentId: string | null, range: { start?: string; end?: string } = {}): Async<CostReport> {
+export function useCost(agentId: string | null, range: { start?: string; end?: string } = {}): Async<CostReport> & { refetch: () => void } {
   const query = useQuery({
     queryKey: ["cost", agentId, range.start ?? null, range.end ?? null],
     enabled: !!agentId,
     queryFn: () => getCost(agentId!, range),
   });
-  return asyncFrom(!!agentId, query);
+  return { ...asyncFrom(!!agentId, query), refetch: query.refetch };
 }
 
 // ---- FX2: agent detail — versions + active version + bundle files ----

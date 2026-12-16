@@ -161,11 +161,11 @@ export function WiredWork() {
             <>
               {view === "board" ? <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(min(100%, 130px), 1fr))", gap: 12, marginBottom: 16 }}>
                 <WorkKpi label="In flight" value={queued + working} detail={`${working} working, ${queued} queued`} />
-                <WorkKpi label="Needs human input" value={waiting} detail={waiting ? "Questions, approvals, or failed work" : "nothing needs attention"} alert />
-                <WorkKpi label="Completed" value={completed} detail="completed work" />
+                <WorkKpi label="Needs human input" value={waiting} detail={waiting ? "Questions and approvals" : "nothing needs attention"} alert />
+                <WorkKpi label="Completed" value={completed} detail="Finished work and outcomes" />
               </div> : null}
               <div style={{ display: "flex", flexWrap: "wrap", gap: 16, alignItems: "flex-start" }}>
-                <div style={{ flex: "1 1 520px", minWidth: 0 }}>
+                <div style={{ flex: view === "board" ? "1 1 790px" : "1 1 520px", minWidth: 0, overflowX: "auto" }}>
                   {view === "board" ? <Board items={visible} selectedId={shownSelectedId} onSelect={setSelectedId} /> : <WorkList items={visible} selectedId={shownSelectedId} onSelect={setSelectedId} />}
                 </div>
                 <div style={{ flex: "0 1 420px", minWidth: 0, maxWidth: "100%", display: "grid", gap: 12 }}>
@@ -204,7 +204,7 @@ function Board({
   return (
     <div
       data-testid="work-board"
-      style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(min(100%, 120px), 1fr))", gap: 10 }}
+      style={{ display: "grid", gridTemplateColumns: "repeat(4, minmax(190px, 1fr))", gap: 10, minWidth: 790 }}
     >
       {WORK_STATUSES.map((status) => {
         const lane = items.filter((i) => workStatus(i) === status.id);
@@ -260,7 +260,7 @@ function WorkCard({ item, selected, onSelect }: { item: WorkItemOutcome; selecte
           onSelect(item.id);
         }
       }}
-      style={{ background: C.card, border: "1px solid " + (selected ? C.brand : C.border), boxShadow: selected ? `inset 0 0 0 1px ${C.brand}` : undefined, borderRadius: 10, padding: 10, marginBottom: 8, cursor: "pointer", color: C.text, fontSize: 13, overflowWrap: "anywhere", opacity: isDimmed(item) ? 0.6 : 1 }}
+      style={{ background: C.card, border: "1px solid " + (selected ? C.brand : C.border), boxShadow: selected ? `inset 0 0 0 1px ${C.brand}` : undefined, borderRadius: 10, padding: 10, marginBottom: 8, cursor: "pointer", color: C.text, fontSize: 13, overflowWrap: "break-word", wordBreak: "normal", opacity: isDimmed(item) ? 0.6 : 1 }}
     >
         <ExtLink href={item.tracker.url} style={{ fontFamily: C.mono, fontSize: 11 }}>{ref}</ExtLink>
         <div style={{ margin: "4px 0 8px", lineHeight: 1.35 }}>{item.title ?? ref}</div>
@@ -272,7 +272,7 @@ function WorkCard({ item, selected, onSelect }: { item: WorkItemOutcome; selecte
         )}
         {stages.length > 0 ? <div data-testid="work-card-track" style={{ display: "flex", gap: 3, margin: "8px 0" }}>{stages.map((stage) => <b key={stage.id} data-state={stage.state} title={`${stage.label}: ${stage.state}`} style={{ flex: 1, height: 4, borderRadius: 2, background: STAGE_COLOR[stage.state] }} />)}</div> : null}
         <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap", marginTop: 8, fontSize: 11, color: C.muted }}>
-          <StatePill state={item.state} />
+          {outcome ? null : <StatePill state={item.state} />}
           <OriginChip item={item} />
           {outcome ? <Chip color={C.text}>{outcome}</Chip> : null}
           <WorkTypeChips item={item} />

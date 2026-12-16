@@ -145,20 +145,20 @@ describe("WiredWork", () => {
     const lanes = screen.getAllByTestId(/^work-lane-/).map((el) => el.getAttribute("aria-label"));
     expect(lanes).toEqual(["Queued", "Working", "Needs human input", "Completed"]);
     expect(screen.getAllByTestId("work-card")).toHaveLength(11);
-    expect([count("queued"), count("working"), count("waiting-on-people"), count("completed")]).toEqual(["2", "3", "4", "2"]);
+    expect([count("queued"), count("working"), count("waiting-on-people"), count("completed")]).toEqual(["2", "3", "1", "5"]);
     expect(within(lane("waiting-on-people")).getAllByTestId("work-card").map((c) => c.getAttribute("data-state")).sort()).toEqual(
-      ["awaiting_approval", "completed_unpublished", "expired", "failed"],
+      ["awaiting_approval"],
     );
   });
 
-  it("keeps failed work and unanswered items in Needs human input", async () => {
+  it("keeps only unanswered items in Needs human input and terminal outcomes in Completed", async () => {
     serve([outcome("wi-1", "running", { waiting_on_people: true }), outcome("wi-2", "completed_unpublished"), outcome("wi-3", "failed"), outcome("wi-4", "expired")]);
     render(<WiredWork />, { wrapper: wrapper() });
     await screen.findByTestId("work-board");
-    expect(within(lane("waiting-on-people")).getAllByTestId("work-card")).toHaveLength(4);
+    expect(within(lane("waiting-on-people")).getAllByTestId("work-card")).toHaveLength(1);
     expect(within(lane("waiting-on-people")).getByText("title-wi-1")).toBeInTheDocument();
-    expect(within(lane("waiting-on-people")).getByText("Completed without a pull request")).toBeInTheDocument();
-    expect(within(lane("completed")).queryAllByTestId("work-card")).toHaveLength(0);
+    expect(within(lane("completed")).getByText("Completed without a pull request")).toBeInTheDocument();
+    expect(within(lane("completed")).getAllByTestId("work-card")).toHaveLength(3);
   });
 
   it("shows a cancelled item as Completed with the outcome Cancelled", async () => {
@@ -185,7 +185,7 @@ describe("WiredWork", () => {
     serve([outcome("wi-1", "queued"), outcome("wi-2", "running"), outcome("wi-3", "failed"), outcome("wi-4", "awaiting_approval")]);
     render(<WiredWork />, { wrapper: wrapper() });
     await screen.findByTestId("work-board");
-    expect(within(lane("waiting-on-people")).getAllByTestId("work-card-cause").map((el) => el.textContent)).toEqual(["cause-failed", "cause-awaiting_approval"]);
+    expect(within(lane("waiting-on-people")).getAllByTestId("work-card-cause").map((el) => el.textContent)).toEqual(["cause-awaiting_approval"]);
     expect(within(lane("queued")).queryByTestId("work-card-cause")).toBeNull();
     expect(within(lane("working")).queryByTestId("work-card-cause")).toBeNull();
   });

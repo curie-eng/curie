@@ -51,10 +51,10 @@ describe("work status map", () => {
       cancellation_requested: "working",
       publishing: "working",
       awaiting_approval: "waiting-on-people",
-      completed_unpublished: "waiting-on-people",
+      completed_unpublished: "completed",
       published: "completed",
-      failed: "waiting-on-people",
-      expired: "waiting-on-people",
+      failed: "completed",
+      expired: "completed",
       cancelled: "completed",
     };
     for (const state of ALL_STATES) expect(workStatus(item({ state }))).toBe(expected[state]);
@@ -65,7 +65,8 @@ describe("work status map", () => {
     expect(workStatus(asked)).toBe("waiting-on-people");
     expect(workOutcome(asked)).toBeNull();
     const done = item({ state: "completed_unpublished", waiting_on_people: false });
-    expect(workStatus(done)).toBe("waiting-on-people");
+    expect(workStatus(done)).toBe("completed");
+    expect(workStatus(item({ state: "failed", waiting_on_people: true }))).toBe("completed");
     expect(workOutcome(done)).toBe("Completed without a pull request");
   });
 

@@ -72,8 +72,8 @@ type BadgeTone = "green" | "amber";
 
 function DetailBadge({ children, tone }: { children: ReactNode; tone: BadgeTone }) {
   const colors = {
-    green: { color: C.brand, border: "#2b6b48", background: "#193529" },
-    amber: { color: "#e6b96c", border: "#806438", background: "transparent" },
+    green: { color: C.brand, border: C.brand, background: C.card },
+    amber: { color: C.warn, border: C.warn, background: C.card },
   }[tone];
   return <span style={{ display: "inline-flex", alignItems: "center", borderRadius: 16, border: `1px solid ${colors.border}`, color: colors.color, background: colors.background, padding: "4px 8px", fontFamily: C.mono, fontSize: 10, whiteSpace: "nowrap" }}>{children}</span>;
 }
@@ -129,14 +129,14 @@ function ModelSettings({ agent, defaultModel, onSaved }: { agent: AgentOut | nul
   </div>;
 }
 
-export function CoWorkerDetails({ team, agentId, onBack }: { team: CoworkerTeam; agentId: string; onBack: () => void }) {
+export function CoWorkerDetails({ team, agentId, onBack }: { team: CoworkerTeam | null; agentId: string; onBack: () => void }) {
   const queryClient = useQueryClient();
   const { agents, defaultModel, refetch } = useWired();
   const [idCopied, setIdCopied] = useState(false);
   const [savedAgent, setSavedAgent] = useState<AgentOut | null>(null);
   const agent = (savedAgent?.id === agentId ? savedAgent : null) ?? agents.find((row) => row.id === agentId) ?? null;
   const communicationBindings = agent?.channels.filter((channel) => !["github", "gitlab", "jira"].includes(channel.kind)) ?? [];
-  const member = team.members.find((row) => row.agent_id === agentId);
+  const member = team?.members.find((row) => row.agent_id === agentId);
   const [tab, setTab] = useState<DetailTab>("overview");
   const [bundleView, setBundleView] = useState<{ path: string | null; caseId: string | null; from: DetailTab } | null>(null);
   const [bundleEditing, setBundleEditing] = useState(false);
@@ -191,17 +191,17 @@ export function CoWorkerDetails({ team, agentId, onBack }: { team: CoworkerTeam;
 
   return <div data-testid="coworker-detail">
     <button type="button" onClick={onBack} style={{ display: "block", border: 0, padding: 0, marginBottom: 15, background: "none", color: C.link, fontSize: 12, cursor: "pointer" }}>← All co-workers</button>
-    <SectionTitle title={member?.agent_name ?? agent?.name ?? "Co-worker"} sub={`An active co-worker in the ${team.name} team.`} right={<DetailBadge tone={deployment ? "green" : "amber"}>{deployment ? `Deployed ${version?.version_label ?? "version"}` : "No active deployment"}</DetailBadge>} />
+    <SectionTitle title={member?.agent_name ?? agent?.name ?? "Co-worker"} sub={member && team ? `A co-worker in the ${team.name} team.` : team ? "This co-worker is not assigned to the selected team." : "This co-worker has not been assigned to a team."} right={<DetailBadge tone={deployment ? "green" : "amber"}>{deployment ? `Deployed ${version?.version_label ?? "version"}` : "No active deployment"}</DetailBadge>} />
     <Tabs tabs={DETAIL_TABS} active={tab} onSelect={(next) => { setTab(next); setBundleView(null); setBehaviorOpen(false); }} />
     {sourceStatus ? <Notice>{sourceStatus}</Notice> : null}
     {tab === "overview" ? <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(320px, 1fr))", gap: 15 }}>
       <DetailCard title="Current deployment">
         <Fact label="Status" value={<DetailBadge tone={deployment ? "green" : "amber"}>{deployment ? "Active" : "No active deployment"}</DetailBadge>} />
         <Fact label="Agent version" value={deployment ? version?.version_label ?? "Version label unavailable" : "Not deployed"} />
-        <Fact label="Team" value={team.name} />
+        <Fact label="Team" value={member && team ? team.name : "Not assigned to a team"} />
         <Fact label="Co-worker ID" value={<span style={{ display: "inline-flex", alignItems: "center", gap: 8 }}><code style={{ fontFamily: C.mono, fontSize: 11 }}>{agentId}</code><button type="button" aria-label="Copy co-worker ID" title="Copy co-worker ID" onClick={() => { void navigator.clipboard.writeText(agentId).then(() => { setIdCopied(true); window.setTimeout(() => setIdCopied(false), 2000); }); }} style={{ border: 0, background: "none", color: C.link, cursor: "pointer", fontSize: 15, padding: 2 }}>⧉</button>{idCopied ? <span style={{ color: C.muted, fontSize: 11 }}>Copied</span> : null}</span>} />
         <div style={{ borderTop: `1px solid ${C.border}`, paddingTop: 12, marginTop: 10 }}>
-          {deleteConfirm ? <div style={{ display: "grid", gap: 9 }}><span style={{ color: C.warn, fontSize: 12 }}>Delete {agent?.name ?? member?.agent_name}? This removes its versions and deployment history and cannot be undone. Stop active deployments first.</span><div style={{ display: "flex", gap: 8 }}><Button label={deleting ? "Deleting…" : "Confirm delete agent"} size="sm" variant="danger" disabled={deleting} onClick={() => void removeAgent()} /><Button label="Cancel" size="sm" variant="ghost" disabled={deleting} onClick={() => setDeleteConfirm(false)} /></div></div> : <Button label="Delete agent" size="sm" variant="ghost" onClick={() => setDeleteConfirm(true)} />}
+          {deleteConfirm ? <div style={{ display: "grid", gap: 9 }}><span style={{ color: C.warn, fontSize: 12 }}>Delete {agent?.name ?? member?.agent_name}? This removes its versions and deployment history and cannot be undone. Stop active deployments first.</span><div style={{ display: "flex", gap: 8 }}><Button label={deleting ? "Deleting…" : "Confirm delete co-worker"} size="sm" variant="danger" disabled={deleting} onClick={() => void removeAgent()} /><Button label="Cancel" size="sm" variant="ghost" disabled={deleting} onClick={() => setDeleteConfirm(false)} /></div></div> : <Button label="Delete co-worker" size="sm" variant="ghost" onClick={() => setDeleteConfirm(true)} />}
           {deleteError ? <p role="alert" style={{ color: C.destructive, fontSize: 12 }}>{deleteError}</p> : null}
         </div>
       </DetailCard>

@@ -131,6 +131,7 @@ const conflictAt = (current: CoworkerTeam) =>
   new CoworkerTeamConflictError({ detail: { code: "team_version_conflict", current_version: current.version, current } });
 
 beforeEach(() => {
+  window.history.replaceState(null, "", "/");
   vi.clearAllMocks();
   workSetupProps = null;
 });
@@ -212,7 +213,7 @@ describe("Scope tab", () => {
     ] }));
     renderPage();
     await screen.findByTestId("team-members");
-    await user.click(screen.getByRole("button", { name: "Create new agent" }));
+    await user.click(screen.getByRole("button", { name: "Create co-worker" }));
     expect(screen.getByRole("heading", { name: "Create co-worker" })).toBeInTheDocument();
     await user.type(screen.getByTestId("agent-channel"), "C0123ABCD");
     await user.click(screen.getByRole("button", { name: "Deploy" }));
@@ -493,9 +494,9 @@ describe("Co-workers page", () => {
     vi.mocked(deleteAgent).mockResolvedValue();
     renderPage("coworkers");
     await user.click(await screen.findByRole("button", { name: "Open builder" }));
-    await user.click(screen.getByRole("button", { name: "Delete agent" }));
+    await user.click(screen.getByRole("button", { name: "Delete co-worker" }));
     expect(deleteAgent).not.toHaveBeenCalled();
-    await user.click(screen.getByRole("button", { name: "Confirm delete agent" }));
+    await user.click(screen.getByRole("button", { name: "Confirm delete co-worker" }));
     await waitFor(() => expect(deleteAgent).toHaveBeenCalledWith("ag-1"));
   });
 
@@ -571,7 +572,7 @@ describe("Co-workers page", () => {
     renderPage("coworkers");
     await screen.findByTestId("team-coworkers");
     expect(screen.getByText("1 assigned to this team")).toBeInTheDocument();
-    expect(screen.getAllByRole("columnheader").map((cell) => cell.textContent)).toEqual(["Co-worker", "Purpose", "Deployed agent", "Channels", "Sandbox"]);
+    expect(screen.getAllByRole("columnheader").map((cell) => cell.textContent)).toEqual(["Co-worker", "Purpose", "Deployed version", "Channels", "Details"]);
     expect(screen.getByTestId("team-member")).toHaveTextContent("builder");
     expect(screen.getByTestId("team-member")).not.toHaveTextContent("opus");
     expect(screen.queryByText("Assign a co-worker")).toBeNull();

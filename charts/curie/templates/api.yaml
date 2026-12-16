@@ -227,7 +227,7 @@ spec:
             {{- if .Values.inference.deploy }}
             - name: CURIE_DEFAULT_MODEL
               value: {{ .Values.inference.model | quote }}
-            {{- else if .Values.agentSandbox.runner.model }}
+            {{- else if and (not .Values.agentSandbox.runner.fakeModel) .Values.agentSandbox.runner.model }}
             - name: CURIE_DEFAULT_MODEL
               value: {{ .Values.agentSandbox.runner.model | quote }}
             {{- end }}

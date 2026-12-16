@@ -359,7 +359,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     const already =
       shownPath === path &&
       (path !== "/" || recorded === coreState.nav || (recorded === null && shown.nav === coreState.nav));
-    if (!already) window.history.pushState({ nav: coreState.nav }, "", path);
+    if (!already) window.history.pushState({ nav: coreState.nav }, "", `${path}${window.location.search}`);
   }, [coreState.nav, coreState.settingsSection]);
 
   const coreValue = useMemo<CoreStore>(

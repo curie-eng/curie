@@ -97,13 +97,15 @@ export function Sidebar() {
           <select
             id="team-switcher"
             aria-label="AI co-worker team"
+            aria-invalid={Boolean(selection.error)}
             value={selection.selectedId ?? ""}
             onChange={(event) => selection.select(event.target.value)}
             style={{ width: "100%", background: C.card, border: "1px solid " + C.border, borderRadius: 7, color: C.text, padding: "8px" }}
           >
-            {selection.teams.length === 0 ? <option value="">{selection.loading ? "Loading teams…" : "No teams yet"}</option> : null}
+            {selection.teams.length === 0 ? <option value="">{selection.error ? "Could not load teams" : selection.loading ? "Loading teams…" : "No teams yet"}</option> : null}
             {selection.teams.map((team) => <option key={team.id} value={team.id}>{team.name}</option>)}
           </select>
+          {selection.error ? <div role="alert" style={{ color: C.destructive, fontSize: 11, marginTop: 6 }}>Could not load teams. Try reloading.</div> : null}
         </div>
       ) : null}
       <nav className="app-nav" style={{ display: "flex", flexDirection: "column", gap: 2 }}>

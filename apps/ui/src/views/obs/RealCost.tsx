@@ -27,7 +27,7 @@ const numInput = {
 function CostPanel({ agentId }: { agentId: string }) {
   const [days, setDays] = useState(7);
   const [start, setStart] = useState(() => new Date(Date.now() - 7 * 86_400_000).toISOString());
-  const { data, loading, error, refreshing } = useCost(agentId, { start });
+  const { data, loading, error, refreshing, refetch } = useCost(agentId, { start });
   const chooseDays = (next: number) => {
     setDays(next);
     setStart(new Date(Date.now() - next * 86_400_000).toISOString());
@@ -43,7 +43,7 @@ function CostPanel({ agentId }: { agentId: string }) {
             <option value={90}>Last 90 days</option>
           </select>
         </label>
-        <Button label={refreshing ? "Refreshing…" : "Refresh cost"} size="sm" variant="ghost" disabled={refreshing} onClick={() => setStart(new Date(Date.now() - days * 86_400_000).toISOString())} />
+        <Button label={refreshing ? "Refreshing…" : "Refresh cost"} size="sm" variant="ghost" disabled={loading || refreshing} onClick={refetch} />
       </div>
       {loading ? (
         <Notice>Loading cost…</Notice>

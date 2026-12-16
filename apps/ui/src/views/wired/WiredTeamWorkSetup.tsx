@@ -854,7 +854,7 @@ function AutonomyDial({ team, value, onChange, inherit = false, label, disabled 
 }
 
 function dialStyle(active: boolean, first = false, off = false, wide = false) {
-  return { minWidth: wide ? 62 : 39, padding: "8px 10px", border: 0, borderLeft: first ? 0 : "1px solid " + C.borderStrong, background: active ? (off ? C.borderStrong : "#1c4a31") : "transparent", color: active ? (off ? C.text : C.brand) : C.text2, fontWeight: active ? 700 : 500, fontSize: 13, cursor: "pointer" } as const;
+  return { minWidth: wide ? 62 : 39, padding: "8px 10px", border: 0, borderLeft: first ? 0 : "1px solid " + C.borderStrong, background: active ? (off ? C.borderStrong : C.card) : "transparent", color: active ? (off ? C.text : C.brand) : C.text2, fontWeight: active ? 700 : 500, fontSize: 13, cursor: "pointer" } as const;
 }
 
 function decisionSummary(level: number, off: number): string {
@@ -915,7 +915,7 @@ function AutonomyPanel({ team, onSaved, onConflict }: { team: CoworkerTeam; onSa
   };
 
   return <div data-testid="team-autonomy" style={{ display: "grid", gap: 15 }}>
-    {dirty ? <div style={{ border: "1px solid #70613f", background: "#2b2519", borderRadius: 9, padding: "12px 14px", display: "flex", alignItems: "center", justifyContent: "space-between", gap: 14, flexWrap: "wrap", color: "#e5d2a5", fontSize: 13 }}>
+    {dirty ? <div style={{ border: "1px solid " + C.warn, background: C.card, borderRadius: 9, padding: "12px 14px", display: "flex", alignItems: "center", justifyContent: "space-between", gap: 14, flexWrap: "wrap", color: C.warn, fontSize: 13 }}>
       <span><strong>Unsaved preview.</strong> The decision boundaries below reflect your changes; saved policy still governs work.</span>
       <div style={{ display: "flex", gap: 8 }}><Button label="Discard" size="sm" variant="ghost" onClick={discard} disabled={busy} /><Button label={busy ? "Saving…" : "Save policy"} size="sm" variant="primary" onClick={() => void savePolicy()} disabled={busy} /></div>
     </div> : null}
@@ -939,7 +939,7 @@ function AutonomyPanel({ team, onSaved, onConflict }: { team: CoworkerTeam; onSa
           <div>{team.work_types.map((workType) => {
             const override = overrides[workType.id] ?? workType.autonomy_override;
             const effective = override === "inherit" ? draftDefault : override;
-            return <div key={workType.id} style={{ display: "grid", gridTemplateColumns: "minmax(120px, 1fr) auto minmax(120px, 1.1fr)", gap: 12, alignItems: "center", padding: "14px 10px", borderTop: "1px solid " + C.border, background: selectedId === workType.id ? "#1c2720" : "transparent", borderRadius: selectedId === workType.id ? 7 : 0, overflowX: "auto" }}>
+            return <div key={workType.id} style={{ display: "grid", gridTemplateColumns: "minmax(120px, 1fr) auto minmax(120px, 1.1fr)", gap: 12, alignItems: "center", padding: "14px 10px", borderTop: "1px solid " + C.border, background: selectedId === workType.id ? C.hover : "transparent", borderRadius: selectedId === workType.id ? 7 : 0, overflowX: "auto" }}>
               <div><button type="button" onClick={() => setSelectedId(workType.id)} style={{ border: 0, background: "none", padding: 0, color: C.link, fontSize: 13, fontWeight: 600, cursor: "pointer" }}>{workType.name} →</button><div style={{ marginTop: 4, color: C.muted, fontSize: 12 }}>{`${override === "inherit" ? "Uses team default" : "Override"} · ${levelName(team, effective)}`}</div></div>
               <AutonomyDial team={team} value={override} onChange={(value) => { setSelectedId(workType.id); setOverride(workType.id, value); }} inherit label={`${workType.name} autonomy`} disabled={busy} />
               <div style={{ color: C.text2, fontSize: 12, lineHeight: 1.4 }}>{decisionSummary(effective, lowestLevel(team))}</div>
@@ -953,9 +953,9 @@ function AutonomyPanel({ team, onSaved, onConflict }: { team: CoworkerTeam; onSa
           <p style={{ margin: "0 0 14px", color: C.text2, fontSize: 13, lineHeight: 1.5 }}>Move a dial to preview which decisions the co-worker makes and which need human input.</p>
           {previewLevel === lowestLevel(team) ? <div style={{ padding: 14, border: "1px solid " + C.border, borderRadius: 8, color: C.text2, fontSize: 13 }}>Matching signals are not admitted; no work item is created.</div> : <div style={{ display: "grid", gap: 5 }}>{DECISION_LAYERS.map((layer, index) => {
             const asks = index < 5 - previewLevel;
-            return <div key={layer.name} style={{ border: "1px solid " + (asks ? "#765b34" : "#2b6545"), borderRadius: 8, padding: 12, display: "grid", gridTemplateColumns: "minmax(110px, 150px) minmax(0, 1fr) auto", gap: 12, alignItems: "center", background: asks ? "#281f16" : "#16251b", fontSize: 13 }}><strong style={{ color: C.text }}>{layer.name}</strong><span style={{ color: C.muted, fontSize: 12 }}>{layer.detail}</span><span style={{ color: asks ? C.warn : C.brand, fontSize: 12, whiteSpace: "nowrap" }}>{asks ? "Ask a person" : "Co-worker decides"}</span></div>;
+            return <div key={layer.name} style={{ border: "1px solid " + (asks ? C.warn : C.brand), borderRadius: 8, padding: 12, display: "grid", gridTemplateColumns: "minmax(110px, 150px) minmax(0, 1fr) auto", gap: 12, alignItems: "center", background: asks ? C.card : C.darkest, fontSize: 13 }}><strong style={{ color: C.text }}>{layer.name}</strong><span style={{ color: C.muted, fontSize: 12 }}>{layer.detail}</span><span style={{ color: asks ? C.warn : C.brand, fontSize: 12, whiteSpace: "nowrap" }}>{asks ? "Ask a person" : "Co-worker decides"}</span></div>;
           })}</div>}
-          <div style={{ marginTop: 14, padding: "11px 13px", border: "1px solid " + C.borderStrong, background: "#191b19", borderRadius: 9, color: C.text2, fontSize: 13, lineHeight: 1.5 }}>{previewLevel === lowestLevel(team) ? "This team does not pick up matching work." : `At this level, the co-worker ${decisionSummary(previewLevel, lowestLevel(team)).toLowerCase()}. Questions are routed through the configured identity and channel.`} {team.always_ask} Existing PR review and merge rules still apply.</div>
+          <div style={{ marginTop: 14, padding: "11px 13px", border: "1px solid " + C.borderStrong, background: C.card, borderRadius: 9, color: C.text2, fontSize: 13, lineHeight: 1.5 }}>{previewLevel === lowestLevel(team) ? "This team does not pick up matching work." : `At this level, the co-worker ${decisionSummary(previewLevel, lowestLevel(team)).toLowerCase()}. Questions are routed through the configured identity and channel.`} {team.always_ask} Existing PR review and merge rules still apply.</div>
         </Card>
       </div>
     </div>

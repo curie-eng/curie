@@ -1,10 +1,12 @@
+import { lazy } from "react";
 import { C } from "../../tokens";
 import { Button, Card, Chip, Notice, SectionTitle } from "../../primitives";
 import { useStore } from "../../state/store";
 import { useOptionalTeam } from "../../state/team";
-import { WiredConnections } from "./WiredStubs";
 import { trackerNames } from "./teamTrackers";
 import { WiredOverview } from "./WiredOverview";
+
+const WiredConnections = lazy(() => import("./WiredStubs").then((m) => ({ default: m.WiredConnections })));
 
 export function TeamOverview() {
   const selection = useOptionalTeam();
@@ -15,9 +17,9 @@ export function TeamOverview() {
   const ownerNames = team?.owners.map((owner) => owner.display_name || owner.email || owner.principal_id).join(", ");
   const go = (nav: "team" | "work" | "autonomy" | "co-workers") => dispatch({ type: "go", nav });
   if (!team) {
+    if (selection?.error) return <div><SectionTitle title="Overview" /><Notice>Could not load co-worker teams: {selection.error}</Notice></div>;
     return <>
-      {selection?.error ? <Notice>{`Could not load teams: ${selection.error}`}</Notice> : null}
-      {!selection?.loading && !selection?.error ? <Notice>No co-worker team yet. Create one in Team setup.</Notice> : null}
+      {!selection?.loading ? <Notice>No co-worker team yet. Create one in Team setup.</Notice> : null}
       <WiredOverview />
     </>;
   }

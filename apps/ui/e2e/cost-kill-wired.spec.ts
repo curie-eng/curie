@@ -129,6 +129,20 @@ test("cost can request a wider period and refresh from the API", async ({ page }
   await expect.poll(() => requests.length).toBeGreaterThanOrEqual(3);
 });
 
+test("Refresh cost shows progress until the refetch completes", async ({ page }) => {
+  await stubL1(page);
+  await openCost(page);
+  await expect(page.getByTestId("cost-total")).toHaveText("$12.34");
+  await page.route("**/api/agents/*/cost*", async (route) => {
+    await new Promise((resolve) => setTimeout(resolve, 400));
+    await route.fulfill(json(200, { start: "2026-06-28", end: "2026-07-05", total_usd: 14.56, points: [] }));
+  });
+  await page.getByRole("button", { name: "Refresh cost" }).click();
+  await expect(page.getByRole("button", { name: "Refreshing…" })).toBeDisabled();
+  await expect(page.getByTestId("cost-total")).toHaveText("$14.56");
+  await expect(page.getByRole("button", { name: "Refresh cost" })).toBeEnabled();
+});
+
 test("budget edit round-trips to the API", async ({ page }) => {
   await stubL1(page);
   await openCost(page);

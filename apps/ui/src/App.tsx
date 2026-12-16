@@ -9,7 +9,6 @@ import { Notice, Toast } from "./primitives";
 import { TeamProvider } from "./state/team";
 import { TeamOverview, TeamConnections, TeamMemory } from "./views/wired/TeamPages";
 
-import { WiredOverview } from "./views/wired/WiredOverview";
 
 const Observability = lazy(() =>
   import("./views/Observability").then((m) => ({ default: m.Observability })),
@@ -83,7 +82,7 @@ function Main() {
     case "settings":
       return <WiredSettings />;
     default:
-      return <WiredOverview />;
+      return <TeamOverview />;
   }
 }
 

@@ -5,46 +5,11 @@ import { useWired } from "../../state/wired";
 import { useStore } from "../../state/store";
 import type { SettingsSection } from "../../state/route";
 import { WiredClaudePlan } from "./WiredClaudePlan";
+import { ComingSoon } from "./ComingSoon";
 
 // Honest placeholders for the views not yet backend-driven, so wired mode never
 // leaks fixture data (no fictional deal-desk / eval cases / version rows). They
 // state plainly what is not wired yet rather than showing demo data.
-
-export function ComingSoon({ title, body }: { title: string; body: string }) {
-  return (
-    <Card>
-      <div
-        style={{
-          display: "flex",
-          flexDirection: "column",
-          alignItems: "center",
-          justifyContent: "center",
-          textAlign: "center",
-          padding: "56px 20px",
-          gap: 12,
-        }}
-      >
-        <div
-          style={{
-            width: 44,
-            height: 44,
-            borderRadius: 10,
-            border: "1px solid " + C.borderStrong,
-            display: "flex",
-            alignItems: "center",
-            justifyContent: "center",
-            color: C.muted,
-            fontSize: 20,
-          }}
-        >
-          ○
-        </div>
-        <div style={{ fontSize: 15, color: C.text }}>{title}</div>
-        <div style={{ fontSize: 13, color: C.muted, maxWidth: 420 }}>{body}</div>
-      </div>
-    </Card>
-  );
-}
 
 const SETTINGS_TABS = [
   ["workspace", "Organization"],
