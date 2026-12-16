@@ -151,22 +151,28 @@ describe("WiredWork", () => {
     );
   });
 
-  it("keeps only unanswered items in Needs human input and terminal outcomes in Completed", async () => {
+  it("keeps only unanswered items in Needs human input and terminal states in Completed", async () => {
     serve([outcome("wi-1", "running", { waiting_on_people: true }), outcome("wi-2", "completed_unpublished"), outcome("wi-3", "failed"), outcome("wi-4", "expired")]);
     render(<WiredWork />, { wrapper: wrapper() });
     await screen.findByTestId("work-board");
     expect(within(lane("waiting-on-people")).getAllByTestId("work-card")).toHaveLength(1);
     expect(within(lane("waiting-on-people")).getByText("title-wi-1")).toBeInTheDocument();
-    expect(within(lane("completed")).getByText("Completed without a pull request")).toBeInTheDocument();
+    expect(within(lane("completed")).getByText("completed_unpublished")).toBeInTheDocument();
     expect(within(lane("completed")).getAllByTestId("work-card")).toHaveLength(3);
+    const failed = within(lane("completed")).getAllByTestId("work-card").find((card) => card.getAttribute("data-state") === "failed");
+    expect(failed).toBeDefined();
+    expect(within(failed!).getByText("failed", { exact: true })).toBeInTheDocument();
+    expect(within(failed!).queryByText("Failed", { exact: true })).toBeNull();
+    await userEvent.click(screen.getByRole("button", { name: "List" }));
+    expect(within(screen.getByTestId("work-list")).getByText("Completed without a pull request")).toBeInTheDocument();
   });
 
-  it("shows a cancelled item as Completed with the outcome Cancelled", async () => {
+  it("shows a cancelled item as Completed with one raw state pill", async () => {
     serve([outcome("wi-1", "cancelled")]);
     render(<WiredWork />, { wrapper: wrapper() });
     await screen.findByTestId("work-board");
     const card = within(lane("completed")).getByTestId("work-card");
-    expect(within(card).getByText("Cancelled")).toBeInTheDocument();
+    expect(within(card).getByText("cancelled")).toBeInTheDocument();
     expect(card).toHaveStyle({ opacity: "0.6" });
   });
 
@@ -178,7 +184,7 @@ describe("WiredWork", () => {
     expect(within(card).getByText(["acme/app", "1"].join("\u0023"))).toBeInTheDocument();
     expect(within(card).getByText("title-wi-1")).toBeInTheDocument();
     expect(within(card).getByText("github · acme/app")).toBeInTheDocument();
-    expect(within(card).getByText("Pull request #5001 opened")).toBeInTheDocument();
+    expect(within(card).getByRole("link", { name: "PR #5001" })).toHaveAttribute("href", "https://example.test/pull/5001");
   });
 
   it("shows the API sentence on Needs human input cards, not on queued or working ones", async () => {

@@ -4,6 +4,7 @@ import { C, R } from "../../tokens";
 import { Card, Chip, Dot, EmptyState, Notice, TeamEyebrow } from "../../primitives";
 import { listWorkItems, type WorkItemOutcome } from "../../api/client";
 import { FactoryDetail } from "./FactoryDetail";
+import { WaitingLink } from "./WiredFactoryOnItsOwn";
 import { ExtLink, OriginChip, REFETCH_MS, STAGE_COLOR, StatePill, issueRef } from "./factoryParts";
 import { useFactoryAgent } from "./useFactoryAgent";
 import { useOptionalTeam } from "../../state/team";
@@ -165,7 +166,7 @@ export function WiredWork() {
                 <WorkKpi label="Completed" value={completed} detail="Finished work and outcomes" />
               </div> : null}
               <div style={{ display: "flex", flexWrap: "wrap", gap: 16, alignItems: "flex-start" }}>
-                <div style={{ flex: view === "board" ? "1 1 790px" : "1 1 520px", minWidth: 0, overflowX: "auto" }}>
+                <div style={{ flex: "1 1 520px", minWidth: 0 }}>
                   {view === "board" ? <Board items={visible} selectedId={shownSelectedId} onSelect={setSelectedId} /> : <WorkList items={visible} selectedId={shownSelectedId} onSelect={setSelectedId} />}
                 </div>
                 <div style={{ flex: "0 1 420px", minWidth: 0, maxWidth: "100%", display: "grid", gap: 12 }}>
@@ -204,7 +205,7 @@ function Board({
   return (
     <div
       data-testid="work-board"
-      style={{ display: "grid", gridTemplateColumns: "repeat(4, minmax(190px, 1fr))", gap: 10, minWidth: 790 }}
+      style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(min(100%, 120px), 1fr))", gap: 10 }}
     >
       {WORK_STATUSES.map((status) => {
         const lane = items.filter((i) => workStatus(i) === status.id);
@@ -243,7 +244,6 @@ function WorkList({ items, selectedId, onSelect }: { items: WorkItemOutcome[]; s
 
 function WorkCard({ item, selected, onSelect }: { item: WorkItemOutcome; selected: boolean; onSelect: (id: string) => void }) {
   const ref = issueRef(item);
-  const outcome = workOutcome(item);
   const stages = item.progress?.stages ?? [];
   return (
     <div
@@ -260,21 +260,22 @@ function WorkCard({ item, selected, onSelect }: { item: WorkItemOutcome; selecte
           onSelect(item.id);
         }
       }}
-      style={{ background: C.card, border: "1px solid " + (selected ? C.brand : C.border), boxShadow: selected ? `inset 0 0 0 1px ${C.brand}` : undefined, borderRadius: 10, padding: 10, marginBottom: 8, cursor: "pointer", color: C.text, fontSize: 13, overflowWrap: "break-word", wordBreak: "normal", opacity: isDimmed(item) ? 0.6 : 1 }}
+      style={{ background: C.card, border: "1px solid " + (selected ? C.brand : C.border), boxShadow: selected ? `inset 0 0 0 1px ${C.brand}` : undefined, borderRadius: 10, padding: 10, marginBottom: 8, cursor: "pointer", color: C.text, fontSize: 13, overflowWrap: "anywhere", opacity: isDimmed(item) ? 0.6 : 1 }}
     >
         <ExtLink href={item.tracker.url} style={{ fontFamily: C.mono, fontSize: 11 }}>{ref}</ExtLink>
         <div style={{ margin: "4px 0 8px", lineHeight: 1.35 }}>{item.title ?? ref}</div>
         <div style={{ fontSize: 11, color: C.muted }}>{sourceText(item)}</div>
-        {workStatus(item) === "queued" || workStatus(item) === "working" ? null : (
+        {workStatus(item) === "waiting-on-people" ? (
           <div data-testid="work-card-cause" style={{ fontSize: 11, color: workStatus(item) === "waiting-on-people" ? C.warn : C.text2, margin: "4px 0 8px", lineHeight: 1.35 }}>
             {item.actionable_cause}
           </div>
-        )}
+        ) : null}
         {stages.length > 0 ? <div data-testid="work-card-track" style={{ display: "flex", gap: 3, margin: "8px 0" }}>{stages.map((stage) => <b key={stage.id} data-state={stage.state} title={`${stage.label}: ${stage.state}`} style={{ flex: 1, height: 4, borderRadius: 2, background: STAGE_COLOR[stage.state] }} />)}</div> : null}
         <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap", marginTop: 8, fontSize: 11, color: C.muted }}>
-          {outcome ? null : <StatePill state={item.state} />}
+          <StatePill state={item.state} />
           <OriginChip item={item} />
-          {outcome ? <Chip color={C.text}>{outcome}</Chip> : null}
+          {workStatus(item) === "waiting-on-people" && item.state === "awaiting_approval" ? <WaitingLink item={item} /> : null}
+          {workStatus(item) === "completed" && item.pr ? <ExtLink href={item.pr.url} style={{ fontSize: 11 }}>{`PR #${item.pr.number}`}</ExtLink> : null}
           <WorkTypeChips item={item} />
         </div>
     </div>
