@@ -40,13 +40,25 @@ approval request in its channel.
 - If no matching CRM record exists, refuse and ask for the
   deal id. Do not guess.`;
 
-export function NewAgentModal() {
+const TEAM_SKILL = `---
+name: co-worker
+description: Helps the team complete assigned work
+---
+
+# Purpose
+Describe the work this co-worker owns and the result it should deliver.
+
+# Instructions
+Describe how it should perform the work, which tools it may use, and when it should ask a person.
+`;
+
+export function NewAgentModal({ onCreated, onClose }: { onCreated?: (agentId: string) => void; onClose?: () => void } = {}) {
   const { state, dispatch } = useStore();
   const wired = useWired();
-  const [name, setName] = useState("deal-desk");
+  const [name, setName] = useState(onCreated ? "co-worker" : "deal-desk");
   const [channel, setChannel] = useState("");
   const [model, setModel] = useState("");
-  const [skill, setSkill] = useState(SKILL);
+  const [skill, setSkill] = useState(onCreated ? TEAM_SKILL : SKILL);
   const modelValue = model.trim();
   const channelValue = channel.trim();
   // The worker resolves an agent's binding against the Slack channel ID, not the
@@ -81,7 +93,11 @@ export function NewAgentModal() {
       // list, and fire confetti without the fixture level/success-panel machinery.
       wired.markDeployed({ name, channel: channelValue });
       wired.refetch();
-      dispatch({ type: "confettiFire" });
+      if (onCreated) {
+        dispatch({ type: "deploySucceeded" });
+        onCreated(agent.id);
+      }
+      else dispatch({ type: "confettiFire" });
     } catch (e) {
       if (e instanceof BundleValidationError) {
         dispatch({ type: "deployFailedValidation", issues: e.issues });
@@ -106,10 +122,10 @@ export function NewAgentModal() {
       }}
     >
       <div style={{ padding: "18px 24px", borderBottom: "1px solid " + C.border, display: "flex", alignItems: "center" }}>
-        <h2 style={{ fontSize: 18, fontWeight: 500, margin: 0 }}>New agent</h2>
+        <h2 style={{ fontSize: 18, fontWeight: 500, margin: 0 }}>{onCreated ? "Create co-worker" : "New agent"}</h2>
         <button
           type="button"
-          onClick={() => dispatch({ type: "closeModal" })}
+          onClick={() => onClose ? onClose() : dispatch({ type: "closeModal" })}
           style={{ marginLeft: "auto", background: "none", border: "none", color: C.muted, fontSize: 18, cursor: "pointer" }}
         >
           ✕
@@ -262,7 +278,7 @@ export function NewAgentModal() {
         </span>
         <CliHint command={cliCommand("init", { name: name.trim() || "agent" })} label="scaffold via CLI" />
         <div style={{ marginLeft: "auto", display: "flex", gap: 10 }}>
-          <Button label="Cancel" variant="ghost" onClick={() => dispatch({ type: "closeModal" })} />
+          <Button label="Cancel" variant="ghost" onClick={() => onClose ? onClose() : dispatch({ type: "closeModal" })} />
           {state.deploying ? (
             <div
               data-testid="deploy-skeleton"

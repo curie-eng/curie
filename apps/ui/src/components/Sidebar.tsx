@@ -4,28 +4,27 @@ import { hoverBg } from "../lib/style";
 import { useStore } from "../state/store";
 import { useWired } from "../state/wired";
 import type { Nav } from "../state/types";
+import { useOptionalTeam } from "../state/team";
 
 const ITEMS: [Nav, string][] = [
   ["overview", "Overview"],
-  ["agents", "Agents"],
-  ["factory", "Coworker"],
   ["work", "Work"],
+  ["autonomy", "Autonomy"],
+  ["co-workers", "Co-workers"],
   ["team", "Team setup"],
-  ["memory", "Memory"],
-  ["evals", "Evals"],
-  ["observability", "Approvals"],
-  ["versions", "Versions"],
   ["connections", "Connections"],
+  ["memory", "Memory"],
   ["settings", "Settings"],
 ];
 
 export function Sidebar() {
   const { state, dispatch } = useStore();
   const wired = useWired();
+  const selection = useOptionalTeam();
   // The only real count is the agent list; evals/connections have no backend
   // count yet, so no fictional badges leak.
   const badges: Partial<Record<Nav, string | number>> = {
-    agents: wired.agents.length || undefined,
+    "co-workers": selection?.team?.members.length || undefined,
   };
   return (
     <div
@@ -91,6 +90,21 @@ export function Sidebar() {
         <span style={{ color: C.muted, fontSize: 11 }}>⌄</span>
       </button>
 
+      {selection ? (
+        <div style={{ padding: "0 8px 14px" }}>
+          <label htmlFor="team-switcher" style={{ display: "block", fontSize: 11, color: C.muted, marginBottom: 6 }}>AI co-worker team</label>
+          <select
+            id="team-switcher"
+            aria-label="AI co-worker team"
+            value={selection.selectedId ?? ""}
+            onChange={(event) => selection.select(event.target.value)}
+            style={{ width: "100%", background: C.card, border: "1px solid " + C.border, borderRadius: 7, color: C.text, padding: "8px" }}
+          >
+            {selection.teams.length === 0 ? <option value="">{selection.loading ? "Loading teams…" : "No teams yet"}</option> : null}
+            {selection.teams.map((team) => <option key={team.id} value={team.id}>{team.name}</option>)}
+          </select>
+        </div>
+      ) : null}
       <nav className="app-nav" style={{ display: "flex", flexDirection: "column", gap: 2 }}>
         {ITEMS.map(([id, label]) => {
           const active = state.nav === id && !state.agentDetail;

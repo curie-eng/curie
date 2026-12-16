@@ -20,7 +20,10 @@ const SHARED_NAV = new Set<string>([
   "work-items",
   "factory",
   "work",
+  "autonomy",
+  "co-workers",
   "team",
+  "communication",
   "memory",
   "evals",
   "observability",
@@ -111,6 +114,8 @@ export function reducer(s: AppState, a: Action): AppState {
       return { ...s, agentDetail: null, nav: "overview" };
     case "deployStart":
       return { ...s, deploying: true, deployIssues: null, deployError: null };
+    case "deploySucceeded":
+      return { ...s, deploying: false, deployIssues: null, deployError: null };
     case "confettiFire":
       // Backend-driven deploy success: close the modal, land on Overview, and
       // fire confetti once. The wired shell renders its own honest post-deploy

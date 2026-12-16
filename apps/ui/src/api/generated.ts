@@ -6650,9 +6650,11 @@ export interface components {
         };
         /**
          * AppConfig
-         * @description Open app-level config the UI reads before auth (org/workspace name).
+         * @description Open app-level config the UI reads before auth.
          */
         AppConfig: {
+            /** Default Model */
+            default_model?: string | null;
             /** Org Name */
             org_name: string;
         };

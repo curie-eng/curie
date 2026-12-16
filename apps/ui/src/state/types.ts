@@ -6,7 +6,10 @@ export type Nav =
   | "work-items"
   | "factory"
   | "work"
+  | "autonomy"
+  | "co-workers"
   | "team"
+  | "communication"
   | "memory"
   | "evals"
   | "observability"
@@ -62,6 +65,7 @@ export type Action =
   | { type: "openAgentDetail"; id: string }
   | { type: "closeAgentDetail" }
   | { type: "deployStart" }
+  | { type: "deploySucceeded" }
   | { type: "confettiFire" }
   | { type: "deployFailedValidation"; issues: DeployIssue[] }
   | { type: "deployFailed"; message: string }

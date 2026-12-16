@@ -6,6 +6,8 @@ import { Topbar, DevBanner } from "./components/Topbar";
 import { ModalHost } from "./components/ModalHost";
 import { Confetti } from "./components/Confetti";
 import { Notice, Toast } from "./primitives";
+import { TeamProvider } from "./state/team";
+import { TeamOverview, TeamConnections, TeamMemory } from "./views/wired/TeamPages";
 
 import { WiredOverview } from "./views/wired/WiredOverview";
 
@@ -18,9 +20,6 @@ const WiredAgents = lazy(() =>
 const WiredAgentDetail = lazy(() =>
   import("./views/wired/WiredAgentDetail").then((m) => ({ default: m.WiredAgentDetail })),
 );
-const WiredMemoryPage = lazy(() =>
-  import("./views/wired/WiredMemoryPage").then((m) => ({ default: m.WiredMemoryPage })),
-);
 const WiredFactory = lazy(() =>
   import("./views/wired/WiredFactory").then((m) => ({ default: m.WiredFactory })),
 );
@@ -29,9 +28,6 @@ const WiredWork = lazy(() =>
 );
 const WiredTeamSetup = lazy(() =>
   import("./views/wired/WiredTeamSetup").then((m) => ({ default: m.WiredTeamSetup })),
-);
-const WiredConnections = lazy(() =>
-  import("./views/wired/WiredStubs").then((m) => ({ default: m.WiredConnections })),
 );
 const WiredSettings = lazy(() =>
   import("./views/wired/WiredStubs").then((m) => ({ default: m.WiredSettings })),
@@ -53,7 +49,7 @@ function Main() {
   if (state.agentDetail) return <WiredAgentDetail />;
   switch (state.nav) {
     case "overview":
-      return <WiredOverview />;
+      return <TeamOverview />;
     case "agents":
       return <WiredAgents />;
     case "work-items":
@@ -61,10 +57,16 @@ function Main() {
       return <WiredFactory />;
     case "work":
       return <WiredWork />;
+    case "autonomy":
+      return <WiredTeamSetup mode="autonomy" />;
+    case "co-workers":
+      return <WiredTeamSetup mode="coworkers" />;
     case "team":
       return <WiredTeamSetup />;
     case "memory":
-      return <WiredMemoryPage />;
+      return <TeamMemory />;
+    case "communication":
+      return <TeamConnections />;
     case "evals":
       return <WiredEvals />;
     case "observability":
@@ -72,7 +74,7 @@ function Main() {
     case "versions":
       return <WiredVersions />;
     case "connections":
-      return <WiredConnections />;
+      return <TeamConnections />;
     case "settings":
       return <WiredSettings />;
     default:
@@ -83,6 +85,7 @@ function Main() {
 export function App() {
   const { envDev } = useStore();
   return (
+    <TeamProvider>
     <div style={{ fontFamily: C.sans, color: C.text, minHeight: "100vh", background: C.page }}>
       <div className="app-shell" style={{ display: "flex", minHeight: "100vh" }}>
         <Sidebar />
@@ -100,5 +103,6 @@ export function App() {
       <Toast />
       <Confetti />
     </div>
+    </TeamProvider>
   );
 }

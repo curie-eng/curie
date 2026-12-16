@@ -50,7 +50,7 @@ interface RollbackTarget {
   environment: Environment;
 }
 
-function VersionsTable({ agentId }: { agentId: string }) {
+export function VersionsTable({ agentId }: { agentId: string }) {
   const { state } = useStore();
   const { versions, deployments, activeVersionId, loading, error, reload } = useAgentVersions(agentId);
   const [target, setTarget] = useState<RollbackTarget | null>(null);

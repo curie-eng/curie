@@ -9,8 +9,8 @@ const EMPTY_AGENTS: AgentOut[] = [];
 // The real-data layer for the console. It reads GET /agents through the shared
 // React Query ["agents"] cache (avoiding duplicate /agents fetches alongside
 // useAgents(true) in other views) and derives whether the account is fresh
-// (onboarding) or has agents (live shell), plus the workspace name from
-// GET /config.
+// (onboarding) or has agents (live shell), plus the org name and runner model
+// from GET /config.
 
 export interface JustDeployed {
   name: string;
@@ -24,6 +24,8 @@ export interface WiredData {
   agents: AgentOut[];
   /** Configurable org/workspace name from GET /config; falls back to a default. */
   orgName: string;
+  /** Model baked into the runner template for agents without an override. */
+  defaultModel: string | null;
   loading: boolean;
   error: string | null;
   refetch: () => void;
@@ -52,7 +54,7 @@ export function WiredProvider({ children }: { children: ReactNode }) {
       try {
         return await getConfig();
       } catch {
-        return { org_name: DEFAULT_ORG_NAME };
+        return { org_name: DEFAULT_ORG_NAME, default_model: null };
       }
     },
   });
@@ -67,6 +69,7 @@ export function WiredProvider({ children }: { children: ReactNode }) {
 
   const agents = agentsQuery.data ?? EMPTY_AGENTS;
   const orgName = configQuery.data?.org_name || DEFAULT_ORG_NAME;
+  const defaultModel = configQuery.data?.default_model || null;
   const loading = agentsQuery.isPending || (agentsQuery.isFetching && agentsQuery.data === undefined);
   const error = agentsQuery.error ? String(agentsQuery.error) : null;
 
@@ -75,6 +78,7 @@ export function WiredProvider({ children }: { children: ReactNode }) {
       wired: true,
       agents,
       orgName,
+      defaultModel,
       loading,
       error,
       refetch,
@@ -82,7 +86,7 @@ export function WiredProvider({ children }: { children: ReactNode }) {
       markDeployed,
       clearDeployed,
     }),
-    [agents, orgName, loading, error, refetch, justDeployed, markDeployed, clearDeployed],
+    [agents, orgName, defaultModel, loading, error, refetch, justDeployed, markDeployed, clearDeployed],
   );
 
   return <Ctx.Provider value={value}>{children}</Ctx.Provider>;

@@ -57,14 +57,12 @@ describe("chrome workspace name", () => {
 });
 
 describe("sidebar navigation order", () => {
-  it("lists Work then Team setup directly after Coworker, then Memory", () => {
+  it("lists the demo pages in order and keeps Settings", () => {
     vi.mocked(useWired).mockReturnValue(wiredValue({}));
     renderChrome();
     const labels = within(screen.getByRole("navigation")).getAllByRole("button").map((b) => b.textContent ?? "");
     const at = (name: string) => labels.findIndex((l) => l.startsWith(name));
-    expect(at("Work")).toBe(at("Coworker") + 1);
-    expect(at("Team setup")).toBe(at("Coworker") + 2);
-    expect(at("Memory")).toBe(at("Coworker") + 3);
-    expect(at("Coworker")).toBeGreaterThan(-1);
+    expect(labels).toEqual(["Overview", "Work", "Autonomy", "Co-workers", "Team setup", "Connections", "Memory", "Settings"]);
+    expect(at("Settings")).toBe(7);
   });
 });

@@ -34,13 +34,10 @@ const STEPS: { n: number; title: string; body: ReactNode }[] = [
   },
   {
     n: 3,
-    title: "Invite the bot and note the channel ID",
+    title: "Invite the bot to team channels",
     body: (
       <>
-        In the channel you want the agent to serve, run{" "}
-        <span style={{ fontFamily: C.mono, color: C.text2 }}>/invite @your-bot</span>. Then grab that channel's ID (click
-        the channel name → the ID is at the bottom of Channel details) — you give the agent that ID when you create it,
-        because mentions are matched on the ID, not the name.
+        Invite the app to the channels your team uses. A co-worker’s Communication tab shows its stored channel bindings.
       </>
     ),
   },
@@ -56,8 +53,7 @@ export function ConnectSlackPanel() {
         </Chip>
       </div>
       <div style={{ fontSize: 13, color: C.muted, marginBottom: 16, maxWidth: 620, lineHeight: 1.5 }}>
-        Curie talks to Slack through a Slack app you own. Three one-time steps wire it up; after that every agent you
-        deploy is reachable in the channels you invite it to.
+        Curie talks to Slack through a Slack app you own. After installing the app, bind the channels each co-worker listens on.
       </div>
       <div style={{ display: "flex", flexDirection: "column", gap: 14 }}>
         {STEPS.map((s) => (

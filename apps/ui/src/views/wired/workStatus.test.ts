@@ -51,21 +51,21 @@ describe("work status map", () => {
       cancellation_requested: "working",
       publishing: "working",
       awaiting_approval: "waiting-on-people",
-      completed_unpublished: "completed",
+      completed_unpublished: "waiting-on-people",
       published: "completed",
-      failed: "completed",
-      expired: "completed",
+      failed: "waiting-on-people",
+      expired: "waiting-on-people",
       cancelled: "completed",
     };
     for (const state of ALL_STATES) expect(workStatus(item({ state }))).toBe(expected[state]);
   });
 
-  it("reads waiting_on_people as Waiting on people on a completed item", () => {
-    const asked = item({ state: "completed_unpublished", waiting_on_people: true });
+  it("reads waiting_on_people as Needs human input on a running item", () => {
+    const asked = item({ state: "running", waiting_on_people: true });
     expect(workStatus(asked)).toBe("waiting-on-people");
     expect(workOutcome(asked)).toBeNull();
     const done = item({ state: "completed_unpublished", waiting_on_people: false });
-    expect(workStatus(done)).toBe("completed");
+    expect(workStatus(done)).toBe("waiting-on-people");
     expect(workOutcome(done)).toBe("Completed without a pull request");
   });
 

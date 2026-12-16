@@ -56,7 +56,7 @@ test("Agent tab shows model, counts, grouped paths, and a subagent's declared mo
   await expect(page.getByTestId("factory-agent-path")).toHaveText(".claude-plugin/plugin.json");
   await page.getByTestId("factory-agent-file").filter({ hasText: "reviewer.md" }).click();
   await expect(page.getByTestId("factory-agent-text")).toContainText("body of reviewer");
-  await expect(page.getByText("declares model: sonnet")).toBeVisible();
+  await expect(page.getByTestId("factory-agent-text")).toContainText("model: sonnet");
 });
 
 test("at 390px the explorer stacks and the page does not scroll sideways", async ({ page }) => {

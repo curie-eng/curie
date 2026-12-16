@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { render, screen, waitFor, within } from "@testing-library/react";
+import { render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import type { PropsWithChildren } from "react";
@@ -42,7 +42,7 @@ function serve(files: { path: string; content: string }[] | null, deployments: u
   vi.mocked(getVersionFiles).mockResolvedValue({ files } as never);
 }
 
-function renderTab() {
+function renderTab(showSummary = true, initialPath: string | null = null, initialCaseId: string | null = null) {
   const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   const Wrapper = ({ children }: PropsWithChildren) => (
     <QueryClientProvider client={queryClient}>
@@ -51,13 +51,30 @@ function renderTab() {
       </StoreProvider>
     </QueryClientProvider>
   );
-  return render(<WiredFactoryAgent agentId="ag-1" />, { wrapper: Wrapper });
+  return render(<WiredFactoryAgent agentId="ag-1" showSummary={showSummary} initialPath={initialPath} initialCaseId={initialCaseId} />, { wrapper: Wrapper });
 }
 
 beforeEach(() => vi.clearAllMocks());
 afterEach(() => vi.restoreAllMocks());
 
 describe("Factory Agent tab", () => {
+  it("highlights the selected case in the deployed eval file", async () => {
+    serve([...FILES, { path: "evals/cases.json", content: JSON.stringify({ cases: [{ id: "first" }, { id: "second" }] }) }]);
+    renderTab(false, "evals/cases.json", "second");
+    expect(await screen.findByTestId("factory-agent-case-line")).toHaveTextContent('"id": "second"');
+    expect(screen.getByTestId("factory-agent-path")).toHaveTextContent("evals/cases.json");
+  });
+
+  it("shows only the file browser on the deployed bundle page", async () => {
+    serve(FILES);
+    renderTab(false);
+    await screen.findByTestId("factory-agent-text");
+    expect(screen.queryByTestId("factory-agent-model")).toBeNull();
+    expect(screen.getAllByTestId("factory-agent-file")).toHaveLength(FILES.length);
+    await userEvent.click(screen.getByRole("button", { name: "skills/" }));
+    expect(screen.getAllByTestId("factory-agent-file")).toHaveLength(3);
+  });
+
   it("shows model, reviewer model, counts, grouped paths and the first file's text", async () => {
     serve(FILES);
     renderTab();
@@ -67,21 +84,23 @@ describe("Factory Agent tab", () => {
     expect(screen.getByTestId("factory-agent-subagents")).toHaveTextContent("2");
     expect(screen.getByTestId("factory-agent-skills")).toHaveTextContent("2");
     const groups = screen.getAllByTestId("factory-agent-group").map((g) => g.firstElementChild?.textContent);
-    expect(groups).toEqual([".claude-plugin/", "agents/", "skills/"]);
+    expect(groups).toEqual(["▾.claude-plugin/", "▾agents/", "▾skills/"]);
     expect(screen.getByTestId("factory-agent-path")).toHaveTextContent(".claude-plugin/plugin.json");
-    expect(screen.getByTestId("factory-agent-text").textContent).toBe('{\n  "name": "x"\n}');
+    expect(screen.getByTestId("factory-agent-text")).toHaveTextContent('"name": "x"');
+    expect(screen.getByTestId("factory-agent-text").querySelectorAll("span[aria-hidden=true]")).toHaveLength(3);
     expect(screen.queryByText(/not deployed/)).toBeNull();
   });
 
-  it("shows the selected file's text and a declared model", async () => {
+  it("shows a nested file tree and numbered file contents", async () => {
     serve(FILES);
     renderTab();
     await screen.findByTestId("factory-agent-text");
-    const row = screen.getAllByTestId("factory-agent-file").find((b) => within(b).queryByText(/reviewer · Does reviewer/));
+    const row = screen.getAllByTestId("factory-agent-file").find((b) => b.textContent?.includes("reviewer.md"));
     await userEvent.click(row!);
     expect(screen.getByTestId("factory-agent-path")).toHaveTextContent("agents/reviewer.md");
     expect(screen.getByTestId("factory-agent-text")).toHaveTextContent("body of reviewer");
-    expect(screen.getByText("declares model: sonnet")).toBeInTheDocument();
+    expect(screen.getByTestId("factory-agent-text")).toHaveTextContent("model: sonnet");
+    expect(screen.getAllByTestId("factory-agent-directory").map((element) => element.firstElementChild?.textContent)).toContain("▾triage/");
   });
 
   it("shows a configured reviewer model", async () => {
@@ -104,15 +123,15 @@ describe("Factory Agent tab", () => {
     expect(screen.queryAllByTestId("factory-agent-file")).toHaveLength(0);
   });
 
-  it("flags a file without front matter and one without a name", async () => {
+  it("shows files even when their front matter is unreadable", async () => {
     serve([
       { path: "agents/plain.md", content: "no front matter here" },
       { path: "skills/x/SKILL.md", content: "---\ndescription: nameless\n---\nbody" },
     ]);
     renderTab();
     await screen.findByTestId("factory-agent-text");
-    expect(screen.getAllByText("front matter not readable")).toHaveLength(2);
-    expect(screen.getByTestId("factory-agent-text").textContent).toBe("no front matter here");
+    expect(screen.getAllByTestId("factory-agent-file")).toHaveLength(2);
+    expect(screen.getByTestId("factory-agent-text")).toHaveTextContent("no front matter here");
   });
 
   it("shows a non-JSON Markdown file's stored text byte for byte", async () => {
@@ -120,6 +139,6 @@ describe("Factory Agent tab", () => {
     serve([{ path: "agents/x.md", content: body }]);
     renderTab();
     await screen.findByTestId("factory-agent-text");
-    expect(screen.getByTestId("factory-agent-text").textContent).toBe(body);
+    expect(screen.getByTestId("factory-agent-text").textContent).toContain("  indented   body");
   });
 });

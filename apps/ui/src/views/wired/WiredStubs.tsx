@@ -47,7 +47,7 @@ export function ComingSoon({ title, body }: { title: string; body: string }) {
 }
 
 const SETTINGS_TABS = [
-  ["workspace", "Workspace"],
+  ["workspace", "Organization"],
   ["claude-plan", "Claude plan"],
 ] as const satisfies readonly (readonly [SettingsSection, string])[];
 
@@ -68,7 +68,7 @@ export function WiredSettings() {
         ) : (
           <>
             <Card>
-              <div style={{ fontSize: 13, color: C.muted, marginBottom: 6 }}>Workspace name</div>
+              <div style={{ fontSize: 13, color: C.muted, marginBottom: 6 }}>Organization name</div>
               <div style={{ fontSize: 15, color: C.text }}>{orgName}</div>
               <div style={{ fontSize: 12, color: C.muted, marginTop: 8 }}>
                 Configured on the server. Read-only here for now.
@@ -85,22 +85,21 @@ export function WiredSettings() {
   );
 }
 
-export function WiredConnections() {
+export function WiredConnections({ showTitle = true }: { showTitle?: boolean } = {}) {
   return (
     <div>
-      <SectionTitle title="Connections" />
+      {showTitle ? <SectionTitle title="Connections" /> : null}
       <div style={{ display: "flex", flexDirection: "column", gap: 16, maxWidth: 720 }}>
         <ConnectSlackPanel />
         <Card>
           <div style={{ display: "flex", alignItems: "center", gap: 10, marginBottom: 6 }}>
-            <div style={{ fontSize: 15, fontWeight: 500 }}>GitHub</div>
+            <div style={{ fontSize: 15, fontWeight: 500 }}>GitHub App identity</div>
             <Chip color={C.mutedStatus} border={C.border}>
-              optional
+              operator setup
             </Chip>
           </div>
           <div style={{ fontSize: 13, color: C.muted, lineHeight: 1.5, maxWidth: 620 }}>
-            Connect a GitHub repo to deploy agents via git-flow (main → prod bot, dev → dev bot) and run evals as PR
-            checks. Not required to deploy from the browser.
+            The GitHub App is configured outside this console. Its App ID and bot login are not returned by the current console API. Assign repositories and routes in Team setup.
           </div>
         </Card>
       </div>

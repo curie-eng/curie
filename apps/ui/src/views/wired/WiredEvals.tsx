@@ -60,7 +60,7 @@ function formatPassRate(s: EvalModelSummary): string {
   return `${Math.round((s.passed / s.total) * 100)}%`;
 }
 
-function Matrix({ suite }: { suite: string }) {
+export function EvalResultsMatrix({ suite }: { suite: string }) {
   const { data, loading, error } = useEvalMatrix(suite, VERSION_COLUMNS);
 
   if (error) {
@@ -291,7 +291,7 @@ export function WiredEvals() {
           }}
         />
       </form>
-      <Matrix key={applied} suite={applied} />
+      <EvalResultsMatrix key={applied} suite={applied} />
     </div>
   );
 }

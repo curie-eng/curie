@@ -5,7 +5,7 @@ import { App } from "../App";
 import { initialState, navForPath, reducer } from "./store";
 import { ConsoleSessionGate } from "./session";
 import { WiredProvider } from "./wired";
-import { getAgents, getConfig, getConsoleSession, listApprovals, listDeployments } from "../api/client";
+import { getAgents, getConfig, getConsoleSession, listApprovals, listCoworkerTeams, listDeployments } from "../api/client";
 import type { Nav } from "./types";
 
 // The Traces, Logs, Metrics and Usage views were removed from the console. The
@@ -15,7 +15,7 @@ import type { Nav } from "./types";
 
 vi.mock("../api/client", async (importOriginal) => {
   const actual = await importOriginal<typeof import("../api/client")>();
-  return { ...actual, getAgents: vi.fn(), getConfig: vi.fn(), listDeployments: vi.fn(), listApprovals: vi.fn(), getConsoleSession: vi.fn() };
+  return { ...actual, getAgents: vi.fn(), getConfig: vi.fn(), listDeployments: vi.fn(), listApprovals: vi.fn(), listCoworkerTeams: vi.fn(), getConsoleSession: vi.fn() };
 });
 
 const GONE = ["traces", "logs", "metrics", "usage"].map((n) => n as unknown as Nav);
@@ -25,6 +25,7 @@ beforeEach(() => {
   vi.mocked(getConfig).mockResolvedValue({ org_name: "Globex Corporation" });
   vi.mocked(listDeployments).mockResolvedValue([]);
   vi.mocked(listApprovals).mockResolvedValue([]);
+  vi.mocked(listCoworkerTeams).mockResolvedValue([]);
   vi.mocked(getConsoleSession).mockResolvedValue({
     subject: "U0AUTHENTICATED",
     expires_at: "2026-07-24T12:00:00+00:00",
@@ -75,7 +76,7 @@ describe("removed routes: Traces, Logs, Metrics, Usage", () => {
   it("a saved route naming a removed view renders Overview with only Overview marked current", async () => {
     window.history.replaceState({ nav: "traces" }, "", "/");
     renderApp();
-    expect(await screen.findByText("Welcome to Curie")).toBeInTheDocument();
+    expect(await screen.findByText(/No co-worker team yet/)).toBeInTheDocument();
     const nav = screen.getByRole("navigation");
     await waitFor(() => expect(within(nav).getByText("Overview").closest("button")).toHaveAttribute("aria-current", "page"));
     expect(screen.queryByText(/OpenTelemetry traces/)).toBeNull();
@@ -88,7 +89,7 @@ describe("the old Observability nav key", () => {
     expect(initialState().nav).toBe("observability");
     renderApp();
     const nav = await screen.findByRole("navigation");
-    await waitFor(() => expect(within(nav).getByText("Approvals").closest("button")).toHaveAttribute("aria-current", "page"));
+    await waitFor(() => expect(within(nav).queryByText("Approvals")).toBeNull());
     expect(await screen.findByText(/Resolve durable approvals/)).toBeInTheDocument();
     expect(screen.queryByText(/OpenTelemetry traces/)).toBeNull();
   });
