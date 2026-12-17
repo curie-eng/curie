@@ -1,4 +1,4 @@
-# Measure software development co-worker outcomes
+# Measure software development AI co-worker outcomes
 
 Evaluate the co-worker by accepted work and human effort, alongside model usage.
 A pull request or merge request being opened is an output; it is not automatically a completed

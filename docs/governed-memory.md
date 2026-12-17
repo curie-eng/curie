@@ -24,7 +24,7 @@ describe storage, scope, credentials, and guidance.
 
 ## Rules learned from review
 
-For the software development co-worker, an eligible revision following review
+For the software development AI co-worker, an eligible revision following review
 feedback may propose one reusable repository rule. The proposal remains
 hidden until the pull request merges. Closing it without a merge discards the
 candidate; merging makes the newest candidate visible for a person's decision.

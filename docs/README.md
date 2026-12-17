@@ -4,9 +4,9 @@ Curie helps engineering teams give developers more attention for work that
 needs their judgment. Configure a team of AI co-workers around the work they
 may take on, the systems they use, and the decisions people retain. Start with
 the [software development workflow](software-factory.md) or check
-[capabilities and release status](capabilities.md) for supported integrations.
+[supported workflows](capabilities.md) for integrations and deployment options.
 
-## Try a software development co-worker
+## Try a software development AI co-worker
 
 | Where | Guide | First result |
 | --- | --- | --- |
@@ -15,13 +15,13 @@ the [software development workflow](software-factory.md) or check
 | Organizational Kubernetes installation | [Administrator guide](guides/factory-admin-guide.md) | An installed co-worker handles work from a configured repository. |
 
 The laptop quickstart needs at least 16 GiB of Docker memory. The released
-command still uses `curie factory quickstart`. A standalone cloud VM without
-Kubernetes does not currently have a separate supported quickstart.
+command is `curie factory quickstart`.
 
 ## Configure and use the product
 
 - [Co-worker team setup](guides/co-worker-team-setup.md): connections, routing,
-  triggers, work types, autonomy, assigned co-workers, and the first work item.
+  [work types and triggers](guides/co-worker-team-setup.md#configure-work-types),
+  autonomy, assigned co-workers, and the first work item.
 - [Software development workflow](software-factory.md): what happens from
   issue selection through review, CI, and outcome.
 - [User guide](guides/factory-user-guide.md): prepare an issue, follow work,
@@ -66,8 +66,9 @@ Kubernetes does not currently have a separate supported quickstart.
 
 ## Technical reference
 
-- [Capabilities and release status](capabilities.md): supported paths and
-  their limits.
+- [Supported workflows](capabilities.md): communication surfaces, engineering
+  integrations, models, and deployment options.
+- [Roadmap](roadmap.md): prioritized improvements with owning issues.
 - [Platform boundaries](platform-capabilities.md) and
   [technical evaluation](evaluating-curie.md): system behavior and evidence.
 - [Architecture](../ARCHITECTURE.md), [interface catalog](interfaces.md),
@@ -76,11 +77,9 @@ Kubernetes does not currently have a separate supported quickstart.
   exact commands and checks.
 - [Ticket preparation](guides/factory-preparation.md) and
   [specification contract](guides/factory-specification.md): prepare bounded
-  work for the software development co-worker.
+  work for the software development AI co-worker.
 - [Provider setup](guides/factory-gitlab-quickstart.md) for GitLab and
-  [Jira with GitHub](guides/factory-jira-github-quickstart.md). The
-  [Linear guide](guides/factory-linear-github-quickstart.md) describes an
-  unreleased path; check its status before use.
+  [Jira with GitHub](guides/factory-jira-github-quickstart.md).
 
 ## Contribute to Curie
 
@@ -88,5 +87,5 @@ Use [contributor onboarding](onboarding.md), [CONTRIBUTING.md](../CONTRIBUTING.m
 and [repository rules](../AGENTS.md). See the [architecture vision](architecture-vision.md),
 [project vision](vision.md), and [pillars](pillars.md) for contributor context.
 The [release verification guide](release-verification.md) explains published
-CLI checksums, signatures, provenance, and SBOMs. Forward-looking work lives
-in [GitHub issues](https://github.com/curie-eng/curie/issues).
+CLI checksums, signatures, provenance, and SBOMs. See the
+[roadmap](roadmap.md) for forward-looking work.

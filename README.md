@@ -3,120 +3,84 @@
 [![CI](https://github.com/curie-eng/curie/actions/workflows/ci.yaml/badge.svg)](https://github.com/curie-eng/curie/actions/workflows/ci.yaml)
 [![License: Apache 2.0](https://img.shields.io/badge/License-Apache%202.0-blue.svg)](LICENSE)
 [![Latest release](https://img.shields.io/github/v/release/curie-eng/curie)](https://github.com/curie-eng/curie/releases)
-[![Docs](https://img.shields.io/badge/Docs-index-blue.svg)](docs/README.md)
 
-**Give developers more attention for the work that needs their judgment.**
+**Curie keeps engineering work moving so developers can spend their attention
+where their judgment matters.**
 
-Engineering teams spend time triaging recurring issues, recovering broken CI,
-following up on review comments, and checking changes that look finished but
-are not. Curie lets teams configure AI co-workers to take on bounded work while
-developers keep control of priorities, approvals, and the changes they accept.
+Configure which issues and CI failures a software development AI co-worker may
+take on. Curie picks up eligible work, investigates it, makes a change, follows
+CI, and brings back a pull request for review. When it needs a decision, it
+asks a focused question on the issue and resumes when an authorized person
+answers. It can also revise the same pull request after review feedback.
 
-Start with a software development co-worker. Connect an issue tracker and code
-host, decide which work it may take on, and let it investigate, implement, and
-revise a change. Developers follow the work in their existing tools and review
-the resulting pull request or merge request. Curie runs in your infrastructure;
-configured model providers and external services receive the data needed for
-their work.
+## Where Curie works
 
-## See a co-worker handle an issue
-
-1. A permitted person selects a bounded issue in GitHub, GitLab, or Jira Cloud.
-2. Curie records the work, applies its configured admission and autonomy rules,
-   and starts the assigned co-worker.
-3. The co-worker plans, implements, checks, and proposes a change. It may ask a
-   question or report that it could not complete the task.
-4. A developer reviews the change and can request a revision on the same pull
-   request. Curie follows CI and reports the outcome; the team decides whether
-   to merge.
-
-[Watch the GitHub issue to pull request demo](https://vimeo.com/1231115133/eadc6eb936)
-or read the [software development workflow](docs/software-factory.md).
-The [capability reference](docs/capabilities.md) lists supported tracker and
-code host pairings.
-
-## Configure the work and the people around it
-
-| In the console | What your team decides |
+| Surface | Supported path |
 | --- | --- |
-| **Team setup** | Which signals and work types belong to the co-worker team, and how trackers and code hosts route work to it. |
-| **Autonomy** | What work starts, where people must approve or answer, and when publication is allowed. |
-| **Co-workers** | Which agents take on the work, which bundle and models they use, and what memory and evals belong to each one. |
-| **Work and approvals** | What is moving, what needs human input, and what a person must decide. |
-| **Connections** | Which external services and app identities the installation uses. |
+| **Communication** | Slack channels and threads; a separately deployed Discord text adapter. |
+| **Engineering work** | GitHub Issues with GitHub, GitLab Issues with GitLab, or Jira Cloud with GitHub or Bitbucket. |
+| **Deployment** | Kubernetes: kind for the guided laptop trial, or an existing cluster selected by context. |
 
-Use the [co-worker team setup guide](docs/guides/co-worker-team-setup.md) to
-configure these pieces. The software development bundle supports issue work,
-review feedback, and bounded CI repair. Teams can define other work types;
-the [capability reference](docs/capabilities.md) distinguishes configured
-policy from a verified end-to-end workflow.
+See the [supported workflows](docs/capabilities.md) for setup guides and
+[planned improvements](docs/roadmap.md) for what comes next.
 
-## Improve a co-worker with human judgment
+## See the work, set the boundaries
 
-Review feedback can teach a software development co-worker a reusable rule.
-With proposals enabled, a review-driven revision may propose a repository
-rule after its pull request is merged. An authorized person decides whether
-to accept it. Curie pins accepted rules when it admits later work, so a rule
-change does not silently alter a running ticket. See
-[learned rules](docs/guides/factory-admin-guide.md#let-the-factory-propose-rules-and-accept-them).
+The console groups work around a **co-worker team**:
 
-Bundle evals let developers check behavior and compare results and estimated
-model cost across versions and models. A person interprets those results and
-chooses what to change. Curie does not currently choose a model by work type or
-optimize context from eval results. See
-[evaluating and improving a co-worker](docs/guides/eval-informed-improvement.md).
+| View | What you control or inspect |
+| --- | --- |
+| **Team setup** | Connections between trackers, code hosts, triggers, work types, and assigned co-workers. |
+| **Autonomy** | Which work may start and where a person must decide. |
+| **Work and approvals** | Progress, blocked work, reviewable results, and decisions that need human input. |
+| **Co-workers** | Deployed agent logic, models, memory, evals, communication, and versions. |
+
+The [work type setup guide](docs/guides/co-worker-team-setup.md#configure-work-types)
+shows how to define the work, connect a trigger, and set its autonomy.
+
+Developers keep using their tracker and code host: a configured trigger admits
+eligible work, Curie handles the workflow, and the team reviews and merges an
+acceptable pull request or merge request. Read the
+[user guide](docs/guides/factory-user-guide.md) for the issue-to-review flow.
+
+## Improve with human judgment
+
+Review feedback may become a proposed repository rule. An authorized person
+accepts it before it can affect later work; Curie pins the accepted rules to
+each new work item. Bundle evals let people compare behavior and estimated
+cost across versions and models, then decide what to deploy. See
+[governed memory](docs/governed-memory.md) and
+[eval-informed improvement](docs/guides/eval-informed-improvement.md).
 
 ## Try Curie
 
-Choose the environment that fits your trial. These are different ways to run
-the software development workflow, not stages an agent must pass through.
+| Path | Start here |
+| --- | --- |
+| **Laptop:** run a full issue-to-PR trial in a local kind cluster. Allow at least 16 GiB of Docker memory. | [Tested laptop quickstart](docs/guides/dark-factory-quickstart.md) |
+| **Remote cluster:** run the same trial against an explicit Kubernetes context. | [Cloud trial](docs/guides/cloud-trial.md) |
+| **Organizational install:** configure repositories, co-workers, and operations for your team. | [Administrator guide](docs/guides/factory-admin-guide.md) |
 
-| Path | First result | Start here |
-| --- | --- | --- |
-| **Laptop trial** | Select a small issue and inspect a pull request or merge request. The tested path creates a local kind cluster and needs at least 16 GiB of Docker memory. | [Laptop quickstart](docs/guides/dark-factory-quickstart.md) |
-| **Cloud trial** | Run the same workflow against an explicitly selected remote Kubernetes context, with resources and credentials you control. | [Remote cluster trial](docs/guides/cloud-trial.md) |
-| **Organizational Kubernetes deployment** | Configure repositories, co-workers, controls, and operations for your team. | [Administrator guide](docs/guides/factory-admin-guide.md) and [operations](docs/operations.md) |
+The released CLI command is `curie factory quickstart`. Start with a small
+repository and a bounded issue. The [team setup guide](docs/guides/co-worker-team-setup.md)
+explains the console's connections, routing, work types, and autonomy.
 
-The released CLI command is `curie factory quickstart`. Source builds from
-this branch also accept `curie software quickstart`; the alias will be usable
-in a released binary after it ships. The guides use **software development
-co-worker** as the product name while retaining the released command.
+## Under the hood
 
-Already have an agent? [Bring its supported skills and tools into
-Curie](docs/bring-your-agent.md). To build a bundle from scratch, use the
-[bundle quickstart](QUICKSTART.md). The [SRE co-worker example](examples/sre-bot/README.md)
-shows another use of the same platform.
+- **Controlled learning:** repository rules have human acceptance, provenance,
+  bounded selection, and a snapshot pinned to each work item.
+- **Policy-bound autonomy:** team and work type policy governs admission and
+  publication; the agent sandbox does not hold the code host push credential.
+- **Evidence for improvement:** evals compare candidate models and bundle
+  versions. The software development bundle uses separate implementation and
+  review roles with bounded verification and CI repair.
 
-## What is under the hood
+Read the [architecture](ARCHITECTURE.md), [supported workflows](docs/capabilities.md),
+and [documentation index](docs/README.md) for details. To assess developer
+attention saved, measure accepted work and human effort alongside model spend
+using the [outcome guide](docs/guides/measuring-factory-outcomes.md). An opened
+pull request alone is not a measure of time saved.
 
-- **Governed memory.** Co-workers can keep agent and channel facts under
-  operator guidance. Learned engineering rules have separate proposal,
-  acceptance, scope, and provenance. The exact accepted rule set is pinned to
-  new work. Read [how memory works](docs/governed-memory.md) for its selection
-  and pinning algorithm.
-- **Policy-bound autonomy.** Work admission and publication use team and work
-  type policy as well as the authority of the incoming signal. The sandbox
-  does not hold the code host publication credential. Read the
-  [team and work type design](docs/adr/0307-coworker-teams-and-work-types.md)
-  and [execution architecture](ARCHITECTURE.md#factory-work-items-and-publication).
-- **Eval-informed changes.** Run the bundle's cases against candidate models
-  and versions, inspect outcomes and cost, and make an explicit configuration
-  decision. Automated context optimization and model routing remain future
-  work. Read the [eval guide](docs/guides/eval-informed-improvement.md).
-
-Curie's platform is Apache 2.0 and runs in infrastructure you control. Use
-[outcome measurement](docs/guides/measuring-factory-outcomes.md) to assess
-accepted work, developer review effort, and estimated model spend in your own
-trial. An opened pull request alone does not measure attention saved.
-
-## Documentation and contribution
-
-The [documentation index](docs/README.md) separates product guides, operations,
-capability status, and architecture. See [CONTRIBUTING.md](CONTRIBUTING.md)
-and [AGENTS.md](AGENTS.md) to work on Curie. Join the
-[Curie Discord community](https://discord.gg/YZASub2d5B).
-
-Curie is released under the [Apache License 2.0](LICENSE). See
-[NOTICE](NOTICE) and [TRADEMARKS.md](TRADEMARKS.md). If Curie is useful to
-you, a link back to [the project](https://github.com/curie-eng/curie) is
-welcome and is not required by the license.
+Curie is [Apache 2.0](LICENSE) and runs in infrastructure you control. You
+can also [bring a supported agent](docs/bring-your-agent.md) or explore the
+[SRE co-worker example](examples/sre-bot/README.md). To contribute, see
+[CONTRIBUTING.md](CONTRIBUTING.md) and [repository instructions](AGENTS.md).

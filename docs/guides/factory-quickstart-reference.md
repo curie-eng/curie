@@ -1,4 +1,4 @@
-# Software Factory setup reference
+# Software development AI co-worker setup reference
 
 Start with the [short laptop quickstart](dark-factory-quickstart.md). This page
 keeps the detailed provider setup, recovery, and configuration procedures.
@@ -6,7 +6,7 @@ keeps the detailed provider setup, recovery, and configuration procedures.
 <a id="dark-factory-quickstart"></a>
 
 Turn a labelled issue into a pull request or merge request you can review,
-using the Software Factory co-worker. `dark-factory` remains its implementation name.
+using the software development AI co-worker. `dark-factory` remains its implementation name.
 See the [solution overview](../software-factory.md) for the delegation workflow,
 supported toolchains, review limits, and production differences.
 

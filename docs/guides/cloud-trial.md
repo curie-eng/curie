@@ -1,4 +1,4 @@
-# Try a software development co-worker on a remote cluster
+# Try a software development AI co-worker on a remote cluster
 
 Use this path when a laptop cannot host the current kind trial or when you
 want to inspect Curie on a cloud machine. The supported quickstart installs

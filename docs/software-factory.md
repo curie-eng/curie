@@ -1,15 +1,14 @@
-# Software development co-worker
+# Software development AI co-worker
 
 Give developers more attention for decisions that need their judgment. The
-software development co-worker takes on selected engineering issues, carries
+software development AI co-worker takes on selected engineering issues, carries
 them through implementation and review, and returns a change for a developer
 to inspect. It can also ask for clarification or report why it stopped.
 
 Start with the [user guide](guides/factory-user-guide.md) for a complete issue
 to PR walkthrough or the [team setup guide](guides/co-worker-team-setup.md)
 to configure the product. The [administrator guide](guides/factory-admin-guide.md)
-covers installation and ongoing care. This page explains the workflow and its
-limits.
+covers installation and ongoing care. This page explains the workflow.
 
 Delegate an issue to a Curie co-worker and get a pull request or merge request to review,
 or a stated reason it could not complete. You can leave the work running
@@ -32,10 +31,9 @@ holds each agent's bundle, model settings, memory, evals, and versions.
 See [team setup](guides/co-worker-team-setup.md) for the object model and the
 first work item.
 
-The default bundle supports issue selection, review-driven revisions, and
-bounded CI repair. A team may configure other work types, such as bug triage,
-but a configured type is not proof that a new end-to-end workflow is supported.
-Check [capabilities](capabilities.md) for verified integration paths.
+The default bundle handles issue selection, review-driven revisions, and
+bounded CI repair. See [supported workflows](capabilities.md) for integration
+paths.
 
 ## How it improves
 
@@ -46,8 +44,7 @@ whether to accept the proposal. Only accepted rules enter later work. The
 explains how to enable and review proposals.
 
 Bundle evals help people compare behavior and estimated cost across candidate
-models and versions. They support an informed configuration choice, not
-automatic model routing or context optimization. See
+models and versions to inform a configuration choice. See
 [eval-informed improvement](guides/eval-informed-improvement.md) and
 [outcome measurement](guides/measuring-factory-outcomes.md).
 
@@ -58,10 +55,7 @@ automatic model routing or context optimization. See
 | GitHub | GitHub | [GitHub](guides/dark-factory-quickstart.md#what-you-need) |
 | GitLab | GitLab | [GitLab, including self-managed](guides/factory-gitlab-quickstart.md) |
 | Jira Cloud | GitHub | [Jira Cloud with GitHub](guides/factory-jira-github-quickstart.md) |
-
-Bitbucket Cloud and Data Center adapters ship, but their combined Jira Cloud
-quickstart is unavailable. Jira Cloud with GitLab also has no supported
-installation path. See [integration limits](capabilities.md).
+| Jira Cloud | Bitbucket | [Bitbucket setup](guides/factory-quickstart-reference.md#run-quickstart-for-bitbucket) |
 
 For a larger repository or production deployment, use the
 [bundle reference](../examples/dark-factory/README.md#deploy-it-as-the-factory-agent).
@@ -70,19 +64,18 @@ For a larger repository or production deployment, use the
 
 This overview describes the default factory bundle and supported workflow.
 The [quickstart](guides/dark-factory-quickstart.md) uses the latest release by default.
-Check the [capability reference](capabilities.md) for supported integrations and
-their limits.
+Check [supported workflows](capabilities.md) for integration guides.
 
 | Before setup | What to expect |
 |---|---|
-| Host | Released CLI assets support Linux x86_64, Linux arm64, and Apple silicon macOS. The quickstart has no Intel macOS asset. |
+| Host | Released CLI assets support Linux x86_64, Linux arm64, and Apple silicon macOS. |
 | Cluster | Kubernetes with `kubectl` and Helm; Docker and kind v0.24+ are needed only if quickstart must create a local cluster. Review the selected context before installing. For a local kind trial, allocate at least 16 GiB to Docker Desktop; larger repositories may need more. See [local capacity and recovery](guides/factory-quickstart-reference.md#local-kind-capacity-and-recovery). |
 | Model | An Anthropic or OpenRouter credential, with available provider credit. Implementation and review use separately configured models. |
 | Repository | A small repository with an initial commit and a bounded issue. GitHub and Jira Cloud with GitHub need a GitHub App installed on the repository. GitLab needs an active token with `api` and `write_repository` scopes and Developer access or higher. |
-| Tracker authority | GitHub requires a permitted user with repository write or admin access; GitLab requires Developer access or higher. Jira Cloud requires an explicit account or group allowed to start work, plus the factory account's project permissions. |
+| Tracker authority | GitHub requires a permitted user with repository write or admin access; GitLab requires Developer access or higher. Jira Cloud requires an explicit account or group allowed to start work, plus the co-worker account's project permissions. |
 | Task | Clear acceptance criteria and documented checks. A small repository is the first trial; Curie-sized builds need additional disk, memory, registry access, and CI configuration. |
 | Toolchains | The stock layer supplies Python 3.13, Node 22, uv, Rust, and pnpm 9. Locked dependency fetching is restricted to the bundle's supported uv, Cargo, and pnpm commands and operator-approved registry routes. Other toolchains require a custom layer. |
-| Result | A pull request or merge request with verification information, or a classified failure/clarification request. Model review and passing checks do not certify correctness or merge the PR. |
+| Result | A pull request or merge request with verification information, or a classified failure or clarification request. A developer reviews the result and decides whether to merge. |
 | Time and cost | Quickstart reserves about 190 minutes of configured waiting windows plus variable setup time. This is neither measured latency nor a completion promise. About 5 USD of available OpenRouter credit is planning guidance; actual usage varies. |
 
 The quickstart documents precise prerequisites, models, installation, inspection,
@@ -132,7 +125,9 @@ prepare feedback, or use the companion [PR review skill](guides/factory-pr-revie
 Approved feedback can request another factory revision through the configured
 intake. A local review alone does not start implementation.
 
-## Install Software Factory skills
+<a id="install-software-factory-skills"></a>
+
+## Install preparation skills
 
 Use `prepare-factory-ticket` in your local coding agent as the factory readiness
 review and handoff step for existing material. Install the complete set, including

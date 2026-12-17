@@ -451,6 +451,14 @@ function Editor({
         disabled={busy}
         multiline
       />
+      {creating && section === "work-types" ? <TextField
+        label="admission rule (description)"
+        value={draft.admissionRule}
+        onChange={(admissionRule) => set({ admissionRule })}
+        testId="team-work-admission-rule"
+        disabled={busy}
+        multiline
+      /> : null}
       </> : null}
 
       {(section === "all" || section === "triggers") ? <>

@@ -20,22 +20,44 @@ pairing. Confirm the installed app or token has only the permissions the
 integration requires. Provider setup, token rotation, and recovery remain in
 the [setup reference](factory-quickstart-reference.md).
 
-## Define the team's work
+## Configure work types
 
-In **Team setup**, inspect the team's scope, routing, triggers, and work types.
-A trigger describes how an external signal becomes eligible work. A work type
-names the objective and the admission and autonomy policy for work matching
-that trigger. Configure which co-worker handles it. The current runtime uses
-the work type's admission mode and effective autonomy. Its stored objective,
-acceptable result, and question policy are useful setup descriptions, but
-the runner does not yet consume all of them as executable instructions. See
-the [team and work type design](../adr/0307-coworker-teams-and-work-types.md)
-for the exact enforcement boundary.
+A work type describes a kind of work; a trigger says which incoming signal
+creates it. The deployed co-worker bundle supplies the instructions and tools
+for the actual task. Curie seeds **Selected issue** and **CI repair** work
+types for the software development workflow. You can edit them or add a type
+for another supported signal.
 
-The default software development workflow admits selected issues and handles
-review feedback and bounded CI repair. Additional work types can describe
-other categories of work. Check the [capability reference](../capabilities.md)
-before treating a configured category as a supported automated workflow.
+1. In **Team setup → Scope**, add the repository and tracker to the team,
+   assign a co-worker, and route the work source to that co-worker. A work type
+   belongs to the team; routing chooses the co-worker that receives its source.
+2. Open **Team setup → Work types** and choose **Add work type**. Give it a
+   readable name and a lowercase slug, then write its objective, acceptable
+   result, and admission-rule description. The slug is fixed after creation.
+   The new type can be saved before it has a trigger.
+3. Open **Team setup → Triggers**, edit that type, and enable the signal that
+   should create its work. **Label** uses the existing issue trigger label on
+   the co-worker's tracker binding; **Slack kickoff** uses the configured Slack
+   entry point; **Manual API** uses explicit admissions. For **CI workflow**,
+   enter the repository kind, host, path, project ID, and workflow ID already
+   used by the installed code host. The [scheduled CI setup](../operations.md#scheduled-ci-failures)
+   configures the CI observation that supplies this signal.
+4. Set **Allow matching signals** or **Deny** and save. The admission mode and
+   enabled trigger govern intake; the admission-rule text explains the intent
+   to operators. In **Autonomy**, keep the team default or set an override for
+   this type. **Off** stops new work of that type.
+5. Select a small matching issue or CI event, then inspect its work type,
+   source, and progress in **Work**.
+
+Label, Slack kickoff, and Manual API each map to one enabled work type per
+team. Separate CI workflows can map to separate types; each type has one
+enabled CI workflow trigger. This lets a team distinguish a selected issue
+from CI repair while preserving an unambiguous route for each signal. The
+objective, acceptable result, admission-rule text, and question-policy text
+are stored descriptions; intake enforces the trigger, admission mode, and
+effective autonomy. See the [work type design](../adr/0307-coworker-teams-and-work-types.md)
+for the runtime contract and the [roadmap](../roadmap.md#1-keep-engineering-work-moving)
+for further trigger and policy work.
 
 ## Set autonomy and assign co-workers
 

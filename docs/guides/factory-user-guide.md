@@ -1,6 +1,6 @@
-# Use a software development co-worker
+# Use a software development AI co-worker
 
-Select a bounded issue for a software development co-worker. Curie implements
+Select a bounded issue for a software development AI co-worker. Curie implements
 it and returns a pull request or merge request. You verify the result and
 decide whether to merge it. Configure the team first with the
 [team setup guide](co-worker-team-setup.md).
@@ -37,7 +37,7 @@ change. The same flow applies to each [supported pairing](../capabilities.md#wor
 2. **Prepare the issue** in your coding agent:
 
    ```text
-   Prepare this change for the Software Factory: add greeting.md with exactly
+   Prepare this change for the software development AI co-worker: add greeting.md with exactly
    "# Hello, factory" and a final newline. Include this verification command:
    `printf '# Hello, factory\n' | cmp - greeting.md`
    ```

@@ -10,7 +10,7 @@ own infrastructure. This document describes the direction of the project;
 
 An open-source platform for deploying and operating AI co-workers: agents with
 an identity, tools, context, and a way to collaborate with people on delegated
-work. The Software Factory is the first developer adoption path. It takes an
+work. The software development AI co-worker is the first developer adoption path. It takes an
 assigned GitHub issue through implementation and plan and diff review to a pull
 request, or reports why it could not complete the work.
 
@@ -46,7 +46,7 @@ not make every connected service local.
 - **Teammates** interact with deployed co-workers through supported workspaces,
   provide clarification, and inspect or approve work within their authority.
 
-Developer adoption is the starting point. Software Factory provides a concrete
+Developer adoption is the starting point. The software development AI co-worker provides a concrete
 reason to install Curie, and other co-workers provide a path to expand its use.
 
 ## What makes it Curie
@@ -88,7 +88,7 @@ concerns. This vision does not introduce a parallel issue-label system.
 
 ## What it could become
 
-The near-term focus is a Software Factory developers can try, supervise, and
+The near-term focus is a software development AI co-worker developers can try, supervise, and
 measure. A successful first run produces an inspectable work product and a clear
 record of the work and its costs, rather than an unexplained completion claim.
 
