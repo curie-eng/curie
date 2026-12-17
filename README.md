@@ -13,6 +13,10 @@ CI, and brings back a pull request for review. When it needs a decision, it
 asks a focused question on the issue and resumes when an authorized person
 answers. It can also revise the same pull request after review feedback.
 
+![Curie autonomy controls showing which software decisions a co-worker makes and which require a person](docs/images/autonomy-boundaries.jpg)
+
+*Set a decision boundary for the team, then tune it for each work type.*
+
 ## Where Curie works
 
 | Surface | Supported path |
@@ -34,6 +38,10 @@ The console groups work around a **co-worker team**:
 | **Autonomy** | Choose what co-workers can do on their own and when they need you. |
 | **Work and approvals** | Progress, blocked work, reviewable results, and decisions that need human input. |
 | **Co-workers** | Deployed agent logic, models, memory, evals, communication, and versions. |
+
+![Curie work types showing the objective and acceptable result for CI repair and selected issues](docs/images/work-types.jpg)
+
+*Define the result each kind of work should produce.*
 
 The [work type setup guide](docs/guides/co-worker-team-setup.md#configure-work-types)
 shows how to define the work, connect a trigger, and set its autonomy.
