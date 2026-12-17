@@ -154,7 +154,8 @@ def graph_payload() -> dict[str, Any]:
         ("0213", False),
         ("0214", False),
         ("0215", False),
-        ("0216", True),
+        ("0216", False),
+        ("0217", True),
         ("0000", True),
         ("future-expand", True),
     ],
@@ -225,10 +226,11 @@ def test_candidate_window_requires_schema_for_decision_closure() -> None:
     Co-worker teams and work types (ADR 0307) require 0213 and 0214.
     Reply wire 1.6 opt-in and the approval status outbox (ADR 0309) require 0215.
     The Linear tracker kind and text status comment ids require 0216.
+    Hosted connector state token generation and withdrawal trigger (ADR 0311) require 0217.
     """
     window = shared().load_metadata().window
-    assert window.schema_min == "0216"
-    assert window.schema_head == "0216"
+    assert window.schema_min == "0217"
+    assert window.schema_head == "0217"
 
 
 @pytest.mark.parametrize("mutation", ["bounds", "parent", "cycle", "duplicate", "type"])

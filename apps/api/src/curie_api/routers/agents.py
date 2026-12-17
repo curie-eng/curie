@@ -7,6 +7,7 @@ import tempfile
 import uuid
 from collections.abc import AsyncIterator, Callable, Coroutine
 from contextlib import asynccontextmanager
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Annotated, Any, NoReturn
 
@@ -55,6 +56,10 @@ from curie_api.schemas.connectors import (
     ConnectorPeerCredentialRegister,
     ConnectorProxyIdentitySpec,
     ConnectorProxyKeyRegister,
+    ConnectorStateTokenOut,
+    ConnectorStateTokenRequest,
+    ConnectorStateTokenRevokeOut,
+    ConnectorStateTokenRevokeRequest,
     HostedConnectorProofUpdate,
     HostedConnectorRegistrationOut,
 )
@@ -86,6 +91,7 @@ from ..models import (
 from ..publication_policy import PublicationPolicyConflict
 from ..runner_resources import RunnerResourcesError, quota_refusal
 from ..storage import ObjectStore
+from . import state as state_router
 
 
 def _carries_secret_input(error: dict[str, Any]) -> bool:
@@ -1460,6 +1466,102 @@ async def register_agent_connector_peer_credential(
     if row is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "connector registration not found")
     return _registration_out(row, get_settings())
+
+
+@router.post(
+    "/{agent_id}/connectors/{connector}/state-token",
+    response_model=ConnectorStateTokenOut,
+)
+async def mint_agent_connector_state_token(
+    agent_id: uuid.UUID,
+    connector: str,
+    data: ConnectorStateTokenRequest,
+    session: SessionDep,
+    response: Response,
+    tenant_id: CallerTenantDep,
+) -> ConnectorStateTokenOut:
+    """Mint one ``state.connector`` token scoped to an actively hosted connector (ADR 0311)."""
+    if _CONNECTOR_NAME_RE.fullmatch(connector) is None:
+        raise HTTPException(
+            status.HTTP_422_UNPROCESSABLE_ENTITY,
+            "connector name must be 1 to 63 lowercase letters, digits or hyphens",
+        )
+    await _agent_or_404(session, agent_id, tenant_id=tenant_id)
+    row = await crud_hosted_connectors.lock_registration(
+        session, agent_id=agent_id, connector=connector
+    )
+    if row is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "connector registration not found")
+    if row.admitted_agents is None:
+        raise HTTPException(status.HTTP_409_CONFLICT, "connector is not actively hosted")
+    settings = get_settings()
+    token, credential_id, exp = state_router.mint_connector_state_token(
+        api_key=settings.api_key,
+        agent_id=agent_id,
+        connector=connector,
+        registration_id=row.id,
+        generation=row.state_token_generation,
+        ttl_s=data.ttl_s,
+    )
+    out = ConnectorStateTokenOut(
+        token=token,
+        credential_id=credential_id,
+        agent_id=agent_id,
+        connector=connector,
+        registration_id=row.id,
+        namespace=state_router.connector_namespace(connector),
+        generation=row.state_token_generation,
+        expires_at=datetime.fromtimestamp(exp, tz=UTC),
+    )
+    await session.commit()
+    response.headers["Cache-Control"] = "no-store"
+    return out
+
+
+@router.post(
+    "/{agent_id}/connectors/{connector}/state-token/revoke",
+    response_model=ConnectorStateTokenRevokeOut,
+)
+async def revoke_agent_connector_state_tokens(
+    agent_id: uuid.UUID,
+    connector: str,
+    data: ConnectorStateTokenRevokeRequest,
+    request: Request,
+    session: SessionDep,
+    response: Response,
+    tenant_id: CallerTenantDep,
+) -> ConnectorStateTokenRevokeOut:
+    """Revoke one connector state token or all tokens via generation bump (ADR 0311)."""
+    if _CONNECTOR_NAME_RE.fullmatch(connector) is None:
+        raise HTTPException(
+            status.HTTP_422_UNPROCESSABLE_ENTITY,
+            "connector name must be 1 to 63 lowercase letters, digits or hyphens",
+        )
+    await _agent_or_404(session, agent_id, tenant_id=tenant_id)
+    response.headers["Cache-Control"] = "no-store"
+    if data.all:
+        generation = await crud_hosted_connectors.bump_state_token_generation(
+            session, agent_id=agent_id, connector=connector
+        )
+        if generation is None:
+            raise HTTPException(status.HTTP_404_NOT_FOUND, "connector registration not found")
+        return ConnectorStateTokenRevokeOut(
+            revoked="all",
+            credential_id=None,
+            generation=generation,
+        )
+    assert data.credential_id is not None
+    row = await crud_hosted_connectors.get_registration(
+        session, agent_id=agent_id, connector=connector
+    )
+    if row is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "connector registration not found")
+    await state_router.release_connector_credential(request, agent_id, data.credential_id)
+    return ConnectorStateTokenRevokeOut(
+        revoked="credential",
+        credential_id=data.credential_id,
+        generation=row.state_token_generation,
+    )
 
 
 async def _peer_render_facts(

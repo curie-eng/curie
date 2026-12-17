@@ -52,7 +52,23 @@ worker, Postgres, RustFS/S3, Langfuse, and GitHub.
   `rules_router` (`memory_rule_channel.py`), included before `router`, which
   answers 403 for another agent's validly signed credential. Accept, reject
   and remove stay on the memory router, out of reach of every sandbox
-  credential.
+  credential. ADR 0311 adds a third narrow `sbx.` scope, `state.connector`
+  (carrying `connector`, `reg`, `gen`, and `cred` claims), for hosted
+  connectors: `require_state_access` isolates each connector strictly to its
+  own `connector:<name>` namespace stored under
+  `binding_scope = "@connector:<reg_id>"`, verifies
+  `HostedConnectorRegistration.state_token_generation` (incremented atomically
+  on bulk revoke and by database trigger whenever `admitted_agents` transitions
+  to `NULL`), checks Valkey single-credential revocation, and enforces
+  per-registration rate limits and the 16 MiB connector namespace cap. Agent
+  sandboxes (`state` and `state.app`) are refused 403 on `connector:*`, and
+  non-`@connector:%` `connector:*` rows are quarantined across all callers.
+  Tokens are minted or revoked administratively on `routers/agents.py`, or
+  self-refreshed by a registered hosted connector via
+  `POST /v1/connector-proofs/state-token` on `routers/connector_proofs.py`
+  (amending ADR 0297 so a registered peer bearer credential can mint 1-hour
+  `state.connector` tokens over verified HTTPS); `state.connector` tokens are
+  refused on `_rules` and every non-state router.
 - **The `channels` ingress router is the SECOND such exception (ADR-0096
   decision 3, #1459).** `POST /channels/turns` accepts EITHER the platform key
   OR a `chn` token (`channel_token.py`) scoped to the binding row named in the

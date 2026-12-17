@@ -7022,6 +7022,10 @@ class HostedConnectorRegistration(Base):
             name="hosted_connector_registrations_proxy_key_generation_ck",
         ),
         CheckConstraint(
+            "state_token_generation >= 1",
+            name="hosted_connector_registrations_state_token_generation_ck",
+        ),
+        CheckConstraint(
             "admitted_agents IS NULL OR jsonb_typeof(admitted_agents) = 'array'",
             name="hosted_connector_registrations_admitted_agents_ck",
         ),
@@ -7049,6 +7053,7 @@ class HostedConnectorRegistration(Base):
     connector: Mapped[str] = mapped_column(Text)
     proof_required: Mapped[bool] = mapped_column(default=False, server_default="false")
     proxy_key_generation: Mapped[int] = mapped_column(Integer, default=1, server_default="1")
+    state_token_generation: Mapped[int] = mapped_column(Integer, default=1, server_default="1")
     proxy_public_key: Mapped[str | None] = mapped_column(Text, default=None)
     admitted_agents: Mapped[list[str] | None] = mapped_column(JSONB, default=None)
     # ADR 0297 hosted peer calls: the registration IDs admitted to call this

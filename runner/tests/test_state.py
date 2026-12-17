@@ -311,6 +311,28 @@ def test_ops_refuse_reserved_namespaces() -> None:
     anyio.run(go)
 
 
+def test_ops_refuse_connector_namespaces() -> None:
+    """ADR 0311: bundle tools refuse ``connector:*`` namespaces client-side."""
+    app, _ = _fake_state_app()
+
+    async def go() -> None:
+        async with TestServer(app) as server:
+            client = StateApiClient(_base(server), token="k")
+            for ns in ("connector:acme-ledger", "connector:"):
+                for coro in (
+                    op_get(client, {"namespace": ns, "key": "k"}),
+                    op_set(client, {"namespace": ns, "key": "k", "value": 1}),
+                    op_append(client, {"namespace": ns, "key": "k", "item": 1}),
+                    op_list(client, {"namespace": ns}),
+                    op_delete(client, {"namespace": ns, "key": "k"}),
+                ):
+                    result = await coro
+                    assert result.get("is_error") is True
+                    assert "reserved" in result["content"][0]["text"]
+
+    anyio.run(go)
+
+
 def test_op_refuses_empty_namespace() -> None:
     app, _ = _fake_state_app()
 

@@ -170,6 +170,45 @@ API, such as a direct database statement, leaves no record here. The memory
 router's guidance PUT and DELETE also leave no mutation record, although they
 mutate the same backing table.
 
+### Hosted connector state namespaces (ADR-0311)
+
+[ADR-0311](../../adr/0311-hosted-connectors-durable-state-namespace.md) opens the
+same five per-key and per-namespace verbs to hosted connectors through a third
+scoped token scope, `state.connector`, resolved in
+`apps/api/src/curie_api/routers/state.py::require_state_access` as a dedicated
+`apps/api/src/curie_api/routers/state.py::StateCaller` kind. Tokens carry
+`agent`, `scope`, `exp`, `connector`, `reg`, `gen`, and `cred`, and are minted or
+revoked administratively on `apps/api/src/curie_api/routers/agents.py` or
+self-refreshed over verified HTTPS using the connector's registered peer bearer
+credential on `apps/api/src/curie_api/routers/connector_proofs.py`. Verification
+checks single-credential release in Valkey (403 on release, 503 if Valkey is
+unavailable), matches `gen` and active admission against
+`apps/api/src/curie_api/models.py::HostedConnectorRegistration` (returning 401 so
+`packages/connector-auth/src/curie_connector_auth/state.py::ConnectorStateClient`
+can self-refresh once), and charges a per-registration Valkey rate limit (default
+120 requests per 60 seconds; 429 with `Retry-After`, or 503 if Valkey is
+unavailable).
+
+Connector state rows live in
+`apps/api/src/curie_api/models.py::WorkflowStateEntry` at
+`binding_scope = "@connector:<registration_id>"` and
+`namespace = "connector:<connector_name>"`. A `state.connector` caller may access
+only its own `connector:<name>` namespace and is refused with 403 on other
+namespaces, binding-scoped paths, namespace listings, and `_rules`. Agent
+sandboxes (`state` and `state.app`) are refused with 403 on every `connector:*`
+namespace both server-side and in
+`runner/src/curie_runner/state.py::_validate_namespace`. Any pre-upgrade
+`connector:*` row outside `@connector:%` is quarantined: refused with 403 on all
+binding-scoped routes for every caller (including platform), excluded from
+`apps/api/src/curie_api/routers/state.py::list_namespaces` and
+`apps/api/src/curie_api/routers/state.py::list_namespaces_for_binding`, and
+excluded from the 256-namespace count cap in
+`apps/api/src/curie_api/routers/state.py::enforce_caps`. Connector namespaces use
+a configurable 16 MiB per-namespace cap (keeping the 64 KiB per-value cap), skip
+the 256-namespace count cap, serialize writes with a per-connector-namespace
+transaction advisory lock, and remain inspectable and purgeable via the platform
+key even after connector admission is withdrawn.
+
 The worker-side route store is separate. `AffinityStore` at
 `apps/worker/src/curie_worker/sandbox/affinity.py::AffinityStore` records the
 `thread_key -> sandbox route` binding, and its methods are the closest thing to a
@@ -264,4 +303,4 @@ replacement backend must cover them too.
 
 - **Epic(s):** #23 — full workflow state store API spec (get / put-CAS / list / delete / append); the store shipped as the API state router via #248, and the extracted in-process port lands under this epic
 - **Vision doc:** [architecture-vision.md](../../architecture-vision.md) — not one of the six graded jobs
-- **ADR(s):** [ADR-0003](../../adr/0003-stateless-first-rehydrate-on-resume.md) — stateless-first sessions; rehydrate on resume; no cross-hibernation cache assumption
+- **ADR(s):** [ADR-0003](../../adr/0003-stateless-first-rehydrate-on-resume.md) — stateless-first sessions; rehydrate on resume; no cross-hibernation cache assumption; [ADR-0311](../../adr/0311-hosted-connectors-durable-state-namespace.md) (hosted connector durable state namespace and state.connector scope)

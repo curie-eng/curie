@@ -57,6 +57,7 @@ STATE_TOKEN_ENV = BootEnv.env_key("state_token")
 # must not read or write them through the general state door, so both are fenced
 # off in one place (a bundle that wants durable memory uses the remember tool).
 RESERVED_NAMESPACES = frozenset({"memory", "transcript"})
+CONNECTOR_NAMESPACE_PREFIX = "connector:"
 
 # How long any single state call may take. The store is one Postgres round-trip;
 # a longer hang is a fault the tool should surface rather than wedge the turn on.
@@ -85,6 +86,11 @@ def _validate_namespace(namespace: str) -> str | None:
         return (
             f"namespace {namespace!r} is reserved by the platform "
             f"(reserved: {', '.join(sorted(RESERVED_NAMESPACES))}); pick another name"
+        )
+    if namespace.startswith(CONNECTOR_NAMESPACE_PREFIX):
+        return (
+            f"namespace {namespace!r} is reserved for hosted connectors "
+            f"(prefix {CONNECTOR_NAMESPACE_PREFIX!r}); pick another name"
         )
     return None
 

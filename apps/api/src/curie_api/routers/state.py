@@ -26,6 +26,8 @@ import hashlib
 import json
 import logging
 import re
+import secrets
+import time
 import uuid
 from collections import OrderedDict
 from collections.abc import Callable, Coroutine, Sequence
@@ -49,6 +51,7 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from curie_api.crud import agents as crud_agents
 from curie_api.crud import channels as crud_channels
+from curie_api.crud import hosted_connectors as crud_hosted_connectors
 from curie_api.schemas.memory_rules import (
     ChannelRuleOut,
     ChannelRuleProposalIn,
@@ -66,12 +69,12 @@ from curie_api.schemas.state import (
     StateNamespaceOut,
 )
 
-from .. import memory_rule_channel, state_mutation, threadkeys, transcripts
+from .. import memory_rule_channel, rate_limit, state_mutation, threadkeys, transcripts
 from ..auth import require_internal_worker_token, verify_platform_key
 from ..config import get_settings
 from ..deps import SessionDep
 from ..memory_rule_lifecycle import ProposalRefused, ProposalUnavailable
-from ..models import ThreadTranscript, WorkflowStateEntry
+from ..models import HostedConnectorRegistration, ThreadTranscript, WorkflowStateEntry
 from ..transcripts import TRANSCRIPT_NAMESPACE
 from ..transcripts import json_size as _json_size
 from ..wirebody import read_bounded_body
@@ -96,6 +99,64 @@ logger = logging.getLogger(__name__)
 # byte-identical string on both sides is the contract, like ``sandbox_token``.
 STATE_SCOPE = "state"
 STATE_APP_SCOPE = "state.app"
+STATE_CONNECTOR_SCOPE = "state.connector"
+CONNECTOR_NAMESPACE_PREFIX = "connector:"
+CONNECTOR_SCOPE_PREFIX = "@connector:"
+CONNECTOR_STATE_TOKEN_MAX_TTL_S = 30 * 24 * 60 * 60
+CONNECTOR_STATE_SELF_REFRESH_TTL_S = 3_600
+_CONNECTOR_NAME_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\Z")
+_GENERATION_RE = re.compile(r"^[1-9][0-9]*\Z")
+_CONNECTOR_NS_LOCK_CLASS = 311
+
+
+def is_connector_namespace(namespace: str) -> bool:
+    """Whether ``namespace`` belongs to the reserved ``connector:*`` prefix (ADR 0311)."""
+    return namespace.startswith(CONNECTOR_NAMESPACE_PREFIX)
+
+
+def connector_namespace(connector: str) -> str:
+    """Canonical durable state namespace for hosted connector ``connector``."""
+    return f"{CONNECTOR_NAMESPACE_PREFIX}{connector}"
+
+
+def connector_binding_scope(registration_id: uuid.UUID) -> str:
+    """Internal ``binding_scope`` partition for hosted connector ``registration_id``."""
+    return f"{CONNECTOR_SCOPE_PREFIX}{registration_id}"
+
+
+def _is_connector_scope(scope: str | None) -> bool:
+    return scope is not None and scope.startswith(CONNECTOR_SCOPE_PREFIX)
+
+
+def mint_connector_state_token(
+    *,
+    api_key: str,
+    agent_id: uuid.UUID,
+    connector: str,
+    registration_id: uuid.UUID,
+    generation: int,
+    ttl_s: int,
+    now: int | None = None,
+) -> tuple[str, str, int]:
+    """Mint one ``state.connector`` token bound to one connector registration and generation."""
+    if generation < 1:
+        raise ValueError("generation must be >= 1")
+    credential_id = secrets.token_hex(16)
+    issued_at = int(time.time()) if now is None else now
+    exp = issued_at + ttl_s
+    token = sandbox_token.mint(
+        api_key,
+        agent=str(agent_id),
+        scope=STATE_CONNECTOR_SCOPE,
+        exp=exp,
+        claims={
+            "connector": connector,
+            "reg": str(registration_id),
+            "gen": str(generation),
+            "cred": credential_id,
+        },
+    )
+    return token, credential_id, exp
 
 # Namespaces owned by the memory (#264) and history (#20) ports; the narrow
 # app-scoped (bundle) token may not touch them. Literals rather than an import
@@ -138,6 +199,7 @@ class StateCaller(enum.Enum):
     PLATFORM = "platform"
     STATE = "state"
     APP = "app"
+    CONNECTOR = "connector"
 
 
 @dataclass(frozen=True)
@@ -145,15 +207,19 @@ class StatePrincipal:
     """Who a state-router request is, as far as the router needs to know.
 
     ``binding``, ``memory``, ``sender`` and ``turn`` are the ADR-0188 claims of a
-    STATE token (all None for the platform key and the app token). A STATE token
-    with no ``memory`` claim was minted by a pre-ADR-0188 worker: ``legacy``,
-    which fails closed on memory (read-only, agent memory only)."""
+    STATE token (all None for the platform key, app token and connector token).
+    ``connector`` and ``registration_id`` are populated for a CONNECTOR token
+    (ADR 0311). A STATE token with no ``memory`` claim was minted by a
+    pre-ADR-0188 worker: ``legacy``, which fails closed on memory (read-only,
+    agent memory only)."""
 
     caller: StateCaller
     binding: str | None = None
     memory: Literal["read", "write"] | None = None
     sender: str | None = None
     turn: str | None = None
+    connector: str | None = None
+    registration_id: uuid.UUID | None = None
 
     @property
     def legacy(self) -> bool:
@@ -223,20 +289,126 @@ def _released_credential_key(agent_id: uuid.UUID, credential: str) -> str:
     return f"{get_settings().worker_key_prefix}:sandbox-credential-released:{agent_id}:{credential}"
 
 
+async def release_connector_credential(
+    request: Request, agent_id: uuid.UUID, credential_id: str
+) -> None:
+    """Record a single revoked ``state.connector`` credential ID in Valkey for 30 days."""
+    client: redis.Redis = request.app.state.valkey
+    try:
+        await client.set(
+            _released_credential_key(agent_id, credential_id),
+            "1",
+            ex=CONNECTOR_STATE_TOKEN_MAX_TTL_S,
+        )
+    except (redis.RedisError, OSError) as exc:
+        logger.warning(
+            "state: could not record revoked connector credential %s for agent %s: %r",
+            credential_id,
+            agent_id,
+            exc,
+        )
+        raise HTTPException(
+            status.HTTP_503_SERVICE_UNAVAILABLE,
+            "could not record revoked connector credential",
+            headers={"Cache-Control": "no-store"},
+        ) from exc
+
+
+async def _authenticate_connector_state_token(
+    request: Request,
+    session: AsyncSession,
+    agent_id: uuid.UUID,
+    payload: dict[str, Any],
+) -> StatePrincipal:
+    """Authenticate, authorize, and rate-limit a ``state.connector`` token (ADR 0311)."""
+    connector = payload.get("connector")
+    reg_raw = payload.get("reg")
+    gen_raw = payload.get("gen")
+    cred = payload.get("cred")
+    if (
+        not isinstance(connector, str)
+        or _CONNECTOR_NAME_RE.fullmatch(connector) is None
+        or not isinstance(reg_raw, str)
+        or not isinstance(gen_raw, str)
+        or _GENERATION_RE.fullmatch(gen_raw) is None
+        or not isinstance(cred, str)
+        or _CREDENTIAL_ID.fullmatch(cred) is None
+    ):
+        raise HTTPException(
+            status.HTTP_401_UNAUTHORIZED,
+            detail="missing or invalid credential",
+            headers={"Cache-Control": "no-store"},
+        )
+    try:
+        reg_id = uuid.UUID(reg_raw)
+    except ValueError:
+        raise HTTPException(
+            status.HTTP_401_UNAUTHORIZED,
+            detail="missing or invalid credential",
+            headers={"Cache-Control": "no-store"},
+        ) from None
+    if str(reg_id) != reg_raw:
+        raise HTTPException(
+            status.HTTP_401_UNAUTHORIZED,
+            detail="missing or invalid credential",
+            headers={"Cache-Control": "no-store"},
+        )
+    token_generation = int(gen_raw)
+
+    await _check_credential_current(request, agent_id, cred)
+
+    row = await crud_hosted_connectors.get_registration_by_id(session, reg_id)
+    if (
+        row is None
+        or row.agent_id != agent_id
+        or row.connector != connector
+        or row.admitted_agents is None
+        or row.state_token_generation != token_generation
+    ):
+        raise HTTPException(
+            status.HTTP_401_UNAUTHORIZED,
+            detail="missing or invalid credential",
+            headers={"Cache-Control": "no-store"},
+        )
+
+    settings = get_settings()
+    try:
+        retry_after = await rate_limit.charge_rate_limit(
+            request.app.state.valkey,
+            route="connector_state",
+            address=str(reg_id),
+            limit=settings.state_connector_rate_limit,
+            window_seconds=settings.state_connector_rate_window_seconds,
+        )
+    except (redis.RedisError, OSError):
+        raise HTTPException(
+            status.HTTP_503_SERVICE_UNAVAILABLE,
+            "rate limiter unavailable",
+            headers={"Cache-Control": "no-store"},
+        ) from None
+    if retry_after is not None:
+        raise HTTPException(
+            status.HTTP_429_TOO_MANY_REQUESTS,
+            "rate limit exceeded",
+            headers={"Retry-After": str(retry_after), "Cache-Control": "no-store"},
+        )
+    return StatePrincipal(
+        StateCaller.CONNECTOR,
+        connector=connector,
+        registration_id=reg_id,
+    )
+
+
 async def require_state_access(
     agent_id: uuid.UUID,
     request: Request,
+    session: SessionDep,
     x_api_key: Annotated[str | None, Header()] = None,
 ) -> StatePrincipal:
-    """State-router auth (ADR-0033): the platform key (trusted callers) OR a
-    scoped token bound to this path's ``agent_id`` (the sandbox). The broad
-    ``state`` scope (the runner's loaders and memory tools) reaches every
-    namespace, held on ``memory`` to its claims by ``_check_memory_reach``
-    (ADR-0188); the narrow app scope (the bundle-facing ``CURIE_STATE_TOKEN``)
-    is refused on the reserved namespaces by ``forbid_reserved_namespace``.
-    Every other router keeps the platform-key-only ``require_api_key``. Returns
-    the caller and its verified claims so the guards can apply the right
-    reach."""
+    """State-router auth (ADR-0033, ADR 0311): the platform key (trusted callers),
+    a scoped sandbox token bound to this path's ``agent_id``, OR a hosted
+    connector ``state.connector`` token bound to one active registration.
+    Every other router keeps the platform-key-only ``require_api_key``."""
 
     if verify_platform_key(x_api_key):
         return StatePrincipal(StateCaller.PLATFORM)
@@ -251,6 +423,13 @@ async def require_state_access(
         if app_payload is not None:
             await _check_credential_current(request, agent_id, app_payload.get("cred"))
             return StatePrincipal(StateCaller.APP)
+        connector_payload = sandbox_token.decode(
+            x_api_key, api_key, agent=agent, scope=STATE_CONNECTOR_SCOPE
+        )
+        if connector_payload is not None:
+            return await _authenticate_connector_state_token(
+                request, session, agent_id, connector_payload
+            )
     raise HTTPException(status.HTTP_401_UNAUTHORIZED, detail="missing or invalid credential")
 
 
@@ -565,14 +744,22 @@ async def forbid_reserved_namespace(
     namespace: str,
     principal: Annotated[StatePrincipal, Depends(require_state_access)],
 ) -> None:
-    """Server-side backstop for the reserved-namespace rule (#249): a narrow
-    app-scoped (bundle) token may not read or write the memory/transcript
-    namespaces -- those belong to the memory (#264) and history (#20) ports. The
-    platform key and the broad ``state`` token (the loaders) are unrestricted.
-    Without this a skill could bypass the ``curie-state`` tool's own client-side
-    refusal by composing ``CURIE_STATE_URL`` directly with the token it holds;
-    here the token it holds is simply refused. The broad token's narrower reach
-    on ``memory`` (ADR-0188) is ``_check_memory_reach``."""
+    """Server-side backstop for reserved and connector namespaces (#249, ADR 0311)."""
+    if principal.caller is StateCaller.CONNECTOR:
+        assert principal.connector is not None
+        if namespace != connector_namespace(principal.connector):
+            raise HTTPException(
+                status.HTTP_403_FORBIDDEN,
+                "connector credential may only access its own connector namespace",
+            )
+        return
+    if principal.caller in (StateCaller.APP, StateCaller.STATE) and is_connector_namespace(
+        namespace
+    ):
+        raise HTTPException(
+            status.HTTP_403_FORBIDDEN,
+            f"namespace {namespace!r} is reserved for hosted connectors",
+        )
     if principal.caller is StateCaller.APP and namespace in RESERVED_NAMESPACES:
         raise HTTPException(
             status.HTTP_403_FORBIDDEN,
@@ -580,6 +767,47 @@ async def forbid_reserved_namespace(
             f"(reserved: {', '.join(sorted(RESERVED_NAMESPACES))}); "
             "use the memory or history tools instead",
         )
+
+
+def _forbid_connector_on_binding(
+    principal: StatePrincipal, *, namespace: str | None = None
+) -> None:
+    """Refuse connector callers on binding routes and ``connector:*`` under bindings (ADR 0311)."""
+    if principal.caller is StateCaller.CONNECTOR:
+        raise HTTPException(
+            status.HTTP_403_FORBIDDEN,
+            "connector credential may not access binding-scoped state",
+        )
+    if namespace is not None and is_connector_namespace(namespace):
+        raise HTTPException(
+            status.HTTP_403_FORBIDDEN,
+            f"namespace {namespace!r} is reserved for hosted connectors and is not "
+            "available under binding scopes",
+        )
+
+
+async def _resolve_shared_scope(
+    session: AsyncSession,
+    agent_id: uuid.UUID,
+    namespace: str,
+    principal: StatePrincipal,
+) -> str | None:
+    """Resolve the storage ``binding_scope`` for non-binding state routes (ADR 0311)."""
+    if principal.caller is StateCaller.CONNECTOR:
+        assert principal.registration_id is not None
+        return connector_binding_scope(principal.registration_id)
+    if is_connector_namespace(namespace):
+        connector = namespace.removeprefix(CONNECTOR_NAMESPACE_PREFIX)
+        row = await crud_hosted_connectors.get_registration(
+            session, agent_id=agent_id, connector=connector
+        )
+        if row is None:
+            raise HTTPException(
+                status.HTTP_404_NOT_FOUND,
+                f"connector registration {connector!r} not found",
+            )
+        return connector_binding_scope(row.id)
+    return None
 
 
 router = APIRouter(prefix="/agents", tags=["state"], dependencies=[Depends(require_state_access)])
@@ -596,24 +824,30 @@ _NAMESPACE_LOCK_CLASS = 933
 
 
 def _namespace_lock_key(agent_id: uuid.UUID) -> int:
-    """A stable int4 advisory-lock key for one agent (#933).
-
-    Deterministic in every process and across restarts, which is the whole
-    point: Python's builtin ``hash()`` is PER-PROCESS randomized (PYTHONHASHSEED),
-    so two API workers would derive different keys for the same agent and the
-    lock would silently stop serializing anything. Hence hashlib. blake2b over
-    the UUID's 16 raw bytes, truncated to a signed int4 because
-    ``pg_advisory_xact_lock(int4, int4)`` takes int4s.
-
-    A collision between two DIFFERENT agents is SAFE: it only makes those two
-    agents serialize their new-namespace creations against each other for the
-    few statements the lock is held. It can never produce a wrong verdict,
-    because every query in the critical section -- the existence probe, the
-    re-check, and the ``count(distinct namespace)`` -- is still filtered by
-    ``agent_id``.
-    """
+    """A stable int4 advisory-lock key for one agent (#933)."""
     digest = hashlib.blake2b(agent_id.bytes, digest_size=4).digest()
     return int.from_bytes(digest, "big", signed=True)
+
+
+def _connector_ns_lock_key(agent_id: uuid.UUID, scope: str, namespace: str) -> int:
+    """Stable int4 advisory-lock key serializing writes within one connector namespace."""
+    digest = hashlib.blake2b(f"{agent_id}:{scope}:{namespace}".encode(), digest_size=4).digest()
+    return int.from_bytes(digest, "big", signed=True)
+
+
+async def _lock_connector_namespace(
+    session: AsyncSession, agent_id: uuid.UUID, scope: str | None, namespace: str
+) -> None:
+    """Serialize writes within one hosted connector namespace before cap checks and row locks."""
+    if _is_connector_scope(scope) and is_connector_namespace(namespace):
+        assert scope is not None
+        await session.execute(
+            text("SELECT pg_advisory_xact_lock(:cls, :key)"),
+            {
+                "cls": _CONNECTOR_NS_LOCK_CLASS,
+                "key": _connector_ns_lock_key(agent_id, scope, namespace),
+            },
+        )
 
 
 async def _namespace_exists(
@@ -715,10 +949,13 @@ async def enforce_caps(
             )
         )
     ).one()
+    max_namespace_bytes = (
+        settings.state_connector_max_namespace_bytes
+        if _is_connector_scope(scope) and is_connector_namespace(namespace)
+        else settings.state_max_namespace_bytes
+    )
     sibling_bound_bytes = 5 * int(total_octets or 0) - 4 * int(total_chars or 0)
-    if bool(has_del) or (
-        value_bytes + sibling_bound_bytes > settings.state_max_namespace_bytes
-    ):
+    if bool(has_del) or (value_bytes + sibling_bound_bytes > max_namespace_bytes):
         others = (
             await session.execute(
                 select(WorkflowStateEntry.key, WorkflowStateEntry.value).where(*sibling_filter)
@@ -728,16 +965,22 @@ async def enforce_caps(
         if others:
             sizes.update(await run_in_threadpool(_measure_sibling_sizes, others))
         namespace_bytes = sum(sizes.values())
-        if namespace_bytes > settings.state_max_namespace_bytes:
+        if namespace_bytes > max_namespace_bytes:
             # Name the key holding the most bytes (#2820), which is often not
             # the key whose write was refused.
             largest = max(sizes, key=lambda k: (sizes[k], k == key))
             raise HTTPException(
                 413,
                 f"namespace {namespace!r} would be {namespace_bytes} bytes, over the "
-                f"{settings.state_max_namespace_bytes}-byte per-namespace cap; "
+                f"{max_namespace_bytes}-byte per-namespace cap; "
                 f"largest key {largest!r} is {sizes[largest]} bytes",
             )
+
+    # Connector namespaces live in their own @connector:<reg_id> scope and are
+    # bounded by registered connectors, so they do not consume the agent's
+    # 256-namespace cap and never acquire lock class 933 (ADR 0311).
+    if _is_connector_scope(scope):
+        return
 
     # Per-agent namespace-count cap (#852): refuse only a NEW namespace, and only
     # once the agent is at its limit -- writes to an existing namespace never hit
@@ -799,6 +1042,7 @@ async def enforce_caps(
         select(func.count(func.distinct(WorkflowStateEntry.namespace))).where(
             WorkflowStateEntry.agent_id == agent_id,
             WorkflowStateEntry.binding_scope == scope,
+            ~WorkflowStateEntry.namespace.startswith(CONNECTOR_NAMESPACE_PREFIX),
         )
     )
     if (namespace_count or 0) >= settings.state_max_namespaces:
@@ -875,6 +1119,7 @@ async def _put_state(
             session, agent_id, scope, key, data.value, data.expected_version
         )
         return _transcript_out(row)
+    await _lock_connector_namespace(session, agent_id, scope, namespace)
     await enforce_caps(session, agent_id, scope, namespace, key, data.value)
     entry = await _get_entry_locked(session, agent_id, scope, namespace, key)
     if entry is None:
@@ -929,7 +1174,8 @@ async def put_state(
     )
     await _check_turn_open(principal, agent_id, namespace, request, path)
     data = _stamp_author(principal, agent_id, namespace, data, path)
-    return await _put_state(agent_id, None, namespace, key, data, session)
+    scope = await _resolve_shared_scope(session, agent_id, namespace, principal)
+    return await _put_state(agent_id, scope, namespace, key, data, session)
 
 
 @router.put(
@@ -948,6 +1194,7 @@ async def put_state_for_binding(
     request: Request,
     principal: Annotated[StatePrincipal, Depends(require_state_access)],
 ) -> StateEntryOut:
+    _forbid_connector_on_binding(principal, namespace=namespace)
     address = _binding_address(address)
     path = _state_path(namespace, key, kind, address)
     _check_memory_reach(
@@ -992,6 +1239,7 @@ async def _append_state(
     if namespace == TRANSCRIPT_NAMESPACE:
         row = await transcripts.append(session, agent_id, scope, key, data.item, data.reserve_bytes)
         return _transcript_out(row)
+    await _lock_connector_namespace(session, agent_id, scope, namespace)
     entry = await _get_entry_locked(session, agent_id, scope, namespace, key)
     if entry is None:
         new_value = [data.item]
@@ -1050,7 +1298,8 @@ async def append_state(
         key=key,
         path=_state_path(namespace, key),
     )
-    return await _append_state(agent_id, None, namespace, key, data, session)
+    scope = await _resolve_shared_scope(session, agent_id, namespace, principal)
+    return await _append_state(agent_id, scope, namespace, key, data, session)
 
 
 @router.post(
@@ -1068,6 +1317,7 @@ async def append_state_for_binding(
     session: SessionDep,
     principal: Annotated[StatePrincipal, Depends(require_state_access)],
 ) -> StateEntryOut:
+    _forbid_connector_on_binding(principal, namespace=namespace)
     address = _binding_address(address)
     _check_memory_reach(
         principal,
@@ -1125,7 +1375,11 @@ async def _list_namespaces(
             func.count().label("key_count"),
             func.max(WorkflowStateEntry.updated_at).label("last_updated"),
         )
-        .where(WorkflowStateEntry.agent_id == agent_id, WorkflowStateEntry.binding_scope == scope)
+        .where(
+            WorkflowStateEntry.agent_id == agent_id,
+            WorkflowStateEntry.binding_scope == scope,
+            ~WorkflowStateEntry.namespace.startswith(CONNECTOR_NAMESPACE_PREFIX),
+        )
         .group_by(WorkflowStateEntry.namespace)
         .order_by(func.max(WorkflowStateEntry.updated_at).desc())
     )
@@ -1143,10 +1397,9 @@ async def _list_namespaces(
         if not (caller is StateCaller.APP and row.namespace in RESERVED_NAMESPACES)
         and not (hide_memory and row.namespace == MEMORY_NAMESPACE)
     ]
-    # Transcripts live in their own table (ADR-0170) but are still listed here
-    # as the reserved namespace the operator's inspector already knows. Only
-    # the platform key gets that row: its count and write time cover every
-    # channel's threads, which a sandbox credential may not learn (#3767).
+    # Transcripts live in their own table (ADR-0170) and hosted connector
+    # namespaces live under @connector:<reg_id> (ADR 0311). Only the platform
+    # key receives both summaries on the agent state listing.
     if caller is StateCaller.PLATFORM:
         threads = await transcripts.summary(session, agent_id, scope)
         if threads is not None:
@@ -1157,7 +1410,43 @@ async def _list_namespaces(
                     last_updated=threads[1],
                 )
             )
-            listed.sort(key=lambda row: row.last_updated, reverse=True)
+        if scope is None:
+            connector_rows = await session.execute(
+                select(
+                    WorkflowStateEntry.namespace,
+                    func.count().label("key_count"),
+                    func.max(WorkflowStateEntry.updated_at).label("last_updated"),
+                )
+                .join(
+                    HostedConnectorRegistration,
+                    (HostedConnectorRegistration.agent_id == WorkflowStateEntry.agent_id)
+                    & (
+                        WorkflowStateEntry.binding_scope
+                        == func.concat(
+                            CONNECTOR_SCOPE_PREFIX,
+                            cast(HostedConnectorRegistration.id, Text),
+                        )
+                    )
+                    & (
+                        WorkflowStateEntry.namespace
+                        == func.concat(
+                            CONNECTOR_NAMESPACE_PREFIX,
+                            HostedConnectorRegistration.connector,
+                        )
+                    ),
+                )
+                .where(WorkflowStateEntry.agent_id == agent_id)
+                .group_by(WorkflowStateEntry.namespace)
+            )
+            for row in connector_rows:
+                listed.append(
+                    StateNamespaceOut(
+                        namespace=row.namespace,
+                        key_count=row.key_count,
+                        last_updated=row.last_updated,
+                    )
+                )
+        listed.sort(key=lambda row: row.last_updated, reverse=True)
     return listed
 
 
@@ -1167,6 +1456,11 @@ async def list_namespaces(
     session: SessionDep,
     principal: Annotated[StatePrincipal, Depends(require_state_access)],
 ) -> list[StateNamespaceOut]:
+    if principal.caller is StateCaller.CONNECTOR:
+        raise HTTPException(
+            status.HTTP_403_FORBIDDEN,
+            "connector credential may not list agent namespaces",
+        )
     return await _list_namespaces(agent_id, None, session, principal.caller)
 
 
@@ -1178,6 +1472,7 @@ async def list_namespaces_for_binding(
     session: SessionDep,
     principal: Annotated[StatePrincipal, Depends(require_state_access)],
 ) -> list[StateNamespaceOut]:
+    _forbid_connector_on_binding(principal)
     address = _binding_address(address)
     scope = await _binding_scope(session, agent_id, kind, address)
     hide_memory = principal.caller is StateCaller.STATE and (
@@ -1243,7 +1538,8 @@ async def get_state(
         key=key,
         path=_state_path(namespace, key),
     )
-    return await _get_state(agent_id, None, namespace, key, session, response)
+    scope = await _resolve_shared_scope(session, agent_id, namespace, principal)
+    return await _get_state(agent_id, scope, namespace, key, session, response)
 
 
 @router.get(
@@ -1261,6 +1557,7 @@ async def get_state_for_binding(
     response: Response,
     principal: Annotated[StatePrincipal, Depends(require_state_access)],
 ) -> StateEntryOut:
+    _forbid_connector_on_binding(principal, namespace=namespace)
     address = _binding_address(address)
     _check_memory_reach(
         principal,
@@ -1329,7 +1626,8 @@ async def list_state(
         key=None,
         path=_state_path(namespace, None),
     )
-    rows = await _list_state(agent_id, None, namespace, session)
+    scope = await _resolve_shared_scope(session, agent_id, namespace, principal)
+    rows = await _list_state(agent_id, scope, namespace, session)
     return _visible_transcripts(principal, agent_id, namespace, rows)
 
 
@@ -1346,6 +1644,7 @@ async def list_state_for_binding(
     session: SessionDep,
     principal: Annotated[StatePrincipal, Depends(require_state_access)],
 ) -> list[StateEntryOut]:
+    _forbid_connector_on_binding(principal, namespace=namespace)
     address = _binding_address(address)
     _check_memory_reach(
         principal,
@@ -1465,8 +1764,9 @@ async def delete_state(
         path=_state_path(namespace, key),
     )
     await _check_turn_open(principal, agent_id, namespace, request, path)
+    scope = await _resolve_shared_scope(session, agent_id, namespace, principal)
     return await _delete_state(
-        agent_id, None, namespace, key, expected_version, session, principal.caller
+        agent_id, scope, namespace, key, expected_version, session, principal.caller
     )
 
 
@@ -1486,6 +1786,7 @@ async def delete_state_for_binding(
     principal: Annotated[StatePrincipal, Depends(require_state_access)],
     expected_version: int | None = None,
 ) -> Response:
+    _forbid_connector_on_binding(principal, namespace=namespace)
     address = _binding_address(address)
     path = _state_path(namespace, key, kind, address)
     _check_memory_reach(
@@ -1682,20 +1983,21 @@ def _signed_for_another_agent(token: str, agent_id: uuid.UUID) -> bool:
     api_key = get_settings().api_key
     return any(
         sandbox_token.decode(token, api_key, agent=claimed, scope=scope) is not None
-        for scope in (STATE_SCOPE, STATE_APP_SCOPE)
+        for scope in (STATE_SCOPE, STATE_APP_SCOPE, STATE_CONNECTOR_SCOPE)
     )
 
 
 async def require_rules_access(
     agent_id: uuid.UUID,
     request: Request,
+    session: SessionDep,
     x_api_key: Annotated[str | None, Header()] = None,
 ) -> StatePrincipal:
     """``require_state_access``, except that a state credential validly signed for
     another agent is refused 403 rather than 401 (#5801 AC2)."""
 
     try:
-        return await require_state_access(agent_id, request, x_api_key)
+        return await require_state_access(agent_id, request, session, x_api_key)
     except HTTPException as refused:
         if (
             refused.status_code == status.HTTP_401_UNAUTHORIZED
