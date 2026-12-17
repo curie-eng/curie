@@ -58,7 +58,7 @@ Human judgment guides how Curie improves from completed work and evaluations.
 
 | Path | Start here |
 | --- | --- |
-| **Laptop:** run a full issue-to-PR trial in a local kind cluster. Allow at least 16 GiB of Docker memory. | [Tested laptop quickstart](docs/guides/dark-factory-quickstart.md) |
+| **Laptop:** run a full issue-to-PR trial in a local kind cluster. Allow at least 16 GiB of Docker memory. | [Laptop quickstart](docs/guides/dark-factory-quickstart.md) |
 | **Remote cluster:** run the same trial against an explicit Kubernetes context. | [Cloud trial](docs/guides/cloud-trial.md) |
 | **Organizational install:** configure repositories, co-workers, and operations for your team. | [Administrator guide](docs/guides/factory-admin-guide.md) |
 
