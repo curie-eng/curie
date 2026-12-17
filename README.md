@@ -31,7 +31,7 @@ The console groups work around a **co-worker team**:
 | View | What you control or inspect |
 | --- | --- |
 | **Team setup** | Connections between trackers, code hosts, triggers, work types, and assigned co-workers. |
-| **Autonomy** | Which work may start and where a person must decide. |
+| **Autonomy** | Choose what co-workers can do on their own and when they need you. |
 | **Work and approvals** | Progress, blocked work, reviewable results, and decisions that need human input. |
 | **Co-workers** | Deployed agent logic, models, memory, evals, communication, and versions. |
 
