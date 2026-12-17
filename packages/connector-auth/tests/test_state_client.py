@@ -503,6 +503,7 @@ def test_stdlib_https_transport_uses_pinned_ca(tmp_path: Path) -> None:
 
     server = http.server.HTTPServer(("127.0.0.1", 0), _Handler)
     ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    ctx.minimum_version = ssl.TLSVersion.TLSv1_2
     ctx.load_cert_chain(certfile=str(cert_path), keyfile=str(key_path))
     server.socket = ctx.wrap_socket(server.socket, server_side=True)
     port = server.server_address[1]
